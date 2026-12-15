@@ -233,3 +233,129 @@ pub fn macos_toggle(enabled: bool) -> gpui::Div {
                 .bg(theme::white()),
         )
 }
+
+/// Vertical studio bipolar graphic-EQ fader (-12 dB .. +12 dB).
+/// Supports click, vertical drag, and sweeping horizontally across multiple faders while holding LMB!
+pub fn vertical_eq_slider<F>(
+    id: impl Into<SharedString>,
+    norm: f32, // 0.0 = -12 dB, 0.5 = 0 dB, 1.0 = +12 dB
+    height_px: f32,
+    active_boost: bool,
+    on_change: F,
+) -> impl IntoElement
+where
+    F: Fn(&f32, &mut gpui::Window, &mut gpui::App) + 'static,
+{
+    let n = norm.clamp(0.0, 1.0);
+    let id_str: SharedString = id.into();
+    let grp_name = SharedString::from(format!("veq_grp_{id_str}"));
+    let bounds_holder = std::rc::Rc::new(std::cell::Cell::new(Bounds::<Pixels>::default()));
+    let bounds_paint = bounds_holder.clone();
+    let on_change = std::rc::Rc::new(on_change);
+    let on_down = on_change.clone();
+    let bounds_down = bounds_holder.clone();
+    let on_move = on_change;
+    let bounds_move = bounds_holder;
+
+    let bounds_tracker = gpui::canvas(
+        move |bounds, _window, _cx| {
+            bounds_paint.set(bounds);
+        },
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .size_full();
+
+    // Bipolar fill from 0.5 center line
+    let (fill_top, fill_h, fill_col) = if n >= 0.5 {
+        let h = n - 0.5;
+        (0.5 - h, h, theme::accent_gold())
+    } else {
+        let h = 0.5 - n;
+        (0.5, h, gpui::rgb(0x4ea8ff).into())
+    };
+    let thumb_col = if active_boost {
+        theme::white()
+    } else {
+        theme::text_secondary()
+    };
+
+    div()
+        .id(id_str)
+        .group(grp_name.clone())
+        .relative()
+        .w(px(22.0))
+        .h(px(height_px))
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
+            let b = bounds_down.get();
+            if b.size.height > px(1.0) {
+                let ratio = (1.0 - ((ev.position.y - b.origin.y) / b.size.height)).clamp(0.0, 1.0);
+                on_down(&ratio, window, cx);
+            }
+        })
+        .on_mouse_move(move |ev, window, cx| {
+            if ev.pressed_button == Some(MouseButton::Left) {
+                let b = bounds_move.get();
+                if b.size.height > px(1.0) {
+                    let ratio =
+                        (1.0 - ((ev.position.y - b.origin.y) / b.size.height)).clamp(0.0, 1.0);
+                    on_move(&ratio, window, cx);
+                }
+            }
+        })
+        .child(bounds_tracker)
+        // Center 0 dB hairline tick
+        .child(
+            div()
+                .absolute()
+                .top(relative(0.5))
+                .w(px(14.0))
+                .h(px(1.0))
+                .bg(gpui::rgba(0xffffff28)),
+        )
+        // Vertical track + bipolar active fill
+        .child(
+            div()
+                .relative()
+                .w(px(5.0))
+                .h_full()
+                .rounded_full()
+                .bg(theme::bg_chip())
+                .overflow_hidden()
+                .child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .right_0()
+                        .top(relative(fill_top))
+                        .h(relative(fill_h))
+                        .bg(fill_col),
+                ),
+        )
+        // Crisp horizontal fader cap
+        .child(
+            div()
+                .absolute()
+                .top(relative(1.0 - n))
+                .mt(px(-5.0))
+                .w(px(14.0))
+                .h(px(10.0))
+                .rounded(px(3.0))
+                .bg(thumb_col)
+                .group_hover(grp_name, |s| s.bg(theme::accent_gold()))
+                .shadow(vec![BoxShadow {
+                    color: gpui::rgba(0x00000090).into(),
+                    offset: Point {
+                        x: px(0.),
+                        y: px(2.),
+                    },
+                    blur_radius: px(5.),
+                    spread_radius: px(0.),
+                    inset: false,
+                }]),
+        )
+}

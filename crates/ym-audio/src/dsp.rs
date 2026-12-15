@@ -2,9 +2,27 @@ use serde::{Deserialize, Serialize};
 use std::f32::consts::PI;
 
 pub const OUTPUT_SAMPLE_RATE: u32 = 48_000;
-pub const EQ_BANDS_HZ: [f32; 10] = [
-    32.0, 64.0, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0,
+pub const EQ_BANDS_COUNT: usize = 32;
+
+/// Standard 32-band 1/3-octave graphic EQ center frequencies (16 Hz .. 20 kHz, ISO 266).
+pub const EQ_BANDS_HZ: [f32; EQ_BANDS_COUNT] = [
+    16.0, 20.0, 25.0, 31.5, 40.0, 50.0, 63.0, 80.0, 100.0, 125.0, 160.0, 200.0, 250.0, 315.0,
+    400.0, 500.0, 630.0, 800.0, 1000.0, 1250.0, 1600.0, 2000.0, 2500.0, 3150.0, 4000.0, 5000.0,
+    6300.0, 8000.0, 10000.0, 12500.0, 16000.0, 20000.0,
 ];
+
+pub const EQ_BAND_LABELS: [&str; EQ_BANDS_COUNT] = [
+    "16", "20", "25", "31.5", "40", "50", "63", "80", "100", "125", "160", "200", "250", "315",
+    "400", "500", "630", "800", "1k", "1.25k", "1.6k", "2k", "2.5k", "3.15k", "4k", "5k", "6.3k",
+    "8k", "10k", "12.5k", "16k", "20k",
+];
+
+/// Exact 1/3-octave Q factor: sqrt(2^(1/3)) / (2^(1/3) - 1) ≈ 4.318
+const ONE_THIRD_OCTAVE_Q: f32 = 4.318;
+
+fn default_eq_gains() -> Vec<f32> {
+    vec![0.0; EQ_BANDS_COUNT]
+}
 
 /// Studio perceptual volume curve validated with Antelope Zen Quadro headphones:
 /// - 0% -> exact silence (0.0)
@@ -43,10 +61,15 @@ pub fn r128_gain(integrated_lufs: f32, true_peak_db: f32) -> f32 {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
 pub struct EqSettings {
     pub enabled: bool,
-    /// Gains in dB (-12.0 ..= +12.0) for the 10 bands in `EQ_BANDS_HZ`.
-    pub gains_db: [f32; 10],
+    /// Preamp gain in dB (-12.0 ..= +6.0) to compensate headroom when boosting bands.
+    pub preamp_db: f32,
+    /// Gains in dB (-12.0 ..= +12.0) for the 32 bands in `EQ_BANDS_HZ`.
+    /// Stored as `Vec<f32>` so legacy 10-band `settings.json` files load cleanly without failing.
+    #[serde(default = "default_eq_gains")]
+    pub gains_db: Vec<f32>,
     pub preset_name: String,
 }
 
@@ -60,26 +83,163 @@ impl EqSettings {
     pub fn flat() -> Self {
         Self {
             enabled: false,
-            gains_db: [0.0; 10],
+            preamp_db: 0.0,
+            gains_db: vec![0.0; EQ_BANDS_COUNT],
             preset_name: "Плоский".into(),
         }
     }
 
-    pub fn presets() -> Vec<(&'static str, [f32; 10])> {
+    /// Always returns an exact 32-band array, gracefully migrating legacy 10-band configs if present.
+    pub fn normalized_gains(&self) -> [f32; EQ_BANDS_COUNT] {
+        let mut out = [0.0f32; EQ_BANDS_COUNT];
+        if self.gains_db.len() == EQ_BANDS_COUNT {
+            for (dst, &src) in out.iter_mut().zip(self.gains_db.iter()) {
+                *dst = if src.is_finite() {
+                    src.clamp(-12.0, 12.0)
+                } else {
+                    0.0
+                };
+            }
+        } else if self.gains_db.len() == 10 {
+            // Smoothly interpolate legacy 10-band octave gains across 32 1/3-octave bands
+            const LEGACY_HZ: [f32; 10] = [
+                32.0, 64.0, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0,
+            ];
+            for (i, &hz) in EQ_BANDS_HZ.iter().enumerate() {
+                let lf = hz.log2();
+                let val = if lf <= LEGACY_HZ[0].log2() {
+                    self.gains_db[0]
+                } else if lf >= LEGACY_HZ[9].log2() {
+                    self.gains_db[9]
+                } else {
+                    let mut v = 0.0;
+                    for k in 0..9 {
+                        let a = LEGACY_HZ[k].log2();
+                        let b = LEGACY_HZ[k + 1].log2();
+                        if lf >= a && lf <= b {
+                            let t = (lf - a) / (b - a);
+                            v = self.gains_db[k] + (self.gains_db[k + 1] - self.gains_db[k]) * t;
+                            break;
+                        }
+                    }
+                    v
+                };
+                out[i] = val.clamp(-12.0, 12.0);
+            }
+        } else {
+            for (dst, &src) in out.iter_mut().zip(self.gains_db.iter()) {
+                *dst = if src.is_finite() {
+                    src.clamp(-12.0, 12.0)
+                } else {
+                    0.0
+                };
+            }
+        }
+        out
+    }
+
+    pub fn ensure_32(&mut self) {
+        if self.gains_db.len() != EQ_BANDS_COUNT {
+            self.gains_db = self.normalized_gains().to_vec();
+        }
+    }
+
+    pub fn gain_at(&self, i: usize) -> f32 {
+        if self.gains_db.len() == EQ_BANDS_COUNT {
+            self.gains_db[i]
+        } else {
+            self.normalized_gains()[i]
+        }
+    }
+
+    pub fn set_gain(&mut self, i: usize, db: f32) {
+        self.ensure_32();
+        if i < EQ_BANDS_COUNT {
+            self.gains_db[i] = db.clamp(-12.0, 12.0);
+        }
+    }
+
+    /// Studio 32-band 1/3-octave presets (name, preamp_db, 32 gains in dB).
+    pub fn presets() -> Vec<(&'static str, f32, [f32; EQ_BANDS_COUNT])> {
         vec![
-            ("Плоский", [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
-            ("Бас", [5.0, 4.5, 3.0, 1.0, 0.0, 0.0, 0.5, 1.0, 1.5, 1.5]),
-            ("Рок", [3.5, 2.5, 1.0, -1.0, -0.5, 1.0, 2.5, 3.0, 3.5, 3.0]),
-            ("Электроника", [4.5, 3.5, 1.5, 0.0, -1.5, 1.0, 1.5, 2.5, 3.5, 4.0]),
-            ("Вокал", [-2.0, -1.5, -0.5, 1.5, 3.0, 3.5, 2.5, 1.0, 0.0, -1.0]),
-            ("Джаз", [2.5, 1.5, 0.5, 1.5, -1.0, -1.0, 0.0, 1.5, 2.5, 3.0]),
-            ("Акустика", [2.0, 1.5, 0.5, 0.5, 1.5, 1.5, 2.0, 2.5, 2.0, 1.5]),
+            ("Плоский", 0.0, [0.0; EQ_BANDS_COUNT]),
+            (
+                "Бас",
+                -2.0,
+                [
+                    2.0, 3.0, 4.0, 5.0, 5.5, 5.0, 4.5, 3.5, 2.5, 1.5, 1.0, 0.5, 0.0, 0.0, 0.0, 0.0,
+                    0.0, 0.0, 0.0, 0.0, 0.0, 0.5, 0.5, 1.0, 1.0, 1.0, 1.5, 1.5, 1.5, 1.0, 1.0, 0.5,
+                ],
+            ),
+            (
+                "Саб-бас",
+                -3.0,
+                [
+                    4.5, 5.5, 6.5, 7.0, 6.5, 5.0, 3.5, 2.0, 0.5, 0.0, -0.5, -0.5, 0.0, 0.0, 0.0,
+                    0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.5, 0.5, 1.0, 1.0, 1.0, 1.5, 1.5, 1.0, 0.5,
+                    0.0,
+                ],
+            ),
+            (
+                "V-Shape",
+                -2.5,
+                [
+                    2.5, 3.5, 4.0, 4.5, 4.5, 4.0, 3.0, 2.0, 1.0, 0.0, -0.5, -1.0, -1.5, -2.0, -2.0,
+                    -2.0, -1.5, -1.0, -0.5, 0.0, 0.5, 1.0, 2.0, 2.5, 3.0, 3.5, 4.0, 4.5, 4.0, 3.5,
+                    2.5, 1.5,
+                ],
+            ),
+            (
+                "Рок",
+                -2.0,
+                [
+                    1.5, 2.0, 2.5, 3.0, 3.5, 3.0, 2.5, 1.5, 1.0, 0.5, 0.0, -0.5, -1.0, -1.0, -0.5,
+                    0.0, 0.5, 1.0, 1.5, 2.0, 2.5, 2.5, 3.0, 3.0, 3.5, 3.5, 3.0, 3.0, 2.5, 2.0, 1.5,
+                    1.0,
+                ],
+            ),
+            (
+                "Электроника",
+                -2.5,
+                [
+                    3.0, 4.0, 4.5, 5.0, 4.5, 4.0, 3.0, 2.0, 1.0, 0.5, 0.0, -0.5, -1.0, -1.5, -1.5,
+                    -1.0, -0.5, 0.5, 1.0, 1.0, 1.5, 1.5, 2.0, 2.5, 3.0, 3.5, 3.5, 4.0, 4.0, 3.5,
+                    3.0, 2.0,
+                ],
+            ),
+            (
+                "Вокал",
+                -1.5,
+                [
+                    -2.5, -2.5, -2.0, -2.0, -1.5, -1.5, -1.0, -1.0, -0.5, 0.0, 0.5, 1.0, 1.5, 2.0,
+                    2.5, 3.0, 3.0, 3.5, 3.5, 3.5, 3.0, 2.5, 2.0, 1.5, 1.0, 0.5, 0.0, -0.5, -0.5,
+                    -1.0, -1.0, -1.5,
+                ],
+            ),
+            (
+                "Джаз",
+                -1.5,
+                [
+                    1.5, 2.0, 2.5, 2.5, 2.0, 1.5, 1.5, 1.0, 0.5, 0.5, 1.0, 1.5, 1.0, 0.5, -0.5,
+                    -1.0, -1.0, -1.0, -0.5, 0.0, 0.0, 0.5, 1.0, 1.5, 1.5, 2.0, 2.0, 2.5, 2.5, 3.0,
+                    2.5, 2.0,
+                ],
+            ),
+            (
+                "Акустика",
+                -1.5,
+                [
+                    1.0, 1.5, 2.0, 2.0, 2.0, 1.5, 1.5, 1.0, 0.5, 0.5, 0.5, 0.5, 1.0, 1.0, 1.5, 1.5,
+                    1.5, 1.5, 1.5, 1.5, 2.0, 2.0, 2.0, 2.5, 2.5, 2.5, 2.0, 2.0, 1.5, 1.5, 1.0, 1.0,
+                ],
+            ),
         ]
     }
 }
 
 #[derive(Debug, Clone, Copy)]
 struct Biquad {
+    active: bool,
     b0: f32,
     b1: f32,
     b2: f32,
@@ -94,6 +254,7 @@ struct Biquad {
 impl Biquad {
     fn bypass() -> Self {
         Self {
+            active: false,
             b0: 1.0,
             b1: 0.0,
             b2: 0.0,
@@ -108,15 +269,20 @@ impl Biquad {
 
     fn set_peaking(&mut self, freq_hz: f32, sample_rate: f32, q: f32, gain_db: f32) {
         if gain_db.abs() < 0.05 {
+            self.active = false;
             self.b0 = 1.0;
             self.b1 = 0.0;
             self.b2 = 0.0;
             self.a1 = 0.0;
             self.a2 = 0.0;
+            self.z1_l = 0.0;
+            self.z2_l = 0.0;
+            self.z1_r = 0.0;
+            self.z2_r = 0.0;
             return;
         }
         let a = 10f32.powf(gain_db / 40.0);
-        let w0 = 2.0 * PI * (freq_hz / sample_rate).clamp(0.0001, 0.48);
+        let w0 = 2.0 * PI * (freq_hz / sample_rate).clamp(0.0001, 0.47);
         let cos_w0 = w0.cos();
         let alpha = w0.sin() / (2.0 * q);
 
@@ -127,6 +293,7 @@ impl Biquad {
         let a1 = -2.0 * cos_w0;
         let a2 = 1.0 - alpha / a;
 
+        self.active = true;
         self.b0 = b0 / a0;
         self.b1 = b1 / a0;
         self.b2 = b2 / a0;
@@ -148,10 +315,24 @@ impl Biquad {
     }
 }
 
+#[inline]
+fn soft_limit(x: f32) -> f32 {
+    let ax = x.abs();
+    if ax <= 0.92 {
+        x
+    } else {
+        // Smooth tanh knee between 0.92 and 1.0 — avoids harsh digital clipping on heavy EQ boosts
+        let excess = (ax - 0.92) / 0.08;
+        x.signum() * (0.92 + 0.08 * excess.tanh())
+    }
+}
+
 pub struct DspProcessor {
     sample_rate: f32,
     eq_enabled: bool,
-    bands: [Biquad; 10],
+    eq_preamp: f32,
+    bands: [Biquad; EQ_BANDS_COUNT],
+    active_bands: Vec<usize>,
     /// Smoothly ramped volume gain (10 ms ramp)
     current_gain: f32,
     target_gain: f32,
@@ -166,7 +347,9 @@ impl DspProcessor {
         Self {
             sample_rate: sample_rate as f32,
             eq_enabled: false,
-            bands: [Biquad::bypass(); 10],
+            eq_preamp: 1.0,
+            bands: [Biquad::bypass(); EQ_BANDS_COUNT],
+            active_bands: Vec::with_capacity(EQ_BANDS_COUNT),
             current_gain: studio_gain(0.5),
             target_gain: studio_gain(0.5),
             play_env: 0.0,
@@ -189,9 +372,21 @@ impl DspProcessor {
 
     pub fn apply_eq(&mut self, eq: &EqSettings) {
         self.eq_enabled = eq.enabled;
+        let preamp_db = if eq.preamp_db.is_finite() {
+            eq.preamp_db.clamp(-12.0, 6.0)
+        } else {
+            0.0
+        };
+        self.eq_preamp = 10f32.powf(preamp_db / 20.0);
+
+        let gains = eq.normalized_gains();
+        self.active_bands.clear();
         for (i, &freq) in EQ_BANDS_HZ.iter().enumerate() {
-            let db = eq.gains_db[i].clamp(-12.0, 12.0);
-            self.bands[i].set_peaking(freq, self.sample_rate, 1.41, db);
+            let db = gains[i].clamp(-12.0, 12.0);
+            self.bands[i].set_peaking(freq, self.sample_rate, ONE_THIRD_OCTAVE_Q, db);
+            if self.bands[i].active {
+                self.active_bands.push(i);
+            }
         }
     }
 
@@ -199,11 +394,12 @@ impl DspProcessor {
         self.play_target == 0.0 && self.play_env < 0.0002
     }
 
-    /// Process interleaved stereo f32 frames in-place with smooth ramps, EQ, normalization, and soft-clip safety.
+    /// Process interleaved stereo f32 frames in-place with smooth ramps, 32-band EQ, normalization, and soft-clip safety.
     pub fn process_interleaved(&mut self, samples: &mut [f32]) {
         // 10 ms volume ramp, 8 ms pause/play ramp
         let vol_step = 1.0 / (self.sample_rate * 0.010).max(1.0);
         let env_step = 1.0 / (self.sample_rate * 0.008).max(1.0);
+        let run_eq = self.eq_enabled && (!self.active_bands.is_empty() || (self.eq_preamp - 1.0).abs() > 1e-4);
 
         for frame in samples.chunks_exact_mut(2) {
             // Ramp volume gain
@@ -225,20 +421,19 @@ impl DspProcessor {
             let mut l = frame[0];
             let mut r = frame[1];
 
-            if self.eq_enabled {
-                for b in &mut self.bands {
-                    let (nl, nr) = b.process_stereo(l, r);
+            if run_eq {
+                l *= self.eq_preamp;
+                r *= self.eq_preamp;
+                for &idx in &self.active_bands {
+                    let (nl, nr) = self.bands[idx].process_stereo(l, r);
                     l = nl;
                     r = nr;
                 }
             }
 
             let total_gain = self.current_gain * self.play_env * self.norm_gain;
-            // Gentle soft-limiter if EQ boosts push above 1.0
-            let sl = (l * total_gain).clamp(-1.0, 1.0);
-            let sr = (r * total_gain).clamp(-1.0, 1.0);
-            frame[0] = sl;
-            frame[1] = sr;
+            frame[0] = soft_limit(l * total_gain);
+            frame[1] = soft_limit(r * total_gain);
         }
     }
 }
@@ -257,5 +452,37 @@ mod tests {
         assert!(g1 > 0.0 && g1 < 0.001); // ~ -68 dB
         assert!(g5 > g1 && g10 > g5);
         assert!((g100 - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn test_legacy_10band_migration() {
+        let eq = EqSettings {
+            enabled: true,
+            preamp_db: 0.0,
+            gains_db: vec![5.0, 4.0, 3.0, 2.0, 1.0, 0.0, -1.0, -2.0, -3.0, -4.0],
+            preset_name: "Old".into(),
+        };
+        let g = eq.normalized_gains();
+        assert_eq!(g.len(), 32);
+        assert!((g[3] - 5.0).abs() < 0.2); // 31.5 Hz ≈ 32 Hz
+        assert!((g[18] - 0.0).abs() < 0.2); // 1000 Hz
+        assert!((g[30] - (-4.0)).abs() < 0.2); // 16000 Hz
+    }
+
+    #[test]
+    fn test_32band_dsp_active_bands() {
+        let mut dsp = DspProcessor::new(OUTPUT_SAMPLE_RATE);
+        let mut eq = EqSettings::flat();
+        eq.enabled = true;
+        eq.set_gain(3, 6.0); // 31.5 Hz +6 dB
+        eq.set_gain(18, -3.0); // 1 kHz -3 dB
+        dsp.apply_eq(&eq);
+        assert_eq!(dsp.active_bands, vec![3, 18]);
+
+        dsp.set_volume(1.0, false);
+        dsp.set_playing(true);
+        let mut buf = vec![0.25f32; 256];
+        dsp.process_interleaved(&mut buf);
+        assert!(buf.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
     }
 }

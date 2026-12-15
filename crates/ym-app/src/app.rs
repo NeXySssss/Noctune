@@ -1,6 +1,9 @@
 use crate::icons::{icon, Icon};
 use crate::theme::{self, format_mmss};
-use crate::widgets::{bar_slider, cover_glow_shadow, eq_bars, karaoke_dots, macos_toggle, soft_card_shadow};
+use crate::widgets::{
+    bar_slider, cover_glow_shadow, eq_bars, karaoke_dots, macos_toggle, soft_card_shadow,
+    vertical_eq_slider,
+};
 use gpui::{
     div, img, linear_color_stop, linear_gradient, point, prelude::*, px, relative, rgb, rgba,
     Context, FocusHandle, FontWeight, Hsla, KeyDownEvent, MouseButton, NavigationDirection,
@@ -17,7 +20,7 @@ use ym_api::{
     Album, AlbumWithTracks, ArtistBriefInfo, AudioQuality, Playlist, PlusInfo, SearchResponse,
     Track, TrackLyrics, UserAccount, WaveSettingsResponse,
 };
-use ym_audio::{EqSettings, EQ_BANDS_HZ};
+use ym_audio::{EqSettings, EQ_BANDS_HZ, EQ_BAND_LABELS};
 use ym_cache::RepeatMode;
 use ym_core::{CoreNotification, PlayerCore, PlayerUiState};
 
@@ -32,6 +35,7 @@ pub enum Page {
     Artist(String),
     Album(String),
     Playlist { owner_uid: u64, kind: u64 },
+    Eq,
     Settings,
 }
 
@@ -4363,6 +4367,295 @@ impl YmApp {
             .child(list)
     }
 
+    // ─────────────────────────── Full-Width 32-Band Studio EQ Console ───────────────────────────
+
+    fn render_eq_studio(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let eq = &self.ui.settings.eq;
+        let gains_norm = eq.normalized_gains();
+
+        let mut presets = div().flex().flex_wrap().items_center().gap_2();
+        for (pi, (name, preamp, gains)) in EqSettings::presets().into_iter().enumerate() {
+            let active = eq.preset_name == name;
+            let nm = name.to_string();
+            presets = presets.child(
+                div()
+                    .id(SharedString::from(format!("seqp_{pi}")))
+                    .px_3p5()
+                    .py_1p5()
+                    .rounded_full()
+                    .cursor_pointer()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .bg(if active {
+                        theme::white()
+                    } else {
+                        theme::bg_chip()
+                    })
+                    .text_color(if active {
+                        theme::text_dark()
+                    } else {
+                        theme::white()
+                    })
+                    .hover(|s| {
+                        if active {
+                            s.bg(theme::white())
+                        } else {
+                            s.bg(theme::bg_chip_hover())
+                        }
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let next = EqSettings {
+                            enabled: nm != "Плоский",
+                            preamp_db: preamp,
+                            gains_db: gains.to_vec(),
+                            preset_name: nm.clone(),
+                        };
+                        this.core.set_eq(next.clone());
+                        this.ui.settings.eq = next;
+                        cx.notify();
+                    }))
+                    .child(name),
+            );
+        }
+
+        let fader_h = self.s(250.0);
+        let scale_col = div()
+            .h(px(fader_h))
+            .pr_2()
+            .flex()
+            .flex_col()
+            .justify_between()
+            .items_end()
+            .text_xs()
+            .text_color(theme::text_muted())
+            .child("+12")
+            .child("+6")
+            .child("0 dB")
+            .child("−6")
+            .child("−12");
+
+        let mut faders_row = div()
+            .id("eq_studio_faders_scroll")
+            .flex_1()
+            .overflow_x_scroll()
+            .flex()
+            .items_start()
+            .gap(px(4.0))
+            .pb_2();
+
+        for i in 0..EQ_BANDS_HZ.len() {
+            let label = EQ_BAND_LABELS[i];
+            let db = gains_norm[i];
+            let norm = ((db + 12.0) / 24.0).clamp(0.0, 1.0);
+            let active_band = db.abs() > 0.1;
+
+            faders_row = faders_row.child(
+                div()
+                    .flex_shrink_0()
+                    .w(self.spx(30.0))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("seq_db_{i}")))
+                            .text_size(self.spx(10.0))
+                            .font_weight(if active_band {
+                                FontWeight::BOLD
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(if db > 0.1 {
+                                theme::accent_gold()
+                            } else if db < -0.1 {
+                                rgb(0x4ea8ff).into()
+                            } else {
+                                theme::text_muted()
+                            })
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let mut next = this.ui.settings.eq.clone();
+                                next.set_gain(i, 0.0);
+                                next.preset_name = "Свой".into();
+                                this.core.set_eq(next.clone());
+                                this.ui.settings.eq = next;
+                                cx.notify();
+                            }))
+                            .child(format!("{:+.0}", db)),
+                    )
+                    .child(vertical_eq_slider(
+                        SharedString::from(format!("seq_f_{i}")),
+                        norm,
+                        fader_h,
+                        active_band,
+                        cx.listener(move |this, &ratio: &f32, _, cx| {
+                            let mut next = this.ui.settings.eq.clone();
+                            let v = ((ratio * 24.0 - 12.0) * 2.0).round() / 2.0;
+                            next.set_gain(i, v);
+                            next.enabled = true;
+                            next.preset_name = "Свой".into();
+                            this.core.set_eq(next.clone());
+                            this.ui.settings.eq = next;
+                            cx.notify();
+                        }),
+                    ))
+                    .child(
+                        div()
+                            .text_size(self.spx(10.0))
+                            .text_color(theme::text_secondary())
+                            .child(label),
+                    ),
+            );
+        }
+
+        let preamp_norm = ((eq.preamp_db + 12.0) / 18.0).clamp(0.0, 1.0);
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_5()
+            .px_6()
+            .pb_8()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_2xl()
+                                    .font_weight(FontWeight::EXTRA_BOLD)
+                                    .text_color(theme::white())
+                                    .child("32-полосный эквалайзер"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme::text_secondary())
+                                    .child("ISO 1/3 октавы (16 Гц — 20 кГц, Q=4.32) • Зажми ЛКМ и веди по фейдерам, чтобы рисовать АЧХ • Клик по числу dB сбрасывает полосу в 0"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .child(self.action_chip(
+                                "seq_reset_all",
+                                "Сбросить в 0",
+                                cx.listener(|this, _, _, cx| {
+                                    let mut next = EqSettings::flat();
+                                    next.enabled = this.ui.settings.eq.enabled;
+                                    this.core.set_eq(next.clone());
+                                    this.ui.settings.eq = next;
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(
+                                div()
+                                    .id("seq_toggle")
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        let mut next = this.ui.settings.eq.clone();
+                                        next.ensure_32();
+                                        next.enabled = !next.enabled;
+                                        this.core.set_eq(next.clone());
+                                        this.ui.settings.eq = next;
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(if eq.enabled {
+                                                theme::accent_gold()
+                                            } else {
+                                                theme::text_muted()
+                                            })
+                                            .child(if eq.enabled { "ВКЛ" } else { "ВЫКЛ" }),
+                                    )
+                                    .child(macos_toggle(eq.enabled)),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .p_4()
+                    .rounded(px(12.))
+                    .bg(theme::bg_card())
+                    .flex()
+                    .flex_col()
+                    .gap_4()
+                    .child(presets)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .w(px(64.))
+                                    .text_xs()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(theme::text_secondary())
+                                    .child("Preamp"),
+                            )
+                            .child(bar_slider(
+                                "seq_preamp_sl",
+                                preamp_norm,
+                                18.0,
+                                theme::white(),
+                                theme::bg_chip(),
+                                Some(240.0),
+                                cx.listener(|this, &ratio: &f32, _, cx| {
+                                    let mut next = this.ui.settings.eq.clone();
+                                    next.ensure_32();
+                                    next.preamp_db = ((ratio * 18.0 - 12.0) * 2.0).round() / 2.0;
+                                    this.core.set_eq(next.clone());
+                                    this.ui.settings.eq = next;
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(
+                                div()
+                                    .id("seq_preamp_rst")
+                                    .text_xs()
+                                    .font_weight(FontWeight::BOLD)
+                                    .cursor_pointer()
+                                    .text_color(theme::white())
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        let mut next = this.ui.settings.eq.clone();
+                                        next.preamp_db = 0.0;
+                                        this.core.set_eq(next.clone());
+                                        this.ui.settings.eq = next;
+                                        cx.notify();
+                                    }))
+                                    .child(format!("{:+.1} dB", eq.preamp_db)),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .p_5()
+                    .rounded(px(12.))
+                    .bg(theme::bg_card())
+                    .flex()
+                    .items_start()
+                    .gap_2()
+                    .child(div().pt(px(22.)).child(scale_col))
+                    .child(faders_row),
+            )
+    }
+
     // ─────────────────────────── Settings View ───────────────────────────
 
     fn render_settings(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -5044,8 +5337,11 @@ impl YmApp {
             RightTab::Lyrics => div(),
             RightTab::Eq => {
                 let eq = &self.ui.settings.eq;
+                let gains_norm = eq.normalized_gains();
+
+                // 9 Studio 32-band presets
                 let mut presets = div().flex().flex_wrap().gap_1p5();
-                for (pi, (name, gains)) in EqSettings::presets().into_iter().enumerate() {
+                for (pi, (name, preamp, gains)) in EqSettings::presets().into_iter().enumerate() {
                     let active = eq.preset_name == name;
                     let nm = name.to_string();
                     presets = presets.child(
@@ -5066,10 +5362,18 @@ impl YmApp {
                             } else {
                                 theme::white()
                             })
+                            .hover(|s| {
+                                if active {
+                                    s.bg(theme::white())
+                                } else {
+                                    s.bg(theme::bg_chip_hover())
+                                }
+                            })
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 let next = EqSettings {
                                     enabled: nm != "Плоский",
-                                    gains_db: gains,
+                                    preamp_db: preamp,
+                                    gains_db: gains.to_vec(),
                                     preset_name: nm.clone(),
                                 };
                                 this.core.set_eq(next.clone());
@@ -5080,15 +5384,104 @@ impl YmApp {
                     );
                 }
 
-                let mut bands = div().flex().flex_col().gap_2();
-                for (i, &hz) in EQ_BANDS_HZ.iter().enumerate() {
-                    let label = if hz >= 1000.0 {
-                        format!("{}k", (hz / 1000.0) as u32)
+                // Mini 32-band frequency curve visualizer right inside the side panel
+                let mut curve_bars = div()
+                    .h(px(46.))
+                    .px_2()
+                    .py_1p5()
+                    .rounded(px(8.))
+                    .bg(theme::bg_card())
+                    .flex()
+                    .items_center()
+                    .gap(px(2.0));
+                for &db in &gains_norm {
+                    let n = ((db + 12.0) / 24.0).clamp(0.0, 1.0);
+                    let (top_f, h_f, col) = if n >= 0.5 {
+                        let h = (n - 0.5).max(0.05);
+                        (0.5 - h, h, theme::accent_gold())
                     } else {
-                        format!("{}", hz as u32)
+                        let h = (0.5 - n).max(0.05);
+                        (0.5, h, rgb(0x4ea8ff).into())
                     };
-                    let db = eq.gains_db[i];
-                    let norm = (db + 12.0) / 24.0;
+                    curve_bars = curve_bars.child(
+                        div()
+                            .flex_1()
+                            .h_full()
+                            .relative()
+                            .child(
+                                div()
+                                    .absolute()
+                                    .left_0()
+                                    .right_0()
+                                    .top(relative(top_f))
+                                    .h(relative(h_f))
+                                    .rounded_full()
+                                    .bg(if eq.enabled {
+                                        col
+                                    } else {
+                                        theme::text_muted()
+                                    }),
+                            ),
+                    );
+                }
+
+                // Preamp control (-12 .. +6 dB)
+                let preamp_norm = ((eq.preamp_db + 12.0) / 18.0).clamp(0.0, 1.0);
+                let preamp_row = div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .w(px(44.))
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::text_secondary())
+                            .child("Preamp"),
+                    )
+                    .child(bar_slider(
+                        "eq_preamp_sl",
+                        preamp_norm,
+                        16.0,
+                        theme::white(),
+                        theme::bg_chip(),
+                        None,
+                        cx.listener(|this, &ratio: &f32, _, cx| {
+                            let mut next = this.ui.settings.eq.clone();
+                            next.ensure_32();
+                            next.preamp_db = ((ratio * 18.0 - 12.0) * 2.0).round() / 2.0;
+                            this.core.set_eq(next.clone());
+                            this.ui.settings.eq = next;
+                            cx.notify();
+                        }),
+                    ))
+                    .child(
+                        div()
+                            .id("eq_preamp_rst")
+                            .w(px(38.))
+                            .text_xs()
+                            .cursor_pointer()
+                            .text_color(if eq.preamp_db.abs() > 0.1 {
+                                theme::white()
+                            } else {
+                                theme::text_muted()
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let mut next = this.ui.settings.eq.clone();
+                                next.preamp_db = 0.0;
+                                this.core.set_eq(next.clone());
+                                this.ui.settings.eq = next;
+                                cx.notify();
+                            }))
+                            .child(format!("{:+.1}", eq.preamp_db)),
+                    );
+
+                // All 32 ISO 1/3-octave bands (16 Hz .. 20 kHz)
+                let mut bands = div().flex().flex_col().gap_1p5();
+                for i in 0..EQ_BANDS_HZ.len() {
+                    let label = EQ_BAND_LABELS[i];
+                    let db = gains_norm[i];
+                    let norm = ((db + 12.0) / 24.0).clamp(0.0, 1.0);
                     bands = bands.child(
                         div()
                             .flex()
@@ -5096,7 +5489,7 @@ impl YmApp {
                             .gap_2()
                             .child(
                                 div()
-                                    .w(px(30.))
+                                    .w(px(36.))
                                     .text_xs()
                                     .text_color(theme::text_secondary())
                                     .child(label),
@@ -5104,13 +5497,18 @@ impl YmApp {
                             .child(bar_slider(
                                 SharedString::from(format!("eq_b_{i}")),
                                 norm,
-                                18.0,
-                                theme::accent_gold(),
+                                16.0,
+                                if db < -0.05 {
+                                    rgb(0x4ea8ff).into()
+                                } else {
+                                    theme::accent_gold()
+                                },
                                 theme::bg_chip(),
                                 None,
                                 cx.listener(move |this, &ratio: &f32, _, cx| {
                                     let mut next = this.ui.settings.eq.clone();
-                                    next.gains_db[i] = ((ratio * 24.0 - 12.0) * 2.0).round() / 2.0;
+                                    let v = ((ratio * 24.0 - 12.0) * 2.0).round() / 2.0;
+                                    next.set_gain(i, v);
                                     next.enabled = true;
                                     next.preset_name = "Свой".into();
                                     this.core.set_eq(next.clone());
@@ -5120,13 +5518,25 @@ impl YmApp {
                             ))
                             .child(
                                 div()
+                                    .id(SharedString::from(format!("eq_rst_{i}")))
                                     .w(px(36.))
                                     .text_xs()
-                                    .text_color(if db.abs() > 0.1 {
+                                    .cursor_pointer()
+                                    .text_color(if db > 0.1 {
                                         theme::accent_gold()
+                                    } else if db < -0.1 {
+                                        rgb(0x4ea8ff).into()
                                     } else {
                                         theme::text_muted()
                                     })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let mut next = this.ui.settings.eq.clone();
+                                        next.set_gain(i, 0.0);
+                                        next.preset_name = "Свой".into();
+                                        this.core.set_eq(next.clone());
+                                        this.ui.settings.eq = next;
+                                        cx.notify();
+                                    }))
                                     .child(format!("{:+.1}", db)),
                             ),
                     );
@@ -5135,9 +5545,9 @@ impl YmApp {
                 div()
                     .flex()
                     .flex_col()
-                    .gap_4()
+                    .gap_3()
                     .px_4()
-                    .pb_4()
+                    .pb_6()
                     .child(
                         div()
                             .id("eq_toggle_row")
@@ -5147,14 +5557,46 @@ impl YmApp {
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, _, cx| {
                                 let mut next = this.ui.settings.eq.clone();
+                                next.ensure_32();
                                 next.enabled = !next.enabled;
                                 this.core.set_eq(next.clone());
                                 this.ui.settings.eq = next;
                                 cx.notify();
                             }))
-                            .child(div().text_sm().font_weight(FontWeight::BOLD).child("10-полосный EQ"))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::BOLD)
+                                    .child("32-полосный EQ"),
+                            )
                             .child(macos_toggle(eq.enabled)),
                     )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(self.action_chip(
+                                "eq_open_studio",
+                                "Консоль 32 полос ↗",
+                                cx.listener(|this, _, _, cx| {
+                                    this.navigate(Page::Eq, cx);
+                                }),
+                            ))
+                            .child(self.action_chip(
+                                "eq_reset_all",
+                                "Сброс в 0",
+                                cx.listener(|this, _, _, cx| {
+                                    let mut next = EqSettings::flat();
+                                    next.enabled = this.ui.settings.eq.enabled;
+                                    this.core.set_eq(next.clone());
+                                    this.ui.settings.eq = next;
+                                    cx.notify();
+                                }),
+                            )),
+                    )
+                    .child(curve_bars)
+                    .child(preamp_row)
                     .child(presets)
                     .child(bands)
             }
@@ -6652,6 +7094,7 @@ impl YmApp {
                 .and_then(|a| a.artist.cover_url(400))
                 .and_then(|u| self.cover_ambients.get(&u).copied())
                 .unwrap_or_else(|| rgb(0x2a2520).into()),
+            Page::Eq => rgb(0x2a2414).into(),
             _ => rgb(0x1b1b20).into(),
         }
     }
@@ -6740,6 +7183,7 @@ impl Render for YmApp {
                 Page::Artist(_) => self.render_artist_detail(cx).into_any_element(),
                 Page::Album(_) => self.render_album_detail(cx).into_any_element(),
                 Page::Playlist { .. } => self.render_playlist_detail(cx).into_any_element(),
+                Page::Eq => self.render_eq_studio(cx).into_any_element(),
                 Page::Settings => self.render_settings(cx).into_any_element(),
             };
 
