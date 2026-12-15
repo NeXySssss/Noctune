@@ -6,7 +6,8 @@ pub mod source;
 
 pub use dj::{
     analyze_track_media, camelot_distance, compute_beatmatch_ratio, dj_transition_cost,
-    plan_dj_mix_order, DjConfig, DjTransitionStyle, TrackDjAnalysis,
+    is_bpm_compatible, pick_auto_club_style, plan_dj_mix_order, DjConfig, DjSetMode,
+    DjTransitionStyle, TrackDjAnalysis,
 };
 pub use dsp::{
     r128_gain, studio_gain, EqSettings, EQ_BANDS_COUNT, EQ_BANDS_HZ, EQ_BAND_LABELS,

@@ -2,8 +2,68 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
-use ym_api::AudioQuality;
+use ym_api::{AudioQuality, Track};
 use ym_audio::EqSettings;
+
+/// Persisted playback session (last playing track, exact timestamp, queue, and active wave)
+/// so closing/reopening the app or rebooting resumes cleanly without losing playback state.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct PlaybackSession {
+    pub queue: Vec<Track>,
+    pub queue_index: usize,
+    pub position_secs: f64,
+    pub wave_active: bool,
+    pub wave_title: String,
+    pub wave_seeds: Vec<String>,
+    pub ai_injected_ids: Vec<String>,
+}
+
+impl PlaybackSession {
+    pub fn load() -> Option<Self> {
+        let raw = std::fs::read_to_string(session_path()).ok()?;
+        let s: Self = serde_json::from_str(&raw).ok()?;
+        if s.queue.is_empty() || s.queue_index >= s.queue.len() {
+            return None;
+        }
+        Some(s)
+    }
+
+    pub fn save(&self) -> Result<()> {
+        if self.queue.is_empty() {
+            return Ok(());
+        }
+        // Keep a window of up to 200 tracks centered around queue_index so even 2,500+ track
+        // playlists save in <1ms and stay compact on disk.
+        const MAX_SAVED: usize = 200;
+        let (window_queue, adj_index) = if self.queue.len() <= MAX_SAVED {
+            (self.queue.clone(), self.queue_index.min(self.queue.len() - 1))
+        } else {
+            let idx = self.queue_index.min(self.queue.len() - 1);
+            let start = idx.saturating_sub(40);
+            let end = (start + MAX_SAVED).min(self.queue.len());
+            let start = end.saturating_sub(MAX_SAVED);
+            (self.queue[start..end].to_vec(), idx - start)
+        };
+        let compact = Self {
+            queue: window_queue,
+            queue_index: adj_index,
+            position_secs: self.position_secs.max(0.0),
+            wave_active: self.wave_active,
+            wave_title: self.wave_title.clone(),
+            wave_seeds: self.wave_seeds.clone(),
+            ai_injected_ids: self.ai_injected_ids.clone(),
+        };
+        let p = session_path();
+        if let Some(parent) = p.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let tmp = p.with_extension("json.tmp");
+        std::fs::write(&tmp, serde_json::to_vec(&compact)?)?;
+        let _ = std::fs::rename(&tmp, &p);
+        Ok(())
+    }
+}
 
 /// User-created folder holding pinned/grouped albums and playlists (`"alb:<id>"` or `"pl:<owner>:<kind>"`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -74,6 +134,7 @@ pub struct AppSettings {
     pub crossfade_secs: f32,
     pub dj_enabled: bool,
     pub dj_style: String,
+    pub dj_set_mode: String,
     pub dj_transition_secs: f32,
     pub dj_beatmatch: bool,
     pub eq: EqSettings,
@@ -103,8 +164,9 @@ impl Default for AppSettings {
             normalization: true,
             crossfade_secs: 0.0,
             dj_enabled: false,
-            dj_style: "bass_swap".to_string(),
-            dj_transition_secs: 10.0,
+            dj_style: "auto".to_string(),
+            dj_set_mode: "party".to_string(),
+            dj_transition_secs: 8.0,
             dj_beatmatch: true,
             eq: EqSettings::flat(),
             max_cache_mb: 1024,
@@ -311,6 +373,10 @@ pub fn cache_dir() -> PathBuf {
 
 pub fn settings_path() -> PathBuf {
     config_dir().join("settings.json")
+}
+
+pub fn session_path() -> PathBuf {
+    config_dir().join("session.json")
 }
 
 impl AppSettings {

@@ -14,10 +14,10 @@ use ym_api::{
     YnisonSnapshot,
 };
 use ym_audio::{
-    analyze_track_media, plan_dj_mix_order, AudioCommand, AudioEngine, DjConfig, DjTransitionStyle,
-    EqSettings, PlayTrackRequest, TrackDjAnalysis, TrackMediaInput,
+    analyze_track_media, plan_dj_mix_order, AudioCommand, AudioEngine, DjConfig, DjSetMode,
+    DjTransitionStyle, EqSettings, PlayTrackRequest, TrackDjAnalysis, TrackMediaInput,
 };
-use ym_cache::{AppSettings, CacheStore, RepeatMode};
+use ym_cache::{AppSettings, CacheStore, PlaybackSession, RepeatMode};
 use ym_os_media::{
     DiscordPresence, DiscordRpcClient, MediaEvent, MediaStateSnapshot, OsMediaController,
     PlaybackStatus,
@@ -65,10 +65,12 @@ pub struct PlayerUiState {
     pub ai_injected_ids: HashSet<String>,
     pub dj_enabled: bool,
     pub dj_style: DjTransitionStyle,
+    pub dj_set_mode: DjSetMode,
     pub dj_transition_secs: f32,
     pub dj_beatmatch: bool,
     pub dj_mixing: bool,
     pub dj_mix_progress: f32,
+    pub dj_active_fx: String,
     pub dj_sorting: bool,
     pub dj_analyses: HashMap<String, TrackDjAnalysis>,
     pub repeat: RepeatMode,
@@ -114,6 +116,7 @@ pub struct PlayerCore {
     liked_revision: Arc<RwLock<i64>>,
     cover_map: Arc<RwLock<HashMap<String, PathBuf>>>,
     dj_inflight: Arc<RwLock<HashSet<String>>>,
+    last_saved_session_pos: Arc<RwLock<(Option<String>, f64)>>,
 }
 
 impl PlayerCore {
@@ -128,10 +131,12 @@ impl PlayerCore {
         audio.send(AudioCommand::SetEq(settings.eq.clone()));
         audio.send(AudioCommand::SetNormalization(settings.normalization));
         let dj_style = DjTransitionStyle::from_str_id(&settings.dj_style);
+        let dj_set_mode = DjSetMode::from_str_id(&settings.dj_set_mode);
         let dj_cfg = DjConfig {
             enabled: settings.dj_enabled,
             style: dj_style,
-            transition_secs: settings.dj_transition_secs.clamp(4.0, 18.0),
+            set_mode: dj_set_mode,
+            transition_secs: settings.dj_transition_secs.clamp(4.0, 16.0),
             beatmatch: settings.dj_beatmatch,
         };
         audio.send(AudioCommand::SetCrossfadeSecs(settings.crossfade_secs));
@@ -154,14 +159,70 @@ impl PlayerCore {
             .map(|(t, e)| (t, e.size_bytes))
             .collect();
 
+        let restored_session = PlaybackSession::load();
+        let (
+            init_track,
+            init_queue,
+            init_idx,
+            init_pos,
+            init_dur,
+            init_wave_active,
+            init_wave_title,
+            init_wave_seeds,
+            init_ai_ids,
+        ) = if let Some(s) = restored_session {
+            let idx = s.queue_index.min(s.queue.len().saturating_sub(1));
+            let tr = s.queue.get(idx).cloned();
+            let dur = tr.as_ref().map(|t| t.duration_secs()).unwrap_or(0.0);
+            let pos = if dur > 1.0 {
+                s.position_secs.clamp(0.0, (dur - 1.0).max(0.0))
+            } else {
+                s.position_secs.max(0.0)
+            };
+            let ai_set: HashSet<String> = s.ai_injected_ids.into_iter().collect();
+            (
+                tr,
+                s.queue,
+                idx,
+                pos,
+                dur,
+                s.wave_active,
+                s.wave_title,
+                s.wave_seeds,
+                ai_set,
+            )
+        } else {
+            (
+                None,
+                Vec::new(),
+                0,
+                0.0,
+                0.0,
+                false,
+                String::new(),
+                Vec::new(),
+                HashSet::new(),
+            )
+        };
+
         let ui_state = PlayerUiState {
+            current_track: init_track,
+            queue: init_queue,
+            queue_index: init_idx,
+            position_secs: init_pos,
+            duration_secs: init_dur,
+            wave_active: init_wave_active,
+            wave_title: init_wave_title,
+            wave_seeds: init_wave_seeds,
+            ai_injected_ids: init_ai_ids,
             volume: settings.volume,
             muted: settings.muted,
             shuffle: settings.shuffle,
             smart_shuffle: settings.smart_shuffle,
             dj_enabled: settings.dj_enabled,
             dj_style,
-            dj_transition_secs: settings.dj_transition_secs.clamp(4.0, 18.0),
+            dj_set_mode,
+            dj_transition_secs: settings.dj_transition_secs.clamp(4.0, 16.0),
             dj_beatmatch: settings.dj_beatmatch,
             repeat: settings.repeat,
             liked_ids: cached_liked_ids,
@@ -190,6 +251,7 @@ impl PlayerCore {
             liked_revision: Arc::new(RwLock::new(likes_rev)),
             cover_map: Arc::new(RwLock::new(HashMap::new())),
             dj_inflight: Arc::new(RwLock::new(HashSet::new())),
+            last_saved_session_pos: Arc::new(RwLock::new((None, -100.0))),
         });
 
         // Background task 1: Handle incoming MPRIS / tray events
@@ -221,7 +283,66 @@ impl PlayerCore {
 
     /// Lock-free / sub-10ms audio-clock position in seconds for 60 FPS seekbar & karaoke rendering.
     pub fn live_position_secs(&self) -> f64 {
-        self.audio.snapshot().position_secs
+        let snap = self.audio.snapshot();
+        if snap.track_id.is_some() {
+            snap.position_secs
+        } else {
+            self.state.read().position_secs
+        }
+    }
+
+    /// Persist the current playback session (track, exact timestamp, queue, active wave) atomically.
+    pub fn save_session_now(&self) {
+        let live_pos = self.live_position_secs();
+        let (session, track_id) = {
+            let st = self.state.read();
+            if st.queue.is_empty() {
+                return;
+            }
+            let tid = st.current_track.as_ref().map(|t| t.id.clone());
+            let s = PlaybackSession {
+                queue: st.queue.clone(),
+                queue_index: st.queue_index,
+                position_secs: live_pos,
+                wave_active: st.wave_active,
+                wave_title: st.wave_title.clone(),
+                wave_seeds: st.wave_seeds.clone(),
+                ai_injected_ids: st.ai_injected_ids.iter().cloned().collect(),
+            };
+            (s, tid)
+        };
+        if session.save().is_ok() {
+            *self.last_saved_session_pos.write() = (track_id, live_pos);
+        }
+    }
+
+    async fn restore_playback_after_auth(self: &Arc<Self>) {
+        // Only restore if audio engine hasn't already started playing something else
+        if self.audio.snapshot().track_id.is_some() {
+            return;
+        }
+        let (track, pos) = {
+            let st = self.state.read();
+            let Some(tr) = st.current_track.clone() else {
+                return;
+            };
+            (tr, st.position_secs)
+        };
+        if let Some(cover_url) = track.cover_url(600) {
+            self.request_cover(cover_url);
+        }
+        if let Ok((mut req, badge)) = self.resolve_track_request(&track, false).await {
+            // Double-check user didn't start a different track while we were resolving
+            if self.audio.snapshot().track_id.is_some() {
+                return;
+            }
+            req.start_position_secs = pos;
+            self.state.write().quality_badge = badge;
+            self.spawn_dj_analyze(&req);
+            self.audio.send(AudioCommand::LoadTrack(req));
+            self.maybe_preload_next().await;
+            self.push_mpris_now().await;
+        }
     }
 
     pub fn client(&self) -> Option<YmClient> {
@@ -265,6 +386,10 @@ impl PlayerCore {
             if me3.state.read().settings.ynison_enabled {
                 me3.refresh_ynison().await;
             }
+        });
+        let me4 = self.clone();
+        tokio::spawn(async move {
+            me4.restore_playback_after_auth().await;
         });
 
         Ok(status)
@@ -608,6 +733,7 @@ impl PlayerCore {
                     r128_lufs: track.r128.as_ref().map(|r| r.i),
                     r128_peak: track.r128.as_ref().map(|r| r.tp),
                     start_playing,
+                    start_position_secs: 0.0,
                     dj_analysis: cached_dj,
                 },
                 badge,
@@ -641,6 +767,7 @@ impl PlayerCore {
                 r128_lufs: track.r128.as_ref().map(|r| r.i),
                 r128_peak: track.r128.as_ref().map(|r| r.tp),
                 start_playing,
+                start_position_secs: 0.0,
                 dj_analysis: cached_dj,
             },
             badge,
@@ -722,6 +849,7 @@ impl PlayerCore {
                 self.state.write().quality_badge = badge;
                 self.spawn_dj_analyze(&req);
                 self.audio.send(AudioCommand::LoadTrack(req));
+                self.save_session_now();
                 self.send_rotor_feedback("trackStarted", &track.id, None);
                 self.push_mpris_now().await;
                 self.maybe_refill_rotor().await;
@@ -862,7 +990,27 @@ impl PlayerCore {
         });
     }
 
-    pub fn play(&self) {
+    pub fn play(self: &Arc<Self>) {
+        if self.audio.snapshot().track_id.is_none() && self.state.read().current_track.is_some() {
+            // Restored session hasn't loaded into the audio engine yet — load & play from saved timestamp!
+            let me = self.clone();
+            tokio::spawn(async move {
+                let (track, pos) = {
+                    let st = me.state.read();
+                    (st.current_track.clone(), st.position_secs)
+                };
+                if let Some(tr) = track {
+                    if let Ok((mut req, badge)) = me.resolve_track_request(&tr, true).await {
+                        req.start_position_secs = pos;
+                        me.state.write().quality_badge = badge;
+                        me.spawn_dj_analyze(&req);
+                        me.audio.send(AudioCommand::LoadTrack(req));
+                        me.maybe_preload_next().await;
+                    }
+                }
+            });
+            return;
+        }
         self.audio.send(AudioCommand::SetPlaying(true));
         self.state.write().is_playing = true;
     }
@@ -870,9 +1018,10 @@ impl PlayerCore {
     pub fn pause(&self) {
         self.audio.send(AudioCommand::SetPlaying(false));
         self.state.write().is_playing = false;
+        self.save_session_now();
     }
 
-    pub fn toggle_play_pause(&self) {
+    pub fn toggle_play_pause(self: &Arc<Self>) {
         let playing = self.state.read().is_playing;
         if playing {
             self.pause();
@@ -897,6 +1046,7 @@ impl PlayerCore {
         };
         self.audio.send(AudioCommand::SeekSecs(clamped));
         self.state.write().position_secs = clamped;
+        self.save_session_now();
         self.os_media
             .emit_seeked((clamped * 1_000_000.0) as i64)
             .await;
@@ -1225,18 +1375,20 @@ impl PlayerCore {
         self.inject_smart_shuffle_tracks(seed_hint).await;
     }
 
-    /// Configure the real-time stratum-dsp AI DJ automix engine.
+    /// Configure the real-time stratum-dsp Club AI DJ automix engine.
     pub async fn set_dj_config(
         self: &Arc<Self>,
         enabled: bool,
         style: DjTransitionStyle,
+        set_mode: DjSetMode,
         transition_secs: f32,
         beatmatch: bool,
     ) {
-        let secs = transition_secs.clamp(4.0, 18.0);
+        let secs = transition_secs.clamp(4.0, 16.0);
         let cfg = DjConfig {
             enabled,
             style,
+            set_mode,
             transition_secs: secs,
             beatmatch,
         };
@@ -1244,10 +1396,12 @@ impl PlayerCore {
             let mut st = self.state.write();
             st.dj_enabled = enabled;
             st.dj_style = style;
+            st.dj_set_mode = set_mode;
             st.dj_transition_secs = secs;
             st.dj_beatmatch = beatmatch;
             st.settings.dj_enabled = enabled;
             st.settings.dj_style = style.as_str_id().to_string();
+            st.settings.dj_set_mode = set_mode.as_str_id().to_string();
             st.settings.dj_transition_secs = secs;
             st.settings.dj_beatmatch = beatmatch;
             let _ = st.settings.save();
@@ -1267,6 +1421,36 @@ impl PlayerCore {
             *self.preloaded_track_id.write() = None;
             self.maybe_preload_next().await;
         }
+    }
+
+    /// Fire a Club DJ transition IMMEDIATELY into the next track (Pioneer CDJ "Drop Now" button!).
+    pub async fn trigger_dj_mix_now(self: &Arc<Self>) {
+        let next_track = {
+            let st = self.state.read();
+            if st.queue_index + 1 < st.queue.len() {
+                st.queue.get(st.queue_index + 1).cloned()
+            } else if !st.queue.is_empty() && st.repeat == RepeatMode::Playlist {
+                st.queue.first().cloned()
+            } else {
+                None
+            }
+        };
+        let Some(next) = next_track else {
+            self.emit(CoreNotification::Toast("Нет следующего трека для сведения".into()));
+            return;
+        };
+
+        // Ensure Deck B is loaded before firing the FX!
+        if self.preloaded_track_id.read().as_deref() != Some(next.id.as_str()) {
+            *self.preloaded_track_id.write() = Some(next.id.clone());
+            if let Ok((req, _)) = self.resolve_track_request(&next, true).await {
+                self.spawn_dj_analyze(&req);
+                self.audio.send(AudioCommand::PreloadNext(req));
+                // Give decoder thread a tiny beat to open Deck B before triggering
+                tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+            }
+        }
+        self.audio.send(AudioCommand::TriggerDjMixNow);
     }
 
     /// Analyze upcoming tracks with `stratum-dsp` (BPM + Camelot key) and reorder the queue into
@@ -1369,7 +1553,9 @@ impl PlayerCore {
             let st = self.state.read();
             (st.dj_style, st.dj_transition_secs, st.dj_beatmatch)
         };
-        self.set_dj_config(true, style, secs, beatmatch).await;
+        // Always launch DJ-микс in Party (mid-track club transitions) mode!
+        self.set_dj_config(true, style, DjSetMode::Party, secs, beatmatch)
+            .await;
         self.play_queue(tracks, start_index, false).await;
         let me = self.clone();
         tokio::spawn(async move {
@@ -1721,7 +1907,9 @@ impl PlayerCore {
 
         {
             let mut st = self.state.write();
-            st.position_secs = snap.position_secs;
+            if snap.track_id.is_some() {
+                st.position_secs = snap.position_secs;
+            }
             if snap.duration_secs > 0.0 {
                 st.duration_secs = snap.duration_secs;
             }
@@ -1729,6 +1917,9 @@ impl PlayerCore {
             st.is_buffering = snap.is_buffering;
             st.dj_mixing = snap.dj_mixing;
             st.dj_mix_progress = snap.dj_mix_progress;
+            if st.dj_active_fx != snap.dj_active_fx {
+                st.dj_active_fx = snap.dj_active_fx;
+            }
             if let Some(err) = snap.last_error {
                 st.last_error = Some(err);
             }
@@ -1752,7 +1943,7 @@ impl PlayerCore {
                     if tr.id == next_id {
                         st.current_track = Some(tr.clone());
                         st.duration_secs = tr.duration_secs();
-                        st.position_secs = 0.0;
+                        st.position_secs = snap.position_secs;
                     }
                 }
                 t
@@ -1765,6 +1956,7 @@ impl PlayerCore {
                 self.send_rotor_feedback("trackStarted", &tr.id, None);
             }
             *self.preloaded_track_id.write() = None;
+            self.save_session_now();
             self.maybe_refill_rotor().await;
             self.maybe_preload_next().await;
             self.push_mpris_now().await;
@@ -1777,8 +1969,20 @@ impl PlayerCore {
             } else {
                 self.next_track().await;
             }
-        } else if sync_mpris {
-            self.push_mpris_now().await;
+        } else {
+            // Periodically checkpoint playback timestamp every ~4 seconds while playing
+            if snap.is_playing && snap.track_id.is_some() {
+                let should_save = {
+                    let (ref prev_id, prev_pos) = *self.last_saved_session_pos.read();
+                    prev_id != &snap.track_id || (snap.position_secs - prev_pos).abs() >= 4.0
+                };
+                if should_save {
+                    self.save_session_now();
+                }
+            }
+            if sync_mpris {
+                self.push_mpris_now().await;
+            }
         }
     }
 

@@ -1,5 +1,6 @@
 use crate::dj::{
-    compute_beatmatch_ratio, DjConfig, DjTransitionProcessor, DjTransitionStyle, TrackDjAnalysis,
+    compute_beatmatch_ratio, pick_auto_club_style, DjConfig, DjSetMode, DjTransitionProcessor,
+    DjTransitionStyle, TrackDjAnalysis,
 };
 use crate::dsp::{r128_gain, EqSettings, OUTPUT_SAMPLE_RATE};
 use crate::sink::{start_audio_sink, AudioSinkHandle, OutputShared};
@@ -33,6 +34,7 @@ pub struct PlayTrackRequest {
     pub r128_lufs: Option<f32>,
     pub r128_peak: Option<f32>,
     pub start_playing: bool,
+    pub start_position_secs: f64,
     pub dj_analysis: Option<TrackDjAnalysis>,
 }
 
@@ -45,6 +47,7 @@ pub enum AudioCommand {
         analysis: TrackDjAnalysis,
     },
     SetDjConfig(DjConfig),
+    TriggerDjMixNow,
     SetPlaying(bool),
     SeekSecs(f64),
     Stop,
@@ -68,6 +71,7 @@ pub struct AudioTelemetry {
     pub last_error: Option<String>,
     pub dj_mixing: bool,
     pub dj_mix_progress: f32,
+    pub dj_active_fx: String,
     pub current_bpm: Option<f32>,
     pub current_camelot: Option<String>,
     pub next_bpm: Option<f32>,
@@ -362,6 +366,8 @@ fn decoder_loop(
     let mut crossfade_secs = 0.0f32;
     let mut dj_cfg = DjConfig::default();
     let mut dj_proc: Option<DjTransitionProcessor> = None;
+    let mut manual_mix_now = false;
+    let mut mix_counter = 0u64;
     let mut mix_out_buf: Vec<f32> = Vec::with_capacity(8192);
     let mut flush_ring = false;
 
@@ -386,6 +392,7 @@ fn decoder_loop(
                 Ok(AudioCommand::LoadTrack(req)) => {
                     shared.playing.store(false, Ordering::Release);
                     dj_proc = None;
+                    manual_mix_now = false;
                     {
                         let mut t = telemetry.lock();
                         t.track_id = Some(req.track_id.clone());
@@ -394,6 +401,7 @@ fn decoder_loop(
                         t.last_error = None;
                         t.dj_mixing = false;
                         t.dj_mix_progress = 0.0;
+                        t.dj_active_fx.clear();
                         t.current_bpm = req.dj_analysis.as_ref().map(|a| a.bpm).filter(|&b| b > 0.0);
                         t.current_camelot = req
                             .dj_analysis
@@ -418,10 +426,16 @@ fn decoder_loop(
                     };
 
                     match opened {
-                        Ok(dec) => {
+                        Ok(mut dec) => {
+                            let mut init_frame = 0u64;
+                            if req.start_position_secs > 0.25 {
+                                if let Ok(fpos) = dec.seek(req.start_position_secs) {
+                                    init_frame = fpos;
+                                }
+                            }
                             apply_track_norm(&shared, &dec.req, norm_enabled);
                             shared.flush_requested.store(true, Ordering::Release);
-                            base_pos_frames.store(0, Ordering::Relaxed);
+                            base_pos_frames.store(init_frame, Ordering::Relaxed);
                             shared.played_frames.store(0, Ordering::Relaxed);
                             let cur_bpm = dec
                                 .req
@@ -512,12 +526,19 @@ fn decoder_loop(
                     dj_cfg = cfg;
                     if !dj_cfg.enabled && dj_proc.is_some() {
                         dj_proc = None;
+                        manual_mix_now = false;
                         if let Some(ref dec) = active {
                             apply_track_norm(&shared, &dec.req, norm_enabled);
                         }
                         let mut t = telemetry.lock();
                         t.dj_mixing = false;
                         t.dj_mix_progress = 0.0;
+                        t.dj_active_fx.clear();
+                    }
+                }
+                Ok(AudioCommand::TriggerDjMixNow) => {
+                    if active.is_some() && preloaded.is_some() && dj_proc.is_none() {
+                        manual_mix_now = true;
                     }
                 }
                 Ok(AudioCommand::SeekSecs(secs)) => {
@@ -582,85 +603,119 @@ fn decoder_loop(
             continue;
         };
 
-        // Check if we should engage Dual-Deck AI DJ / Crossfade transition!
-        if dj_proc.is_none() && (dj_cfg.enabled || crossfade_secs > 0.5) {
+        // Check if we should engage Dual-Deck Club AI DJ / Crossfade transition!
+        if dj_proc.is_none() && (dj_cfg.enabled || crossfade_secs > 0.5 || manual_mix_now) {
             if let Some(ref mut next_dec) = preloaded {
                 let dur_a = dec.req.duration_ms as f64 / 1000.0;
-                let style = if dj_cfg.enabled {
-                    dj_cfg.style
-                } else {
-                    DjTransitionStyle::SmoothPower
-                };
-                let t_secs = if dj_cfg.enabled {
-                    if style == DjTransitionStyle::QuickCut {
-                        dj_cfg.transition_secs.min(4.0).max(2.5)
-                    } else {
-                        dj_cfg.transition_secs.clamp(4.0, 18.0)
-                    }
+                let use_dj = dj_cfg.enabled || manual_mix_now;
+                let t_secs = if use_dj {
+                    dj_cfg.transition_secs.clamp(4.0, 16.0)
                 } else {
                     crossfade_secs
                 };
 
-                if dur_a > (t_secs as f64 + 6.0) {
+                let should_trigger = if manual_mix_now {
+                    true
+                } else if dur_a > (t_secs as f64 + 6.0) {
                     let trigger_secs = if dj_cfg.enabled {
-                        if let Some(ref a) = dec.req.dj_analysis {
-                            a.outro_cue_secs
-                                .clamp((dur_a - t_secs as f64 - 6.0).max(8.0), dur_a - 3.5)
-                        } else {
-                            (dur_a - t_secs as f64).max(dur_a * 0.5)
+                        match dj_cfg.set_mode {
+                            DjSetMode::Party => {
+                                // Club / Party set: fire transition RIGHT IN THE MIDDLE of the track (~45–68s)!
+                                if let Some(ref a) = dec.req.dj_analysis {
+                                    a.mid_exit_secs.clamp(28.0, (dur_a - 8.0).max(28.0))
+                                } else {
+                                    (dur_a * 0.45).clamp(36.0, 62.0).min((dur_a - 8.0).max(20.0))
+                                }
+                            }
+                            DjSetMode::FullTrack => {
+                                if let Some(ref a) = dec.req.dj_analysis {
+                                    a.outro_cue_secs
+                                        .clamp((dur_a - t_secs as f64 - 6.0).max(8.0), dur_a - 3.5)
+                                } else {
+                                    (dur_a - t_secs as f64).max(dur_a * 0.5)
+                                }
+                            }
                         }
                     } else {
                         (dur_a - t_secs as f64).max(dur_a * 0.5)
                     };
+                    dec.decoded_secs() >= trigger_secs
+                } else {
+                    false
+                };
 
-                    if dec.decoded_secs() >= trigger_secs {
-                        // Seek incoming Deck B to its smart intro cue point (skips dead silence!)
-                        if dj_cfg.enabled {
-                            if let Some(ref b) = next_dec.req.dj_analysis {
-                                if b.intro_cue_secs > 0.35 && b.intro_cue_secs < 10.0 {
-                                    let _ = next_dec.seek(b.intro_cue_secs);
-                                }
+                if should_trigger {
+                    manual_mix_now = false;
+                    let eff_style = if !use_dj {
+                        DjTransitionStyle::FilterSweep
+                    } else if dj_cfg.style == DjTransitionStyle::Auto {
+                        pick_auto_club_style(
+                            dec.req.dj_analysis.as_ref(),
+                            next_dec.req.dj_analysis.as_ref(),
+                            mix_counter,
+                        )
+                    } else {
+                        dj_cfg.style
+                    };
+                    mix_counter = mix_counter.wrapping_add(1);
+
+                    let bpm_a = dec.req.dj_analysis.as_ref().map(|a| a.bpm).unwrap_or(126.0);
+                    let bpm_b = next_dec.req.dj_analysis.as_ref().map(|a| a.bpm).unwrap_or(126.0);
+                    let ratio = if use_dj && dj_cfg.beatmatch {
+                        compute_beatmatch_ratio(bpm_a, bpm_b)
+                    } else {
+                        1.0
+                    };
+
+                    let gain_a = if norm_enabled {
+                        if let (Some(lufs), Some(peak)) = (dec.req.r128_lufs, dec.req.r128_peak) {
+                            r128_gain(lufs, peak)
+                        } else {
+                            1.0
+                        }
+                    } else {
+                        1.0
+                    };
+                    let gain_b = if norm_enabled {
+                        if let (Some(lufs), Some(peak)) =
+                            (next_dec.req.r128_lufs, next_dec.req.r128_peak)
+                        {
+                            r128_gain(lufs, peak)
+                        } else {
+                            1.0
+                        }
+                    } else {
+                        1.0
+                    };
+
+                    let proc = DjTransitionProcessor::new(
+                        eff_style, t_secs, bpm_a, ratio, gain_a, gain_b,
+                    );
+
+                    // Cue Deck B straight to its DROP in Party/RollDrop/EchoDrop mode, or intro cue otherwise!
+                    if use_dj {
+                        if let Some(ref b) = next_dec.req.dj_analysis {
+                            let target_cue = if proc.wants_drop_entry()
+                                || dj_cfg.set_mode == DjSetMode::Party
+                            {
+                                b.drop_cue_secs
+                            } else {
+                                b.intro_cue_secs
+                            };
+                            let dur_b = next_dec.req.duration_ms as f64 / 1000.0;
+                            if target_cue > 0.35 && target_cue < (dur_b * 0.42).min(40.0) {
+                                let _ = next_dec.seek(target_cue);
                             }
                         }
-
-                        let bpm_a = dec.req.dj_analysis.as_ref().map(|a| a.bpm).unwrap_or(0.0);
-                        let bpm_b = next_dec.req.dj_analysis.as_ref().map(|a| a.bpm).unwrap_or(0.0);
-                        let ratio = if dj_cfg.enabled && dj_cfg.beatmatch {
-                            compute_beatmatch_ratio(bpm_a, bpm_b)
-                        } else {
-                            1.0
-                        };
-
-                        let gain_a = if norm_enabled {
-                            if let (Some(lufs), Some(peak)) = (dec.req.r128_lufs, dec.req.r128_peak) {
-                                r128_gain(lufs, peak)
-                            } else {
-                                1.0
-                            }
-                        } else {
-                            1.0
-                        };
-                        let gain_b = if norm_enabled {
-                            if let (Some(lufs), Some(peak)) =
-                                (next_dec.req.r128_lufs, next_dec.req.r128_peak)
-                            {
-                                r128_gain(lufs, peak)
-                            } else {
-                                1.0
-                            }
-                        } else {
-                            1.0
-                        };
-
-                        // Hand per-deck loudness normalization to DjTransitionProcessor during blend
-                        shared.dsp.lock().set_norm_gain(1.0);
-                        dj_proc = Some(DjTransitionProcessor::new(
-                            style, t_secs, ratio, gain_a, gain_b,
-                        ));
-                        let mut t = telemetry.lock();
-                        t.dj_mixing = true;
-                        t.dj_mix_progress = 0.0;
                     }
+
+                    let fx_name = proc.fx_label.to_string();
+                    shared.dsp.lock().set_norm_gain(1.0);
+                    dj_proc = Some(proc);
+                    let mut t = telemetry.lock();
+                    t.dj_mixing = true;
+                    t.dj_mix_progress = 0.0;
+                    t.dj_active_fx = fx_name;
                 }
             }
         }
@@ -773,6 +828,7 @@ fn decoder_loop(
                     t.finished_counter = t.finished_counter.wrapping_add(1);
                     t.dj_mixing = false;
                     t.dj_mix_progress = 0.0;
+                    t.dj_active_fx.clear();
                     t.current_bpm = cur_bpm;
                     t.current_camelot = cur_cam;
                     t.next_bpm = None;

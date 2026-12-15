@@ -52,8 +52,11 @@ fn main() -> anyhow::Result<()> {
         rt.block_on(PlayerCore::start(bus_suffix.as_deref(), enable_tray))?;
     let notify_cell = std::sync::Mutex::new(Some(notify_rx));
 
+    let core_exit = core.clone();
     application().run(move |cx: &mut App| {
-        cx.on_window_closed(|cx, _window_id| {
+        let core_close = core.clone();
+        cx.on_window_closed(move |cx, _window_id| {
+            core_close.save_session_now();
             if cx.windows().is_empty() {
                 cx.quit();
             }
@@ -91,5 +94,6 @@ fn main() -> anyhow::Result<()> {
         cx.activate(true);
     });
 
+    core_exit.save_session_now();
     Ok(())
 }
