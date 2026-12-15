@@ -25,9 +25,6 @@ ndarray = "0.15"
 [target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
 stem-splitter-core = { version = "1.2", default-features = false, features = ["coreml", "xnnpack"] }
 
-[target.'cfg(target_os = "windows")'.dependencies]
-stem-splitter-core = { version = "1.2", default-features = false, features = ["directml", "xnnpack"] }
-
 [target.'cfg(target_os = "linux")'.dependencies]
 pipewire = "0.9"
 libspa = "0.9"

@@ -10,6 +10,10 @@ on:
         description: "Release tag (e.g. v0.3.0)"
         required: true
         default: "v0.3.0"
+      platform:
+        description: "Platform to build (all, linux, windows, macos)"
+        required: false
+        default: "all"
 
 permissions:
   contents: write
@@ -28,6 +32,7 @@ jobs:
 
   linux-x64:
     needs: create-release
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.platform == 'all' || inputs.platform == 'linux' }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -52,6 +57,7 @@ jobs:
 
   windows-x64:
     needs: create-release
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.platform == 'all' || inputs.platform == 'windows' }}
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -59,7 +65,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Build release (Windows x64 MSVC)
         shell: pwsh
-        run: cargo build --release -p ym-app
+        run: |
+          New-Item -ItemType Directory -Force -Path "target/release/build/examples","target/release/build/deps" | Out-Null
+          cargo build --release -p ym-app
       - name: Package Windows Portable zip
         shell: pwsh
         run: |
@@ -78,6 +86,7 @@ jobs:
 
   macos-universal:
     needs: create-release
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.platform == 'all' || inputs.platform == 'macos' }}
     runs-on: macos-15
     env:
       MACOSX_DEPLOYMENT_TARGET: "12.0"
