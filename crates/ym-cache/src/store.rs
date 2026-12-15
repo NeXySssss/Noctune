@@ -327,9 +327,18 @@ impl CacheStore {
     pub async fn ensure_cover_cached(&self, url: &str) -> Result<PathBuf> {
         let path = self.cover_cache_path(url);
         if path.exists() {
-            return Ok(path);
+            if let Ok(head) = std::fs::read(&path) {
+                if is_valid_image_bytes(&head) {
+                    return Ok(path);
+                }
+            }
+            let _ = std::fs::remove_file(&path);
         }
-        let bytes = self.http.get(url).send().await?.bytes().await?;
+        let resp = self.http.get(url).send().await?.error_for_status()?;
+        let bytes = resp.bytes().await?;
+        if !is_valid_image_bytes(&bytes) {
+            anyhow::bail!("cover response is not a valid image ({} bytes)", bytes.len());
+        }
         let tmp = path.with_extension("tmp");
         tokio::fs::write(&tmp, &bytes).await?;
         tokio::fs::rename(&tmp, &path).await?;
@@ -350,6 +359,16 @@ impl CacheStore {
         }
         Ok(())
     }
+}
+
+fn is_valid_image_bytes(b: &[u8]) -> bool {
+    if b.len() < 16 {
+        return false;
+    }
+    (b[0] == 0xFF && b[1] == 0xD8 && b[2] == 0xFF)
+        || (b[0] == 0x89 && b[1] == 0x50 && b[2] == 0x4E && b[3] == 0x47)
+        || (&b[0..4] == b"RIFF" && &b[8..12] == b"WEBP")
+        || (&b[0..4] == b"GIF8")
 }
 
 fn dir_size(path: &PathBuf) -> u64 {

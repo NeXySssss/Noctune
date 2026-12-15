@@ -121,15 +121,36 @@ pub fn ensure_core_started(storage_root: Option<PathBuf>) {
                     }
                 });
 
-                // Auto-login from saved token if available (instant Android Auto & phone boot!)
+                // Auto-login from saved token if available (retry transient cold-boot DNS/WiFi delays)
                 if let Some(token) = auto_discover_token() {
-                    if let Err(err) = core.login_with_token(token).await {
-                        tracing::warn!("Mobile auto-login failed: {err:#}");
+                    let mut last_err = None;
+                    for attempt in 0..4 {
+                        match core.login_with_token(token.clone()).await {
+                            Ok(_) => {
+                                last_err = None;
+                                core.load_landing().await;
+                                break;
+                            }
+                            Err(err) => {
+                                let msg = format!("{err:#}");
+                                tracing::warn!(
+                                    "Mobile auto-login attempt {} failed: {msg}",
+                                    attempt + 1
+                                );
+                                // Do not retry explicit 401/403 auth rejections
+                                if msg.contains("401") || msg.contains("403") {
+                                    last_err = Some(msg);
+                                    break;
+                                }
+                                last_err = Some(msg);
+                                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                            }
+                        }
+                    }
+                    if let Some(err) = last_err {
                         core.emit(CoreNotification::AuthRequired(Some(format!(
                             "Не удалось войти автоматически: {err}"
                         ))));
-                    } else {
-                        core.load_landing().await;
                     }
                 } else {
                     core.emit(CoreNotification::AuthRequired(None));
