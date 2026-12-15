@@ -11,6 +11,8 @@ OUT_APK="${2:-$ROOT_DIR/dist/ym-native-android.apk}"
 mkdir -p "$(dirname "$OUT_APK")"
 
 echo "==> [1/4] Building Makepad Rust APK for $ABI (no Gradle, no JVM UI)..."
+# cargo-makepad injects `-Z allow-features=` with `rustup run stable`, expecting RUSTC_BOOTSTRAP=1
+export RUSTC_BOOTSTRAP=1
 cargo makepad android \
   --abi="$ABI" \
   --package-name="ru.nexys.ymrust" \
