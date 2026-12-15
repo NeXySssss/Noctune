@@ -18,8 +18,8 @@ pub use engine::{
     AudioCommand, AudioEngine, AudioTelemetry, PlayTrackRequest, PreRenderedTransition,
 };
 pub use neural_dj::{
-    ensure_neural_model_ready, is_neural_model_ready, read_transition_file,
-    render_neural_transition, run_neural_worker_cli, trim_process_heap, write_transition_file,
-    NeuralTransitionInput, NeuralWorkerJob,
+    ensure_neural_model_ready, find_sample_accurate_splice_lag, is_neural_model_ready,
+    read_transition_file, render_neural_transition, run_neural_worker_cli, trim_process_heap,
+    write_transition_file, NeuralTransitionInput, NeuralWorkerJob,
 };
 pub use source::TrackMediaInput;

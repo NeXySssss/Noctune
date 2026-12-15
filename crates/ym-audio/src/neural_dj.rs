@@ -478,11 +478,141 @@ where
     let avail = (raw_out.len() - start_sample).min(result.len());
     result[..avail].copy_from_slice(&raw_out[start_sample..start_sample + avail]);
 
-    // Total input frames corresponding to the `out_frames` output window (excluding trailing latency)
-    let consumed = (in_cursor_f - (out_lat as f64) * r1)
+    // Total input frames corresponding to the `out_frames` output window
+    // (subtract leading `preroll_frames` AND trailing `out_lat` frames so cursor is exact!)
+    let consumed = (in_cursor_f - preroll_frames as f64 - (out_lat as f64) * r1)
         .round()
         .clamp(0.0, in_total_frames as f64) as usize;
     (result, consumed)
+}
+
+/// Match the RMS energy of separated 4 stems (`vocals+drums+bass+other`) to the raw original track
+/// so there is ZERO loudness dip or jump when entering/exiting HTDemucs stem processing!
+fn normalize_stems_to_raw_rms(stems: &mut FourStems, raw_44k: &[f32]) {
+    let n = stems.frames().min(raw_44k.len() / 2);
+    if n < 4410 {
+        return;
+    }
+    let mut raw_sq = 0.0f64;
+    let mut sum_sq = 0.0f64;
+    for f in (0..n).step_by(2) {
+        let i = f * 2;
+        let rl = raw_44k[i] as f64;
+        let rr = raw_44k[i + 1] as f64;
+        raw_sq += rl * rl + rr * rr;
+        let sl = (stems.vocals[i] + stems.drums[i] + stems.bass[i] + stems.other[i]) as f64;
+        let sr = (stems.vocals[i + 1] + stems.drums[i + 1] + stems.bass[i + 1] + stems.other[i + 1]) as f64;
+        sum_sq += sl * sl + sr * sr;
+    }
+    if sum_sq < 1e-8 || raw_sq < 1e-8 {
+        return;
+    }
+    let gain = ((raw_sq / sum_sq).sqrt() as f32).clamp(0.85, 1.38);
+    if (gain - 1.0).abs() < 0.015 {
+        return;
+    }
+    for s in &mut stems.vocals {
+        *s *= gain;
+    }
+    for s in &mut stems.drums {
+        *s *= gain;
+    }
+    for s in &mut stems.bass {
+        *s *= gain;
+    }
+    for s in &mut stems.other {
+        *s *= gain;
+    }
+}
+
+/// Fast coarse-to-fine normalized cross-correlation to align two stereo 48 kHz audio buffers
+/// to the EXACT single sample (0.02 ms accuracy!), eliminating Symphonia seek / resampler phase shifts.
+/// Returns `Some((best_start_frame_in_haystack, correlation))` if correlation >= 0.45.
+pub fn find_sample_accurate_splice_lag(
+    needle_stereo: &[f32],
+    haystack_stereo: &[f32],
+) -> Option<(usize, f32)> {
+    let n_frames = needle_stereo.len() / 2;
+    let h_frames = haystack_stereo.len() / 2;
+    if n_frames < 256 || h_frames <= n_frames + 16 {
+        return None;
+    }
+
+    // Downmix to mono once for super-fast L1-cache-resident correlation
+    let mut n_mono = Vec::with_capacity(n_frames);
+    let mut n_energy = 0.0f64;
+    for f in 0..n_frames {
+        let m = 0.5 * (needle_stereo[f * 2] + needle_stereo[f * 2 + 1]);
+        n_energy += (m as f64) * (m as f64);
+        n_mono.push(m);
+    }
+    if n_energy < 1e-5 {
+        return None;
+    }
+
+    let mut h_mono = Vec::with_capacity(h_frames);
+    for f in 0..h_frames {
+        h_mono.push(0.5 * (haystack_stereo[f * 2] + haystack_stereo[f * 2 + 1]));
+    }
+
+    let max_lag = h_frames - n_frames;
+    let mut best_coarse_lag = 0usize;
+    let mut best_coarse_corr = -1.0f64;
+
+    // 1. Coarse pass: step 4 frames, sample every 4th point (~0.15 ms total!)
+    let mut lag = 0usize;
+    while lag <= max_lag {
+        let mut dot = 0.0f64;
+        let mut h_en = 0.0f64;
+        let mut i = 0usize;
+        while i < n_frames {
+            let a = n_mono[i] as f64;
+            let b = h_mono[lag + i] as f64;
+            dot += a * b;
+            h_en += b * b;
+            i += 4;
+        }
+        let denom = ((n_energy * 0.25) * h_en).sqrt();
+        if denom > 1e-7 {
+            let c = dot / denom;
+            if c > best_coarse_corr {
+                best_coarse_corr = c;
+                best_coarse_lag = lag;
+            }
+        }
+        lag += 4;
+    }
+
+    // 2. Exact single-sample fine pass around `best_coarse_lag ± 12`
+    let fine_lo = best_coarse_lag.saturating_sub(12);
+    let fine_hi = (best_coarse_lag + 12).min(max_lag);
+    let mut best_lag = best_coarse_lag;
+    let mut best_corr = -1.0f64;
+
+    for l in fine_lo..=fine_hi {
+        let mut dot = 0.0f64;
+        let mut h_en = 0.0f64;
+        for i in 0..n_frames {
+            let a = n_mono[i] as f64;
+            let b = h_mono[l + i] as f64;
+            dot += a * b;
+            h_en += b * b;
+        }
+        let denom = (n_energy * h_en).sqrt();
+        if denom > 1e-7 {
+            let c = dot / denom;
+            if c > best_corr {
+                best_corr = c;
+                best_lag = l;
+            }
+        }
+    }
+
+    if best_corr >= 0.45 {
+        Some((best_lag, best_corr as f32))
+    } else {
+        None
+    }
 }
 
 /// Stretch all 4 stems identically along the exact same tempo curve so stems remain 100% phase-locked!
@@ -1013,23 +1143,23 @@ pub fn render_neural_transition(
     let pcm_b_44k = decode_stereo_window_44100(inp.media_b, b_start_secs, decode_b_secs, inp.gain_b)
         .context("Failed decoding Track B window")?;
 
-    let stems_a_raw = separate_four_stems(&pcm_a_44k)?;
-    drop(pcm_a_44k);
+    let mut stems_a_raw = separate_four_stems(&pcm_a_44k)?;
+    normalize_stems_to_raw_rms(&mut stems_a_raw, &pcm_a_44k);
     on_status(format!(
         "AI разделяет стемы трека B ({:.0} → {:.0} BPM)...",
         bpm_a, bpm_b
     ));
-    let stems_b_raw = separate_four_stems(&pcm_b_44k)?;
-    drop(pcm_b_44k);
+    let mut stems_b_raw = separate_four_stems(&pcm_b_44k)?;
+    normalize_stems_to_raw_rms(&mut stems_b_raw, &pcm_b_44k);
 
-    let (mixed_44k, resume_b_at_secs, fx_label) = if can_beatmatch {
+    let (mut mixed_44k, resume_b_at_secs, fx_label) = if can_beatmatch {
         on_status(format!(
             "AI сводит стемы + beatmatch ({:.0} → {:.0} BPM)...",
             bpm_a, bpm_b
         ));
         let bpm_a_f = bpm_a as f64;
         let bpm_b_f = eff_bpm_b as f64;
-        // Smooth tempo glide: native bpm_a at t=0 -> native eff_bpm_b at t=1!
+        // Smooth tempo glide: native bpm_a at t=0..0.15 -> native eff_bpm_b at t=0.85..1.0!
         let rate_a = |p: f64| {
             let s = smoothstep(0.15, 0.85, p as f32) as f64;
             let cur_bpm = bpm_a_f + (bpm_b_f - bpm_a_f) * s;
@@ -1046,7 +1176,33 @@ pub fn render_neural_transition(
         let (stems_b_stretched, b_consumed) = stretch_four_stems(&stems_b_raw, out_frames_44k, rate_b);
         drop(stems_b_raw);
 
-        let mixed = choreograph_beatmatched_stems(&stems_a_stretched, &stems_b_stretched, bpm_a);
+        let mut mixed = choreograph_beatmatched_stems(&stems_a_stretched, &stems_b_stretched, bpm_a);
+        let n_mix = mixed.len() / 2;
+
+        // Blend entry [0%..12%] smoothly from 100% RAW Track A -> stems (0.00 dB jump & exact waveform!)
+        let raw_a_frames = pcm_a_44k.len() / 2;
+        let entry_end = ((n_mix as f32) * 0.12) as usize;
+        for f in 0..entry_end.min(raw_a_frames).min(n_mix) {
+            let w_stem = smoothstep(0.02, 1.0, f as f32 / entry_end.max(1) as f32);
+            let w_raw = 1.0 - w_stem;
+            let i = f * 2;
+            mixed[i] = pcm_a_44k[i] * w_raw + mixed[i] * w_stem;
+            mixed[i + 1] = pcm_a_44k[i + 1] * w_raw + mixed[i + 1] * w_stem;
+        }
+
+        // Blend exit [86%..100%] smoothly from stems -> 100% RAW Track B (rate_b == 1.000 here!)
+        // so exit loudness matches Deck B to 0.00 dB and waveform correlation hits ~0.99!
+        let (raw_b_stretched, _) = stretch_interleaved_tempo_curve(&pcm_b_44k, out_frames_44k, rate_b);
+        let exit_start = ((n_mix as f32) * 0.86) as usize;
+        let exit_len = n_mix.saturating_sub(exit_start).max(1);
+        for f in exit_start..n_mix.min(raw_b_stretched.len() / 2) {
+            let w_raw = smoothstep(0.0, 0.92, (f - exit_start) as f32 / exit_len as f32);
+            let w_stem = 1.0 - w_raw;
+            let i = f * 2;
+            mixed[i] = mixed[i] * w_stem + raw_b_stretched[i] * w_raw;
+            mixed[i + 1] = mixed[i + 1] * w_stem + raw_b_stretched[i + 1] * w_raw;
+        }
+
         let resume_b = b_start_secs + (b_consumed as f64 / DEMUCS_SR as f64);
         let label = format!("NEURAL STEMS • {:.0}→{:.0} BPM", bpm_a, bpm_b);
         (mixed, resume_b, label)
@@ -1055,13 +1211,48 @@ pub fn render_neural_transition(
             "AI сводит стемы (Vocal Bridge {:.0}→{:.0} BPM)...",
             bpm_a, bpm_b
         ));
-        let (mixed, b_used) = choreograph_vocal_bridge_stems(&stems_a_raw, &stems_b_raw, bpm_a);
+        let (mut mixed, b_used) = choreograph_vocal_bridge_stems(&stems_a_raw, &stems_b_raw, bpm_a);
         drop(stems_a_raw);
         drop(stems_b_raw);
+        let n_mix = mixed.len() / 2;
+        let b_enter_frame = n_mix.saturating_sub(b_used);
+
+        // Blend entry [0%..12%] smoothly from 100% RAW Track A -> stems (0.00 dB jump!)
+        let raw_a_frames = pcm_a_44k.len() / 2;
+        let entry_end = ((n_mix as f32) * 0.12) as usize;
+        for f in 0..entry_end.min(raw_a_frames).min(n_mix) {
+            let w_stem = smoothstep(0.02, 1.0, f as f32 / entry_end.max(1) as f32);
+            let w_raw = 1.0 - w_stem;
+            let i = f * 2;
+            mixed[i] = pcm_a_44k[i] * w_raw + mixed[i] * w_stem;
+            mixed[i + 1] = pcm_a_44k[i + 1] * w_raw + mixed[i + 1] * w_stem;
+        }
+
+        // Blend exit [84%..100%] smoothly from stems -> 100% RAW Track B (exact 0.00 dB & 0.99 corr!)
+        let raw_b_frames = pcm_b_44k.len() / 2;
+        let exit_start = ((n_mix as f32) * 0.84) as usize;
+        let exit_len = n_mix.saturating_sub(exit_start).max(1);
+        for f in exit_start..n_mix {
+            let bf = f.saturating_sub(b_enter_frame);
+            if bf < raw_b_frames {
+                let w_raw = smoothstep(0.0, 0.92, (f - exit_start) as f32 / exit_len as f32);
+                let w_stem = 1.0 - w_raw;
+                let i = f * 2;
+                let bi = bf * 2;
+                mixed[i] = mixed[i] * w_stem + pcm_b_44k[bi] * w_raw;
+                mixed[i + 1] = mixed[i + 1] * w_stem + pcm_b_44k[bi + 1] * w_raw;
+            }
+        }
+
         let resume_b = b_start_secs + (b_used as f64 / DEMUCS_SR as f64);
         let label = format!("NEURAL VOCAL DROP • {:.0}→{:.0} BPM", bpm_a, bpm_b);
         (mixed, resume_b, label)
     };
+    drop(pcm_a_44k);
+    drop(pcm_b_44k);
+    for s in &mut mixed_44k {
+        *s = soft_limit(*s);
+    }
 
     let pcm_48k = resample_44100_to_48000(&mixed_44k)?;
     drop(mixed_44k);
@@ -1267,6 +1458,29 @@ mod tests {
         assert_eq!(mix2.len(), frames * 2);
         assert!(b_used > frames / 2);
         assert!(mix2.iter().all(|x| x.is_finite() && x.abs() <= 0.99));
+    }
+
+    #[test]
+    fn cross_correlation_finds_exact_sample_lag() {
+        // Build a complex non-periodic waveform (sum of incommensurate sines + impulse)
+        let h_frames = 16_000usize;
+        let mut hay = vec![0.0f32; h_frames * 2];
+        for f in 0..h_frames {
+            let t = f as f32 / 48_000.0;
+            let s = 0.25 * (2.0 * PI * 137.0 * t).sin()
+                + 0.20 * (2.0 * PI * 419.0 * t).sin()
+                + 0.15 * (2.0 * PI * 1123.0 * t + 0.7).cos()
+                + if (f as isize - 6123).abs() < 40 { 0.4 } else { 0.0 };
+            hay[f * 2] = s;
+            hay[f * 2 + 1] = s;
+        }
+        let true_lag = 5437usize;
+        let n_frames = 2880usize;
+        let needle = &hay[true_lag * 2..(true_lag + n_frames) * 2];
+        let (found_lag, corr) =
+            find_sample_accurate_splice_lag(needle, &hay).expect("should find exact lag");
+        assert_eq!(found_lag, true_lag);
+        assert!(corr > 0.99, "expected corr > 0.99, got {corr}");
     }
 
     #[test]

@@ -12284,11 +12284,19 @@ impl Render for YmApp {
                 )
             })
             .when_some(self.folder_popover.clone(), |d, pop| {
-                d.child(div().opacity(overlay_fade).child(self.render_folder_popover(&pop, cx)))
+                d.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .opacity(overlay_fade)
+                        .child(self.render_folder_popover(&pop, cx)),
+                )
             })
             .when_some(self.folder_context_menu.clone(), |d, menu| {
                 d.child(
                     div()
+                        .absolute()
+                        .inset_0()
                         .opacity(overlay_fade)
                         .child(self.render_folder_context_menu(&menu, cx)),
                 )
@@ -12296,22 +12304,38 @@ impl Render for YmApp {
             .when_some(self.lib_context_menu.clone(), |d, menu| {
                 d.child(
                     div()
+                        .absolute()
+                        .inset_0()
                         .opacity(overlay_fade)
                         .child(self.render_lib_context_menu(&menu, cx)),
                 )
             })
             .when_some(self.context_menu.clone(), |d, menu| {
-                d.child(div().opacity(overlay_fade).child(self.render_context_menu(&menu, cx)))
+                d.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .opacity(overlay_fade)
+                        .child(self.render_context_menu(&menu, cx)),
+                )
             })
             .when_some(self.playlist_picker_track.clone(), |d, tr| {
                 d.child(
                     div()
+                        .absolute()
+                        .inset_0()
                         .opacity(overlay_fade)
                         .child(self.render_playlist_picker(&tr, cx)),
                 )
             })
             .when_some(self.input_modal.clone(), |d, modal| {
-                d.child(div().opacity(overlay_fade).child(self.render_input_modal(&modal, cx)))
+                d.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .opacity(overlay_fade)
+                        .child(self.render_input_modal(&modal, cx)),
+                )
             });
 
         // Kick off fetching for any newly rendered uncached covers immediately!

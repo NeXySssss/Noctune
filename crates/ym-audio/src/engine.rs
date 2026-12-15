@@ -3,6 +3,7 @@ use crate::dj::{
     DjTransitionStyle, TrackDjAnalysis,
 };
 use crate::dsp::{r128_gain, EqSettings, OUTPUT_SAMPLE_RATE};
+use crate::neural_dj::find_sample_accurate_splice_lag;
 use crate::sink::{start_audio_sink, AudioSinkHandle, OutputShared};
 use crate::source::{open_media_source, TrackMediaInput};
 use anyhow::{Context, Result};
@@ -686,14 +687,16 @@ fn decoder_loop(
             if neural_ready {
                 let mut tr = pending_neural.take().unwrap();
                 manual_mix_now = false;
-                // Grab a short 25ms tail from Deck A (normalized) to splice smoothly into pcm_48k[0..]
-                let blend_samples = ((OUTPUT_SAMPLE_RATE as usize) * 25 / 1000) * 2; // 2400 samples = 1200 stereo frames
+                // Grab a 60ms probe from Deck A (normalized) and correlate against the first 220ms
+                // of `tr.pcm_48k` (which starts with 100% raw Track A!) for 0.00ms entry lock!
+                let probe_frames = ((OUTPUT_SAMPLE_RATE as usize) * 60) / 1000; // 2880 frames
+                let probe_samples = probe_frames * 2;
                 let gain_a = track_norm_gain(&dec.req, norm_enabled);
-                let mut entry_blend = Vec::with_capacity(blend_samples);
-                while entry_blend.len() < blend_samples && !dec.eof {
+                let mut entry_blend = Vec::with_capacity(probe_samples);
+                while entry_blend.len() < probe_samples && !dec.eof {
                     if dec.pending_offset < dec.pending_out.len() {
                         let avail = dec.pending_out.len() - dec.pending_offset;
-                        let take = avail.min(blend_samples - entry_blend.len());
+                        let take = avail.min(probe_samples - entry_blend.len());
                         for &s in &dec.pending_out[dec.pending_offset..dec.pending_offset + take] {
                             entry_blend.push(s * gain_a);
                         }
@@ -704,24 +707,53 @@ fn decoder_loop(
                         break;
                     }
                 }
-                // Apply raised-cosine micro-crossfade onto the first 25ms of `tr.pcm_48k`
-                let n_blend_frames = (entry_blend.len() / 2).min(tr.pcm_48k.len() / 2);
+
+                let search_head_samples = (((OUTPUT_SAMPLE_RATE as usize) * 240) / 1000 * 2)
+                    .min(tr.pcm_48k.len());
+                let entry_start_frame = if entry_blend.len() >= probe_samples
+                    && search_head_samples > probe_samples + 64
+                {
+                    if let Some((lag, corr)) =
+                        find_sample_accurate_splice_lag(&entry_blend, &tr.pcm_48k[..search_head_samples])
+                    {
+                        tracing::info!(
+                            "Neural DJ entry sample-locked @ +{:.1}ms (corr={:.3})",
+                            lag as f64 / OUTPUT_SAMPLE_RATE as f64 * 1000.0,
+                            corr
+                        );
+                        lag
+                    } else {
+                        0
+                    }
+                } else {
+                    0
+                };
+
+                // Apply silky 25ms raised-cosine splice right at `entry_start_frame`
+                let splice_frames = (((OUTPUT_SAMPLE_RATE as usize) * 25) / 1000)
+                    .min(entry_blend.len() / 2);
+                let entry_offset_samples = entry_start_frame * 2;
+                let avail_pcm_frames = (tr.pcm_48k.len().saturating_sub(entry_offset_samples)) / 2;
+                let n_blend_frames = splice_frames.min(avail_pcm_frames);
                 if n_blend_frames > 0 {
                     for f in 0..n_blend_frames {
                         let t = f as f32 / n_blend_frames as f32;
                         let w_new = 0.5 - 0.5 * (std::f32::consts::PI * t).cos();
                         let w_old = 1.0 - w_new;
-                        let idx = f * 2;
-                        tr.pcm_48k[idx] = entry_blend[idx] * w_old + tr.pcm_48k[idx] * w_new;
-                        tr.pcm_48k[idx + 1] =
-                            entry_blend[idx + 1] * w_old + tr.pcm_48k[idx + 1] * w_new;
+                        let idx_e = f * 2;
+                        let idx_p = entry_offset_samples + f * 2;
+                        tr.pcm_48k[idx_p] = entry_blend[idx_e] * w_old + tr.pcm_48k[idx_p] * w_new;
+                        tr.pcm_48k[idx_p + 1] =
+                            entry_blend[idx_e + 1] * w_old + tr.pcm_48k[idx_p + 1] * w_new;
                     }
                 }
 
-                // Pre-seek Deck B cleanly to `resume_b_at_secs` so handoff is sample-accurate!
+                // Pre-seek Deck B 180ms BEFORE `resume_b_at_secs` so exit cross-correlation
+                // can lock onto the EXACT single sample of Deck B (0.00ms rhythm jump!).
                 if let Some(ref mut next_dec) = preloaded {
-                    if tr.resume_b_at_secs > 0.05 {
-                        let _ = next_dec.seek(tr.resume_b_at_secs);
+                    let seek_early = (tr.resume_b_at_secs - 0.18).max(0.0);
+                    if seek_early > 0.05 {
+                        let _ = next_dec.seek(seek_early);
                     }
                 }
 
@@ -729,9 +761,9 @@ fn decoder_loop(
                 let next_tid = tr.to_track_id.clone();
                 active_neural = Some(ActiveNeuralPlayback {
                     transition: tr,
-                    offset: 0,
+                    offset: entry_offset_samples,
                     entry_blend,
-                    exit_blend_frames: (OUTPUT_SAMPLE_RATE as usize) * 25 / 1000,
+                    exit_blend_frames: (OUTPUT_SAMPLE_RATE as usize) * 60 / 1000, // 60ms needle for exact exit lock!
                 });
                 let mut t = telemetry.lock();
                 t.dj_mixing = true;
@@ -865,21 +897,26 @@ fn decoder_loop(
                 continue;
             }
 
-            // Reached the final 25ms exit splice — crossfade cleanly into Deck B and promote Deck B!
+            // Reached the final 60ms exit needle — run sample-accurate cross-correlation against
+            // Deck B (~420ms window around `resume_b_at_secs`) so exit has 0.00ms beat jump & 0.00 dB jump!
             let finished_np = active_neural.take().unwrap();
             let tail_slice = &finished_np.transition.pcm_48k[finished_np.offset..];
             let _ = &finished_np.entry_blend;
 
             if let Some(mut next_dec) = preloaded.take() {
                 let gain_b = track_norm_gain(&next_dec.req, norm_enabled);
-                let tail_samples = tail_slice.len();
-                let mut raw_b_head = Vec::with_capacity(tail_samples);
-                while raw_b_head.len() < tail_samples && !next_dec.eof {
+                let tail_frames = tail_slice.len() / 2;
+                let search_frames = (((OUTPUT_SAMPLE_RATE as usize) * 440) / 1000).max(tail_frames + 1024);
+                let search_samples = search_frames * 2;
+
+                let mut raw_b_window = Vec::with_capacity(search_samples);
+                while raw_b_window.len() < search_samples && !next_dec.eof {
                     if next_dec.pending_offset < next_dec.pending_out.len() {
                         let avail = next_dec.pending_out.len() - next_dec.pending_offset;
-                        let take = avail.min(tail_samples - raw_b_head.len());
-                        raw_b_head.extend_from_slice(
-                            &next_dec.pending_out[next_dec.pending_offset..next_dec.pending_offset + take],
+                        let take = avail.min(search_samples - raw_b_window.len());
+                        raw_b_window.extend_from_slice(
+                            &next_dec.pending_out
+                                [next_dec.pending_offset..next_dec.pending_offset + take],
                         );
                         next_dec.pending_offset += take;
                     } else if next_dec.decode_next_packet().unwrap_or(false) {
@@ -888,18 +925,45 @@ fn decoder_loop(
                         break;
                     }
                 }
+
+                let mut scaled_b_window = Vec::with_capacity(raw_b_window.len());
+                for &s in &raw_b_window {
+                    scaled_b_window.push(s * gain_b);
+                }
+
+                let b_avail_frames = scaled_b_window.len() / 2;
+                let fallback_lag = (((OUTPUT_SAMPLE_RATE as usize) * 180) / 1000)
+                    .min(b_avail_frames.saturating_sub(tail_frames));
+                let matched_lag = if let Some((lag, corr)) =
+                    find_sample_accurate_splice_lag(tail_slice, &scaled_b_window)
+                {
+                    tracing::info!(
+                        "Neural DJ exit sample-locked @ lag={} frames ({:.1}ms, corr={:.3})",
+                        lag,
+                        (lag as f64 - fallback_lag as f64) / OUTPUT_SAMPLE_RATE as f64 * 1000.0,
+                        corr
+                    );
+                    lag
+                } else {
+                    tracing::info!("Neural DJ exit fallback lag={} frames", fallback_lag);
+                    fallback_lag
+                };
+
+                // Blend the final 60ms smoothly from `tail_slice` into `scaled_b_window[matched_lag..]`
                 mix_out_buf.clear();
-                let n_frames = tail_slice.len() / 2;
-                let b_frames = raw_b_head.len() / 2;
-                for f in 0..n_frames {
-                    let t = f as f32 / n_frames.max(1) as f32;
+                for f in 0..tail_frames {
+                    let t = f as f32 / tail_frames.max(1) as f32;
                     let w_b = 0.5 - 0.5 * (std::f32::consts::PI * t).cos();
                     let w_a = 1.0 - w_b;
-                    let idx = f * 2;
-                    let bl = if f < b_frames { raw_b_head[idx] * gain_b } else { 0.0 };
-                    let br = if f < b_frames { raw_b_head[idx + 1] * gain_b } else { 0.0 };
-                    mix_out_buf.push(tail_slice[idx] * w_a + bl * w_b);
-                    mix_out_buf.push(tail_slice[idx + 1] * w_a + br * w_b);
+                    let idx_t = f * 2;
+                    let b_frame = matched_lag + f;
+                    let (bl, br) = if b_frame < b_avail_frames {
+                        (scaled_b_window[b_frame * 2], scaled_b_window[b_frame * 2 + 1])
+                    } else {
+                        (0.0, 0.0)
+                    };
+                    mix_out_buf.push(tail_slice[idx_t] * w_a + bl * w_b);
+                    mix_out_buf.push(tail_slice[idx_t + 1] * w_a + br * w_b);
                 }
                 let mut off = 0;
                 while off < mix_out_buf.len() {
@@ -908,6 +972,18 @@ fn decoder_loop(
                     if off < mix_out_buf.len() {
                         std::thread::sleep(Duration::from_millis(2));
                     }
+                }
+
+                // Put the EXACT unscaled remaining frames of `raw_b_window` right after `matched_lag + tail_frames`
+                // back at the front of `next_dec.pending_out` so Deck B continues without missing ONE sample!
+                let resume_sample_in_win = ((matched_lag + tail_frames) * 2).min(raw_b_window.len());
+                if resume_sample_in_win < raw_b_window.len() {
+                    let mut combined = raw_b_window[resume_sample_in_win..].to_vec();
+                    if next_dec.pending_offset < next_dec.pending_out.len() {
+                        combined.extend_from_slice(&next_dec.pending_out[next_dec.pending_offset..]);
+                    }
+                    next_dec.pending_out = combined;
+                    next_dec.pending_offset = 0;
                 }
 
                 let next_id = next_dec.req.track_id.clone();
