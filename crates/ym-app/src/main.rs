@@ -15,6 +15,8 @@ use std::sync::Arc;
 use ym_core::PlayerCore;
 
 fn main() -> anyhow::Result<()> {
+    ym_core::updater::cleanup_old_binary();
+
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()

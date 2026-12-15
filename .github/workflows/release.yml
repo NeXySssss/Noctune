@@ -1,0 +1,141 @@
+name: Release (Linux + Windows + macOS)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.2.0)"
+        required: true
+        default: "v0.2.0"
+
+permissions:
+  contents: write
+
+jobs:
+  create-release:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          name: YM-Rust ${{ inputs.tag || github.ref_name }}
+          generate_release_notes: true
+          make_latest: true
+
+  linux-x64:
+    needs: create-release
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libclang-dev pkg-config libpipewire-0.3-dev libwayland-dev libxkbcommon-dev
+      - name: Build release (Linux x86_64)
+        run: cargo build --release -p ym-app
+      - name: Package tar.gz
+        run: |
+          mkdir -p dist
+          tar -C target/release -czf dist/ym-native-linux-x86_64.tar.gz ym-native
+          ls -lh dist/ym-native-linux-x86_64.tar.gz
+      - name: Publish Linux asset to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          files: dist/ym-native-linux-x86_64.tar.gz
+
+  windows-x64:
+    needs: create-release
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release (Windows x64 MSVC)
+        shell: pwsh
+        run: cargo build --release -p ym-app
+      - name: Package Windows Portable zip
+        shell: pwsh
+        run: |
+          $pkg = "dist/YM-Rust-Portable"
+          New-Item -ItemType Directory -Force -Path $pkg | Out-Null
+          Copy-Item "target/release/ym-native.exe" "$pkg/ym-native.exe"
+          New-Item -ItemType File -Force -Path "$pkg/portable" | Out-Null
+          Copy-Item "README.md" "$pkg/README.txt"
+          Compress-Archive -Path "$pkg/*" -DestinationPath "dist/ym-native-windows-x64-portable.zip" -Force
+          Get-Item "dist/ym-native-windows-x64-portable.zip"
+      - name: Publish Windows asset to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          files: dist/ym-native-windows-x64-portable.zip
+
+  macos-universal:
+    needs: create-release
+    runs-on: macos-15-intel
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "12.0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+      - name: Build Apple Silicon + Intel
+        run: |
+          cargo build --release --target aarch64-apple-darwin -p ym-app
+          cargo build --release --target x86_64-apple-darwin -p ym-app
+      - name: Package Universal2 .app, .zip, and .dmg
+        run: |
+          set -euo pipefail
+          TAG="${{ inputs.tag || github.ref_name }}"
+          VER="${TAG#v}"
+          APP="dist/YM-Rust.app"
+          mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+          lipo -create \
+            target/aarch64-apple-darwin/release/ym-native \
+            target/x86_64-apple-darwin/release/ym-native \
+            -output "$APP/Contents/MacOS/ym-native"
+          chmod +x "$APP/Contents/MacOS/ym-native"
+          lipo -info "$APP/Contents/MacOS/ym-native"
+          cat > "$APP/Contents/Info.plist" << EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleDevelopmentRegion</key><string>ru</string>
+            <key>CFBundleDisplayName</key><string>Яндекс Музыка</string>
+            <key>CFBundleExecutable</key><string>ym-native</string>
+            <key>CFBundleIdentifier</key><string>ru.nexys.ym-rust</string>
+            <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+            <key>CFBundleName</key><string>YM-Rust</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>CFBundleShortVersionString</key><string>${VER}</string>
+            <key>CFBundleVersion</key><string>1</string>
+            <key>LSMinimumSystemVersion</key><string>12.0</string>
+            <key>NSHighResolutionCapable</key><true/>
+            <key>NSSupportsAutomaticGraphicsSwitching</key><true/>
+          </dict>
+          </plist>
+          EOF
+          codesign --force --deep --sign - "$APP"
+          (cd dist && ditto -c -k --sequesterRsrc --keepParent YM-Rust.app ym-native-macos-universal.zip)
+          DMG_STAGE="dist/dmg-stage"
+          mkdir -p "$DMG_STAGE"
+          cp -R "$APP" "$DMG_STAGE/"
+          ln -s /Applications "$DMG_STAGE/Applications"
+          hdiutil create -volname "YM-Rust" -srcfolder "$DMG_STAGE" -ov -format UDZO dist/ym-native-macos-universal.dmg
+          ls -lh dist/ym-native-macos-universal.dmg dist/ym-native-macos-universal.zip
+      - name: Publish macOS assets to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          files: |
+            dist/ym-native-macos-universal.dmg
+            dist/ym-native-macos-universal.zip

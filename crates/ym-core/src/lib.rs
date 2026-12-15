@@ -1,3 +1,5 @@
+pub mod updater;
+
 use anyhow::Result;
 use parking_lot::RwLock;
 use std::collections::{HashMap, HashSet};
@@ -13,7 +15,10 @@ use ym_api::{
 };
 use ym_audio::{AudioCommand, AudioEngine, EqSettings, PlayTrackRequest, TrackMediaInput};
 use ym_cache::{AppSettings, CacheStore, RepeatMode};
-use ym_os_media::{MediaEvent, MediaStateSnapshot, OsMediaController, PlaybackStatus};
+use ym_os_media::{
+    DiscordPresence, DiscordRpcClient, MediaEvent, MediaStateSnapshot, OsMediaController,
+    PlaybackStatus,
+};
 
 #[derive(Debug, Clone)]
 pub enum CoreNotification {
@@ -31,6 +36,10 @@ pub enum CoreNotification {
     CoverReady { url: String, path: PathBuf },
     DownloadProgress { track_id: String, done: bool, error: Option<String> },
     YnisonUpdated(YnisonSnapshot),
+    UpdateAvailable(updater::UpdateInfo),
+    UpdateUpToDate,
+    UpdateProgress(f32),
+    UpdateFailed(String),
     Toast(String),
     RaiseWindow,
     ToggleWindow,
@@ -82,6 +91,7 @@ pub struct PlayerCore {
     audio: Arc<AudioEngine>,
     cache: Arc<CacheStore>,
     os_media: Arc<OsMediaController>,
+    discord: DiscordRpcClient,
     rotor: Arc<RwLock<Option<RotorState>>>,
     notify_tx: mpsc::UnboundedSender<CoreNotification>,
     cover_inflight: Arc<RwLock<HashSet<String>>>,
@@ -107,6 +117,7 @@ impl PlayerCore {
 
         let (os_media, mut media_rx) = OsMediaController::start(bus_suffix, enable_tray).await?;
         let os_media = Arc::new(os_media);
+        let discord = DiscordRpcClient::start(settings.discord_rpc_enabled);
         let (notify_tx, notify_rx) = mpsc::unbounded_channel();
 
         // Instant startup from local SQLite cache (< 50 ms)
@@ -142,6 +153,7 @@ impl PlayerCore {
             audio,
             cache,
             os_media,
+            discord,
             rotor: Arc::new(RwLock::new(None)),
             notify_tx,
             cover_inflight: Arc::new(RwLock::new(HashSet::new())),
@@ -930,6 +942,52 @@ impl PlayerCore {
         let _ = st.settings.save();
     }
 
+    pub fn set_discord_rpc_enabled(&self, v: bool) {
+        {
+            let mut st = self.state.write();
+            st.settings.discord_rpc_enabled = v;
+            let _ = st.settings.save();
+        }
+        self.discord.set_enabled(v);
+    }
+
+    pub async fn check_for_updates(self: &Arc<Self>, silent: bool) {
+        match updater::check_for_update().await {
+            Ok(Some(info)) => {
+                self.emit(CoreNotification::UpdateAvailable(info));
+            }
+            Ok(None) => {
+                if !silent {
+                    self.emit(CoreNotification::UpdateUpToDate);
+                }
+            }
+            Err(e) => {
+                if !silent {
+                    self.emit(CoreNotification::UpdateFailed(e.to_string()));
+                } else {
+                    tracing::debug!("Silent update check failed: {e:#}");
+                }
+            }
+        }
+    }
+
+    pub async fn install_update(self: &Arc<Self>, info: updater::UpdateInfo) {
+        let me = self.clone();
+        let res = updater::download_and_install_update(&info, move |frac| {
+            me.emit(CoreNotification::UpdateProgress(frac));
+        })
+        .await;
+        match res {
+            Ok(()) => {
+                self.emit(CoreNotification::Toast("Обновление установлено — перезапуск...".into()));
+                self.emit(CoreNotification::QuitApp);
+            }
+            Err(e) => {
+                self.emit(CoreNotification::UpdateFailed(format!("{e:#}")));
+            }
+        }
+    }
+
     pub fn set_ui_layout(&self, ui_scale: f32, sidebar_width: f32, right_panel_width: f32) {
         let mut st = self.state.write();
         st.settings.ui_scale = ui_scale.clamp(0.75, 1.50);
@@ -1231,7 +1289,7 @@ impl PlayerCore {
     }
 
     pub async fn push_mpris_now(&self) {
-        let mpris = {
+        let (mpris, discord_presence) = {
             let st = self.state.read();
             let status = if st.current_track.is_none() {
                 PlaybackStatus::Stopped
@@ -1240,33 +1298,48 @@ impl PlayerCore {
             } else {
                 PlaybackStatus::Paused
             };
-            let (track_id, title, artists, album, track_url, art_url) = match &st.current_track {
-                Some(t) => {
-                    let art = st
-                        .current_cover_path
-                        .as_ref()
-                        .map(|p| format!("file://{}", p.display()))
-                        .or_else(|| t.cover_url(600))
-                        .unwrap_or_default();
-                    (
-                        t.id.clone(),
-                        t.display_title(),
-                        t.artists.iter().map(|a| a.name.clone()).collect(),
-                        t.album_title(),
-                        t.track_url(),
-                        art,
-                    )
-                }
-                None => (
-                    String::new(),
-                    String::new(),
-                    Vec::new(),
-                    String::new(),
-                    String::new(),
-                    String::new(),
-                ),
+            let (track_id, title, artists, album, track_url, art_url, http_cover) =
+                match &st.current_track {
+                    Some(t) => {
+                        let http_cov = t.cover_url(400).unwrap_or_default();
+                        let art = st
+                            .current_cover_path
+                            .as_ref()
+                            .map(|p| format!("file://{}", p.display()))
+                            .or_else(|| t.cover_url(600))
+                            .unwrap_or_default();
+                        (
+                            t.id.clone(),
+                            t.display_title(),
+                            t.artists.iter().map(|a| a.name.clone()).collect(),
+                            t.album_title(),
+                            t.track_url(),
+                            art,
+                            http_cov,
+                        )
+                    }
+                    None => (
+                        String::new(),
+                        String::new(),
+                        Vec::new(),
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                    ),
+                };
+            let dp = DiscordPresence {
+                track_id: track_id.clone(),
+                title: title.clone(),
+                artist: artists.join(", "),
+                album: album.clone(),
+                cover_url: http_cover,
+                track_url: track_url.clone(),
+                position_secs: st.position_secs,
+                duration_secs: st.duration_secs,
+                is_playing: status == PlaybackStatus::Playing,
             };
-            MediaStateSnapshot {
+            let snap = MediaStateSnapshot {
                 status,
                 track_id,
                 title,
@@ -1281,8 +1354,10 @@ impl PlayerCore {
                 repeat: st.repeat,
                 can_go_next: !st.queue.is_empty(),
                 can_go_previous: !st.queue.is_empty(),
-            }
+            };
+            (snap, dp)
         };
+        self.discord.update(discord_presence);
         self.os_media.update(mpris).await;
     }
 }

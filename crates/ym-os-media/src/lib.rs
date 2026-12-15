@@ -57,6 +57,9 @@ pub enum MediaEvent {
     Quit,
 }
 
+pub mod discord;
+pub use discord::{DiscordPresence, DiscordRpcClient};
+
 #[cfg(target_os = "linux")]
 mod linux;
 

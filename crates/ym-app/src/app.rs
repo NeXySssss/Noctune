@@ -22,9 +22,7 @@ use ym_api::{
 };
 use ym_audio::{EqSettings, EQ_BANDS_HZ, EQ_BAND_LABELS};
 use ym_cache::RepeatMode;
-use ym_core::{CoreNotification, PlayerCore, PlayerUiState};
-
-const TRACK_PAGE_SIZE: usize = 80;
+use ym_core::{updater, CoreNotification, PlayerCore, PlayerUiState};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Page {
@@ -180,7 +178,6 @@ pub struct YmApp {
 
     // Collection
     likes_filter: String,
-    likes_visible_count: usize,
     creating_playlist: bool,
     new_playlist_name: String,
 
@@ -216,10 +213,17 @@ pub struct YmApp {
     karaoke_anim: f32,
     lyrics_scroll: ScrollHandle,
     fs_lyrics_scroll: ScrollHandle,
+    center_scroll: ScrollHandle,
     lyrics_user_cooldown: f32,
     toast_text: Option<String>,
     toast_ttl_secs: f32,
     toast_anim: f32,
+
+    // Auto-Updater
+    available_update: Option<updater::UpdateInfo>,
+    update_checking: bool,
+    update_progress: Option<f32>,
+    update_status_msg: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -288,7 +292,6 @@ impl YmApp {
             playlist_rename_input: String::new(),
             detail_loading: false,
             likes_filter: String::new(),
-            likes_visible_count: TRACK_PAGE_SIZE,
             creating_playlist: false,
             new_playlist_name: String::new(),
             lyrics: None,
@@ -321,10 +324,15 @@ impl YmApp {
             karaoke_anim: 0.0,
             lyrics_scroll: ScrollHandle::new(),
             fs_lyrics_scroll: ScrollHandle::new(),
+            center_scroll: ScrollHandle::new(),
             lyrics_user_cooldown: 0.0,
             toast_text: None,
             toast_ttl_secs: 0.0,
             toast_anim: 0.0,
+            available_update: None,
+            update_checking: false,
+            update_progress: None,
+            update_status_msg: None,
         };
 
         // Covers are fetched lazily on demand by `cover_img()` for only what is actually visible.
@@ -340,6 +348,15 @@ impl YmApp {
             app.auth_busy = false;
             app.auth_required = true;
             app.active_field = ActiveField::AuthToken;
+        }
+
+        // Silent background check for GitHub Releases updates 4s after launch
+        {
+            let c_upd = core.clone();
+            rt.spawn(async move {
+                tokio::time::sleep(Duration::from_secs(4)).await;
+                c_upd.check_for_updates(true).await;
+            });
         }
 
         // Adaptive 60 FPS Animation + Core Sync Loop:
@@ -1032,6 +1049,29 @@ impl YmApp {
                     self.show_toast(format!("Ynison: активно «{dev}»"));
                 }
             }
+            CoreNotification::UpdateAvailable(info) => {
+                self.update_checking = false;
+                self.update_status_msg = Some(format!("Доступна версия v{}", info.version));
+                self.show_toast(format!("Доступно обновление v{}", info.version));
+                self.available_update = Some(info);
+            }
+            CoreNotification::UpdateUpToDate => {
+                self.update_checking = false;
+                self.update_status_msg = Some(format!(
+                    "Установлена актуальная версия v{}",
+                    updater::CURRENT_VERSION
+                ));
+                self.show_toast("У вас последняя версия");
+            }
+            CoreNotification::UpdateProgress(frac) => {
+                self.update_progress = Some(frac);
+            }
+            CoreNotification::UpdateFailed(err) => {
+                self.update_checking = false;
+                self.update_progress = None;
+                self.update_status_msg = Some(format!("Ошибка: {err}"));
+                self.show_toast(format!("Обновление не удалось: {err}"));
+            }
             CoreNotification::Toast(msg) => self.show_toast(msg),
             CoreNotification::RaiseWindow | CoreNotification::ToggleWindow => {
                 cx.activate(true);
@@ -1051,6 +1091,7 @@ impl YmApp {
             self.forward_stack.clear();
             self.page = target.clone();
             self.page_anim = 0.0;
+            self.center_scroll.set_offset(point(px(0.), px(0.)));
         }
         let c = self.core.clone();
         match target {
@@ -1080,11 +1121,7 @@ impl YmApp {
                     self.rt.spawn(async move { c.load_wave_settings().await });
                 }
             }
-            Page::Collection(CollectionTab::Likes) => {
-                self.likes_visible_count = TRACK_PAGE_SIZE;
-                let trs = self.ui.liked_tracks.clone();
-                self.prefetch_tracks(&trs, 30);
-            }
+            Page::Collection(CollectionTab::Likes) => {}
             Page::Collection(CollectionTab::Albums) => {
                 let albs = self.ui.liked_albums.clone();
                 for a in albs.iter().take(30) {
@@ -1111,6 +1148,7 @@ impl YmApp {
             self.forward_stack.push(self.page.clone());
             self.page = prev;
             self.page_anim = 0.0;
+            self.center_scroll.set_offset(point(px(0.), px(0.)));
             cx.notify();
         }
     }
@@ -1120,6 +1158,7 @@ impl YmApp {
             self.back_stack.push(self.page.clone());
             self.page = next;
             self.page_anim = 0.0;
+            self.center_scroll.set_offset(point(px(0.), px(0.)));
             cx.notify();
         }
     }
@@ -1336,7 +1375,7 @@ impl YmApp {
                 "backspace" => {
                     self.active_text_mut().pop();
                     if self.active_field == ActiveField::LikesFilter {
-                        self.likes_visible_count = TRACK_PAGE_SIZE;
+                        self.center_scroll.set_offset(point(px(0.), px(0.)));
                     }
                     cx.notify();
                 }
@@ -1377,7 +1416,7 @@ impl YmApp {
                             if !ch.chars().any(|c| c.is_control()) {
                                 self.active_text_mut().push_str(ch);
                                 if self.active_field == ActiveField::LikesFilter {
-                                    self.likes_visible_count = TRACK_PAGE_SIZE;
+                                    self.center_scroll.set_offset(point(px(0.), px(0.)));
                                 }
                                 cx.notify();
                             }
@@ -2209,6 +2248,34 @@ impl YmApp {
                     .flex()
                     .items_center()
                     .gap_2()
+                    .when_some(self.available_update.clone(), |d, upd| {
+                        let label = if let Some(p) = self.update_progress {
+                            format!("Обновление {:.0}%", p * 100.0)
+                        } else {
+                            format!("Обновить v{} ↑", upd.version)
+                        };
+                        d.child(
+                            div()
+                                .id("top_update_pill")
+                                .px_3()
+                                .h(self.spx(32.))
+                                .rounded_full()
+                                .bg(theme::accent_gold())
+                                .hover(|s| s.bg(theme::accent_gold_hover()))
+                                .active(|s| s.opacity(0.78))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .text_xs()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(theme::text_dark())
+                                .whitespace_nowrap()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.navigate(Page::Settings, cx);
+                                }))
+                                .child(label),
+                        )
+                    })
                     .child(
                         div()
                             .id("top_settings_btn")
@@ -2952,11 +3019,11 @@ impl YmApp {
             .id(SharedString::from(format!("tr_{}_{}", track.id, idx)))
             .w_full()
             .min_w_0()
+            .h(self.spx(56.0))
             .flex()
             .items_center()
             .gap_3()
             .px_4()
-            .py_2()
             .rounded(px(6.))
             .when(is_cur || menu_open, |d| d.bg(theme::bg_row_active()))
             .hover(|s| s.bg(theme::bg_row_hover()))
@@ -3105,6 +3172,58 @@ impl YmApp {
                             )),
                     ),
             )
+    }
+
+    /// True O(1) virtualized track list driven by `self.center_scroll`:
+    /// renders ONLY the ~25-35 visible rows + overscan, even for 1,700+ track playlists,
+    /// with zero "Show more" buttons and instant lazy cover loading on scroll!
+    fn render_virtual_tracks(
+        &self,
+        tracks: &[&Track],
+        source: TrackSource,
+        removable_playlist_kind: Option<u64>,
+        header_offset_px: f32,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let total = tracks.len();
+        let row_h = self.s(56.0).max(24.0);
+        let scroll_y = (-f32::from(self.center_scroll.offset().y)).max(0.0);
+        let vp_h = f32::from(self.center_scroll.bounds().size.height).max(900.0);
+        let list_scroll = (scroll_y - self.s(header_offset_px)).max(0.0);
+        let overscan = 8usize;
+
+        let start = ((list_scroll / row_h).floor() as usize)
+            .saturating_sub(overscan)
+            .min(total);
+        let visible_count = ((vp_h / row_h).ceil() as usize) + overscan * 2 + 4;
+        let end = (start + visible_count).min(total);
+
+        let top_pad = start as f32 * row_h;
+        let bot_pad = (total - end) as f32 * row_h;
+
+        let mut list = div()
+            .flex()
+            .flex_col()
+            .px_4()
+            .pb_8()
+            .child(self.render_table_header());
+
+        if top_pad > 0.5 {
+            list = list.child(div().h(px(top_pad)).flex_shrink_0());
+        }
+        for i in start..end {
+            list = list.child(self.render_track_row(
+                tracks[i],
+                i,
+                source,
+                removable_playlist_kind,
+                cx,
+            ));
+        }
+        if bot_pad > 0.5 {
+            list = list.child(div().h(px(bot_pad)).flex_shrink_0());
+        }
+        list
     }
 
     fn action_chip(
@@ -3713,33 +3832,13 @@ impl YmApp {
                         cx,
                     )));
 
-                let total = filtered_refs.len();
-                let shown = total.min(self.likes_visible_count);
-                let mut list = div().flex().flex_col().px_4().pb_8().child(self.render_table_header());
-                for (i, tr) in filtered_refs.iter().take(shown).enumerate() {
-                    list = list.child(self.render_track_row(tr, i, TrackSource::LikedFiltered, None, cx));
-                }
-                if shown < total {
-                    list = list.child(
-                        div().pt_4().flex().justify_center().child(
-                            div()
-                                .id("likes_more_btn")
-                                .px_5()
-                                .py_2()
-                                .rounded_full()
-                                .bg(theme::bg_chip())
-                                .hover(|s| s.bg(theme::bg_chip_hover()))
-                                .cursor_pointer()
-                                .text_sm()
-                                .font_weight(FontWeight::MEDIUM)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.likes_visible_count += TRACK_PAGE_SIZE;
-                                    cx.notify();
-                                }))
-                                .child(format!("Показать ещё ({shown} из {total})")),
-                        ),
-                    );
-                }
+                let list = self.render_virtual_tracks(
+                    &filtered_refs,
+                    TrackSource::LikedFiltered,
+                    None,
+                    310.0,
+                    cx,
+                );
 
                 div()
                     .flex()
@@ -4417,10 +4516,13 @@ impl YmApp {
         }
 
         let rem_kind = if is_mine && kind != 3 { Some(kind) } else { None };
-        let mut list = div().flex().flex_col().px_4().pb_8().child(self.render_table_header());
-        for (i, tr) in track_refs.iter().enumerate() {
-            list = list.child(self.render_track_row(tr, i, TrackSource::Playlist, rem_kind, cx));
-        }
+        let list = self.render_virtual_tracks(
+            &track_refs,
+            TrackSource::Playlist,
+            rem_kind,
+            310.0,
+            cx,
+        );
 
         div()
             .flex()
@@ -4971,6 +5073,22 @@ impl YmApp {
                     )
                     .child(
                         div()
+                            .id("set_discord")
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let next = !this.ui.settings.discord_rpc_enabled;
+                                this.core.set_discord_rpc_enabled(next);
+                                this.ui.settings.discord_rpc_enabled = next;
+                                cx.notify();
+                            }))
+                            .child(div().text_sm().child("Discord Rich Presence («Слушает Яндекс Музыку»)"))
+                            .child(macos_toggle(s.discord_rpc_enabled)),
+                    )
+                    .child(
+                        div()
                             .id("set_yn")
                             .flex()
                             .items_center()
@@ -5002,6 +5120,135 @@ impl YmApp {
                                 }),
                             )),
                     ),
+            )
+            .child(
+                div()
+                    .p_5()
+                    .rounded(px(10.))
+                    .bg(theme::bg_card())
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .text_base()
+                                            .font_weight(FontWeight::BOLD)
+                                            .child(format!(
+                                                "Обновления (текущая v{})",
+                                                updater::CURRENT_VERSION
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme::text_secondary())
+                                            .child(
+                                                self.update_status_msg.clone().unwrap_or_else(|| {
+                                                    format!(
+                                                        "Источник: github.com/{}/releases",
+                                                        updater::GITHUB_REPO
+                                                    )
+                                                }),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .when_some(self.available_update.clone(), |d, upd| {
+                                        let busy = self.update_progress.is_some();
+                                        let ver_label = upd.version.clone();
+                                        d.child(
+                                            div()
+                                                .id("set_install_upd")
+                                                .px_3p5()
+                                                .py_1p5()
+                                                .rounded_full()
+                                                .bg(theme::accent_gold())
+                                                .hover(|s| s.bg(theme::accent_gold_hover()))
+                                                .active(|s| s.opacity(0.75))
+                                                .cursor_pointer()
+                                                .text_xs()
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(theme::text_dark())
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    if this.update_progress.is_some() {
+                                                        return;
+                                                    }
+                                                    this.update_progress = Some(0.0);
+                                                    this.update_status_msg = Some(format!(
+                                                        "Скачиваю {}...",
+                                                        upd.asset_name
+                                                    ));
+                                                    let c = this.core.clone();
+                                                    let info = upd.clone();
+                                                    this.rt.spawn(async move {
+                                                        c.install_update(info).await;
+                                                    });
+                                                    cx.notify();
+                                                }))
+                                                .child(if busy {
+                                                    format!(
+                                                        "Установка {:.0}%...",
+                                                        self.update_progress.unwrap_or(0.0) * 100.0
+                                                    )
+                                                } else {
+                                                    format!("Установить v{ver_label}")
+                                                }),
+                                        )
+                                    })
+                                    .child(self.action_chip(
+                                        "set_check_upd",
+                                        if self.update_checking {
+                                            "Проверяю..."
+                                        } else {
+                                            "Проверить обновления"
+                                        },
+                                        cx.listener(|this, _, _, cx| {
+                                            if this.update_checking {
+                                                return;
+                                            }
+                                            this.update_checking = true;
+                                            this.update_status_msg =
+                                                Some("Проверяю GitHub Releases...".into());
+                                            let c = this.core.clone();
+                                            this.rt.spawn(async move {
+                                                c.check_for_updates(false).await;
+                                            });
+                                            cx.notify();
+                                        }),
+                                    )),
+                            ),
+                    )
+                    .when_some(self.update_progress, |d, frac| {
+                        d.child(
+                            div()
+                                .w_full()
+                                .h(px(6.))
+                                .rounded_full()
+                                .bg(theme::bg_chip())
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .h_full()
+                                        .w(relative(frac.clamp(0.0, 1.0)))
+                                        .rounded_full()
+                                        .bg(theme::accent_gold()),
+                                ),
+                        )
+                    }),
             )
             .child(
                 div()
@@ -7550,6 +7797,10 @@ impl Render for YmApp {
                 .child(
                     div()
                         .id("center_main_scroll")
+                        .track_scroll(&self.center_scroll)
+                        .on_scroll(cx.listener(|_, _, _, cx| {
+                            cx.notify();
+                        }))
                         .flex_1()
                         .overflow_y_scroll()
                         .child(

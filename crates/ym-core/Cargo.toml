@@ -13,7 +13,15 @@ parking_lot.workspace = true
 chrono.workspace = true
 uuid.workspace = true
 reqwest.workspace = true
+futures-util.workspace = true
 ym-api = { path = "../ym-api" }
 ym-audio = { path = "../ym-audio" }
 ym-cache = { path = "../ym-cache" }
 ym-os-media = { path = "../ym-os-media" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+flate2 = "1"
+tar = "0.4"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+zip = { version = "2", default-features = false, features = ["deflate"] }
