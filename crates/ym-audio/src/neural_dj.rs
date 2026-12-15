@@ -43,6 +43,7 @@ pub fn is_neural_model_ready() -> bool {
 
 /// Download (once, SHA-256 verified, cached on disk) and preload the HTDemucs v4 ONNX session.
 /// `on_progress` receives human-readable status strings for the UI HUD.
+#[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
 pub fn ensure_neural_model_ready(
     on_progress: Arc<dyn Fn(String) + Send + Sync>,
 ) -> Result<()> {
@@ -89,6 +90,13 @@ pub fn ensure_neural_model_ready(
     on_progress("HTDemucs AI готов".into());
     trim_process_heap();
     Ok(())
+}
+
+#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+pub fn ensure_neural_model_ready(
+    _on_progress: Arc<dyn Fn(String) + Send + Sync>,
+) -> Result<()> {
+    bail!("HTDemucs доступен на Apple Silicon, Linux и Windows")
 }
 
 /// 4 neural stems separated by HTDemucs at 44,100 Hz interleaved stereo `[L0, R0, L1, R1, ...]`.
@@ -236,6 +244,7 @@ fn decode_stereo_window_44100(
 
 /// Separate a 44,100 Hz interleaved stereo window into 4 stems (`vocals`, `drums`, `bass`, `other`)
 /// using HTDemucs v4 ONNX Runtime with Hann overlap-add across `DEMUCS_T` chunks.
+#[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
 fn separate_four_stems(interleaved_44k: &[f32]) -> Result<FourStems> {
     let total_frames = interleaved_44k.len() / 2;
     if total_frames == 0 {
@@ -343,6 +352,11 @@ fn separate_four_stems(interleaved_44k: &[f32]) -> Result<FourStems> {
         bass: out_bass,
         other: out_other,
     })
+}
+
+#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+fn separate_four_stems(_interleaved_44k: &[f32]) -> Result<FourStems> {
+    bail!("HTDemucs доступен на Apple Silicon, Linux и Windows")
 }
 
 /// Smooth S-curve (`smoothstep`) in `[0, 1]`.
