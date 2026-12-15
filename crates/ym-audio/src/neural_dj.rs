@@ -19,6 +19,7 @@ use symphonia::core::units::Time;
 
 const DEMUCS_SR: u32 = 44_100;
 const DEMUCS_T: usize = 343_980; // ~7.80s at 44,100 Hz
+#[allow(dead_code)]
 const DEMUCS_OVERLAP: usize = 66_150; // 1.50s smooth Hann overlap-add
 
 static MODEL_READY: Mutex<bool> = Mutex::new(false);

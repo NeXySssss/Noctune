@@ -458,7 +458,7 @@ script_mod! {
                                         width: Fill height: Fit
                                         flow: Right spacing: 6
                                         btn_home_likes_dj := PillBtn{ width: Fill text: "🎧 Любимые AI DJ" }
-                                        btn_home_likes_smart := PillBtn{ width: Fill text: "✦ Smart Shuffle" }
+                                        btn_home_likes_smart := PillBtn{ width: Fill text: "★ Smart Shuffle" }
                                     }
                                 }
 
@@ -547,7 +547,7 @@ script_mod! {
                                         draw_text.text_style: theme.font_bold{font_size: 14.0}
                                     }
                                     btn_lib_play := AccentBtn{ height: 34 text: "▶" }
-                                    btn_lib_smart := PillBtn{ text: "✦ AI" }
+                                    btn_lib_smart := PillBtn{ text: "★ AI" }
                                     btn_lib_dj := PillBtn{ text: "⚡ DJ" }
                                 }
 
@@ -598,7 +598,7 @@ script_mod! {
                                         width: Fill height: Fit
                                         flow: Right spacing: 6
                                         btn_dj_mix_now := AccentBtn{ width: Fill height: 36 text: "⚡ Свести сейчас" }
-                                        btn_queue_ai := PillBtn{ width: Fill text: "✦ +AI треки" }
+                                        btn_queue_ai := PillBtn{ width: Fill text: "★ +AI треки" }
                                         btn_queue_clear := PillBtn{ width: Fit text: "Очистить" }
                                     }
 
@@ -1000,7 +1000,7 @@ script_mod! {
                             }
                             btn_open_oauth := PillBtn{
                                 width: Fill height: 42
-                                text: "🌐 Открыть страницу входа Яндекс OAuth"
+                                text: "🌐 Открыть Яндекс OAuth"
                             }
                             token_input := TextInput{
                                 width: Fill height: 44
@@ -1514,7 +1514,7 @@ impl App {
             let badge = if is_cur {
                 "Сейчас".into()
             } else if st.ai_injected_ids.contains(&t.id) {
-                "✦ AI".into()
+                "★ AI".into()
             } else {
                 String::new()
             };
@@ -1631,7 +1631,7 @@ impl App {
                 self.ui.slider(cx, ids!(np_seek)).set_value(cx, frac);
             }
             let shuf_lbl = if st.smart_shuffle {
-                "✦"
+                "★"
             } else if st.shuffle {
                 "🔀*"
             } else {
@@ -2101,7 +2101,7 @@ impl MatchEvent for App {
             if let Some(core) = runtime::get_core() {
                 let tracks = core.state.read().liked_tracks.clone();
                 if !tracks.is_empty() {
-                    self.show_toast(cx, "Smart Shuffle ✦: добавляем AI-треки");
+                    self.show_toast(cx, "Smart Shuffle ★: добавляем AI-треки");
                     runtime::spawn(async move {
                         core.play_queue_smart_shuffle(tracks, Some("Мне нравится".into()))
                             .await;
@@ -2195,7 +2195,7 @@ impl MatchEvent for App {
                     core.state.read().liked_tracks.clone()
                 };
                 if !tracks.is_empty() {
-                    self.show_toast(cx, "Smart Shuffle ✦ запущен");
+                    self.show_toast(cx, "Smart Shuffle ★ запущен");
                     runtime::spawn(async move {
                         core.play_queue_smart_shuffle(tracks, None).await;
                     });
@@ -2256,7 +2256,7 @@ impl MatchEvent for App {
         }
         if self.ui.button(cx, ids!(btn_queue_ai)).clicked(actions) {
             if let Some(core) = runtime::get_core() {
-                self.show_toast(cx, "Подбираем +AI треки в очередь ✦");
+                self.show_toast(cx, "Подбираем +AI треки в очередь ★");
                 runtime::spawn(async move {
                     core.inject_smart_shuffle_tracks(None).await;
                 });

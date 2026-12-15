@@ -46,7 +46,7 @@ public class YmAutoMediaService extends MediaBrowserService {
         System.loadLibrary("makepad");
     }
 
-    public static native void nativeInitHeadless(String dataDir);
+    public static native void nativeInitHeadless(android.content.Context appContext, String dataDir);
     public static native String nativeGetBrowseChildren(String parentId);
     public static native String nativeGetPlaybackState();
     public static native void nativePlayMediaId(String mediaId);
@@ -74,7 +74,7 @@ public class YmAutoMediaService extends MediaBrowserService {
     public void onCreate() {
         super.onCreate();
         try {
-            nativeInitHeadless(getFilesDir().getAbsolutePath());
+            nativeInitHeadless(getApplicationContext(), getFilesDir().getAbsolutePath());
         } catch (Throwable t) {
             Log.e(TAG, "nativeInitHeadless failed", t);
         }

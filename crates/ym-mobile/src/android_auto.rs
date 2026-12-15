@@ -29,8 +29,16 @@ fn to_jstring(env: &JNIEnv, s: &str) -> jstring {
 pub extern "system" fn Java_ru_nexys_ymrust_YmAutoMediaService_nativeInitHeadless(
     mut env: JNIEnv,
     _class: JClass,
+    app_context: jni::objects::JObject,
     data_dir: JString,
 ) {
+    if let (Ok(vm), Ok(global_ctx)) = (env.get_java_vm(), env.new_global_ref(&app_context)) {
+        let raw_vm = vm.get_java_vm_pointer() as *mut std::ffi::c_void;
+        let raw_ctx = global_ctx.as_raw() as *mut std::ffi::c_void;
+        // Leak global ref intentionally for process-lifetime ApplicationContext needed by Oboe/AAudio
+        std::mem::forget(global_ctx);
+        runtime::ensure_ndk_context(raw_vm, raw_ctx);
+    }
     let dir = read_jstring(&mut env, data_dir);
     let root = if dir.is_empty() {
         None

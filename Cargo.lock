@@ -9593,7 +9593,9 @@ version = "0.3.0"
 dependencies = [
  "anyhow",
  "jni",
+ "makepad-android-state",
  "makepad-widgets",
+ "ndk-context",
  "parking_lot",
  "serde",
  "serde_json",

@@ -35,3 +35,5 @@ makepad-widgets = { git = "https://github.com/makepad/makepad", rev = "15cf31c3a
 
 [target.'cfg(target_os = "android")'.dependencies]
 jni = "0.21"
+ndk-context = "0.1"
+makepad-android-state = { git = "https://github.com/makepad/makepad", rev = "15cf31c3a0f67f762acf7c382b8322554b6415d3" }

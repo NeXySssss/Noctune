@@ -23,7 +23,19 @@ cargo makepad android \
   -p ym-mobile \
   --release
 
-APK_DIR="$ROOT_DIR/target/makepad-android-apk/ym_mobile/apk"
+APK_DIR=""
+for cand in \
+  "$ROOT_DIR/target/android/makepad-android-apk/ym_mobile/apk" \
+  "$ROOT_DIR/target/makepad-android-apk/ym_mobile/apk"; do
+  if [[ -d "$cand" ]]; then
+    APK_DIR="$cand"
+    break
+  fi
+done
+if [[ -z "$APK_DIR" ]]; then
+  echo "ERROR: Could not find makepad-android-apk output dir" >&2
+  exit 1
+fi
 RAW_APK="$(find "$APK_DIR" -maxdepth 1 -name '*.apk' ! -name '*.unaligned.apk' | head -n 1)"
 if [[ -z "$RAW_APK" || ! -f "$RAW_APK" ]]; then
   echo "ERROR: Could not find built APK under $APK_DIR" >&2
@@ -35,22 +47,16 @@ echo "==> Base Makepad APK: $RAW_APK"
 SDK_DIR="${MAKEPAD_ANDROID_SDK_DIR:-}"
 if [[ -z "$SDK_DIR" ]]; then
   for cand in \
+    "$HOME/.makepad"/android_* \
     "$HOME/.cargo/makepad-android-sdk" \
     "$HOME/.makepad/android-sdk" \
-    "$HOME/.local/share/cargo-makepad/android-sdk" \
+    "$HOME/Android/Sdk" \
     "$ROOT_DIR/target/makepad-android-sdk"; do
-    if [[ -d "$cand/platforms" ]]; then
+    if [[ -d "$cand/platforms" && -d "$cand/build-tools" ]]; then
       SDK_DIR="$cand"
       break
     fi
   done
-fi
-if [[ -z "$SDK_DIR" ]]; then
-  # Discover dynamically where cargo-makepad placed android.jar
-  FOUND_JAR="$(find "$HOME" /root /tmp -maxdepth 6 -name 'android.jar' 2>/dev/null | head -n 1 || true)"
-  if [[ -n "$FOUND_JAR" ]]; then
-    SDK_DIR="$(dirname "$(dirname "$(dirname "$FOUND_JAR")")")"
-  fi
 fi
 if [[ -z "$SDK_DIR" || ! -d "$SDK_DIR" ]]; then
   echo "ERROR: Android SDK directory not found; set MAKEPAD_ANDROID_SDK_DIR" >&2
@@ -100,31 +106,54 @@ done < <(find "$WORK_DIR/classes" -name '*.class' -print0)
   "${CLASS_FILES[@]}"
 
 echo "==> [4/4] Repacking, zipaligning, and signing APK..."
-cp "$RAW_APK" "$WORK_DIR/repacked.apk"
-# Remove old signature entries before updating classes.dex
-zip -q -d "$WORK_DIR/repacked.apk" "META-INF/*" || true
-(cd "$WORK_DIR/dex" && zip -q -u "$WORK_DIR/repacked.apk" classes.dex)
+python3 - "$RAW_APK" "$WORK_DIR/dex/classes.dex" "$WORK_DIR/repacked.apk" <<'PYEOF'
+import sys, zipfile
+
+src_apk, new_dex, dst_apk = sys.argv[1], sys.argv[2], sys.argv[3]
+with zipfile.ZipFile(src_apk, "r") as zin, zipfile.ZipFile(dst_apk, "w") as zout:
+    for item in zin.infolist():
+        if item.filename.startswith("META-INF/") or item.filename == "classes.dex":
+            continue
+        data = zin.read(item.filename)
+        info = zipfile.ZipInfo(item.filename, date_time=item.date_time)
+        info.compress_type = item.compress_type
+        info.external_attr = item.external_attr
+        zout.writestr(info, data, compress_type=item.compress_type)
+    zout.write(new_dex, "classes.dex", compress_type=zipfile.ZIP_DEFLATED)
+PYEOF
 
 "$ZIPALIGN" -p -f 4 "$WORK_DIR/repacked.apk" "$WORK_DIR/aligned.apk"
 
-KEYSTORE="$WORK_DIR/ym-rust-release.keystore"
 if [[ -n "${ANDROID_KEYSTORE_PATH:-}" && -f "$ANDROID_KEYSTORE_PATH" ]]; then
   KEYSTORE="$ANDROID_KEYSTORE_PATH"
   KS_PASS="${ANDROID_KEYSTORE_PASS:-android}"
   KS_ALIAS="${ANDROID_KEY_ALIAS:-ymrust}"
 else
+  KEYSTORE="$HOME/.android/ym-rust-dev.keystore"
+  mkdir -p "$(dirname "$KEYSTORE")"
   KS_PASS="android"
   KS_ALIAS="ymrust"
-  "$KEYTOOL" -genkeypair -v \
-    -keystore "$KEYSTORE" \
-    -storepass "$KS_PASS" \
-    -keypass "$KS_PASS" \
-    -alias "$KS_ALIAS" \
-    -keyalg RSA -keysize 2048 -validity 10000 \
-    -dname "CN=YM-Rust,O=NeXySssss,C=RU" >/dev/null 2>&1
+  if [[ ! -f "$KEYSTORE" ]]; then
+    "$KEYTOOL" -genkeypair -v \
+      -keystore "$KEYSTORE" \
+      -storepass "$KS_PASS" \
+      -keypass "$KS_PASS" \
+      -alias "$KS_ALIAS" \
+      -keyalg RSA -keysize 2048 -validity 10000 \
+      -dname "CN=YM-Rust,O=NeXySssss,C=RU" >/dev/null 2>&1
+  fi
 fi
 
-"$APKSIGNER" sign \
+if [[ -x "$BUILD_TOOLS/apksigner" ]]; then
+  APKSIGNER_CMD=("$BUILD_TOOLS/apksigner")
+elif [[ -f "$BUILD_TOOLS/lib/apksigner.jar" ]]; then
+  APKSIGNER_CMD=("$JAVA" -jar "$BUILD_TOOLS/lib/apksigner.jar")
+else
+  echo "ERROR: apksigner not found under $BUILD_TOOLS" >&2
+  exit 1
+fi
+
+"${APKSIGNER_CMD[@]}" sign \
   --ks "$KEYSTORE" \
   --ks-pass "pass:$KS_PASS" \
   --key-pass "pass:$KS_PASS" \
@@ -132,6 +161,6 @@ fi
   --out "$OUT_APK" \
   "$WORK_DIR/aligned.apk"
 
-"$APKSIGNER" verify --verbose "$OUT_APK"
+"${APKSIGNER_CMD[@]}" verify --verbose "$OUT_APK"
 ls -lh "$OUT_APK"
 echo "==> Done! Signed APK with Android Auto support: $OUT_APK"
