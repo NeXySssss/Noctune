@@ -3569,7 +3569,9 @@ impl YmApp {
                         grid = grid.child(
                             div()
                                 .id(SharedString::from(format!("sart_{i}")))
-                                .w(px(148.))
+                                .w(self.spx(148.))
+                                .flex_shrink_0()
+                                .overflow_hidden()
                                 .p_2p5()
                                 .rounded(px(8.))
                                 .bg(theme::bg_card())
@@ -3585,10 +3587,13 @@ impl YmApp {
                                 .child(self.cover_img(a.cover_url(300), 124.0, 62.0))
                                 .child(
                                     div()
+                                        .w_full()
+                                        .truncate()
+                                        .text_center()
                                         .text_sm()
                                         .font_weight(FontWeight::BOLD)
                                         .text_color(theme::white())
-                                        .child(truncate(&a.name, 16)),
+                                        .child(a.name.clone()),
                                 ),
                         );
                     }
@@ -3626,7 +3631,9 @@ impl YmApp {
                         grid = grid.child(
                             div()
                                 .id(SharedString::from(format!("salb_{i}")))
-                                .w(px(164.))
+                                .w(self.spx(164.))
+                                .flex_shrink_0()
+                                .overflow_hidden()
                                 .p_2p5()
                                 .rounded(px(8.))
                                 .bg(theme::bg_card())
@@ -3641,15 +3648,19 @@ impl YmApp {
                                 .child(self.cover_img(alb.cover_url(300), 144.0, 6.0))
                                 .child(
                                     div()
+                                        .w_full()
+                                        .truncate()
                                         .text_sm()
                                         .font_weight(FontWeight::BOLD)
-                                        .child(truncate(&alb.title, 18)),
+                                        .child(alb.title.clone()),
                                 )
                                 .child(
                                     div()
+                                        .w_full()
+                                        .truncate()
                                         .text_xs()
                                         .text_color(theme::text_secondary())
-                                        .child(truncate(&alb.artist_names(), 20)),
+                                        .child(alb.artist_names()),
                                 ),
                         );
                     }
@@ -3672,7 +3683,9 @@ impl YmApp {
                         grid = grid.child(
                             div()
                                 .id(SharedString::from(format!("spl_{i}")))
-                                .w(px(164.))
+                                .w(self.spx(164.))
+                                .flex_shrink_0()
+                                .overflow_hidden()
                                 .p_2p5()
                                 .rounded(px(8.))
                                 .bg(theme::bg_card())
@@ -3693,9 +3706,11 @@ impl YmApp {
                                 .child(self.cover_img(pl.cover_url(300), 144.0, 6.0))
                                 .child(
                                     div()
+                                        .w_full()
+                                        .truncate()
                                         .text_sm()
                                         .font_weight(FontWeight::BOLD)
-                                        .child(truncate(&pl.title, 18)),
+                                        .child(pl.title.clone()),
                                 ),
                         );
                     }
@@ -3855,7 +3870,9 @@ impl YmApp {
                     grid = grid.child(
                         div()
                             .id(SharedString::from(format!("coll_art_{i}")))
-                            .w(px(164.))
+                            .w(self.spx(164.))
+                            .flex_shrink_0()
+                            .overflow_hidden()
                             .p_3()
                             .rounded(px(10.))
                             .hover(|s| s.bg(theme::bg_card_hover()))
@@ -3874,10 +3891,13 @@ impl YmApp {
                             )
                             .child(
                                 div()
+                                    .w_full()
+                                    .truncate()
+                                    .text_center()
                                     .text_sm()
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(theme::white())
-                                    .child(truncate(&a.name, 18)),
+                                    .child(a.name.clone()),
                             )
                             .child(
                                 div()
@@ -3908,7 +3928,9 @@ impl YmApp {
                     grid = grid.child(
                         div()
                             .id(SharedString::from(format!("coll_alb_{i}")))
-                            .w(px(176.))
+                            .w(self.spx(176.))
+                            .flex_shrink_0()
+                            .overflow_hidden()
                             .p_2p5()
                             .rounded(px(8.))
                             .bg(theme::bg_card())
@@ -3923,15 +3945,19 @@ impl YmApp {
                             .child(self.cover_img(alb.cover_url(300), 156.0, 6.0))
                             .child(
                                 div()
+                                    .w_full()
+                                    .truncate()
                                     .text_sm()
                                     .font_weight(FontWeight::BOLD)
-                                    .child(truncate(&alb.title, 19)),
+                                    .child(alb.title.clone()),
                             )
                             .child(
                                 div()
+                                    .w_full()
+                                    .truncate()
                                     .text_xs()
                                     .text_color(theme::text_secondary())
-                                    .child(truncate(&alb.artist_names(), 20)),
+                                    .child(alb.artist_names()),
                             ),
                     );
                 }
@@ -3952,7 +3978,9 @@ impl YmApp {
                     grid = grid.child(
                         div()
                             .id(SharedString::from(format!("coll_pl_{i}")))
-                            .w(px(176.))
+                            .w(self.spx(176.))
+                            .flex_shrink_0()
+                            .overflow_hidden()
                             .p_2p5()
                             .rounded(px(8.))
                             .bg(theme::bg_card())
@@ -3973,12 +4001,16 @@ impl YmApp {
                             .child(self.cover_img(pl.cover_url(300), 156.0, 6.0))
                             .child(
                                 div()
+                                    .w_full()
+                                    .truncate()
                                     .text_sm()
                                     .font_weight(FontWeight::BOLD)
-                                    .child(truncate(&pl.title, 19)),
+                                    .child(pl.title.clone()),
                             )
                             .child(
                                 div()
+                                    .w_full()
+                                    .truncate()
                                     .text_xs()
                                     .text_color(theme::text_secondary())
                                     .child(format!("{} треков", pl.track_count)),
@@ -4177,7 +4209,9 @@ impl YmApp {
             albs = albs.child(
                 div()
                     .id(SharedString::from(format!("art_alb_{i}")))
-                    .w(px(164.))
+                    .w(self.spx(164.))
+                    .flex_shrink_0()
+                    .overflow_hidden()
                     .p_2p5()
                     .rounded(px(8.))
                     .bg(theme::bg_card())
@@ -4192,12 +4226,16 @@ impl YmApp {
                     .child(self.cover_img(alb.cover_url(300), 144.0, 6.0))
                     .child(
                         div()
+                            .w_full()
+                            .truncate()
                             .text_sm()
                             .font_weight(FontWeight::BOLD)
-                            .child(truncate(&alb.title, 18)),
+                            .child(alb.title.clone()),
                     )
                     .child(
                         div()
+                            .w_full()
+                            .truncate()
                             .text_xs()
                             .text_color(theme::text_secondary())
                             .child(alb.year.map(|y| y.to_string()).unwrap_or_default()),
@@ -5381,6 +5419,39 @@ impl YmApp {
                     let tr_like = cur.clone();
                     let (_, _, eff_rp_w) = self.effective_pane_widths();
                     let np_cover = ((eff_rp_w / self.ui_scale) - 34.0).clamp(140.0, 480.0);
+                    let np_album_id = cur
+                        .albums
+                        .first()
+                        .map(|a| a.id.clone())
+                        .filter(|s| !s.is_empty());
+                    let mut np_artists_row = div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .text_sm()
+                        .text_color(theme::text_secondary());
+                    if cur.artists.is_empty() {
+                        np_artists_row = np_artists_row.child(cur.artist_names());
+                    } else {
+                        for (ai, art) in cur.artists.iter().enumerate() {
+                            if ai > 0 {
+                                np_artists_row = np_artists_row.child(div().mr_1().child(","));
+                            }
+                            let aid = art.id.clone();
+                            np_artists_row = np_artists_row.child(
+                                div()
+                                    .id(SharedString::from(format!("np_art_{ai}")))
+                                    .when(!aid.is_empty(), |d| {
+                                        d.cursor_pointer()
+                                            .hover(|s| s.text_color(theme::white()).underline())
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.navigate(Page::Artist(aid.clone()), cx);
+                                            }))
+                                    })
+                                    .child(art.name.clone()),
+                            );
+                        }
+                    }
                     col = col
                         .child(
                             div()
@@ -5403,22 +5474,31 @@ impl YmApp {
                                 .child(
                                     div()
                                         .flex_1()
+                                        .min_w_0()
                                         .overflow_hidden()
                                         .flex()
                                         .flex_col()
+                                        .gap_0p5()
                                         .child(
                                             div()
+                                                .id("np_track_title")
+                                                .truncate()
                                                 .text_lg()
                                                 .font_weight(FontWeight::BOLD)
                                                 .text_color(theme::white())
-                                                .child(truncate(&cur.display_title(), 28)),
+                                                .when_some(np_album_id, |d, aid| {
+                                                    d.cursor_pointer()
+                                                        .hover(|s| s.underline())
+                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                            this.navigate(
+                                                                Page::Album(aid.clone()),
+                                                                cx,
+                                                            );
+                                                        }))
+                                                })
+                                                .child(cur.display_title()),
                                         )
-                                        .child(
-                                            div()
-                                                .text_sm()
-                                                .text_color(theme::text_secondary())
-                                                .child(truncate(&cur.artist_names(), 32)),
-                                        ),
+                                        .child(np_artists_row),
                                 )
                                 .child(
                                     div()
@@ -6299,6 +6379,7 @@ impl YmApp {
             let tr_like = tr.clone();
             let tr_dis = tr.clone();
             let first_art = tr.artists.first().map(|a| a.id.clone()).filter(|s| !s.is_empty());
+            let first_alb = tr.albums.first().map(|a| a.id.clone()).filter(|s| !s.is_empty());
 
             div()
                 .w(px(left_w))
@@ -6336,10 +6417,19 @@ impl YmApp {
                         .flex_col()
                         .child(
                             div()
+                                .id(eid("pb_title"))
                                 .truncate()
                                 .text_sm()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(theme::white())
+                                .when_some(first_alb, |d, aid| {
+                                    d.cursor_pointer()
+                                        .hover(|s| s.underline())
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.fullscreen = false;
+                                            this.navigate(Page::Album(aid.clone()), cx);
+                                        }))
+                                })
                                 .child(tr.display_title()),
                         )
                         .child(
@@ -6350,8 +6440,9 @@ impl YmApp {
                                 .text_color(theme::text_secondary())
                                 .when_some(first_art, |d, aid| {
                                     d.cursor_pointer()
-                                        .hover(|s| s.text_color(theme::white()))
+                                        .hover(|s| s.text_color(theme::white()).underline())
                                         .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.fullscreen = false;
                                             this.navigate(Page::Artist(aid.clone()), cx);
                                         }))
                                 })
@@ -7028,6 +7119,8 @@ impl YmApp {
             let header_pill = if let Some(ref tr) = self.ui.current_track {
                 let liked = self.ui.liked_ids.contains(&tr.id);
                 let tr_like = tr.clone();
+                let fs_k_alb = tr.albums.first().map(|a| a.id.clone()).filter(|s| !s.is_empty());
+                let fs_k_art = tr.artists.first().map(|a| a.id.clone()).filter(|s| !s.is_empty());
                 div()
                     .flex()
                     .items_center()
@@ -7045,15 +7138,33 @@ impl YmApp {
                             .flex_col()
                             .child(
                                 div()
+                                    .id("fs_k_title")
                                     .text_sm()
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(theme::white())
+                                    .when_some(fs_k_alb, |d, aid| {
+                                        d.cursor_pointer()
+                                            .hover(|s| s.underline())
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.fullscreen = false;
+                                                this.navigate(Page::Album(aid.clone()), cx);
+                                            }))
+                                    })
                                     .child(truncate(&tr.display_title(), 42)),
                             )
                             .child(
                                 div()
+                                    .id("fs_k_artist")
                                     .text_xs()
                                     .text_color(theme::text_secondary())
+                                    .when_some(fs_k_art, |d, aid| {
+                                        d.cursor_pointer()
+                                            .hover(|s| s.text_color(theme::white()).underline())
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.fullscreen = false;
+                                                this.navigate(Page::Artist(aid.clone()), cx);
+                                            }))
+                                    })
                                     .child(truncate(&tr.artist_names(), 44)),
                             ),
                     )
@@ -7124,6 +7235,9 @@ impl YmApp {
                 let tr_dl = tr.clone();
                 let tr_url = tr.track_url();
                 let album_str = tr.album_title();
+                let fs_alb_id = tr.albums.first().map(|a| a.id.clone()).filter(|s| !s.is_empty());
+                let fs_alb_id2 = fs_alb_id.clone();
+                let fs_art_id = tr.artists.first().map(|a| a.id.clone()).filter(|s| !s.is_empty());
 
                 div()
                     .flex_1()
@@ -7136,7 +7250,7 @@ impl YmApp {
                     .child(
                         // Fixed-height frame so cover grows/shrinks smoothly without shifting text below
                         div()
-                            .size(px(364.))
+                            .size(self.spx(364.))
                             .flex()
                             .items_center()
                             .justify_center()
@@ -7149,26 +7263,53 @@ impl YmApp {
                     )
                     .child(
                         div()
+                            .id("fs_split_title")
                             .pt_1()
                             .max_w(px(460.))
                             .text_2xl()
                             .font_weight(FontWeight::EXTRA_BOLD)
                             .text_color(theme::white())
+                            .when_some(fs_alb_id, |d, aid| {
+                                d.cursor_pointer()
+                                    .hover(|s| s.underline())
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.fullscreen = false;
+                                        this.navigate(Page::Album(aid.clone()), cx);
+                                    }))
+                            })
                             .child(truncate(&tr.display_title(), 38)),
                     )
                     .child(
                         div()
+                            .id("fs_split_artist")
                             .max_w(px(460.))
                             .text_base()
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme::text_secondary())
+                            .when_some(fs_art_id, |d, aid| {
+                                d.cursor_pointer()
+                                    .hover(|s| s.text_color(theme::white()).underline())
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.fullscreen = false;
+                                        this.navigate(Page::Artist(aid.clone()), cx);
+                                    }))
+                            })
                             .child(truncate(&tr.artist_names(), 44)),
                     )
                     .when(!album_str.is_empty(), |d| {
                         d.child(
                             div()
+                                .id("fs_split_album")
                                 .text_xs()
                                 .text_color(theme::text_muted())
+                                .when_some(fs_alb_id2, |d, aid| {
+                                    d.cursor_pointer()
+                                        .hover(|s| s.text_color(theme::white()).underline())
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.fullscreen = false;
+                                            this.navigate(Page::Album(aid.clone()), cx);
+                                        }))
+                                })
                                 .child(truncate(&album_str, 46)),
                         )
                     })
