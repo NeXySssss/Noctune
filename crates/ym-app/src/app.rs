@@ -1891,6 +1891,7 @@ impl YmApp {
                                     .flex_col()
                                     .child(
                                         div()
+                                            .truncate()
                                             .text_sm()
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(if active {
@@ -1898,10 +1899,11 @@ impl YmApp {
                                             } else {
                                                 theme::text_primary()
                                             })
-                                            .child(truncate(&pl.title, 22)),
+                                            .child(pl.title.clone()),
                                     )
                                     .child(
                                         div()
+                                            .truncate()
                                             .text_xs()
                                             .text_color(theme::text_secondary())
                                             .child(format!("Плейлист • {}", pl.track_count)),
@@ -2068,6 +2070,7 @@ impl YmApp {
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .gap_1p5()
                     .px_2()
@@ -2113,6 +2116,7 @@ impl YmApp {
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "Яндекс".into());
 
+        let narrow_top = self.center_w() < 480.0;
         div()
             .flex()
             .items_center()
@@ -2183,7 +2187,7 @@ impl YmApp {
                     .child(
                         div()
                             .flex_1()
-                            .min_w(px(110.))
+                            .min_w_0()
                             .max_w(self.spx(340.))
                             .child(self.render_input_box(
                                 "top_search",
@@ -2206,8 +2210,8 @@ impl YmApp {
                             .flex()
                             .items_center()
                             .gap_2()
-                            .px_3()
-                            .h(px(34.))
+                            .px(px(if narrow_top { 8.0 } else { 12.0 }))
+                            .h(self.spx(34.))
                             .rounded_full()
                             .bg(rgba(0x00000075))
                             .hover(|s| s.bg(rgba(0x000000b8)))
@@ -2215,24 +2219,27 @@ impl YmApp {
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.navigate(Page::Settings, cx);
                             }))
-                            .child(
-                                div()
-                                    .size(px(22.))
-                                    .rounded_full()
-                                    .bg(theme::accent_gold())
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .child(icon(Icon::Note, 12.0, theme::text_dark())),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme::white())
-                                    .child(login),
-                            )
-                            .child(icon(Icon::Settings, 14.0, theme::text_secondary())),
+                            .when(!narrow_top, |d| {
+                                d.child(
+                                    div()
+                                        .size(self.spx(22.))
+                                        .rounded_full()
+                                        .bg(theme::accent_gold())
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(icon(Icon::Note, self.s(12.0), theme::text_dark())),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme::white())
+                                        .whitespace_nowrap()
+                                        .child(login),
+                                )
+                            })
+                            .child(icon(Icon::Settings, self.s(15.0), theme::text_secondary())),
                     ),
             )
     }
@@ -2336,17 +2343,18 @@ impl YmApp {
                 .child("Настроить"),
         );
 
-        // 2. Spotify-style 2x3 Quick-Access Grid (Liked, My Wave, top 4 playlists)
-        let mut quick_row1 = div().flex().gap_3();
-        let mut quick_row2 = div().flex().gap_3();
+        // 2. Responsive Spotify Quick-Access Grid (3 cols when wide, 2 cols when narrow!)
+        let cols_per_row = if self.center_w() < 560.0 { 2 } else { 3 };
+        let mut quick_tiles: Vec<gpui::AnyElement> = Vec::with_capacity(6);
 
         // Tile 0: Моя волна
-        quick_row1 = quick_row1.child(
+        quick_tiles.push(
             div()
                 .id("qtile_wave")
                 .group("qt_wave")
                 .flex_1()
-                .h(px(58.))
+                .min_w_0()
+                .h(self.spx(58.))
                 .rounded(px(6.))
                 .overflow_hidden()
                 .bg(rgba(0xffffff12))
@@ -2359,7 +2367,8 @@ impl YmApp {
                 .on_click(cx.listener(|this, _, _, cx| this.start_default_wave(cx)))
                 .child(
                     div()
-                        .size(px(58.))
+                        .size(self.spx(58.))
+                        .flex_shrink_0()
                         .bg(linear_gradient(
                             135.0,
                             linear_color_stop(rgb(0xffcc00), 0.0),
@@ -2368,11 +2377,13 @@ impl YmApp {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .child(icon(Icon::Wave, 24.0, theme::text_dark())),
+                        .child(icon(Icon::Wave, self.s(24.0), theme::text_dark())),
                 )
                 .child(
                     div()
                         .flex_1()
+                        .min_w_0()
+                        .truncate()
                         .text_sm()
                         .font_weight(FontWeight::BOLD)
                         .text_color(theme::white())
@@ -2380,7 +2391,8 @@ impl YmApp {
                 )
                 .child(
                     div()
-                        .size(px(36.))
+                        .flex_shrink_0()
+                        .size(self.spx(34.))
                         .rounded_full()
                         .bg(theme::accent_gold())
                         .shadow(soft_card_shadow())
@@ -2393,18 +2405,20 @@ impl YmApp {
                             } else {
                                 Icon::Play
                             },
-                            15.0,
+                            self.s(14.0),
                             theme::text_dark(),
                         )),
-                ),
+                )
+                .into_any_element(),
         );
 
         // Tile 1: Мне нравится
-        quick_row1 = quick_row1.child(
+        quick_tiles.push(
             div()
                 .id("qtile_likes")
                 .group("qt_likes")
                 .flex_1()
+                .min_w_0()
                 .h(self.spx(58.))
                 .rounded(px(6.))
                 .overflow_hidden()
@@ -2422,6 +2436,8 @@ impl YmApp {
                 .child(
                     div()
                         .flex_1()
+                        .min_w_0()
+                        .truncate()
                         .text_sm()
                         .font_weight(FontWeight::BOLD)
                         .text_color(theme::white())
@@ -2430,7 +2446,8 @@ impl YmApp {
                 .child(
                     div()
                         .id("qtile_likes_play")
-                        .size(self.spx(36.))
+                        .flex_shrink_0()
+                        .size(self.spx(34.))
                         .rounded_full()
                         .bg(theme::accent_gold())
                         .opacity(0.0)
@@ -2442,8 +2459,9 @@ impl YmApp {
                             cx.stop_propagation();
                             this.play_source(TrackSource::LikedAll, 0, false, cx);
                         }))
-                        .child(icon(Icon::Play, self.s(15.0), theme::text_dark())),
-                ),
+                        .child(icon(Icon::Play, self.s(14.0), theme::text_dark())),
+                )
+                .into_any_element(),
         );
 
         // Tiles 2..6: Top 4 user playlists
@@ -2451,44 +2469,56 @@ impl YmApp {
             let owner = pl.owner_uid();
             let kind = pl.kind;
             let grp = SharedString::from(format!("qt_pl_{idx}"));
-            let tile = div()
-                .id(SharedString::from(format!("qtile_pl_{idx}")))
-                .group(grp.clone())
-                .flex_1()
-                .h(px(58.))
-                .rounded(px(6.))
-                .overflow_hidden()
-                .bg(rgba(0xffffff12))
-                .hover(|s| s.bg(rgba(0xffffff22)))
-                .cursor_pointer()
-                .flex()
-                .items_center()
-                .gap_3()
-                .pr_3()
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.navigate(
-                        Page::Playlist {
-                            owner_uid: owner,
-                            kind,
-                        },
-                        cx,
-                    );
-                }))
-                .child(self.cover_img(pl.cover_url(100), 58.0, 0.0))
-                .child(
-                    div()
-                        .flex_1()
-                        .overflow_hidden()
-                        .text_sm()
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(theme::white())
-                        .child(truncate(&pl.title, 20)),
-                );
-            if idx == 0 {
-                quick_row1 = quick_row1.child(tile);
-            } else {
-                quick_row2 = quick_row2.child(tile);
+            quick_tiles.push(
+                div()
+                    .id(SharedString::from(format!("qtile_pl_{idx}")))
+                    .group(grp)
+                    .flex_1()
+                    .min_w_0()
+                    .h(self.spx(58.))
+                    .rounded(px(6.))
+                    .overflow_hidden()
+                    .bg(rgba(0xffffff12))
+                    .hover(|s| s.bg(rgba(0xffffff22)))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .pr_3()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.navigate(
+                            Page::Playlist {
+                                owner_uid: owner,
+                                kind,
+                            },
+                            cx,
+                        );
+                    }))
+                    .child(self.cover_img(pl.cover_url(100), 58.0, 0.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_sm()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(theme::white())
+                            .child(pl.title.clone()),
+                    )
+                    .into_any_element(),
+            );
+        }
+
+        let mut quick_grid = div().flex().flex_col().gap_2p5();
+        let mut iter = quick_tiles.into_iter();
+        while let Some(first) = iter.next() {
+            let mut row = div().flex().gap_2p5().child(first);
+            for _ in 1..cols_per_row {
+                if let Some(el) = iter.next() {
+                    row = row.child(el);
+                }
             }
+            quick_grid = quick_grid.child(row);
         }
 
         let mut body = div()
@@ -2498,14 +2528,7 @@ impl YmApp {
             .px_6()
             .pb_8()
             .child(mood_bar)
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_2p5()
-                    .child(quick_row1)
-                    .when(!self.ui.playlists.is_empty(), |d| d.child(quick_row2)),
-            );
+            .child(quick_grid);
 
         // 3. Pre-parsed Landing blocks from Yandex Music API (ZERO JSON parsing per frame!)
         if self.landing_loaded {
