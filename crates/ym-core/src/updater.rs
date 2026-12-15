@@ -72,7 +72,12 @@ pub fn is_newer_version(remote_tag: &str, current: &str) -> bool {
 }
 
 fn pick_platform_asset(assets: &[GhAsset]) -> Option<&GhAsset> {
-    #[cfg(target_os = "linux")]
+    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+fn apply_archive_and_relaunch(_archive_path: &Path, _tmp_dir: &Path) -> Result<()> {
+    anyhow::bail!("Автообновление на мобильных платформах выполняется через установку нового APK/IPA")
+}
+
+#[cfg(target_os = "linux")]
     {
         assets
             .iter()
@@ -204,6 +209,11 @@ where
         .context("Сбой потока установки обновления")??;
 
     Ok(())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+fn apply_archive_and_relaunch(_archive_path: &Path, _tmp_dir: &Path) -> Result<()> {
+    anyhow::bail!("Автообновление на мобильных платформах выполняется через установку нового APK/IPA")
 }
 
 #[cfg(target_os = "linux")]
