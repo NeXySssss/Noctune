@@ -7489,7 +7489,13 @@ impl Render for YmApp {
                 }),
             )
             .size_full()
-            .font_family("Adwaita Sans")
+            .font_family(if cfg!(target_os = "windows") {
+                "Segoe UI"
+            } else if cfg!(target_os = "macos") {
+                ".AppleSystemUIFont"
+            } else {
+                "Adwaita Sans"
+            })
             .text_color(theme::text_primary())
             .bg(theme::bg_outer())
             .relative();

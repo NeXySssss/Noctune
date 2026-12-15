@@ -79,19 +79,49 @@ impl Default for AppSettings {
     }
 }
 
+/// Detect portable mode:
+/// Active if `YM_PORTABLE_DIR` is set, `--portable` was passed, or a `portable` / `portable.txt`
+/// marker file (or `data/` folder) exists right next to the executable.
+pub fn portable_root() -> Option<PathBuf> {
+    if let Some(env_dir) = std::env::var_os("YM_PORTABLE_DIR") {
+        if !env_dir.is_empty() {
+            return Some(PathBuf::from(env_dir));
+        }
+    }
+    let exe_dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
+    let has_flag = std::env::args().any(|a| a == "--portable");
+    if has_flag
+        || exe_dir.join("portable").exists()
+        || exe_dir.join("portable.txt").exists()
+        || exe_dir.join("data").is_dir()
+    {
+        return Some(exe_dir.join("data"));
+    }
+    None
+}
+
 pub fn config_dir() -> PathBuf {
+    if let Some(root) = portable_root() {
+        return root.join("config");
+    }
     dirs::config_dir()
         .unwrap_or_else(|| PathBuf::from("."))
         .join("ym-native")
 }
 
 pub fn data_dir() -> PathBuf {
+    if let Some(root) = portable_root() {
+        return root.join("library");
+    }
     dirs::data_local_dir()
         .unwrap_or_else(|| PathBuf::from("."))
         .join("ym-native")
 }
 
 pub fn cache_dir() -> PathBuf {
+    if let Some(root) = portable_root() {
+        return root.join("cache");
+    }
     dirs::cache_dir()
         .unwrap_or_else(|| PathBuf::from("."))
         .join("ym-native")

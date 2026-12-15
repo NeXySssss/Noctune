@@ -17,9 +17,14 @@ serde_json.workspace = true
 open.workspace = true
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 gpui = "0.3.0"
-gpui_platform = { version = "0.3.0", features = ["wayland"] }
 ym-api = { path = "../ym-api" }
 ym-audio = { path = "../ym-audio" }
 ym-cache = { path = "../ym-cache" }
 ym-os-media = { path = "../ym-os-media" }
 ym-core = { path = "../ym-core" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gpui_platform = { version = "0.3.0", features = ["wayland"] }
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+gpui_platform = "0.3.0"

@@ -18,6 +18,24 @@ pub fn oauth_authorize_url() -> String {
 }
 
 pub fn auth_config_path() -> PathBuf {
+    if let Some(env_dir) = std::env::var_os("YM_PORTABLE_DIR") {
+        if !env_dir.is_empty() {
+            return PathBuf::from(env_dir).join("config").join("auth.json");
+        }
+    }
+    if let Some(exe_dir) = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+    {
+        let has_flag = std::env::args().any(|a| a == "--portable");
+        if has_flag
+            || exe_dir.join("portable").exists()
+            || exe_dir.join("portable.txt").exists()
+            || exe_dir.join("data").is_dir()
+        {
+            return exe_dir.join("data").join("config").join("auth.json");
+        }
+    }
     dirs::config_dir()
         .unwrap_or_else(|| PathBuf::from("."))
         .join("ym-native")

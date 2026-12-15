@@ -1,0 +1,71 @@
+name: Build Windows Portable
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  windows-portable:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build release (x86_64-pc-windows-msvc)
+        shell: pwsh
+        run: cargo build --release -p ym-app
+
+      - name: Package portable archive
+        shell: pwsh
+        run: |
+          $pkg = "dist/YM-Rust-Portable"
+          New-Item -ItemType Directory -Force -Path $pkg | Out-Null
+          Copy-Item "target/release/ym-native.exe" "$pkg/ym-native.exe"
+          New-Item -ItemType File -Force -Path "$pkg/portable" | Out-Null
+          @"
+          YM-Rust (Яндекс Музыка — Portable для Windows x64)
+
+          Запуск: просто запустите ym-native.exe.
+          Все настройки, авторизация, база треков и кеш обложек хранятся рядом в папке data\
+          (пока рядом с ym-native.exe лежит файл-маркер portable).
+
+          Горячие клавиши:
+          - Space: Play / Pause
+          - ← / →: перемотка ±5 сек
+          - F11: Полноэкранный режим
+          - K (в Fullscreen): Режим Караоке
+          - Ctrl + / Ctrl - / Ctrl 0: Масштаб интерфейса
+          - Боковые кнопки мыши / Alt+← / Alt+→: Назад / Вперёд
+          - Ctrl+F: Поиск
+          - ПКМ по треку: Контекстное меню
+          "@ | Set-Content -Encoding UTF8 "$pkg/README.txt"
+          Compress-Archive -Path "$pkg/*" -DestinationPath "dist/ym-native-windows-x64-portable.zip" -Force
+          Get-Item "dist/ym-native-windows-x64-portable.zip"
+
+      - name: Upload portable artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ym-native-windows-x64-portable
+          path: dist/ym-native-windows-x64-portable.zip
+          retention-days: 90
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: windows-portable
+          name: YM-Rust Windows x64 Portable
+          body: |
+            Портативная сборка **YM-Rust (`ym-native.exe`)** для Windows 10/11 x64 (Direct3D 11 + WASAPI).
+            Распакуй архив в любую папку и запускай `ym-native.exe` — все данные хранятся рядом в `data\`.
+          files: dist/ym-native-windows-x64-portable.zip
+          make_latest: true

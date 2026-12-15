@@ -305,15 +305,71 @@ fn start_cpal_sink(
                 let _ = ready_tx.send(Err(anyhow::anyhow!("No default audio output device found")));
                 return;
             };
-            let config = cpal::StreamConfig {
-                channels: 2,
-                sample_rate: cpal::SampleRate(OUTPUT_SAMPLE_RATE),
-                buffer_size: cpal::BufferSize::Default,
+            let (config, out_channels) = match device.supported_output_configs() {
+                Ok(mut ranges) => {
+                    let supports_48k_stereo = ranges.any(|r| {
+                        r.channels() == 2
+                            && r.min_sample_rate().0 <= OUTPUT_SAMPLE_RATE
+                            && r.max_sample_rate().0 >= OUTPUT_SAMPLE_RATE
+                    });
+                    if supports_48k_stereo {
+                        (
+                            cpal::StreamConfig {
+                                channels: 2,
+                                sample_rate: cpal::SampleRate(OUTPUT_SAMPLE_RATE),
+                                buffer_size: cpal::BufferSize::Default,
+                            },
+                            2usize,
+                        )
+                    } else if let Ok(def) = device.default_output_config() {
+                        let cfg = def.config();
+                        let ch = cfg.channels.max(1) as usize;
+                        (cfg, ch)
+                    } else {
+                        (
+                            cpal::StreamConfig {
+                                channels: 2,
+                                sample_rate: cpal::SampleRate(OUTPUT_SAMPLE_RATE),
+                                buffer_size: cpal::BufferSize::Default,
+                            },
+                            2usize,
+                        )
+                    }
+                }
+                Err(_) => (
+                    cpal::StreamConfig {
+                        channels: 2,
+                        sample_rate: cpal::SampleRate(OUTPUT_SAMPLE_RATE),
+                        buffer_size: cpal::BufferSize::Default,
+                    },
+                    2usize,
+                ),
             };
+            let mut stereo_scratch = Vec::<f32>::new();
             let stream = match device.build_output_stream(
                 &config,
                 move |data: &mut [f32], _| {
-                    render_audio_block(&mut cons, &shared, data);
+                    if out_channels == 2 {
+                        render_audio_block(&mut cons, &shared, data);
+                    } else {
+                        let frames = data.len() / out_channels;
+                        stereo_scratch.resize(frames * 2, 0.0);
+                        render_audio_block(&mut cons, &shared, &mut stereo_scratch);
+                        for f in 0..frames {
+                            let l = stereo_scratch[f * 2];
+                            let r = stereo_scratch[f * 2 + 1];
+                            let base = f * out_channels;
+                            if out_channels == 1 {
+                                data[base] = (l + r) * 0.5;
+                            } else {
+                                data[base] = l;
+                                data[base + 1] = r;
+                                for c in 2..out_channels {
+                                    data[base + c] = 0.0;
+                                }
+                            }
+                        }
+                    }
                 },
                 |err| tracing::error!("cpal audio output error: {err}"),
                 None,
