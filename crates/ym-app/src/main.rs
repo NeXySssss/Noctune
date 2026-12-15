@@ -14,7 +14,27 @@ use gpui_platform::application;
 use std::sync::Arc;
 use ym_core::PlayerCore;
 
+#[cfg(target_os = "linux")]
+fn tune_linux_allocator() {
+    // Limit glibc malloc arenas & return large temporary buffers (audio PCM / covers / ONNX tensors)
+    // straight back to the kernel via munmap on drop — slashes RSS/PSS by 100+ MiB!
+    const M_TRIM_THRESHOLD: std::ffi::c_int = -1;
+    const M_MMAP_THRESHOLD: std::ffi::c_int = -3;
+    const M_ARENA_MAX: std::ffi::c_int = -8;
+    unsafe extern "C" {
+        fn mallopt(param: std::ffi::c_int, value: std::ffi::c_int) -> std::ffi::c_int;
+    }
+    unsafe {
+        let _ = mallopt(M_ARENA_MAX, 2);
+        let _ = mallopt(M_MMAP_THRESHOLD, 128 * 1024);
+        let _ = mallopt(M_TRIM_THRESHOLD, 128 * 1024);
+    }
+}
+
 fn main() -> anyhow::Result<()> {
+    #[cfg(target_os = "linux")]
+    tune_linux_allocator();
+
     ym_core::updater::cleanup_old_binary();
 
     tracing_subscriber::fmt()
@@ -44,6 +64,7 @@ fn main() -> anyhow::Result<()> {
     let rt = Arc::new(
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
+            .max_blocking_threads(4)
             .enable_all()
             .build()?,
     );

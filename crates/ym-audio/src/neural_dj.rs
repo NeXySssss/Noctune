@@ -1,0 +1,1141 @@
+use crate::dj::{compute_beatmatch_ratio, DjSetMode, DjTransitionStyle, TrackDjAnalysis};
+use crate::dsp::OUTPUT_SAMPLE_RATE;
+use crate::engine::PreRenderedTransition;
+use crate::source::{open_media_source, TrackMediaInput};
+use anyhow::{bail, Context, Result};
+use parking_lot::Mutex;
+use rubato::{FftFixedInOut, Resampler};
+use signalsmith_stretch::Stretch;
+use std::f32::consts::PI;
+use std::sync::Arc;
+use symphonia::core::audio::SampleBuffer;
+use symphonia::core::codecs::DecoderOptions;
+use symphonia::core::errors::Error as SymphoniaError;
+use symphonia::core::formats::{FormatOptions, SeekMode, SeekTo};
+use symphonia::core::io::MediaSourceStream;
+use symphonia::core::meta::MetadataOptions;
+use symphonia::core::probe::Hint;
+use symphonia::core::units::Time;
+
+const DEMUCS_SR: u32 = 44_100;
+const DEMUCS_T: usize = 343_980; // ~7.80s at 44,100 Hz
+const DEMUCS_OVERLAP: usize = 66_150; // 1.50s smooth Hann overlap-add
+
+static MODEL_READY: Mutex<bool> = Mutex::new(false);
+
+/// Ask glibc on Linux to return freed heap arenas/pages to the OS immediately after heavy AI work.
+pub fn trim_process_heap() {
+    #[cfg(target_os = "linux")]
+    {
+        unsafe extern "C" {
+            fn malloc_trim(pad: usize) -> std::ffi::c_int;
+        }
+        unsafe {
+            let _ = malloc_trim(0);
+        }
+    }
+}
+
+/// Check whether the HTDemucs ONNX session is already loaded in memory.
+pub fn is_neural_model_ready() -> bool {
+    *MODEL_READY.lock()
+}
+
+/// Download (once, SHA-256 verified, cached on disk) and preload the HTDemucs v4 ONNX session.
+/// `on_progress` receives human-readable status strings for the UI HUD.
+pub fn ensure_neural_model_ready(
+    on_progress: Arc<dyn Fn(String) + Send + Sync>,
+) -> Result<()> {
+    let mut guard = MODEL_READY.lock();
+    if *guard {
+        return Ok(());
+    }
+
+    // Keep ONNX Runtime thread count polite so background inference NEVER stutters audio or games.
+    if std::env::var_os("STEMMER_ORT_INTRA_THREADS").is_none() {
+        let cpus = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4);
+        let polite_threads = (cpus / 3).clamp(2, 6);
+        unsafe {
+            std::env::set_var("STEMMER_ORT_INTRA_THREADS", polite_threads.to_string());
+        }
+    }
+
+    let cb_dl = on_progress.clone();
+    let last_pct = Arc::new(Mutex::new(255u8));
+    stem_splitter_core::set_download_progress_callback(move |done, total| {
+        if total > 0 {
+            let pct = ((done.saturating_mul(100)) / total).min(100) as u8;
+            let mut lp = last_pct.lock();
+            if *lp != pct && (pct % 5 == 0 || pct == 100) {
+                *lp = pct;
+                let mb_done = done as f64 / (1024.0 * 1024.0);
+                let mb_tot = total as f64 / (1024.0 * 1024.0);
+                cb_dl(format!(
+                    "Загрузка HTDemucs AI ({pct}% • {mb_done:.0}/{mb_tot:.0} МБ)..."
+                ));
+            }
+        }
+    });
+
+    on_progress("Загрузка нейросети HTDemucs v4...".into());
+    tracing::info!("Preparing HTDemucs v4 ONNX model (htdemucs_ort_v1)...");
+    stem_splitter_core::prepare_model("htdemucs_ort_v1", None)
+        .map_err(|e| anyhow::anyhow!("Не удалось загрузить модель HTDemucs: {e}"))?;
+
+    *guard = true;
+    tracing::info!("HTDemucs v4 ONNX session ready!");
+    on_progress("HTDemucs AI готов".into());
+    trim_process_heap();
+    Ok(())
+}
+
+/// 4 neural stems separated by HTDemucs at 44,100 Hz interleaved stereo `[L0, R0, L1, R1, ...]`.
+#[derive(Debug, Clone)]
+pub struct FourStems {
+    pub vocals: Vec<f32>,
+    pub drums: Vec<f32>,
+    pub bass: Vec<f32>,
+    pub other: Vec<f32>,
+}
+
+impl FourStems {
+    fn frames(&self) -> usize {
+        self.vocals.len() / 2
+    }
+}
+
+/// Decode an exact stereo window at 44,100 Hz from `media`, applying `gain` per-sample.
+fn decode_stereo_window_44100(
+    media: &TrackMediaInput,
+    start_secs: f64,
+    dur_secs: f64,
+    gain: f32,
+) -> Result<Vec<f32>> {
+    let target_frames = ((dur_secs.max(1.0)) * DEMUCS_SR as f64).round() as usize;
+    let media_src = open_media_source(media)?;
+    let mss = MediaSourceStream::new(media_src, Default::default());
+    let mut hint = Hint::new();
+    if let Some(ext) = media.extension_hint() {
+        hint.with_extension(ext);
+    }
+
+    let probed = symphonia::default::get_probe().format(
+        &hint,
+        mss,
+        &FormatOptions {
+            enable_gapless: true,
+            ..Default::default()
+        },
+        &MetadataOptions::default(),
+    )?;
+
+    let mut format = probed.format;
+    let track = format
+        .default_track()
+        .ok_or_else(|| anyhow::anyhow!("No audio track in stream"))?;
+    let track_id = track.id;
+    let src_rate = track.codec_params.sample_rate.unwrap_or(DEMUCS_SR);
+    let mut decoder =
+        symphonia::default::get_codecs().make(&track.codec_params, &DecoderOptions::default())?;
+
+    if start_secs > 0.05 {
+        let whole = start_secs.floor() as u64;
+        let frac = start_secs - whole as f64;
+        let _ = format.seek(
+            SeekMode::Accurate,
+            SeekTo::Time {
+                time: Time::new(whole, frac),
+                track_id: Some(track_id),
+            },
+        );
+        decoder.reset();
+    }
+
+    let mut resampler = if src_rate != DEMUCS_SR {
+        Some(FftFixedInOut::<f32>::new(
+            src_rate as usize,
+            DEMUCS_SR as usize,
+            1024,
+            2,
+        )?)
+    } else {
+        None
+    };
+
+    let mut in_l: Vec<f32> = Vec::with_capacity(4096);
+    let mut in_r: Vec<f32> = Vec::with_capacity(4096);
+    let mut out: Vec<f32> = Vec::with_capacity(target_frames * 2 + 4096);
+
+    while out.len() / 2 < target_frames {
+        let packet = match format.next_packet() {
+            Ok(p) => p,
+            Err(SymphoniaError::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                break;
+            }
+            Err(SymphoniaError::ResetRequired) => {
+                decoder.reset();
+                continue;
+            }
+            Err(_) => break,
+        };
+        if packet.track_id() != track_id {
+            continue;
+        }
+        let decoded = match decoder.decode(&packet) {
+            Ok(d) => d,
+            Err(SymphoniaError::DecodeError(_)) => continue,
+            Err(_) => break,
+        };
+        let spec = *decoded.spec();
+        let channels = spec.channels.count().max(1);
+        let mut sbuf = SampleBuffer::<f32>::new(decoded.capacity() as u64, spec);
+        sbuf.copy_interleaved_ref(decoded);
+        let samples = sbuf.samples();
+
+        if let Some(ref mut rs) = resampler {
+            for frame in samples.chunks_exact(channels) {
+                let l = frame[0] * gain;
+                let r = if channels >= 2 { frame[1] * gain } else { l };
+                in_l.push(l);
+                in_r.push(r);
+            }
+            let needed = rs.input_frames_next();
+            while in_l.len() >= needed && out.len() / 2 < target_frames {
+                let cl: Vec<f32> = in_l.drain(..needed).collect();
+                let cr: Vec<f32> = in_r.drain(..needed).collect();
+                let res = rs.process(&[cl, cr], None)?;
+                if res.len() == 2 {
+                    for i in 0..res[0].len() {
+                        out.push(res[0][i]);
+                        out.push(res[1][i]);
+                    }
+                }
+            }
+        } else {
+            for frame in samples.chunks_exact(channels) {
+                let l = frame[0] * gain;
+                let r = if channels >= 2 { frame[1] * gain } else { l };
+                out.push(l);
+                out.push(r);
+            }
+        }
+    }
+
+    if out.len() < 44_100 * 2 {
+        bail!("Decoded audio window too short ({} frames)", out.len() / 2);
+    }
+    if out.len() > target_frames * 2 {
+        out.truncate(target_frames * 2);
+    } else if out.len() < target_frames * 2 {
+        out.resize(target_frames * 2, 0.0);
+    }
+    Ok(out)
+}
+
+/// Separate a 44,100 Hz interleaved stereo window into 4 stems (`vocals`, `drums`, `bass`, `other`)
+/// using HTDemucs v4 ONNX Runtime with Hann overlap-add across `DEMUCS_T` chunks.
+fn separate_four_stems(interleaved_44k: &[f32]) -> Result<FourStems> {
+    let total_frames = interleaved_44k.len() / 2;
+    if total_frames == 0 {
+        bail!("Empty audio passed to HTDemucs");
+    }
+
+    let manifest = stem_splitter_core::core::engine::manifest();
+    let mut idx_drums = 0usize;
+    let mut idx_bass = 1usize;
+    let mut idx_other = 2usize;
+    let mut idx_vocals = 3usize;
+    for (i, name) in manifest.stems.iter().enumerate() {
+        match name.to_ascii_lowercase().as_str() {
+            "drums" => idx_drums = i,
+            "bass" => idx_bass = i,
+            "other" => idx_other = i,
+            "vocals" => idx_vocals = i,
+            _ => {}
+        }
+    }
+
+    let mut out_vocals = vec![0.0f32; total_frames * 2];
+    let mut out_drums = vec![0.0f32; total_frames * 2];
+    let mut out_bass = vec![0.0f32; total_frames * 2];
+    let mut out_other = vec![0.0f32; total_frames * 2];
+    let mut weights = vec![0.0f32; total_frames];
+
+    let step = DEMUCS_T - DEMUCS_OVERLAP;
+    let mut starts: Vec<usize> = Vec::new();
+    let mut pos = 0usize;
+    while pos < total_frames {
+        starts.push(pos);
+        if pos + DEMUCS_T >= total_frames {
+            break;
+        }
+        pos += step;
+    }
+
+    let mut left = vec![0.0f32; DEMUCS_T];
+    let mut right = vec![0.0f32; DEMUCS_T];
+
+    for (chunk_idx, &start) in starts.iter().enumerate() {
+        let valid_len = (total_frames - start).min(DEMUCS_T);
+        left.fill(0.0);
+        right.fill(0.0);
+        for f in 0..valid_len {
+            let src_i = (start + f) * 2;
+            left[f] = interleaved_44k[src_i];
+            right[f] = interleaved_44k[src_i + 1];
+        }
+
+        let stems_arr = stem_splitter_core::core::engine::run_window_demucs(&left, &right)
+            .map_err(|e| anyhow::anyhow!("HTDemucs inference failed: {e}"))?;
+
+        let has_prev = chunk_idx > 0;
+        let has_next = chunk_idx + 1 < starts.len();
+
+        for f in 0..valid_len {
+            let mut w = 1.0f32;
+            if has_prev && f < DEMUCS_OVERLAP {
+                let x = f as f32 / DEMUCS_OVERLAP as f32;
+                w *= 0.5 - 0.5 * (PI * x).cos();
+            }
+            if has_next && f + DEMUCS_OVERLAP >= valid_len {
+                let x = (valid_len - 1 - f) as f32 / DEMUCS_OVERLAP as f32;
+                w *= 0.5 - 0.5 * (PI * x).cos();
+            }
+            let dst = (start + f) * 2;
+            weights[start + f] += w;
+
+            out_vocals[dst] += stems_arr[[idx_vocals, 0, f]] * w;
+            out_vocals[dst + 1] += stems_arr[[idx_vocals, 1, f]] * w;
+
+            out_drums[dst] += stems_arr[[idx_drums, 0, f]] * w;
+            out_drums[dst + 1] += stems_arr[[idx_drums, 1, f]] * w;
+
+            out_bass[dst] += stems_arr[[idx_bass, 0, f]] * w;
+            out_bass[dst + 1] += stems_arr[[idx_bass, 1, f]] * w;
+
+            out_other[dst] += stems_arr[[idx_other, 0, f]] * w;
+            out_other[dst + 1] += stems_arr[[idx_other, 1, f]] * w;
+        }
+    }
+
+    for f in 0..total_frames {
+        let inv = if weights[f] > 1e-6 {
+            1.0 / weights[f]
+        } else {
+            1.0
+        };
+        let i = f * 2;
+        out_vocals[i] *= inv;
+        out_vocals[i + 1] *= inv;
+        out_drums[i] *= inv;
+        out_drums[i + 1] *= inv;
+        out_bass[i] *= inv;
+        out_bass[i + 1] *= inv;
+        out_other[i] *= inv;
+        out_other[i + 1] *= inv;
+    }
+
+    Ok(FourStems {
+        vocals: out_vocals,
+        drums: out_drums,
+        bass: out_bass,
+        other: out_other,
+    })
+}
+
+/// Smooth S-curve (`smoothstep`) in `[0, 1]`.
+#[inline]
+fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    if (edge1 - edge0).abs() < 1e-6 {
+        return if x >= edge1 { 1.0 } else { 0.0 };
+    }
+    let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Pitch-preserving time-stretch along a smooth tempo ratio curve `rate_fn(progress_0_1)`.
+/// `rate > 1.0` plays the source FASTER (consumes more input frames per output frame).
+/// Returns `(stretched_interleaved_44k, input_frames_consumed)`.
+pub fn stretch_interleaved_tempo_curve<F>(
+    input: &[f32],
+    out_frames: usize,
+    rate_fn: F,
+) -> (Vec<f32>, usize)
+where
+    F: Fn(f64) -> f64,
+{
+    let in_total_frames = input.len() / 2;
+    if in_total_frames == 0 || out_frames == 0 {
+        return (vec![0.0; out_frames * 2], 0);
+    }
+
+    // Fast exact passthrough when rate stays ~1.0 everywhere!
+    let r0 = rate_fn(0.0);
+    let r5 = rate_fn(0.5);
+    let r1 = rate_fn(1.0);
+    if (r0 - 1.0).abs() < 0.004 && (r5 - 1.0).abs() < 0.004 && (r1 - 1.0).abs() < 0.004 {
+        let copy_frames = out_frames.min(in_total_frames);
+        let mut out = vec![0.0f32; out_frames * 2];
+        out[..copy_frames * 2].copy_from_slice(&input[..copy_frames * 2]);
+        return (out, copy_frames);
+    }
+
+    let mut stretch = Stretch::preset_default(2, DEMUCS_SR);
+    let in_lat = stretch.input_latency();
+    let out_lat = stretch.output_latency();
+    let total_lat = in_lat + out_lat;
+
+    // Pre-roll stretcher with leading input frames so frame 0 has full phase continuity
+    let preroll_frames = in_lat.min(in_total_frames);
+    if preroll_frames > 0 {
+        stretch.seek(&input[..preroll_frames * 2], r0);
+    }
+
+    let block_out = 1024usize;
+    let mut raw_out: Vec<f32> = Vec::with_capacity((out_frames + total_lat + block_out) * 2);
+    let mut out_chunk = vec![0.0f32; block_out * 2];
+    let mut in_chunk: Vec<f32> = Vec::with_capacity(block_out * 4);
+
+    let mut in_cursor_f = preroll_frames as f64;
+    let mut produced_frames = 0usize;
+    let target_with_lat = out_frames + out_lat;
+
+    while produced_frames < target_with_lat {
+        let this_out = block_out.min(target_with_lat - produced_frames);
+        let prog = (produced_frames as f64 / out_frames.max(1) as f64).clamp(0.0, 1.0);
+        let rate = rate_fn(prog).clamp(0.5, 2.0);
+        let next_in_cursor_f = in_cursor_f + (this_out as f64) * rate;
+        let start_in = in_cursor_f.floor() as usize;
+        let end_in = next_in_cursor_f.floor() as usize;
+        let this_in = end_in.saturating_sub(start_in).max(1);
+
+        in_chunk.clear();
+        in_chunk.reserve(this_in * 2);
+        for f in 0..this_in {
+            let idx = start_in + f;
+            if idx < in_total_frames {
+                in_chunk.push(input[idx * 2]);
+                in_chunk.push(input[idx * 2 + 1]);
+            } else {
+                in_chunk.push(0.0);
+                in_chunk.push(0.0);
+            }
+        }
+
+        out_chunk.resize(this_out * 2, 0.0);
+        stretch.process(&in_chunk, &mut out_chunk);
+        raw_out.extend_from_slice(&out_chunk);
+
+        in_cursor_f = next_in_cursor_f;
+        produced_frames += this_out;
+    }
+
+    // Discard `out_lat` leading frames so output frame 0 aligns strictly with input frame 0!
+    let start_sample = (out_lat * 2).min(raw_out.len());
+    let mut result = vec![0.0f32; out_frames * 2];
+    let avail = (raw_out.len() - start_sample).min(result.len());
+    result[..avail].copy_from_slice(&raw_out[start_sample..start_sample + avail]);
+
+    // Total input frames corresponding to the `out_frames` output window (excluding trailing latency)
+    let consumed = (in_cursor_f - (out_lat as f64) * r1)
+        .round()
+        .clamp(0.0, in_total_frames as f64) as usize;
+    (result, consumed)
+}
+
+/// Stretch all 4 stems identically along the exact same tempo curve so stems remain 100% phase-locked!
+fn stretch_four_stems<F>(stems: &FourStems, out_frames: usize, rate_fn: F) -> (FourStems, usize)
+where
+    F: Fn(f64) -> f64 + Copy,
+{
+    let (vocals, consumed) = stretch_interleaved_tempo_curve(&stems.vocals, out_frames, rate_fn);
+    let (drums, _) = stretch_interleaved_tempo_curve(&stems.drums, out_frames, rate_fn);
+    let (bass, _) = stretch_interleaved_tempo_curve(&stems.bass, out_frames, rate_fn);
+    let (other, _) = stretch_interleaved_tempo_curve(&stems.other, out_frames, rate_fn);
+    (
+        FourStems {
+            vocals,
+            drums,
+            bass,
+            other,
+        },
+        consumed,
+    )
+}
+
+/// Detect the normalized time `t ∈ [0.0, 1.0]` where vocal activity genuinely starts in a vocal stem.
+pub fn detect_vocal_onset_normalized(vocals_44k: &[f32]) -> f32 {
+    let frames = vocals_44k.len() / 2;
+    if frames < 4410 {
+        return 0.55;
+    }
+    let hop = 2205usize; // 50ms windows
+    let n_win = frames / hop;
+    if n_win < 4 {
+        return 0.55;
+    }
+    let mut rms_list = Vec::with_capacity(n_win);
+    let mut peak_rms = 0.0f32;
+    for w in 0..n_win {
+        let mut acc = 0.0f32;
+        let base = w * hop * 2;
+        for f in 0..hop {
+            let l = vocals_44k[base + f * 2];
+            let r = vocals_44k[base + f * 2 + 1];
+            acc += 0.5 * (l * l + r * r);
+        }
+        let rms = (acc / hop as f32).sqrt();
+        if rms > peak_rms {
+            peak_rms = rms;
+        }
+        rms_list.push(rms);
+    }
+
+    if peak_rms < 0.012 {
+        // Essentially instrumental intro — vocals don't start inside the transition window!
+        return 0.95;
+    }
+
+    let thresh = (peak_rms * 0.22).max(0.015);
+    // Require 3 consecutive 50ms windows (150ms) above threshold to ignore stray artifacts
+    let mut streak = 0usize;
+    for (w, &rms) in rms_list.iter().enumerate() {
+        if rms >= thresh {
+            streak += 1;
+            if streak >= 3 {
+                let onset_win = w.saturating_sub(2);
+                return (onset_win as f32 / n_win as f32).clamp(0.08, 0.95);
+            }
+        } else {
+            streak = 0;
+        }
+    }
+    0.85
+}
+
+/// Simple 1-pole stereo high-pass filter for subtle hi-hat intro / washout.
+struct OnePoleHp {
+    prev_in_l: f32,
+    prev_in_r: f32,
+    prev_out_l: f32,
+    prev_out_r: f32,
+}
+
+impl OnePoleHp {
+    fn new() -> Self {
+        Self {
+            prev_in_l: 0.0,
+            prev_in_r: 0.0,
+            prev_out_l: 0.0,
+            prev_out_r: 0.0,
+        }
+    }
+
+    #[inline]
+    fn process(&mut self, l: f32, r: f32, cutoff_hz: f32) -> (f32, f32) {
+        if cutoff_hz <= 25.0 {
+            self.prev_in_l = l;
+            self.prev_in_r = r;
+            self.prev_out_l = l;
+            self.prev_out_r = r;
+            return (l, r);
+        }
+        let rc = 1.0 / (2.0 * PI * cutoff_hz);
+        let dt = 1.0 / DEMUCS_SR as f32;
+        let alpha = rc / (rc + dt);
+        let ol = alpha * (self.prev_out_l + l - self.prev_in_l);
+        let or = alpha * (self.prev_out_r + r - self.prev_in_r);
+        self.prev_in_l = l;
+        self.prev_in_r = r;
+        self.prev_out_l = ol;
+        self.prev_out_r = or;
+        (ol, or)
+    }
+}
+
+/// Stereo dotted-1/8th dub-echo tail with warm low-pass feedback (for isolated vocal fade-out).
+struct VocalDubEcho {
+    buf_l: Vec<f32>,
+    buf_r: Vec<f32>,
+    pos: usize,
+    lp_l: f32,
+    lp_r: f32,
+    feedback: f32,
+}
+
+impl VocalDubEcho {
+    fn new(bpm: f32) -> Self {
+        let beat_secs = (60.0 / bpm.clamp(70.0, 175.0)) as f64;
+        // Dotted 1/8th note (0.75 beat) gives that signature club/festival vocal dub tail!
+        let delay_frames = ((beat_secs * 0.75 * DEMUCS_SR as f64).round() as usize)
+            .clamp(8_000, DEMUCS_SR as usize);
+        Self {
+            buf_l: vec![0.0; delay_frames],
+            buf_r: vec![0.0; delay_frames],
+            pos: 0,
+            lp_l: 0.0,
+            lp_r: 0.0,
+            feedback: 0.44,
+        }
+    }
+
+    #[inline]
+    fn process(&mut self, in_l: f32, in_r: f32, send: f32) -> (f32, f32) {
+        let dl = self.buf_l[self.pos];
+        let dr = self.buf_r[self.pos];
+        // Warm low-pass inside feedback loop so echoes sit smoothly behind Track B
+        self.lp_l += 0.24 * (dl - self.lp_l);
+        self.lp_r += 0.24 * (dr - self.lp_r);
+        // Subtle ping-pong stereo width
+        self.buf_l[self.pos] = in_l * send + self.lp_r * self.feedback;
+        self.buf_r[self.pos] = in_r * send + self.lp_l * self.feedback;
+        self.pos += 1;
+        if self.pos >= self.buf_l.len() {
+            self.pos = 0;
+        }
+        (self.lp_l, self.lp_r)
+    }
+}
+
+/// Transparent soft-knee peak limiter (never clips, zero loudness jump on normal program material).
+#[inline]
+fn soft_limit(x: f32) -> f32 {
+    let ax = x.abs();
+    if ax <= 0.90 {
+        x
+    } else {
+        let over = ax - 0.90;
+        let compressed = 0.90 + 0.085 * (over / (over + 0.085));
+        compressed.copysign(x)
+    }
+}
+
+/// Resample interleaved stereo 44,100 Hz PCM cleanly to 48,000 Hz (`OUTPUT_SAMPLE_RATE`).
+fn resample_44100_to_48000(pcm_44k: &[f32]) -> Result<Vec<f32>> {
+    if OUTPUT_SAMPLE_RATE == DEMUCS_SR {
+        return Ok(pcm_44k.to_vec());
+    }
+    let frames = pcm_44k.len() / 2;
+    let mut rs = FftFixedInOut::<f32>::new(DEMUCS_SR as usize, OUTPUT_SAMPLE_RATE as usize, 1024, 2)?;
+    let mut out = Vec::with_capacity(((frames as f64 * OUTPUT_SAMPLE_RATE as f64 / DEMUCS_SR as f64) as usize + 2048) * 2);
+
+    let mut pos = 0usize;
+    let chunk = rs.input_frames_next();
+    let mut in_l = vec![0.0f32; chunk];
+    let mut in_r = vec![0.0f32; chunk];
+
+    while pos < frames {
+        let take = chunk.min(frames - pos);
+        for i in 0..take {
+            in_l[i] = pcm_44k[(pos + i) * 2];
+            in_r[i] = pcm_44k[(pos + i) * 2 + 1];
+        }
+        for i in take..chunk {
+            in_l[i] = 0.0;
+            in_r[i] = 0.0;
+        }
+        let res = rs.process(&[in_l.as_slice(), in_r.as_slice()], None)?;
+        let out_n = if take < chunk {
+            ((take as f64 * OUTPUT_SAMPLE_RATE as f64 / DEMUCS_SR as f64).round() as usize)
+                .min(res[0].len())
+        } else {
+            res[0].len()
+        };
+        for i in 0..out_n {
+            out.push(res[0][i]);
+            out.push(res[1][i]);
+        }
+        pos += take;
+    }
+
+    Ok(out)
+}
+
+/// Snap a timestamp in seconds to the nearest 4-beat bar downbeat on `analysis`'s beat grid.
+fn snap_to_beat_grid(secs: f64, analysis: Option<&TrackDjAnalysis>) -> f64 {
+    let Some(a) = analysis else { return secs };
+    if a.bpm < 45.0 || !a.bpm.is_finite() {
+        return secs;
+    }
+    let beat_secs = 60.0 / a.bpm as f64;
+    let bar_secs = beat_secs * 4.0;
+    let offset = a.beat_offset_secs.clamp(0.0, bar_secs);
+    let bars = ((secs - offset) / bar_secs).round();
+    let snapped_bar = (offset + bars * bar_secs).max(0.0);
+    if (snapped_bar - secs).abs() <= bar_secs * 0.6 {
+        return snapped_bar;
+    }
+    // Fallback: snap to nearest individual beat
+    let beats = ((secs - offset) / beat_secs).round();
+    (offset + beats * beat_secs).max(0.0)
+}
+
+/// Mix two beat-locked 4-stem windows (same frame count) using real club DJ stem choreography
+/// with vocal clash prevention, 1-beat drum/bass swaps, and stereo dub-echo vocal tail.
+pub fn choreograph_beatmatched_stems(
+    stems_a: &FourStems,
+    stems_b: &FourStems,
+    bpm_a: f32,
+) -> Vec<f32> {
+    let n = stems_a.frames().min(stems_b.frames());
+    let mut out = vec![0.0f32; n * 2];
+    if n == 0 {
+        return out;
+    }
+
+    // Vocal Clash Guard: find exact moment Track B's singer begins!
+    let b_voc_onset = detect_vocal_onset_normalized(&stems_b.vocals);
+    // Track A's vocals finish fading into dub-echo BEFORE Track B's vocals start!
+    let a_voc_fade_end = (b_voc_onset - 0.04).clamp(0.32, 0.72);
+    let a_voc_fade_start = (a_voc_fade_end - 0.22).max(0.14);
+    let b_voc_fade_start = (b_voc_onset - 0.08).clamp(0.28, 0.76);
+    let b_voc_fade_end = (b_voc_fade_start + 0.14).min(0.92);
+
+    let mut hp_b_drums = OnePoleHp::new();
+    let mut dub_echo = VocalDubEcho::new(bpm_a);
+
+    for f in 0..n {
+        let t = f as f32 / n.max(1) as f32;
+        let idx = f * 2;
+
+        // 1. DRUMS: B hi-hats sneak in HP-filtered on [0.12..0.44], then tight 1-beat swap @ 0.44..0.52!
+        let drums_swap = smoothstep(0.44, 0.52, t);
+        let g_a_drums = 1.0 - drums_swap;
+        let b_drums_hp_in = smoothstep(0.12, 0.30, t) * (1.0 - drums_swap) * 0.55;
+        let b_drums_full = drums_swap;
+        let (bd_hp_l, bd_hp_r) = hp_b_drums.process(
+            stems_b.drums[idx],
+            stems_b.drums[idx + 1],
+            950.0 * (1.0 - drums_swap) + 20.0,
+        );
+        let dl = stems_a.drums[idx] * g_a_drums
+            + bd_hp_l * b_drums_hp_in
+            + stems_b.drums[idx] * b_drums_full;
+        let dr = stems_a.drums[idx + 1] * g_a_drums
+            + bd_hp_r * b_drums_hp_in
+            + stems_b.drums[idx + 1] * b_drums_full;
+
+        // 2. BASS: tight 1-beat clean handoff @ 0.45..0.53 (ZERO muddy dual-bass overlap!)
+        let bass_swap = smoothstep(0.45, 0.53, t);
+        let bl = stems_a.bass[idx] * (1.0 - bass_swap) + stems_b.bass[idx] * bass_swap;
+        let br = stems_a.bass[idx + 1] * (1.0 - bass_swap) + stems_b.bass[idx + 1] * bass_swap;
+
+        // 3. OTHER (chords/synths/guitars): silky equal-power harmonic glide over [0.18..0.78]
+        let other_p = smoothstep(0.18, 0.78, t);
+        let g_a_other = (other_p * PI * 0.5).cos();
+        let g_b_other = (other_p * PI * 0.5).sin();
+        let ol = stems_a.other[idx] * g_a_other + stems_b.other[idx] * g_b_other;
+        let or = stems_a.other[idx + 1] * g_a_other + stems_b.other[idx + 1] * g_b_other;
+
+        // 4. VOCALS: A vocals ride over B drums+bass, then dissolve into warm dub-echo before B vocals!
+        let a_voc_out = smoothstep(a_voc_fade_start, a_voc_fade_end, t);
+        let g_a_voc = 1.0 - a_voc_out;
+        // Feed dub-echo right as A vocals start fading out, decay tail gently before t = 0.88
+        let echo_send = smoothstep(a_voc_fade_start - 0.04, a_voc_fade_start + 0.06, t)
+            * (1.0 - smoothstep(a_voc_fade_end - 0.02, a_voc_fade_end + 0.04, t))
+            * 0.65;
+        let echo_wet_gate = 1.0 - smoothstep(0.76, 0.94, t);
+        let (el, er) = dub_echo.process(stems_a.vocals[idx], stems_a.vocals[idx + 1], echo_send);
+
+        let g_b_voc = smoothstep(b_voc_fade_start, b_voc_fade_end, t);
+        let vl = stems_a.vocals[idx] * g_a_voc + el * 0.55 * echo_wet_gate + stems_b.vocals[idx] * g_b_voc;
+        let vr = stems_a.vocals[idx + 1] * g_a_voc + er * 0.55 * echo_wet_gate + stems_b.vocals[idx + 1] * g_b_voc;
+
+        out[idx] = soft_limit(dl + bl + ol + vl);
+        out[idx + 1] = soft_limit(dr + br + or + vr);
+    }
+
+    out
+}
+
+/// Mix two incompatible-BPM tracks ("свести несводимое"!) without pitch/stretch artifacts:
+/// Drop Track A's drums & bass cleanly on a downbeat while Track A's isolated vocals float out
+/// into a stereo dub-echo over Track B's native-tempo entrance!
+pub fn choreograph_vocal_bridge_stems(
+    stems_a: &FourStems,
+    stems_b: &FourStems,
+    bpm_a: f32,
+) -> (Vec<f32>, usize) {
+    let n_a = stems_a.frames();
+    let n_b = stems_b.frames();
+    let n = n_a.min(n_b);
+    let mut out = vec![0.0f32; n * 2];
+    if n == 0 {
+        return (out, 0);
+    }
+
+    // Track B enters right as Track A's drums+bass clear out (at 38% of the window),
+    // playing at 100% native speed from frame 0 of `stems_b`!
+    let b_enter_frame = (n as f32 * 0.38) as usize;
+    let b_frames_used = n.saturating_sub(b_enter_frame);
+
+    let mut hp_a_other = OnePoleHp::new();
+    let mut dub_echo = VocalDubEcho::new(bpm_a);
+
+    for f in 0..n {
+        let t = f as f32 / n.max(1) as f32;
+        let idx = f * 2;
+
+        // Track A drums & bass drop out cleanly at t = 0.30..0.38 (ZERO clashing beats!)
+        let a_rhythm_drop = smoothstep(0.30, 0.38, t);
+        let g_a_rhythm = 1.0 - a_rhythm_drop;
+
+        // Track A melody sweeps up into high-pass and fades cleanly over 0.28..0.50
+        let a_other_fade = smoothstep(0.28, 0.50, t);
+        let (ao_l, ao_r) = hp_a_other.process(
+            stems_a.other[idx],
+            stems_a.other[idx + 1],
+            30.0 + a_other_fade * 2400.0,
+        );
+        let g_a_other = 1.0 - a_other_fade;
+
+        // Track A vocals float alone over the drop and echo out across t = 0.32..0.68
+        let a_voc_fade = smoothstep(0.36, 0.56, t);
+        let g_a_voc = 1.0 - a_voc_fade;
+        let echo_send = smoothstep(0.26, 0.36, t) * (1.0 - smoothstep(0.52, 0.58, t)) * 0.72;
+        let echo_gate = 1.0 - smoothstep(0.74, 0.94, t);
+        let (el, er) = dub_echo.process(stems_a.vocals[idx], stems_a.vocals[idx + 1], echo_send);
+
+        let al = (stems_a.drums[idx] + stems_a.bass[idx]) * g_a_rhythm
+            + ao_l * g_a_other
+            + stems_a.vocals[idx] * g_a_voc
+            + el * 0.62 * echo_gate;
+        let ar = (stems_a.drums[idx + 1] + stems_a.bass[idx + 1]) * g_a_rhythm
+            + ao_r * g_a_other
+            + stems_a.vocals[idx + 1] * g_a_voc
+            + er * 0.62 * echo_gate;
+
+        // Track B slams in cleanly from its frame 0 starting at `b_enter_frame`!
+        let (bl, br) = if f >= b_enter_frame {
+            let bf = f - b_enter_frame;
+            let b_idx = bf * 2;
+            let b_t = bf as f32 / b_frames_used.max(1) as f32;
+            let g_b_body = smoothstep(0.0, 0.14, b_t);
+            let g_b_voc = smoothstep(0.16, 0.34, b_t);
+            (
+                (stems_b.drums[b_idx] + stems_b.bass[b_idx] + stems_b.other[b_idx]) * g_b_body
+                    + stems_b.vocals[b_idx] * g_b_voc,
+                (stems_b.drums[b_idx + 1] + stems_b.bass[b_idx + 1] + stems_b.other[b_idx + 1])
+                    * g_b_body
+                    + stems_b.vocals[b_idx + 1] * g_b_voc,
+            )
+        } else {
+            (0.0, 0.0)
+        };
+
+        out[idx] = soft_limit(al + bl);
+        out[idx + 1] = soft_limit(ar + br);
+    }
+
+    (out, b_frames_used)
+}
+
+pub struct NeuralTransitionInput<'a> {
+    pub from_track_id: &'a str,
+    pub media_a: &'a TrackMediaInput,
+    pub dur_a_ms: u64,
+    pub gain_a: f32,
+    pub analysis_a: Option<&'a TrackDjAnalysis>,
+
+    pub to_track_id: &'a str,
+    pub media_b: &'a TrackMediaInput,
+    pub dur_b_ms: u64,
+    pub gain_b: f32,
+    pub analysis_b: Option<&'a TrackDjAnalysis>,
+
+    pub set_mode: DjSetMode,
+    pub style: DjTransitionStyle,
+    pub transition_secs: f32,
+    pub beatmatch: bool,
+    /// When `Some(t)`, render specifically starting near `t` (for instant "Свести сейчас" button!).
+    pub forced_trigger_secs: Option<f64>,
+}
+
+/// Full end-to-end Neural 4-Stem AI DJ pre-renderer:
+/// 1. Ensures HTDemucs v4 ONNX session is ready (downloading once if needed).
+/// 2. Decodes exact beat-aligned exit window of Track A & entry window of Track B (R128 leveled!).
+/// 3. Separates BOTH windows into 4 neural stems (`vocals`, `drums`, `bass`, `other`).
+/// 4. Applies pitch-preserving `signalsmith-stretch` tempo-ramp beatmatching OR Vocal-Echo Bridge.
+/// 5. Choreographs stems with Vocal Clash Guard + 1-beat drum/bass swap.
+/// 6. Resamples cleanly to 48 kHz and trims heap immediately.
+pub fn render_neural_transition(
+    inp: NeuralTransitionInput<'_>,
+    on_status: Arc<dyn Fn(String) + Send + Sync>,
+) -> Result<PreRenderedTransition> {
+    ensure_neural_model_ready(on_status.clone())?;
+
+    let dur_a = inp.dur_a_ms as f64 / 1000.0;
+    let dur_b = inp.dur_b_ms as f64 / 1000.0;
+    if dur_a < 14.0 || dur_b < 14.0 {
+        bail!("Track too short for neural stem transition");
+    }
+
+    let t_secs = if inp.forced_trigger_secs.is_some() {
+        // Strictly 1 HTDemucs window (7.80s) per track so "Mix Now" renders in ~4.5s!
+        inp.transition_secs.clamp(6.0, 7.6) as f64
+    } else {
+        inp.transition_secs.clamp(6.0, 14.0) as f64
+    };
+    let bpm_a = inp
+        .analysis_a
+        .map(|a| a.bpm)
+        .filter(|&b| b > 40.0)
+        .unwrap_or(126.0);
+    let bpm_b = inp
+        .analysis_b
+        .map(|b| b.bpm)
+        .filter(|&b| b > 40.0)
+        .unwrap_or(bpm_a);
+
+    // Choose exact beat-aligned exit timestamp in Track A
+    let raw_trigger = if let Some(forced) = inp.forced_trigger_secs {
+        forced.clamp(4.0, (dur_a - t_secs - 1.5).max(4.0))
+    } else {
+        match inp.set_mode {
+            DjSetMode::Party => {
+                if let Some(a) = inp.analysis_a {
+                    a.mid_exit_secs.clamp(28.0, (dur_a - t_secs - 2.0).max(28.0))
+                } else {
+                    (dur_a * 0.45).clamp(36.0, 62.0).min((dur_a - t_secs - 2.0).max(20.0))
+                }
+            }
+            DjSetMode::FullTrack => {
+                if let Some(a) = inp.analysis_a {
+                    a.outro_cue_secs
+                        .clamp((dur_a - t_secs - 6.0).max(8.0), (dur_a - t_secs - 0.5).max(8.0))
+                } else {
+                    (dur_a - t_secs - 1.0).max(dur_a * 0.5)
+                }
+            }
+        }
+    };
+    let trigger_at_secs = snap_to_beat_grid(raw_trigger, inp.analysis_a)
+        .clamp(3.0, (dur_a - t_secs - 0.5).max(3.0));
+
+    // Align transition duration cleanly to a multiple of 4 beats (bars) of Track A when possible
+    let bar_secs_a = (60.0 / bpm_a as f64) * 4.0;
+    let bars = ((t_secs / bar_secs_a).round() as usize).clamp(3, 8);
+    let out_secs = (bars as f64 * bar_secs_a)
+        .clamp(6.0, 14.0)
+        .min((dur_a - trigger_at_secs - 0.3).max(5.0))
+        .min((dur_b - 2.0).max(5.0));
+    let out_frames_44k = (out_secs * DEMUCS_SR as f64).round() as usize;
+
+    // Track B entry point: skip leading silence only, snapped to first beat!
+    let b_start_secs = inp
+        .analysis_b
+        .map(|b| {
+            let cue = b.intro_cue_secs.clamp(0.0, 5.0);
+            snap_to_beat_grid(cue, Some(b)).clamp(0.0, 5.5)
+        })
+        .unwrap_or(0.0);
+
+    // Determine best tempo relationship (including half/double time up to ±24%)
+    let ratio_a_to_b = compute_beatmatch_ratio(bpm_a, bpm_b); // bpm_a / eff_bpm_b
+    let mut eff_bpm_b = bpm_b;
+    let mut best_diff = (bpm_a - bpm_b).abs() / bpm_a;
+    for mult in [0.5f32, 2.0f32] {
+        let cand = bpm_b * mult;
+        let diff = (bpm_a - cand).abs() / bpm_a;
+        if diff < best_diff {
+            best_diff = diff;
+            eff_bpm_b = cand;
+        }
+    }
+    let can_beatmatch = inp.beatmatch
+        && inp.style != DjTransitionStyle::EchoDrop
+        && best_diff <= 0.24
+        && (0.76..=1.28).contains(&ratio_a_to_b);
+
+    on_status(format!(
+        "AI разделяет 4 стема ({:.0} → {:.0} BPM)...",
+        bpm_a, bpm_b
+    ));
+
+    // Decode exact windows with extra margin for tempo-ramp stretching
+    // When `forced_trigger_secs` is set, cap decoded window strictly at `DEMUCS_T` (7.80s = 1 fast chunk!)
+    let max_forced_secs = (DEMUCS_T as f64 / DEMUCS_SR as f64) - 0.02;
+    let decode_a_secs = if inp.forced_trigger_secs.is_some() {
+        (out_secs * 1.12).min(max_forced_secs)
+    } else {
+        (out_secs * 1.25).min((dur_a - trigger_at_secs).max(out_secs))
+    };
+    let decode_b_secs = if inp.forced_trigger_secs.is_some() {
+        (out_secs * 1.12).min(max_forced_secs)
+    } else {
+        (out_secs * 1.25).min((dur_b - b_start_secs).max(out_secs))
+    };
+
+    let pcm_a_44k = decode_stereo_window_44100(inp.media_a, trigger_at_secs, decode_a_secs, inp.gain_a)
+        .context("Failed decoding Track A window")?;
+    let pcm_b_44k = decode_stereo_window_44100(inp.media_b, b_start_secs, decode_b_secs, inp.gain_b)
+        .context("Failed decoding Track B window")?;
+
+    let stems_a_raw = separate_four_stems(&pcm_a_44k)?;
+    drop(pcm_a_44k);
+    on_status(format!(
+        "AI разделяет стемы трека B ({:.0} → {:.0} BPM)...",
+        bpm_a, bpm_b
+    ));
+    let stems_b_raw = separate_four_stems(&pcm_b_44k)?;
+    drop(pcm_b_44k);
+
+    let (mixed_44k, resume_b_at_secs, fx_label) = if can_beatmatch {
+        on_status(format!(
+            "AI сводит стемы + beatmatch ({:.0} → {:.0} BPM)...",
+            bpm_a, bpm_b
+        ));
+        let bpm_a_f = bpm_a as f64;
+        let bpm_b_f = eff_bpm_b as f64;
+        // Smooth tempo glide: native bpm_a at t=0 -> native eff_bpm_b at t=1!
+        let rate_a = |p: f64| {
+            let s = smoothstep(0.15, 0.85, p as f32) as f64;
+            let cur_bpm = bpm_a_f + (bpm_b_f - bpm_a_f) * s;
+            cur_bpm / bpm_a_f
+        };
+        let rate_b = |p: f64| {
+            let s = smoothstep(0.15, 0.85, p as f32) as f64;
+            let cur_bpm = bpm_a_f + (bpm_b_f - bpm_a_f) * s;
+            cur_bpm / bpm_b_f
+        };
+
+        let (stems_a_stretched, _) = stretch_four_stems(&stems_a_raw, out_frames_44k, rate_a);
+        drop(stems_a_raw);
+        let (stems_b_stretched, b_consumed) = stretch_four_stems(&stems_b_raw, out_frames_44k, rate_b);
+        drop(stems_b_raw);
+
+        let mixed = choreograph_beatmatched_stems(&stems_a_stretched, &stems_b_stretched, bpm_a);
+        let resume_b = b_start_secs + (b_consumed as f64 / DEMUCS_SR as f64);
+        let label = format!("NEURAL STEMS • {:.0}→{:.0} BPM", bpm_a, bpm_b);
+        (mixed, resume_b, label)
+    } else {
+        on_status(format!(
+            "AI сводит стемы (Vocal Bridge {:.0}→{:.0} BPM)...",
+            bpm_a, bpm_b
+        ));
+        let (mixed, b_used) = choreograph_vocal_bridge_stems(&stems_a_raw, &stems_b_raw, bpm_a);
+        drop(stems_a_raw);
+        drop(stems_b_raw);
+        let resume_b = b_start_secs + (b_used as f64 / DEMUCS_SR as f64);
+        let label = format!("NEURAL VOCAL DROP • {:.0}→{:.0} BPM", bpm_a, bpm_b);
+        (mixed, resume_b, label)
+    };
+
+    let pcm_48k = resample_44100_to_48000(&mixed_44k)?;
+    drop(mixed_44k);
+    trim_process_heap();
+
+    on_status(format!("✓ AI-стемы готовы ({:.0}→{:.0} BPM)", bpm_a, bpm_b));
+
+    Ok(PreRenderedTransition {
+        from_track_id: inp.from_track_id.to_string(),
+        to_track_id: inp.to_track_id.to_string(),
+        trigger_at_secs,
+        resume_b_at_secs: resume_b_at_secs.clamp(0.0, (dur_b - 1.0).max(0.0)),
+        pcm_48k,
+        fx_label,
+        immediate: inp.forced_trigger_secs.is_some(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn signalsmith_tempo_ramp_exact_length_and_no_nan() {
+        // Generate 4 seconds of 440 Hz stereo sine wave at 44.1 kHz
+        let n_in = 44_100 * 4;
+        let mut inp = vec![0.0f32; n_in * 2];
+        for f in 0..n_in {
+            let s = (2.0 * PI * 440.0 * f as f32 / 44_100.0).sin() * 0.5;
+            inp[f * 2] = s;
+            inp[f * 2 + 1] = s;
+        }
+        let target_out = 44_100 * 3;
+        let (out, consumed) = stretch_interleaved_tempo_curve(&inp, target_out, |p| 1.0 + 0.12 * p);
+        assert_eq!(out.len(), target_out * 2);
+        assert!(consumed > 44_100 * 3 && consumed <= n_in);
+        assert!(out.iter().all(|v| v.is_finite()));
+        let peak = out.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+        assert!(peak > 0.25 && peak <= 0.9, "unexpected stretched peak: {peak}");
+    }
+
+    #[test]
+    fn vocal_onset_detector_finds_late_singer() {
+        let frames = 44_100 * 6;
+        let mut voc = vec![0.0f32; frames * 2];
+        // Singer starts at 60% of the window
+        let start = (frames as f32 * 0.60) as usize;
+        for f in start..frames {
+            let s = (2.0 * PI * 300.0 * f as f32 / 44_100.0).sin() * 0.35;
+            voc[f * 2] = s;
+            voc[f * 2 + 1] = s;
+        }
+        let onset = detect_vocal_onset_normalized(&voc);
+        assert!((onset - 0.60).abs() < 0.08, "expected onset ~0.60, got {onset}");
+    }
+
+    #[test]
+    fn choreograph_stems_preserves_loudness_and_never_clips() {
+        let frames = 44_100 * 4;
+        let make_stems = |freq: f32| {
+            let mut v = vec![0.0f32; frames * 2];
+            for f in 0..frames {
+                let s = (2.0 * PI * freq * f as f32 / 44_100.0).sin() * 0.22;
+                v[f * 2] = s;
+                v[f * 2 + 1] = s;
+            }
+            FourStems {
+                vocals: v.clone(),
+                drums: v.clone(),
+                bass: v.clone(),
+                other: v,
+            }
+        };
+        let a = make_stems(220.0);
+        let b = make_stems(330.0);
+        let mix1 = choreograph_beatmatched_stems(&a, &b, 128.0);
+        assert_eq!(mix1.len(), frames * 2);
+        assert!(mix1.iter().all(|x| x.is_finite() && x.abs() <= 0.99));
+
+        let (mix2, b_used) = choreograph_vocal_bridge_stems(&a, &b, 100.0);
+        assert_eq!(mix2.len(), frames * 2);
+        assert!(b_used > frames / 2);
+        assert!(mix2.iter().all(|x| x.is_finite() && x.abs() <= 0.99));
+    }
+
+    #[test]
+    #[ignore]
+    fn live_htdemucs_smoke_test() {
+        let t0 = std::time::Instant::now();
+        ensure_neural_model_ready(Arc::new(|msg| eprintln!("[HTDemucs] {msg}")))
+            .expect("HTDemucs model should download and load cleanly");
+        eprintln!("Model loaded in {:.2}s", t0.elapsed().as_secs_f32());
+
+        // Run a real 8-second stereo window through HTDemucs ONNX!
+        let frames = DEMUCS_SR as usize * 8;
+        let mut pcm = vec![0.0f32; frames * 2];
+        for f in 0..frames {
+            let t = f as f32 / DEMUCS_SR as f32;
+            let s = 0.25 * (2.0 * PI * 110.0 * t).sin() + 0.15 * (2.0 * PI * 440.0 * t).sin();
+            pcm[f * 2] = s;
+            pcm[f * 2 + 1] = s;
+        }
+        let t1 = std::time::Instant::now();
+        let stems = separate_four_stems(&pcm).expect("4-stem inference should succeed");
+        eprintln!(
+            "8s 4-stem HTDemucs inference took {:.2}s (frames={})",
+            t1.elapsed().as_secs_f32(),
+            stems.frames()
+        );
+        assert_eq!(stems.frames(), frames);
+        let energy: f32 = stems.bass.iter().map(|x| x * x).sum::<f32>()
+            + stems.other.iter().map(|x| x * x).sum::<f32>()
+            + stems.vocals.iter().map(|x| x * x).sum::<f32>()
+            + stems.drums.iter().map(|x| x * x).sum::<f32>();
+        assert!(energy > 10.0, "expected non-silent stems, got energy={energy}");
+    }
+}

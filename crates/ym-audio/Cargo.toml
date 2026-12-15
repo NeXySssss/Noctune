@@ -15,7 +15,16 @@ rubato.workspace = true
 ringbuf.workspace = true
 cpal.workspace = true
 stratum-dsp = "2.2"
+signalsmith-stretch = "0.1"
+stem-splitter-core = { version = "1.2", default-features = false, features = ["xnnpack"] }
+ndarray = "0.15"
 ym-api = { path = "../ym-api" }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+stem-splitter-core = { version = "1.2", default-features = false, features = ["coreml", "xnnpack"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+stem-splitter-core = { version = "1.2", default-features = false, features = ["directml", "xnnpack"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 pipewire = "0.9"

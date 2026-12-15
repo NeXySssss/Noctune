@@ -39,6 +39,22 @@ pub struct PlayTrackRequest {
 }
 
 #[derive(Debug, Clone)]
+pub struct PreRenderedTransition {
+    pub from_track_id: String,
+    pub to_track_id: String,
+    /// Exact timestamp (seconds) in Track A where `pcm_48k` starts.
+    pub trigger_at_secs: f64,
+    /// Exact timestamp (seconds) in Track B where Deck B resumes right after `pcm_48k` finishes.
+    pub resume_b_at_secs: f64,
+    /// Pre-rendered interleaved 48 kHz stereo f32 PCM (already R128 normalized!).
+    pub pcm_48k: Vec<f32>,
+    /// Label displayed in the DJ HUD.
+    pub fx_label: String,
+    /// If true, fire as soon as Deck A reaches `trigger_at_secs` (or immediately if already past it).
+    pub immediate: bool,
+}
+
+#[derive(Debug, Clone)]
 pub enum AudioCommand {
     LoadTrack(PlayTrackRequest),
     PreloadNext(PlayTrackRequest),
@@ -46,6 +62,7 @@ pub enum AudioCommand {
         track_id: String,
         analysis: TrackDjAnalysis,
     },
+    SetPreRenderedTransition(PreRenderedTransition),
     SetDjConfig(DjConfig),
     TriggerDjMixNow,
     SetPlaying(bool),
@@ -352,6 +369,26 @@ impl ActiveDecoder {
     }
 }
 
+struct ActiveNeuralPlayback {
+    transition: PreRenderedTransition,
+    /// Current sample offset (interleaved stereo, always even) in `transition.pcm_48k`.
+    offset: usize,
+    /// Short 20ms tail splice from Deck A blended over the first 20ms of `pcm_48k`.
+    entry_blend: Vec<f32>,
+    /// Short 20ms tail of `pcm_48k` saved to blend cleanly into Deck B on handoff.
+    exit_blend_frames: usize,
+}
+
+fn track_norm_gain(req: &PlayTrackRequest, norm_enabled: bool) -> f32 {
+    if !norm_enabled {
+        return 1.0;
+    }
+    match (req.r128_lufs, req.r128_peak) {
+        (Some(i), Some(tp)) => r128_gain(i, tp),
+        _ => 1.0,
+    }
+}
+
 fn decoder_loop(
     cmd_rx: Receiver<AudioCommand>,
     mut prod: ringbuf::HeapProd<f32>,
@@ -360,8 +397,14 @@ fn decoder_loop(
     base_pos_frames: Arc<AtomicU64>,
     _volume: Arc<Mutex<(f32, bool)>>,
 ) {
+    // Keep sink norm_gain fixed at 1.0 FOREVER — all R128 loudness scaling happens per-sample
+    // BEFORE pushing into ringbuf so there is NEVER a volume spike/dip across transitions!
+    shared.dsp.lock().set_norm_gain(1.0);
+
     let mut active: Option<ActiveDecoder> = None;
     let mut preloaded: Option<ActiveDecoder> = None;
+    let mut pending_neural: Option<PreRenderedTransition> = None;
+    let mut active_neural: Option<ActiveNeuralPlayback> = None;
     let mut norm_enabled = true;
     let mut crossfade_secs = 0.0f32;
     let mut dj_cfg = DjConfig::default();
@@ -369,6 +412,7 @@ fn decoder_loop(
     let mut manual_mix_now = false;
     let mut mix_counter = 0u64;
     let mut mix_out_buf: Vec<f32> = Vec::with_capacity(8192);
+    let mut scaled_buf: Vec<f32> = Vec::with_capacity(8192);
     let mut flush_ring = false;
 
     loop {
@@ -392,6 +436,8 @@ fn decoder_loop(
                 Ok(AudioCommand::LoadTrack(req)) => {
                     shared.playing.store(false, Ordering::Release);
                     dj_proc = None;
+                    active_neural = None;
+                    pending_neural = None;
                     manual_mix_now = false;
                     {
                         let mut t = telemetry.lock();
@@ -433,7 +479,6 @@ fn decoder_loop(
                                     init_frame = fpos;
                                 }
                             }
-                            apply_track_norm(&shared, &dec.req, norm_enabled);
                             shared.flush_requested.store(true, Ordering::Release);
                             base_pos_frames.store(init_frame, Ordering::Relaxed);
                             shared.played_frames.store(0, Ordering::Relaxed);
@@ -474,6 +519,7 @@ fn decoder_loop(
                 }
                 Ok(AudioCommand::PreloadNext(req)) => {
                     if dj_proc.is_none()
+                        && active_neural.is_none()
                         && preloaded
                             .as_ref()
                             .map(|p| p.req.track_id != req.track_id)
@@ -522,14 +568,27 @@ fn decoder_loop(
                         }
                     }
                 }
+                Ok(AudioCommand::SetPreRenderedTransition(tr)) => {
+                    if active_neural.is_none() && dj_proc.is_none() {
+                        tracing::info!(
+                            "Engine armed neural stem transition: {} -> {} @ {:.2}s ({:.1}s PCM, resume B @ {:.2}s) [{}]",
+                            tr.from_track_id,
+                            tr.to_track_id,
+                            tr.trigger_at_secs,
+                            tr.pcm_48k.len() as f64 / (OUTPUT_SAMPLE_RATE as f64 * 2.0),
+                            tr.resume_b_at_secs,
+                            tr.fx_label
+                        );
+                        pending_neural = Some(tr);
+                    }
+                }
                 Ok(AudioCommand::SetDjConfig(cfg)) => {
                     dj_cfg = cfg;
-                    if !dj_cfg.enabled && dj_proc.is_some() {
+                    if !dj_cfg.enabled && (dj_proc.is_some() || active_neural.is_some()) {
                         dj_proc = None;
+                        active_neural = None;
+                        pending_neural = None;
                         manual_mix_now = false;
-                        if let Some(ref dec) = active {
-                            apply_track_norm(&shared, &dec.req, norm_enabled);
-                        }
                         let mut t = telemetry.lock();
                         t.dj_mixing = false;
                         t.dj_mix_progress = 0.0;
@@ -537,14 +596,18 @@ fn decoder_loop(
                     }
                 }
                 Ok(AudioCommand::TriggerDjMixNow) => {
-                    if active.is_some() && preloaded.is_some() && dj_proc.is_none() {
+                    if active.is_some()
+                        && preloaded.is_some()
+                        && dj_proc.is_none()
+                        && active_neural.is_none()
+                    {
                         manual_mix_now = true;
                     }
                 }
                 Ok(AudioCommand::SeekSecs(secs)) => {
                     dj_proc = None;
+                    active_neural = None;
                     if let Some(ref mut dec) = active {
-                        apply_track_norm(&shared, &dec.req, norm_enabled);
                         match dec.seek(secs) {
                             Ok(frame_pos) => {
                                 shared.flush_requested.store(true, Ordering::Release);
@@ -554,6 +617,7 @@ fn decoder_loop(
                                 let mut t = telemetry.lock();
                                 t.dj_mixing = false;
                                 t.dj_mix_progress = 0.0;
+                                t.dj_active_fx.clear();
                             }
                             Err(e) => tracing::warn!("Seek failed: {e:#}"),
                         }
@@ -563,6 +627,8 @@ fn decoder_loop(
                     shared.playing.store(false, Ordering::Release);
                     shared.flush_requested.store(true, Ordering::Release);
                     dj_proc = None;
+                    active_neural = None;
+                    pending_neural = None;
                     active = None;
                     preloaded = None;
                     base_pos_frames.store(0, Ordering::Relaxed);
@@ -572,16 +638,10 @@ fn decoder_loop(
                     t.is_buffering = false;
                     t.dj_mixing = false;
                     t.dj_mix_progress = 0.0;
+                    t.dj_active_fx.clear();
                 }
                 Ok(AudioCommand::SetNormalization(en)) => {
                     norm_enabled = en;
-                    if dj_proc.is_none() {
-                        if let Some(ref dec) = active {
-                            apply_track_norm(&shared, &dec.req, norm_enabled);
-                        } else {
-                            shared.dsp.lock().set_norm_gain(1.0);
-                        }
-                    }
                 }
                 Ok(AudioCommand::SetCrossfadeSecs(s)) => {
                     crossfade_secs = s.clamp(0.0, 14.0);
@@ -603,8 +663,78 @@ fn decoder_loop(
             continue;
         };
 
-        // Check if we should engage Dual-Deck Club AI DJ / Crossfade transition!
-        if dj_proc.is_none() && (dj_cfg.enabled || crossfade_secs > 0.5 || manual_mix_now) {
+        // 1. Check if a Pre-Rendered Neural 4-Stem AI DJ Transition is armed & ready to fire!
+        if active_neural.is_none() && dj_proc.is_none() && (dj_cfg.enabled || manual_mix_now) {
+            let neural_ready = pending_neural.as_ref().zip(preloaded.as_ref()).is_some_and(
+                |(tr, next_dec)| {
+                    tr.from_track_id == dec.req.track_id
+                        && tr.to_track_id == next_dec.req.track_id
+                        && !tr.pcm_48k.is_empty()
+                        && (dec.decoded_secs() >= tr.trigger_at_secs
+                            || (manual_mix_now && (dec.decoded_secs() - tr.trigger_at_secs).abs() <= 3.0))
+                },
+            );
+            if neural_ready {
+                let mut tr = pending_neural.take().unwrap();
+                manual_mix_now = false;
+                // Grab a short 25ms tail from Deck A (normalized) to splice smoothly into pcm_48k[0..]
+                let blend_samples = ((OUTPUT_SAMPLE_RATE as usize) * 25 / 1000) * 2; // 2400 samples = 1200 stereo frames
+                let gain_a = track_norm_gain(&dec.req, norm_enabled);
+                let mut entry_blend = Vec::with_capacity(blend_samples);
+                while entry_blend.len() < blend_samples && !dec.eof {
+                    if dec.pending_offset < dec.pending_out.len() {
+                        let avail = dec.pending_out.len() - dec.pending_offset;
+                        let take = avail.min(blend_samples - entry_blend.len());
+                        for &s in &dec.pending_out[dec.pending_offset..dec.pending_offset + take] {
+                            entry_blend.push(s * gain_a);
+                        }
+                        dec.pending_offset += take;
+                    } else if dec.decode_next_packet().unwrap_or(false) {
+                        continue;
+                    } else {
+                        break;
+                    }
+                }
+                // Apply raised-cosine micro-crossfade onto the first 25ms of `tr.pcm_48k`
+                let n_blend_frames = (entry_blend.len() / 2).min(tr.pcm_48k.len() / 2);
+                if n_blend_frames > 0 {
+                    for f in 0..n_blend_frames {
+                        let t = f as f32 / n_blend_frames as f32;
+                        let w_new = 0.5 - 0.5 * (std::f32::consts::PI * t).cos();
+                        let w_old = 1.0 - w_new;
+                        let idx = f * 2;
+                        tr.pcm_48k[idx] = entry_blend[idx] * w_old + tr.pcm_48k[idx] * w_new;
+                        tr.pcm_48k[idx + 1] =
+                            entry_blend[idx + 1] * w_old + tr.pcm_48k[idx + 1] * w_new;
+                    }
+                }
+
+                // Pre-seek Deck B cleanly to `resume_b_at_secs` so handoff is sample-accurate!
+                if let Some(ref mut next_dec) = preloaded {
+                    if tr.resume_b_at_secs > 0.05 {
+                        let _ = next_dec.seek(tr.resume_b_at_secs);
+                    }
+                }
+
+                let fx_name = tr.fx_label.clone();
+                active_neural = Some(ActiveNeuralPlayback {
+                    transition: tr,
+                    offset: 0,
+                    entry_blend,
+                    exit_blend_frames: (OUTPUT_SAMPLE_RATE as usize) * 25 / 1000,
+                });
+                let mut t = telemetry.lock();
+                t.dj_mixing = true;
+                t.dj_mix_progress = 0.0;
+                t.dj_active_fx = fx_name;
+            }
+        }
+
+        // 2. Fallback: engage Dual-Deck DSP Club AI DJ / Crossfade transition if neural isn't armed
+        if active_neural.is_none()
+            && dj_proc.is_none()
+            && (dj_cfg.enabled || crossfade_secs > 0.5 || manual_mix_now)
+        {
             if let Some(ref mut next_dec) = preloaded {
                 let dur_a = dec.req.duration_ms as f64 / 1000.0;
                 let use_dj = dj_cfg.enabled || manual_mix_now;
@@ -614,13 +744,21 @@ fn decoder_loop(
                     crossfade_secs
                 };
 
-                let should_trigger = if manual_mix_now {
+                // If a neural transition IS armed for a future timestamp, do NOT prematurely fire fallback DSP!
+                let waiting_for_armed_neural = pending_neural.as_ref().is_some_and(|tr| {
+                    tr.from_track_id == dec.req.track_id
+                        && tr.to_track_id == next_dec.req.track_id
+                        && !tr.pcm_48k.is_empty()
+                });
+
+                let should_trigger = if waiting_for_armed_neural && !manual_mix_now {
+                    false
+                } else if manual_mix_now {
                     true
                 } else if dur_a > (t_secs as f64 + 6.0) {
                     let trigger_secs = if dj_cfg.enabled {
                         match dj_cfg.set_mode {
                             DjSetMode::Party => {
-                                // Club / Party set: fire transition RIGHT IN THE MIDDLE of the track (~45–68s)!
                                 if let Some(ref a) = dec.req.dj_analysis {
                                     a.mid_exit_secs.clamp(28.0, (dur_a - 8.0).max(28.0))
                                 } else {
@@ -667,26 +805,8 @@ fn decoder_loop(
                         1.0
                     };
 
-                    let gain_a = if norm_enabled {
-                        if let (Some(lufs), Some(peak)) = (dec.req.r128_lufs, dec.req.r128_peak) {
-                            r128_gain(lufs, peak)
-                        } else {
-                            1.0
-                        }
-                    } else {
-                        1.0
-                    };
-                    let gain_b = if norm_enabled {
-                        if let (Some(lufs), Some(peak)) =
-                            (next_dec.req.r128_lufs, next_dec.req.r128_peak)
-                        {
-                            r128_gain(lufs, peak)
-                        } else {
-                            1.0
-                        }
-                    } else {
-                        1.0
-                    };
+                    let gain_a = track_norm_gain(&dec.req, norm_enabled);
+                    let gain_b = track_norm_gain(&next_dec.req, norm_enabled);
 
                     let proc = DjTransitionProcessor::new(
                         eff_style, t_secs, bpm_a, ratio, gain_a, gain_b,
@@ -702,7 +822,6 @@ fn decoder_loop(
                     }
 
                     let fx_name = proc.fx_label.to_string();
-                    shared.dsp.lock().set_norm_gain(1.0);
                     dj_proc = Some(proc);
                     let mut t = telemetry.lock();
                     t.dj_mixing = true;
@@ -718,7 +837,112 @@ fn decoder_loop(
             continue;
         }
 
-        // ── Dual-Deck Active DJ Transition Mixing Path ──
+        // ── Active Pre-Rendered Neural 4-Stem DJ Playback Path ──
+        if let Some(ref mut np) = active_neural {
+            let total = np.transition.pcm_48k.len();
+            let exit_blend_samples = (np.exit_blend_frames * 2).min(total);
+            let main_end = total.saturating_sub(exit_blend_samples);
+
+            if np.offset < main_end {
+                let chunk_end = (np.offset + 2048).min(main_end);
+                let pushed = prod.push_slice(&np.transition.pcm_48k[np.offset..chunk_end]);
+                np.offset += pushed;
+                telemetry.lock().dj_mix_progress =
+                    (np.offset as f32 / total.max(1) as f32).clamp(0.0, 1.0);
+                continue;
+            }
+
+            // Reached the final 25ms exit splice — crossfade cleanly into Deck B and promote Deck B!
+            let finished_np = active_neural.take().unwrap();
+            let tail_slice = &finished_np.transition.pcm_48k[finished_np.offset..];
+            let _ = &finished_np.entry_blend;
+
+            if let Some(mut next_dec) = preloaded.take() {
+                let gain_b = track_norm_gain(&next_dec.req, norm_enabled);
+                let tail_samples = tail_slice.len();
+                let mut raw_b_head = Vec::with_capacity(tail_samples);
+                while raw_b_head.len() < tail_samples && !next_dec.eof {
+                    if next_dec.pending_offset < next_dec.pending_out.len() {
+                        let avail = next_dec.pending_out.len() - next_dec.pending_offset;
+                        let take = avail.min(tail_samples - raw_b_head.len());
+                        raw_b_head.extend_from_slice(
+                            &next_dec.pending_out[next_dec.pending_offset..next_dec.pending_offset + take],
+                        );
+                        next_dec.pending_offset += take;
+                    } else if next_dec.decode_next_packet().unwrap_or(false) {
+                        continue;
+                    } else {
+                        break;
+                    }
+                }
+                mix_out_buf.clear();
+                let n_frames = tail_slice.len() / 2;
+                let b_frames = raw_b_head.len() / 2;
+                for f in 0..n_frames {
+                    let t = f as f32 / n_frames.max(1) as f32;
+                    let w_b = 0.5 - 0.5 * (std::f32::consts::PI * t).cos();
+                    let w_a = 1.0 - w_b;
+                    let idx = f * 2;
+                    let bl = if f < b_frames { raw_b_head[idx] * gain_b } else { 0.0 };
+                    let br = if f < b_frames { raw_b_head[idx + 1] * gain_b } else { 0.0 };
+                    mix_out_buf.push(tail_slice[idx] * w_a + bl * w_b);
+                    mix_out_buf.push(tail_slice[idx + 1] * w_a + br * w_b);
+                }
+                let mut off = 0;
+                while off < mix_out_buf.len() {
+                    let pushed = prod.push_slice(&mix_out_buf[off..]);
+                    off += pushed;
+                    if off < mix_out_buf.len() {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                }
+
+                let next_id = next_dec.req.track_id.clone();
+                let next_dur = next_dec.req.duration_ms as f64 / 1000.0;
+                let buffered_frames = (prod.occupied_len() / 2) as u64;
+                let cur_deck_b_pos = next_dec
+                    .decoded_frames
+                    .saturating_sub(((next_dec.pending_out.len() - next_dec.pending_offset) / 2) as u64)
+                    .saturating_sub(buffered_frames);
+                let cur_bpm = next_dec
+                    .req
+                    .dj_analysis
+                    .as_ref()
+                    .map(|a| a.bpm)
+                    .filter(|&b| b > 0.0);
+                let cur_cam = next_dec
+                    .req
+                    .dj_analysis
+                    .as_ref()
+                    .map(|a| a.camelot.clone())
+                    .filter(|s| !s.is_empty());
+
+                base_pos_frames.store(cur_deck_b_pos, Ordering::Relaxed);
+                shared.played_frames.store(0, Ordering::Relaxed);
+                active = Some(next_dec);
+
+                let mut t = telemetry.lock();
+                t.track_id = Some(next_id.clone());
+                t.duration_secs = next_dur;
+                t.gapless_switched_track_id = Some(next_id);
+                t.finished_counter = t.finished_counter.wrapping_add(1);
+                t.dj_mixing = false;
+                t.dj_mix_progress = 0.0;
+                t.dj_active_fx.clear();
+                t.current_bpm = cur_bpm;
+                t.current_camelot = cur_cam;
+                t.next_bpm = None;
+                t.next_camelot = None;
+            } else {
+                let mut t = telemetry.lock();
+                t.dj_mixing = false;
+                t.dj_mix_progress = 0.0;
+                t.dj_active_fx.clear();
+            }
+            continue;
+        }
+
+        // ── Dual-Deck Active DSP Fallback Transition Mixing Path ──
         if let Some(ref mut proc) = dj_proc {
             let mut promote_next = false;
 
@@ -768,7 +992,6 @@ fn decoder_loop(
             } else {
                 // Preloaded disappeared unexpectedly
                 dj_proc = None;
-                apply_track_norm(&shared, &dec.req, norm_enabled);
                 let mut t = telemetry.lock();
                 t.dj_mixing = false;
                 t.dj_mix_progress = 0.0;
@@ -808,7 +1031,6 @@ fn decoder_loop(
                         .map(|a| a.camelot.clone())
                         .filter(|s| !s.is_empty());
 
-                    apply_track_norm(&shared, &next_dec.req, norm_enabled);
                     base_pos_frames.store(cur_deck_b_pos, Ordering::Relaxed);
                     shared.played_frames.store(0, Ordering::Relaxed);
                     active = Some(next_dec);
@@ -830,9 +1052,11 @@ fn decoder_loop(
             continue;
         }
 
-        // Push pending samples first (single-deck normal path)
+        // Push pending samples first (single-deck normal path — per-sample R128 loudness applied!)
+        let gain_a = track_norm_gain(&dec.req, norm_enabled);
         if dec.pending_offset < dec.pending_out.len() {
-            let pushed = prod.push_slice(&dec.pending_out[dec.pending_offset..]);
+            let slice = &dec.pending_out[dec.pending_offset..];
+            let pushed = push_scaled(&mut prod, slice, gain_a, &mut scaled_buf);
             dec.pending_offset += pushed;
             if dec.pending_offset < dec.pending_out.len() {
                 std::thread::sleep(Duration::from_millis(3));
@@ -842,12 +1066,13 @@ fn decoder_loop(
 
         match dec.decode_next_packet() {
             Ok(true) => {
-                let pushed = prod.push_slice(&dec.pending_out[dec.pending_offset..]);
+                let slice = &dec.pending_out[dec.pending_offset..];
+                let pushed = push_scaled(&mut prod, slice, gain_a, &mut scaled_buf);
                 dec.pending_offset += pushed;
             }
             Ok(false) => {
                 // End of current track!
-                // If gapless next track is preloaded, switch seamlessly with ZERO gap!
+                // If gapless next track is preloaded, switch seamlessly with ZERO gap & ZERO volume jump!
                 if let Some(next_dec) = preloaded.take() {
                     let next_id = next_dec.req.track_id.clone();
                     let next_dur = next_dec.req.duration_ms as f64 / 1000.0;
@@ -863,7 +1088,6 @@ fn decoder_loop(
                         .as_ref()
                         .map(|a| a.camelot.clone())
                         .filter(|s| !s.is_empty());
-                    apply_track_norm(&shared, &next_dec.req, norm_enabled);
                     base_pos_frames.store(0, Ordering::Relaxed);
                     shared.played_frames.store(0, Ordering::Relaxed);
                     active = Some(next_dec);
@@ -902,14 +1126,25 @@ fn decoder_loop(
     }
 }
 
-fn apply_track_norm(shared: &OutputShared, req: &PlayTrackRequest, enabled: bool) {
-    let g = if enabled {
-        match (req.r128_lufs, req.r128_peak) {
-            (Some(i), Some(tp)) => r128_gain(i, tp),
-            _ => 1.0,
-        }
-    } else {
-        1.0
-    };
-    shared.dsp.lock().set_norm_gain(g);
+fn push_scaled(
+    prod: &mut ringbuf::HeapProd<f32>,
+    slice: &[f32],
+    gain: f32,
+    scratch: &mut Vec<f32>,
+) -> usize {
+    if (gain - 1.0).abs() < 1e-4 {
+        return prod.push_slice(slice);
+    }
+    let cap = prod.vacant_len().min(slice.len());
+    // Keep stereo frame alignment (even sample count)
+    let n = cap & !1;
+    if n == 0 {
+        return 0;
+    }
+    scratch.clear();
+    scratch.reserve(n);
+    for &s in &slice[..n] {
+        scratch.push(s * gain);
+    }
+    prod.push_slice(scratch)
 }

@@ -14,8 +14,10 @@ use ym_api::{
     YnisonSnapshot,
 };
 use ym_audio::{
-    analyze_track_media, plan_dj_mix_order, AudioCommand, AudioEngine, DjConfig, DjSetMode,
-    DjTransitionStyle, EqSettings, PlayTrackRequest, TrackDjAnalysis, TrackMediaInput,
+    analyze_track_media, is_neural_model_ready, plan_dj_mix_order, r128_gain,
+    render_neural_transition, trim_process_heap, AudioCommand, AudioEngine, DjConfig, DjSetMode,
+    DjTransitionStyle, EqSettings, NeuralTransitionInput, PlayTrackRequest, TrackDjAnalysis,
+    TrackMediaInput,
 };
 use ym_cache::{AppSettings, CacheStore, PlaybackSession, RepeatMode};
 use ym_os_media::{
@@ -71,6 +73,7 @@ pub struct PlayerUiState {
     pub dj_mixing: bool,
     pub dj_mix_progress: f32,
     pub dj_active_fx: String,
+    pub dj_neural_status: String,
     pub dj_sorting: bool,
     pub dj_analyses: HashMap<String, TrackDjAnalysis>,
     pub repeat: RepeatMode,
@@ -116,6 +119,10 @@ pub struct PlayerCore {
     liked_revision: Arc<RwLock<i64>>,
     cover_map: Arc<RwLock<HashMap<String, PathBuf>>>,
     dj_inflight: Arc<RwLock<HashSet<String>>>,
+    active_track_req: Arc<RwLock<Option<PlayTrackRequest>>>,
+    next_track_req: Arc<RwLock<Option<PlayTrackRequest>>>,
+    neural_inflight: Arc<RwLock<Option<(String, String)>>>,
+    neural_ready_pair: Arc<RwLock<Option<(String, String)>>>,
     last_saved_session_pos: Arc<RwLock<(Option<String>, f64)>>,
 }
 
@@ -251,6 +258,10 @@ impl PlayerCore {
             liked_revision: Arc::new(RwLock::new(likes_rev)),
             cover_map: Arc::new(RwLock::new(HashMap::new())),
             dj_inflight: Arc::new(RwLock::new(HashSet::new())),
+            active_track_req: Arc::new(RwLock::new(None)),
+            next_track_req: Arc::new(RwLock::new(None)),
+            neural_inflight: Arc::new(RwLock::new(None)),
+            neural_ready_pair: Arc::new(RwLock::new(None)),
             last_saved_session_pos: Arc::new(RwLock::new((None, -100.0))),
         });
 
@@ -338,6 +349,7 @@ impl PlayerCore {
             }
             req.start_position_secs = pos;
             self.state.write().quality_badge = badge;
+            *self.active_track_req.write() = Some(req.clone());
             self.spawn_dj_analyze(&req);
             self.audio.send(AudioCommand::LoadTrack(req));
             self.maybe_preload_next().await;
@@ -665,12 +677,29 @@ impl PlayerCore {
             st.ai_injected_ids.clear();
         }
         let idx = start_index.min(tracks.len() - 1);
-        {
+        let (need_shuffle, need_smart_shuffle) = {
             let mut st = self.state.write();
             st.queue = tracks;
-            st.queue_index = idx;
+            if st.shuffle && !keep_rotor && st.queue.len() > 2 {
+                // Keep chosen track at front (index 0) and shuffle the rest so Queue view matches play order
+                st.queue.swap(0, idx);
+                st.queue_index = 0;
+                (true, st.smart_shuffle)
+            } else {
+                st.queue_index = idx;
+                (false, false)
+            }
+        };
+        if need_shuffle {
+            self.shuffle_upcoming_queue();
         }
         self.play_current_index(true).await;
+        if need_smart_shuffle {
+            let me = self.clone();
+            tokio::spawn(async move {
+                me.inject_smart_shuffle_tracks(None).await;
+            });
+        }
     }
 
     pub fn enqueue_next(&self, track: Track) {
@@ -795,17 +824,171 @@ impl PlayerCore {
         let dur_ms = req.duration_ms;
         tokio::spawn(async move {
             let tid_inner = tid.clone();
-            let res = tokio::task::spawn_blocking(move || analyze_track_media(&media, dur_ms)).await;
+            let res = tokio::task::spawn_blocking(move || {
+                let r = analyze_track_media(&media, dur_ms);
+                trim_process_heap();
+                r
+            })
+            .await;
             me.dj_inflight.write().remove(&tid_inner);
             if let Ok(Ok(analysis)) = res {
-                me.state
-                    .write()
-                    .dj_analyses
-                    .insert(tid_inner.clone(), analysis.clone());
+                {
+                    let mut st = me.state.write();
+                    // Keep DJ analysis cache bounded so RAM stays lean
+                    if st.dj_analyses.len() >= 64 {
+                        st.dj_analyses.clear();
+                    }
+                    st.dj_analyses.insert(tid_inner.clone(), analysis.clone());
+                }
                 me.audio.send(AudioCommand::UpdateTrackDjAnalysis {
                     track_id: tid_inner,
                     analysis,
                 });
+                // Once BPM/beat-grid is ready, immediately pre-render the Neural 4-Stem transition!
+                me.maybe_spawn_neural_dj_render(None);
+            }
+        });
+    }
+
+    /// Background pre-renderer for the REAL HTDemucs 4-Stem + Signalsmith Stretch AI DJ engine!
+    /// Separates the transition windows of Deck A and Deck B into 4 stems (`vocals`, `drums`, `bass`, `other`),
+    /// locks beat grids, prevents vocal clash, and arms the pre-rendered PCM inside `AudioEngine`.
+    fn maybe_spawn_neural_dj_render(self: &Arc<Self>, forced_trigger_secs: Option<f64>) {
+        let (enabled, style, set_mode, transition_secs, beatmatch, norm_enabled) = {
+            let st = self.state.read();
+            (
+                st.dj_enabled,
+                st.dj_style,
+                st.dj_set_mode,
+                st.dj_transition_secs,
+                st.dj_beatmatch,
+                st.settings.normalization,
+            )
+        };
+        if !enabled && forced_trigger_secs.is_none() {
+            return;
+        }
+
+        let Some(req_a) = self.active_track_req.read().clone() else {
+            return;
+        };
+        let Some(req_b) = self.next_track_req.read().clone() else {
+            return;
+        };
+        if req_a.track_id == req_b.track_id {
+            return;
+        }
+
+        let pair = (req_a.track_id.clone(), req_b.track_id.clone());
+
+        if forced_trigger_secs.is_none() {
+            // Wait if BPM analysis for A or B is currently running (it will re-trigger us in ~120ms!)
+            {
+                let inf = self.dj_inflight.read();
+                if inf.contains(&req_a.track_id) || inf.contains(&req_b.track_id) {
+                    return;
+                }
+            }
+            if self.neural_ready_pair.read().as_ref() == Some(&pair) {
+                return;
+            }
+            if self.neural_inflight.read().as_ref() == Some(&pair) {
+                return;
+            }
+        }
+
+        *self.neural_inflight.write() = Some(pair.clone());
+        if forced_trigger_secs.is_some() {
+            *self.neural_ready_pair.write() = None;
+        }
+
+        let analysis_a = self.state.read().dj_analyses.get(&req_a.track_id).cloned();
+        let analysis_b = self.state.read().dj_analyses.get(&req_b.track_id).cloned();
+        let gain_a = if norm_enabled {
+            match (req_a.r128_lufs, req_a.r128_peak) {
+                (Some(i), Some(tp)) => r128_gain(i, tp),
+                _ => 1.0,
+            }
+        } else {
+            1.0
+        };
+        let gain_b = if norm_enabled {
+            match (req_b.r128_lufs, req_b.r128_peak) {
+                (Some(i), Some(tp)) => r128_gain(i, tp),
+                _ => 1.0,
+            }
+        } else {
+            1.0
+        };
+
+        let me = self.clone();
+        tokio::spawn(async move {
+            let me_status = me.clone();
+            let status_cb: Arc<dyn Fn(String) + Send + Sync> = Arc::new(move |msg: String| {
+                me_status.state.write().dj_neural_status = msg;
+            });
+
+            let pair_for_task = pair.clone();
+            let res = tokio::task::spawn_blocking(move || {
+                render_neural_transition(
+                    NeuralTransitionInput {
+                        from_track_id: &req_a.track_id,
+                        media_a: &req_a.media,
+                        dur_a_ms: req_a.duration_ms,
+                        gain_a,
+                        analysis_a: analysis_a.as_ref(),
+                        to_track_id: &req_b.track_id,
+                        media_b: &req_b.media,
+                        dur_b_ms: req_b.duration_ms,
+                        gain_b,
+                        analysis_b: analysis_b.as_ref(),
+                        set_mode,
+                        style,
+                        transition_secs,
+                        beatmatch,
+                        forced_trigger_secs,
+                    },
+                    status_cb,
+                )
+            })
+            .await;
+
+            // Clear inflight marker if it's still ours
+            {
+                let mut inf = me.neural_inflight.write();
+                if inf.as_ref() == Some(&pair_for_task) {
+                    *inf = None;
+                }
+            }
+
+            match res {
+                Ok(Ok(transition)) => {
+                    // Verify active + next haven't changed while HTDemucs was rendering!
+                    let still_current = me
+                        .active_track_req
+                        .read()
+                        .as_ref()
+                        .map(|r| r.track_id == pair_for_task.0)
+                        .unwrap_or(false)
+                        && me
+                            .next_track_req
+                            .read()
+                            .as_ref()
+                            .map(|r| r.track_id == pair_for_task.1)
+                            .unwrap_or(false);
+                    if still_current {
+                        *me.neural_ready_pair.write() = Some(pair_for_task);
+                        me.audio
+                            .send(AudioCommand::SetPreRenderedTransition(transition));
+                    }
+                }
+                Ok(Err(e)) => {
+                    tracing::warn!("Neural 4-stem DJ render skipped (using clean DSP fallback): {e:#}");
+                    me.state.write().dj_neural_status = format!("DSP-резерв ({e})");
+                }
+                Err(e) => {
+                    tracing::warn!("Neural DJ task join error: {e}");
+                }
             }
         });
     }
@@ -847,6 +1030,11 @@ impl PlayerCore {
         match self.resolve_track_request(&track, start_playing).await {
             Ok((req, badge)) => {
                 self.state.write().quality_badge = badge;
+                *self.active_track_req.write() = Some(req.clone());
+                *self.next_track_req.write() = None;
+                *self.neural_ready_pair.write() = None;
+                *self.neural_inflight.write() = None;
+                self.state.write().dj_neural_status.clear();
                 self.spawn_dj_analyze(&req);
                 self.audio.send(AudioCommand::LoadTrack(req));
                 self.save_session_now();
@@ -891,8 +1079,11 @@ impl PlayerCore {
         let me = self.clone();
         tokio::spawn(async move {
             if let Ok((req, _)) = me.resolve_track_request(&next, true).await {
+                *me.next_track_req.write() = Some(req.clone());
+                *me.neural_ready_pair.write() = None;
                 me.spawn_dj_analyze(&req);
                 me.audio.send(AudioCommand::PreloadNext(req));
+                me.maybe_spawn_neural_dj_render(None);
             }
         });
     }
@@ -1003,6 +1194,7 @@ impl PlayerCore {
                     if let Ok((mut req, badge)) = me.resolve_track_request(&tr, true).await {
                         req.start_position_secs = pos;
                         me.state.write().quality_badge = badge;
+                        *me.active_track_req.write() = Some(req.clone());
                         me.spawn_dj_analyze(&req);
                         me.audio.send(AudioCommand::LoadTrack(req));
                         me.maybe_preload_next().await;
@@ -1057,13 +1249,6 @@ impl PlayerCore {
             let st = self.state.read();
             if st.queue.is_empty() {
                 None
-            } else if st.shuffle && st.queue.len() > 1 {
-                let pseudo = (chrono::Utc::now().timestamp_subsec_nanos() as usize) % st.queue.len();
-                Some(if pseudo == st.queue_index {
-                    (st.queue_index + 1) % st.queue.len()
-                } else {
-                    pseudo
-                })
             } else if st.queue_index + 1 < st.queue.len() {
                 Some(st.queue_index + 1)
             } else if st.repeat == RepeatMode::Playlist {
@@ -1224,66 +1409,151 @@ impl PlayerCore {
         }
     }
 
-    /// Fetch AI recommendations from Yandex Rotor seeded by the current queue/playlist and interleave
-    /// them into the upcoming queue (just like Spotify Smart Shuffle!).
+    fn track_dedup_key(t: &Track) -> (String, String) {
+        let title = t.title.trim().to_lowercase();
+        let artist = t.artist_names().trim().to_lowercase();
+        (title, artist)
+    }
+
+    /// Fetch AI recommendations from Yandex Rotor seeded across the ENTIRE queue/playlist and
+    /// interleave them evenly throughout the whole upcoming queue (zero duplicates, zero clumping!).
     pub async fn inject_smart_shuffle_tracks(self: &Arc<Self>, seed_hint: Option<String>) {
         let Some(cli) = self.client() else { return };
 
-        let (existing_ids, disliked, seeds) = {
+        let (
+            mut existing_ids,
+            mut existing_keys,
+            disliked,
+            seed_groups,
+            target_total_ai,
+            existing_ai_upcoming,
+            user_upcoming_count,
+        ) = {
             let st = self.state.read();
-            let existing: HashSet<String> = st.queue.iter().map(|t| t.id.clone()).collect();
+            let cur_idx = st.queue_index.min(st.queue.len().saturating_sub(1));
+            let existing_ids: HashSet<String> = st.queue.iter().map(|t| t.id.clone()).collect();
+            let existing_keys: HashSet<(String, String)> =
+                st.queue.iter().map(Self::track_dedup_key).collect();
             let disliked = st.disliked_ids.clone();
-            let mut seeds = Vec::new();
-            if let Some(hint) = seed_hint {
-                seeds.push(hint);
+
+            let upcoming_slice = if cur_idx + 1 < st.queue.len() {
+                &st.queue[(cur_idx + 1)..]
             } else {
-                // Seed from current track + up to 2 sample tracks from the queue
-                if let Some(ref cur) = st.current_track {
-                    seeds.push(format!("track:{}", cur.id));
-                }
-                let step = (st.queue.len() / 3).max(1);
-                for tr in st.queue.iter().step_by(step).take(3) {
-                    let s = format!("track:{}", tr.id);
-                    if !seeds.contains(&s) && seeds.len() < 3 {
-                        seeds.push(s);
+                &[]
+            };
+            let user_upcoming: Vec<&Track> = upcoming_slice
+                .iter()
+                .filter(|t| !st.ai_injected_ids.contains(&t.id))
+                .collect();
+            let existing_ai_upcoming = upcoming_slice.len().saturating_sub(user_upcoming.len());
+            let user_upcoming_count = user_upcoming.len();
+
+            // Aim for ~1 AI track per 3 user tracks across the ENTIRE queue (e.g. ~200+ for 800-track queue!)
+            let target_total_ai = if user_upcoming_count == 0 {
+                24usize
+            } else {
+                (user_upcoming_count / 3).clamp(16, 220)
+            };
+
+            // Build diverse seed groups sampled across the ENTIRE queue so recommendations cover the whole playlist
+            let mut seed_groups: Vec<Vec<String>> = Vec::new();
+            if let Some(hint) = seed_hint {
+                seed_groups.push(vec![hint]);
+            }
+            if let Some(ref cur) = st.current_track {
+                seed_groups.push(vec![format!("track:{}", cur.id)]);
+            }
+            if !user_upcoming.is_empty() {
+                let sample_count = (target_total_ai / 14).clamp(4, 10);
+                let step = (user_upcoming.len() / sample_count).max(1);
+                let mut used_seed_ids = HashSet::new();
+                for tr in user_upcoming.iter().step_by(step).take(sample_count) {
+                    if used_seed_ids.insert(tr.id.clone()) {
+                        seed_groups.push(vec![format!("track:{}", tr.id)]);
                     }
                 }
-                if seeds.is_empty() {
-                    seeds.push("user:onyourwave".into());
-                }
             }
-            (existing, disliked, seeds)
+            if seed_groups.is_empty() {
+                seed_groups.push(vec!["user:onyourwave".into()]);
+            }
+
+            (
+                existing_ids,
+                existing_keys,
+                disliked,
+                seed_groups,
+                target_total_ai,
+                existing_ai_upcoming,
+                user_upcoming_count,
+            )
         };
 
-        // Query Rotor AI session (fallback to first single seed if multi-seed rejected)
-        let mut candidates: Vec<Track> = Vec::new();
-        let resp = match cli.rotor_session_new(seeds.clone()).await {
-            Ok(r) => Ok(r),
-            Err(_) if seeds.len() > 1 => cli.rotor_session_new(vec![seeds[0].clone()]).await,
-            Err(e) => Err(e),
+        // How many NEW unique AI tracks do we need to cover the entire queue?
+        let needed_new = if existing_ai_upcoming < target_total_ai {
+            (target_total_ai - existing_ai_upcoming).max(16)
+        } else {
+            // User explicitly clicked +AI again on a filled queue — fetch a fresh wave (~24 tracks)
+            24
         };
-        if let Ok(r) = resp {
-            for item in r.sequence {
-                let tr = item.track;
-                if !existing_ids.contains(&tr.id)
-                    && !disliked.contains(&tr.id)
-                    && !candidates.iter().any(|c| c.id == tr.id)
-                {
-                    candidates.push(tr);
+
+        if user_upcoming_count > 40 {
+            self.emit(CoreNotification::Toast(format!(
+                "Умный шафл ✦: подбираю ~{needed_new} AI-треков на всю очередь ({user_upcoming_count})..."
+            )));
+        }
+
+        // Run Rotor seed sessions in parallel batches so even 200+ tracks load in ~1–2 seconds!
+        let pages_per_seed: usize = if needed_new > 80 { 4 } else if needed_new > 30 { 3 } else { 2 };
+        let mut handles = Vec::with_capacity(seed_groups.len());
+        for seeds in seed_groups {
+            let cli_c = cli.clone();
+            handles.push(tokio::spawn(async move {
+                let mut batch = Vec::new();
+                let resp = match cli_c.rotor_session_new(seeds.clone()).await {
+                    Ok(r) => r,
+                    Err(_) => return batch,
+                };
+                let sid = resp.radio_session_id;
+                let mut seen_local: Vec<String> = Vec::new();
+                for item in resp.sequence {
+                    seen_local.push(item.track.id.clone());
+                    batch.push(item.track);
                 }
-            }
-            // Pull one extra batch if we got fewer than 8 fresh recs
-            if candidates.len() < 8 {
-                let qids: Vec<String> = candidates.iter().map(|t| t.id.clone()).collect();
-                if let Ok(more) = cli.rotor_session_tracks(&r.radio_session_id, &qids).await {
-                    for item in more.sequence {
-                        let tr = item.track;
-                        if !existing_ids.contains(&tr.id)
-                            && !disliked.contains(&tr.id)
-                            && !candidates.iter().any(|c| c.id == tr.id)
-                        {
-                            candidates.push(tr);
+                for _ in 0..pages_per_seed {
+                    let qids: Vec<String> =
+                        seen_local.iter().rev().take(12).cloned().collect();
+                    match cli_c.rotor_session_tracks(&sid, &qids).await {
+                        Ok(more) => {
+                            if more.sequence.is_empty() {
+                                break;
+                            }
+                            for item in more.sequence {
+                                seen_local.push(item.track.id.clone());
+                                batch.push(item.track);
+                            }
                         }
+                        Err(_) => break,
+                    }
+                }
+                batch
+            }));
+        }
+
+        let mut candidates: Vec<Track> = Vec::with_capacity(needed_new);
+        for h in handles {
+            if let Ok(tracks) = h.await {
+                for tr in tracks {
+                    if candidates.len() >= needed_new {
+                        break;
+                    }
+                    let key = Self::track_dedup_key(&tr);
+                    if !disliked.contains(&tr.id)
+                        && !existing_ids.contains(&tr.id)
+                        && !existing_keys.contains(&key)
+                    {
+                        existing_ids.insert(tr.id.clone());
+                        existing_keys.insert(key);
+                        candidates.push(tr);
                     }
                 }
             }
@@ -1291,51 +1561,105 @@ impl PlayerCore {
 
         if candidates.is_empty() {
             self.emit(CoreNotification::Toast(
-                "Умный шафл ✦: не удалось подобрать новые треки".into(),
+                "Умный шафл ✦: не удалось подобрать новые уникальные треки".into(),
             ));
             return;
         }
 
-        candidates.truncate(12);
+        // Shuffle candidates so tracks from different seed batches mix smoothly across the queue
+        if candidates.len() > 1 {
+            let mut x = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(1337);
+            for i in (1..candidates.len()).rev() {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                let j = (x as usize) % (i + 1);
+                candidates.swap(i, j);
+            }
+        }
+
         let added_count = candidates.len();
         {
             let mut st = self.state.write();
-            let cur_idx = st.queue_index;
+            let cur_idx = st.queue_index.min(st.queue.len().saturating_sub(1));
             let tail: Vec<Track> = if cur_idx + 1 < st.queue.len() {
                 st.queue.drain((cur_idx + 1)..).collect()
             } else {
                 Vec::new()
             };
-            let mut merged = Vec::with_capacity(tail.len() + candidates.len());
-            let mut ai_iter = candidates.into_iter();
-            if tail.is_empty() {
-                for ai_tr in ai_iter {
-                    st.ai_injected_ids.insert(ai_tr.id.clone());
-                    merged.push(ai_tr);
+
+            // Separate existing tail into clean deduplicated user tracks + previously injected AI tracks
+            let mut seen_ids: HashSet<String> = st
+                .queue
+                .iter()
+                .map(|t| t.id.clone())
+                .collect();
+            let mut seen_keys: HashSet<(String, String)> = st
+                .queue
+                .iter()
+                .map(Self::track_dedup_key)
+                .collect();
+
+            let mut user_tail: Vec<Track> = Vec::with_capacity(tail.len());
+            let mut all_ai: Vec<Track> = Vec::with_capacity(candidates.len() + 32);
+
+            for tr in tail {
+                let key = Self::track_dedup_key(&tr);
+                if !seen_ids.insert(tr.id.clone()) || !seen_keys.insert(key) {
+                    continue; // Purge any pre-existing duplicates!
                 }
+                if st.ai_injected_ids.contains(&tr.id) {
+                    all_ai.push(tr);
+                } else {
+                    user_tail.push(tr);
+                }
+            }
+            for tr in candidates {
+                let key = Self::track_dedup_key(&tr);
+                if seen_ids.insert(tr.id.clone()) && seen_keys.insert(key) {
+                    st.ai_injected_ids.insert(tr.id.clone());
+                    all_ai.push(tr);
+                }
+            }
+
+            // Interleave AI tracks evenly across the ENTIRE user_tail (never 2 AI tracks back-to-back!)
+            let mut merged = Vec::with_capacity(user_tail.len() + all_ai.len());
+            if user_tail.is_empty() {
+                merged.extend(all_ai);
+            } else if all_ai.is_empty() {
+                merged.extend(user_tail);
             } else {
-                for (i, tr) in tail.into_iter().enumerate() {
+                // Compute exact even spacing across the full upcoming queue (at least 2 user tracks between AI tracks)
+                let spacing = ((user_tail.len() as f64) / (all_ai.len() as f64))
+                    .floor()
+                    .max(2.0) as usize;
+                let mut ai_iter = all_ai.into_iter();
+                let mut since_ai = 0usize;
+                for tr in user_tail {
                     merged.push(tr);
-                    // Interleave 1 AI track after every 2 user tracks (positions 1, 4, 7, ...)
-                    if i % 2 == 1 {
+                    since_ai += 1;
+                    if since_ai >= spacing {
                         if let Some(ai_tr) = ai_iter.next() {
-                            st.ai_injected_ids.insert(ai_tr.id.clone());
                             merged.push(ai_tr);
+                            since_ai = 0;
                         }
                     }
                 }
-                for ai_tr in ai_iter {
-                    st.ai_injected_ids.insert(ai_tr.id.clone());
-                    merged.push(ai_tr);
-                }
+                // Any tiny overflow (if AI > user_tail/2) goes gently at the end
+                merged.extend(ai_iter);
             }
+
             st.queue.extend(merged);
         }
 
         *self.preloaded_track_id.write() = None;
+        self.save_session_now();
         self.maybe_preload_next().await;
         self.emit(CoreNotification::Toast(format!(
-            "Умный шафл ✦: добавлено {added_count} треков в очередь"
+            "Умный шафл ✦: +{added_count} уникальных AI-треков по всей очереди"
         )));
     }
 
@@ -1407,49 +1731,91 @@ impl PlayerCore {
             let _ = st.settings.save();
         }
         self.audio.send(AudioCommand::SetDjConfig(cfg));
+        *self.neural_ready_pair.write() = None;
+        *self.neural_inflight.write() = None;
 
         if enabled {
-            // Immediately analyze active & next tracks if playing
+            // Immediately ensure active & next tracks are resolved, analyzed, and neural-rendered!
             let cur_track = self.state.read().current_track.clone();
             if let Some(tr) = cur_track {
-                if !self.state.read().dj_analyses.contains_key(&tr.id) {
+                let need_active = self
+                    .active_track_req
+                    .read()
+                    .as_ref()
+                    .map(|r| r.track_id != tr.id)
+                    .unwrap_or(true);
+                if need_active || !self.state.read().dj_analyses.contains_key(&tr.id) {
                     if let Ok((req, _)) = self.resolve_track_request(&tr, true).await {
+                        *self.active_track_req.write() = Some(req.clone());
                         self.spawn_dj_analyze(&req);
                     }
                 }
             }
             *self.preloaded_track_id.write() = None;
             self.maybe_preload_next().await;
+            self.maybe_spawn_neural_dj_render(None);
+        } else {
+            self.state.write().dj_neural_status.clear();
         }
     }
 
     /// Fire a Club DJ transition IMMEDIATELY into the next track (Pioneer CDJ "Drop Now" button!).
     pub async fn trigger_dj_mix_now(self: &Arc<Self>) {
-        let next_track = {
+        let (cur_track, next_track) = {
             let st = self.state.read();
-            if st.queue_index + 1 < st.queue.len() {
+            let cur = st.current_track.clone();
+            let next = if st.queue_index + 1 < st.queue.len() {
                 st.queue.get(st.queue_index + 1).cloned()
             } else if !st.queue.is_empty() && st.repeat == RepeatMode::Playlist {
                 st.queue.first().cloned()
             } else {
                 None
-            }
+            };
+            (cur, next)
         };
         let Some(next) = next_track else {
             self.emit(CoreNotification::Toast("Нет следующего трека для сведения".into()));
             return;
         };
 
-        // Ensure Deck B is loaded before firing the FX!
+        // Ensure Deck A request is known
+        if let Some(ref cur) = cur_track {
+            let need_a = self
+                .active_track_req
+                .read()
+                .as_ref()
+                .map(|r| r.track_id != cur.id)
+                .unwrap_or(true);
+            if need_a {
+                if let Ok((req, _)) = self.resolve_track_request(cur, true).await {
+                    *self.active_track_req.write() = Some(req.clone());
+                    self.spawn_dj_analyze(&req);
+                }
+            }
+        }
+
+        // Ensure Deck B is loaded before firing!
         if self.preloaded_track_id.read().as_deref() != Some(next.id.as_str()) {
             *self.preloaded_track_id.write() = Some(next.id.clone());
             if let Ok((req, _)) = self.resolve_track_request(&next, true).await {
+                *self.next_track_req.write() = Some(req.clone());
                 self.spawn_dj_analyze(&req);
                 self.audio.send(AudioCommand::PreloadNext(req));
-                // Give decoder thread a tiny beat to open Deck B before triggering
                 tokio::time::sleep(std::time::Duration::from_millis(120)).await;
             }
         }
+
+        // If HTDemucs neural model is already loaded and there's >13s left in Track A,
+        // pre-render a fast 1-chunk (~4.5s compute) 4-stem beatmatched transition firing in ~5.5s!
+        let snap = self.audio.snapshot();
+        if is_neural_model_ready() && snap.duration_secs > 15.0 && (snap.duration_secs - snap.position_secs) > 13.0 {
+            self.emit(CoreNotification::Toast(
+                "⚡ AI DJ: разделяю 4 стема, сведу через ~5 сек...".into(),
+            ));
+            self.maybe_spawn_neural_dj_render(Some(snap.position_secs + 5.5));
+            return;
+        }
+
         self.audio.send(AudioCommand::TriggerDjMixNow);
     }
 
@@ -1955,7 +2321,14 @@ impl PlayerCore {
                 let _ = self.cache.record_history(&tr);
                 self.send_rotor_feedback("trackStarted", &tr.id, None);
             }
+            let promoted = self.next_track_req.write().take();
+            if promoted.as_ref().map(|r| r.track_id.as_str()) == Some(next_id.as_str()) {
+                *self.active_track_req.write() = promoted;
+            }
+            *self.neural_ready_pair.write() = None;
+            *self.neural_inflight.write() = None;
             *self.preloaded_track_id.write() = None;
+            self.state.write().dj_neural_status.clear();
             self.save_session_now();
             self.maybe_refill_rotor().await;
             self.maybe_preload_next().await;

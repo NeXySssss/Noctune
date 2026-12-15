@@ -331,6 +331,7 @@ pub struct YmApp {
     lyrics_scroll: ScrollHandle,
     fs_lyrics_scroll: ScrollHandle,
     center_scroll: ScrollHandle,
+    right_scroll: ScrollHandle,
     lyrics_user_cooldown: f32,
     toast_text: Option<String>,
     toast_ttl_secs: f32,
@@ -455,6 +456,7 @@ impl YmApp {
             lyrics_scroll: ScrollHandle::new(),
             fs_lyrics_scroll: ScrollHandle::new(),
             center_scroll: ScrollHandle::new(),
+            right_scroll: ScrollHandle::new(),
             lyrics_user_cooldown: 0.0,
             toast_text: None,
             toast_ttl_secs: 0.0,
@@ -573,6 +575,7 @@ impl YmApp {
                         || snap.dj_mixing != this.ui.dj_mixing
                         || (snap.dj_mix_progress - this.ui.dj_mix_progress).abs() > 0.015
                         || snap.dj_active_fx != this.ui.dj_active_fx
+                        || snap.dj_neural_status != this.ui.dj_neural_status
                         || snap.dj_sorting != this.ui.dj_sorting
                         || snap.dj_analyses.len() != this.ui.dj_analyses.len()
                         || snap.repeat != this.ui.repeat
@@ -598,6 +601,9 @@ impl YmApp {
                         this.ui.dj_mix_progress = snap.dj_mix_progress;
                         if snap.dj_active_fx != this.ui.dj_active_fx {
                             this.ui.dj_active_fx = snap.dj_active_fx.clone();
+                        }
+                        if snap.dj_neural_status != this.ui.dj_neural_status {
+                            this.ui.dj_neural_status = snap.dj_neural_status.clone();
                         }
                         this.ui.dj_sorting = snap.dj_sorting;
                         if snap.dj_analyses.len() != this.ui.dj_analyses.len() {
@@ -7665,7 +7671,7 @@ impl YmApp {
                     (Some(a), None) if a.bpm > 0.0 => {
                         format!("Сейчас: {:.0} BPM {}", a.bpm, a.camelot)
                     }
-                    _ => "Клубное сведение (Бит-ролл / Эхо-дроп / Bass-Swap)".to_string(),
+                    _ => "AI 4-Stem HTDemucs + Pitch-Free Beatmatch".to_string(),
                 };
 
                 let mut dj_card = div()
@@ -7776,6 +7782,29 @@ impl YmApp {
                             .text_color(theme::text_secondary())
                             .child(deck_summary),
                     );
+
+                if dj_on && !self.ui.dj_neural_status.is_empty() && !self.ui.dj_mixing {
+                    let is_ready = self.ui.dj_neural_status.starts_with('✓');
+                    dj_card = dj_card.child(
+                        div()
+                            .px_2()
+                            .py_0p5()
+                            .rounded(px(6.))
+                            .bg(if is_ready {
+                                rgba(0x1ed76022)
+                            } else {
+                                rgba(0xb794f422)
+                            })
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(if is_ready {
+                                rgb(0x4ade80)
+                            } else {
+                                rgb(0xd6bcfa)
+                            })
+                            .child(self.ui.dj_neural_status.clone()),
+                    );
+                }
 
                 if self.ui.dj_mixing {
                     dj_card = dj_card.child(
@@ -8060,7 +8089,28 @@ impl YmApp {
                                     )),
                             ),
                     );
-                for (i, tr) in self.ui.queue.iter().enumerate() {
+                // Dynamically virtualize Queue list so even 1,000+ tracks only render ~22 visible rows
+                // (prevents decoding hundreds of off-screen cover textures into RAM!)
+                let q_total = self.ui.queue.len();
+                let q_row_h: f32 = 50.0;
+                let header_est: f32 = if dj_on { 330.0 } else { 145.0 };
+                let scroll_y = (-f32::from(self.right_scroll.offset().y)).max(0.0);
+                let vp_h = f32::from(self.right_scroll.bounds().size.height).max(700.0);
+                let list_scroll = (scroll_y - header_est).max(0.0);
+                let overscan = 6usize;
+                let q_start = ((list_scroll / q_row_h).floor() as usize)
+                    .saturating_sub(overscan)
+                    .min(q_total);
+                let q_vis = ((vp_h / q_row_h).ceil() as usize) + overscan * 2 + 4;
+                let q_end = (q_start + q_vis).min(q_total);
+                let q_top_pad = q_start as f32 * q_row_h;
+                let q_bot_pad = (q_total - q_end) as f32 * q_row_h;
+
+                if q_top_pad > 0.5 {
+                    col = col.child(div().h(px(q_top_pad)).flex_shrink_0());
+                }
+                for i in q_start..q_end {
+                    let tr = &self.ui.queue[i];
                     let cur = i == self.ui.queue_index;
                     let is_ai = self.ui.ai_injected_ids.contains(&tr.id);
                     let dj_tag = self.ui.dj_analyses.get(&tr.id).and_then(|a| {
@@ -8073,10 +8123,12 @@ impl YmApp {
                     col = col.child(
                         div()
                             .id(SharedString::from(format!("qrow_{i}")))
+                            .h(px(q_row_h))
+                            .flex_shrink_0()
                             .flex()
                             .items_center()
                             .gap_2p5()
-                            .p_1p5()
+                            .px_1p5()
                             .rounded(px(6.))
                             .when(cur, |d| d.bg(theme::bg_row_active()))
                             .hover(|s| s.bg(theme::bg_row_hover()))
@@ -8196,6 +8248,9 @@ impl YmApp {
                                 )
                             }),
                     );
+                }
+                if q_bot_pad > 0.5 {
+                    col = col.child(div().h(px(q_bot_pad)).flex_shrink_0());
                 }
                 col
             }
@@ -8482,6 +8537,10 @@ impl YmApp {
         } else {
             div()
                 .id("right_panel_scroll")
+                .track_scroll(&self.right_scroll)
+                .on_scroll(cx.listener(|_, _, _, cx| {
+                    cx.notify();
+                }))
                 .flex_1()
                 .overflow_y_scroll()
                 .child(content)

@@ -1,6 +1,7 @@
 pub mod dj;
 pub mod dsp;
 pub mod engine;
+pub mod neural_dj;
 pub mod sink;
 pub mod source;
 
@@ -13,5 +14,11 @@ pub use dsp::{
     r128_gain, studio_gain, EqSettings, EQ_BANDS_COUNT, EQ_BANDS_HZ, EQ_BAND_LABELS,
     OUTPUT_SAMPLE_RATE,
 };
-pub use engine::{AudioCommand, AudioEngine, AudioTelemetry, PlayTrackRequest};
+pub use engine::{
+    AudioCommand, AudioEngine, AudioTelemetry, PlayTrackRequest, PreRenderedTransition,
+};
+pub use neural_dj::{
+    ensure_neural_model_ready, is_neural_model_ready, render_neural_transition, trim_process_heap,
+    NeuralTransitionInput,
+};
 pub use source::TrackMediaInput;
