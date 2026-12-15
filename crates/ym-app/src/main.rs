@@ -32,6 +32,16 @@ fn tune_linux_allocator() {
 }
 
 fn main() -> anyhow::Result<()> {
+    // Short-lived isolated HTDemucs AI DJ worker subprocess:
+    // runs BEFORE GPUI/Vulkan/PipeWire/Tokio init so the OS reclaims 100% of ONNX RAM on exit!
+    let raw_args: Vec<String> = std::env::args().collect();
+    if let Some(pos) = raw_args.iter().position(|a| a == "--neural-dj-worker") {
+        if let (Some(job), Some(out)) = (raw_args.get(pos + 1), raw_args.get(pos + 2)) {
+            return ym_audio::run_neural_worker_cli(job, out);
+        }
+        anyhow::bail!("Usage: ym-native --neural-dj-worker <job.json> <out.bin>");
+    }
+
     #[cfg(target_os = "linux")]
     tune_linux_allocator();
 

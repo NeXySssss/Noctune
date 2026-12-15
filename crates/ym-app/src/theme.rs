@@ -1,21 +1,170 @@
 use gpui::{rgb, rgba, Hsla, Rgba};
 use std::path::Path;
+use std::sync::atomic::{AtomicU8, Ordering};
 
-// Spotify Desktop + YouTube Music true dark Bento island palette
+static ACTIVE_ACCENT: AtomicU8 = AtomicU8::new(0);
+static ACTIVE_BG: AtomicU8 = AtomicU8::new(0);
+
+#[derive(Debug, Clone, Copy)]
+pub struct AccentPreset {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub primary_hex: u32,
+    pub hover_hex: u32,
+    pub secondary_hex: u32,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct BgPreset {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub outer_hex: u32,
+    pub island_hex: u32,
+    pub card_hex: u32,
+    pub hover_hex: u32,
+    pub input_hex: u32,
+}
+
+pub const ACCENT_PRESETS: &[AccentPreset] = &[
+    AccentPreset {
+        id: "gold",
+        label: "Золото",
+        primary_hex: 0xffcc00,
+        hover_hex: 0xffdb4d,
+        secondary_hex: 0xd6bcfa,
+    },
+    AccentPreset {
+        id: "spotify",
+        label: "Изумруд",
+        primary_hex: 0x1ed760,
+        hover_hex: 0x3be477,
+        secondary_hex: 0x5eead4,
+    },
+    AccentPreset {
+        id: "amethyst",
+        label: "Аметист",
+        primary_hex: 0xa855f7,
+        hover_hex: 0xc084fc,
+        secondary_hex: 0xf472b6,
+    },
+    AccentPreset {
+        id: "crimson",
+        label: "Рубин",
+        primary_hex: 0xff375f,
+        hover_hex: 0xff5c7c,
+        secondary_hex: 0xfb923c,
+    },
+    AccentPreset {
+        id: "cyber",
+        label: "Кибер",
+        primary_hex: 0x00d4ff,
+        hover_hex: 0x4be2ff,
+        secondary_hex: 0x818cf8,
+    },
+    AccentPreset {
+        id: "sunset",
+        label: "Закат",
+        primary_hex: 0xff7a00,
+        hover_hex: 0xff9633,
+        secondary_hex: 0xff375f,
+    },
+    AccentPreset {
+        id: "mono",
+        label: "Монохром",
+        primary_hex: 0xf2f2f2,
+        hover_hex: 0xffffff,
+        secondary_hex: 0xa3a3a3,
+    },
+];
+
+pub const BG_PRESETS: &[BgPreset] = &[
+    BgPreset {
+        id: "obsidian",
+        label: "OLED Чёрный",
+        outer_hex: 0x000000,
+        island_hex: 0x121212,
+        card_hex: 0x181818,
+        hover_hex: 0x282828,
+        input_hex: 0x242424,
+    },
+    BgPreset {
+        id: "graphite",
+        label: "Графит",
+        outer_hex: 0x0b0c10,
+        island_hex: 0x16181f,
+        card_hex: 0x1e212b,
+        hover_hex: 0x2c303e,
+        input_hex: 0x262a36,
+    },
+    BgPreset {
+        id: "midnight",
+        label: "Полночь",
+        outer_hex: 0x060914,
+        island_hex: 0x0e1426,
+        card_hex: 0x151d36,
+        hover_hex: 0x202c4d,
+        input_hex: 0x1b2542,
+    },
+    BgPreset {
+        id: "plum",
+        label: "Слива",
+        outer_hex: 0x0b0612,
+        island_hex: 0x160e21,
+        card_hex: 0x201530,
+        hover_hex: 0x2f2045,
+        input_hex: 0x281b3b,
+    },
+    BgPreset {
+        id: "forest",
+        label: "Тёмный лес",
+        outer_hex: 0x050c08,
+        island_hex: 0x0d1812,
+        card_hex: 0x14241b,
+        hover_hex: 0x1f3629,
+        input_hex: 0x1a2d22,
+    },
+];
+
+pub fn apply_theme(accent_id: &str, bg_id: &str) {
+    let ai = ACCENT_PRESETS
+        .iter()
+        .position(|p| p.id == accent_id)
+        .unwrap_or(0) as u8;
+    let bi = BG_PRESETS
+        .iter()
+        .position(|p| p.id == bg_id)
+        .unwrap_or(0) as u8;
+    ACTIVE_ACCENT.store(ai, Ordering::Relaxed);
+    ACTIVE_BG.store(bi, Ordering::Relaxed);
+}
+
+#[inline]
+fn cur_accent() -> &'static AccentPreset {
+    let i = ACTIVE_ACCENT.load(Ordering::Relaxed) as usize;
+    ACCENT_PRESETS.get(i).unwrap_or(&ACCENT_PRESETS[0])
+}
+
+#[inline]
+fn cur_bg() -> &'static BgPreset {
+    let i = ACTIVE_BG.load(Ordering::Relaxed) as usize;
+    BG_PRESETS.get(i).unwrap_or(&BG_PRESETS[0])
+}
+
+// Dynamic dark Bento island surfaces
 pub fn bg_outer() -> Hsla {
-    rgb(0x000000).into() // pure black outer gutter & bottom bar
+    rgb(cur_bg().outer_hex).into()
 }
 pub fn bg_island() -> Hsla {
-    rgb(0x121212).into() // rounded panel island (#121212)
+    rgb(cur_bg().island_hex).into()
 }
 pub fn bg_card() -> Hsla {
-    rgb(0x181818).into() // subtle elevated card
+    rgb(cur_bg().card_hex).into()
 }
 pub fn bg_card_hover() -> Hsla {
-    rgb(0x282828).into() // crisp hover surface
+    rgb(cur_bg().hover_hex).into()
 }
 pub fn bg_chip() -> Hsla {
-    rgba(0xffffff17).into() // YT Music mood chip
+    rgba(0xffffff17).into()
 }
 pub fn bg_chip_hover() -> Hsla {
     rgba(0xffffff26).into()
@@ -27,7 +176,7 @@ pub fn bg_row_active() -> Hsla {
     rgba(0xffffff1a).into()
 }
 pub fn bg_input() -> Hsla {
-    rgb(0x242424).into()
+    rgb(cur_bg().input_hex).into()
 }
 pub fn hairline() -> Hsla {
     rgba(0xffffff14).into()
@@ -46,12 +195,15 @@ pub fn text_dark() -> Hsla {
     rgb(0x000000).into()
 }
 
-// Yandex Music Gold primary accent + vibrant Liked purple/pink gradient + Apple/YT red
+// Dynamic primary accent + hover + secondary accent
 pub fn accent_gold() -> Hsla {
-    rgb(0xffcc00).into()
+    rgb(cur_accent().primary_hex).into()
 }
 pub fn accent_gold_hover() -> Hsla {
-    rgb(0xffdb4d).into()
+    rgb(cur_accent().hover_hex).into()
+}
+pub fn accent_secondary() -> Hsla {
+    rgb(cur_accent().secondary_hex).into()
 }
 pub fn liked_purple() -> Hsla {
     rgb(0x5b3ff8).into()
@@ -90,6 +242,16 @@ pub fn damp(cur: f32, target: f32, speed: f32, dt: f32) -> f32 {
 pub fn ease_out_cubic(t: f32) -> f32 {
     let x = 1.0 - t.clamp(0.0, 1.0);
     1.0 - x * x * x
+}
+
+#[inline]
+pub fn ease_in_out_cubic(t: f32) -> f32 {
+    let x = t.clamp(0.0, 1.0);
+    if x < 0.5 {
+        4.0 * x * x * x
+    } else {
+        1.0 - (-2.0 * x + 2.0).powi(3) / 2.0
+    }
 }
 
 #[inline]

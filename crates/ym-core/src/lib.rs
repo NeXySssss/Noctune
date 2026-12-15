@@ -15,8 +15,8 @@ use ym_api::{
 };
 use ym_audio::{
     analyze_track_media, is_neural_model_ready, plan_dj_mix_order, r128_gain,
-    render_neural_transition, trim_process_heap, AudioCommand, AudioEngine, DjConfig, DjSetMode,
-    DjTransitionStyle, EqSettings, NeuralTransitionInput, PlayTrackRequest, TrackDjAnalysis,
+    read_transition_file, trim_process_heap, AudioCommand, AudioEngine, DjConfig, DjSetMode,
+    DjTransitionStyle, EqSettings, NeuralWorkerJob, PlayTrackRequest, TrackDjAnalysis,
     TrackMediaInput,
 };
 use ym_cache::{AppSettings, CacheStore, PlaybackSession, RepeatMode};
@@ -926,33 +926,65 @@ impl PlayerCore {
 
         let me = self.clone();
         tokio::spawn(async move {
-            let me_status = me.clone();
-            let status_cb: Arc<dyn Fn(String) + Send + Sync> = Arc::new(move |msg: String| {
-                me_status.state.write().dj_neural_status = msg;
-            });
-
             let pair_for_task = pair.clone();
-            let res = tokio::task::spawn_blocking(move || {
-                render_neural_transition(
-                    NeuralTransitionInput {
-                        from_track_id: &req_a.track_id,
-                        media_a: &req_a.media,
-                        dur_a_ms: req_a.duration_ms,
-                        gain_a,
-                        analysis_a: analysis_a.as_ref(),
-                        to_track_id: &req_b.track_id,
-                        media_b: &req_b.media,
-                        dur_b_ms: req_b.duration_ms,
-                        gain_b,
-                        analysis_b: analysis_b.as_ref(),
-                        set_mode,
-                        style,
-                        transition_secs,
-                        beatmatch,
-                        forced_trigger_secs,
-                    },
-                    status_cb,
-                )
+            let job = NeuralWorkerJob {
+                from_track_id: req_a.track_id.clone(),
+                media_a: req_a.media.clone(),
+                dur_a_ms: req_a.duration_ms,
+                gain_a,
+                analysis_a,
+                to_track_id: req_b.track_id.clone(),
+                media_b: req_b.media.clone(),
+                dur_b_ms: req_b.duration_ms,
+                gain_b,
+                analysis_b,
+                set_mode,
+                style,
+                transition_secs,
+                beatmatch,
+                forced_trigger_secs,
+            };
+
+            let me_status = me.clone();
+            let res = tokio::task::spawn_blocking(move || -> anyhow::Result<ym_audio::PreRenderedTransition> {
+                use std::io::BufRead;
+                let exe = std::env::current_exe()?;
+                let uid = Uuid::new_v4();
+                let tmp = std::env::temp_dir();
+                let job_path = tmp.join(format!("ym-dj-job-{uid}.json"));
+                let out_path = tmp.join(format!("ym-dj-out-{uid}.bin"));
+                std::fs::write(&job_path, serde_json::to_vec(&job)?)?;
+
+                let mut cmd = std::process::Command::new(&exe);
+                cmd.arg("--neural-dj-worker")
+                    .arg(&job_path)
+                    .arg(&out_path)
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::piped());
+                #[cfg(windows)]
+                {
+                    use std::os::windows::process::CommandExt;
+                    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+                }
+
+                let mut child = cmd.spawn()?;
+                if let Some(stderr) = child.stderr.take() {
+                    let reader = std::io::BufReader::new(stderr);
+                    for line in reader.lines().map_while(Result::ok) {
+                        if let Some(msg) = line.strip_prefix("STATUS:") {
+                            me_status.state.write().dj_neural_status = msg.to_string();
+                        }
+                    }
+                }
+                let status = child.wait()?;
+                let _ = std::fs::remove_file(&job_path);
+                if !status.success() {
+                    let _ = std::fs::remove_file(&out_path);
+                    anyhow::bail!("AI worker exited with {status}");
+                }
+                let tr = read_transition_file(&out_path)?;
+                let _ = std::fs::remove_file(&out_path);
+                Ok(tr)
             })
             .await;
 
@@ -2048,6 +2080,13 @@ impl PlayerCore {
         st.settings.ui_scale = ui_scale.clamp(0.75, 1.50);
         st.settings.sidebar_width = sidebar_width.clamp(190.0, 440.0);
         st.settings.right_panel_width = right_panel_width.clamp(240.0, 540.0);
+        let _ = st.settings.save();
+    }
+
+    pub fn set_theme(&self, accent: String, bg: String) {
+        let mut st = self.state.write();
+        st.settings.theme_accent = accent;
+        st.settings.theme_bg = bg;
         let _ = st.settings.save();
     }
 

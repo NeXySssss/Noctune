@@ -362,6 +362,7 @@ impl YmApp {
         cx: &mut Context<Self>,
     ) -> Self {
         let mut ui = core.state.read().clone();
+        theme::apply_theme(&ui.settings.theme_accent, &ui.settings.theme_bg);
         if ui.account.is_none() {
             if let Some(saved) = load_saved_auth() {
                 ui.account = Some(AccountStatus {
@@ -680,21 +681,22 @@ impl YmApp {
                         dirty = true;
                     }
 
-                    // Smooth bottom-bar track swap entrance spring (0 -> 1 over ~320ms)
+                    // Smooth bottom-bar track swap fade (0 -> 1 over ~260ms, pure opacity, zero layout shift)
                     if this.track_swap_anim < 0.999 {
-                        this.track_swap_anim = (this.track_swap_anim + dt * 3.4).min(1.0);
+                        this.track_swap_anim = (this.track_swap_anim + dt * 3.8).min(1.0);
                         animating = true;
                         dirty = true;
                     }
 
-                    // Buttery 60 FPS DJ transition progress interpolation
+                    // Clamped, buttery 60 FPS DJ transition progress interpolation
                     if this.ui.dj_mixing {
                         let target_p = this.ui.dj_mix_progress.clamp(0.0, 1.0);
-                        if this.dj_mix_visual_prog > target_p + 0.15 {
+                        if this.dj_mix_visual_prog > target_p + 0.20 {
                             this.dj_mix_visual_prog = target_p;
                         } else {
                             this.dj_mix_visual_prog =
-                                theme::damp(this.dj_mix_visual_prog, target_p, 11.0, dt);
+                                theme::damp(this.dj_mix_visual_prog, target_p, 8.5, dt)
+                                    .clamp(0.0, 1.0);
                         }
                         animating = true;
                         dirty = true;
@@ -7107,6 +7109,154 @@ impl YmApp {
                     )
                     .child(
                         div()
+                            .pt_2()
+                            .border_t_1()
+                            .border_color(theme::hairline())
+                            .flex()
+                            .flex_col()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme::text_primary())
+                                            .child("Цветовая гамма"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme::text_muted())
+                                            .child("Акцентный цвет и фон интерфейса применяются мгновенно"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_2()
+                                    .children(theme::ACCENT_PRESETS.iter().enumerate().map(|(ai, p)| {
+                                        let active = self.ui.settings.theme_accent == p.id
+                                            || (self.ui.settings.theme_accent.is_empty() && ai == 0);
+                                        let pid = p.id.to_string();
+                                        let bg_now = self.ui.settings.theme_bg.clone();
+                                        div()
+                                            .id(SharedString::from(format!("accent_sw_{ai}")))
+                                            .px_2p5()
+                                            .py_1()
+                                            .rounded_full()
+                                            .bg(if active {
+                                                theme::bg_chip_hover()
+                                            } else {
+                                                theme::bg_chip()
+                                            })
+                                            .border_1()
+                                            .border_color(if active {
+                                                rgb(p.primary_hex)
+                                            } else {
+                                                rgba(0xffffff14)
+                                            })
+                                            .hover(|s| s.bg(theme::bg_chip_hover()))
+                                            .cursor_pointer()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                theme::apply_theme(&pid, &bg_now);
+                                                this.ui.settings.theme_accent = pid.clone();
+                                                this.core.set_theme(pid.clone(), bg_now.clone());
+                                                cx.notify();
+                                            }))
+                                            .child(
+                                                div()
+                                                    .size(px(12.))
+                                                    .rounded_full()
+                                                    .bg(rgb(p.primary_hex)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(if active {
+                                                        FontWeight::BOLD
+                                                    } else {
+                                                        FontWeight::MEDIUM
+                                                    })
+                                                    .text_color(if active {
+                                                        theme::white()
+                                                    } else {
+                                                        theme::text_secondary()
+                                                    })
+                                                    .child(p.label),
+                                            )
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_2()
+                                    .children(theme::BG_PRESETS.iter().enumerate().map(|(bi, b)| {
+                                        let active = self.ui.settings.theme_bg == b.id
+                                            || (self.ui.settings.theme_bg.is_empty() && bi == 0);
+                                        let bid = b.id.to_string();
+                                        let acc_now = self.ui.settings.theme_accent.clone();
+                                        div()
+                                            .id(SharedString::from(format!("bg_sw_{bi}")))
+                                            .px_2p5()
+                                            .py_1()
+                                            .rounded(px(8.))
+                                            .bg(rgb(b.island_hex))
+                                            .border_1()
+                                            .border_color(if active {
+                                                theme::accent_gold()
+                                            } else {
+                                                rgba(0xffffff1a).into()
+                                            })
+                                            .hover(|s| s.border_color(theme::white()))
+                                            .cursor_pointer()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                theme::apply_theme(&acc_now, &bid);
+                                                this.ui.settings.theme_bg = bid.clone();
+                                                this.core.set_theme(acc_now.clone(), bid.clone());
+                                                cx.notify();
+                                            }))
+                                            .child(
+                                                div()
+                                                    .size(px(12.))
+                                                    .rounded(px(3.))
+                                                    .bg(rgb(b.outer_hex))
+                                                    .border_1()
+                                                    .border_color(rgba(0xffffff33)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(if active {
+                                                        FontWeight::BOLD
+                                                    } else {
+                                                        FontWeight::MEDIUM
+                                                    })
+                                                    .text_color(if active {
+                                                        theme::white()
+                                                    } else {
+                                                        theme::text_secondary()
+                                                    })
+                                                    .child(b.label),
+                                            )
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
                             .flex()
                             .items_center()
                             .justify_between()
@@ -8935,41 +9085,44 @@ impl YmApp {
             None
         };
         let swap_ease = theme::ease_out_cubic(self.track_swap_anim);
-        let swap_opacity = 0.28 + 0.72 * swap_ease;
-        let swap_offset_y = (1.0 - swap_ease) * 6.0;
+        let swap_opacity = 0.42 + 0.58 * swap_ease;
 
         let left = if let (Some(tr_a), Some(tr_b)) = (cur, dj_next) {
-            // ── Animated Live AI DJ Dual-Deck Morph: [Трек A] ⚡››› [Трек B] ──
+            // ── Smooth Zero-Jitter Live AI DJ Morph: [Трек A] ››› [Трек B] ──
+            // Strictly FIXED geometry (covers 36px, fixed height 54px, fixed width) — ZERO pixel jumping!
+            // Only pure GPU-composited opacity, color glow, and relative progress fill animate.
             let p = self.dj_mix_visual_prog.clamp(0.0, 1.0);
-            let op_a = (1.0 - 0.62 * p).clamp(0.32, 1.0);
-            let op_b = (0.42 + 0.58 * p).clamp(0.42, 1.0);
-            let size_a = if compact { 34.0 - 6.0 * p } else { 42.0 - 8.0 * p };
-            let size_b = if compact { 28.0 + 8.0 * p } else { 34.0 + 10.0 * p };
-            // Flowing 3-chevron wave animation driven by 60 FPS anim_clock
-            let phase = (self.anim_clock * 5.5) % 3.0;
+            let pe = theme::ease_in_out_cubic(p);
+            let op_a = (1.0 - 0.55 * pe).clamp(0.42, 1.0);
+            let op_b = (0.45 + 0.55 * pe).clamp(0.45, 1.0);
+            let cover_sz = if compact { 32.0 } else { 36.0 };
+            // Smooth continuous sinusoidal pulse across 3 chevrons (no wrap-around snap!)
+            let wave = self.anim_clock * 3.8;
             let chev_op = |idx: f32| -> f32 {
-                let d = ((phase - idx).rem_euclid(3.0)).min((idx - phase).rem_euclid(3.0));
-                (1.0 - d * 0.58).clamp(0.22, 1.0)
+                let v = 0.5 + 0.5 * (wave - idx * 1.15).cos();
+                0.28 + 0.72 * v
             };
+            let accent = theme::accent_gold();
+            let accent2 = theme::accent_secondary();
 
             div()
                 .w(px(left_w))
+                .h(px(54.))
                 .flex_shrink_0()
                 .min_w_0()
                 .px_2()
-                .py_1()
                 .rounded(px(10.))
                 .bg(linear_gradient(
                     90.0,
-                    linear_color_stop(rgba(0xffcc001c), 0.0),
-                    linear_color_stop(rgba(0xb794f424), 1.0),
+                    linear_color_stop(theme::with_alpha(accent, 0.11), 0.0),
+                    linear_color_stop(theme::with_alpha(accent2, 0.14), 1.0),
                 ))
                 .border_1()
-                .border_color(rgba(0xffcc0055))
+                .border_color(theme::with_alpha(accent, 0.35))
                 .flex()
                 .items_center()
                 .gap_1p5()
-                // Outgoing Track A (fading & subtly shrinking)
+                // Outgoing Track A (fixed 36px cover, smooth opacity dim)
                 .child(
                     div()
                         .flex_1()
@@ -8981,8 +9134,9 @@ impl YmApp {
                         .gap_1p5()
                         .child(
                             div()
+                                .size(px(cover_sz))
                                 .flex_shrink_0()
-                                .child(self.cover_img(tr_a.cover_url(100), size_a, 5.0)),
+                                .child(self.cover_img(tr_a.cover_url(100), cover_sz, 5.0)),
                         )
                         .child(
                             div()
@@ -9008,15 +9162,15 @@ impl YmApp {
                                 ),
                         ),
                 )
-                // Flowing golden ››› arrow + mini live progress pill
+                // Smooth glowing ››› connector + fixed-width progress capsule
                 .child(
                     div()
+                        .w(px(30.))
                         .flex_shrink_0()
                         .flex()
                         .flex_col()
                         .items_center()
                         .gap_0p5()
-                        .px_1()
                         .child(
                             div()
                                 .flex()
@@ -9026,26 +9180,26 @@ impl YmApp {
                                 .font_weight(FontWeight::EXTRA_BOLD)
                                 .child(
                                     div()
-                                        .text_color(theme::accent_gold())
+                                        .text_color(accent)
                                         .opacity(chev_op(0.0))
                                         .child("›"),
                                 )
                                 .child(
                                     div()
-                                        .text_color(rgb(0xfde047))
+                                        .text_color(theme::lerp_hsla(accent, accent2, 0.5))
                                         .opacity(chev_op(1.0))
                                         .child("›"),
                                 )
                                 .child(
                                     div()
-                                        .text_color(rgb(0xd6bcfa))
+                                        .text_color(accent2)
                                         .opacity(chev_op(2.0))
                                         .child("›"),
                                 ),
                         )
                         .child(
                             div()
-                                .w(px(28.))
+                                .w(px(26.))
                                 .h(px(3.))
                                 .rounded_full()
                                 .bg(rgba(0xffffff22))
@@ -9057,13 +9211,13 @@ impl YmApp {
                                         .rounded_full()
                                         .bg(linear_gradient(
                                             90.0,
-                                            linear_color_stop(theme::accent_gold(), 0.0),
-                                            linear_color_stop(rgb(0xd6bcfa), 1.0),
+                                            linear_color_stop(accent, 0.0),
+                                            linear_color_stop(accent2, 1.0),
                                         )),
                                 ),
                         ),
                 )
-                // Incoming Track B (growing & brightening into focus!)
+                // Incoming Track B (fixed 36px cover, smooth opacity rise)
                 .child(
                     div()
                         .flex_1()
@@ -9075,11 +9229,12 @@ impl YmApp {
                         .gap_1p5()
                         .child(
                             div()
+                                .size(px(cover_sz))
                                 .flex_shrink_0()
                                 .rounded(px(6.))
                                 .border_1()
-                                .border_color(rgba(0xffcc0099))
-                                .child(self.cover_img(tr_b.cover_url(100), size_b, 5.0)),
+                                .border_color(theme::with_alpha(accent, 0.65))
+                                .child(self.cover_img(tr_b.cover_url(100), cover_sz, 5.0)),
                         )
                         .child(
                             div()
@@ -9093,7 +9248,7 @@ impl YmApp {
                                         .truncate()
                                         .text_xs()
                                         .font_weight(FontWeight::BOLD)
-                                        .text_color(theme::accent_gold())
+                                        .text_color(accent)
                                         .child(tr_b.display_title()),
                                 )
                                 .child(
@@ -9114,10 +9269,10 @@ impl YmApp {
 
             div()
                 .w(px(left_w))
+                .h(px(54.))
                 .flex_shrink_0()
                 .min_w_0()
                 .opacity(swap_opacity)
-                .pt(px(swap_offset_y))
                 .flex()
                 .items_center()
                 .gap_2p5()
@@ -9444,7 +9599,7 @@ impl YmApp {
                                             .bg(linear_gradient(
                                                 90.0,
                                                 linear_color_stop(theme::accent_gold(), 0.0),
-                                                linear_color_stop(rgb(0xd6bcfa), 1.0),
+                                                linear_color_stop(theme::accent_secondary(), 1.0),
                                             )),
                                     ),
                             )
