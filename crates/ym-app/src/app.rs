@@ -7,7 +7,7 @@ use crate::widgets::{
 use gpui::{
     div, img, linear_color_stop, linear_gradient, point, prelude::*, px, relative, rgb, rgba,
     Context, FocusHandle, FontWeight, Hsla, KeyDownEvent, MouseButton, NavigationDirection,
-    ObjectFit, Pixels, ScrollHandle, SharedString, Window,
+    ObjectFit, Pixels, Point, ScrollHandle, SharedString, Window,
 };
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -127,6 +127,114 @@ struct TrackContextMenu {
     y: f32,
 }
 
+fn album_key(id: &str) -> String {
+    format!("alb:{id}")
+}
+
+fn playlist_key(owner_uid: u64, kind: u64) -> String {
+    format!("pl:{owner_uid}:{kind}")
+}
+
+#[derive(Debug, Clone)]
+struct DragLibraryItem {
+    key: String,
+    title: String,
+    subtitle: String,
+}
+
+struct DragPreview {
+    title: String,
+    subtitle: String,
+}
+
+impl Render for DragPreview {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px_3()
+            .py_2()
+            .max_w(px(240.))
+            .rounded(px(9.))
+            .bg(rgba(0x282828ee))
+            .border_1()
+            .border_color(theme::accent_gold())
+            .shadow(soft_card_shadow())
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(icon(Icon::Folder, 15.0, theme::accent_gold()))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .truncate()
+                            .text_xs()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(theme::white())
+                            .child(self.title.clone()),
+                    )
+                    .child(
+                        div()
+                            .truncate()
+                            .text_xs()
+                            .text_color(theme::text_secondary())
+                            .child(self.subtitle.clone()),
+                    ),
+            )
+    }
+}
+
+#[derive(Debug, Clone)]
+struct LibraryContextMenu {
+    key: String,
+    original_title: String,
+    subtitle: String,
+    cover_url: Option<String>,
+    is_album: bool,
+    wave_seed: String,
+    x: f32,
+    y: f32,
+}
+
+#[derive(Debug, Clone)]
+struct FolderPopover {
+    folder_id: String,
+    x: f32,
+    y: f32,
+}
+
+#[derive(Debug, Clone)]
+struct FolderContextMenu {
+    folder_id: String,
+    x: f32,
+    y: f32,
+}
+
+#[derive(Debug, Clone)]
+enum InputModal {
+    RenameLibraryItem {
+        key: String,
+        original_title: String,
+    },
+    CreateFolder {
+        initial_item: Option<String>,
+    },
+    RenameFolder {
+        folder_id: String,
+    },
+    SaveWavePreset {
+        seeds: Vec<String>,
+        subtitle: String,
+        cover_url: Option<String>,
+    },
+    RenameWavePreset {
+        preset_id: String,
+    },
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActiveField {
     None,
@@ -135,6 +243,7 @@ enum ActiveField {
     NewPlaylist,
     RenamePlaylist,
     AuthToken,
+    ModalInput,
 }
 
 pub struct YmApp {
@@ -158,6 +267,11 @@ pub struct YmApp {
     fullscreen: bool,
     sidebar_filter: SidebarFilter,
     context_menu: Option<TrackContextMenu>,
+    lib_context_menu: Option<LibraryContextMenu>,
+    folder_popover: Option<FolderPopover>,
+    folder_context_menu: Option<FolderContextMenu>,
+    input_modal: Option<InputModal>,
+    modal_input: String,
     playlist_picker_track: Option<Track>,
     active_field: ActiveField,
 
@@ -166,6 +280,10 @@ pub struct YmApp {
     landing_loaded: bool,
     wave_settings: Option<WaveSettingsResponse>,
     selected_wave_seeds: HashSet<String>,
+    active_wave_seeds: Vec<String>,
+    active_wave_title: String,
+    active_wave_subtitle: String,
+    active_wave_cover: Option<String>,
     search_query: String,
     search_tab: SearchTab,
     search_result: Option<SearchResponse>,
@@ -276,12 +394,21 @@ impl YmApp {
             fullscreen: false,
             sidebar_filter: SidebarFilter::Playlists,
             context_menu: None,
+            lib_context_menu: None,
+            folder_popover: None,
+            folder_context_menu: None,
+            input_modal: None,
+            modal_input: String::new(),
             playlist_picker_track: None,
             active_field: ActiveField::None,
             landing_blocks: Vec::new(),
             landing_loaded: false,
             wave_settings: None,
             selected_wave_seeds: HashSet::new(),
+            active_wave_seeds: Vec::new(),
+            active_wave_title: String::new(),
+            active_wave_subtitle: String::new(),
+            active_wave_cover: None,
             search_query: String::new(),
             search_tab: SearchTab::All,
             search_result: None,
@@ -1179,12 +1306,195 @@ impl YmApp {
         cx.notify();
     }
 
-    fn start_wave(&mut self, seeds: Vec<String>, title: String, cx: &mut Context<Self>) {
+    fn item_display_name(&self, key: &str, original: &str) -> String {
+        self.ui.settings.display_name(key, original).to_string()
+    }
+
+    fn close_all_popovers(&mut self) {
         self.context_menu = None;
+        self.lib_context_menu = None;
+        self.folder_popover = None;
+        self.folder_context_menu = None;
+    }
+
+    fn open_input_modal(
+        &mut self,
+        modal: InputModal,
+        initial_text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_all_popovers();
+        self.modal_input = initial_text;
+        self.input_modal = Some(modal);
+        self.active_field = ActiveField::ModalInput;
+        self.focus_handle.focus(window, cx);
+        cx.notify();
+    }
+
+    fn submit_input_modal(&mut self, cx: &mut Context<Self>) {
+        let Some(modal) = self.input_modal.take() else {
+            self.active_field = ActiveField::None;
+            return;
+        };
+        let value = self.modal_input.trim().to_string();
+        self.modal_input.clear();
+        self.active_field = ActiveField::None;
+
+        match modal {
+            InputModal::RenameLibraryItem {
+                key,
+                original_title,
+            } => {
+                if value.is_empty() || value == original_title {
+                    self.core.mutate_settings(|s| {
+                        s.custom_names.remove(&key);
+                    });
+                    self.show_toast("Название сброшено");
+                } else {
+                    let v = value.clone();
+                    self.core.mutate_settings(|s| {
+                        s.set_custom_name(&key, &v);
+                    });
+                    self.show_toast(format!("Переименовано в «{value}»"));
+                }
+            }
+            InputModal::CreateFolder { initial_item } => {
+                let name = if value.is_empty() {
+                    "Новая папка".to_string()
+                } else {
+                    value
+                };
+                let n = name.clone();
+                self.core.mutate_settings(|s| {
+                    s.create_folder(&n, initial_item);
+                });
+                self.show_toast(format!("Папка «{name}» создана"));
+            }
+            InputModal::RenameFolder { folder_id } => {
+                if !value.is_empty() {
+                    let v = value.clone();
+                    self.core.mutate_settings(|s| {
+                        if let Some(f) = s.folders.iter_mut().find(|f| f.id == folder_id) {
+                            f.name = v;
+                        }
+                    });
+                    self.show_toast(format!("Папка переименована в «{value}»"));
+                }
+            }
+            InputModal::SaveWavePreset {
+                seeds,
+                subtitle,
+                cover_url,
+            } => {
+                let name = if value.is_empty() {
+                    "Мой пресет волны".to_string()
+                } else {
+                    value
+                };
+                let n = name.clone();
+                self.core.mutate_settings(|s| {
+                    s.save_wave_preset(n, seeds, subtitle, cover_url);
+                });
+                self.show_toast(format!("Пресет «{name}» сохранён"));
+            }
+            InputModal::RenameWavePreset { preset_id } => {
+                if !value.is_empty() {
+                    let v = value.clone();
+                    self.core.mutate_settings(|s| {
+                        if let Some(p) = s.wave_presets.iter_mut().find(|p| p.id == preset_id) {
+                            p.name = v;
+                        }
+                    });
+                    self.show_toast(format!("Пресет переименован в «{value}»"));
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn describe_wave_seeds(&self, seeds: &[String]) -> String {
+        let mut labels = Vec::new();
+        for s in seeds {
+            if s == "user:onyourwave" {
+                continue;
+            }
+            if s.starts_with("track:") {
+                labels.push("По треку".to_string());
+            } else if s.starts_with("artist:") {
+                labels.push("По артисту".to_string());
+            } else if s.starts_with("album:") {
+                labels.push("По альбому".to_string());
+            } else if s.starts_with("playlist:") {
+                labels.push("По плейлисту".to_string());
+            } else {
+                let known = match s.as_str() {
+                    "moodEnergy:active" => Some("Бодрое"),
+                    "moodEnergy:fun" => Some("Весёлое"),
+                    "moodEnergy:calm" => Some("Спокойное"),
+                    "moodEnergy:sad" => Some("Грустное"),
+                    "diversity:favorite" => Some("Любимое"),
+                    "diversity:discover" => Some("Незнакомое"),
+                    "diversity:popular" => Some("Популярное"),
+                    "language:russian" => Some("Русский"),
+                    "language:not-russian" => Some("Иностранный"),
+                    "language:without-words" => Some("Без слов"),
+                    _ => None,
+                };
+                if let Some(k) = known {
+                    labels.push(k.to_string());
+                } else if let Some(ref ws) = self.wave_settings {
+                    if let Some(found) = ws
+                        .blocks
+                        .iter()
+                        .flat_map(|b| b.items.iter())
+                        .find(|it| it.id.seed_str() == *s)
+                    {
+                        labels.push(found.name.clone());
+                    } else if let Some((_, rhs)) = s.split_once(':') {
+                        labels.push(rhs.to_string());
+                    }
+                } else if let Some((_, rhs)) = s.split_once(':') {
+                    labels.push(rhs.to_string());
+                }
+            }
+        }
+        if labels.is_empty() {
+            "Персональная волна".to_string()
+        } else {
+            labels.join(" • ")
+        }
+    }
+
+    fn start_wave_full(
+        &mut self,
+        seeds: Vec<String>,
+        title: String,
+        subtitle: Option<String>,
+        cover_url: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_all_popovers();
+        let sub = subtitle.unwrap_or_else(|| self.describe_wave_seeds(&seeds));
+        self.active_wave_seeds = seeds.clone();
+        self.active_wave_title = title.clone();
+        self.active_wave_subtitle = sub.clone();
+        self.active_wave_cover = cover_url.clone();
+
+        let rec_title = title.clone();
+        let rec_seeds = seeds.clone();
+        self.core.mutate_settings(|s| {
+            s.record_recent_wave(rec_title, rec_seeds, sub, cover_url);
+        });
+
         self.show_toast(format!("Запускаю «{title}»..."));
         let c = self.core.clone();
         self.rt.spawn(async move { c.start_wave(seeds, title).await });
         cx.notify();
+    }
+
+    fn start_wave(&mut self, seeds: Vec<String>, title: String, cx: &mut Context<Self>) {
+        self.start_wave_full(seeds, title, None, None, cx);
     }
 
     fn start_default_wave(&mut self, cx: &mut Context<Self>) {
@@ -1192,7 +1502,13 @@ impl YmApp {
             self.core.toggle_play_pause();
             cx.notify();
         } else {
-            self.start_wave(vec!["user:onyourwave".into()], "Моя волна".into(), cx);
+            self.start_wave_full(
+                vec!["user:onyourwave".into()],
+                "Моя волна".into(),
+                Some("Персональный поток".into()),
+                None,
+                cx,
+            );
         }
     }
 
@@ -1346,7 +1662,8 @@ impl YmApp {
         if key == "escape" {
             self.fullscreen = false;
             self.playlist_picker_track = None;
-            self.context_menu = None;
+            self.close_all_popovers();
+            self.input_modal = None;
             self.active_field = ActiveField::None;
             cx.notify();
             return;
@@ -1405,6 +1722,7 @@ impl YmApp {
                             }
                         }
                     }
+                    ActiveField::ModalInput => self.submit_input_modal(cx),
                     _ => {
                         self.active_field = ActiveField::None;
                         cx.notify();
@@ -1475,6 +1793,7 @@ impl YmApp {
             ActiveField::NewPlaylist => &mut self.new_playlist_name,
             ActiveField::RenamePlaylist => &mut self.playlist_rename_input,
             ActiveField::AuthToken => &mut self.token_input,
+            ActiveField::ModalInput => &mut self.modal_input,
             ActiveField::None => &mut self.search_query,
         }
     }
@@ -1897,15 +2216,193 @@ impl YmApp {
                 ),
         );
 
+        let (sb_w, _, _) = self.effective_pane_widths();
+
+        // Folders (visible in Playlists & Albums views; click opens floating popover, drop moves item in!)
+        if matches!(
+            self.sidebar_filter,
+            SidebarFilter::Playlists | SidebarFilter::Albums
+        ) && !self.ui.settings.folders.is_empty()
+        {
+            for (fi, folder) in self.ui.settings.folders.iter().enumerate() {
+                let fid = folder.id.clone();
+                let fid_click = fid.clone();
+                let fid_rmb = fid.clone();
+                let fid_drop = fid.clone();
+                let fname = folder.name.clone();
+                let fname_drop = fname.clone();
+                let item_count = folder.items.len();
+                let is_open = self
+                    .folder_popover
+                    .as_ref()
+                    .map(|p| p.folder_id == fid)
+                    .unwrap_or(false);
+
+                lib_list = lib_list.child(
+                    div()
+                        .id(SharedString::from(format!("sb_folder_{fi}")))
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .p_2()
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(if is_open {
+                            theme::accent_gold()
+                        } else {
+                            rgba(0x00000000).into()
+                        })
+                        .bg(if is_open {
+                            rgba(0xffcc0016)
+                        } else {
+                            rgba(0x00000000)
+                        })
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme::bg_row_hover()))
+                        .drag_over::<DragLibraryItem>(|style, _, _, _| {
+                            style
+                                .bg(rgba(0xffcc0028))
+                                .border_1()
+                                .border_color(theme::accent_gold())
+                        })
+                        .on_drop(cx.listener(move |this, dragged: &DragLibraryItem, _, cx| {
+                            let key = dragged.key.clone();
+                            let fid_m = fid_drop.clone();
+                            this.core.mutate_settings(|s| {
+                                s.move_item_to_folder(&key, &fid_m);
+                            });
+                            this.show_toast(format!(
+                                "«{}» → папка «{}»",
+                                dragged.title, fname_drop
+                            ));
+                            cx.notify();
+                        }))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                                let already = this
+                                    .folder_popover
+                                    .as_ref()
+                                    .map(|p| p.folder_id == fid_click)
+                                    .unwrap_or(false);
+                                this.close_all_popovers();
+                                if !already {
+                                    this.folder_popover = Some(FolderPopover {
+                                        folder_id: fid_click.clone(),
+                                        x: sb_w + 16.0,
+                                        y: f32::from(ev.position.y) - 24.0,
+                                    });
+                                }
+                                cx.notify();
+                            }),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                                cx.stop_propagation();
+                                this.close_all_popovers();
+                                this.folder_context_menu = Some(FolderContextMenu {
+                                    folder_id: fid_rmb.clone(),
+                                    x: f32::from(ev.position.x),
+                                    y: f32::from(ev.position.y),
+                                });
+                                cx.notify();
+                            }),
+                        )
+                        .child(
+                            div()
+                                .size(self.spx(46.))
+                                .flex_shrink_0()
+                                .rounded(px(7.))
+                                .bg(rgba(0xffcc001e))
+                                .border_1()
+                                .border_color(rgba(0xffcc0038))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(icon(Icon::Folder, self.s(20.0), theme::accent_gold())),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .flex()
+                                .flex_col()
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_sm()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(if is_open {
+                                            theme::accent_gold()
+                                        } else {
+                                            theme::white()
+                                        })
+                                        .child(fname),
+                                )
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_xs()
+                                        .text_color(theme::text_secondary())
+                                        .child(format!("Папка • {item_count}")),
+                                ),
+                        )
+                        .child(icon(Icon::Forward, self.s(13.0), theme::text_muted())),
+                );
+            }
+        }
+
         match self.sidebar_filter {
             SidebarFilter::Playlists => {
-                for (i, pl) in self.ui.playlists.iter().enumerate() {
+                // Sort pinned playlists first (in pin order), skipping items tucked inside a folder
+                let mut indices: Vec<usize> = self
+                    .ui
+                    .playlists
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, pl)| {
+                        let k = playlist_key(pl.owner_uid(), pl.kind);
+                        self.ui.settings.item_folder_id(&k).is_none()
+                    })
+                    .map(|(i, _)| i)
+                    .collect();
+                indices.sort_by_key(|&i| {
+                    let pl = &self.ui.playlists[i];
+                    let k = playlist_key(pl.owner_uid(), pl.kind);
+                    self.ui
+                        .settings
+                        .pinned_items
+                        .iter()
+                        .position(|p| p == &k)
+                        .map(|pos| (0usize, pos))
+                        .unwrap_or((1usize, i))
+                });
+
+                for i in indices {
+                    let pl = &self.ui.playlists[i];
                     let owner = pl.owner_uid();
                     let kind = pl.kind;
+                    let key = playlist_key(owner, kind);
+                    let pinned = self.ui.settings.is_pinned(&key);
+                    let display_title = self.item_display_name(&key, &pl.title);
+                    let subtitle = format!("Плейлист • {}", pl.track_count);
                     let active = matches!(
                         self.page,
                         Page::Playlist { owner_uid, kind: k } if owner_uid == owner && k == kind
                     );
+                    let drag_item = DragLibraryItem {
+                        key: key.clone(),
+                        title: display_title.clone(),
+                        subtitle: subtitle.clone(),
+                    };
+                    let rmb_key = key.clone();
+                    let rmb_orig = pl.title.clone();
+                    let rmb_sub = subtitle.clone();
+                    let rmb_cover = pl.cover_url(300);
+                    let wave_seed = format!("playlist:{owner}_{kind}");
+
                     lib_list = lib_list.child(
                         div()
                             .id(SharedString::from(format!("sb_pl_{i}")))
@@ -1917,7 +2414,14 @@ impl YmApp {
                             .cursor_pointer()
                             .when(active, |d| d.bg(theme::bg_row_active()))
                             .hover(|s| s.bg(theme::bg_row_hover()))
+                            .on_drag(drag_item, |d: &DragLibraryItem, _: Point<Pixels>, _, cx| {
+                                cx.new(|_| DragPreview {
+                                    title: d.title.clone(),
+                                    subtitle: d.subtitle.clone(),
+                                })
+                            })
                             .on_click(cx.listener(move |this, _, _, cx| {
+                                this.close_all_popovers();
                                 this.navigate(
                                     Page::Playlist {
                                         owner_uid: owner,
@@ -1926,10 +2430,29 @@ impl YmApp {
                                     cx,
                                 );
                             }))
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    this.close_all_popovers();
+                                    this.lib_context_menu = Some(LibraryContextMenu {
+                                        key: rmb_key.clone(),
+                                        original_title: rmb_orig.clone(),
+                                        subtitle: rmb_sub.clone(),
+                                        cover_url: rmb_cover.clone(),
+                                        is_album: false,
+                                        wave_seed: wave_seed.clone(),
+                                        x: f32::from(ev.position.x),
+                                        y: f32::from(ev.position.y),
+                                    });
+                                    cx.notify();
+                                }),
+                            )
                             .child(self.cover_img(pl.cover_url(100), 46.0, 7.0))
                             .child(
                                 div()
                                     .flex_1()
+                                    .min_w_0()
                                     .overflow_hidden()
                                     .flex()
                                     .flex_col()
@@ -1943,22 +2466,65 @@ impl YmApp {
                                             } else {
                                                 theme::text_primary()
                                             })
-                                            .child(pl.title.clone()),
+                                            .child(display_title),
                                     )
                                     .child(
                                         div()
                                             .truncate()
                                             .text_xs()
                                             .text_color(theme::text_secondary())
-                                            .child(format!("Плейлист • {}", pl.track_count)),
+                                            .child(subtitle),
                                     ),
-                            ),
+                            )
+                            .when(pinned, |d| {
+                                d.child(icon(Icon::Pin, self.s(13.0), theme::accent_gold()))
+                            }),
                     );
                 }
             }
             SidebarFilter::Albums => {
-                for (i, alb) in self.ui.liked_albums.iter().enumerate() {
+                let mut indices: Vec<usize> = self
+                    .ui
+                    .liked_albums
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, alb)| {
+                        let k = album_key(&alb.id);
+                        self.ui.settings.item_folder_id(&k).is_none()
+                    })
+                    .map(|(i, _)| i)
+                    .collect();
+                indices.sort_by_key(|&i| {
+                    let alb = &self.ui.liked_albums[i];
+                    let k = album_key(&alb.id);
+                    self.ui
+                        .settings
+                        .pinned_items
+                        .iter()
+                        .position(|p| p == &k)
+                        .map(|pos| (0usize, pos))
+                        .unwrap_or((1usize, i))
+                });
+
+                for i in indices {
+                    let alb = &self.ui.liked_albums[i];
                     let aid = alb.id.clone();
+                    let key = album_key(&aid);
+                    let pinned = self.ui.settings.is_pinned(&key);
+                    let display_title = self.item_display_name(&key, &alb.title);
+                    let subtitle = alb.artist_names();
+                    let active = matches!(&self.page, Page::Album(id) if id == &aid);
+                    let drag_item = DragLibraryItem {
+                        key: key.clone(),
+                        title: display_title.clone(),
+                        subtitle: subtitle.clone(),
+                    };
+                    let rmb_key = key.clone();
+                    let rmb_orig = alb.title.clone();
+                    let rmb_sub = subtitle.clone();
+                    let rmb_cover = alb.cover_url(300);
+                    let wave_seed = format!("album:{aid}");
+
                     lib_list = lib_list.child(
                         div()
                             .id(SharedString::from(format!("sb_alb_{i}")))
@@ -1968,31 +2534,67 @@ impl YmApp {
                             .p_2()
                             .rounded(px(8.))
                             .cursor_pointer()
+                            .when(active, |d| d.bg(theme::bg_row_active()))
                             .hover(|s| s.bg(theme::bg_row_hover()))
+                            .on_drag(drag_item, |d: &DragLibraryItem, _: Point<Pixels>, _, cx| {
+                                cx.new(|_| DragPreview {
+                                    title: d.title.clone(),
+                                    subtitle: d.subtitle.clone(),
+                                })
+                            })
                             .on_click(cx.listener(move |this, _, _, cx| {
+                                this.close_all_popovers();
                                 this.navigate(Page::Album(aid.clone()), cx);
                             }))
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    this.close_all_popovers();
+                                    this.lib_context_menu = Some(LibraryContextMenu {
+                                        key: rmb_key.clone(),
+                                        original_title: rmb_orig.clone(),
+                                        subtitle: rmb_sub.clone(),
+                                        cover_url: rmb_cover.clone(),
+                                        is_album: true,
+                                        wave_seed: wave_seed.clone(),
+                                        x: f32::from(ev.position.x),
+                                        y: f32::from(ev.position.y),
+                                    });
+                                    cx.notify();
+                                }),
+                            )
                             .child(self.cover_img(alb.cover_url(100), 46.0, 7.0))
                             .child(
                                 div()
                                     .flex_1()
+                                    .min_w_0()
                                     .overflow_hidden()
                                     .flex()
                                     .flex_col()
                                     .child(
                                         div()
+                                            .truncate()
                                             .text_sm()
                                             .font_weight(FontWeight::MEDIUM)
-                                            .text_color(theme::text_primary())
-                                            .child(truncate(&alb.title, 22)),
+                                            .text_color(if active {
+                                                theme::accent_gold()
+                                            } else {
+                                                theme::text_primary()
+                                            })
+                                            .child(display_title),
                                     )
                                     .child(
                                         div()
+                                            .truncate()
                                             .text_xs()
                                             .text_color(theme::text_secondary())
-                                            .child(truncate(&alb.artist_names(), 22)),
+                                            .child(subtitle),
                                     ),
-                            ),
+                            )
+                            .when(pinned, |d| {
+                                d.child(icon(Icon::Pin, self.s(13.0), theme::accent_gold()))
+                            }),
                     );
                 }
             }
@@ -2092,6 +2694,23 @@ impl YmApp {
                             )
                             .child(
                                 div()
+                                    .id("btn_new_folder")
+                                    .p_1p5()
+                                    .rounded_full()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(theme::bg_row_hover()))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_input_modal(
+                                            InputModal::CreateFolder { initial_item: None },
+                                            String::new(),
+                                            window,
+                                            cx,
+                                        );
+                                    }))
+                                    .child(icon(Icon::FolderPlus, 15.0, theme::text_secondary())),
+                            )
+                            .child(
+                                div()
                                     .id("btn_new_pl")
                                     .p_1p5()
                                     .rounded_full()
@@ -2137,7 +2756,6 @@ impl YmApp {
 
         lib_island = lib_island.child(lib_list);
 
-        let (sb_w, _, _) = self.effective_pane_widths();
         div()
             .w(px(sb_w))
             .flex_shrink_0()
@@ -2596,11 +3214,77 @@ impl YmApp {
         let mut body = div()
             .flex()
             .flex_col()
-            .gap_7()
+            .gap_6()
             .px_6()
             .pb_8()
-            .child(mood_bar)
-            .child(quick_grid);
+            .child(mood_bar);
+
+        // Saved user Wave Presets strip right on Home for 1-click launch!
+        if !self.ui.settings.wave_presets.is_empty() {
+            let mut preset_row = div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(theme::text_muted())
+                        .pr_1()
+                        .child("МОИ ПРЕСЕТЫ:"),
+                );
+            for (pi, pr) in self.ui.settings.wave_presets.iter().enumerate() {
+                let seeds = pr.seeds.clone();
+                let name = pr.name.clone();
+                let sub = pr.subtitle.clone();
+                let cov = pr.cover_url.clone();
+                let active_now = self.ui.wave_active && self.active_wave_seeds == pr.seeds;
+                preset_row = preset_row.child(
+                    div()
+                        .id(SharedString::from(format!("home_wp_{pi}")))
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .px_3()
+                        .h(px(32.))
+                        .rounded_full()
+                        .bg(if active_now {
+                            rgba(0xffcc0028)
+                        } else {
+                            rgba(0xffcc0014)
+                        })
+                        .border_1()
+                        .border_color(if active_now {
+                            theme::accent_gold()
+                        } else {
+                            rgba(0xffcc0038).into()
+                        })
+                        .hover(|s| s.bg(rgba(0xffcc002a)))
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.start_wave_full(
+                                seeds.clone(),
+                                name.clone(),
+                                Some(sub.clone()),
+                                cov.clone(),
+                                cx,
+                            );
+                        }))
+                        .child(icon(Icon::StarFilled, self.s(12.0), theme::accent_gold()))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme::white())
+                                .child(pr.name.clone()),
+                        ),
+                );
+            }
+            body = body.child(preset_row);
+        }
+
+        body = body.child(quick_grid);
 
         // 3. Pre-parsed Landing blocks from Yandex Music API (ZERO JSON parsing per frame!)
         if self.landing_loaded {
@@ -2849,6 +3533,42 @@ impl YmApp {
             .unwrap_or(false);
         let liked = self.ui.liked_ids.contains(&track.id);
 
+        let chart_alb_id = track
+            .albums
+            .first()
+            .map(|a| a.id.clone())
+            .filter(|s| !s.is_empty());
+        let mut chart_artists = div()
+            .flex()
+            .items_center()
+            .overflow_hidden()
+            .text_xs()
+            .text_color(theme::text_secondary());
+        if track.artists.is_empty() {
+            chart_artists = chart_artists.child(track.artist_names());
+        } else {
+            for (ai, art) in track.artists.iter().enumerate() {
+                if ai > 0 {
+                    chart_artists = chart_artists.child(div().mr_1().child(","));
+                }
+                let aid = art.id.clone();
+                chart_artists = chart_artists.child(
+                    div()
+                        .id(SharedString::from(format!("hc_art_{idx}_{ai}")))
+                        .truncate()
+                        .when(!aid.is_empty(), |d| {
+                            d.cursor_pointer()
+                                .hover(|s| s.text_color(theme::white()).underline())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.navigate(Page::Artist(aid.clone()), cx);
+                                }))
+                        })
+                        .child(art.name.clone()),
+                );
+            }
+        }
+
         div()
             .id(SharedString::from(format!("hchart_{idx}")))
             .flex()
@@ -2898,8 +3618,11 @@ impl YmApp {
                     .overflow_hidden()
                     .flex()
                     .flex_col()
+                    .items_start()
                     .child(
                         div()
+                            .id(SharedString::from(format!("hc_tit_{idx}")))
+                            .max_w_full()
                             .truncate()
                             .text_sm()
                             .font_weight(FontWeight::SEMIBOLD)
@@ -2908,15 +3631,17 @@ impl YmApp {
                             } else {
                                 theme::white()
                             })
+                            .when_some(chart_alb_id, |d, aid| {
+                                d.cursor_pointer()
+                                    .hover(|s| s.underline())
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.navigate(Page::Album(aid.clone()), cx);
+                                    }))
+                            })
                             .child(track.display_title()),
                     )
-                    .child(
-                        div()
-                            .truncate()
-                            .text_xs()
-                            .text_color(theme::text_secondary())
-                            .child(track.artist_names()),
-                    ),
+                    .child(chart_artists),
             )
             .child(
                 div()
@@ -3015,6 +3740,45 @@ impl YmApp {
             .map(|m| m.track.id == track.id && m.index == idx)
             .unwrap_or(false);
 
+        let row_alb_id = track
+            .albums
+            .first()
+            .map(|a| a.id.clone())
+            .filter(|s| !s.is_empty());
+        let row_alb_id2 = row_alb_id.clone();
+
+        let mut row_artists = div()
+            .max_w_full()
+            .flex()
+            .items_center()
+            .overflow_hidden()
+            .text_xs()
+            .text_color(theme::text_secondary());
+        if track.artists.is_empty() {
+            row_artists = row_artists.child(track.artist_names());
+        } else {
+            for (ai, art) in track.artists.iter().enumerate() {
+                if ai > 0 {
+                    row_artists = row_artists.child(div().flex_shrink_0().mr_1().child(","));
+                }
+                let aid = art.id.clone();
+                row_artists = row_artists.child(
+                    div()
+                        .id(SharedString::from(format!("tr_art_{}_{}_{}", track.id, idx, ai)))
+                        .truncate()
+                        .when(!aid.is_empty(), |d| {
+                            d.cursor_pointer()
+                                .hover(|s| s.text_color(theme::white()).underline())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.navigate(Page::Artist(aid.clone()), cx);
+                                }))
+                        })
+                        .child(art.name.clone()),
+                );
+            }
+        }
+
         div()
             .id(SharedString::from(format!("tr_{}_{}", track.id, idx)))
             .w_full()
@@ -3072,8 +3836,11 @@ impl YmApp {
                     .overflow_hidden()
                     .flex()
                     .flex_col()
+                    .items_start()
                     .child(
                         div()
+                            .id(SharedString::from(format!("tr_tit_{}_{}", track.id, idx)))
+                            .max_w_full()
                             .truncate()
                             .text_sm()
                             .font_weight(FontWeight::SEMIBOLD)
@@ -3082,24 +3849,35 @@ impl YmApp {
                             } else {
                                 theme::white()
                             })
+                            .when_some(row_alb_id, |d, aid| {
+                                d.cursor_pointer()
+                                    .hover(|s| s.underline())
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.navigate(Page::Album(aid.clone()), cx);
+                                    }))
+                            })
                             .child(track.display_title()),
                     )
-                    .child(
-                        div()
-                            .truncate()
-                            .text_xs()
-                            .text_color(theme::text_secondary())
-                            .child(track.artist_names()),
-                    ),
+                    .child(row_artists),
             )
             .when(show_album, |d| {
                 d.child(
                     div()
+                        .id(SharedString::from(format!("tr_alb_{}_{}", track.id, idx)))
                         .w(px(album_w))
                         .flex_shrink_0()
                         .truncate()
                         .text_xs()
                         .text_color(theme::text_secondary())
+                        .when_some(row_alb_id2, |d, aid| {
+                            d.cursor_pointer()
+                                .hover(|s| s.text_color(theme::white()).underline())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.navigate(Page::Album(aid.clone()), cx);
+                                }))
+                        })
                         .child(track.album_title()),
                 )
             })
@@ -3253,6 +4031,18 @@ impl YmApp {
     fn render_wave(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let wave_playing = self.ui.wave_active && self.ui.is_playing;
         let has_filters = !self.selected_wave_seeds.is_empty();
+        let has_saveable_active = self.ui.wave_active
+            && !self.active_wave_seeds.is_empty()
+            && !(self.active_wave_seeds.len() == 1
+                && self.active_wave_seeds[0] == "user:onyourwave");
+        let can_save_preset = has_filters || has_saveable_active;
+
+        let active_label = if self.ui.wave_active && !self.active_wave_title.is_empty() {
+            format!("Сейчас играет: {} • {}", self.active_wave_title, self.active_wave_subtitle)
+        } else {
+            "Бесконечный поток — включай сразу, сохраняй пресеты или комбинируй фильтры ниже"
+                .to_string()
+        };
 
         let mut col = div()
             .flex()
@@ -3283,11 +4073,12 @@ impl YmApp {
                         div()
                             .text_sm()
                             .text_color(theme::text_secondary())
-                            .child("Бесконечный поток — включай сразу или комбинируй фильтры ниже"),
+                            .child(active_label),
                     )
                     .child(
                         div()
                             .flex()
+                            .flex_wrap()
                             .items_center()
                             .gap_3()
                             .pt_2()
@@ -3306,12 +4097,13 @@ impl YmApp {
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         if !this.selected_wave_seeds.is_empty() {
                                             let mut seeds = vec!["user:onyourwave".to_string()];
-                                            seeds.extend(this.selected_wave_seeds.iter().cloned());
-                                            let title = format!(
-                                                "Моя волна ({})",
-                                                this.selected_wave_seeds.len()
-                                            );
-                                            this.start_wave(seeds, title, cx);
+                                            let mut sorted: Vec<String> =
+                                                this.selected_wave_seeds.iter().cloned().collect();
+                                            sorted.sort();
+                                            seeds.extend(sorted);
+                                            let sub = this.describe_wave_seeds(&seeds);
+                                            let title = format!("Волна: {sub}");
+                                            this.start_wave_full(seeds, title, Some(sub), None, cx);
                                         } else {
                                             this.start_default_wave(cx);
                                         }
@@ -3339,6 +4131,61 @@ impl YmApp {
                                             }),
                                     ),
                             )
+                            .when(can_save_preset, |d| {
+                                d.child(
+                                    div()
+                                        .id("wave_save_preset_btn")
+                                        .px_4()
+                                        .h(px(44.))
+                                        .rounded_full()
+                                        .bg(rgba(0xffcc0022))
+                                        .border_1()
+                                        .border_color(rgba(0xffcc0066))
+                                        .hover(|s| s.bg(rgba(0xffcc0036)))
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .text_sm()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme::accent_gold())
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            let (seeds, sub, default_name, cover) =
+                                                if !this.selected_wave_seeds.is_empty() {
+                                                    let mut seeds =
+                                                        vec!["user:onyourwave".to_string()];
+                                                    let mut sorted: Vec<String> = this
+                                                        .selected_wave_seeds
+                                                        .iter()
+                                                        .cloned()
+                                                        .collect();
+                                                    sorted.sort();
+                                                    seeds.extend(sorted);
+                                                    let sub = this.describe_wave_seeds(&seeds);
+                                                    (seeds, sub.clone(), sub, None)
+                                                } else {
+                                                    (
+                                                        this.active_wave_seeds.clone(),
+                                                        this.active_wave_subtitle.clone(),
+                                                        this.active_wave_title.clone(),
+                                                        this.active_wave_cover.clone(),
+                                                    )
+                                                };
+                                            this.open_input_modal(
+                                                InputModal::SaveWavePreset {
+                                                    seeds,
+                                                    subtitle: sub,
+                                                    cover_url: cover,
+                                                },
+                                                default_name,
+                                                window,
+                                                cx,
+                                            );
+                                        }))
+                                        .child(icon(Icon::StarFilled, 15.0, theme::accent_gold()))
+                                        .child("Сохранить пресет"),
+                                )
+                            })
                             .when(has_filters, |d| {
                                 d.child(
                                     div()
@@ -3362,6 +4209,383 @@ impl YmApp {
                             }),
                     ),
             );
+
+        // 1. User's saved Wave Presets
+        {
+            let mut grid = div().flex().flex_wrap().gap_3();
+            for (pi, pr) in self.ui.settings.wave_presets.iter().enumerate() {
+                let seeds = pr.seeds.clone();
+                let name = pr.name.clone();
+                let sub = pr.subtitle.clone();
+                let cov = pr.cover_url.clone();
+                let pid_ren = pr.id.clone();
+                let name_ren = pr.name.clone();
+                let pid_del = pr.id.clone();
+                let name_del = pr.name.clone();
+                let active_now = self.ui.wave_active && self.active_wave_seeds == pr.seeds;
+
+                grid = grid.child(
+                    div()
+                        .id(SharedString::from(format!("wp_card_{pi}")))
+                        .w(self.spx(248.))
+                        .flex_shrink_0()
+                        .p_3()
+                        .rounded(px(10.))
+                        .bg(if active_now {
+                            rgba(0xffcc001e)
+                        } else {
+                            theme::bg_card().into()
+                        })
+                        .border_1()
+                        .border_color(if active_now {
+                            theme::accent_gold()
+                        } else {
+                            rgba(0xffffff12).into()
+                        })
+                        .hover(|s| s.bg(theme::bg_card_hover()))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.start_wave_full(
+                                seeds.clone(),
+                                name.clone(),
+                                Some(sub.clone()),
+                                cov.clone(),
+                                cx,
+                            );
+                        }))
+                        .child(if let Some(ref url) = pr.cover_url {
+                            self.cover_img(Some(url.clone()), 46.0, 8.0)
+                        } else {
+                            div()
+                                .size(self.spx(46.))
+                                .flex_shrink_0()
+                                .rounded(px(8.))
+                                .bg(rgba(0xffcc0022))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(icon(Icon::StarFilled, self.s(20.0), theme::accent_gold()))
+                        })
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .flex()
+                                .flex_col()
+                                .gap_0p5()
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_sm()
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(if active_now {
+                                            theme::accent_gold()
+                                        } else {
+                                            theme::white()
+                                        })
+                                        .child(pr.name.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_xs()
+                                        .text_color(theme::text_secondary())
+                                        .child(pr.subtitle.clone()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_0p5()
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!("wp_ren_{pi}")))
+                                        .p_1p5()
+                                        .rounded_full()
+                                        .hover(|s| s.bg(rgba(0xffffff1e)))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            cx.stop_propagation();
+                                            this.open_input_modal(
+                                                InputModal::RenameWavePreset {
+                                                    preset_id: pid_ren.clone(),
+                                                },
+                                                name_ren.clone(),
+                                                window,
+                                                cx,
+                                            );
+                                        }))
+                                        .child(icon(Icon::Edit, self.s(13.0), theme::text_muted())),
+                                )
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!("wp_del_{pi}")))
+                                        .p_1p5()
+                                        .rounded_full()
+                                        .hover(|s| s.bg(rgba(0xffffff1e)))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            let id = pid_del.clone();
+                                            this.core.mutate_settings(|s| {
+                                                s.wave_presets.retain(|p| p.id != id);
+                                            });
+                                            this.show_toast(format!("Пресет «{name_del}» удалён"));
+                                            cx.notify();
+                                        }))
+                                        .child(icon(Icon::Trash, self.s(13.0), theme::text_muted())),
+                                ),
+                        ),
+                );
+            }
+
+            if !self.ui.settings.wave_presets.is_empty() {
+                col = col.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2p5()
+                        .child(
+                            div()
+                                .text_base()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(theme::white())
+                                .child("Мои пресеты волны"),
+                        )
+                        .child(grid),
+                );
+            }
+        }
+
+        // 2. Auto-remembered recent waves (from tracks, artists, albums, playlists, or filters!)
+        if !self.ui.settings.recent_waves.is_empty() {
+            let mut rec_grid = div().flex().flex_wrap().gap_2p5();
+            for (ri, rw) in self.ui.settings.recent_waves.iter().enumerate() {
+                let already_saved = self
+                    .ui
+                    .settings
+                    .wave_presets
+                    .iter()
+                    .any(|p| p.seeds == rw.seeds);
+                let seeds = rw.seeds.clone();
+                let name = rw.name.clone();
+                let sub = rw.subtitle.clone();
+                let cov = rw.cover_url.clone();
+
+                let save_seeds = rw.seeds.clone();
+                let save_name = rw.name.clone();
+                let save_sub = rw.subtitle.clone();
+                let save_cov = rw.cover_url.clone();
+
+                rec_grid = rec_grid.child(
+                    div()
+                        .id(SharedString::from(format!("rw_card_{ri}")))
+                        .w(self.spx(248.))
+                        .flex_shrink_0()
+                        .p_2p5()
+                        .rounded(px(9.))
+                        .bg(theme::bg_card())
+                        .hover(|s| s.bg(theme::bg_card_hover()))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .gap_2p5()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.start_wave_full(
+                                seeds.clone(),
+                                name.clone(),
+                                Some(sub.clone()),
+                                cov.clone(),
+                                cx,
+                            );
+                        }))
+                        .child(if let Some(ref url) = rw.cover_url {
+                            self.cover_img(Some(url.clone()), 40.0, 6.0)
+                        } else {
+                            div()
+                                .size(self.spx(40.))
+                                .flex_shrink_0()
+                                .rounded(px(6.))
+                                .bg(theme::bg_chip())
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(icon(Icon::Wave, self.s(17.0), theme::accent_gold()))
+                        })
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .flex()
+                                .flex_col()
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme::white())
+                                        .child(rw.name.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_xs()
+                                        .text_color(theme::text_secondary())
+                                        .child(rw.subtitle.clone()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("rw_save_{ri}")))
+                                .p_1p5()
+                                .rounded_full()
+                                .hover(|s| s.bg(rgba(0xffcc0026)))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.open_input_modal(
+                                        InputModal::SaveWavePreset {
+                                            seeds: save_seeds.clone(),
+                                            subtitle: save_sub.clone(),
+                                            cover_url: save_cov.clone(),
+                                        },
+                                        save_name.clone(),
+                                        window,
+                                        cx,
+                                    );
+                                }))
+                                .child(icon(
+                                    if already_saved {
+                                        Icon::StarFilled
+                                    } else {
+                                        Icon::Star
+                                    },
+                                    self.s(14.0),
+                                    if already_saved {
+                                        theme::accent_gold()
+                                    } else {
+                                        theme::text_secondary()
+                                    },
+                                )),
+                        ),
+                );
+            }
+
+            col = col.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2p5()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_base()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(theme::white())
+                                    .child("Недавние волны"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme::text_muted())
+                                    .child("Нажми ★ чтобы сохранить как постоянный пресет"),
+                            ),
+                    )
+                    .child(rec_grid),
+            );
+        }
+
+        // 3. Curated quick presets
+        {
+            let quick_presets: &[(&str, &str, &[&str])] = &[
+                (
+                    "Энергия и драйв",
+                    "Бодрое • Популярное",
+                    &["user:onyourwave", "moodEnergy:active", "diversity:popular"],
+                ),
+                (
+                    "Ночной чилл",
+                    "Спокойное • Незнакомое",
+                    &["user:onyourwave", "moodEnergy:calm", "diversity:discover"],
+                ),
+                (
+                    "Свежие открытия",
+                    "Незнакомое",
+                    &["user:onyourwave", "diversity:discover"],
+                ),
+                (
+                    "Только любимое",
+                    "Любимое",
+                    &["user:onyourwave", "diversity:favorite"],
+                ),
+                (
+                    "Фокус без слов",
+                    "Спокойное • Без слов",
+                    &[
+                        "user:onyourwave",
+                        "moodEnergy:calm",
+                        "language:without-words",
+                    ],
+                ),
+            ];
+            let mut qp_row = div().flex().flex_wrap().gap_2();
+            for (qi, (title, sub, seeds)) in quick_presets.iter().enumerate() {
+                let svec: Vec<String> = seeds.iter().map(|s| s.to_string()).collect();
+                let t = (*title).to_string();
+                let su = (*sub).to_string();
+                qp_row = qp_row.child(
+                    div()
+                        .id(SharedString::from(format!("wqp_{qi}")))
+                        .px_3p5()
+                        .py_2()
+                        .rounded(px(9.))
+                        .bg(theme::bg_chip())
+                        .hover(|s| s.bg(theme::bg_chip_hover()))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.start_wave_full(
+                                svec.clone(),
+                                t.clone(),
+                                Some(su.clone()),
+                                None,
+                                cx,
+                            );
+                        }))
+                        .child(icon(Icon::Wave, self.s(13.0), theme::accent_gold()))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme::white())
+                                .child(*title),
+                        ),
+                );
+            }
+            col = col.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_base()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(theme::white())
+                            .child("Готовые пресеты"),
+                    )
+                    .child(qp_row),
+            );
+        }
 
         let builtin: &[(&str, &[(&str, &str)])] = &[
             (
@@ -3922,12 +5146,146 @@ impl YmApp {
                     .child(grid)
             }
             CollectionTab::Albums => {
+                // Folders row (clickable -> floating popover, droppable -> move album into folder!)
+                let mut folders_row = div().flex().flex_wrap().items_center().gap_2p5();
+                for (fi, folder) in self.ui.settings.folders.iter().enumerate() {
+                    let fid = folder.id.clone();
+                    let fid_click = fid.clone();
+                    let fid_rmb = fid.clone();
+                    let fid_drop = fid.clone();
+                    let fname = folder.name.clone();
+                    let fname_drop = fname.clone();
+                    let cnt = folder.items.len();
+                    folders_row = folders_row.child(
+                        div()
+                            .id(SharedString::from(format!("coll_alb_fld_{fi}")))
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .px_3p5()
+                            .py_2()
+                            .rounded(px(10.))
+                            .bg(rgba(0xffcc0016))
+                            .border_1()
+                            .border_color(rgba(0xffcc0038))
+                            .hover(|s| s.bg(rgba(0xffcc0028)))
+                            .cursor_pointer()
+                            .drag_over::<DragLibraryItem>(|s, _, _, _| {
+                                s.bg(rgba(0xffcc003a)).border_color(theme::accent_gold())
+                            })
+                            .on_drop(cx.listener(move |this, dragged: &DragLibraryItem, _, cx| {
+                                let k = dragged.key.clone();
+                                let f = fid_drop.clone();
+                                this.core.mutate_settings(|s| s.move_item_to_folder(&k, &f));
+                                this.show_toast(format!(
+                                    "«{}» → папка «{}»",
+                                    dragged.title, fname_drop
+                                ));
+                                cx.notify();
+                            }))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                                    this.close_all_popovers();
+                                    this.folder_popover = Some(FolderPopover {
+                                        folder_id: fid_click.clone(),
+                                        x: f32::from(ev.position.x),
+                                        y: f32::from(ev.position.y) + 12.0,
+                                    });
+                                    cx.notify();
+                                }),
+                            )
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    this.close_all_popovers();
+                                    this.folder_context_menu = Some(FolderContextMenu {
+                                        folder_id: fid_rmb.clone(),
+                                        x: f32::from(ev.position.x),
+                                        y: f32::from(ev.position.y),
+                                    });
+                                    cx.notify();
+                                }),
+                            )
+                            .child(icon(Icon::Folder, self.s(16.0), theme::accent_gold()))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme::white())
+                                    .child(fname),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme::text_secondary())
+                                    .child(format!("{cnt}")),
+                            ),
+                    );
+                }
+                folders_row = folders_row.child(
+                    div()
+                        .id("coll_alb_add_fld")
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .px_3()
+                        .py_2()
+                        .rounded(px(10.))
+                        .bg(theme::bg_chip())
+                        .hover(|s| s.bg(theme::bg_chip_hover()))
+                        .cursor_pointer()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme::text_secondary())
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.open_input_modal(
+                                InputModal::CreateFolder { initial_item: None },
+                                String::new(),
+                                window,
+                                cx,
+                            );
+                        }))
+                        .child(icon(Icon::FolderPlus, self.s(15.0), theme::text_secondary()))
+                        .child("Новая папка"),
+                );
+
+                let mut indices: Vec<usize> = (0..self.ui.liked_albums.len()).collect();
+                indices.sort_by_key(|&i| {
+                    let k = album_key(&self.ui.liked_albums[i].id);
+                    self.ui
+                        .settings
+                        .pinned_items
+                        .iter()
+                        .position(|p| p == &k)
+                        .map(|pos| (0usize, pos))
+                        .unwrap_or((1usize, i))
+                });
+
                 let mut grid = div().flex().flex_wrap().gap_5();
-                for (i, alb) in self.ui.liked_albums.iter().enumerate() {
+                for i in indices {
+                    let alb = &self.ui.liked_albums[i];
                     let aid = alb.id.clone();
+                    let key = album_key(&aid);
+                    let pinned = self.ui.settings.is_pinned(&key);
+                    let display_title = self.item_display_name(&key, &alb.title);
+                    let subtitle = alb.artist_names();
+                    let drag_item = DragLibraryItem {
+                        key: key.clone(),
+                        title: display_title.clone(),
+                        subtitle: subtitle.clone(),
+                    };
+                    let rmb_key = key.clone();
+                    let rmb_orig = alb.title.clone();
+                    let rmb_sub = subtitle.clone();
+                    let rmb_cover = alb.cover_url(300);
+                    let wave_seed = format!("album:{aid}");
+
                     grid = grid.child(
                         div()
                             .id(SharedString::from(format!("coll_alb_{i}")))
+                            .relative()
                             .w(self.spx(176.))
                             .flex_shrink_0()
                             .overflow_hidden()
@@ -3939,17 +5297,64 @@ impl YmApp {
                             .flex()
                             .flex_col()
                             .gap_2()
+                            .on_drag(drag_item, |d: &DragLibraryItem, _: Point<Pixels>, _, cx| {
+                                cx.new(|_| DragPreview {
+                                    title: d.title.clone(),
+                                    subtitle: d.subtitle.clone(),
+                                })
+                            })
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.navigate(Page::Album(aid.clone()), cx);
                             }))
-                            .child(self.cover_img(alb.cover_url(300), 156.0, 6.0))
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    this.close_all_popovers();
+                                    this.lib_context_menu = Some(LibraryContextMenu {
+                                        key: rmb_key.clone(),
+                                        original_title: rmb_orig.clone(),
+                                        subtitle: rmb_sub.clone(),
+                                        cover_url: rmb_cover.clone(),
+                                        is_album: true,
+                                        wave_seed: wave_seed.clone(),
+                                        x: f32::from(ev.position.x),
+                                        y: f32::from(ev.position.y),
+                                    });
+                                    cx.notify();
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .relative()
+                                    .child(self.cover_img(alb.cover_url(300), 156.0, 6.0))
+                                    .when(pinned, |d| {
+                                        d.child(
+                                            div()
+                                                .absolute()
+                                                .top_1p5()
+                                                .right_1p5()
+                                                .size(self.spx(24.))
+                                                .rounded_full()
+                                                .bg(rgba(0x000000aa))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .child(icon(
+                                                    Icon::Pin,
+                                                    self.s(12.0),
+                                                    theme::accent_gold(),
+                                                )),
+                                        )
+                                    }),
+                            )
                             .child(
                                 div()
                                     .w_full()
                                     .truncate()
                                     .text_sm()
                                     .font_weight(FontWeight::BOLD)
-                                    .child(alb.title.clone()),
+                                    .child(display_title),
                             )
                             .child(
                                 div()
@@ -3957,27 +5362,162 @@ impl YmApp {
                                     .truncate()
                                     .text_xs()
                                     .text_color(theme::text_secondary())
-                                    .child(alb.artist_names()),
+                                    .child(subtitle),
                             ),
                     );
                 }
                 div()
                     .flex()
                     .flex_col()
-                    .gap_5()
+                    .gap_4()
                     .px_6()
                     .pb_8()
                     .child(div().text_2xl().font_weight(FontWeight::BOLD).child("Альбомы"))
+                    .child(folders_row)
                     .child(grid)
             }
             CollectionTab::Playlists => {
+                let mut folders_row = div().flex().flex_wrap().items_center().gap_2p5();
+                for (fi, folder) in self.ui.settings.folders.iter().enumerate() {
+                    let fid = folder.id.clone();
+                    let fid_click = fid.clone();
+                    let fid_rmb = fid.clone();
+                    let fid_drop = fid.clone();
+                    let fname = folder.name.clone();
+                    let fname_drop = fname.clone();
+                    let cnt = folder.items.len();
+                    folders_row = folders_row.child(
+                        div()
+                            .id(SharedString::from(format!("coll_pl_fld_{fi}")))
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .px_3p5()
+                            .py_2()
+                            .rounded(px(10.))
+                            .bg(rgba(0xffcc0016))
+                            .border_1()
+                            .border_color(rgba(0xffcc0038))
+                            .hover(|s| s.bg(rgba(0xffcc0028)))
+                            .cursor_pointer()
+                            .drag_over::<DragLibraryItem>(|s, _, _, _| {
+                                s.bg(rgba(0xffcc003a)).border_color(theme::accent_gold())
+                            })
+                            .on_drop(cx.listener(move |this, dragged: &DragLibraryItem, _, cx| {
+                                let k = dragged.key.clone();
+                                let f = fid_drop.clone();
+                                this.core.mutate_settings(|s| s.move_item_to_folder(&k, &f));
+                                this.show_toast(format!(
+                                    "«{}» → папка «{}»",
+                                    dragged.title, fname_drop
+                                ));
+                                cx.notify();
+                            }))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                                    this.close_all_popovers();
+                                    this.folder_popover = Some(FolderPopover {
+                                        folder_id: fid_click.clone(),
+                                        x: f32::from(ev.position.x),
+                                        y: f32::from(ev.position.y) + 12.0,
+                                    });
+                                    cx.notify();
+                                }),
+                            )
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    this.close_all_popovers();
+                                    this.folder_context_menu = Some(FolderContextMenu {
+                                        folder_id: fid_rmb.clone(),
+                                        x: f32::from(ev.position.x),
+                                        y: f32::from(ev.position.y),
+                                    });
+                                    cx.notify();
+                                }),
+                            )
+                            .child(icon(Icon::Folder, self.s(16.0), theme::accent_gold()))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme::white())
+                                    .child(fname),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme::text_secondary())
+                                    .child(format!("{cnt}")),
+                            ),
+                    );
+                }
+                folders_row = folders_row.child(
+                    div()
+                        .id("coll_pl_add_fld")
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .px_3()
+                        .py_2()
+                        .rounded(px(10.))
+                        .bg(theme::bg_chip())
+                        .hover(|s| s.bg(theme::bg_chip_hover()))
+                        .cursor_pointer()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme::text_secondary())
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.open_input_modal(
+                                InputModal::CreateFolder { initial_item: None },
+                                String::new(),
+                                window,
+                                cx,
+                            );
+                        }))
+                        .child(icon(Icon::FolderPlus, self.s(15.0), theme::text_secondary()))
+                        .child("Новая папка"),
+                );
+
+                let mut indices: Vec<usize> = (0..self.ui.playlists.len()).collect();
+                indices.sort_by_key(|&i| {
+                    let pl = &self.ui.playlists[i];
+                    let k = playlist_key(pl.owner_uid(), pl.kind);
+                    self.ui
+                        .settings
+                        .pinned_items
+                        .iter()
+                        .position(|p| p == &k)
+                        .map(|pos| (0usize, pos))
+                        .unwrap_or((1usize, i))
+                });
+
                 let mut grid = div().flex().flex_wrap().gap_5();
-                for (i, pl) in self.ui.playlists.iter().enumerate() {
+                for i in indices {
+                    let pl = &self.ui.playlists[i];
                     let owner = pl.owner_uid();
                     let kind = pl.kind;
+                    let key = playlist_key(owner, kind);
+                    let pinned = self.ui.settings.is_pinned(&key);
+                    let display_title = self.item_display_name(&key, &pl.title);
+                    let subtitle = format!("{} треков", pl.track_count);
+                    let drag_item = DragLibraryItem {
+                        key: key.clone(),
+                        title: display_title.clone(),
+                        subtitle: subtitle.clone(),
+                    };
+                    let rmb_key = key.clone();
+                    let rmb_orig = pl.title.clone();
+                    let rmb_sub = subtitle.clone();
+                    let rmb_cover = pl.cover_url(300);
+                    let wave_seed = format!("playlist:{owner}_{kind}");
+
                     grid = grid.child(
                         div()
                             .id(SharedString::from(format!("coll_pl_{i}")))
+                            .relative()
                             .w(self.spx(176.))
                             .flex_shrink_0()
                             .overflow_hidden()
@@ -3989,6 +5529,12 @@ impl YmApp {
                             .flex()
                             .flex_col()
                             .gap_2()
+                            .on_drag(drag_item, |d: &DragLibraryItem, _: Point<Pixels>, _, cx| {
+                                cx.new(|_| DragPreview {
+                                    title: d.title.clone(),
+                                    subtitle: d.subtitle.clone(),
+                                })
+                            })
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.navigate(
                                     Page::Playlist {
@@ -3998,14 +5544,55 @@ impl YmApp {
                                     cx,
                                 );
                             }))
-                            .child(self.cover_img(pl.cover_url(300), 156.0, 6.0))
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    this.close_all_popovers();
+                                    this.lib_context_menu = Some(LibraryContextMenu {
+                                        key: rmb_key.clone(),
+                                        original_title: rmb_orig.clone(),
+                                        subtitle: rmb_sub.clone(),
+                                        cover_url: rmb_cover.clone(),
+                                        is_album: false,
+                                        wave_seed: wave_seed.clone(),
+                                        x: f32::from(ev.position.x),
+                                        y: f32::from(ev.position.y),
+                                    });
+                                    cx.notify();
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .relative()
+                                    .child(self.cover_img(pl.cover_url(300), 156.0, 6.0))
+                                    .when(pinned, |d| {
+                                        d.child(
+                                            div()
+                                                .absolute()
+                                                .top_1p5()
+                                                .right_1p5()
+                                                .size(self.spx(24.))
+                                                .rounded_full()
+                                                .bg(rgba(0x000000aa))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .child(icon(
+                                                    Icon::Pin,
+                                                    self.s(12.0),
+                                                    theme::accent_gold(),
+                                                )),
+                                        )
+                                    }),
+                            )
                             .child(
                                 div()
                                     .w_full()
                                     .truncate()
                                     .text_sm()
                                     .font_weight(FontWeight::BOLD)
-                                    .child(pl.title.clone()),
+                                    .child(display_title),
                             )
                             .child(
                                 div()
@@ -4013,17 +5600,18 @@ impl YmApp {
                                     .truncate()
                                     .text_xs()
                                     .text_color(theme::text_secondary())
-                                    .child(format!("{} треков", pl.track_count)),
+                                    .child(subtitle),
                             ),
                     );
                 }
                 div()
                     .flex()
                     .flex_col()
-                    .gap_5()
+                    .gap_4()
                     .px_6()
                     .pb_8()
                     .child(div().text_2xl().font_weight(FontWeight::BOLD).child("Плейлисты"))
+                    .child(folders_row)
                     .child(grid)
             }
             CollectionTab::History => {
@@ -4188,9 +5776,15 @@ impl YmApp {
                     .text_sm()
                     .font_weight(FontWeight::MEDIUM)
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.start_wave(
+                        let cov = this
+                            .artist_detail
+                            .as_ref()
+                            .and_then(|d| d.artist.cover_url(300));
+                        this.start_wave_full(
                             vec![format!("artist:{art_id}")],
                             format!("Похоже на {art_name}"),
+                            Some(format!("По артисту • {art_name}")),
+                            cov,
                             cx,
                         );
                     }))
@@ -4277,6 +5871,16 @@ impl YmApp {
             return div().px_6().text_sm().text_color(theme::text_muted()).child("Альбом не найден");
         };
         let tracks = alb.all_tracks();
+        let alb_key = album_key(&alb.id);
+        let alb_display = self.item_display_name(&alb_key, &alb.title);
+        let alb_pinned = self.ui.settings.is_pinned(&alb_key);
+        let alb_id_wave = alb.id.clone();
+        let alb_title_wave = alb_display.clone();
+        let alb_cover_wave = alb.cover_url(300);
+        let alb_key_pin = alb_key.clone();
+        let alb_key_ren = alb_key.clone();
+        let alb_orig_ren = alb.title.clone();
+        let alb_cur_ren = alb_display.clone();
         let artists_str = alb
             .artists
             .iter()
@@ -4307,7 +5911,7 @@ impl YmApp {
                             .text_size(px(40.))
                             .font_weight(FontWeight::EXTRA_BOLD)
                             .text_color(theme::white())
-                            .child(alb.title.clone()),
+                            .child(alb_display),
                     )
                     .child(
                         div()
@@ -4324,14 +5928,15 @@ impl YmApp {
 
         let actions = div()
             .flex()
+            .flex_wrap()
             .items_center()
-            .gap_4()
+            .gap_3()
             .px_6()
             .pb_5()
             .child(
                 div()
                     .id("alb_play")
-                    .size(px(52.))
+                    .size(self.spx(52.))
                     .rounded_full()
                     .bg(theme::accent_gold())
                     .hover(|s| s.bg(theme::accent_gold_hover()))
@@ -4343,6 +5948,107 @@ impl YmApp {
                         this.play_source(TrackSource::Album, 0, false, cx);
                     }))
                     .child(icon(Icon::Play, self.s(22.0), theme::text_dark())),
+            )
+            .child(
+                div()
+                    .id("alb_wave")
+                    .px_4()
+                    .h(self.spx(36.))
+                    .rounded_full()
+                    .bg(theme::bg_chip())
+                    .hover(|s| s.bg(theme::bg_chip_hover()))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.start_wave_full(
+                            vec![format!("album:{alb_id_wave}")],
+                            format!("Волна: {alb_title_wave}"),
+                            Some(format!("По альбому • {alb_title_wave}")),
+                            alb_cover_wave.clone(),
+                            cx,
+                        );
+                    }))
+                    .child(icon(Icon::Wave, self.s(14.0), theme::white()))
+                    .child("Волна"),
+            )
+            .child(
+                div()
+                    .id("alb_pin_btn")
+                    .px_3p5()
+                    .h(self.spx(36.))
+                    .rounded_full()
+                    .bg(if alb_pinned {
+                        rgba(0xffcc0022).into()
+                    } else {
+                        theme::bg_chip()
+                    })
+                    .hover(|s| s.bg(theme::bg_chip_hover()))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(if alb_pinned {
+                        theme::accent_gold()
+                    } else {
+                        theme::white()
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let k = alb_key_pin.clone();
+                        let mut now_pinned = false;
+                        this.core.mutate_settings(|s| {
+                            now_pinned = s.toggle_pin(&k);
+                        });
+                        this.show_toast(if now_pinned {
+                            "Альбом закреплён"
+                        } else {
+                            "Альбом откреплён"
+                        });
+                        cx.notify();
+                    }))
+                    .child(icon(
+                        Icon::Pin,
+                        self.s(13.0),
+                        if alb_pinned {
+                            theme::accent_gold()
+                        } else {
+                            theme::text_secondary()
+                        },
+                    ))
+                    .child(if alb_pinned { "Закреплён" } else { "Закрепить" }),
+            )
+            .child(
+                div()
+                    .id("alb_ren_btn")
+                    .px_3p5()
+                    .h(self.spx(36.))
+                    .rounded_full()
+                    .bg(theme::bg_chip())
+                    .hover(|s| s.bg(theme::bg_chip_hover()))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_input_modal(
+                            InputModal::RenameLibraryItem {
+                                key: alb_key_ren.clone(),
+                                original_title: alb_orig_ren.clone(),
+                            },
+                            alb_cur_ren.clone(),
+                            window,
+                            cx,
+                        );
+                    }))
+                    .child(icon(Icon::Edit, self.s(13.0), theme::text_secondary()))
+                    .child("Переименовать"),
             )
             .child(
                 div()
@@ -4401,7 +6107,15 @@ impl YmApp {
             .unwrap_or(false);
         let owner_uid = pl.owner_uid();
         let kind = pl.kind;
-        let pl_title = pl.title.clone();
+        let pl_key = playlist_key(owner_uid, kind);
+        let pl_display = self.item_display_name(&pl_key, &pl.title);
+        let pl_pinned = self.ui.settings.is_pinned(&pl_key);
+        let pl_title = pl_display.clone();
+        let pl_cover = pl.cover_url(300);
+        let pl_key_pin = pl_key.clone();
+        let pl_key_ren = pl_key.clone();
+        let pl_orig_ren = pl.title.clone();
+        let pl_cur_ren = pl_display.clone();
 
         let header = div()
             .flex()
@@ -4426,7 +6140,7 @@ impl YmApp {
                             .text_size(px(40.))
                             .font_weight(FontWeight::EXTRA_BOLD)
                             .text_color(theme::white())
-                            .child(pl.title.clone()),
+                            .child(pl_display),
                     )
                     .child(
                         div()
@@ -4438,6 +6152,7 @@ impl YmApp {
 
         let mut actions = div()
             .flex()
+            .flex_wrap()
             .items_center()
             .gap_3()
             .px_6()
@@ -4486,15 +6201,94 @@ impl YmApp {
                     .text_xs()
                     .font_weight(FontWeight::MEDIUM)
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.start_wave(
+                        this.start_wave_full(
                             vec![format!("playlist:{owner_uid}_{kind}")],
                             format!("Волна: {pl_title}"),
+                            Some(format!("По плейлисту • {pl_title}")),
+                            pl_cover.clone(),
                             cx,
                         );
                     }))
                     .child(icon(Icon::Wave, self.s(14.0), theme::white()))
                     .child("Волна"),
             )
+            .child(
+                div()
+                    .id("pl_pin_btn")
+                    .px_3p5()
+                    .h(self.spx(36.))
+                    .rounded_full()
+                    .bg(if pl_pinned {
+                        rgba(0xffcc0022).into()
+                    } else {
+                        theme::bg_chip()
+                    })
+                    .hover(|s| s.bg(theme::bg_chip_hover()))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(if pl_pinned {
+                        theme::accent_gold()
+                    } else {
+                        theme::white()
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let k = pl_key_pin.clone();
+                        let mut now_pinned = false;
+                        this.core.mutate_settings(|s| {
+                            now_pinned = s.toggle_pin(&k);
+                        });
+                        this.show_toast(if now_pinned {
+                            "Плейлист закреплён"
+                        } else {
+                            "Плейлист откреплён"
+                        });
+                        cx.notify();
+                    }))
+                    .child(icon(
+                        Icon::Pin,
+                        self.s(13.0),
+                        if pl_pinned {
+                            theme::accent_gold()
+                        } else {
+                            theme::text_secondary()
+                        },
+                    ))
+                    .child(if pl_pinned { "Закреплён" } else { "Закрепить" }),
+            )
+            .when(!is_mine, |d| {
+                d.child(
+                    div()
+                        .id("pl_local_ren_btn")
+                        .px_3p5()
+                        .h(self.spx(36.))
+                        .rounded_full()
+                        .bg(theme::bg_chip())
+                        .hover(|s| s.bg(theme::bg_chip_hover()))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.open_input_modal(
+                                InputModal::RenameLibraryItem {
+                                    key: pl_key_ren.clone(),
+                                    original_title: pl_orig_ren.clone(),
+                                },
+                                pl_cur_ren.clone(),
+                                window,
+                                cx,
+                            );
+                        }))
+                        .child(icon(Icon::Edit, self.s(13.0), theme::text_secondary()))
+                        .child("Переименовать"),
+                )
+            })
             .child(
                 div()
                     .id("pl_dl")
@@ -7595,9 +9389,11 @@ impl YmApp {
                 "Волна по треку",
                 false,
                 Box::new(cx.listener(move |this, _, _, cx| {
-                    this.start_wave(
+                    this.start_wave_full(
                         vec![format!("track:{}", tr2.id)],
                         format!("Похоже на {}", tr2.title),
+                        Some(format!("По треку • {}", tr2.artist_names())),
+                        tr2.cover_url(300),
                         cx,
                     );
                 })),
@@ -7704,6 +9500,955 @@ impl YmApp {
                 }),
             )
             .child(card)
+    }
+
+    fn render_lib_context_menu(
+        &self,
+        menu: &LibraryContextMenu,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let pinned = self.ui.settings.is_pinned(&menu.key);
+        let has_custom = self.ui.settings.custom_names.contains_key(&menu.key);
+        let cur_folder_id = self.ui.settings.item_folder_id(&menu.key).map(|s| s.to_string());
+        let display_name = self.item_display_name(&menu.key, &menu.original_title);
+
+        let menu_w = self.s(252.0);
+        let est_h = self.s(260.0 + (self.ui.settings.folders.len() as f32) * 34.0);
+        let left_x = menu
+            .x
+            .min((self.viewport_w - menu_w - 12.0).max(8.0))
+            .max(8.0);
+        let top_y = menu
+            .y
+            .min((self.viewport_h - est_h - 12.0).max(8.0))
+            .max(8.0);
+
+        let key_pin = menu.key.clone();
+        let key_ren = menu.key.clone();
+        let orig_ren = menu.original_title.clone();
+        let disp_ren = display_name.clone();
+        let key_rst = menu.key.clone();
+        let key_rm_fld = menu.key.clone();
+        let key_new_fld = menu.key.clone();
+        let wave_seed = menu.wave_seed.clone();
+        let wave_title = format!("Волна: {display_name}");
+        let wave_sub = format!(
+            "{} • {}",
+            if menu.is_album { "По альбому" } else { "По плейлисту" },
+            display_name
+        );
+        let wave_cover = menu.cover_url.clone();
+
+        let mut card = div()
+            .id("lib_ctx_card")
+            .absolute()
+            .left(px(left_x))
+            .top(px(top_y))
+            .w(px(menu_w))
+            .p_1p5()
+            .rounded(px(10.))
+            .bg(rgb(0x282828))
+            .border_1()
+            .border_color(rgba(0xffffff1c))
+            .shadow(soft_card_shadow())
+            .flex()
+            .flex_col()
+            .gap_0p5()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .id("lctx_pin")
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .px_3()
+                    .py_2()
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgba(0xffffff16)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.lib_context_menu = None;
+                        let k = key_pin.clone();
+                        let mut now_pinned = false;
+                        this.core.mutate_settings(|s| {
+                            now_pinned = s.toggle_pin(&k);
+                        });
+                        this.show_toast(if now_pinned { "Закреплено" } else { "Откреплено" });
+                        cx.notify();
+                    }))
+                    .child(icon(
+                        Icon::Pin,
+                        self.s(15.0),
+                        if pinned { theme::accent_gold() } else { theme::text_secondary() },
+                    ))
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme::white())
+                            .child(if pinned { "Открепить" } else { "Закрепить" }),
+                    ),
+            )
+            .child(
+                div()
+                    .id("lctx_rename")
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .px_3()
+                    .py_2()
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgba(0xffffff16)))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_input_modal(
+                            InputModal::RenameLibraryItem {
+                                key: key_ren.clone(),
+                                original_title: orig_ren.clone(),
+                            },
+                            disp_ren.clone(),
+                            window,
+                            cx,
+                        );
+                    }))
+                    .child(icon(Icon::Edit, self.s(15.0), theme::text_secondary()))
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme::white())
+                            .child("Переименовать"),
+                    ),
+            )
+            .when(has_custom, |d| {
+                d.child(
+                    div()
+                        .id("lctx_reset_name")
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .px_3()
+                        .py_2()
+                        .rounded(px(6.))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgba(0xffffff16)))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.lib_context_menu = None;
+                            let k = key_rst.clone();
+                            this.core.mutate_settings(|s| {
+                                s.custom_names.remove(&k);
+                            });
+                            this.show_toast("Оригинальное название восстановлено");
+                            cx.notify();
+                        }))
+                        .child(icon(Icon::Close, self.s(14.0), theme::text_secondary()))
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(theme::text_secondary())
+                                .child("Сбросить название"),
+                        ),
+                )
+            })
+            .child(
+                div()
+                    .id("lctx_wave")
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .px_3()
+                    .py_2()
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgba(0xffffff16)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.start_wave_full(
+                            vec![wave_seed.clone()],
+                            wave_title.clone(),
+                            Some(wave_sub.clone()),
+                            wave_cover.clone(),
+                            cx,
+                        );
+                    }))
+                    .child(icon(Icon::Wave, self.s(15.0), theme::accent_gold()))
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme::white())
+                            .child(if menu.is_album {
+                                "Волна по альбому"
+                            } else {
+                                "Волна по плейлисту"
+                            }),
+                    ),
+            )
+            .child(div().h(px(1.)).my_1().bg(rgba(0xffffff14)))
+            .child(
+                div()
+                    .px_3()
+                    .py_1()
+                    .text_xs()
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(theme::text_muted())
+                    .child("В ПАПКУ"),
+            );
+
+        for (fi, folder) in self.ui.settings.folders.iter().enumerate() {
+            let in_this = cur_folder_id.as_deref() == Some(folder.id.as_str());
+            let fid = folder.id.clone();
+            let fname = folder.name.clone();
+            let k = menu.key.clone();
+            card = card.child(
+                div()
+                    .id(SharedString::from(format!("lctx_fld_{fi}")))
+                    .flex()
+                    .items_center()
+                    .gap_2p5()
+                    .px_3()
+                    .py_1p5()
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgba(0xffffff16)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.lib_context_menu = None;
+                        let key_m = k.clone();
+                        let fid_m = fid.clone();
+                        if in_this {
+                            this.core.mutate_settings(|s| {
+                                s.remove_item_from_folders(&key_m);
+                            });
+                            this.show_toast(format!("Убрано из папки «{fname}»"));
+                        } else {
+                            this.core.mutate_settings(|s| {
+                                s.move_item_to_folder(&key_m, &fid_m);
+                            });
+                            this.show_toast(format!("Перенесено в папку «{fname}»"));
+                        }
+                        cx.notify();
+                    }))
+                    .child(icon(
+                        if in_this { Icon::Check } else { Icon::Folder },
+                        self.s(14.0),
+                        if in_this {
+                            theme::accent_gold()
+                        } else {
+                            theme::text_secondary()
+                        },
+                    ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_sm()
+                            .text_color(if in_this {
+                                theme::accent_gold()
+                            } else {
+                                theme::white()
+                            })
+                            .child(folder.name.clone()),
+                    ),
+            );
+        }
+
+        if cur_folder_id.is_some() {
+            card = card.child(
+                div()
+                    .id("lctx_rm_fld")
+                    .flex()
+                    .items_center()
+                    .gap_2p5()
+                    .px_3()
+                    .py_1p5()
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgba(0xffffff16)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.lib_context_menu = None;
+                        let k = key_rm_fld.clone();
+                        this.core.mutate_settings(|s| {
+                            s.remove_item_from_folders(&k);
+                        });
+                        this.show_toast("Убрано из папки");
+                        cx.notify();
+                    }))
+                    .child(icon(Icon::Close, self.s(14.0), theme::danger_red()))
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(theme::danger_red())
+                            .child("Убрать из папки"),
+                    ),
+            );
+        }
+
+        card = card.child(
+            div()
+                .id("lctx_new_fld")
+                .flex()
+                .items_center()
+                .gap_2p5()
+                .px_3()
+                .py_1p5()
+                .rounded(px(6.))
+                .cursor_pointer()
+                .hover(|s| s.bg(rgba(0xffffff16)))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.open_input_modal(
+                        InputModal::CreateFolder {
+                            initial_item: Some(key_new_fld.clone()),
+                        },
+                        String::new(),
+                        window,
+                        cx,
+                    );
+                }))
+                .child(icon(Icon::FolderPlus, self.s(14.0), theme::accent_gold()))
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme::accent_gold())
+                        .child("Создать новую папку…"),
+                ),
+        );
+
+        div()
+            .id("lib_ctx_backdrop")
+            .absolute()
+            .inset_0()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.lib_context_menu = None;
+                    cx.notify();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, _, _, cx| {
+                    this.lib_context_menu = None;
+                    cx.notify();
+                }),
+            )
+            .child(card)
+    }
+
+    fn render_folder_popover(
+        &self,
+        pop: &FolderPopover,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let Some(folder) = self
+            .ui
+            .settings
+            .folders
+            .iter()
+            .find(|f| f.id == pop.folder_id)
+        else {
+            return div().id("fld_pop_empty");
+        };
+
+        let fid_ren = folder.id.clone();
+        let fname_ren = folder.name.clone();
+        let fid_del = folder.id.clone();
+        let fname_del = folder.name.clone();
+        let fid_drop = folder.id.clone();
+        let fname_drop = folder.name.clone();
+
+        let pop_w = self.s(300.0);
+        let max_h = self.s(420.0);
+        let left_x = pop
+            .x
+            .min((self.viewport_w - pop_w - 14.0).max(10.0))
+            .max(10.0);
+        let top_y = pop
+            .y
+            .min((self.viewport_h - max_h - 90.0).max(12.0))
+            .max(12.0);
+
+        let mut rows = div()
+            .id("fld_pop_scroll")
+            .max_h(px(self.s(340.0)))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap_1();
+
+        let mut shown = 0usize;
+        for (idx, item_key) in folder.items.iter().enumerate() {
+            if let Some(alb_id) = item_key.strip_prefix("alb:") {
+                if let Some(alb) = self.ui.liked_albums.iter().find(|a| a.id == alb_id) {
+                    shown += 1;
+                    let aid = alb.id.clone();
+                    let k = item_key.clone();
+                    let k_rm = k.clone();
+                    let disp = self.item_display_name(&k, &alb.title);
+                    let sub = alb.artist_names();
+                    let orig = alb.title.clone();
+                    let cov = alb.cover_url(300);
+                    let rmb_sub = sub.clone();
+                    let wave_seed = format!("album:{aid}");
+
+                    rows = rows.child(
+                        div()
+                            .id(SharedString::from(format!("fpop_item_{idx}")))
+                            .flex()
+                            .items_center()
+                            .gap_2p5()
+                            .p_1p5()
+                            .rounded(px(7.))
+                            .hover(|s| s.bg(rgba(0xffffff14)))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.folder_popover = None;
+                                this.navigate(Page::Album(aid.clone()), cx);
+                            }))
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    this.lib_context_menu = Some(LibraryContextMenu {
+                                        key: k.clone(),
+                                        original_title: orig.clone(),
+                                        subtitle: rmb_sub.clone(),
+                                        cover_url: cov.clone(),
+                                        is_album: true,
+                                        wave_seed: wave_seed.clone(),
+                                        x: f32::from(ev.position.x),
+                                        y: f32::from(ev.position.y),
+                                    });
+                                    cx.notify();
+                                }),
+                            )
+                            .child(self.cover_img(alb.cover_url(100), 40.0, 6.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_sm()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme::white())
+                                            .child(disp),
+                                    )
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_xs()
+                                            .text_color(theme::text_secondary())
+                                            .child(format!("Альбом • {sub}")),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("fpop_rm_{idx}")))
+                                    .p_1()
+                                    .rounded_full()
+                                    .hover(|s| s.bg(rgba(0xffffff22)))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        let key_m = k_rm.clone();
+                                        this.core.mutate_settings(|s| {
+                                            s.remove_item_from_folders(&key_m);
+                                        });
+                                        this.show_toast("Убрано из папки");
+                                        cx.notify();
+                                    }))
+                                    .child(icon(Icon::Close, self.s(12.0), theme::text_muted())),
+                            ),
+                    );
+                }
+            } else if let Some(rest) = item_key.strip_prefix("pl:") {
+                if let Some((o_str, k_str)) = rest.split_once(':') {
+                    if let (Ok(owner), Ok(kind)) = (o_str.parse::<u64>(), k_str.parse::<u64>()) {
+                        if let Some(pl) = self
+                            .ui
+                            .playlists
+                            .iter()
+                            .find(|p| p.owner_uid() == owner && p.kind == kind)
+                        {
+                            shown += 1;
+                            let k = item_key.clone();
+                            let k_rm = k.clone();
+                            let disp = self.item_display_name(&k, &pl.title);
+                            let sub = format!("Плейлист • {}", pl.track_count);
+                            let orig = pl.title.clone();
+                            let cov = pl.cover_url(300);
+                            let rmb_sub = sub.clone();
+                            let wave_seed = format!("playlist:{owner}_{kind}");
+
+                            rows = rows.child(
+                                div()
+                                    .id(SharedString::from(format!("fpop_item_{idx}")))
+                                    .flex()
+                                    .items_center()
+                                    .gap_2p5()
+                                    .p_1p5()
+                                    .rounded(px(7.))
+                                    .hover(|s| s.bg(rgba(0xffffff14)))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.folder_popover = None;
+                                        this.navigate(
+                                            Page::Playlist {
+                                                owner_uid: owner,
+                                                kind,
+                                            },
+                                            cx,
+                                        );
+                                    }))
+                                    .on_mouse_down(
+                                        MouseButton::Right,
+                                        cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                                            cx.stop_propagation();
+                                            this.lib_context_menu = Some(LibraryContextMenu {
+                                                key: k.clone(),
+                                                original_title: orig.clone(),
+                                                subtitle: rmb_sub.clone(),
+                                                cover_url: cov.clone(),
+                                                is_album: false,
+                                                wave_seed: wave_seed.clone(),
+                                                x: f32::from(ev.position.x),
+                                                y: f32::from(ev.position.y),
+                                            });
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(self.cover_img(pl.cover_url(100), 40.0, 6.0))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .flex()
+                                            .flex_col()
+                                            .child(
+                                                div()
+                                                    .truncate()
+                                                    .text_sm()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(theme::white())
+                                                    .child(disp),
+                                            )
+                                            .child(
+                                                div()
+                                                    .truncate()
+                                                    .text_xs()
+                                                    .text_color(theme::text_secondary())
+                                                    .child(sub),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!("fpop_rm_{idx}")))
+                                            .p_1()
+                                            .rounded_full()
+                                            .hover(|s| s.bg(rgba(0xffffff22)))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                let key_m = k_rm.clone();
+                                                this.core.mutate_settings(|s| {
+                                                    s.remove_item_from_folders(&key_m);
+                                                });
+                                                this.show_toast("Убрано из папки");
+                                                cx.notify();
+                                            }))
+                                            .child(icon(
+                                                Icon::Close,
+                                                self.s(12.0),
+                                                theme::text_muted(),
+                                            )),
+                                    ),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        if shown == 0 {
+            rows = rows.child(
+                div()
+                    .py_6()
+                    .px_3()
+                    .text_xs()
+                    .text_color(theme::text_muted())
+                    .text_center()
+                    .child("Папка пуста — перетащи сюда альбом/плейлист или добавь через ПКМ"),
+            );
+        }
+
+        let card = div()
+            .id("fld_pop_card")
+            .absolute()
+            .left(px(left_x))
+            .top(px(top_y))
+            .w(px(pop_w))
+            .p_3()
+            .rounded(px(12.))
+            .bg(rgb(0x242424))
+            .border_1()
+            .border_color(rgba(0xffffff20))
+            .shadow(soft_card_shadow())
+            .flex()
+            .flex_col()
+            .gap_2p5()
+            .drag_over::<DragLibraryItem>(|s, _, _, _| s.border_color(theme::accent_gold()))
+            .on_drop(cx.listener(move |this, dragged: &DragLibraryItem, _, cx| {
+                let k = dragged.key.clone();
+                let f = fid_drop.clone();
+                this.core.mutate_settings(|s| s.move_item_to_folder(&k, &f));
+                this.show_toast(format!("«{}» → папка «{}»", dragged.title, fname_drop));
+                cx.notify();
+            }))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .pb_1()
+                    .border_b_1()
+                    .border_color(rgba(0xffffff14))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(icon(Icon::Folder, self.s(16.0), theme::accent_gold()))
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_sm()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(theme::white())
+                                    .child(folder.name.clone()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .id("fpop_ren")
+                                    .p_1p5()
+                                    .rounded_full()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(rgba(0xffffff18)))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.open_input_modal(
+                                            InputModal::RenameFolder {
+                                                folder_id: fid_ren.clone(),
+                                            },
+                                            fname_ren.clone(),
+                                            window,
+                                            cx,
+                                        );
+                                    }))
+                                    .child(icon(Icon::Edit, self.s(13.0), theme::text_secondary())),
+                            )
+                            .child(
+                                div()
+                                    .id("fpop_del")
+                                    .p_1p5()
+                                    .rounded_full()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(rgba(0xffffff18)))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.folder_popover = None;
+                                        let f = fid_del.clone();
+                                        this.core.mutate_settings(|s| {
+                                            s.folders.retain(|x| x.id != f);
+                                        });
+                                        this.show_toast(format!("Папка «{fname_del}» удалена"));
+                                        cx.notify();
+                                    }))
+                                    .child(icon(Icon::Trash, self.s(13.0), theme::danger_red())),
+                            ),
+                    ),
+            )
+            .child(rows);
+
+        div()
+            .id("fld_pop_backdrop")
+            .absolute()
+            .inset_0()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.folder_popover = None;
+                    cx.notify();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, _, _, cx| {
+                    this.folder_popover = None;
+                    cx.notify();
+                }),
+            )
+            .child(card)
+    }
+
+    fn render_folder_context_menu(
+        &self,
+        menu: &FolderContextMenu,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let Some(folder) = self
+            .ui
+            .settings
+            .folders
+            .iter()
+            .find(|f| f.id == menu.folder_id)
+        else {
+            return div().id("fctx_empty");
+        };
+        let fid_ren = folder.id.clone();
+        let fname_ren = folder.name.clone();
+        let fid_del = folder.id.clone();
+        let fname_del = folder.name.clone();
+
+        let menu_w = self.s(210.0);
+        let left_x = menu
+            .x
+            .min((self.viewport_w - menu_w - 12.0).max(8.0))
+            .max(8.0);
+        let top_y = menu
+            .y
+            .min((self.viewport_h - self.s(110.0) - 12.0).max(8.0))
+            .max(8.0);
+
+        let card = div()
+            .id("fctx_card")
+            .absolute()
+            .left(px(left_x))
+            .top(px(top_y))
+            .w(px(menu_w))
+            .p_1p5()
+            .rounded(px(10.))
+            .bg(rgb(0x282828))
+            .border_1()
+            .border_color(rgba(0xffffff1c))
+            .shadow(soft_card_shadow())
+            .flex()
+            .flex_col()
+            .gap_0p5()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .id("fctx_ren")
+                    .flex()
+                    .items_center()
+                    .gap_2p5()
+                    .px_3()
+                    .py_2()
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgba(0xffffff16)))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_input_modal(
+                            InputModal::RenameFolder {
+                                folder_id: fid_ren.clone(),
+                            },
+                            fname_ren.clone(),
+                            window,
+                            cx,
+                        );
+                    }))
+                    .child(icon(Icon::Edit, self.s(14.0), theme::text_secondary()))
+                    .child(div().text_sm().text_color(theme::white()).child("Переименовать папку")),
+            )
+            .child(
+                div()
+                    .id("fctx_del")
+                    .flex()
+                    .items_center()
+                    .gap_2p5()
+                    .px_3()
+                    .py_2()
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgba(0xffffff16)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.folder_context_menu = None;
+                        let f = fid_del.clone();
+                        this.core.mutate_settings(|s| {
+                            s.folders.retain(|x| x.id != f);
+                        });
+                        this.show_toast(format!("Папка «{fname_del}» удалена"));
+                        cx.notify();
+                    }))
+                    .child(icon(Icon::Trash, self.s(14.0), theme::danger_red()))
+                    .child(div().text_sm().text_color(theme::danger_red()).child("Удалить папку")),
+            );
+
+        div()
+            .id("fctx_backdrop")
+            .absolute()
+            .inset_0()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.folder_context_menu = None;
+                    cx.notify();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, _, _, cx| {
+                    this.folder_context_menu = None;
+                    cx.notify();
+                }),
+            )
+            .child(card)
+    }
+
+    fn render_input_modal(&self, modal: &InputModal, cx: &mut Context<Self>) -> impl IntoElement {
+        let (title, placeholder, action_label) = match modal {
+            InputModal::RenameLibraryItem { .. } => (
+                "Переименовать",
+                "Новое название (пустое — сброс)...",
+                "Сохранить",
+            ),
+            InputModal::CreateFolder { .. } => {
+                ("Новая папка", "Например: Качалка, Ночное, 2026...", "Создать")
+            }
+            InputModal::RenameFolder { .. } => {
+                ("Переименовать папку", "Название папки...", "Сохранить")
+            }
+            InputModal::SaveWavePreset { .. } => (
+                "Сохранить пресет волны",
+                "Название пресета...",
+                "Сохранить",
+            ),
+            InputModal::RenameWavePreset { .. } => {
+                ("Переименовать пресет", "Название пресета...", "Сохранить")
+            }
+        };
+
+        div()
+            .id("input_modal_backdrop")
+            .absolute()
+            .inset_0()
+            .bg(rgba(0x000000aa))
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.input_modal = None;
+                    this.active_field = ActiveField::None;
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .w(self.spx(400.))
+                    .p_5()
+                    .rounded(px(14.))
+                    .bg(rgb(0x242424))
+                    .border_1()
+                    .border_color(rgba(0xffffff1e))
+                    .shadow(soft_card_shadow())
+                    .flex()
+                    .flex_col()
+                    .gap_4()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_base()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(theme::white())
+                                    .child(title),
+                            )
+                            .child(
+                                div()
+                                    .id("modal_close_x")
+                                    .p_1()
+                                    .rounded_full()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(rgba(0xffffff16)))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.input_modal = None;
+                                        this.active_field = ActiveField::None;
+                                        cx.notify();
+                                    }))
+                                    .child(icon(Icon::Close, self.s(14.0), theme::text_secondary())),
+                            ),
+                    )
+                    .child(self.render_input_box(
+                        "modal_text_input",
+                        ActiveField::ModalInput,
+                        &self.modal_input,
+                        placeholder,
+                        cx,
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .id("modal_cancel_btn")
+                                    .px_4()
+                                    .py_2()
+                                    .rounded_full()
+                                    .bg(theme::bg_chip())
+                                    .hover(|s| s.bg(theme::bg_chip_hover()))
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme::white())
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.input_modal = None;
+                                        this.active_field = ActiveField::None;
+                                        cx.notify();
+                                    }))
+                                    .child("Отмена"),
+                            )
+                            .child(
+                                div()
+                                    .id("modal_submit_btn")
+                                    .px_5()
+                                    .py_2()
+                                    .rounded_full()
+                                    .bg(theme::accent_gold())
+                                    .hover(|s| s.bg(theme::accent_gold_hover()))
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(theme::text_dark())
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.submit_input_modal(cx);
+                                    }))
+                                    .child(action_label),
+                            ),
+                    ),
+            )
     }
 
     fn render_playlist_picker(&self, track: &Track, cx: &mut Context<Self>) -> impl IntoElement {
@@ -8072,11 +10817,23 @@ impl Render for YmApp {
                         .child(msg),
                 )
             })
+            .when_some(self.folder_popover.clone(), |d, pop| {
+                d.child(self.render_folder_popover(&pop, cx))
+            })
+            .when_some(self.folder_context_menu.clone(), |d, menu| {
+                d.child(self.render_folder_context_menu(&menu, cx))
+            })
+            .when_some(self.lib_context_menu.clone(), |d, menu| {
+                d.child(self.render_lib_context_menu(&menu, cx))
+            })
             .when_some(self.context_menu.clone(), |d, menu| {
                 d.child(self.render_context_menu(&menu, cx))
             })
             .when_some(self.playlist_picker_track.clone(), |d, tr| {
                 d.child(self.render_playlist_picker(&tr, cx))
+            })
+            .when_some(self.input_modal.clone(), |d, modal| {
+                d.child(self.render_input_modal(&modal, cx))
             });
 
         // Kick off fetching for any newly rendered uncached covers immediately!

@@ -697,3 +697,11 @@ pub struct LikedAlbumEntry {
     #[serde(default)]
     pub timestamp: Option<String>,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct LikedPlaylistEntry {
+    pub playlist: Playlist,
+    #[serde(default)]
+    pub timestamp: Option<String>,
+}

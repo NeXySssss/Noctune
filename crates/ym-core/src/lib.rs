@@ -278,10 +278,28 @@ impl PlayerCore {
             self.state.write().disliked_ids = dis.tracks.into_iter().map(|t| t.id).collect();
         }
 
-        // 3. Playlists
-        if let Ok(pls) = cli.get_playlists().await {
-            let _ = self.cache.save_playlists(&pls);
-            self.state.write().playlists = pls;
+        // 3. Playlists (own + liked editorial/yearly/other playlists like "Мой 2026", "Мой 2025", etc.)
+        {
+            let mut merged = Vec::new();
+            let mut seen = HashSet::new();
+            if let Ok(own) = cli.get_playlists().await {
+                for pl in own {
+                    if seen.insert((pl.owner_uid(), pl.kind)) {
+                        merged.push(pl);
+                    }
+                }
+            }
+            if let Ok(liked_pls) = cli.get_liked_playlists().await {
+                for pl in liked_pls {
+                    if seen.insert((pl.owner_uid(), pl.kind)) {
+                        merged.push(pl);
+                    }
+                }
+            }
+            if !merged.is_empty() {
+                let _ = self.cache.save_playlists(&merged);
+                self.state.write().playlists = merged;
+            }
         }
 
         // 4. Liked albums & artists
@@ -949,6 +967,16 @@ impl PlayerCore {
             let _ = st.settings.save();
         }
         self.discord.set_enabled(v);
+    }
+
+    /// Mutate and persist `AppSettings` (pins, custom renames, folders, wave presets) atomically.
+    pub fn mutate_settings(&self, f: impl FnOnce(&mut AppSettings)) {
+        {
+            let mut st = self.state.write();
+            f(&mut st.settings);
+            let _ = st.settings.save();
+        }
+        self.emit(CoreNotification::LibraryUpdated);
     }
 
     pub async fn check_for_updates(self: &Arc<Self>, silent: bool) {

@@ -1,8 +1,30 @@
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use ym_api::AudioQuality;
 use ym_audio::EqSettings;
+
+/// User-created folder holding pinned/grouped albums and playlists (`"alb:<id>"` or `"pl:<owner>:<kind>"`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LibraryFolder {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub items: Vec<String>,
+}
+
+/// Saved or recently-launched Yandex Wave preset (supports filter combos, track/artist/album/playlist seeds).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WavePreset {
+    pub id: String,
+    pub name: String,
+    pub seeds: Vec<String>,
+    #[serde(default)]
+    pub subtitle: String,
+    #[serde(default)]
+    pub cover_url: Option<String>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -57,6 +79,11 @@ pub struct AppSettings {
     pub ui_scale: f32,
     pub sidebar_width: f32,
     pub right_panel_width: f32,
+    pub pinned_items: Vec<String>,
+    pub custom_names: HashMap<String, String>,
+    pub folders: Vec<LibraryFolder>,
+    pub wave_presets: Vec<WavePreset>,
+    pub recent_waves: Vec<WavePreset>,
 }
 
 impl Default for AppSettings {
@@ -77,7 +104,150 @@ impl Default for AppSettings {
             ui_scale: 1.0,
             sidebar_width: 274.0,
             right_panel_width: 302.0,
+            pinned_items: Vec::new(),
+            custom_names: HashMap::new(),
+            folders: Vec::new(),
+            wave_presets: Vec::new(),
+            recent_waves: Vec::new(),
         }
+    }
+}
+
+impl AppSettings {
+    pub fn is_pinned(&self, key: &str) -> bool {
+        self.pinned_items.iter().any(|k| k == key)
+    }
+
+    pub fn toggle_pin(&mut self, key: &str) -> bool {
+        if let Some(pos) = self.pinned_items.iter().position(|k| k == key) {
+            self.pinned_items.remove(pos);
+            false
+        } else {
+            self.pinned_items.insert(0, key.to_string());
+            true
+        }
+    }
+
+    pub fn display_name<'a>(&'a self, key: &str, original: &'a str) -> &'a str {
+        self.custom_names
+            .get(key)
+            .map(|s| s.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(original)
+    }
+
+    pub fn set_custom_name(&mut self, key: &str, new_name: &str) {
+        let trimmed = new_name.trim();
+        if trimmed.is_empty() {
+            self.custom_names.remove(key);
+        } else {
+            self.custom_names.insert(key.to_string(), trimmed.to_string());
+        }
+    }
+
+    pub fn item_folder_id(&self, key: &str) -> Option<&str> {
+        self.folders
+            .iter()
+            .find(|f| f.items.iter().any(|k| k == key))
+            .map(|f| f.id.as_str())
+    }
+
+    pub fn move_item_to_folder(&mut self, key: &str, folder_id: &str) {
+        for f in &mut self.folders {
+            f.items.retain(|k| k != key);
+        }
+        if let Some(target) = self.folders.iter_mut().find(|f| f.id == folder_id) {
+            if !target.items.iter().any(|k| k == key) {
+                target.items.push(key.to_string());
+            }
+        }
+    }
+
+    pub fn remove_item_from_folders(&mut self, key: &str) -> bool {
+        let mut removed = false;
+        for f in &mut self.folders {
+            let before = f.items.len();
+            f.items.retain(|k| k != key);
+            if f.items.len() != before {
+                removed = true;
+            }
+        }
+        removed
+    }
+
+    pub fn create_folder(&mut self, name: &str, initial_item: Option<String>) -> LibraryFolder {
+        let id = format!("fld_{}", uuid::Uuid::new_v4().simple());
+        let mut items = Vec::new();
+        if let Some(k) = initial_item {
+            for f in &mut self.folders {
+                f.items.retain(|x| x != &k);
+            }
+            items.push(k);
+        }
+        let folder = LibraryFolder {
+            id,
+            name: name.trim().to_string(),
+            items,
+        };
+        self.folders.push(folder.clone());
+        folder
+    }
+
+    pub fn record_recent_wave(
+        &mut self,
+        name: String,
+        seeds: Vec<String>,
+        subtitle: String,
+        cover_url: Option<String>,
+    ) {
+        if seeds.is_empty() {
+            return;
+        }
+        // Skip plain default "Моя волна" with no filters/seeds
+        if seeds.len() == 1 && seeds[0] == "user:onyourwave" {
+            return;
+        }
+        self.recent_waves.retain(|w| w.seeds != seeds);
+        self.recent_waves.insert(
+            0,
+            WavePreset {
+                id: format!("rw_{}", uuid::Uuid::new_v4().simple()),
+                name,
+                seeds,
+                subtitle,
+                cover_url,
+            },
+        );
+        self.recent_waves.truncate(12);
+    }
+
+    pub fn save_wave_preset(
+        &mut self,
+        name: String,
+        seeds: Vec<String>,
+        subtitle: String,
+        cover_url: Option<String>,
+    ) -> WavePreset {
+        // Update existing preset if same seeds already saved
+        if let Some(existing) = self.wave_presets.iter_mut().find(|p| p.seeds == seeds) {
+            existing.name = name;
+            if !subtitle.is_empty() {
+                existing.subtitle = subtitle;
+            }
+            if cover_url.is_some() {
+                existing.cover_url = cover_url;
+            }
+            return existing.clone();
+        }
+        let preset = WavePreset {
+            id: format!("wp_{}", uuid::Uuid::new_v4().simple()),
+            name,
+            seeds,
+            subtitle,
+            cover_url,
+        };
+        self.wave_presets.insert(0, preset.clone());
+        preset
     }
 }
 

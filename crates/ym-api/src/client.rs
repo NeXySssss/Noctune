@@ -165,15 +165,24 @@ impl YmClient {
         let entries: Vec<LikedAlbumEntry> = self
             .send_json(self.request(Method::GET, &path).query(&[("rich", "false")]))
             .await?;
-        let ids: Vec<String> = entries.into_iter().take(60).map(|e| e.id.to_string()).collect();
+        let ids: Vec<String> = entries
+            .into_iter()
+            .take(300)
+            .map(|e| e.id.to_string())
+            .collect();
         if ids.is_empty() {
             return Ok(Vec::new());
         }
-        let joined = ids.join(",");
-        let rb = self
-            .request(Method::POST, "albums")
-            .form(&[("album-ids", joined.as_str())]);
-        self.send_json(rb).await
+        let mut out = Vec::with_capacity(ids.len());
+        for chunk in ids.chunks(100) {
+            let joined = chunk.join(",");
+            let rb = self
+                .request(Method::POST, "albums")
+                .form(&[("album-ids", joined.as_str())]);
+            let mut batch: Vec<Album> = self.send_json(rb).await?;
+            out.append(&mut batch);
+        }
+        Ok(out)
     }
 
     pub async fn get_liked_artists(&self) -> Result<Vec<Artist>> {
@@ -212,6 +221,13 @@ impl YmClient {
     pub async fn get_playlists(&self) -> Result<Vec<Playlist>> {
         let path = format!("users/{}/playlists/list", self.uid);
         self.send_json(self.request(Method::GET, &path)).await
+    }
+
+    pub async fn get_liked_playlists(&self) -> Result<Vec<Playlist>> {
+        let path = format!("users/{}/likes/playlists", self.uid);
+        let entries: Vec<LikedPlaylistEntry> =
+            self.send_json(self.request(Method::GET, &path)).await?;
+        Ok(entries.into_iter().map(|e| e.playlist).collect())
     }
 
     pub async fn get_playlist(&self, owner_uid: u64, kind: u64) -> Result<Playlist> {
