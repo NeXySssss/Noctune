@@ -1,5 +1,14 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+use std::sync::OnceLock;
+
+static AUTH_ROOT_OVERRIDE: OnceLock<PathBuf> = OnceLock::new();
+
+/// Set an explicit writable storage root for mobile platforms (Android `getFilesDir()`,
+/// iOS `Documents/`) without mutating process-global environment variables.
+pub fn set_auth_root(root: PathBuf) {
+    let _ = AUTH_ROOT_OVERRIDE.set(root);
+}
 
 pub const OAUTH_CLIENT_ID: &str = "97fe03033fa34407ac9bcf91d5afed5b";
 
@@ -18,6 +27,9 @@ pub fn oauth_authorize_url() -> String {
 }
 
 pub fn auth_config_path() -> PathBuf {
+    if let Some(root) = AUTH_ROOT_OVERRIDE.get() {
+        return root.join("config").join("auth.json");
+    }
     if let Some(env_dir) = std::env::var_os("YM_PORTABLE_DIR") {
         if !env_dir.is_empty() {
             return PathBuf::from(env_dir).join("config").join("auth.json");

@@ -2,8 +2,17 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::OnceLock;
 use ym_api::{AudioQuality, Track};
 use ym_audio::EqSettings;
+
+static STORAGE_ROOT_OVERRIDE: OnceLock<PathBuf> = OnceLock::new();
+
+/// Set an explicit writable storage root for mobile platforms (Android `getFilesDir()`,
+/// iOS `Documents/`) without mutating process-global environment variables.
+pub fn set_storage_root(root: PathBuf) {
+    let _ = STORAGE_ROOT_OVERRIDE.set(root);
+}
 
 /// Persisted playback session (last playing track, exact timestamp, queue, and active wave)
 /// so closing/reopening the app or rebooting resumes cleanly without losing playback state.
@@ -331,6 +340,9 @@ impl AppSettings {
 /// Active if `YM_PORTABLE_DIR` is set, `--portable` was passed, or a `portable` / `portable.txt`
 /// marker file (or `data/` folder) exists right next to the executable.
 pub fn portable_root() -> Option<PathBuf> {
+    if let Some(root) = STORAGE_ROOT_OVERRIDE.get() {
+        return Some(root.clone());
+    }
     if let Some(env_dir) = std::env::var_os("YM_PORTABLE_DIR") {
         if !env_dir.is_empty() {
             return Some(PathBuf::from(env_dir));

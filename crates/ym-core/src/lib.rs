@@ -21,8 +21,8 @@ use ym_audio::{
 };
 use ym_cache::{AppSettings, CacheStore, PlaybackSession, RepeatMode};
 use ym_os_media::{
-    DiscordPresence, DiscordRpcClient, MediaEvent, MediaStateSnapshot, OsMediaController,
-    PlaybackStatus,
+    mobile_bridge, DiscordPresence, DiscordRpcClient, MediaEvent, MediaStateSnapshot,
+    MobileCommand, MobileMediaItem, MobilePlaybackSnapshot, OsMediaController, PlaybackStatus,
 };
 
 #[derive(Debug, Clone)]
@@ -276,6 +276,16 @@ impl PlayerCore {
             }
         });
 
+        // Background task 1b: Handle incoming Android Auto / iOS MediaSession commands
+        core.sync_mobile_browse_tree();
+        let mut mobile_rx = mobile_bridge::register_command_channel();
+        let core_mob = core.clone();
+        tokio::spawn(async move {
+            while let Some(cmd) = mobile_rx.recv().await {
+                core_mob.handle_mobile_command(cmd).await;
+            }
+        });
+
         // Background task 2: 20 Hz telemetry, MPRIS sync, gapless detection & auto-advance
         let core_tick = core.clone();
         tokio::spawn(async move {
@@ -478,6 +488,7 @@ impl PlayerCore {
             self.state.write().liked_artists = artists;
         }
 
+        self.sync_mobile_browse_tree();
         self.emit(CoreNotification::LibraryUpdated);
     }
 
@@ -697,6 +708,7 @@ impl PlayerCore {
             self.shuffle_upcoming_queue();
         }
         self.play_current_index(true).await;
+        self.sync_mobile_browse_tree();
         if need_smart_shuffle {
             let me = self.clone();
             tokio::spawn(async move {
@@ -746,6 +758,7 @@ impl PlayerCore {
         if index < len {
             self.state.write().queue_index = index;
             self.play_current_index(true).await;
+        self.sync_mobile_browse_tree();
         }
     }
 
@@ -1299,6 +1312,7 @@ impl PlayerCore {
         if let Some(idx) = next_idx {
             self.state.write().queue_index = idx;
             self.play_current_index(true).await;
+        self.sync_mobile_browse_tree();
         } else {
             self.pause();
         }
@@ -1325,6 +1339,7 @@ impl PlayerCore {
         if let Some(idx) = prev_idx {
             self.state.write().queue_index = idx;
             self.play_current_index(true).await;
+        self.sync_mobile_browse_tree();
         }
     }
 
@@ -2035,6 +2050,7 @@ impl PlayerCore {
             f(&mut st.settings);
             let _ = st.settings.save();
         }
+        self.sync_mobile_browse_tree();
         self.emit(CoreNotification::LibraryUpdated);
     }
 
@@ -2112,7 +2128,8 @@ impl PlayerCore {
                     }
                     self.send_rotor_feedback("like", &track.id, None);
                 }
-                self.emit(CoreNotification::LibraryUpdated);
+                self.sync_mobile_browse_tree();
+        self.emit(CoreNotification::LibraryUpdated);
             }
             Err(e) => self.emit(CoreNotification::Toast(format!("Ошибка лайка: {e}"))),
         }
@@ -2432,6 +2449,7 @@ impl PlayerCore {
             let repeat = self.state.read().repeat;
             if repeat == RepeatMode::Track {
                 self.play_current_index(true).await;
+        self.sync_mobile_browse_tree();
             } else {
                 self.next_track().await;
             }
@@ -2551,6 +2569,264 @@ impl PlayerCore {
             (snap, dp)
         };
         self.discord.update(discord_presence);
+        let mob_snap = {
+            let st = self.state.read();
+            let state_str = if st.current_track.is_none() {
+                "stopped"
+            } else if st.is_buffering {
+                "buffering"
+            } else if st.is_playing {
+                "playing"
+            } else {
+                "paused"
+            };
+            let is_liked = st
+                .current_track
+                .as_ref()
+                .map(|t| st.liked_ids.contains(&t.id))
+                .unwrap_or(false);
+            MobilePlaybackSnapshot {
+                state: state_str.into(),
+                track_id: mpris.track_id.clone(),
+                title: mpris.title.clone(),
+                artist: mpris.artists.join(", "),
+                album: mpris.album.clone(),
+                art_url: mpris.art_url.clone(),
+                position_ms: (st.position_secs * 1000.0) as i64,
+                duration_ms: (st.duration_secs * 1000.0) as i64,
+                is_liked,
+                can_next: mpris.can_go_next,
+                can_prev: mpris.can_go_previous,
+                dj_active: st.dj_enabled,
+                wave_active: st.wave_active,
+            }
+        };
+        mobile_bridge::update_playback(mob_snap);
         self.os_media.update(mpris).await;
+    }
+
+    /// Refresh the Android Auto / CarPlay browse tree from the current in-memory library & queue.
+    pub fn sync_mobile_browse_tree(&self) {
+        let st = self.state.read();
+
+        let mut wave_items = vec![MobileMediaItem {
+            id: "play:wave:default".into(),
+            title: "Моя волна".into(),
+            subtitle: "Запустить бесконечный поток".into(),
+            art_url: String::new(),
+            browsable: false,
+            playable: true,
+        }];
+        for (i, p) in st.settings.wave_presets.iter().enumerate() {
+            wave_items.push(MobileMediaItem {
+                id: format!("play:wave:preset:{i}"),
+                title: p.name.clone(),
+                subtitle: if p.subtitle.is_empty() {
+                    "Сохранённый пресет волны".into()
+                } else {
+                    p.subtitle.clone()
+                },
+                art_url: p.cover_url.clone().unwrap_or_default(),
+                browsable: false,
+                playable: true,
+            });
+        }
+        for (i, p) in st.settings.recent_waves.iter().take(6).enumerate() {
+            wave_items.push(MobileMediaItem {
+                id: format!("play:wave:recent:{i}"),
+                title: p.name.clone(),
+                subtitle: "Недавняя волна".into(),
+                art_url: p.cover_url.clone().unwrap_or_default(),
+                browsable: false,
+                playable: true,
+            });
+        }
+        mobile_bridge::set_browse_children("wave", wave_items);
+
+        let mut like_items = Vec::new();
+        if !st.liked_tracks.is_empty() {
+            like_items.push(MobileMediaItem {
+                id: "play:likes:dj".into(),
+                title: "Мне нравится — AI DJ Mix".into(),
+                subtitle: format!("{} треков с бесшовным сведением", st.liked_tracks.len()),
+                art_url: String::new(),
+                browsable: false,
+                playable: true,
+            });
+            like_items.push(MobileMediaItem {
+                id: "play:likes:smart".into(),
+                title: "Мне нравится — Smart Shuffle ✦".into(),
+                subtitle: "Любимые + AI-подборки".into(),
+                art_url: String::new(),
+                browsable: false,
+                playable: true,
+            });
+            for (i, t) in st.liked_tracks.iter().take(60).enumerate() {
+                like_items.push(MobileMediaItem {
+                    id: format!("play:like:{i}"),
+                    title: t.display_title(),
+                    subtitle: t.artist_names(),
+                    art_url: t.cover_url(200).unwrap_or_default(),
+                    browsable: false,
+                    playable: true,
+                });
+            }
+        }
+        mobile_bridge::set_browse_children("likes", like_items);
+
+        let pl_items: Vec<MobileMediaItem> = st
+            .playlists
+            .iter()
+            .map(|p| MobileMediaItem {
+                id: format!("play:pl:{}:{}", p.owner_uid(), p.kind),
+                title: p.title.clone(),
+                subtitle: format!("{} треков", p.track_count),
+                art_url: p.cover_url(200).unwrap_or_default(),
+                browsable: false,
+                playable: true,
+            })
+            .collect();
+        mobile_bridge::set_browse_children("playlists", pl_items);
+
+        let queue_items: Vec<MobileMediaItem> = st
+            .queue
+            .iter()
+            .enumerate()
+            .skip(st.queue_index.saturating_sub(2))
+            .take(50)
+            .map(|(idx, t)| MobileMediaItem {
+                id: format!("play:queue:{idx}"),
+                title: t.display_title(),
+                subtitle: t.artist_names(),
+                art_url: t.cover_url(200).unwrap_or_default(),
+                browsable: false,
+                playable: true,
+            })
+            .collect();
+        mobile_bridge::set_browse_children("queue", queue_items);
+
+        let offline_items: Vec<MobileMediaItem> = st
+            .offline_tracks
+            .iter()
+            .enumerate()
+            .take(60)
+            .map(|(idx, (t, _))| MobileMediaItem {
+                id: format!("play:offline:{idx}"),
+                title: t.display_title(),
+                subtitle: t.artist_names(),
+                art_url: t.cover_url(200).unwrap_or_default(),
+                browsable: false,
+                playable: true,
+            })
+            .collect();
+        mobile_bridge::set_browse_children("offline", offline_items);
+    }
+
+    async fn handle_mobile_command(self: &Arc<Self>, cmd: MobileCommand) {
+        match cmd {
+            MobileCommand::Play => self.play(),
+            MobileCommand::Pause => self.pause(),
+            MobileCommand::PlayPause => self.toggle_play_pause(),
+            MobileCommand::Stop => self.stop(),
+            MobileCommand::Next => self.next_track().await,
+            MobileCommand::Previous => self.prev_track().await,
+            MobileCommand::SeekMs(ms) => self.seek_secs(ms.max(0) as f64 / 1000.0).await,
+            MobileCommand::ToggleLike => {
+                let cur = self.state.read().current_track.clone();
+                if let Some(t) = cur {
+                    self.toggle_like_track(t).await;
+                }
+            }
+            MobileCommand::PlayMediaId(id) => {
+                if id == "play:wave:default" {
+                    self.start_wave(vec!["user:onyourwave".into()], "Моя волна".into())
+                        .await;
+                } else if let Some(rest) = id.strip_prefix("play:wave:preset:") {
+                    if let Ok(idx) = rest.parse::<usize>() {
+                        let preset = self.state.read().settings.wave_presets.get(idx).cloned();
+                        if let Some(p) = preset {
+                            self.start_wave(p.seeds, p.name).await;
+                        }
+                    }
+                } else if let Some(rest) = id.strip_prefix("play:wave:recent:") {
+                    if let Ok(idx) = rest.parse::<usize>() {
+                        let preset = self.state.read().settings.recent_waves.get(idx).cloned();
+                        if let Some(p) = preset {
+                            self.start_wave(p.seeds, p.name).await;
+                        }
+                    }
+                } else if id == "play:likes:dj" {
+                    let tracks = self.state.read().liked_tracks.clone();
+                    if !tracks.is_empty() {
+                        self.play_queue_dj_mix(tracks, 0).await;
+                    }
+                } else if id == "play:likes:smart" {
+                    let tracks = self.state.read().liked_tracks.clone();
+                    if !tracks.is_empty() {
+                        self.play_queue_smart_shuffle(tracks, Some("Мне нравится".into()))
+                            .await;
+                    }
+                } else if let Some(rest) = id.strip_prefix("play:like:") {
+                    if let Ok(idx) = rest.parse::<usize>() {
+                        let tracks = self.state.read().liked_tracks.clone();
+                        if idx < tracks.len() {
+                            self.play_queue(tracks, idx, false).await;
+                        }
+                    }
+                } else if let Some(rest) = id.strip_prefix("play:pl:") {
+                    let mut parts = rest.split(':');
+                    if let (Some(owner_s), Some(kind_s)) = (parts.next(), parts.next()) {
+                        if let (Ok(owner), Ok(kind)) = (owner_s.parse::<u64>(), kind_s.parse::<u64>()) {
+                            if let Some(client) = self.client() {
+                                if let Ok(pl) = client.get_playlist(owner, kind).await {
+                                    let tracks: Vec<Track> = pl
+                                        .tracks
+                                        .into_iter()
+                                        .filter_map(|item| item.track)
+                                        .collect();
+                                    if !tracks.is_empty() {
+                                        self.play_queue(tracks, 0, false).await;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else if let Some(rest) = id.strip_prefix("play:queue:") {
+                    if let Ok(idx) = rest.parse::<usize>() {
+                        self.jump_to_queue_index(idx).await;
+                    }
+                } else if let Some(rest) = id.strip_prefix("play:offline:") {
+                    if let Ok(idx) = rest.parse::<usize>() {
+                        let tracks: Vec<Track> = self
+                            .state
+                            .read()
+                            .offline_tracks
+                            .iter()
+                            .map(|(t, _)| t.clone())
+                            .collect();
+                        if idx < tracks.len() {
+                            self.play_queue(tracks, idx, false).await;
+                        }
+                    }
+                }
+            }
+            MobileCommand::SearchAndPlay(query) => {
+                let q = query.trim().to_string();
+                if q.is_empty() {
+                    self.start_wave(vec!["user:onyourwave".into()], "Моя волна".into())
+                        .await;
+                } else if let Some(client) = self.client() {
+                    if let Ok(res) = client.search(&q, "track", 0).await {
+                        if let Some(tr_res) = res.tracks {
+                            if !tr_res.results.is_empty() {
+                                self.play_queue(tr_res.results, 0, false).await;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.sync_mobile_browse_tree();
+        self.push_mpris_now().await;
     }
 }

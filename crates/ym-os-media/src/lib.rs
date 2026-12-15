@@ -58,7 +58,9 @@ pub enum MediaEvent {
 }
 
 pub mod discord;
+pub mod mobile_bridge;
 pub use discord::{DiscordPresence, DiscordRpcClient};
+pub use mobile_bridge::{MobileCommand, MobileMediaItem, MobilePlaybackSnapshot};
 
 #[cfg(target_os = "linux")]
 mod linux;

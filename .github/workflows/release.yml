@@ -1,4 +1,4 @@
-name: Release (Linux + Windows + macOS)
+name: Release (Linux + Windows + macOS + Android + iOS)
 
 on:
   push:
@@ -11,7 +11,7 @@ on:
         required: true
         default: "v0.3.0"
       platform:
-        description: "Platform to build (all, linux, windows, macos)"
+        description: "Platform to build (all, linux, windows, macos, android, ios)"
         required: false
         default: "all"
 
@@ -148,3 +148,54 @@ jobs:
           files: |
             dist/ym-native-macos-universal.dmg
             dist/ym-native-macos-universal.zip
+
+  android-arm64:
+    needs: create-release
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.platform == 'all' || inputs.platform == 'android' }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - uses: Swatinem/rust-cache@v2
+      - name: Install build utilities
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y zip unzip
+      - name: Install cargo-makepad (pinned rev)
+        run: |
+          cargo install --locked --git https://github.com/makepad/makepad --rev 15cf31c3a0f67f762acf7c382b8322554b6415d3 cargo-makepad
+      - name: Install Makepad Android NDK/SDK toolchain (no Gradle)
+        run: |
+          cargo makepad android install-toolchain --abi=aarch64
+      - name: Build Pure-Rust Makepad APK with Android Auto
+        run: |
+          chmod +x scripts/build-android-apk.sh
+          ./scripts/build-android-apk.sh aarch64 dist/ym-native-android-arm64.apk
+          unzip -l dist/ym-native-android-arm64.apk | grep -E "libmakepad\.so|automotive_app_desc|classes\.dex"
+      - name: Upload APK workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ym-native-android-arm64
+          path: dist/ym-native-android-arm64.apk
+      - name: Publish Android APK to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          files: dist/ym-native-android-arm64.apk
+
+  ios-arm64:
+    needs: create-release
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.platform == 'all' || inputs.platform == 'ios' }}
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+      - uses: Swatinem/rust-cache@v2
+      - name: Check iOS aarch64-apple-ios library build
+        run: |
+          cargo build --release --target aarch64-apple-ios -p ym-mobile --lib
+          ls -lh target/aarch64-apple-ios/release/libym_mobile.rlib
