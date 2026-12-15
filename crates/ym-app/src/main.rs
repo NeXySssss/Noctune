@@ -3,6 +3,9 @@
     windows_subsystem = "windows"
 )]
 
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 mod app;
 mod icons;
 mod theme;
@@ -37,11 +40,11 @@ fn main() -> anyhow::Result<()> {
         }
     }
 
-    // Dedicated lightweight 4-thread Tokio runtime ONLY for ym-core async I/O & MPRIS.
-    // Never entered on GPUI's UI thread — zero runtime conflicts, 0% idle CPU!
+    // Dedicated lightweight 2-thread Tokio runtime ONLY for ym-core async I/O & MPRIS.
+    // Never entered on GPUI's UI thread — zero runtime conflicts, 0% idle CPU, minimal RAM!
     let rt = Arc::new(
         tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(4)
+            .worker_threads(2)
             .enable_all()
             .build()?,
     );

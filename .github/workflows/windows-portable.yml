@@ -52,20 +52,13 @@ jobs:
           Compress-Archive -Path "$pkg/*" -DestinationPath "dist/ym-native-windows-x64-portable.zip" -Force
           Get-Item "dist/ym-native-windows-x64-portable.zip"
 
-      - name: Upload portable artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: ym-native-windows-x64-portable
-          path: dist/ym-native-windows-x64-portable.zip
-          retention-days: 90
-
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: windows-portable
           name: YM-Rust Windows x64 Portable
           body: |
-            Портативная сборка **YM-Rust (`ym-native.exe`)** для Windows 10/11 x64 (Direct3D 11 + WASAPI).
+            Портативная сборка **YM-Rust (`ym-native.exe`)** для Windows 10/11 x64 (Direct3D 11 + WASAPI + mimalloc).
             Распакуй архив в любую папку и запускай `ym-native.exe` — все данные хранятся рядом в `data\`.
           files: dist/ym-native-windows-x64-portable.zip
           make_latest: true

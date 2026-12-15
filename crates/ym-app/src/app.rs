@@ -327,30 +327,7 @@ impl YmApp {
             toast_anim: 0.0,
         };
 
-        // Pre-warm sidebar playlist covers & top liked track covers right away!
-        let pl_urls: Vec<Option<String>> = app
-            .ui
-            .playlists
-            .iter()
-            .take(24)
-            .map(|p| p.cover_url(100))
-            .collect();
-        for u in pl_urls {
-            app.request_cover(u);
-        }
-        let like_urls: Vec<Option<String>> = app
-            .ui
-            .liked_tracks
-            .iter()
-            .take(18)
-            .map(|t| t.cover_url(100))
-            .collect();
-        for u in like_urls {
-            app.request_cover(u);
-        }
-        let first_url = app.ui.liked_tracks.first().and_then(|t| t.cover_url(300));
-        app.request_cover(first_url);
-
+        // Covers are fetched lazily on demand by `cover_img()` for only what is actually visible.
         // Kick off auto-login on our dedicated Tokio runtime (NEVER blocks GPUI!)
         if let Some(tok) = auto_discover_token() {
             let c = core.clone();
@@ -600,10 +577,15 @@ impl YmApp {
                         dirty = true;
                     }
 
-                    // Prefetch covers & lyrics when visible
+                    // Prefetch high-res cover only when NowPlaying or Fullscreen needs it,
+                    // otherwise small 200px cover suffices for bottom bar + ambient tint!
                     this.flush_pending_covers();
                     if let Some(ref cur) = this.ui.current_track {
-                        this.request_cover(cur.cover_url(600));
+                        if this.fullscreen || (this.right_open && this.right_tab == RightTab::NowPlaying) {
+                            this.request_cover(cur.cover_url(600));
+                        } else {
+                            this.request_cover(cur.cover_url(200));
+                        }
                     }
                     if (this.right_open && this.right_tab == RightTab::Lyrics) || this.fullscreen {
                         this.ensure_lyrics_for_current();
@@ -834,7 +816,11 @@ impl YmApp {
         }
         let disk = self.core.cache().cover_cache_path(&u);
         if disk.exists() {
-            if u.contains("/600x600") || u.contains("/400x400") || u.contains("/300x300") {
+            if u.contains("/600x600")
+                || u.contains("/400x400")
+                || u.contains("/300x300")
+                || u.contains("/200x200")
+            {
                 if let Some(amb) = theme::sample_ambient_color(&disk) {
                     self.cover_ambients.insert(u.clone(), amb);
                 }
@@ -855,8 +841,14 @@ impl YmApp {
     }
 
     fn current_ambient(&self) -> Option<Hsla> {
-        let u = self.ui.current_track.as_ref()?.cover_url(600)?;
-        self.cover_ambients.get(&u).copied()
+        let cur = self.ui.current_track.as_ref()?;
+        if let Some(u600) = cur.cover_url(600) {
+            if let Some(&c) = self.cover_ambients.get(&u600) {
+                return Some(c);
+            }
+        }
+        let u200 = cur.cover_url(200)?;
+        self.cover_ambients.get(&u200).copied()
     }
 
     fn ensure_lyrics_for_current(&mut self) {
@@ -888,15 +880,7 @@ impl YmApp {
                 self.active_field = ActiveField::AuthToken;
             }
             CoreNotification::LibraryUpdated => {
-                let pls = self.core.state.read().playlists.clone();
-                for pl in pls.iter().take(30) {
-                    self.request_cover(pl.cover_url(100));
-                }
-                let likes = self.core.state.read().liked_tracks.clone();
-                if let Some(first) = likes.first() {
-                    self.request_cover(first.cover_url(300));
-                }
-                self.prefetch_tracks(&likes, 24);
+                // Covers load lazily on demand via `cover_img()` to keep RAM lean.
             }
             CoreNotification::LandingLoaded(l) => {
                 let mut parsed = Vec::new();
@@ -1014,7 +998,11 @@ impl YmApp {
                 self.lyrics_error = Some(e);
             }
             CoreNotification::CoverReady { url, path } => {
-                if url.contains("/600x600") || url.contains("/400x400") || url.contains("/300x300") {
+                if url.contains("/600x600")
+                    || url.contains("/400x400")
+                    || url.contains("/300x300")
+                    || url.contains("/200x200")
+                {
                     if let Some(amb) = theme::sample_ambient_color(&path) {
                         self.cover_ambients.insert(url.clone(), amb);
                     }
@@ -6070,7 +6058,7 @@ impl YmApp {
                             cx.notify();
                         }))
                         .child(self.cover_img(
-                            tr.cover_url(600),
+                            tr.cover_url(200),
                             if compact { 44.0 } else { 54.0 },
                             6.0,
                         )),

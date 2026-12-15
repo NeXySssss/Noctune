@@ -11,7 +11,7 @@ use symphonia::core::io::MediaSource;
 use ym_api::{decode_hex_key, decrypt_encraw_in_place};
 
 const CHUNK_SIZE: u64 = 256 * 1024; // 256 KiB HTTP Range chunks (exact multiple of 16 for AES-CTR!)
-const MAX_CACHED_CHUNKS: usize = 20; // <= 5 MiB max RAM per active stream!
+const MAX_CACHED_CHUNKS: usize = 12; // <= 3 MiB max RAM per active stream!
 
 #[derive(Debug, Clone)]
 pub enum TrackMediaInput {
