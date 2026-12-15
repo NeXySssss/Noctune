@@ -692,19 +692,11 @@ fn decoder_loop(
                         eff_style, t_secs, bpm_a, ratio, gain_a, gain_b,
                     );
 
-                    // Cue Deck B straight to its DROP in Party/RollDrop/EchoDrop mode, or intro cue otherwise!
+                    // Always cue Deck B cleanly to its intro_cue_secs (leading silence skip only, never mid-lyric!)
                     if use_dj {
                         if let Some(ref b) = next_dec.req.dj_analysis {
-                            let target_cue = if proc.wants_drop_entry()
-                                || dj_cfg.set_mode == DjSetMode::Party
-                            {
-                                b.drop_cue_secs
-                            } else {
-                                b.intro_cue_secs
-                            };
-                            let dur_b = next_dec.req.duration_ms as f64 / 1000.0;
-                            if target_cue > 0.35 && target_cue < (dur_b * 0.42).min(40.0) {
-                                let _ = next_dec.seek(target_cue);
+                            if b.intro_cue_secs > 0.15 && b.intro_cue_secs < 6.0 {
+                                let _ = next_dec.seek(b.intro_cue_secs);
                             }
                         }
                     }
