@@ -157,7 +157,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-linux-android
+          targets: aarch64-linux-android,x86_64-linux-android
       - uses: Swatinem/rust-cache@v2
       - name: Install build utilities
         run: |
@@ -168,22 +168,22 @@ jobs:
           cargo install --locked --git https://github.com/makepad/makepad --rev 15cf31c3a0f67f762acf7c382b8322554b6415d3 cargo-makepad
       - name: Install Makepad Android NDK/SDK toolchain (no Gradle)
         run: |
-          cargo makepad android install-toolchain --abi=aarch64
-      - name: Build Pure-Rust Makepad APK with Android Auto
+          cargo makepad android --abi=aarch64,x86_64 install-toolchain
+      - name: Build Pure-Rust Makepad APK (arm64 + x86_64) with Android Auto
         run: |
           chmod +x scripts/build-android-apk.sh
-          ./scripts/build-android-apk.sh aarch64 dist/ym-native-android-arm64.apk
-          unzip -l dist/ym-native-android-arm64.apk | grep -E "libmakepad\.so|automotive_app_desc|classes\.dex"
+          ./scripts/build-android-apk.sh aarch64,x86_64 dist/ym-native-android.apk
+          unzip -l dist/ym-native-android.apk | grep -E "libmakepad\.so|automotive_app_desc|classes\.dex"
       - name: Upload APK workflow artifact
         uses: actions/upload-artifact@v4
         with:
-          name: ym-native-android-arm64
-          path: dist/ym-native-android-arm64.apk
+          name: ym-native-android
+          path: dist/ym-native-android.apk
       - name: Publish Android APK to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ inputs.tag || github.ref_name }}
-          files: dist/ym-native-android-arm64.apk
+          files: dist/ym-native-android.apk
 
   ios-arm64:
     needs: create-release

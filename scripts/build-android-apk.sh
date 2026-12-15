@@ -6,15 +6,17 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
-ABI="${1:-aarch64}"
-OUT_APK="${2:-$ROOT_DIR/dist/ym-native-android-arm64.apk}"
+ABI="${1:-aarch64,x86_64}"
+OUT_APK="${2:-$ROOT_DIR/dist/ym-native-android.apk}"
 mkdir -p "$(dirname "$OUT_APK")"
 
 echo "==> [1/4] Building Makepad Rust APK for $ABI (no Gradle, no JVM UI)..."
-cargo makepad android build \
+cargo makepad android \
   --abi="$ABI" \
   --package-name="ru.nexys.ymrust" \
   --app-label="ym_rust" \
+  --no-icon \
+  build \
   -p ym-mobile \
   --release
 
