@@ -1,0 +1,699 @@
+use serde::{Deserialize, Deserializer, Serialize};
+
+fn de_string_or_int<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Val {
+        S(String),
+        I(i64),
+        U(u64),
+    }
+    match Option::<Val>::deserialize(deserializer)? {
+        Some(Val::S(s)) => Ok(s),
+        Some(Val::I(i)) => Ok(i.to_string()),
+        Some(Val::U(u)) => Ok(u.to_string()),
+        None => Ok(String::new()),
+    }
+}
+
+fn de_opt_string_or_int<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Val {
+        S(String),
+        I(i64),
+        U(u64),
+    }
+    Ok(match Option::<Val>::deserialize(deserializer)? {
+        Some(Val::S(s)) if !s.is_empty() => Some(s),
+        Some(Val::I(i)) => Some(i.to_string()),
+        Some(Val::U(u)) => Some(u.to_string()),
+        _ => None,
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum AudioQuality {
+    #[default]
+    Lossless,
+    High,
+    Standard,
+}
+
+impl AudioQuality {
+    pub fn api_str(self) -> &'static str {
+        match self {
+            Self::Lossless => "lossless",
+            Self::High => "nq",
+            Self::Standard => "lq",
+        }
+    }
+
+    pub fn codecs(self) -> &'static [&'static str] {
+        match self {
+            Self::Lossless => &[
+                "flac",
+                "flac-mp4",
+                "aac",
+                "aac-mp4",
+                "he-aac",
+                "he-aac-mp4",
+                "mp3",
+            ],
+            Self::High => &["aac-mp4", "aac", "mp3", "he-aac-mp4", "he-aac"],
+            Self::Standard => &["he-aac-mp4", "he-aac", "aac", "mp3"],
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Lossless => "Lossless (FLAC)",
+            Self::High => "Высокое (AAC / 320)",
+            Self::Standard => "Экономное (HE-AAC)",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountStatus {
+    #[serde(default)]
+    pub account: UserAccount,
+    #[serde(default)]
+    pub plus: PlusInfo,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct UserAccount {
+    #[serde(default)]
+    pub uid: u64,
+    #[serde(default)]
+    pub login: String,
+    #[serde(default)]
+    pub display_name: Option<String>,
+    #[serde(default)]
+    pub full_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct PlusInfo {
+    #[serde(default)]
+    pub has_plus: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct Cover {
+    #[serde(default)]
+    pub uri: Option<String>,
+    #[serde(default)]
+    pub items_uri: Vec<String>,
+}
+
+impl Cover {
+    pub fn best_uri(&self) -> Option<&str> {
+        self.uri
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .or_else(|| self.items_uri.first().map(|s| s.as_str()))
+    }
+}
+
+pub fn format_cover_url(uri: &str, size: u32) -> String {
+    let clean = uri.trim_start_matches("https://").trim_start_matches("http://");
+    let sized = if clean.contains("%%") {
+        clean.replace("%%", &format!("{size}x{size}"))
+    } else {
+        clean.to_string()
+    };
+    format!("https://{sized}")
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct R128Info {
+    #[serde(default)]
+    pub i: f32,
+    #[serde(default)]
+    pub tp: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct LyricsInfo {
+    #[serde(default)]
+    pub has_available_sync_lyrics: bool,
+    #[serde(default)]
+    pub has_available_text_lyrics: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct Artist {
+    #[serde(default, deserialize_with = "de_string_or_int")]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub cover: Option<Cover>,
+    #[serde(default)]
+    pub og_image: Option<String>,
+    #[serde(default)]
+    pub genres: Vec<String>,
+}
+
+impl Artist {
+    pub fn cover_url(&self, size: u32) -> Option<String> {
+        self.cover
+            .as_ref()
+            .and_then(|c| c.best_uri())
+            .or(self.og_image.as_deref())
+            .map(|u| format_cover_url(u, size))
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct Album {
+    #[serde(default, deserialize_with = "de_string_or_int")]
+    pub id: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub year: Option<i32>,
+    #[serde(default)]
+    pub genre: Option<String>,
+    #[serde(default)]
+    pub track_count: Option<u32>,
+    #[serde(default)]
+    pub cover_uri: Option<String>,
+    #[serde(default)]
+    pub og_image: Option<String>,
+    #[serde(default)]
+    pub artists: Vec<Artist>,
+    #[serde(default)]
+    pub content_warning: Option<String>,
+}
+
+impl Album {
+    pub fn cover_url(&self, size: u32) -> Option<String> {
+        self.cover_uri
+            .as_deref()
+            .or(self.og_image.as_deref())
+            .map(|u| format_cover_url(u, size))
+    }
+
+    pub fn artist_names(&self) -> String {
+        self.artists
+            .iter()
+            .map(|a| a.name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct Track {
+    #[serde(default, deserialize_with = "de_string_or_int")]
+    pub id: String,
+    #[serde(default)]
+    pub real_id: Option<String>,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub version: Option<String>,
+    #[serde(default)]
+    pub duration_ms: u64,
+    #[serde(default)]
+    pub available: bool,
+    #[serde(default)]
+    pub artists: Vec<Artist>,
+    #[serde(default)]
+    pub albums: Vec<Album>,
+    #[serde(default)]
+    pub cover_uri: Option<String>,
+    #[serde(default)]
+    pub og_image: Option<String>,
+    #[serde(default)]
+    pub r128: Option<R128Info>,
+    #[serde(default)]
+    pub lyrics_info: Option<LyricsInfo>,
+    #[serde(default)]
+    pub content_warning: Option<String>,
+    #[serde(default)]
+    pub derived_colors: Option<DerivedColors>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct DerivedColors {
+    #[serde(default)]
+    pub average: Option<String>,
+    #[serde(default)]
+    pub wave_text: Option<String>,
+    #[serde(default)]
+    pub mini_player: Option<String>,
+    #[serde(default)]
+    pub accent: Option<String>,
+}
+
+impl Track {
+    pub fn display_title(&self) -> String {
+        match self.version.as_deref().filter(|v| !v.is_empty()) {
+            Some(ver) => format!("{} ({})", self.title, ver),
+            None => self.title.clone(),
+        }
+    }
+
+    pub fn artist_names(&self) -> String {
+        if self.artists.is_empty() {
+            "Неизвестный исполнитель".to_string()
+        } else {
+            self.artists
+                .iter()
+                .map(|a| a.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        }
+    }
+
+    pub fn album_id(&self) -> Option<&str> {
+        self.albums
+            .first()
+            .map(|a| a.id.as_str())
+            .filter(|s| !s.is_empty())
+    }
+
+    pub fn album_title(&self) -> String {
+        self.albums
+            .first()
+            .map(|a| a.title.clone())
+            .unwrap_or_default()
+    }
+
+    /// Exact Yandex Music track URL for MPRIS `xesam:url` and clipboard sharing.
+    /// NEVER falls back to `/collection` or bare `/album/<id>`.
+    pub fn track_url(&self) -> String {
+        if let Some(aid) = self.album_id() {
+            format!("https://music.yandex.ru/album/{aid}/track/{}", self.id)
+        } else {
+            format!("https://music.yandex.ru/track/{}", self.id)
+        }
+    }
+
+    pub fn cover_uri_raw(&self) -> Option<&str> {
+        self.cover_uri
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                self.albums
+                    .first()
+                    .and_then(|a| a.cover_uri.as_deref())
+                    .filter(|s| !s.is_empty())
+            })
+            .or(self.og_image.as_deref())
+    }
+
+    pub fn cover_url(&self, size: u32) -> Option<String> {
+        self.cover_uri_raw().map(|u| format_cover_url(u, size))
+    }
+
+    pub fn duration_secs(&self) -> f64 {
+        self.duration_ms as f64 / 1000.0
+    }
+
+    pub fn composite_id(&self) -> String {
+        if let Some(aid) = self.album_id() {
+            format!("{}:{aid}", self.id)
+        } else {
+            self.id.clone()
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ShortTrackRef {
+    #[serde(default, deserialize_with = "de_string_or_int")]
+    pub id: String,
+    #[serde(default, deserialize_with = "de_opt_string_or_int")]
+    pub album_id: Option<String>,
+    #[serde(default)]
+    pub timestamp: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct LikesTracksResponse {
+    #[serde(default)]
+    pub library: LikesLibrary,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct LikesLibrary {
+    #[serde(default)]
+    pub uid: u64,
+    #[serde(default)]
+    pub revision: i64,
+    #[serde(default)]
+    pub tracks: Vec<ShortTrackRef>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct PlaylistOwner {
+    #[serde(default)]
+    pub uid: u64,
+    #[serde(default)]
+    pub login: String,
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct PlaylistTrackEntry {
+    #[serde(default, deserialize_with = "de_string_or_int")]
+    pub id: String,
+    #[serde(default)]
+    pub track: Option<Track>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct Playlist {
+    #[serde(default)]
+    pub uid: u64,
+    #[serde(default)]
+    pub kind: u64,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub track_count: u32,
+    #[serde(default)]
+    pub revision: i64,
+    #[serde(default)]
+    pub visibility: Option<String>,
+    #[serde(default)]
+    pub cover: Option<Cover>,
+    #[serde(default)]
+    pub og_image: Option<String>,
+    #[serde(default)]
+    pub owner: Option<PlaylistOwner>,
+    #[serde(default)]
+    pub tracks: Vec<PlaylistTrackEntry>,
+}
+
+impl Playlist {
+    pub fn owner_uid(&self) -> u64 {
+        self.owner.as_ref().map(|o| o.uid).filter(|&u| u > 0).unwrap_or(self.uid)
+    }
+
+    pub fn cover_url(&self, size: u32) -> Option<String> {
+        self.cover
+            .as_ref()
+            .and_then(|c| c.best_uri())
+            .or(self.og_image.as_deref())
+            .map(|u| format_cover_url(u, size))
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct GetFileInfoResponse {
+    pub download_info: DownloadFileInfo,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct DownloadFileInfo {
+    #[serde(default, deserialize_with = "de_string_or_int")]
+    pub track_id: String,
+    #[serde(default)]
+    pub quality: String,
+    #[serde(default)]
+    pub codec: String,
+    #[serde(default)]
+    pub bitrate: u32,
+    #[serde(default)]
+    pub transport: String,
+    #[serde(default)]
+    pub key: Option<String>,
+    #[serde(default)]
+    pub urls: Vec<String>,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub real_id: Option<String>,
+}
+
+impl DownloadFileInfo {
+    pub fn best_url(&self) -> Option<&str> {
+        self.urls
+            .first()
+            .map(|s| s.as_str())
+            .or(self.url.as_deref())
+    }
+
+    pub fn badge(&self) -> String {
+        let c = self.codec.to_lowercase();
+        if c.contains("flac") {
+            "FLAC".to_string()
+        } else if c.contains("aac") {
+            if self.bitrate > 0 {
+                format!("AAC {}", self.bitrate)
+            } else {
+                "AAC".to_string()
+            }
+        } else if c.contains("mp3") {
+            if self.bitrate > 0 {
+                format!("MP3 {}", self.bitrate)
+            } else {
+                "MP3".to_string()
+            }
+        } else {
+            self.codec.to_uppercase()
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct LyricsApiResponse {
+    #[serde(default)]
+    pub download_url: Option<String>,
+    #[serde(default)]
+    pub lyric_id: Option<u64>,
+    #[serde(default)]
+    pub external_lyric_id: Option<String>,
+    #[serde(default)]
+    pub writers: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LyricLine {
+    pub time_secs: f64,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct TrackLyrics {
+    pub track_id: String,
+    pub synced: bool,
+    pub lines: Vec<LyricLine>,
+    pub writers: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct RotorSessionResponse {
+    #[serde(default)]
+    pub radio_session_id: String,
+    #[serde(default)]
+    pub batch_id: Option<String>,
+    #[serde(default)]
+    pub sequence: Vec<RotorSequenceItem>,
+    #[serde(default)]
+    pub wave: Option<RotorWave>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct RotorWave {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub seeds: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct RotorSequenceItem {
+    #[serde(default)]
+    pub track: Track,
+    #[serde(default)]
+    pub liked: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct WaveSettingsResponse {
+    #[serde(default)]
+    pub blocks: Vec<WaveSettingsBlock>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct WaveSettingsBlock {
+    #[serde(default, rename = "type")]
+    pub block_type: String,
+    #[serde(default)]
+    pub items: Vec<WaveSettingItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct WaveSettingItem {
+    #[serde(default)]
+    pub id: WaveSettingId,
+    #[serde(default)]
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct WaveSettingId {
+    #[serde(default, rename = "type")]
+    pub item_type: String,
+    #[serde(default)]
+    pub tag: String,
+}
+
+impl WaveSettingId {
+    pub fn seed_str(&self) -> String {
+        format!("{}:{}", self.item_type, self.tag)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct LandingResponse {
+    #[serde(default)]
+    pub blocks: Vec<LandingBlock>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct LandingBlock {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default, rename = "type")]
+    pub block_type: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub entities: Vec<LandingEntity>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct LandingEntity {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default, rename = "type")]
+    pub entity_type: String,
+    #[serde(default)]
+    pub data: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchResponse {
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub tracks: Option<SearchBucket<Track>>,
+    #[serde(default)]
+    pub artists: Option<SearchBucket<Artist>>,
+    #[serde(default)]
+    pub albums: Option<SearchBucket<Album>>,
+    #[serde(default)]
+    pub playlists: Option<SearchBucket<Playlist>>,
+    #[serde(default)]
+    pub podcasts: Option<SearchBucket<Album>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchBucket<T> {
+    #[serde(default)]
+    pub total: u32,
+    #[serde(default)]
+    pub results: Vec<T>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ArtistBriefInfo {
+    #[serde(default)]
+    pub artist: Artist,
+    #[serde(default)]
+    pub albums: Vec<Album>,
+    #[serde(default)]
+    pub also_albums: Vec<Album>,
+    #[serde(default)]
+    pub popular_tracks: Vec<Track>,
+    #[serde(default)]
+    pub similar_artists: Vec<Artist>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct AlbumWithTracks {
+    #[serde(default, deserialize_with = "de_string_or_int")]
+    pub id: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub year: Option<i32>,
+    #[serde(default)]
+    pub genre: Option<String>,
+    #[serde(default)]
+    pub cover_uri: Option<String>,
+    #[serde(default)]
+    pub artists: Vec<Artist>,
+    #[serde(default)]
+    pub volumes: Vec<Vec<Track>>,
+}
+
+impl AlbumWithTracks {
+    pub fn all_tracks(&self) -> Vec<Track> {
+        self.volumes.iter().flatten().cloned().collect()
+    }
+
+    pub fn cover_url(&self, size: u32) -> Option<String> {
+        self.cover_uri.as_deref().map(|u| format_cover_url(u, size))
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct LikedAlbumEntry {
+    #[serde(default)]
+    pub id: u64,
+    #[serde(default)]
+    pub timestamp: Option<String>,
+}

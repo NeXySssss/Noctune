@@ -1,0 +1,73 @@
+use tokio::sync::mpsc;
+use ym_cache::RepeatMode;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PlaybackStatus {
+    Playing,
+    Paused,
+    #[default]
+    Stopped,
+}
+
+impl PlaybackStatus {
+    pub fn as_mpris(self) -> &'static str {
+        match self {
+            Self::Playing => "Playing",
+            Self::Paused => "Paused",
+            Self::Stopped => "Stopped",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct MediaStateSnapshot {
+    pub status: PlaybackStatus,
+    pub track_id: String,
+    pub title: String,
+    pub artists: Vec<String>,
+    pub album: String,
+    /// Exact Yandex Music track URL: `https://music.yandex.ru/album/<aid>/track/<tid>`
+    pub track_url: String,
+    /// Local `file:///...` URL to cached cover image (or HTTPS fallback).
+    pub art_url: String,
+    pub duration_us: i64,
+    pub position_us: i64,
+    pub volume: f64,
+    pub shuffle: bool,
+    pub repeat: RepeatMode,
+    pub can_go_next: bool,
+    pub can_go_previous: bool,
+}
+
+#[derive(Debug, Clone)]
+pub enum MediaEvent {
+    Play,
+    Pause,
+    PlayPause,
+    Stop,
+    Next,
+    Previous,
+    SeekOffsetUs(i64),
+    SetPositionUs(i64),
+    SetVolume(f64),
+    SetShuffle(bool),
+    SetRepeat(RepeatMode),
+    Raise,
+    ToggleWindow,
+    Quit,
+}
+
+#[cfg(target_os = "linux")]
+mod linux;
+
+#[cfg(not(target_os = "linux"))]
+mod fallback;
+
+#[cfg(target_os = "linux")]
+pub use linux::OsMediaController;
+
+#[cfg(not(target_os = "linux"))]
+pub use fallback::OsMediaController;
+
+pub type MediaEventReceiver = mpsc::UnboundedReceiver<MediaEvent>;
+pub type MediaEventSender = mpsc::UnboundedSender<MediaEvent>;

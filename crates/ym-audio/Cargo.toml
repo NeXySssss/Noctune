@@ -1,0 +1,21 @@
+[package]
+name = "ym-audio"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+tracing.workspace = true
+parking_lot.workspace = true
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
+symphonia.workspace = true
+rubato.workspace = true
+ringbuf.workspace = true
+cpal.workspace = true
+ym-api = { path = "../ym-api" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+pipewire = "0.9"
+libspa = "0.9"

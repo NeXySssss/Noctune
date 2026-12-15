@@ -1,0 +1,485 @@
+use crate::crypto::{client_header, sign_get_file_info, sign_lyrics};
+use crate::models::*;
+use anyhow::{Context, Result};
+use chrono::Utc;
+use reqwest::{Client, Method, RequestBuilder};
+use serde::de::DeserializeOwned;
+use serde_json::json;
+use std::time::Duration;
+
+pub const API_BASE: &str = "https://api.music.yandex.net";
+
+#[derive(Clone)]
+pub struct YmClient {
+    http: Client,
+    token: String,
+    uid: u64,
+}
+
+impl YmClient {
+    pub fn new(token: impl Into<String>, uid: u64) -> Result<Self> {
+        let http = Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(20))
+            .pool_max_idle_per_host(8)
+            .user_agent("YandexMusicDesktop/5.128.0")
+            .build()?;
+        Ok(Self {
+            http,
+            token: token.into(),
+            uid,
+        })
+    }
+
+    pub fn token(&self) -> &str {
+        &self.token
+    }
+
+    pub fn uid(&self) -> u64 {
+        self.uid
+    }
+
+    pub fn with_uid(mut self, uid: u64) -> Self {
+        self.uid = uid;
+        self
+    }
+
+    pub fn http(&self) -> &Client {
+        &self.http
+    }
+
+    fn request(&self, method: Method, path: &str) -> RequestBuilder {
+        let url = if path.starts_with("http://") || path.starts_with("https://") {
+            path.to_string()
+        } else {
+            format!("{API_BASE}/{}", path.trim_start_matches('/'))
+        };
+        self.http
+            .request(method, url)
+            .header("Authorization", format!("OAuth {}", self.token))
+            .header("X-Yandex-Music-Client", client_header())
+            .header("X-Yandex-Music-Without-Invocation-Info", "1")
+            .header("Accept-Language", "ru")
+    }
+
+    async fn send_json<T: DeserializeOwned>(&self, rb: RequestBuilder) -> Result<T> {
+        let resp = rb.send().await?;
+        let status = resp.status();
+        let text = resp.text().await?;
+        if !status.is_success() {
+            anyhow::bail!("Yandex API HTTP {}: {}", status.as_u16(), &text[..text.len().min(300)]);
+        }
+        // Some endpoints occasionally wrap in {"result": ...} even with header; handle both.
+        if let Ok(parsed) = serde_json::from_str::<T>(&text) {
+            return Ok(parsed);
+        }
+        let val: serde_json::Value = serde_json::from_str(&text)
+            .with_context(|| format!("Invalid JSON from Yandex API: {}", &text[..text.len().min(200)]))?;
+        if let Some(inner) = val.get("result") {
+            return Ok(serde_json::from_value(inner.clone())?);
+        }
+        Ok(serde_json::from_value(val)?)
+    }
+
+    pub async fn account_status(&self) -> Result<AccountStatus> {
+        self.send_json(self.request(Method::GET, "account/status")).await
+    }
+
+    /// Fetch signed `encraw` download info for a track at the requested quality.
+    pub async fn get_file_info(&self, track_id: &str, quality: AudioQuality) -> Result<DownloadFileInfo> {
+        let ts = Utc::now().timestamp();
+        let codecs = quality.codecs();
+        let transport = "encraw";
+        let sign = sign_get_file_info(ts, track_id, quality.api_str(), codecs, transport);
+        let codecs_csv = codecs.join(",");
+
+        let rb = self.request(Method::GET, "get-file-info").query(&[
+            ("ts", ts.to_string()),
+            ("trackId", track_id.to_string()),
+            ("quality", quality.api_str().to_string()),
+            ("codecs", codecs_csv),
+            ("transports", transport.to_string()),
+            ("sign", sign),
+        ]);
+
+        let resp: GetFileInfoResponse = self.send_json(rb).await?;
+        Ok(resp.download_info)
+    }
+
+    pub async fn get_liked_track_ids(&self) -> Result<LikesLibrary> {
+        let path = format!("users/{}/likes/tracks", self.uid);
+        let resp: LikesTracksResponse = self.send_json(self.request(Method::GET, &path)).await?;
+        Ok(resp.library)
+    }
+
+    pub async fn get_disliked_track_ids(&self) -> Result<LikesLibrary> {
+        let path = format!("users/{}/dislikes/tracks", self.uid);
+        let resp: LikesTracksResponse = self.send_json(self.request(Method::GET, &path)).await?;
+        Ok(resp.library)
+    }
+
+    /// Fetch full track metadata for arbitrary number of track IDs (batched in chunks of 100).
+    pub async fn get_tracks(&self, track_ids: &[String]) -> Result<Vec<Track>> {
+        let mut all = Vec::with_capacity(track_ids.len());
+        for chunk in track_ids.chunks(100) {
+            let joined = chunk.join(",");
+            let rb = self
+                .request(Method::POST, "tracks")
+                .form(&[("track-ids", joined.as_str()), ("with-positions", "false")]);
+            let batch: Vec<Track> = self.send_json(rb).await?;
+            all.extend(batch);
+        }
+        Ok(all)
+    }
+
+    pub async fn like_track(&self, track_id: &str) -> Result<()> {
+        let path = format!("users/{}/likes/tracks/add", self.uid);
+        let _: serde_json::Value = self
+            .send_json(self.request(Method::POST, &path).query(&[("track-id", track_id)]))
+            .await?;
+        Ok(())
+    }
+
+    pub async fn unlike_track(&self, track_id: &str) -> Result<()> {
+        let path = format!("users/{}/likes/tracks/{track_id}/remove", self.uid);
+        let _: serde_json::Value = self.send_json(self.request(Method::POST, &path)).await?;
+        Ok(())
+    }
+
+    pub async fn dislike_track(&self, track_id: &str) -> Result<()> {
+        let path = format!("users/{}/dislikes/tracks/add", self.uid);
+        let _: serde_json::Value = self
+            .send_json(self.request(Method::POST, &path).query(&[("track-id", track_id)]))
+            .await?;
+        Ok(())
+    }
+
+    pub async fn undislike_track(&self, track_id: &str) -> Result<()> {
+        let path = format!("users/{}/dislikes/tracks/{track_id}/remove", self.uid);
+        let _: serde_json::Value = self.send_json(self.request(Method::POST, &path)).await?;
+        Ok(())
+    }
+
+    pub async fn get_liked_albums(&self) -> Result<Vec<Album>> {
+        let path = format!("users/{}/likes/albums", self.uid);
+        let entries: Vec<LikedAlbumEntry> = self
+            .send_json(self.request(Method::GET, &path).query(&[("rich", "false")]))
+            .await?;
+        let ids: Vec<String> = entries.into_iter().take(60).map(|e| e.id.to_string()).collect();
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let joined = ids.join(",");
+        let rb = self
+            .request(Method::POST, "albums")
+            .form(&[("album-ids", joined.as_str())]);
+        self.send_json(rb).await
+    }
+
+    pub async fn get_liked_artists(&self) -> Result<Vec<Artist>> {
+        let path = format!("users/{}/likes/artists", self.uid);
+        self.send_json(self.request(Method::GET, &path)).await
+    }
+
+    pub async fn like_artist(&self, artist_id: &str) -> Result<()> {
+        let path = format!("users/{}/likes/artists/add", self.uid);
+        let _: serde_json::Value = self
+            .send_json(self.request(Method::POST, &path).query(&[("artist-id", artist_id)]))
+            .await?;
+        Ok(())
+    }
+
+    pub async fn unlike_artist(&self, artist_id: &str) -> Result<()> {
+        let path = format!("users/{}/likes/artists/{artist_id}/remove", self.uid);
+        let _: serde_json::Value = self.send_json(self.request(Method::POST, &path)).await?;
+        Ok(())
+    }
+
+    pub async fn like_album(&self, album_id: &str) -> Result<()> {
+        let path = format!("users/{}/likes/albums/add", self.uid);
+        let _: serde_json::Value = self
+            .send_json(self.request(Method::POST, &path).query(&[("album-id", album_id)]))
+            .await?;
+        Ok(())
+    }
+
+    pub async fn unlike_album(&self, album_id: &str) -> Result<()> {
+        let path = format!("users/{}/likes/albums/{album_id}/remove", self.uid);
+        let _: serde_json::Value = self.send_json(self.request(Method::POST, &path)).await?;
+        Ok(())
+    }
+
+    pub async fn get_playlists(&self) -> Result<Vec<Playlist>> {
+        let path = format!("users/{}/playlists/list", self.uid);
+        self.send_json(self.request(Method::GET, &path)).await
+    }
+
+    pub async fn get_playlist(&self, owner_uid: u64, kind: u64) -> Result<Playlist> {
+        let path = format!("users/{owner_uid}/playlists/{kind}");
+        self.send_json(
+            self.request(Method::GET, &path)
+                .query(&[("rich-tracks", "true")]),
+        )
+        .await
+    }
+
+    pub async fn create_playlist(&self, title: &str, visibility: &str) -> Result<Playlist> {
+        let path = format!("users/{}/playlists/create", self.uid);
+        self.send_json(
+            self.request(Method::POST, &path)
+                .query(&[("title", title), ("visibility", visibility)]),
+        )
+        .await
+    }
+
+    pub async fn rename_playlist(&self, kind: u64, new_title: &str) -> Result<Playlist> {
+        let path = format!("users/{}/playlists/{kind}/name", self.uid);
+        self.send_json(
+            self.request(Method::POST, &path)
+                .form(&[("value", new_title)]),
+        )
+        .await
+    }
+
+    pub async fn delete_playlist(&self, kind: u64) -> Result<()> {
+        let path = format!("users/{}/playlists/{kind}/delete", self.uid);
+        let _: serde_json::Value = self.send_json(self.request(Method::POST, &path)).await?;
+        Ok(())
+    }
+
+    pub async fn playlist_add_track(
+        &self,
+        kind: u64,
+        revision: i64,
+        track_id: &str,
+        album_id: Option<&str>,
+    ) -> Result<Playlist> {
+        let path = format!("users/{}/playlists/{kind}/change-relative", self.uid);
+        let track_obj = match album_id {
+            Some(aid) => json!({ "id": track_id, "albumId": aid }),
+            None => json!({ "id": track_id }),
+        };
+        let diff = json!([{ "op": "insert", "at": 0, "tracks": [track_obj] }]).to_string();
+        let rev_str = revision.to_string();
+        self.send_json(
+            self.request(Method::POST, &path)
+                .form(&[("diff", diff.as_str()), ("revision", rev_str.as_str())]),
+        )
+        .await
+    }
+
+    pub async fn playlist_remove_track(
+        &self,
+        kind: u64,
+        revision: i64,
+        index: usize,
+    ) -> Result<Playlist> {
+        let path = format!("users/{}/playlists/{kind}/change-relative", self.uid);
+        let diff = json!([{ "op": "delete", "from": index, "to": index + 1 }]).to_string();
+        let rev_str = revision.to_string();
+        self.send_json(
+            self.request(Method::POST, &path)
+                .form(&[("diff", diff.as_str()), ("revision", rev_str.as_str())]),
+        )
+        .await
+    }
+
+    pub async fn get_landing(&self) -> Result<LandingResponse> {
+        self.send_json(self.request(Method::GET, "landing3").query(&[(
+            "blocks",
+            "personalplaylists,new-releases,new-playlists,mixes,chart",
+        )]))
+        .await
+    }
+
+    pub async fn search(&self, query: &str, kind: &str, page: u32) -> Result<SearchResponse> {
+        self.send_json(self.request(Method::GET, "search").query(&[
+            ("text", query),
+            ("type", kind),
+            ("page", &page.to_string()),
+            ("nocorrect", "false"),
+        ]))
+        .await
+    }
+
+    pub async fn get_artist_brief(&self, artist_id: &str) -> Result<ArtistBriefInfo> {
+        let path = format!("artists/{artist_id}/brief-info");
+        self.send_json(self.request(Method::GET, &path)).await
+    }
+
+    pub async fn get_artist_tracks(&self, artist_id: &str, page: u32, page_size: u32) -> Result<Vec<Track>> {
+        let path = format!("artists/{artist_id}/tracks");
+        let val: serde_json::Value = self
+            .send_json(self.request(Method::GET, &path).query(&[
+                ("page", &page.to_string()),
+                ("page-size", &page_size.to_string()),
+            ]))
+            .await?;
+        let tracks = val
+            .get("tracks")
+            .cloned()
+            .map(serde_json::from_value)
+            .transpose()?
+            .unwrap_or_default();
+        Ok(tracks)
+    }
+
+    pub async fn get_album_with_tracks(&self, album_id: &str) -> Result<AlbumWithTracks> {
+        let path = format!("albums/{album_id}/with-tracks");
+        self.send_json(self.request(Method::GET, &path)).await
+    }
+
+    /// Fetch synced LRC lyrics (falls back to plain TEXT if synced isn't available).
+    pub async fn get_lyrics(&self, track_id: &str) -> Result<TrackLyrics> {
+        for (fmt, synced) in [("LRC", true), ("TEXT", false)] {
+            let ts = Utc::now().timestamp();
+            let sign = sign_lyrics(track_id, ts);
+            let path = format!("tracks/{track_id}/lyrics");
+            let rb = self.request(Method::GET, &path).query(&[
+                ("sign", sign),
+                ("timeStamp", ts.to_string()),
+                ("format", fmt.to_string()),
+            ]);
+            if let Ok(meta) = self.send_json::<LyricsApiResponse>(rb).await {
+                if let Some(url) = meta.download_url {
+                    let text = self.http.get(&url).send().await?.text().await?;
+                    let lines = if synced {
+                        parse_lrc(&text)
+                    } else {
+                        text.lines()
+                            .map(|l| LyricLine {
+                                time_secs: 0.0,
+                                text: l.trim().to_string(),
+                            })
+                            .collect()
+                    };
+                    return Ok(TrackLyrics {
+                        track_id: track_id.to_string(),
+                        synced,
+                        lines,
+                        writers: meta.writers,
+                    });
+                }
+            }
+        }
+        anyhow::bail!("Текст песни недоступен")
+    }
+
+    pub async fn rotor_session_new(&self, seeds: Vec<String>) -> Result<RotorSessionResponse> {
+        let body = json!({
+            "seeds": seeds,
+            "includeTracksInResponse": true,
+            "includeWaveModel": true,
+            "interactive": true,
+        });
+        self.send_json(self.request(Method::POST, "rotor/session/new").json(&body))
+            .await
+    }
+
+    pub async fn rotor_session_tracks(
+        &self,
+        session_id: &str,
+        queue: &[String],
+    ) -> Result<RotorSessionResponse> {
+        let path = format!("rotor/session/{session_id}/tracks");
+        let body = json!({ "queue": queue });
+        self.send_json(self.request(Method::POST, &path).json(&body))
+            .await
+    }
+
+    pub async fn rotor_session_feedback(
+        &self,
+        session_id: &str,
+        event_type: &str,
+        track_id: Option<&str>,
+        total_played_seconds: Option<f64>,
+        batch_id: Option<&str>,
+    ) -> Result<()> {
+        let path = format!("rotor/session/{session_id}/feedback/");
+        let mut event = serde_json::Map::new();
+        event.insert("type".into(), json!(event_type));
+        event.insert("timestamp".into(), json!(Utc::now().to_rfc3339()));
+        if let Some(tid) = track_id {
+            event.insert("trackId".into(), json!(tid));
+        }
+        if let Some(secs) = total_played_seconds {
+            event.insert("totalPlayedSeconds".into(), json!(secs));
+        }
+        let mut body = serde_json::Map::new();
+        body.insert("event".into(), serde_json::Value::Object(event));
+        if let Some(bid) = batch_id {
+            body.insert("batchId".into(), json!(bid));
+        }
+        let _: serde_json::Value = self
+            .send_json(self.request(Method::POST, &path).json(&body))
+            .await?;
+        Ok(())
+    }
+
+    pub async fn rotor_wave_settings(&self) -> Result<WaveSettingsResponse> {
+        self.send_json(
+            self.request(Method::GET, "rotor/wave/settings")
+                .query(&[("seeds", "user:onyourwave")]),
+        )
+        .await
+    }
+
+    /// Report playback progress / completion to Yandex Music so recommendations & history stay in sync.
+    pub async fn send_play_audio(
+        &self,
+        track: &Track,
+        play_id: &str,
+        from: &str,
+        total_played_seconds: f64,
+        end_position_seconds: f64,
+    ) -> Result<()> {
+        let track_len = track.duration_secs();
+        let mut form: Vec<(&str, String)> = vec![
+            ("track-id", track.id.clone()),
+            ("play-id", play_id.to_string()),
+            ("from", from.to_string()),
+            ("uid", self.uid.to_string()),
+            ("timestamp", Utc::now().to_rfc3339()),
+            ("track-length-seconds", format!("{track_len:.3}")),
+            ("total-played-seconds", format!("{total_played_seconds:.3}")),
+            ("end-position-seconds", format!("{end_position_seconds:.3}")),
+        ];
+        if let Some(aid) = track.album_id() {
+            form.push(("album-id", aid.to_string()));
+        }
+        let _ = self
+            .request(Method::POST, "play-audio")
+            .form(&form)
+            .send()
+            .await?;
+        Ok(())
+    }
+}
+
+pub fn parse_lrc(lrc: &str) -> Vec<LyricLine> {
+    let mut lines = Vec::new();
+    for raw in lrc.lines() {
+        let s = raw.trim();
+        if !s.starts_with('[') {
+            continue;
+        }
+        if let Some(close) = s.find(']') {
+            let tag = &s[1..close];
+            let text = s[close + 1..].trim();
+            if let Some((m, sec)) = tag.split_once(':') {
+                if let (Ok(mins), Ok(secs)) = (m.trim().parse::<f64>(), sec.trim().parse::<f64>()) {
+                    lines.push(LyricLine {
+                        time_secs: mins * 60.0 + secs,
+                        text: text.to_string(),
+                    });
+                }
+            }
+        }
+    }
+    lines.sort_by(|a, b| {
+        a.time_secs
+            .partial_cmp(&b.time_secs)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    lines
+}

@@ -1,0 +1,49 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/ym-api",
+    "crates/ym-audio",
+    "crates/ym-cache",
+    "crates/ym-os-media",
+    "crates/ym-core",
+    "crates/ym-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+
+[workspace.dependencies]
+anyhow = "1"
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "fs", "io-util"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream", "gzip", "deflate"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1", features = ["v4"] }
+dirs = "6"
+parking_lot = "0.12"
+bytes = "1"
+futures-util = "0.3"
+hmac = "0.12"
+sha2 = "0.10"
+base64 = "0.22"
+hex = "0.4"
+aes = "0.8"
+ctr = "0.9"
+symphonia = { version = "0.5", features = ["flac", "isomp4", "aac", "mp3", "alac", "pcm", "ogg"] }
+rubato = "0.16"
+ringbuf = "0.4"
+cpal = "0.15"
+rusqlite = { version = "0.32", features = ["bundled"] }
+tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
+open = "5"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true

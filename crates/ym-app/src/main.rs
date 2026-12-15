@@ -1,0 +1,88 @@
+mod app;
+mod icons;
+mod theme;
+mod widgets;
+
+use app::YmApp;
+use gpui::{px, size, App, AppContext, Bounds, TitlebarOptions, WindowBounds, WindowOptions};
+use gpui_platform::application;
+use std::sync::Arc;
+use ym_core::PlayerCore;
+
+fn main() -> anyhow::Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .init();
+
+    let mut bus_suffix: Option<String> = None;
+    let mut enable_tray = true;
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--bus-suffix" => {
+                bus_suffix = args.next();
+            }
+            "--no-tray" => {
+                enable_tray = false;
+            }
+            _ => {}
+        }
+    }
+
+    // Dedicated lightweight 4-thread Tokio runtime ONLY for ym-core async I/O & MPRIS.
+    // Never entered on GPUI's UI thread — zero runtime conflicts, 0% idle CPU!
+    let rt = Arc::new(
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()?,
+    );
+
+    let (core, notify_rx) =
+        rt.block_on(PlayerCore::start(bus_suffix.as_deref(), enable_tray))?;
+    let notify_cell = std::sync::Mutex::new(Some(notify_rx));
+
+    application().run(move |cx: &mut App| {
+        cx.on_window_closed(|cx, _window_id| {
+            if cx.windows().is_empty() {
+                cx.quit();
+            }
+        })
+        .detach();
+
+        let bounds = Bounds::centered(None, size(px(1380.), px(860.)), cx);
+        let core_clone = core.clone();
+        let rt_clone = rt.clone();
+        let rx = notify_cell
+            .lock()
+            .expect("notify_cell")
+            .take()
+            .expect("opened once");
+
+        let open_task = cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_min_size: Some(size(px(960.), px(640.))),
+                app_id: Some("ym-native".to_string()),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("Яндекс Музыка".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            move |window, cx| cx.new(|cx| YmApp::new(core_clone, rt_clone, rx, window, cx)),
+        );
+        cx.spawn(async move |_| {
+            if let Err(e) = open_task.await {
+                tracing::error!("open_window failed: {e:#}");
+            }
+        })
+        .detach();
+        cx.activate(true);
+    });
+
+    Ok(())
+}
