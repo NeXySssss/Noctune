@@ -56,9 +56,9 @@ where
         });
 
     if let Some(w) = width_px {
-        root = root.w(px(w));
+        root = root.w(px(w)).flex_shrink_0();
     } else {
-        root = root.flex_1();
+        root = root.flex_1().min_w(px(40.0));
     }
 
     // Track bounds accurately during paint via zero-cost invisible canvas child

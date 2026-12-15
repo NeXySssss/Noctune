@@ -120,6 +120,15 @@ struct ResizeDrag {
     start_width: f32,
 }
 
+#[derive(Debug, Clone)]
+struct TrackContextMenu {
+    track: Track,
+    index: usize,
+    removable_playlist_kind: Option<u64>,
+    x: f32,
+    y: f32,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActiveField {
     None,
@@ -150,7 +159,7 @@ pub struct YmApp {
     right_tab: RightTab,
     fullscreen: bool,
     sidebar_filter: SidebarFilter,
-    expanded_track_menu: Option<String>,
+    context_menu: Option<TrackContextMenu>,
     playlist_picker_track: Option<Track>,
     active_field: ActiveField,
 
@@ -190,6 +199,8 @@ pub struct YmApp {
     ui_scale: f32,
     sidebar_width: f32,
     right_panel_width: f32,
+    viewport_w: f32,
+    viewport_h: f32,
     dragging_resize: Option<ResizeDrag>,
 
     // 60 FPS Animation & Karaoke Engine
@@ -260,7 +271,7 @@ impl YmApp {
             right_tab: RightTab::NowPlaying,
             fullscreen: false,
             sidebar_filter: SidebarFilter::Playlists,
-            expanded_track_menu: None,
+            context_menu: None,
             playlist_picker_track: None,
             active_field: ActiveField::None,
             landing_blocks: Vec::new(),
@@ -295,6 +306,8 @@ impl YmApp {
                 .settings
                 .right_panel_width
                 .clamp(240.0, 540.0),
+            viewport_w: 1280.0,
+            viewport_h: 900.0,
             dragging_resize: None,
             anim_clock: 0.0,
             live_pos_secs: 0.0,
@@ -621,6 +634,33 @@ impl YmApp {
         px(v * self.ui_scale)
     }
 
+    /// Compute responsive sidebar & right-panel widths so all 3 panes ALWAYS fit inside
+    /// `self.viewport_w` and the center island never gets crushed below 360px.
+    fn effective_pane_widths(&self) -> (f32, f32, f32) {
+        let vw = self.viewport_w.max(640.0);
+        let right_slide = theme::ease_out_cubic(self.right_width_anim);
+        let mut sb = self.s(self.sidebar_width);
+        let mut rp = self.s(self.right_panel_width) * right_slide;
+        let gutters = if right_slide > 0.01 { 32.0 } else { 24.0 };
+        let min_center = 360.0;
+        let budget = (vw - min_center - gutters).max(160.0);
+
+        if sb + rp > budget {
+            let ratio = budget / (sb + rp).max(1.0);
+            sb = (sb * ratio).max(150.0);
+            rp = (rp * ratio).max(if right_slide > 0.01 { 180.0 * right_slide } else { 0.0 });
+            if sb + rp > budget && right_slide > 0.01 {
+                sb = (budget - rp).max(130.0);
+            }
+        }
+        let center = (vw - sb - rp - gutters).max(260.0);
+        (sb, center, rp)
+    }
+
+    fn center_w(&self) -> f32 {
+        self.effective_pane_widths().1
+    }
+
     fn set_ui_scale(&mut self, next: f32, cx: &mut Context<Self>) {
         let clamped = (next.clamp(0.75, 1.50) * 20.0).round() / 20.0;
         if (clamped - self.ui_scale).abs() > 0.001 {
@@ -693,6 +733,26 @@ impl YmApp {
                 Some(HomeBlock::Chart { tracks, .. }) => tracks.get(idx).cloned(),
                 _ => None,
             },
+        }
+    }
+
+    fn open_track_menu_from_source(
+        &mut self,
+        source: TrackSource,
+        idx: usize,
+        removable_playlist_kind: Option<u64>,
+        pos: gpui::Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(track) = self.track_at_source(source, idx) {
+            self.context_menu = Some(TrackContextMenu {
+                track,
+                index: idx,
+                removable_playlist_kind,
+                x: f32::from(pos.x),
+                y: f32::from(pos.y),
+            });
+            cx.notify();
         }
     }
 
@@ -976,7 +1036,7 @@ impl YmApp {
     }
 
     fn navigate(&mut self, target: Page, cx: &mut Context<Self>) {
-        self.expanded_track_menu = None;
+        self.context_menu = None;
         self.fullscreen = false;
         if self.page != target {
             self.back_stack.push(self.page.clone());
@@ -1076,7 +1136,7 @@ impl YmApp {
     }
 
     fn start_wave(&mut self, seeds: Vec<String>, title: String, cx: &mut Context<Self>) {
-        self.expanded_track_menu = None;
+        self.context_menu = None;
         self.show_toast(format!("Запускаю «{title}»..."));
         let c = self.core.clone();
         self.rt.spawn(async move { c.start_wave(seeds, title).await });
@@ -1242,7 +1302,7 @@ impl YmApp {
         if key == "escape" {
             self.fullscreen = false;
             self.playlist_picker_track = None;
-            self.expanded_track_menu = None;
+            self.context_menu = None;
             self.active_field = ActiveField::None;
             cx.notify();
             return;
@@ -1448,7 +1508,7 @@ impl YmApp {
             .items_center()
             .gap_2()
             .px_3()
-            .h(px(36.))
+            .h(self.spx(36.))
             .rounded_full()
             .bg(theme::bg_input())
             .border_1()
@@ -1470,7 +1530,8 @@ impl YmApp {
             .child(
                 div()
                     .flex_1()
-                    .overflow_hidden()
+                    .min_w_0()
+                    .truncate()
                     .text_sm()
                     .text_color(if is_empty {
                         theme::text_muted()
@@ -2029,8 +2090,9 @@ impl YmApp {
 
         lib_island = lib_island.child(lib_list);
 
+        let (sb_w, _, _) = self.effective_pane_widths();
         div()
-            .w(self.spx(self.sidebar_width))
+            .w(px(sb_w))
             .flex_shrink_0()
             .h_full()
             .flex()
@@ -2055,19 +2117,22 @@ impl YmApp {
             .flex()
             .items_center()
             .justify_between()
-            .gap_4()
-            .px_6()
-            .h(px(60.))
+            .gap_3()
+            .px_5()
+            .h(self.spx(60.))
             .flex_shrink_0()
             .child(
                 div()
+                    .flex_1()
+                    .min_w_0()
                     .flex()
                     .items_center()
                     .gap_2()
                     .child(
                         div()
                             .id("nav_back")
-                            .size(px(32.))
+                            .flex_shrink_0()
+                            .size(self.spx(32.))
                             .rounded_full()
                             .bg(rgba(0x00000080))
                             .flex()
@@ -2081,7 +2146,7 @@ impl YmApp {
                             })
                             .child(icon(
                                 Icon::Back,
-                                16.0,
+                                self.s(16.0),
                                 if self.back_stack.is_empty() {
                                     theme::text_muted()
                                 } else {
@@ -2092,7 +2157,8 @@ impl YmApp {
                     .child(
                         div()
                             .id("nav_forward")
-                            .size(px(32.))
+                            .flex_shrink_0()
+                            .size(self.spx(32.))
                             .rounded_full()
                             .bg(rgba(0x00000080))
                             .flex()
@@ -2106,7 +2172,7 @@ impl YmApp {
                             })
                             .child(icon(
                                 Icon::Forward,
-                                16.0,
+                                self.s(16.0),
                                 if self.forward_stack.is_empty() {
                                     theme::text_muted()
                                 } else {
@@ -2114,16 +2180,23 @@ impl YmApp {
                                 },
                             )),
                     )
-                    .child(div().w(px(340.)).child(self.render_input_box(
-                        "top_search",
-                        ActiveField::Search,
-                        &self.search_query,
-                        "Поиск треков, артистов, альбомов...",
-                        cx,
-                    ))),
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(110.))
+                            .max_w(self.spx(340.))
+                            .child(self.render_input_box(
+                                "top_search",
+                                ActiveField::Search,
+                                &self.search_query,
+                                "Поиск треков, артистов...",
+                                cx,
+                            )),
+                    ),
             )
             .child(
                 div()
+                    .flex_shrink_0()
                     .flex()
                     .items_center()
                     .gap_2()
@@ -2692,6 +2765,13 @@ impl YmApp {
             .when(is_cur, |d| d.bg(theme::bg_row_active()))
             .hover(|s| s.bg(theme::bg_row_hover()))
             .cursor_pointer()
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.open_track_menu_from_source(source, idx, None, ev.position, cx);
+                }),
+            )
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.play_source(source, idx, false, cx);
             }))
@@ -2719,11 +2799,13 @@ impl YmApp {
             .child(
                 div()
                     .flex_1()
+                    .min_w_0()
                     .overflow_hidden()
                     .flex()
                     .flex_col()
                     .child(
                         div()
+                            .truncate()
                             .text_sm()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(if is_cur {
@@ -2731,13 +2813,14 @@ impl YmApp {
                             } else {
                                 theme::white()
                             })
-                            .child(truncate(&track.display_title(), 32)),
+                            .child(track.display_title()),
                     )
                     .child(
                         div()
+                            .truncate()
                             .text_xs()
                             .text_color(theme::text_secondary())
-                            .child(truncate(&track.artist_names(), 34)),
+                            .child(track.artist_names()),
                     ),
             )
             .child(
@@ -2775,6 +2858,13 @@ impl YmApp {
     // ─────────────────────────── Spotify Track Table Row ───────────────────────────
 
     fn render_table_header(&self) -> impl IntoElement {
+        let cw = self.center_w();
+        let show_album = cw >= 620.0;
+        let album_w = if cw >= 820.0 {
+            self.s(200.0)
+        } else {
+            self.s(130.0)
+        };
         div()
             .flex()
             .items_center()
@@ -2787,10 +2877,19 @@ impl YmApp {
             .text_xs()
             .font_weight(FontWeight::MEDIUM)
             .text_color(theme::text_muted())
-            .child(div().w(self.spx(28.)).child("#"))
-            .child(div().flex_1().child("Название"))
-            .child(div().w(self.spx(210.)).child("Альбом"))
-            .child(div().w(self.spx(90.)).flex().justify_end().child("Время"))
+            .child(div().w(self.spx(28.)).flex_shrink_0().child("#"))
+            .child(div().flex_1().min_w_0().truncate().child("Название"))
+            .when(show_album, |d| {
+                d.child(div().w(px(album_w)).flex_shrink_0().truncate().child("Альбом"))
+            })
+            .child(
+                div()
+                    .w(self.spx(96.))
+                    .flex_shrink_0()
+                    .flex()
+                    .justify_end()
+                    .child("Время"),
+            )
     }
 
     fn render_track_row(
@@ -2801,6 +2900,13 @@ impl YmApp {
         removable_playlist_kind: Option<u64>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let cw = self.center_w();
+        let show_album = cw >= 620.0;
+        let album_w = if cw >= 820.0 {
+            self.s(200.0)
+        } else {
+            self.s(130.0)
+        };
         let is_cur = self
             .ui
             .current_track
@@ -2808,27 +2914,45 @@ impl YmApp {
             .map(|t| t.id == track.id)
             .unwrap_or(false);
         let liked = self.ui.liked_ids.contains(&track.id);
-        let offline = self.ui.offline_ids.contains(&track.id);
-        let menu_open = self.expanded_track_menu.as_deref() == Some(track.id.as_str());
-        let tid_menu = track.id.clone();
+        let menu_open = self
+            .context_menu
+            .as_ref()
+            .map(|m| m.track.id == track.id && m.index == idx)
+            .unwrap_or(false);
 
-        let main_row = div()
+        div()
             .id(SharedString::from(format!("tr_{}_{}", track.id, idx)))
+            .w_full()
+            .min_w_0()
             .flex()
             .items_center()
             .gap_3()
             .px_4()
             .py_2()
             .rounded(px(6.))
-            .when(is_cur, |d| d.bg(theme::bg_row_active()))
+            .when(is_cur || menu_open, |d| d.bg(theme::bg_row_active()))
             .hover(|s| s.bg(theme::bg_row_hover()))
             .cursor_pointer()
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.open_track_menu_from_source(
+                        source,
+                        idx,
+                        removable_playlist_kind,
+                        ev.position,
+                        cx,
+                    );
+                }),
+            )
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.play_source(source, idx, false, cx);
             }))
             .child(
                 div()
                     .w(self.spx(28.))
+                    .flex_shrink_0()
                     .flex()
                     .items_center()
                     .child(if is_cur && self.ui.is_playing {
@@ -2836,6 +2960,7 @@ impl YmApp {
                     } else {
                         div()
                             .text_sm()
+                            .whitespace_nowrap()
                             .text_color(if is_cur {
                                 theme::accent_gold()
                             } else {
@@ -2848,11 +2973,13 @@ impl YmApp {
             .child(
                 div()
                     .flex_1()
+                    .min_w_0()
                     .overflow_hidden()
                     .flex()
                     .flex_col()
                     .child(
                         div()
+                            .truncate()
                             .text_sm()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(if is_cur {
@@ -2860,26 +2987,31 @@ impl YmApp {
                             } else {
                                 theme::white()
                             })
-                            .child(truncate(&track.display_title(), 46)),
+                            .child(track.display_title()),
                     )
                     .child(
                         div()
+                            .truncate()
                             .text_xs()
                             .text_color(theme::text_secondary())
-                            .child(truncate(&track.artist_names(), 48)),
+                            .child(track.artist_names()),
                     ),
             )
-            .child(
-                div()
-                    .w(self.spx(210.))
-                    .overflow_hidden()
-                    .text_xs()
-                    .text_color(theme::text_secondary())
-                    .child(truncate(&track.album_title(), 28)),
-            )
+            .when(show_album, |d| {
+                d.child(
+                    div()
+                        .w(px(album_w))
+                        .flex_shrink_0()
+                        .truncate()
+                        .text_xs()
+                        .text_color(theme::text_secondary())
+                        .child(track.album_title()),
+                )
+            })
             .child(
                 div()
                     .w(self.spx(96.))
+                    .flex_shrink_0()
                     .flex()
                     .items_center()
                     .justify_end()
@@ -2921,15 +3053,19 @@ impl YmApp {
                             .p_1()
                             .rounded_full()
                             .hover(|s| s.bg(theme::bg_chip()))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                if this.expanded_track_menu.as_deref() == Some(tid_menu.as_str()) {
-                                    this.expanded_track_menu = None;
-                                } else {
-                                    this.expanded_track_menu = Some(tid_menu.clone());
-                                }
-                                cx.notify();
-                            }))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    this.open_track_menu_from_source(
+                                        source,
+                                        idx,
+                                        removable_playlist_kind,
+                                        ev.position,
+                                        cx,
+                                    );
+                                }),
+                            )
                             .child(icon(
                                 Icon::More,
                                 self.s(15.0),
@@ -2940,108 +3076,7 @@ impl YmApp {
                                 },
                             )),
                     ),
-            );
-
-        if !menu_open {
-            return div().child(main_row);
-        }
-
-        let tr1 = track.clone();
-        let tr2 = track.clone();
-        let tr3 = track.clone();
-        let tr4 = track.clone();
-        let tr5 = track.clone();
-        let tr6 = track.clone();
-        let first_artist_id = track
-            .artists
-            .first()
-            .map(|a| a.id.clone())
-            .filter(|s| !s.is_empty());
-
-        let mut bar = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap_2()
-            .px_4()
-            .py_2()
-            .mx_2()
-            .mb_1()
-            .rounded(px(8.))
-            .bg(theme::bg_card_hover())
-            .child(self.action_chip("act_next", "Играть следующим", cx.listener(move |this, _, _, cx| {
-                this.expanded_track_menu = None;
-                this.core.enqueue_next(tr1.clone());
-                cx.notify();
-            })))
-            .child(self.action_chip("act_wave", "Волна по треку", cx.listener(move |this, _, _, cx| {
-                this.start_wave(
-                    vec![format!("track:{}", tr2.id)],
-                    format!("Похоже на {}", tr2.title),
-                    cx,
-                );
-            })))
-            .child(self.action_chip("act_pl", "В плейлист", cx.listener(move |this, _, _, cx| {
-                this.expanded_track_menu = None;
-                this.playlist_picker_track = Some(tr3.clone());
-                cx.notify();
-            })))
-            .child(self.action_chip(
-                "act_off",
-                if offline { "Скачано ✓" } else { "Скачать офлайн" },
-                cx.listener(move |this, _, _, cx| {
-                    this.expanded_track_menu = None;
-                    this.show_toast(format!("Скачиваю «{}»...", tr4.title));
-                    let c = this.core.clone();
-                    let t = tr4.clone();
-                    this.rt.spawn(async move { c.download_offline_track(t).await });
-                    cx.notify();
-                }),
-            ))
-            .child(self.action_chip("act_link", "Скопировать ссылку", cx.listener(move |this, _, _, cx| {
-                this.expanded_track_menu = None;
-                cx.write_to_clipboard(gpui::ClipboardItem::new_string(tr5.track_url()));
-                this.show_toast("Ссылка скопирована");
-                cx.notify();
-            })));
-
-        if let Some(aid) = first_artist_id {
-            bar = bar.child(self.action_chip(
-                "act_art",
-                "К артисту",
-                cx.listener(move |this, _, _, cx| {
-                    this.navigate(Page::Artist(aid.clone()), cx);
-                }),
-            ));
-        }
-
-        if let Some(kind) = removable_playlist_kind {
-            bar = bar.child(self.action_chip(
-                "act_rem",
-                "Удалить из плейлиста",
-                cx.listener(move |this, _, _, cx| {
-                    this.expanded_track_menu = None;
-                    let c = this.core.clone();
-                    this.rt
-                        .spawn(async move { c.remove_track_from_playlist(kind, idx).await });
-                    cx.notify();
-                }),
-            ));
-        } else {
-            bar = bar.child(self.action_chip(
-                "act_dis",
-                "Не нравится",
-                cx.listener(move |this, _, _, cx| {
-                    this.expanded_track_menu = None;
-                    let c = this.core.clone();
-                    let t = tr6.clone();
-                    this.rt.spawn(async move { c.dislike_track(t).await });
-                    cx.notify();
-                }),
-            ));
-        }
-
-        div().flex().flex_col().child(main_row).child(bar)
+            )
     }
 
     fn action_chip(
@@ -5069,7 +5104,8 @@ impl YmApp {
                 if let Some(ref cur) = self.ui.current_track {
                     let liked = self.ui.liked_ids.contains(&cur.id);
                     let tr_like = cur.clone();
-                    let np_cover = (self.right_panel_width - 34.0).clamp(180.0, 480.0);
+                    let (_, _, eff_rp_w) = self.effective_pane_widths();
+                    let np_cover = ((eff_rp_w / self.ui_scale) - 34.0).clamp(140.0, 480.0);
                     col = col
                         .child(
                             div()
@@ -5274,6 +5310,22 @@ impl YmApp {
                             .when(cur, |d| d.bg(theme::bg_row_active()))
                             .hover(|s| s.bg(theme::bg_row_hover()))
                             .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    if let Some(t) = this.ui.queue.get(i).cloned() {
+                                        this.context_menu = Some(TrackContextMenu {
+                                            track: t,
+                                            index: i,
+                                            removable_playlist_kind: None,
+                                            x: f32::from(ev.position.x),
+                                            y: f32::from(ev.position.y),
+                                        });
+                                        cx.notify();
+                                    }
+                                }),
+                            )
                             .on_click(cx.listener(move |this, _, _, _| {
                                 let c = this.core.clone();
                                 this.rt.spawn(async move { c.jump_to_queue_index(i).await });
@@ -5603,7 +5655,7 @@ impl YmApp {
         };
 
         let slide = theme::ease_out_cubic(self.right_width_anim);
-        let width = (self.s(self.right_panel_width) * slide).max(0.0);
+        let (_, _, width) = self.effective_pane_widths();
 
         let body: gpui::AnyElement = if self.right_tab == RightTab::Lyrics {
             self.render_lyrics_scroll(
@@ -5799,9 +5851,10 @@ impl YmApp {
 
                 let word_gap = if centered { 9.0 } else if large { 7.0 } else { 4.5 };
                 let mut words_row = div()
+                    .w_full()
                     .flex()
                     .flex_wrap()
-                    .items_end()
+                    .items_baseline()
                     .gap_x(px(word_gap))
                     .gap_y(px(2.0))
                     .when(centered, |d| d.justify_center());
@@ -5812,28 +5865,24 @@ impl YmApp {
                     let w_end = (accum + *wt) / total_w;
                     accum += *wt;
 
-                    let (w_color, lift_px) = if line_progress >= w_end {
-                        // Already sung: crisp pure white
-                        (theme::white(), 0.0)
+                    // Pure smooth color/glow sweep — ZERO layout/padding mutation so the box never jitters!
+                    let w_color = if line_progress >= w_end {
+                        theme::white()
                     } else if line_progress >= w_start {
-                        // Currently singing word: glowing gold sweep + gentle micro-lift!
                         let wt_local =
                             ((line_progress - w_start) / (w_end - w_start).max(0.001)).clamp(0.0, 1.0);
                         let glow = (wt_local * std::f32::consts::PI).sin();
-                        let col = theme::lerp_hsla(
-                            theme::with_alpha(theme::white(), 0.65),
+                        theme::lerp_hsla(
+                            theme::with_alpha(theme::white(), 0.72),
                             theme::accent_gold(),
-                            (0.45 + 0.55 * glow).clamp(0.0, 1.0),
-                        );
-                        (col, glow * if large { 2.4 } else { 1.4 })
+                            (0.55 + 0.45 * glow).clamp(0.0, 1.0),
+                        )
                     } else {
-                        // Upcoming word in active line: translucent waiting white
-                        (theme::with_alpha(theme::white(), 0.42), 0.0)
+                        theme::with_alpha(theme::white(), 0.40)
                     };
 
                     words_row = words_row.child(
                         div()
-                            .pb(px(lift_px))
                             .text_size(px(base_sz))
                             .font_weight(FontWeight::EXTRA_BOLD)
                             .text_color(w_color)
@@ -5967,6 +6016,8 @@ impl YmApp {
     ) -> impl IntoElement {
         let cur = self.ui.current_track.as_ref();
         let eid = |name: &str| SharedString::from(format!("{id_prefix}_{name}"));
+        let compact = self.viewport_w < 960.0;
+        let left_w = (self.viewport_w * 0.25).clamp(160.0, self.s(300.0));
 
         let left = if let Some(tr) = cur {
             let liked = self.ui.liked_ids.contains(&tr.id);
@@ -5975,13 +6026,16 @@ impl YmApp {
             let first_art = tr.artists.first().map(|a| a.id.clone()).filter(|s| !s.is_empty());
 
             div()
-                .w(px(300.))
+                .w(px(left_w))
+                .flex_shrink_0()
+                .min_w_0()
                 .flex()
                 .items_center()
-                .gap_3()
+                .gap_2p5()
                 .child(
                     div()
                         .id(eid("pb_cover_fs"))
+                        .flex_shrink_0()
                         .cursor_pointer()
                         .hover(|s| s.opacity(0.88))
                         .active(|s| s.opacity(0.75))
@@ -5992,24 +6046,31 @@ impl YmApp {
                             }
                             cx.notify();
                         }))
-                        .child(self.cover_img(tr.cover_url(600), 54.0, 6.0)),
+                        .child(self.cover_img(
+                            tr.cover_url(600),
+                            if compact { 44.0 } else { 54.0 },
+                            6.0,
+                        )),
                 )
                 .child(
                     div()
                         .flex_1()
+                        .min_w_0()
                         .overflow_hidden()
                         .flex()
                         .flex_col()
                         .child(
                             div()
+                                .truncate()
                                 .text_sm()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(theme::white())
-                                .child(truncate(&tr.display_title(), 24)),
+                                .child(tr.display_title()),
                         )
                         .child(
                             div()
                                 .id(eid("pb_artist"))
+                                .truncate()
                                 .text_xs()
                                 .text_color(theme::text_secondary())
                                 .when_some(first_art, |d, aid| {
@@ -6019,12 +6080,13 @@ impl YmApp {
                                             this.navigate(Page::Artist(aid.clone()), cx);
                                         }))
                                 })
-                                .child(truncate(&tr.artist_names(), 26)),
+                                .child(tr.artist_names()),
                         ),
                 )
                 .child(
                     div()
                         .id(eid("pb_like"))
+                        .flex_shrink_0()
                         .p_1p5()
                         .rounded_full()
                         .hover(|s| s.bg(theme::bg_row_hover()))
@@ -6049,34 +6111,42 @@ impl YmApp {
                             },
                         )),
                 )
-                .child(
-                    div()
-                        .id(eid("pb_dislike"))
-                        .p_1p5()
-                        .rounded_full()
-                        .hover(|s| s.bg(theme::bg_row_hover()))
-                        .active(|s| s.opacity(0.7))
-                        .cursor_pointer()
-                        .on_click(cx.listener(move |this, _, _, _| {
-                            let c = this.core.clone();
-                            let t = tr_dis.clone();
-                            this.rt.spawn(async move { c.dislike_track(t).await });
-                        }))
-                        .child(icon(Icon::Dislike, 15.0, theme::text_muted())),
-                )
+                .when(!compact, |d| {
+                    d.child(
+                        div()
+                            .id(eid("pb_dislike"))
+                            .flex_shrink_0()
+                            .p_1p5()
+                            .rounded_full()
+                            .hover(|s| s.bg(theme::bg_row_hover()))
+                            .active(|s| s.opacity(0.7))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, _| {
+                                let c = this.core.clone();
+                                let t = tr_dis.clone();
+                                this.rt.spawn(async move { c.dislike_track(t).await });
+                            }))
+                            .child(icon(Icon::Dislike, 15.0, theme::text_muted())),
+                    )
+                })
         } else {
             div()
-                .w(px(300.))
+                .w(px(left_w))
+                .flex_shrink_0()
+                .min_w_0()
                 .flex()
                 .items_center()
-                .gap_3()
-                .child(self.cover_img(None, 54.0, 6.0))
+                .gap_2p5()
+                .child(self.cover_img(None, if compact { 44.0 } else { 54.0 }, 6.0))
                 .child(
                     div()
+                        .flex_1()
+                        .min_w_0()
                         .flex()
                         .flex_col()
                         .child(
                             div()
+                                .truncate()
                                 .text_sm()
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(theme::text_secondary())
@@ -6084,6 +6154,7 @@ impl YmApp {
                         )
                         .child(
                             div()
+                                .truncate()
                                 .text_xs()
                                 .text_color(theme::text_muted())
                                 .child("Нажми Play для Моей волны"),
@@ -6226,7 +6297,9 @@ impl YmApp {
                     .gap_2p5()
                     .child(
                         div()
-                            .w(px(34.))
+                            .w(self.spx(38.))
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
                             .text_xs()
                             .text_color(theme::text_muted())
                             .child(format_mmss(self.live_pos_secs)),
@@ -6250,7 +6323,9 @@ impl YmApp {
                     ))
                     .child(
                         div()
-                            .w(px(34.))
+                            .w(self.spx(38.))
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
                             .text_xs()
                             .text_color(theme::text_muted())
                             .child(format_mmss(self.ui.duration_secs)),
@@ -6290,19 +6365,19 @@ impl YmApp {
         };
 
         let right = div()
-            .w(px(310.))
+            .flex_shrink_0()
             .flex()
             .items_center()
             .justify_end()
-            .gap_2()
-            .when(self.ui.is_playing, |d| {
+            .gap(px(if compact { 4.0 } else { 8.0 }))
+            .when(self.ui.is_playing && !compact, |d| {
                 d.child(
                     div()
                         .pr_0p5()
                         .child(eq_bars(self.anim_clock, true, theme::accent_gold(), 13.0)),
                 )
             })
-            .when(!self.ui.quality_badge.is_empty(), |d| {
+            .when(!self.ui.quality_badge.is_empty() && !compact, |d| {
                 d.child(
                     div()
                         .px_2()
@@ -6421,20 +6496,26 @@ impl YmApp {
                 16.0,
                 theme::white(),
                 rgba(0xffffff28).into(),
-                Some(88.0),
+                Some(if compact { self.s(64.0) } else { self.s(88.0) }),
                 cx.listener(|this, &ratio: &f32, _, cx| {
                     this.core.set_volume(ratio);
                     this.ui.volume = ratio;
                     cx.notify();
                 }),
             ))
-            .child(
-                div()
-                    .w(px(30.))
-                    .text_xs()
-                    .text_color(theme::text_muted())
-                    .child(format!("{vol_pct}%")),
-            );
+            .when(!compact, |d| {
+                d.child(
+                    div()
+                        .w(self.spx(40.))
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
+                        .flex()
+                        .justify_end()
+                        .text_xs()
+                        .text_color(theme::text_muted())
+                        .child(format!("{vol_pct}%")),
+                )
+            });
 
         div()
             .h(self.spx(76.))
@@ -6986,6 +7067,229 @@ impl YmApp {
             )
     }
 
+    fn render_context_menu(
+        &self,
+        menu: &TrackContextMenu,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let track = &menu.track;
+        let idx = menu.index;
+        let removable_playlist_kind = menu.removable_playlist_kind;
+        let offline = self.ui.offline_ids.contains(&track.id);
+        let first_artist_id = track
+            .artists
+            .first()
+            .map(|a| a.id.clone())
+            .filter(|s| !s.is_empty());
+
+        let menu_w = self.s(236.0);
+        let est_h = self.s(if first_artist_id.is_some() { 292.0 } else { 256.0 });
+        let left_x = menu
+            .x
+            .min((self.viewport_w - menu_w - 12.0).max(8.0))
+            .max(8.0);
+        let top_y = menu
+            .y
+            .min((self.viewport_h - est_h - 12.0).max(8.0))
+            .max(8.0);
+
+        let item_row = |id: &'static str,
+                        ic: Icon,
+                        label: &'static str,
+                        danger: bool,
+                        on_click: Box<dyn Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static>| {
+            let fg = if danger {
+                theme::danger_red()
+            } else {
+                theme::white()
+            };
+            let ic_col = if danger {
+                theme::danger_red()
+            } else {
+                theme::text_secondary()
+            };
+            div()
+                .id(id)
+                .flex()
+                .items_center()
+                .gap_3()
+                .px_3()
+                .py_2()
+                .rounded(px(6.))
+                .cursor_pointer()
+                .hover(|s| s.bg(rgba(0xffffff16)))
+                .active(|s| s.opacity(0.75))
+                .on_click(move |ev, win, app| on_click(ev, win, app))
+                .child(icon(ic, self.s(15.0), ic_col))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_sm()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(fg)
+                        .child(label),
+                )
+        };
+
+        let tr1 = track.clone();
+        let tr2 = track.clone();
+        let tr3 = track.clone();
+        let tr4 = track.clone();
+        let tr5 = track.clone();
+        let tr6 = track.clone();
+
+        let mut card = div()
+            .id("ctx_menu_card")
+            .absolute()
+            .left(px(left_x))
+            .top(px(top_y))
+            .w(px(menu_w))
+            .p_1p5()
+            .rounded(px(10.))
+            .bg(rgb(0x282828))
+            .border_1()
+            .border_color(rgba(0xffffff1c))
+            .shadow(soft_card_shadow())
+            .flex()
+            .flex_col()
+            .gap_0p5()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .on_mouse_down(MouseButton::Right, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .child(item_row(
+                "ctx_next",
+                Icon::Queue,
+                "Играть следующим",
+                false,
+                Box::new(cx.listener(move |this, _, _, cx| {
+                    this.context_menu = None;
+                    this.core.enqueue_next(tr1.clone());
+                    this.show_toast("Добавлено следующим в очередь");
+                    cx.notify();
+                })),
+            ))
+            .child(item_row(
+                "ctx_wave",
+                Icon::Wave,
+                "Волна по треку",
+                false,
+                Box::new(cx.listener(move |this, _, _, cx| {
+                    this.start_wave(
+                        vec![format!("track:{}", tr2.id)],
+                        format!("Похоже на {}", tr2.title),
+                        cx,
+                    );
+                })),
+            ))
+            .child(item_row(
+                "ctx_pl",
+                Icon::Plus,
+                "Добавить в плейлист…",
+                false,
+                Box::new(cx.listener(move |this, _, _, cx| {
+                    this.context_menu = None;
+                    this.playlist_picker_track = Some(tr3.clone());
+                    cx.notify();
+                })),
+            ))
+            .child(item_row(
+                "ctx_off",
+                Icon::Offline,
+                if offline { "Скачано ✓" } else { "Скачать офлайн" },
+                false,
+                Box::new(cx.listener(move |this, _, _, cx| {
+                    this.context_menu = None;
+                    this.show_toast(format!("Скачиваю «{}»...", tr4.title));
+                    let c = this.core.clone();
+                    let t = tr4.clone();
+                    this.rt.spawn(async move { c.download_offline_track(t).await });
+                    cx.notify();
+                })),
+            ))
+            .child(item_row(
+                "ctx_link",
+                Icon::Link,
+                "Скопировать ссылку",
+                false,
+                Box::new(cx.listener(move |this, _, _, cx| {
+                    this.context_menu = None;
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(tr5.track_url()));
+                    this.show_toast("Ссылка скопирована");
+                    cx.notify();
+                })),
+            ));
+
+        if let Some(aid) = first_artist_id {
+            card = card.child(item_row(
+                "ctx_art",
+                Icon::Artist,
+                "Перейти к артисту",
+                false,
+                Box::new(cx.listener(move |this, _, _, cx| {
+                    this.context_menu = None;
+                    this.navigate(Page::Artist(aid.clone()), cx);
+                })),
+            ));
+        }
+
+        card = card.child(div().my_1().h(px(1.)).bg(theme::hairline()));
+
+        if let Some(kind) = removable_playlist_kind {
+            card = card.child(item_row(
+                "ctx_rem",
+                Icon::Close,
+                "Удалить из плейлиста",
+                true,
+                Box::new(cx.listener(move |this, _, _, cx| {
+                    this.context_menu = None;
+                    let c = this.core.clone();
+                    this.rt
+                        .spawn(async move { c.remove_track_from_playlist(kind, idx).await });
+                    cx.notify();
+                })),
+            ));
+        } else {
+            card = card.child(item_row(
+                "ctx_dis",
+                Icon::Dislike,
+                "Не нравится",
+                true,
+                Box::new(cx.listener(move |this, _, _, cx| {
+                    this.context_menu = None;
+                    let c = this.core.clone();
+                    let t = tr6.clone();
+                    this.rt.spawn(async move { c.dislike_track(t).await });
+                    cx.notify();
+                })),
+            ));
+        }
+
+        div()
+            .id("ctx_menu_backdrop")
+            .absolute()
+            .inset_0()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.context_menu = None;
+                    cx.notify();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, _, _, cx| {
+                    this.context_menu = None;
+                    cx.notify();
+                }),
+            )
+            .child(card)
+    }
+
     fn render_playlist_picker(&self, track: &Track, cx: &mut Context<Self>) -> impl IntoElement {
         let my_uid = self.ui.account.as_ref().map(|a| a.account.uid).unwrap_or(0);
         let mut list = div()
@@ -7102,7 +7406,10 @@ impl YmApp {
 
 impl Render for YmApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // Apply global UI scale cleanly via GPUI rem_size (scales all text, spacing & rem tokens!)
+        // Track live viewport size for responsive breakpoints & apply global UI scale
+        let vp = window.viewport_size();
+        self.viewport_w = f32::from(vp.width).max(320.0);
+        self.viewport_h = f32::from(vp.height).max(320.0);
         window.set_rem_size(px(16.0 * self.ui_scale));
 
         let dragging_edge = self.dragging_resize.map(|d| d.edge);
@@ -7194,7 +7501,7 @@ impl Render for YmApp {
 
             let center_island = div()
                 .flex_1()
-                .min_w(px(320.))
+                .min_w_0()
                 .h_full()
                 .rounded(px(10.))
                 .overflow_hidden()
@@ -7338,6 +7645,9 @@ impl Render for YmApp {
                         .shadow(soft_card_shadow())
                         .child(msg),
                 )
+            })
+            .when_some(self.context_menu.clone(), |d, menu| {
+                d.child(self.render_context_menu(&menu, cx))
             })
             .when_some(self.playlist_picker_track.clone(), |d, tr| {
                 d.child(self.render_playlist_picker(&tr, cx))
