@@ -1958,12 +1958,12 @@ impl PlayerCore {
         if tracks.is_empty() {
             return;
         }
-        let (style, secs, beatmatch) = {
+        let (style, set_mode, secs, beatmatch) = {
             let st = self.state.read();
-            (st.dj_style, st.dj_transition_secs, st.dj_beatmatch)
+            (st.dj_style, st.dj_set_mode, st.dj_transition_secs, st.dj_beatmatch)
         };
-        // Always launch DJ-микс in Party (mid-track club transitions) mode!
-        self.set_dj_config(true, style, DjSetMode::Party, secs, beatmatch)
+        // Preserve the user's saved DJ set_mode, style, duration, and beatmatch settings!
+        self.set_dj_config(true, style, set_mode, secs, beatmatch)
             .await;
         self.play_queue(tracks, start_index, false).await;
         let me = self.clone();

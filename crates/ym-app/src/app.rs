@@ -245,6 +245,74 @@ enum ActiveField {
     ModalInput,
 }
 
+/// Inertial 120 FPS smooth vertical scroll wrapper around GPUI's `ScrollHandle`.
+/// Intercepts mouse-wheel / trackpad `ScrollEvent` ticks and exponentially damps `offset().y`
+/// toward a strictly clamped target, settling cleanly to 0% CPU once velocity < 0.35px.
+struct SmoothScroll {
+    handle: ScrollHandle,
+    target_y: f32,
+    active_y: bool,
+}
+
+impl SmoothScroll {
+    fn new() -> Self {
+        Self {
+            handle: ScrollHandle::new(),
+            target_y: 0.0,
+            active_y: false,
+        }
+    }
+
+    fn on_wheel(&mut self, ev: &gpui::ScrollEvent) -> bool {
+        let dy = match ev.delta {
+            gpui::ScrollDelta::Lines(d) => d.y * 68.0,
+            gpui::ScrollDelta::Pixels(p) => f32::from(p.y) * 1.15,
+        };
+        if dy.abs() < 0.05 {
+            return false;
+        }
+        let max_y = f32::from(self.handle.max_offset().y).max(0.0);
+        let cur_y = f32::from(self.handle.offset().y);
+        if !self.active_y {
+            self.target_y = cur_y;
+        }
+        self.target_y = (self.target_y + dy).clamp(-max_y, 0.0);
+        self.active_y = (self.target_y - cur_y).abs() > 0.35;
+        true
+    }
+
+    fn tick(&mut self, dt: f32) -> bool {
+        if !self.active_y {
+            return false;
+        }
+        let cur = self.handle.offset();
+        let cur_y = f32::from(cur.y);
+        let max_y = f32::from(self.handle.max_offset().y).max(0.0);
+        self.target_y = self.target_y.clamp(-max_y, 0.0);
+        let next_y = theme::damp(cur_y, self.target_y, 13.5, dt);
+        if (next_y - self.target_y).abs() <= 0.35 {
+            self.handle.set_offset(point(cur.x, px(self.target_y)));
+            self.active_y = false;
+            return true;
+        }
+        self.handle.set_offset(point(cur.x, px(next_y)));
+        true
+    }
+
+    fn reset(&mut self) {
+        self.target_y = 0.0;
+        self.active_y = false;
+        self.handle.set_offset(point(px(0.), px(0.)));
+    }
+}
+
+impl std::ops::Deref for SmoothScroll {
+    type Target = ScrollHandle;
+    fn deref(&self) -> &Self::Target {
+        &self.handle
+    }
+}
+
 pub struct YmApp {
     core: Arc<PlayerCore>,
     rt: Arc<tokio::runtime::Runtime>,
@@ -317,23 +385,31 @@ pub struct YmApp {
     viewport_h: f32,
     dragging_resize: Option<ResizeDrag>,
 
-    // 60 FPS Animation & Karaoke Engine
+    // Native Monitor-Refresh-Rate VSync Animation & Karaoke Engine (ZERO FPS cap!)
+    last_frame_at: Instant,
     anim_clock: f32,
     live_pos_secs: f64,
     cur_header_tint: Hsla,
     cur_fs_ambient: Hsla,
     page_anim: f32,
     right_width_anim: f32,
+    right_tab_anim: f32,
     fs_anim: f32,
     cover_play_scale: f32,
     track_swap_anim: f32,
     dj_mix_visual_prog: f32,
+    vol_visual: f32,
+    overlay_anim: f32,
+    had_overlay: bool,
     karaoke_focus: bool,
     karaoke_anim: f32,
-    lyrics_scroll: ScrollHandle,
-    fs_lyrics_scroll: ScrollHandle,
-    center_scroll: ScrollHandle,
-    right_scroll: ScrollHandle,
+    lyrics_scroll: SmoothScroll,
+    fs_lyrics_scroll: SmoothScroll,
+    center_scroll: SmoothScroll,
+    right_scroll: SmoothScroll,
+    sidebar_scroll: SmoothScroll,
+    folder_scroll: SmoothScroll,
+    modal_scroll: SmoothScroll,
     lyrics_user_cooldown: f32,
     toast_text: Option<String>,
     toast_ttl_secs: f32,
@@ -363,6 +439,7 @@ impl YmApp {
     ) -> Self {
         let mut ui = core.state.read().clone();
         theme::apply_theme(&ui.settings.theme_accent, &ui.settings.theme_bg);
+        let init_vol = if ui.muted { 0.0 } else { ui.volume };
         if ui.account.is_none() {
             if let Some(saved) = load_saved_auth() {
                 ui.account = Some(AccountStatus {
@@ -446,22 +523,30 @@ impl YmApp {
             viewport_w: 1280.0,
             viewport_h: 900.0,
             dragging_resize: None,
+            last_frame_at: Instant::now(),
             anim_clock: 0.0,
             live_pos_secs: restored_pos,
             cur_header_tint: rgb(0x2a2314).into(),
             cur_fs_ambient: rgb(0x2d2418).into(),
             page_anim: 1.0,
             right_width_anim: 1.0,
+            right_tab_anim: 1.0,
             fs_anim: 0.0,
             cover_play_scale: 0.0,
             track_swap_anim: 1.0,
             dj_mix_visual_prog: 0.0,
+            vol_visual: init_vol,
+            overlay_anim: 0.0,
+            had_overlay: false,
             karaoke_focus: false,
             karaoke_anim: 0.0,
-            lyrics_scroll: ScrollHandle::new(),
-            fs_lyrics_scroll: ScrollHandle::new(),
-            center_scroll: ScrollHandle::new(),
-            right_scroll: ScrollHandle::new(),
+            lyrics_scroll: SmoothScroll::new(),
+            fs_lyrics_scroll: SmoothScroll::new(),
+            center_scroll: SmoothScroll::new(),
+            right_scroll: SmoothScroll::new(),
+            sidebar_scroll: SmoothScroll::new(),
+            folder_scroll: SmoothScroll::new(),
+            modal_scroll: SmoothScroll::new(),
             lyrics_user_cooldown: 0.0,
             toast_text: None,
             toast_ttl_secs: 0.0,
@@ -496,27 +581,24 @@ impl YmApp {
             });
         }
 
-        // Adaptive 60 FPS Animation + Core Sync Loop:
-        // Runs at smooth ~60 FPS (16ms) during playback, karaoke, or UI transitions,
-        // and automatically drops to 160ms (~0% CPU) when paused & settled!
+        // Lightweight background Core Sync Loop (80ms) — strictly for notifications & audio telemetry.
+        // All animations & smooth scrolling run at NATIVE MONITOR VSYNC HZ via `window.request_animation_frame()`!
         cx.spawn(async move |this, cx| {
             let mut last_tick = Instant::now();
             let mut last_playing = false;
             let mut last_track_id: Option<String> = None;
             let mut last_vol_pct = 0u32;
             let mut last_queue_len = 0usize;
-            let mut fast_mode = true;
             #[cfg(all(target_os = "linux", target_env = "gnu"))]
             let mut trim_accum = 0.0f32;
 
             loop {
-                let wait_ms = if fast_mode { 16 } else { 90 };
                 cx.background_executor()
-                    .timer(Duration::from_millis(wait_ms))
+                    .timer(Duration::from_millis(80))
                     .await;
 
                 let now = Instant::now();
-                let dt = (now - last_tick).as_secs_f32().clamp(0.004, 0.08);
+                let dt = (now - last_tick).as_secs_f32().clamp(0.01, 0.25);
                 last_tick = now;
 
                 let mut notifs = Vec::new();
@@ -647,156 +729,8 @@ impl YmApp {
                     if track_changed {
                         this.track_swap_anim = 0.0;
                         this.lyrics_user_cooldown = 0.0;
-                        this.lyrics_scroll.set_offset(point(px(0.), px(0.)));
-                        this.fs_lyrics_scroll.set_offset(point(px(0.), px(0.)));
-                    }
-
-                    // 2. Sub-10ms live audio clock for buttery 60 FPS seekbar & Karaoke sweep
-                    let live_pos = if this.ui.is_playing && !this.ui.is_buffering {
-                        let p = this.core.live_position_secs();
-                        if p > 0.0 || this.ui.position_secs < 0.5 {
-                            p
-                        } else {
-                            this.ui.position_secs
-                        }
-                    } else {
-                        this.ui.position_secs
-                    };
-                    if (live_pos - this.live_pos_secs).abs() > 0.002 {
-                        this.live_pos_secs = live_pos;
-                        dirty = true;
-                    }
-
-                    // 3. Advance continuous animation clock & all spring/damped UI transitions
-                    let mut animating = this.ui.is_playing || this.ui.is_buffering;
-                    if animating {
-                        this.anim_clock = (this.anim_clock + dt) % 628.3185;
-                        dirty = true;
-                    }
-
-                    // Page transition fade + gentle slide-up
-                    if this.page_anim < 0.999 {
-                        this.page_anim = (this.page_anim + dt * 4.8).min(1.0);
-                        animating = true;
-                        dirty = true;
-                    }
-
-                    // Smooth bottom-bar track swap fade (0 -> 1 over ~260ms, pure opacity, zero layout shift)
-                    if this.track_swap_anim < 0.999 {
-                        this.track_swap_anim = (this.track_swap_anim + dt * 3.8).min(1.0);
-                        animating = true;
-                        dirty = true;
-                    }
-
-                    // Clamped, buttery 60 FPS DJ transition progress interpolation
-                    if this.ui.dj_mixing {
-                        let target_p = this.ui.dj_mix_progress.clamp(0.0, 1.0);
-                        if this.dj_mix_visual_prog > target_p + 0.20 {
-                            this.dj_mix_visual_prog = target_p;
-                        } else {
-                            this.dj_mix_visual_prog =
-                                theme::damp(this.dj_mix_visual_prog, target_p, 8.5, dt)
-                                    .clamp(0.0, 1.0);
-                        }
-                        animating = true;
-                        dirty = true;
-                    } else if this.dj_mix_visual_prog > 0.001 {
-                        this.dj_mix_visual_prog = 0.0;
-                        dirty = true;
-                    }
-
-                    // Right island smooth width & opacity slide
-                    let target_right = if this.right_open { 1.0 } else { 0.0 };
-                    if (this.right_width_anim - target_right).abs() > 0.004 {
-                        this.right_width_anim =
-                            theme::damp(this.right_width_anim, target_right, 13.0, dt);
-                        if (this.right_width_anim - target_right).abs() <= 0.004 {
-                            this.right_width_anim = target_right;
-                        }
-                        animating = true;
-                        dirty = true;
-                    }
-
-                    // Fullscreen smooth zoom-fade entrance & exit
-                    let target_fs = if this.fullscreen { 1.0 } else { 0.0 };
-                    if (this.fs_anim - target_fs).abs() > 0.004 {
-                        this.fs_anim = theme::damp(this.fs_anim, target_fs, 12.5, dt);
-                        if (this.fs_anim - target_fs).abs() <= 0.004 {
-                            this.fs_anim = target_fs;
-                        }
-                        animating = true;
-                        dirty = true;
-                    }
-
-                    // Fullscreen Split vs Pure Karaoke focus morph
-                    let target_kf = if this.karaoke_focus { 1.0 } else { 0.0 };
-                    if (this.karaoke_anim - target_kf).abs() > 0.004 {
-                        this.karaoke_anim = theme::damp(this.karaoke_anim, target_kf, 11.0, dt);
-                        if (this.karaoke_anim - target_kf).abs() <= 0.004 {
-                            this.karaoke_anim = target_kf;
-                        }
-                        animating = true;
-                        dirty = true;
-                    }
-
-                    // Apple Music-style cover scale (grows on Play, settles on Pause)
-                    let target_scale = if this.ui.is_playing { 1.0 } else { 0.0 };
-                    if (this.cover_play_scale - target_scale).abs() > 0.004 {
-                        this.cover_play_scale =
-                            theme::damp(this.cover_play_scale, target_scale, 9.5, dt);
-                        if (this.cover_play_scale - target_scale).abs() <= 0.004 {
-                            this.cover_play_scale = target_scale;
-                        }
-                        animating = true;
-                        dirty = true;
-                    }
-
-                    // Smooth ambient gradient morphing (center island + fullscreen)
-                    let target_tint = this.center_header_tint();
-                    if theme::color_dist(this.cur_header_tint, target_tint) > 0.003 {
-                        let k = 1.0 - (-5.0 * dt).exp();
-                        this.cur_header_tint = theme::lerp_hsla(this.cur_header_tint, target_tint, k);
-                        animating = true;
-                        dirty = true;
-                    }
-                    let target_fs_amb = this
-                        .current_ambient()
-                        .unwrap_or_else(|| rgb(0x2d2418).into());
-                    if theme::color_dist(this.cur_fs_ambient, target_fs_amb) > 0.003 {
-                        let k = 1.0 - (-4.0 * dt).exp();
-                        this.cur_fs_ambient =
-                            theme::lerp_hsla(this.cur_fs_ambient, target_fs_amb, k);
-                        animating = true;
-                        dirty = true;
-                    }
-
-                    // Toast slide-up & fade-out
-                    if this.toast_text.is_some() {
-                        if this.toast_ttl_secs > 0.0 {
-                            this.toast_ttl_secs = (this.toast_ttl_secs - dt).max(0.0);
-                            if this.toast_anim < 0.999 {
-                                this.toast_anim = theme::damp(this.toast_anim, 1.0, 14.0, dt);
-                                dirty = true;
-                            }
-                            animating = true;
-                        } else {
-                            this.toast_anim = theme::damp(this.toast_anim, 0.0, 12.0, dt);
-                            dirty = true;
-                            if this.toast_anim < 0.02 {
-                                this.toast_anim = 0.0;
-                                this.toast_text = None;
-                            } else {
-                                animating = true;
-                            }
-                        }
-                    }
-
-                    // 4. Smooth spring Karaoke Auto-Scroll (Right Panel & Fullscreen)
-                    if this.lyrics_user_cooldown > 0.0 {
-                        this.lyrics_user_cooldown = (this.lyrics_user_cooldown - dt).max(0.0);
-                    } else if this.step_karaoke_autoscroll(dt) {
-                        animating = true;
-                        dirty = true;
+                        this.lyrics_scroll.reset();
+                        this.fs_lyrics_scroll.reset();
                     }
 
                     // Prefetch high-res cover only when NowPlaying or Fullscreen needs it,
@@ -813,7 +747,6 @@ impl YmApp {
                         this.ensure_lyrics_for_current();
                     }
 
-                    fast_mode = animating;
                     if dirty {
                         cx.notify();
                     }
@@ -1297,7 +1230,7 @@ impl YmApp {
             self.forward_stack.clear();
             self.page = target.clone();
             self.page_anim = 0.0;
-            self.center_scroll.set_offset(point(px(0.), px(0.)));
+            self.center_scroll.reset();
         }
         let c = self.core.clone();
         match target {
@@ -1354,7 +1287,7 @@ impl YmApp {
             self.forward_stack.push(self.page.clone());
             self.page = prev;
             self.page_anim = 0.0;
-            self.center_scroll.set_offset(point(px(0.), px(0.)));
+            self.center_scroll.reset();
             cx.notify();
         }
     }
@@ -1364,7 +1297,7 @@ impl YmApp {
             self.back_stack.push(self.page.clone());
             self.page = next;
             self.page_anim = 0.0;
-            self.center_scroll.set_offset(point(px(0.), px(0.)));
+            self.center_scroll.reset();
             cx.notify();
         }
     }
@@ -1807,7 +1740,7 @@ impl YmApp {
                 "backspace" => {
                     self.active_text_mut().pop();
                     if self.active_field == ActiveField::LikesFilter {
-                        self.center_scroll.set_offset(point(px(0.), px(0.)));
+                        self.center_scroll.reset();
                     }
                     cx.notify();
                 }
@@ -1849,7 +1782,7 @@ impl YmApp {
                             if !ch.chars().any(|c| c.is_control()) {
                                 self.active_text_mut().push_str(ch);
                                 if self.active_field == ActiveField::LikesFilter {
-                                    self.center_scroll.set_offset(point(px(0.), px(0.)));
+                                    self.center_scroll.reset();
                                 }
                                 cx.notify();
                             }
@@ -2232,6 +2165,13 @@ impl YmApp {
 
         let mut lib_list = div()
             .id("sidebar_lib_scroll")
+            .track_scroll(&self.sidebar_scroll)
+            .on_scroll(cx.listener(|this, ev: &gpui::ScrollEvent, _, cx| {
+                if this.sidebar_scroll.on_wheel(ev) {
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }))
             .flex_1()
             .flex()
             .flex_col()
@@ -7573,7 +7513,11 @@ impl YmApp {
                     theme::text_secondary()
                 })
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.right_tab = t;
+                    if this.right_tab != t {
+                        this.right_tab = t;
+                        this.right_tab_anim = 0.0;
+                        this.right_scroll.reset();
+                    }
                     if t == RightTab::Lyrics {
                         this.ensure_lyrics_for_current();
                     }
@@ -7943,6 +7887,7 @@ impl YmApp {
                                     })
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         let next = !this.ui.dj_enabled;
+                                        this.ui.dj_enabled = next;
                                         let c = this.core.clone();
                                         let st = this.ui.dj_style;
                                         let sm = this.ui.dj_set_mode;
@@ -7952,9 +7897,13 @@ impl YmApp {
                                             c.set_dj_config(next, st, sm, sc, bm).await;
                                         });
                                         this.show_toast(if next {
-                                            "Club AI DJ включён — клубные переходы активны"
+                                            format!(
+                                                "Club AI DJ включён ({} • {})",
+                                                sm.label(),
+                                                st.label()
+                                            )
                                         } else {
-                                            "Club AI DJ выключен"
+                                            "Club AI DJ выключен".to_string()
                                         });
                                         cx.notify();
                                     }))
@@ -8069,6 +8018,8 @@ impl YmApp {
                                         theme::text_secondary()
                                     })
                                     .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.ui.dj_enabled = true;
+                                        this.ui.dj_set_mode = mode;
                                         let c = this.core.clone();
                                         let st = this.ui.dj_style;
                                         let sc = this.ui.dj_transition_secs;
@@ -8108,6 +8059,8 @@ impl YmApp {
                                     theme::text_secondary()
                                 })
                                 .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.ui.dj_enabled = true;
+                                    this.ui.dj_style = s_opt;
                                     let c = this.core.clone();
                                     let sm = this.ui.dj_set_mode;
                                     let sc = this.ui.dj_transition_secs;
@@ -8147,6 +8100,8 @@ impl YmApp {
                                             theme::text_secondary()
                                         })
                                         .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.ui.dj_enabled = true;
+                                            this.ui.dj_transition_secs = sec;
                                             let c = this.core.clone();
                                             let st = this.ui.dj_style;
                                             let sm = this.ui.dj_set_mode;
@@ -8181,11 +8136,13 @@ impl YmApp {
                                 theme::text_muted()
                             })
                             .on_click(cx.listener(move |this, _, _, cx| {
+                                let next_bm = !this.ui.dj_beatmatch;
+                                this.ui.dj_enabled = true;
+                                this.ui.dj_beatmatch = next_bm;
                                 let c = this.core.clone();
                                 let st = this.ui.dj_style;
                                 let sm = this.ui.dj_set_mode;
                                 let sc = this.ui.dj_transition_secs;
-                                let next_bm = !this.ui.dj_beatmatch;
                                 this.rt.spawn(async move {
                                     c.set_dj_config(true, st, sm, sc, next_bm).await;
                                 });
@@ -8708,6 +8665,7 @@ impl YmApp {
         };
 
         let slide = theme::ease_out_cubic(self.right_width_anim);
+        let tab_fade = 0.35 + 0.65 * theme::ease_out_cubic(self.right_tab_anim);
         let (_, _, width) = self.effective_pane_widths();
 
         let body: gpui::AnyElement = if self.right_tab == RightTab::Lyrics {
@@ -8723,12 +8681,15 @@ impl YmApp {
             div()
                 .id("right_panel_scroll")
                 .track_scroll(&self.right_scroll)
-                .on_scroll(cx.listener(|_, _, _, cx| {
-                    cx.notify();
+                .on_scroll(cx.listener(|this, ev: &gpui::ScrollEvent, _, cx| {
+                    if this.right_scroll.on_wheel(ev) {
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
                 }))
                 .flex_1()
                 .overflow_y_scroll()
-                .child(content)
+                .child(div().opacity(tab_fade).child(content))
                 .into_any_element()
         };
 
@@ -8759,6 +8720,7 @@ impl YmApp {
         centered: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let is_fs_lyrics = id != "right_lyrics_scroll";
         let mut scroller = div()
             .id(id)
             .track_scroll(scroll_handle)
@@ -8769,9 +8731,18 @@ impl YmApp {
             .flex_col()
             .gap(px(if large { 14.0 } else { 8.0 }))
             .px(px(if centered { 36.0 } else if large { 24.0 } else { 14.0 }))
-            .on_scroll(cx.listener(|this, _, _, _| {
-                // Pause auto-scroll briefly when user manually scrolls through the lyrics
+            .on_scroll(cx.listener(move |this, ev: &gpui::ScrollEvent, _, cx| {
+                // Pause auto-scroll briefly and glide smoothly with mouse wheel!
                 this.lyrics_user_cooldown = 3.5;
+                let handled = if is_fs_lyrics {
+                    this.fs_lyrics_scroll.on_wheel(ev)
+                } else {
+                    this.lyrics_scroll.on_wheel(ev)
+                };
+                if handled {
+                    cx.stop_propagation();
+                    cx.notify();
+                }
             }));
 
         if let Some(ref err) = self.lyrics_error {
@@ -9107,7 +9078,7 @@ impl YmApp {
 
             div()
                 .w(px(left_w))
-                .h(px(54.))
+                .h(self.spx(54.))
                 .flex_shrink_0()
                 .min_w_0()
                 .px_2()
@@ -9121,8 +9092,8 @@ impl YmApp {
                 .border_color(theme::with_alpha(accent, 0.35))
                 .flex()
                 .items_center()
-                .gap_1p5()
-                // Outgoing Track A (fixed 36px cover, smooth opacity dim)
+                .gap_2()
+                // Outgoing Track A (cover_img handles ui_scale cleanly — zero overlap!)
                 .child(
                     div()
                         .flex_1()
@@ -9131,10 +9102,9 @@ impl YmApp {
                         .opacity(op_a)
                         .flex()
                         .items_center()
-                        .gap_1p5()
+                        .gap_2()
                         .child(
                             div()
-                                .size(px(cover_sz))
                                 .flex_shrink_0()
                                 .child(self.cover_img(tr_a.cover_url(100), cover_sz, 5.0)),
                         )
@@ -9217,7 +9187,7 @@ impl YmApp {
                                 ),
                         ),
                 )
-                // Incoming Track B (fixed 36px cover, smooth opacity rise)
+                // Incoming Track B (border wraps scaled cover_img cleanly — zero overlap!)
                 .child(
                     div()
                         .flex_1()
@@ -9226,14 +9196,14 @@ impl YmApp {
                         .opacity(op_b)
                         .flex()
                         .items_center()
-                        .gap_1p5()
+                        .gap_2()
                         .child(
                             div()
-                                .size(px(cover_sz))
                                 .flex_shrink_0()
+                                .p(px(1.))
                                 .rounded(px(6.))
                                 .border_1()
-                                .border_color(theme::with_alpha(accent, 0.65))
+                                .border_color(theme::with_alpha(accent, 0.70))
                                 .child(self.cover_img(tr_b.cover_url(100), cover_sz, 5.0)),
                         )
                         .child(
@@ -9269,7 +9239,7 @@ impl YmApp {
 
             div()
                 .w(px(left_w))
-                .h(px(54.))
+                .h(self.spx(54.))
                 .flex_shrink_0()
                 .min_w_0()
                 .opacity(swap_opacity)
@@ -9767,6 +9737,7 @@ impl YmApp {
                                 })
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     let next = !this.ui.dj_enabled;
+                                    this.ui.dj_enabled = next;
                                     let c = this.core.clone();
                                     let st = this.ui.dj_style;
                                     let sm = this.ui.dj_set_mode;
@@ -9780,9 +9751,13 @@ impl YmApp {
                                         c.set_dj_config(next, st, sm, sc, bm).await;
                                     });
                                     this.show_toast(if next {
-                                        "Club AI DJ включён (Туса • Авто-DJ)"
+                                        format!(
+                                            "Club AI DJ включён ({} • {})",
+                                            sm.label(),
+                                            st.label()
+                                        )
                                     } else {
-                                        "Club AI DJ выключен"
+                                        "Club AI DJ выключен".to_string()
                                     });
                                     cx.notify();
                                 }))
@@ -9924,19 +9899,39 @@ impl YmApp {
                     }))
                     .child(icon(vol_ic, 16.0, theme::white())),
             )
-            .child(bar_slider(
-                eid("vol_bar"),
-                vol_val,
-                16.0,
-                theme::white(),
-                rgba(0xffffff28).into(),
-                Some(if compact { self.s(64.0) } else { self.s(88.0) }),
-                cx.listener(|this, &ratio: &f32, _, cx| {
-                    this.core.set_volume(ratio);
-                    this.ui.volume = ratio;
-                    cx.notify();
-                }),
-            ))
+            .child(
+                div()
+                    .id(eid("vol_wheel_wrap"))
+                    .on_scroll(cx.listener(|this, ev: &gpui::ScrollEvent, _, cx| {
+                        let dy = match ev.delta {
+                            gpui::ScrollDelta::Lines(d) => d.y,
+                            gpui::ScrollDelta::Pixels(p) => f32::from(p.y) / 36.0,
+                        };
+                        if dy.abs() > 0.01 {
+                            cx.stop_propagation();
+                            let step = if this.ui.volume <= 0.12 { 0.01 } else { 0.03 };
+                            let next = (this.ui.volume + dy.signum() * step).clamp(0.0, 1.0);
+                            this.core.set_volume(next);
+                            this.ui.volume = next;
+                            this.ui.muted = false;
+                            cx.notify();
+                        }
+                    }))
+                    .child(bar_slider(
+                        eid("vol_bar"),
+                        self.vol_visual.clamp(0.0, 1.0),
+                        16.0,
+                        theme::white(),
+                        rgba(0xffffff28).into(),
+                        Some(if compact { self.s(64.0) } else { self.s(88.0) }),
+                        cx.listener(|this, &ratio: &f32, _, cx| {
+                            this.core.set_volume(ratio);
+                            this.ui.volume = ratio;
+                            this.vol_visual = ratio;
+                            cx.notify();
+                        }),
+                    )),
+            )
             .when(!compact, |d| {
                 d.child(
                     div()
@@ -11149,6 +11144,13 @@ impl YmApp {
 
         let mut rows = div()
             .id("fld_pop_scroll")
+            .track_scroll(&self.folder_scroll)
+            .on_scroll(cx.listener(|this, ev: &gpui::ScrollEvent, _, cx| {
+                cx.stop_propagation();
+                if this.folder_scroll.on_wheel(ev) {
+                    cx.notify();
+                }
+            }))
             .max_h(px(self.s(340.0)))
             .overflow_y_scroll()
             .flex()
@@ -11736,6 +11738,13 @@ impl YmApp {
         let my_uid = self.ui.account.as_ref().map(|a| a.account.uid).unwrap_or(0);
         let mut list = div()
             .id("picker_scroll")
+            .track_scroll(&self.modal_scroll)
+            .on_scroll(cx.listener(|this, ev: &gpui::ScrollEvent, _, cx| {
+                cx.stop_propagation();
+                if this.modal_scroll.on_wheel(ev) {
+                    cx.notify();
+                }
+            }))
             .h(px(340.))
             .overflow_y_scroll()
             .flex()
@@ -11844,10 +11853,188 @@ impl YmApp {
             _ => rgb(0x1b1b20).into(),
         }
     }
+    /// Advance all smooth scrolls & UI animations locked 1:1 to the monitor's native VSync refresh rate
+    /// (60 / 120 / 144 / 165 / 240 / 360 Hz — zero artificial FPS cap, 0% CPU when idle!).
+    fn step_vsync_frame(&mut self, window: &mut Window) {
+        let now = Instant::now();
+        let dt = (now - self.last_frame_at).as_secs_f32().clamp(0.0005, 0.05);
+        self.last_frame_at = now;
+
+        let mut animating = self.ui.is_playing || self.ui.is_buffering || self.ui.dj_mixing;
+
+        // 1. Live lock-free audio clock for monitor-Hz seekbar & Karaoke sweep
+        let live_pos = if self.ui.is_playing && !self.ui.is_buffering {
+            let p = self.core.live_position_secs();
+            if p > 0.0 || self.ui.position_secs < 0.5 {
+                p
+            } else {
+                self.ui.position_secs
+            }
+        } else {
+            self.ui.position_secs
+        };
+        self.live_pos_secs = live_pos;
+
+        if animating {
+            self.anim_clock = (self.anim_clock + dt) % 628.3185;
+        }
+
+        // 2. Smooth inertial VSync scrolling across ALL 7 scrollable panels & popovers
+        let scrolled = self.center_scroll.tick(dt)
+            | self.sidebar_scroll.tick(dt)
+            | self.right_scroll.tick(dt)
+            | self.lyrics_scroll.tick(dt)
+            | self.fs_lyrics_scroll.tick(dt)
+            | self.folder_scroll.tick(dt)
+            | self.modal_scroll.tick(dt);
+        if scrolled {
+            animating = true;
+        }
+
+        // 3. Page & tab smooth opacity transitions
+        if self.page_anim < 0.999 {
+            self.page_anim = (self.page_anim + dt * 5.2).min(1.0);
+            animating = true;
+        }
+        if self.right_tab_anim < 0.999 {
+            self.right_tab_anim = (self.right_tab_anim + dt * 5.8).min(1.0);
+            animating = true;
+        }
+
+        // 4. Overlay / popover / context menu / modal fade-in
+        let has_overlay = self.context_menu.is_some()
+            || self.lib_context_menu.is_some()
+            || self.folder_context_menu.is_some()
+            || self.folder_popover.is_some()
+            || self.playlist_picker_track.is_some()
+            || self.input_modal.is_some();
+        if has_overlay && !self.had_overlay {
+            self.overlay_anim = 0.0;
+        }
+        self.had_overlay = has_overlay;
+        if has_overlay && self.overlay_anim < 0.999 {
+            self.overlay_anim = (self.overlay_anim + dt * 7.5).min(1.0);
+            animating = true;
+        }
+
+        // 5. Smooth damped volume slider
+        let target_vol = if self.ui.muted { 0.0 } else { self.ui.volume };
+        if (self.vol_visual - target_vol).abs() > 0.002 {
+            self.vol_visual = theme::damp(self.vol_visual, target_vol, 18.0, dt);
+            if (self.vol_visual - target_vol).abs() <= 0.002 {
+                self.vol_visual = target_vol;
+            }
+            animating = true;
+        }
+
+        // 6. Track swap fade & DJ mix progress interpolation
+        if self.track_swap_anim < 0.999 {
+            self.track_swap_anim = (self.track_swap_anim + dt * 3.8).min(1.0);
+            animating = true;
+        }
+        if self.ui.dj_mixing {
+            let target_p = self.ui.dj_mix_progress.clamp(0.0, 1.0);
+            if self.dj_mix_visual_prog > target_p + 0.20 {
+                self.dj_mix_visual_prog = target_p;
+            } else {
+                self.dj_mix_visual_prog =
+                    theme::damp(self.dj_mix_visual_prog, target_p, 8.5, dt).clamp(0.0, 1.0);
+            }
+            animating = true;
+        } else if self.dj_mix_visual_prog > 0.001 {
+            self.dj_mix_visual_prog = 0.0;
+        }
+
+        // 7. Right panel slide, Fullscreen zoom, Karaoke focus, Cover scale
+        let target_right = if self.right_open { 1.0 } else { 0.0 };
+        if (self.right_width_anim - target_right).abs() > 0.004 {
+            self.right_width_anim = theme::damp(self.right_width_anim, target_right, 13.0, dt);
+            if (self.right_width_anim - target_right).abs() <= 0.004 {
+                self.right_width_anim = target_right;
+            }
+            animating = true;
+        }
+
+        let target_fs = if self.fullscreen { 1.0 } else { 0.0 };
+        if (self.fs_anim - target_fs).abs() > 0.004 {
+            self.fs_anim = theme::damp(self.fs_anim, target_fs, 12.5, dt);
+            if (self.fs_anim - target_fs).abs() <= 0.004 {
+                self.fs_anim = target_fs;
+            }
+            animating = true;
+        }
+
+        let target_kf = if self.karaoke_focus { 1.0 } else { 0.0 };
+        if (self.karaoke_anim - target_kf).abs() > 0.004 {
+            self.karaoke_anim = theme::damp(self.karaoke_anim, target_kf, 11.0, dt);
+            if (self.karaoke_anim - target_kf).abs() <= 0.004 {
+                self.karaoke_anim = target_kf;
+            }
+            animating = true;
+        }
+
+        let target_scale = if self.ui.is_playing { 1.0 } else { 0.0 };
+        if (self.cover_play_scale - target_scale).abs() > 0.004 {
+            self.cover_play_scale = theme::damp(self.cover_play_scale, target_scale, 9.5, dt);
+            if (self.cover_play_scale - target_scale).abs() <= 0.004 {
+                self.cover_play_scale = target_scale;
+            }
+            animating = true;
+        }
+
+        // 8. Ambient gradient morphing
+        let target_tint = self.center_header_tint();
+        if theme::color_dist(self.cur_header_tint, target_tint) > 0.003 {
+            let k = 1.0 - (-5.0 * dt).exp();
+            self.cur_header_tint = theme::lerp_hsla(self.cur_header_tint, target_tint, k);
+            animating = true;
+        }
+        let target_fs_amb = self
+            .current_ambient()
+            .unwrap_or_else(|| rgb(0x2d2418).into());
+        if theme::color_dist(self.cur_fs_ambient, target_fs_amb) > 0.003 {
+            let k = 1.0 - (-4.0 * dt).exp();
+            self.cur_fs_ambient = theme::lerp_hsla(self.cur_fs_ambient, target_fs_amb, k);
+            animating = true;
+        }
+
+        // 9. Toast fade-in / fade-out
+        if self.toast_text.is_some() {
+            if self.toast_ttl_secs > 0.0 {
+                self.toast_ttl_secs = (self.toast_ttl_secs - dt).max(0.0);
+                if self.toast_anim < 0.999 {
+                    self.toast_anim = theme::damp(self.toast_anim, 1.0, 14.0, dt);
+                }
+                animating = true;
+            } else {
+                self.toast_anim = theme::damp(self.toast_anim, 0.0, 12.0, dt);
+                if self.toast_anim < 0.02 {
+                    self.toast_anim = 0.0;
+                    self.toast_text = None;
+                } else {
+                    animating = true;
+                }
+            }
+        }
+
+        // 10. Karaoke spring auto-scroll
+        if self.lyrics_user_cooldown > 0.0 {
+            self.lyrics_user_cooldown = (self.lyrics_user_cooldown - dt).max(0.0);
+            animating = true;
+        } else if self.step_karaoke_autoscroll(dt) {
+            animating = true;
+        }
+
+        // Request next compositor VSync frame ONLY while something is actively moving!
+        if animating {
+            window.request_animation_frame();
+        }
+    }
 }
 
 impl Render for YmApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.step_vsync_frame(window);
         // Track live viewport size for responsive breakpoints & apply global UI scale
         let vp = window.viewport_size();
         self.viewport_w = f32::from(vp.width).max(320.0);
@@ -11942,10 +12129,9 @@ impl Render for YmApp {
                 Page::Settings => self.render_settings(cx).into_any_element(),
             };
 
-            // Smooth ambient tint morph + gentle page fade & upward glide!
+            // Smooth ambient tint morph + pure GPU opacity page fade (zero pixel jumping!)
             let tint = self.cur_header_tint;
-            let page_ease = theme::ease_out_cubic(self.page_anim);
-            let page_offset_y = (1.0 - page_ease) * 14.0;
+            let page_ease = 0.25 + 0.75 * theme::ease_out_cubic(self.page_anim);
 
             let center_island = div()
                 .flex_1()
@@ -11965,17 +12151,15 @@ impl Render for YmApp {
                     div()
                         .id("center_main_scroll")
                         .track_scroll(&self.center_scroll)
-                        .on_scroll(cx.listener(|_, _, _, cx| {
-                            cx.notify();
+                        .on_scroll(cx.listener(|this, ev: &gpui::ScrollEvent, _, cx| {
+                            if this.center_scroll.on_wheel(ev) {
+                                cx.stop_propagation();
+                                cx.notify();
+                            }
                         }))
                         .flex_1()
                         .overflow_y_scroll()
-                        .child(
-                            div()
-                                .opacity(page_ease)
-                                .pt(px(page_offset_y))
-                                .child(center_body),
-                        ),
+                        .child(div().opacity(page_ease).child(center_body)),
                 );
 
             let left_handle = div()
@@ -12076,6 +12260,7 @@ impl Render for YmApp {
                 .child(self.render_player_bar("main", false, cx));
         }
 
+        let overlay_fade = 0.15 + 0.85 * theme::ease_out_cubic(self.overlay_anim);
         let elem = out
             .when(self.fullscreen || self.fs_anim > 0.01, |d| {
                 d.child(self.render_fullscreen(cx))
@@ -12099,22 +12284,34 @@ impl Render for YmApp {
                 )
             })
             .when_some(self.folder_popover.clone(), |d, pop| {
-                d.child(self.render_folder_popover(&pop, cx))
+                d.child(div().opacity(overlay_fade).child(self.render_folder_popover(&pop, cx)))
             })
             .when_some(self.folder_context_menu.clone(), |d, menu| {
-                d.child(self.render_folder_context_menu(&menu, cx))
+                d.child(
+                    div()
+                        .opacity(overlay_fade)
+                        .child(self.render_folder_context_menu(&menu, cx)),
+                )
             })
             .when_some(self.lib_context_menu.clone(), |d, menu| {
-                d.child(self.render_lib_context_menu(&menu, cx))
+                d.child(
+                    div()
+                        .opacity(overlay_fade)
+                        .child(self.render_lib_context_menu(&menu, cx)),
+                )
             })
             .when_some(self.context_menu.clone(), |d, menu| {
-                d.child(self.render_context_menu(&menu, cx))
+                d.child(div().opacity(overlay_fade).child(self.render_context_menu(&menu, cx)))
             })
             .when_some(self.playlist_picker_track.clone(), |d, tr| {
-                d.child(self.render_playlist_picker(&tr, cx))
+                d.child(
+                    div()
+                        .opacity(overlay_fade)
+                        .child(self.render_playlist_picker(&tr, cx)),
+                )
             })
             .when_some(self.input_modal.clone(), |d, modal| {
-                d.child(self.render_input_modal(&modal, cx))
+                d.child(div().opacity(overlay_fade).child(self.render_input_modal(&modal, cx)))
             });
 
         // Kick off fetching for any newly rendered uncached covers immediately!
