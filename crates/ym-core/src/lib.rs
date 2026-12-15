@@ -73,6 +73,7 @@ pub struct PlayerUiState {
     pub dj_mixing: bool,
     pub dj_mix_progress: f32,
     pub dj_active_fx: String,
+    pub dj_next_track: Option<Track>,
     pub dj_neural_status: String,
     pub dj_sorting: bool,
     pub dj_analyses: HashMap<String, TrackDjAnalysis>,
@@ -115,6 +116,7 @@ pub struct PlayerCore {
     cover_inflight: Arc<RwLock<HashSet<String>>>,
     play_session_id: Arc<RwLock<String>>,
     preloaded_track_id: Arc<RwLock<Option<String>>>,
+    preloaded_track_meta: Arc<RwLock<Option<Track>>>,
     last_finished_counter: Arc<RwLock<u64>>,
     liked_revision: Arc<RwLock<i64>>,
     cover_map: Arc<RwLock<HashMap<String, PathBuf>>>,
@@ -254,6 +256,7 @@ impl PlayerCore {
             cover_inflight: Arc::new(RwLock::new(HashSet::new())),
             play_session_id: Arc::new(RwLock::new(Uuid::new_v4().to_string())),
             preloaded_track_id: Arc::new(RwLock::new(None)),
+            preloaded_track_meta: Arc::new(RwLock::new(None)),
             last_finished_counter: Arc::new(RwLock::new(0)),
             liked_revision: Arc::new(RwLock::new(likes_rev)),
             cover_map: Arc::new(RwLock::new(HashMap::new())),
@@ -1075,6 +1078,10 @@ impl PlayerCore {
             return;
         }
         *self.preloaded_track_id.write() = Some(next.id.clone());
+        *self.preloaded_track_meta.write() = Some(next.clone());
+        if let Some(u) = next.cover_url(200) {
+            self.request_cover(u);
+        }
 
         let me = self.clone();
         tokio::spawn(async move {
@@ -1797,6 +1804,10 @@ impl PlayerCore {
         // Ensure Deck B is loaded before firing!
         if self.preloaded_track_id.read().as_deref() != Some(next.id.as_str()) {
             *self.preloaded_track_id.write() = Some(next.id.clone());
+            *self.preloaded_track_meta.write() = Some(next.clone());
+            if let Some(u) = next.cover_url(200) {
+                self.request_cover(u);
+            }
             if let Ok((req, _)) = self.resolve_track_request(&next, true).await {
                 *self.next_track_req.write() = Some(req.clone());
                 self.spawn_dj_analyze(&req);
@@ -2286,6 +2297,28 @@ impl PlayerCore {
             if st.dj_active_fx != snap.dj_active_fx {
                 st.dj_active_fx = snap.dj_active_fx;
             }
+            if snap.dj_mixing {
+                let target_id = snap.dj_next_track_id.as_deref();
+                let need_update = match (&st.dj_next_track, target_id) {
+                    (Some(cur_b), Some(tid)) => cur_b.id != tid,
+                    (None, _) => true,
+                    _ => false,
+                };
+                if need_update {
+                    let meta_opt = self.preloaded_track_meta.read().clone();
+                    let found = if let Some(tid) = target_id {
+                        meta_opt
+                            .filter(|m| m.id == tid)
+                            .or_else(|| st.queue.iter().find(|t| t.id == tid).cloned())
+                    } else {
+                        None
+                    }
+                    .or_else(|| st.queue.get(st.queue_index + 1).cloned());
+                    st.dj_next_track = found;
+                }
+            } else if st.dj_next_track.is_some() {
+                st.dj_next_track = None;
+            }
             if let Some(err) = snap.last_error {
                 st.last_error = Some(err);
             }
@@ -2294,25 +2327,45 @@ impl PlayerCore {
         if let Some(next_id) = gapless_next {
             // Audio engine already switched seamlessly to the preloaded next track!
             self.report_previous_play(true).await;
+            let preloaded_fallback = self.preloaded_track_meta.read().clone();
             let switched_track = {
                 let mut st = self.state.write();
-                let next_idx = if st.repeat == RepeatMode::Track {
+                let expected_idx = if st.repeat == RepeatMode::Track {
                     st.queue_index
                 } else if st.queue_index + 1 < st.queue.len() {
                     st.queue_index + 1
                 } else {
                     0
                 };
-                st.queue_index = next_idx;
-                let t = st.queue.get(next_idx).cloned();
-                if let Some(ref tr) = t {
-                    if tr.id == next_id {
-                        st.current_track = Some(tr.clone());
-                        st.duration_secs = tr.duration_secs();
-                        st.position_secs = snap.position_secs;
+                // Find the EXACT track that the audio engine switched to — even if the user
+                // reordered, shuffled, or edited the queue while the transition was running!
+                let resolved: Option<(Option<usize>, Track)> = if let Some(tr) =
+                    st.queue.get(expected_idx).filter(|t| t.id == next_id).cloned()
+                {
+                    Some((Some(expected_idx), tr))
+                } else if let Some(found_idx) = st.queue.iter().position(|t| t.id == next_id) {
+                    Some((Some(found_idx), st.queue[found_idx].clone()))
+                } else if let Some(meta) = preloaded_fallback.filter(|m| m.id == next_id) {
+                    Some((None, meta))
+                } else {
+                    st.queue.get(expected_idx).cloned().map(|tr| (Some(expected_idx), tr))
+                };
+
+                if let Some((idx_opt, tr)) = resolved {
+                    if let Some(new_idx) = idx_opt {
+                        st.queue_index = new_idx;
                     }
+                    st.current_track = Some(tr.clone());
+                    st.current_cover_path = tr
+                        .cover_url(600)
+                        .and_then(|u| self.cover_map.read().get(&u).cloned());
+                    st.duration_secs = tr.duration_secs();
+                    st.position_secs = snap.position_secs;
+                    st.dj_next_track = None;
+                    Some(tr)
+                } else {
+                    None
                 }
-                t
             };
             if let Some(tr) = switched_track {
                 if let Some(u) = tr.cover_url(600) {
@@ -2328,6 +2381,7 @@ impl PlayerCore {
             *self.neural_ready_pair.write() = None;
             *self.neural_inflight.write() = None;
             *self.preloaded_track_id.write() = None;
+            *self.preloaded_track_meta.write() = None;
             self.state.write().dj_neural_status.clear();
             self.save_session_now();
             self.maybe_refill_rotor().await;
@@ -2343,6 +2397,35 @@ impl PlayerCore {
                 self.next_track().await;
             }
         } else {
+            // Safety-net sync: if audio engine's playing track_id ever diverges from UI current_track, heal immediately!
+            if let Some(ref playing_id) = snap.track_id {
+                let diverged = self
+                    .state
+                    .read()
+                    .current_track
+                    .as_ref()
+                    .map(|t| t.id.as_str() != playing_id.as_str())
+                    .unwrap_or(false);
+                if diverged && !snap.dj_mixing {
+                    let meta_fb = self.preloaded_track_meta.read().clone();
+                    let mut st = self.state.write();
+                    if let Some(idx) = st.queue.iter().position(|t| t.id == *playing_id) {
+                        let tr = st.queue[idx].clone();
+                        st.queue_index = idx;
+                        st.current_cover_path = tr
+                            .cover_url(600)
+                            .and_then(|u| self.cover_map.read().get(&u).cloned());
+                        st.duration_secs = tr.duration_secs();
+                        st.current_track = Some(tr);
+                    } else if let Some(tr) = meta_fb.filter(|m| m.id == *playing_id) {
+                        st.current_cover_path = tr
+                            .cover_url(600)
+                            .and_then(|u| self.cover_map.read().get(&u).cloned());
+                        st.duration_secs = tr.duration_secs();
+                        st.current_track = Some(tr);
+                    }
+                }
+            }
             // Periodically checkpoint playback timestamp every ~4 seconds while playing
             if snap.is_playing && snap.track_id.is_some() {
                 let should_save = {

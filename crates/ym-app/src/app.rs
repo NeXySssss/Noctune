@@ -326,6 +326,8 @@ pub struct YmApp {
     right_width_anim: f32,
     fs_anim: f32,
     cover_play_scale: f32,
+    track_swap_anim: f32,
+    dj_mix_visual_prog: f32,
     karaoke_focus: bool,
     karaoke_anim: f32,
     lyrics_scroll: ScrollHandle,
@@ -451,6 +453,8 @@ impl YmApp {
             right_width_anim: 1.0,
             fs_anim: 0.0,
             cover_play_scale: 0.0,
+            track_swap_anim: 1.0,
+            dj_mix_visual_prog: 0.0,
             karaoke_focus: false,
             karaoke_anim: 0.0,
             lyrics_scroll: ScrollHandle::new(),
@@ -575,6 +579,8 @@ impl YmApp {
                         || snap.dj_mixing != this.ui.dj_mixing
                         || (snap.dj_mix_progress - this.ui.dj_mix_progress).abs() > 0.015
                         || snap.dj_active_fx != this.ui.dj_active_fx
+                        || snap.dj_next_track.as_ref().map(|t| t.id.as_str())
+                            != this.ui.dj_next_track.as_ref().map(|t| t.id.as_str())
                         || snap.dj_neural_status != this.ui.dj_neural_status
                         || snap.dj_sorting != this.ui.dj_sorting
                         || snap.dj_analyses.len() != this.ui.dj_analyses.len()
@@ -601,6 +607,11 @@ impl YmApp {
                         this.ui.dj_mix_progress = snap.dj_mix_progress;
                         if snap.dj_active_fx != this.ui.dj_active_fx {
                             this.ui.dj_active_fx = snap.dj_active_fx.clone();
+                        }
+                        if snap.dj_next_track.as_ref().map(|t| t.id.as_str())
+                            != this.ui.dj_next_track.as_ref().map(|t| t.id.as_str())
+                        {
+                            this.ui.dj_next_track = snap.dj_next_track.clone();
                         }
                         if snap.dj_neural_status != this.ui.dj_neural_status {
                             this.ui.dj_neural_status = snap.dj_neural_status.clone();
@@ -633,6 +644,7 @@ impl YmApp {
                     drop(snap);
 
                     if track_changed {
+                        this.track_swap_anim = 0.0;
                         this.lyrics_user_cooldown = 0.0;
                         this.lyrics_scroll.set_offset(point(px(0.), px(0.)));
                         this.fs_lyrics_scroll.set_offset(point(px(0.), px(0.)));
@@ -665,6 +677,29 @@ impl YmApp {
                     if this.page_anim < 0.999 {
                         this.page_anim = (this.page_anim + dt * 4.8).min(1.0);
                         animating = true;
+                        dirty = true;
+                    }
+
+                    // Smooth bottom-bar track swap entrance spring (0 -> 1 over ~320ms)
+                    if this.track_swap_anim < 0.999 {
+                        this.track_swap_anim = (this.track_swap_anim + dt * 3.4).min(1.0);
+                        animating = true;
+                        dirty = true;
+                    }
+
+                    // Buttery 60 FPS DJ transition progress interpolation
+                    if this.ui.dj_mixing {
+                        let target_p = this.ui.dj_mix_progress.clamp(0.0, 1.0);
+                        if this.dj_mix_visual_prog > target_p + 0.15 {
+                            this.dj_mix_visual_prog = target_p;
+                        } else {
+                            this.dj_mix_visual_prog =
+                                theme::damp(this.dj_mix_visual_prog, target_p, 11.0, dt);
+                        }
+                        animating = true;
+                        dirty = true;
+                    } else if this.dj_mix_visual_prog > 0.001 {
+                        this.dj_mix_visual_prog = 0.0;
                         dirty = true;
                     }
 
@@ -8891,7 +8926,186 @@ impl YmApp {
         let compact = self.viewport_w < 960.0;
         let left_w = (self.viewport_w * 0.25).clamp(160.0, self.s(300.0));
 
-        let left = if let Some(tr) = cur {
+        let dj_next = if self.ui.dj_mixing {
+            self.ui
+                .dj_next_track
+                .as_ref()
+                .or_else(|| self.ui.queue.get(self.ui.queue_index + 1))
+        } else {
+            None
+        };
+        let swap_ease = theme::ease_out_cubic(self.track_swap_anim);
+        let swap_opacity = 0.28 + 0.72 * swap_ease;
+        let swap_offset_y = (1.0 - swap_ease) * 6.0;
+
+        let left = if let (Some(tr_a), Some(tr_b)) = (cur, dj_next) {
+            // ── Animated Live AI DJ Dual-Deck Morph: [Трек A] ⚡››› [Трек B] ──
+            let p = self.dj_mix_visual_prog.clamp(0.0, 1.0);
+            let op_a = (1.0 - 0.62 * p).clamp(0.32, 1.0);
+            let op_b = (0.42 + 0.58 * p).clamp(0.42, 1.0);
+            let size_a = if compact { 34.0 - 6.0 * p } else { 42.0 - 8.0 * p };
+            let size_b = if compact { 28.0 + 8.0 * p } else { 34.0 + 10.0 * p };
+            // Flowing 3-chevron wave animation driven by 60 FPS anim_clock
+            let phase = (self.anim_clock * 5.5) % 3.0;
+            let chev_op = |idx: f32| -> f32 {
+                let d = ((phase - idx).rem_euclid(3.0)).min((idx - phase).rem_euclid(3.0));
+                (1.0 - d * 0.58).clamp(0.22, 1.0)
+            };
+
+            div()
+                .w(px(left_w))
+                .flex_shrink_0()
+                .min_w_0()
+                .px_2()
+                .py_1()
+                .rounded(px(10.))
+                .bg(linear_gradient(
+                    90.0,
+                    linear_color_stop(rgba(0xffcc001c), 0.0),
+                    linear_color_stop(rgba(0xb794f424), 1.0),
+                ))
+                .border_1()
+                .border_color(rgba(0xffcc0055))
+                .flex()
+                .items_center()
+                .gap_1p5()
+                // Outgoing Track A (fading & subtly shrinking)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .opacity(op_a)
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .child(self.cover_img(tr_a.cover_url(100), size_a, 5.0)),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .flex()
+                                .flex_col()
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme::white())
+                                        .child(tr_a.display_title()),
+                                )
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_size(px(10.0))
+                                        .text_color(theme::text_secondary())
+                                        .child(tr_a.artist_names()),
+                                ),
+                        ),
+                )
+                // Flowing golden ››› arrow + mini live progress pill
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap_0p5()
+                        .px_1()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(1.))
+                                .text_xs()
+                                .font_weight(FontWeight::EXTRA_BOLD)
+                                .child(
+                                    div()
+                                        .text_color(theme::accent_gold())
+                                        .opacity(chev_op(0.0))
+                                        .child("›"),
+                                )
+                                .child(
+                                    div()
+                                        .text_color(rgb(0xfde047))
+                                        .opacity(chev_op(1.0))
+                                        .child("›"),
+                                )
+                                .child(
+                                    div()
+                                        .text_color(rgb(0xd6bcfa))
+                                        .opacity(chev_op(2.0))
+                                        .child("›"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w(px(28.))
+                                .h(px(3.))
+                                .rounded_full()
+                                .bg(rgba(0xffffff22))
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .h_full()
+                                        .w(relative(p.clamp(0.04, 1.0)))
+                                        .rounded_full()
+                                        .bg(linear_gradient(
+                                            90.0,
+                                            linear_color_stop(theme::accent_gold(), 0.0),
+                                            linear_color_stop(rgb(0xd6bcfa), 1.0),
+                                        )),
+                                ),
+                        ),
+                )
+                // Incoming Track B (growing & brightening into focus!)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .opacity(op_b)
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .rounded(px(6.))
+                                .border_1()
+                                .border_color(rgba(0xffcc0099))
+                                .child(self.cover_img(tr_b.cover_url(100), size_b, 5.0)),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .flex()
+                                .flex_col()
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_xs()
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(theme::accent_gold())
+                                        .child(tr_b.display_title()),
+                                )
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_size(px(10.0))
+                                        .text_color(theme::white())
+                                        .child(tr_b.artist_names()),
+                                ),
+                        ),
+                )
+        } else if let Some(tr) = cur {
             let liked = self.ui.liked_ids.contains(&tr.id);
             let tr_like = tr.clone();
             let tr_dis = tr.clone();
@@ -8902,6 +9116,8 @@ impl YmApp {
                 .w(px(left_w))
                 .flex_shrink_0()
                 .min_w_0()
+                .opacity(swap_opacity)
+                .pt(px(swap_offset_y))
                 .flex()
                 .items_center()
                 .gap_2p5()
@@ -9181,7 +9397,78 @@ impl YmApp {
                             )),
                     ),
             )
-            .child(
+            .child(if self.ui.dj_mixing {
+                let p = self.dj_mix_visual_prog.clamp(0.0, 1.0);
+                let pct = (p * 100.0).round() as u32;
+                let mix_caption = match (cur, dj_next) {
+                    (Some(a), Some(b)) => format!("{}  →  {}", a.display_title(), b.display_title()),
+                    _ => self.ui.dj_active_fx.clone(),
+                };
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap_2p5()
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .px_1p5()
+                            .py(px(1.))
+                            .rounded_full()
+                            .bg(rgba(0xffcc0028))
+                            .text_size(px(10.0))
+                            .font_weight(FontWeight::EXTRA_BOLD)
+                            .text_color(theme::accent_gold())
+                            .whitespace_nowrap()
+                            .child("⚡ AI DJ"),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.))
+                            .child(
+                                div()
+                                    .w_full()
+                                    .h(px(6.))
+                                    .rounded_full()
+                                    .bg(rgba(0xffffff1e))
+                                    .overflow_hidden()
+                                    .child(
+                                        div()
+                                            .h_full()
+                                            .w(relative(p.clamp(0.02, 1.0)))
+                                            .rounded_full()
+                                            .bg(linear_gradient(
+                                                90.0,
+                                                linear_color_stop(theme::accent_gold(), 0.0),
+                                                linear_color_stop(rgb(0xd6bcfa), 1.0),
+                                            )),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .truncate()
+                                    .text_size(px(10.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme::text_secondary())
+                                    .child(mix_caption),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w(self.spx(38.))
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
+                            .text_xs()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(theme::accent_gold())
+                            .child(format!("{pct}%")),
+                    )
+            } else {
                 div()
                     .w_full()
                     .flex()
@@ -9221,8 +9508,8 @@ impl YmApp {
                             .text_xs()
                             .text_color(theme::text_muted())
                             .child(format_mmss(self.ui.duration_secs)),
-                    ),
-            );
+                    )
+            });
 
         let vol_val = if self.ui.muted { 0.0 } else { self.ui.volume };
         let vol_pct = (vol_val * 100.0).round() as u32;

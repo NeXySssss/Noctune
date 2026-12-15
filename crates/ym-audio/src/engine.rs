@@ -89,6 +89,7 @@ pub struct AudioTelemetry {
     pub dj_mixing: bool,
     pub dj_mix_progress: f32,
     pub dj_active_fx: String,
+    pub dj_next_track_id: Option<String>,
     pub current_bpm: Option<f32>,
     pub current_camelot: Option<String>,
     pub next_bpm: Option<f32>,
@@ -448,6 +449,7 @@ fn decoder_loop(
                         t.dj_mixing = false;
                         t.dj_mix_progress = 0.0;
                         t.dj_active_fx.clear();
+                        t.dj_next_track_id = None;
                         t.current_bpm = req.dj_analysis.as_ref().map(|a| a.bpm).filter(|&b| b > 0.0);
                         t.current_camelot = req
                             .dj_analysis
@@ -525,6 +527,13 @@ fn decoder_loop(
                             .map(|p| p.req.track_id != req.track_id)
                             .unwrap_or(true)
                     {
+                        // Drop any stale neural transition targeting a different next track
+                        if pending_neural
+                            .as_ref()
+                            .is_some_and(|p| p.to_track_id != req.track_id)
+                        {
+                            pending_neural = None;
+                        }
                         match ActiveDecoder::open(req) {
                             Ok(dec) => {
                                 let nb = dec
@@ -717,6 +726,7 @@ fn decoder_loop(
                 }
 
                 let fx_name = tr.fx_label.clone();
+                let next_tid = tr.to_track_id.clone();
                 active_neural = Some(ActiveNeuralPlayback {
                     transition: tr,
                     offset: 0,
@@ -727,6 +737,7 @@ fn decoder_loop(
                 t.dj_mixing = true;
                 t.dj_mix_progress = 0.0;
                 t.dj_active_fx = fx_name;
+                t.dj_next_track_id = Some(next_tid);
             }
         }
 
@@ -822,11 +833,13 @@ fn decoder_loop(
                     }
 
                     let fx_name = proc.fx_label.to_string();
+                    let next_tid = next_dec.req.track_id.clone();
                     dj_proc = Some(proc);
                     let mut t = telemetry.lock();
                     t.dj_mixing = true;
                     t.dj_mix_progress = 0.0;
                     t.dj_active_fx = fx_name;
+                    t.dj_next_track_id = Some(next_tid);
                 }
             }
         }
@@ -929,6 +942,7 @@ fn decoder_loop(
                 t.dj_mixing = false;
                 t.dj_mix_progress = 0.0;
                 t.dj_active_fx.clear();
+                t.dj_next_track_id = None;
                 t.current_bpm = cur_bpm;
                 t.current_camelot = cur_cam;
                 t.next_bpm = None;
@@ -1043,6 +1057,7 @@ fn decoder_loop(
                     t.dj_mixing = false;
                     t.dj_mix_progress = 0.0;
                     t.dj_active_fx.clear();
+                    t.dj_next_track_id = None;
                     t.current_bpm = cur_bpm;
                     t.current_camelot = cur_cam;
                     t.next_bpm = None;
