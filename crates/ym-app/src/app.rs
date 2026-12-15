@@ -352,6 +352,8 @@ impl YmApp {
             let mut last_vol_pct = 0u32;
             let mut last_queue_len = 0usize;
             let mut fast_mode = true;
+            #[cfg(all(target_os = "linux", target_env = "gnu"))]
+            let mut trim_accum = 0.0f32;
 
             loop {
                 let wait_ms = if fast_mode { 16 } else { 90 };
@@ -594,6 +596,21 @@ impl YmApp {
                     fast_mode = animating;
                     if dirty {
                         cx.notify();
+                    }
+
+                    // Periodically return freed glibc heap arenas back to the Linux kernel
+                    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+                    {
+                        trim_accum += dt;
+                        if trim_accum >= 5.0 {
+                            trim_accum = 0.0;
+                            unsafe extern "C" {
+                                fn malloc_trim(pad: usize) -> i32;
+                            }
+                            unsafe {
+                                malloc_trim(0);
+                            }
+                        }
                     }
                 });
                 if ok.is_err() {

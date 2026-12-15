@@ -58,7 +58,7 @@ jobs:
           tag_name: windows-portable
           name: YM-Rust Windows x64 Portable
           body: |
-            Портативная сборка **YM-Rust (`ym-native.exe`)** для Windows 10/11 x64 (Direct3D 11 + WASAPI + mimalloc).
+            Портативная сборка **YM-Rust (`ym-native.exe`)** для Windows 10/11 x64 (Direct3D 11 + WASAPI).
             Распакуй архив в любую папку и запускай `ym-native.exe` — все данные хранятся рядом в `data\`.
           files: dist/ym-native-windows-x64-portable.zip
           make_latest: true
