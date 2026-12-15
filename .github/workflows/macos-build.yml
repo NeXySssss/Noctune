@@ -1,0 +1,114 @@
+name: Build macOS Universal (.app / .dmg)
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - ".github/workflows/windows-portable.yml"
+      - "README.md"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  macos-universal:
+    runs-on: macos-14
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (arm64 + x86_64)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build Apple Silicon (aarch64-apple-darwin)
+        run: cargo build --release --target aarch64-apple-darwin -p ym-app
+
+      - name: Build Intel (x86_64-apple-darwin)
+        run: cargo build --release --target x86_64-apple-darwin -p ym-app
+
+      - name: Create Universal2 YM-Rust.app, .zip, and .dmg
+        run: |
+          set -euo pipefail
+          APP="dist/YM-Rust.app"
+          mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+
+          lipo -create \
+            target/aarch64-apple-darwin/release/ym-native \
+            target/x86_64-apple-darwin/release/ym-native \
+            -output "$APP/Contents/MacOS/ym-native"
+          chmod +x "$APP/Contents/MacOS/ym-native"
+          lipo -info "$APP/Contents/MacOS/ym-native"
+
+          cat > "$APP/Contents/Info.plist" << 'EOF'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleDevelopmentRegion</key>
+            <string>ru</string>
+            <key>CFBundleDisplayName</key>
+            <string>Яндекс Музыка</string>
+            <key>CFBundleExecutable</key>
+            <string>ym-native</string>
+            <key>CFBundleIdentifier</key>
+            <string>ru.nexys.ym-rust</string>
+            <key>CFBundleInfoDictionaryVersion</key>
+            <string>6.0</string>
+            <key>CFBundleName</key>
+            <string>YM-Rust</string>
+            <key>CFBundlePackageType</key>
+            <string>APPL</string>
+            <key>CFBundleShortVersionString</key>
+            <string>0.1.0</string>
+            <key>CFBundleVersion</key>
+            <string>1</string>
+            <key>LSMinimumSystemVersion</key>
+            <string>12.0</string>
+            <key>NSHighResolutionCapable</key>
+            <true/>
+            <key>NSSupportsAutomaticGraphicsSwitching</key>
+            <true/>
+          </dict>
+          </plist>
+          EOF
+
+          # Ad-hoc sign so macOS Apple Silicon allows launch cleanly (xattr -cr if Gatekeeper prompts)
+          codesign --force --deep --sign - "$APP"
+
+          # Create ZIP archive
+          (cd dist && ditto -c -k --sequesterRsrc --keepParent YM-Rust.app ym-native-macos-universal.zip)
+
+          # Create drag-and-drop DMG with /Applications shortcut
+          DMG_STAGE="dist/dmg-stage"
+          mkdir -p "$DMG_STAGE"
+          cp -R "$APP" "$DMG_STAGE/"
+          ln -s /Applications "$DMG_STAGE/Applications"
+          hdiutil create \
+            -volname "YM-Rust" \
+            -srcfolder "$DMG_STAGE" \
+            -ov \
+            -format UDZO \
+            dist/ym-native-macos-universal.dmg
+
+          ls -lh dist/ym-native-macos-universal.dmg dist/ym-native-macos-universal.zip
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: macos-universal
+          name: YM-Rust macOS Universal (Apple Silicon + Intel)
+          body: |
+            Нативная сборка **YM-Rust (`YM-Rust.app`)** для macOS 12+ (Universal2: Apple Silicon M1–M4 + Intel, Metal + CoreAudio).
+            Если macOS ругнётся на неподписанного разработчика, выполни в терминале:
+            ```bash
+            xattr -cr /Applications/YM-Rust.app
+            ```
+          files: |
+            dist/ym-native-macos-universal.dmg
+            dist/ym-native-macos-universal.zip
