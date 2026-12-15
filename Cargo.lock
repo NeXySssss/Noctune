@@ -5676,6 +5676,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 
 [[package]]
+name = "stratum-dsp"
+version = "2.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e3897af9ac19a515766f631ee5ee11d20f276408e4c2ee436838accefe5c43cd"
+dependencies = [
+ "log",
+ "rustfft",
+ "serde",
+]
+
+[[package]]
 name = "strength_reduce"
 version = "0.2.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7870,6 +7881,7 @@ dependencies = [
  "ringbuf",
  "rubato",
  "serde",
+ "stratum-dsp",
  "symphonia",
  "thiserror 2.0.21",
  "tracing",

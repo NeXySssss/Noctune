@@ -1,3 +1,6 @@
+use crate::dj::{
+    compute_beatmatch_ratio, DjConfig, DjTransitionProcessor, DjTransitionStyle, TrackDjAnalysis,
+};
 use crate::dsp::{r128_gain, EqSettings, OUTPUT_SAMPLE_RATE};
 use crate::sink::{start_audio_sink, AudioSinkHandle, OutputShared};
 use crate::source::{open_media_source, TrackMediaInput};
@@ -30,12 +33,18 @@ pub struct PlayTrackRequest {
     pub r128_lufs: Option<f32>,
     pub r128_peak: Option<f32>,
     pub start_playing: bool,
+    pub dj_analysis: Option<TrackDjAnalysis>,
 }
 
 #[derive(Debug, Clone)]
 pub enum AudioCommand {
     LoadTrack(PlayTrackRequest),
     PreloadNext(PlayTrackRequest),
+    UpdateTrackDjAnalysis {
+        track_id: String,
+        analysis: TrackDjAnalysis,
+    },
+    SetDjConfig(DjConfig),
     SetPlaying(bool),
     SeekSecs(f64),
     Stop,
@@ -57,6 +66,12 @@ pub struct AudioTelemetry {
     pub finished_counter: u64,
     pub gapless_switched_track_id: Option<String>,
     pub last_error: Option<String>,
+    pub dj_mixing: bool,
+    pub dj_mix_progress: f32,
+    pub current_bpm: Option<f32>,
+    pub current_camelot: Option<String>,
+    pub next_bpm: Option<f32>,
+    pub next_camelot: Option<String>,
 }
 
 pub struct AudioEngine {
@@ -165,6 +180,7 @@ struct ActiveDecoder {
     resamp_in_r: Vec<f32>,
     pending_out: Vec<f32>,
     pending_offset: usize,
+    decoded_frames: u64,
     eof: bool,
 }
 
@@ -218,8 +234,13 @@ impl ActiveDecoder {
             resamp_in_r: Vec::with_capacity(4096),
             pending_out: Vec::with_capacity(8192),
             pending_offset: 0,
+            decoded_frames: 0,
             eof: false,
         })
+    }
+
+    fn decoded_secs(&self) -> f64 {
+        self.decoded_frames as f64 / OUTPUT_SAMPLE_RATE as f64
     }
 
     fn seek(&mut self, secs: f64) -> Result<u64> {
@@ -239,7 +260,9 @@ impl ActiveDecoder {
         self.pending_out.clear();
         self.pending_offset = 0;
         self.eof = false;
-        Ok((secs * OUTPUT_SAMPLE_RATE as f64) as u64)
+        let fpos = (secs * OUTPUT_SAMPLE_RATE as f64) as u64;
+        self.decoded_frames = fpos;
+        Ok(fpos)
     }
 
     /// Decode next chunk into `self.pending_out` (48 kHz interleaved stereo `f32`).
@@ -304,6 +327,7 @@ impl ActiveDecoder {
                     }
                 }
                 if !self.pending_out.is_empty() {
+                    self.decoded_frames += (self.pending_out.len() / 2) as u64;
                     return Ok(true);
                 }
             } else {
@@ -316,6 +340,7 @@ impl ActiveDecoder {
                     self.pending_out.push(r);
                 }
                 if !self.pending_out.is_empty() {
+                    self.decoded_frames += (self.pending_out.len() / 2) as u64;
                     return Ok(true);
                 }
             }
@@ -334,7 +359,10 @@ fn decoder_loop(
     let mut active: Option<ActiveDecoder> = None;
     let mut preloaded: Option<ActiveDecoder> = None;
     let mut norm_enabled = true;
-    let mut _crossfade_secs = 0.0f32;
+    let mut crossfade_secs = 0.0f32;
+    let mut dj_cfg = DjConfig::default();
+    let mut dj_proc: Option<DjTransitionProcessor> = None;
+    let mut mix_out_buf: Vec<f32> = Vec::with_capacity(8192);
     let mut flush_ring = false;
 
     loop {
@@ -357,12 +385,21 @@ fn decoder_loop(
                 }
                 Ok(AudioCommand::LoadTrack(req)) => {
                     shared.playing.store(false, Ordering::Release);
+                    dj_proc = None;
                     {
                         let mut t = telemetry.lock();
                         t.track_id = Some(req.track_id.clone());
                         t.duration_secs = req.duration_ms as f64 / 1000.0;
                         t.is_buffering = true;
                         t.last_error = None;
+                        t.dj_mixing = false;
+                        t.dj_mix_progress = 0.0;
+                        t.current_bpm = req.dj_analysis.as_ref().map(|a| a.bpm).filter(|&b| b > 0.0);
+                        t.current_camelot = req
+                            .dj_analysis
+                            .as_ref()
+                            .map(|a| a.camelot.clone())
+                            .filter(|s| !s.is_empty());
                     }
                     // If this exact track was already preloaded for gapless, grab it instantly!
                     let opened = if preloaded
@@ -370,7 +407,11 @@ fn decoder_loop(
                         .map(|p| p.req.track_id == req.track_id)
                         .unwrap_or(false)
                     {
-                        Ok(preloaded.take().unwrap())
+                        let mut d = preloaded.take().unwrap();
+                        if d.req.dj_analysis.is_none() {
+                            d.req.dj_analysis = req.dj_analysis.clone();
+                        }
+                        Ok(d)
                     } else {
                         preloaded = None;
                         ActiveDecoder::open(req.clone())
@@ -382,12 +423,28 @@ fn decoder_loop(
                             shared.flush_requested.store(true, Ordering::Release);
                             base_pos_frames.store(0, Ordering::Relaxed);
                             shared.played_frames.store(0, Ordering::Relaxed);
+                            let cur_bpm = dec
+                                .req
+                                .dj_analysis
+                                .as_ref()
+                                .map(|a| a.bpm)
+                                .filter(|&b| b > 0.0);
+                            let cur_cam = dec
+                                .req
+                                .dj_analysis
+                                .as_ref()
+                                .map(|a| a.camelot.clone())
+                                .filter(|s| !s.is_empty());
                             active = Some(dec);
                             flush_ring = true;
                             {
                                 let mut t = telemetry.lock();
                                 t.is_buffering = false;
                                 t.is_playing = req.start_playing;
+                                t.current_bpm = cur_bpm;
+                                t.current_camelot = cur_cam;
+                                t.next_bpm = None;
+                                t.next_camelot = None;
                             }
                             shared.playing.store(req.start_playing, Ordering::Release);
                         }
@@ -402,25 +459,80 @@ fn decoder_loop(
                     }
                 }
                 Ok(AudioCommand::PreloadNext(req)) => {
-                    if preloaded
-                        .as_ref()
-                        .map(|p| p.req.track_id != req.track_id)
-                        .unwrap_or(true)
+                    if dj_proc.is_none()
+                        && preloaded
+                            .as_ref()
+                            .map(|p| p.req.track_id != req.track_id)
+                            .unwrap_or(true)
                     {
                         match ActiveDecoder::open(req) {
-                            Ok(dec) => preloaded = Some(dec),
+                            Ok(dec) => {
+                                let nb = dec
+                                    .req
+                                    .dj_analysis
+                                    .as_ref()
+                                    .map(|a| a.bpm)
+                                    .filter(|&b| b > 0.0);
+                                let nc = dec
+                                    .req
+                                    .dj_analysis
+                                    .as_ref()
+                                    .map(|a| a.camelot.clone())
+                                    .filter(|s| !s.is_empty());
+                                preloaded = Some(dec);
+                                let mut t = telemetry.lock();
+                                t.next_bpm = nb;
+                                t.next_camelot = nc;
+                            }
                             Err(e) => tracing::warn!("Gapless preload skipped: {e:#}"),
                         }
                     }
                 }
-                Ok(AudioCommand::SeekSecs(secs)) => {
+                Ok(AudioCommand::UpdateTrackDjAnalysis { track_id, analysis }) => {
+                    let bpm_opt = (analysis.bpm > 0.0).then_some(analysis.bpm);
+                    let cam_opt = (!analysis.camelot.is_empty()).then(|| analysis.camelot.clone());
                     if let Some(ref mut dec) = active {
+                        if dec.req.track_id == track_id {
+                            dec.req.dj_analysis = Some(analysis.clone());
+                            let mut t = telemetry.lock();
+                            t.current_bpm = bpm_opt;
+                            t.current_camelot = cam_opt.clone();
+                        }
+                    }
+                    if let Some(ref mut pdec) = preloaded {
+                        if pdec.req.track_id == track_id {
+                            pdec.req.dj_analysis = Some(analysis);
+                            let mut t = telemetry.lock();
+                            t.next_bpm = bpm_opt;
+                            t.next_camelot = cam_opt;
+                        }
+                    }
+                }
+                Ok(AudioCommand::SetDjConfig(cfg)) => {
+                    dj_cfg = cfg;
+                    if !dj_cfg.enabled && dj_proc.is_some() {
+                        dj_proc = None;
+                        if let Some(ref dec) = active {
+                            apply_track_norm(&shared, &dec.req, norm_enabled);
+                        }
+                        let mut t = telemetry.lock();
+                        t.dj_mixing = false;
+                        t.dj_mix_progress = 0.0;
+                    }
+                }
+                Ok(AudioCommand::SeekSecs(secs)) => {
+                    dj_proc = None;
+                    if let Some(ref mut dec) = active {
+                        apply_track_norm(&shared, &dec.req, norm_enabled);
                         match dec.seek(secs) {
                             Ok(frame_pos) => {
                                 shared.flush_requested.store(true, Ordering::Release);
                                 base_pos_frames.store(frame_pos, Ordering::Relaxed);
                                 shared.played_frames.store(0, Ordering::Relaxed);
                                 flush_ring = true;
+                                let mut t = telemetry.lock();
+                                t.dj_mixing = false;
+                                t.dj_mix_progress = 0.0;
                             }
                             Err(e) => tracing::warn!("Seek failed: {e:#}"),
                         }
@@ -429,6 +541,7 @@ fn decoder_loop(
                 Ok(AudioCommand::Stop) => {
                     shared.playing.store(false, Ordering::Release);
                     shared.flush_requested.store(true, Ordering::Release);
+                    dj_proc = None;
                     active = None;
                     preloaded = None;
                     base_pos_frames.store(0, Ordering::Relaxed);
@@ -436,17 +549,21 @@ fn decoder_loop(
                     let mut t = telemetry.lock();
                     t.is_playing = false;
                     t.is_buffering = false;
+                    t.dj_mixing = false;
+                    t.dj_mix_progress = 0.0;
                 }
                 Ok(AudioCommand::SetNormalization(en)) => {
                     norm_enabled = en;
-                    if let Some(ref dec) = active {
-                        apply_track_norm(&shared, &dec.req, norm_enabled);
-                    } else {
-                        shared.dsp.lock().set_norm_gain(1.0);
+                    if dj_proc.is_none() {
+                        if let Some(ref dec) = active {
+                            apply_track_norm(&shared, &dec.req, norm_enabled);
+                        } else {
+                            shared.dsp.lock().set_norm_gain(1.0);
+                        }
                     }
                 }
                 Ok(AudioCommand::SetCrossfadeSecs(s)) => {
-                    _crossfade_secs = s.clamp(0.0, 10.0);
+                    crossfade_secs = s.clamp(0.0, 14.0);
                 }
                 Ok(AudioCommand::SetPlaying(_))
                 | Ok(AudioCommand::SetVolume(_))
@@ -465,13 +582,207 @@ fn decoder_loop(
             continue;
         };
 
+        // Check if we should engage Dual-Deck AI DJ / Crossfade transition!
+        if dj_proc.is_none() && (dj_cfg.enabled || crossfade_secs > 0.5) {
+            if let Some(ref mut next_dec) = preloaded {
+                let dur_a = dec.req.duration_ms as f64 / 1000.0;
+                let style = if dj_cfg.enabled {
+                    dj_cfg.style
+                } else {
+                    DjTransitionStyle::SmoothPower
+                };
+                let t_secs = if dj_cfg.enabled {
+                    if style == DjTransitionStyle::QuickCut {
+                        dj_cfg.transition_secs.min(4.0).max(2.5)
+                    } else {
+                        dj_cfg.transition_secs.clamp(4.0, 18.0)
+                    }
+                } else {
+                    crossfade_secs
+                };
+
+                if dur_a > (t_secs as f64 + 6.0) {
+                    let trigger_secs = if dj_cfg.enabled {
+                        if let Some(ref a) = dec.req.dj_analysis {
+                            a.outro_cue_secs
+                                .clamp((dur_a - t_secs as f64 - 6.0).max(8.0), dur_a - 3.5)
+                        } else {
+                            (dur_a - t_secs as f64).max(dur_a * 0.5)
+                        }
+                    } else {
+                        (dur_a - t_secs as f64).max(dur_a * 0.5)
+                    };
+
+                    if dec.decoded_secs() >= trigger_secs {
+                        // Seek incoming Deck B to its smart intro cue point (skips dead silence!)
+                        if dj_cfg.enabled {
+                            if let Some(ref b) = next_dec.req.dj_analysis {
+                                if b.intro_cue_secs > 0.35 && b.intro_cue_secs < 10.0 {
+                                    let _ = next_dec.seek(b.intro_cue_secs);
+                                }
+                            }
+                        }
+
+                        let bpm_a = dec.req.dj_analysis.as_ref().map(|a| a.bpm).unwrap_or(0.0);
+                        let bpm_b = next_dec.req.dj_analysis.as_ref().map(|a| a.bpm).unwrap_or(0.0);
+                        let ratio = if dj_cfg.enabled && dj_cfg.beatmatch {
+                            compute_beatmatch_ratio(bpm_a, bpm_b)
+                        } else {
+                            1.0
+                        };
+
+                        let gain_a = if norm_enabled {
+                            if let (Some(lufs), Some(peak)) = (dec.req.r128_lufs, dec.req.r128_peak) {
+                                r128_gain(lufs, peak)
+                            } else {
+                                1.0
+                            }
+                        } else {
+                            1.0
+                        };
+                        let gain_b = if norm_enabled {
+                            if let (Some(lufs), Some(peak)) =
+                                (next_dec.req.r128_lufs, next_dec.req.r128_peak)
+                            {
+                                r128_gain(lufs, peak)
+                            } else {
+                                1.0
+                            }
+                        } else {
+                            1.0
+                        };
+
+                        // Hand per-deck loudness normalization to DjTransitionProcessor during blend
+                        shared.dsp.lock().set_norm_gain(1.0);
+                        dj_proc = Some(DjTransitionProcessor::new(
+                            style, t_secs, ratio, gain_a, gain_b,
+                        ));
+                        let mut t = telemetry.lock();
+                        t.dj_mixing = true;
+                        t.dj_mix_progress = 0.0;
+                    }
+                }
+            }
+        }
+
         // Wait briefly if ringbuf has plenty of samples already
         if prod.vacant_len() < 2048 {
             std::thread::sleep(Duration::from_millis(4));
             continue;
         }
 
-        // Push pending samples first
+        // ── Dual-Deck Active DJ Transition Mixing Path ──
+        if let Some(ref mut proc) = dj_proc {
+            let mut promote_next = false;
+
+            if let Some(ref mut next_dec) = preloaded {
+                // Keep Deck B fed ahead of Deck A
+                while proc.deck_b_available_frames() < 1536 && !next_dec.eof {
+                    if next_dec.pending_offset < next_dec.pending_out.len() {
+                        proc.push_deck_b(&next_dec.pending_out[next_dec.pending_offset..]);
+                        next_dec.pending_offset = next_dec.pending_out.len();
+                    } else {
+                        match next_dec.decode_next_packet() {
+                            Ok(true) => {
+                                proc.push_deck_b(&next_dec.pending_out[next_dec.pending_offset..]);
+                                next_dec.pending_offset = next_dec.pending_out.len();
+                            }
+                            Ok(false) | Err(_) => break,
+                        }
+                    }
+                }
+
+                // Ensure Deck A has samples to mix
+                if dec.pending_offset >= dec.pending_out.len() && !dec.eof {
+                    let _ = dec.decode_next_packet();
+                }
+
+                if dec.pending_offset < dec.pending_out.len() && proc.deck_b_available_frames() > 0 {
+                    mix_out_buf.clear();
+                    let consumed_frames =
+                        proc.mix_frames(&dec.pending_out[dec.pending_offset..], &mut mix_out_buf);
+                    dec.pending_offset += consumed_frames * 2;
+                    let mut off = 0;
+                    while off < mix_out_buf.len() {
+                        let pushed = prod.push_slice(&mix_out_buf[off..]);
+                        off += pushed;
+                        if off < mix_out_buf.len() {
+                            std::thread::sleep(Duration::from_millis(2));
+                        }
+                    }
+                    telemetry.lock().dj_mix_progress = proc.progress();
+                } else {
+                    promote_next = true;
+                }
+
+                if proc.is_done() || dec.eof {
+                    promote_next = true;
+                }
+            } else {
+                // Preloaded disappeared unexpectedly
+                dj_proc = None;
+                apply_track_norm(&shared, &dec.req, norm_enabled);
+                let mut t = telemetry.lock();
+                t.dj_mixing = false;
+                t.dj_mix_progress = 0.0;
+            }
+
+            if promote_next {
+                let leftover_b = dj_proc
+                    .take()
+                    .map(|mut p| p.drain_remaining_deck_b())
+                    .unwrap_or_default();
+                if let Some(mut next_dec) = preloaded.take() {
+                    if !leftover_b.is_empty() {
+                        let mut combined = leftover_b;
+                        if next_dec.pending_offset < next_dec.pending_out.len() {
+                            combined.extend_from_slice(&next_dec.pending_out[next_dec.pending_offset..]);
+                        }
+                        next_dec.pending_out = combined;
+                        next_dec.pending_offset = 0;
+                    }
+                    let next_id = next_dec.req.track_id.clone();
+                    let next_dur = next_dec.req.duration_ms as f64 / 1000.0;
+                    let buffered_frames = (prod.occupied_len() / 2) as u64;
+                    let cur_deck_b_pos = next_dec
+                        .decoded_frames
+                        .saturating_sub((next_dec.pending_out.len() / 2) as u64)
+                        .saturating_sub(buffered_frames);
+                    let cur_bpm = next_dec
+                        .req
+                        .dj_analysis
+                        .as_ref()
+                        .map(|a| a.bpm)
+                        .filter(|&b| b > 0.0);
+                    let cur_cam = next_dec
+                        .req
+                        .dj_analysis
+                        .as_ref()
+                        .map(|a| a.camelot.clone())
+                        .filter(|s| !s.is_empty());
+
+                    apply_track_norm(&shared, &next_dec.req, norm_enabled);
+                    base_pos_frames.store(cur_deck_b_pos, Ordering::Relaxed);
+                    shared.played_frames.store(0, Ordering::Relaxed);
+                    active = Some(next_dec);
+
+                    let mut t = telemetry.lock();
+                    t.track_id = Some(next_id.clone());
+                    t.duration_secs = next_dur;
+                    t.gapless_switched_track_id = Some(next_id);
+                    t.finished_counter = t.finished_counter.wrapping_add(1);
+                    t.dj_mixing = false;
+                    t.dj_mix_progress = 0.0;
+                    t.current_bpm = cur_bpm;
+                    t.current_camelot = cur_cam;
+                    t.next_bpm = None;
+                    t.next_camelot = None;
+                }
+            }
+            continue;
+        }
+
+        // Push pending samples first (single-deck normal path)
         if dec.pending_offset < dec.pending_out.len() {
             let pushed = prod.push_slice(&dec.pending_out[dec.pending_offset..]);
             dec.pending_offset += pushed;
@@ -492,6 +803,18 @@ fn decoder_loop(
                 if let Some(next_dec) = preloaded.take() {
                     let next_id = next_dec.req.track_id.clone();
                     let next_dur = next_dec.req.duration_ms as f64 / 1000.0;
+                    let cur_bpm = next_dec
+                        .req
+                        .dj_analysis
+                        .as_ref()
+                        .map(|a| a.bpm)
+                        .filter(|&b| b > 0.0);
+                    let cur_cam = next_dec
+                        .req
+                        .dj_analysis
+                        .as_ref()
+                        .map(|a| a.camelot.clone())
+                        .filter(|s| !s.is_empty());
                     apply_track_norm(&shared, &next_dec.req, norm_enabled);
                     base_pos_frames.store(0, Ordering::Relaxed);
                     shared.played_frames.store(0, Ordering::Relaxed);
@@ -501,6 +824,10 @@ fn decoder_loop(
                     t.duration_secs = next_dur;
                     t.gapless_switched_track_id = Some(next_id);
                     t.finished_counter = t.finished_counter.wrapping_add(1);
+                    t.current_bpm = cur_bpm;
+                    t.current_camelot = cur_cam;
+                    t.next_bpm = None;
+                    t.next_camelot = None;
                 } else {
                     // Wait for ringbuf to finish playing out remaining buffered samples
                     if prod.occupied_len() > 256 && shared.playing.load(Ordering::Acquire) {

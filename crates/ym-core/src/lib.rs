@@ -13,7 +13,10 @@ use ym_api::{
     SearchResponse, StoredAuth, Track, TrackLyrics, WaveSettingsResponse, YmClient, YnisonClient,
     YnisonSnapshot,
 };
-use ym_audio::{AudioCommand, AudioEngine, EqSettings, PlayTrackRequest, TrackMediaInput};
+use ym_audio::{
+    analyze_track_media, plan_dj_mix_order, AudioCommand, AudioEngine, DjConfig, DjTransitionStyle,
+    EqSettings, PlayTrackRequest, TrackDjAnalysis, TrackMediaInput,
+};
 use ym_cache::{AppSettings, CacheStore, RepeatMode};
 use ym_os_media::{
     DiscordPresence, DiscordRpcClient, MediaEvent, MediaStateSnapshot, OsMediaController,
@@ -58,6 +61,16 @@ pub struct PlayerUiState {
     pub volume: f32,
     pub muted: bool,
     pub shuffle: bool,
+    pub smart_shuffle: bool,
+    pub ai_injected_ids: HashSet<String>,
+    pub dj_enabled: bool,
+    pub dj_style: DjTransitionStyle,
+    pub dj_transition_secs: f32,
+    pub dj_beatmatch: bool,
+    pub dj_mixing: bool,
+    pub dj_mix_progress: f32,
+    pub dj_sorting: bool,
+    pub dj_analyses: HashMap<String, TrackDjAnalysis>,
     pub repeat: RepeatMode,
     pub queue: Vec<Track>,
     pub queue_index: usize,
@@ -100,6 +113,7 @@ pub struct PlayerCore {
     last_finished_counter: Arc<RwLock<u64>>,
     liked_revision: Arc<RwLock<i64>>,
     cover_map: Arc<RwLock<HashMap<String, PathBuf>>>,
+    dj_inflight: Arc<RwLock<HashSet<String>>>,
 }
 
 impl PlayerCore {
@@ -113,7 +127,15 @@ impl PlayerCore {
         audio.send(AudioCommand::SetMuted(settings.muted));
         audio.send(AudioCommand::SetEq(settings.eq.clone()));
         audio.send(AudioCommand::SetNormalization(settings.normalization));
+        let dj_style = DjTransitionStyle::from_str_id(&settings.dj_style);
+        let dj_cfg = DjConfig {
+            enabled: settings.dj_enabled,
+            style: dj_style,
+            transition_secs: settings.dj_transition_secs.clamp(4.0, 18.0),
+            beatmatch: settings.dj_beatmatch,
+        };
         audio.send(AudioCommand::SetCrossfadeSecs(settings.crossfade_secs));
+        audio.send(AudioCommand::SetDjConfig(dj_cfg));
 
         let (os_media, mut media_rx) = OsMediaController::start(bus_suffix, enable_tray).await?;
         let os_media = Arc::new(os_media);
@@ -136,6 +158,11 @@ impl PlayerCore {
             volume: settings.volume,
             muted: settings.muted,
             shuffle: settings.shuffle,
+            smart_shuffle: settings.smart_shuffle,
+            dj_enabled: settings.dj_enabled,
+            dj_style,
+            dj_transition_secs: settings.dj_transition_secs.clamp(4.0, 18.0),
+            dj_beatmatch: settings.dj_beatmatch,
             repeat: settings.repeat,
             liked_ids: cached_liked_ids,
             liked_tracks: cached_likes,
@@ -162,6 +189,7 @@ impl PlayerCore {
             last_finished_counter: Arc::new(RwLock::new(0)),
             liked_revision: Arc::new(RwLock::new(likes_rev)),
             cover_map: Arc::new(RwLock::new(HashMap::new())),
+            dj_inflight: Arc::new(RwLock::new(HashSet::new())),
         });
 
         // Background task 1: Handle incoming MPRIS / tray events
@@ -509,6 +537,7 @@ impl PlayerCore {
             let mut st = self.state.write();
             st.wave_active = false;
             st.wave_title.clear();
+            st.ai_injected_ids.clear();
         }
         let idx = start_index.min(tracks.len() - 1);
         {
@@ -564,6 +593,7 @@ impl PlayerCore {
     }
 
     async fn resolve_track_request(&self, track: &Track, start_playing: bool) -> Result<(PlayTrackRequest, String)> {
+        let cached_dj = self.state.read().dj_analyses.get(&track.id).cloned();
         // 1. Offline local file takes priority — zero network, instant play!
         if let Some(off) = self.cache.get_offline_track(&track.id) {
             let badge = format!("OFFLINE {}", off.codec.to_uppercase());
@@ -578,6 +608,7 @@ impl PlayerCore {
                     r128_lufs: track.r128.as_ref().map(|r| r.i),
                     r128_peak: track.r128.as_ref().map(|r| r.tp),
                     start_playing,
+                    dj_analysis: cached_dj,
                 },
                 badge,
             ));
@@ -610,9 +641,46 @@ impl PlayerCore {
                 r128_lufs: track.r128.as_ref().map(|r| r.i),
                 r128_peak: track.r128.as_ref().map(|r| r.tp),
                 start_playing,
+                dj_analysis: cached_dj,
             },
             badge,
         ))
+    }
+
+    fn spawn_dj_analyze(self: &Arc<Self>, req: &PlayTrackRequest) {
+        if !self.state.read().dj_enabled {
+            return;
+        }
+        if req.dj_analysis.is_some()
+            || self.state.read().dj_analyses.contains_key(&req.track_id)
+        {
+            return;
+        }
+        {
+            let mut inf = self.dj_inflight.write();
+            if !inf.insert(req.track_id.clone()) {
+                return;
+            }
+        }
+        let me = self.clone();
+        let tid = req.track_id.clone();
+        let media = req.media.clone();
+        let dur_ms = req.duration_ms;
+        tokio::spawn(async move {
+            let tid_inner = tid.clone();
+            let res = tokio::task::spawn_blocking(move || analyze_track_media(&media, dur_ms)).await;
+            me.dj_inflight.write().remove(&tid_inner);
+            if let Ok(Ok(analysis)) = res {
+                me.state
+                    .write()
+                    .dj_analyses
+                    .insert(tid_inner.clone(), analysis.clone());
+                me.audio.send(AudioCommand::UpdateTrackDjAnalysis {
+                    track_id: tid_inner,
+                    analysis,
+                });
+            }
+        });
     }
 
     async fn play_current_index(self: &Arc<Self>, start_playing: bool) {
@@ -652,6 +720,7 @@ impl PlayerCore {
         match self.resolve_track_request(&track, start_playing).await {
             Ok((req, badge)) => {
                 self.state.write().quality_badge = badge;
+                self.spawn_dj_analyze(&req);
                 self.audio.send(AudioCommand::LoadTrack(req));
                 self.send_rotor_feedback("trackStarted", &track.id, None);
                 self.push_mpris_now().await;
@@ -694,6 +763,7 @@ impl PlayerCore {
         let me = self.clone();
         tokio::spawn(async move {
             if let Ok((req, _)) = me.resolve_track_request(&next, true).await {
+                me.spawn_dj_analyze(&req);
                 me.audio.send(AudioCommand::PreloadNext(req));
             }
         });
@@ -909,8 +979,402 @@ impl PlayerCore {
     pub fn set_shuffle(&self, val: bool) {
         let mut st = self.state.write();
         st.shuffle = val;
+        if !val {
+            st.smart_shuffle = false;
+            st.settings.smart_shuffle = false;
+        }
         st.settings.shuffle = val;
         let _ = st.settings.save();
+    }
+
+    /// Spotify-style 3-mode Shuffle cycle: Off -> Shuffle -> Smart Shuffle (AI) -> Off.
+    pub async fn cycle_shuffle_mode(self: &Arc<Self>, seed_hint: Option<String>) {
+        let next_mode = {
+            let st = self.state.read();
+            if !st.shuffle && !st.smart_shuffle {
+                1u8 // Regular Shuffle
+            } else if st.shuffle && !st.smart_shuffle {
+                2u8 // Smart Shuffle (AI)
+            } else {
+                0u8 // Off
+            }
+        };
+
+        match next_mode {
+            1 => {
+                {
+                    let mut st = self.state.write();
+                    st.shuffle = true;
+                    st.smart_shuffle = false;
+                    st.settings.shuffle = true;
+                    st.settings.smart_shuffle = false;
+                    let _ = st.settings.save();
+                }
+                self.shuffle_upcoming_queue();
+                self.emit(CoreNotification::Toast("Перемешивание включено".into()));
+            }
+            2 => {
+                {
+                    let mut st = self.state.write();
+                    st.shuffle = true;
+                    st.smart_shuffle = true;
+                    st.settings.shuffle = true;
+                    st.settings.smart_shuffle = true;
+                    let _ = st.settings.save();
+                }
+                self.emit(CoreNotification::Toast(
+                    "Умный шафл ✦ — подбираю подходящие треки...".into(),
+                ));
+                self.inject_smart_shuffle_tracks(seed_hint).await;
+            }
+            _ => {
+                {
+                    let mut st = self.state.write();
+                    st.shuffle = false;
+                    st.smart_shuffle = false;
+                    st.settings.shuffle = false;
+                    st.settings.smart_shuffle = false;
+                    let cur_idx = st.queue_index;
+                    let injected = st.ai_injected_ids.clone();
+                    if !injected.is_empty() && cur_idx + 1 < st.queue.len() {
+                        let tail: Vec<Track> = st
+                            .queue
+                            .drain((cur_idx + 1)..)
+                            .filter(|t| !injected.contains(&t.id))
+                            .collect();
+                        st.queue.extend(tail);
+                    }
+                    st.ai_injected_ids.clear();
+                    let _ = st.settings.save();
+                }
+                *self.preloaded_track_id.write() = None;
+                self.maybe_preload_next().await;
+                self.emit(CoreNotification::Toast("Перемешивание выключено".into()));
+            }
+        }
+    }
+
+    fn shuffle_upcoming_queue(&self) {
+        let mut st = self.state.write();
+        let start = st.queue_index + 1;
+        if start + 1 >= st.queue.len() {
+            return;
+        }
+        let mut x = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(42);
+        let len = st.queue.len();
+        for i in (start + 1..len).rev() {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            let j = start + (x as usize) % (i - start + 1);
+            st.queue.swap(i, j);
+        }
+    }
+
+    /// Fetch AI recommendations from Yandex Rotor seeded by the current queue/playlist and interleave
+    /// them into the upcoming queue (just like Spotify Smart Shuffle!).
+    pub async fn inject_smart_shuffle_tracks(self: &Arc<Self>, seed_hint: Option<String>) {
+        let Some(cli) = self.client() else { return };
+
+        let (existing_ids, disliked, seeds) = {
+            let st = self.state.read();
+            let existing: HashSet<String> = st.queue.iter().map(|t| t.id.clone()).collect();
+            let disliked = st.disliked_ids.clone();
+            let mut seeds = Vec::new();
+            if let Some(hint) = seed_hint {
+                seeds.push(hint);
+            } else {
+                // Seed from current track + up to 2 sample tracks from the queue
+                if let Some(ref cur) = st.current_track {
+                    seeds.push(format!("track:{}", cur.id));
+                }
+                let step = (st.queue.len() / 3).max(1);
+                for tr in st.queue.iter().step_by(step).take(3) {
+                    let s = format!("track:{}", tr.id);
+                    if !seeds.contains(&s) && seeds.len() < 3 {
+                        seeds.push(s);
+                    }
+                }
+                if seeds.is_empty() {
+                    seeds.push("user:onyourwave".into());
+                }
+            }
+            (existing, disliked, seeds)
+        };
+
+        // Query Rotor AI session (fallback to first single seed if multi-seed rejected)
+        let mut candidates: Vec<Track> = Vec::new();
+        let resp = match cli.rotor_session_new(seeds.clone()).await {
+            Ok(r) => Ok(r),
+            Err(_) if seeds.len() > 1 => cli.rotor_session_new(vec![seeds[0].clone()]).await,
+            Err(e) => Err(e),
+        };
+        if let Ok(r) = resp {
+            for item in r.sequence {
+                let tr = item.track;
+                if !existing_ids.contains(&tr.id)
+                    && !disliked.contains(&tr.id)
+                    && !candidates.iter().any(|c| c.id == tr.id)
+                {
+                    candidates.push(tr);
+                }
+            }
+            // Pull one extra batch if we got fewer than 8 fresh recs
+            if candidates.len() < 8 {
+                let qids: Vec<String> = candidates.iter().map(|t| t.id.clone()).collect();
+                if let Ok(more) = cli.rotor_session_tracks(&r.radio_session_id, &qids).await {
+                    for item in more.sequence {
+                        let tr = item.track;
+                        if !existing_ids.contains(&tr.id)
+                            && !disliked.contains(&tr.id)
+                            && !candidates.iter().any(|c| c.id == tr.id)
+                        {
+                            candidates.push(tr);
+                        }
+                    }
+                }
+            }
+        }
+
+        if candidates.is_empty() {
+            self.emit(CoreNotification::Toast(
+                "Умный шафл ✦: не удалось подобрать новые треки".into(),
+            ));
+            return;
+        }
+
+        candidates.truncate(12);
+        let added_count = candidates.len();
+        {
+            let mut st = self.state.write();
+            let cur_idx = st.queue_index;
+            let tail: Vec<Track> = if cur_idx + 1 < st.queue.len() {
+                st.queue.drain((cur_idx + 1)..).collect()
+            } else {
+                Vec::new()
+            };
+            let mut merged = Vec::with_capacity(tail.len() + candidates.len());
+            let mut ai_iter = candidates.into_iter();
+            if tail.is_empty() {
+                for ai_tr in ai_iter {
+                    st.ai_injected_ids.insert(ai_tr.id.clone());
+                    merged.push(ai_tr);
+                }
+            } else {
+                for (i, tr) in tail.into_iter().enumerate() {
+                    merged.push(tr);
+                    // Interleave 1 AI track after every 2 user tracks (positions 1, 4, 7, ...)
+                    if i % 2 == 1 {
+                        if let Some(ai_tr) = ai_iter.next() {
+                            st.ai_injected_ids.insert(ai_tr.id.clone());
+                            merged.push(ai_tr);
+                        }
+                    }
+                }
+                for ai_tr in ai_iter {
+                    st.ai_injected_ids.insert(ai_tr.id.clone());
+                    merged.push(ai_tr);
+                }
+            }
+            st.queue.extend(merged);
+        }
+
+        *self.preloaded_track_id.write() = None;
+        self.maybe_preload_next().await;
+        self.emit(CoreNotification::Toast(format!(
+            "Умный шафл ✦: добавлено {added_count} треков в очередь"
+        )));
+    }
+
+    /// Start a queue directly in Spotify-style Smart Shuffle mode.
+    pub async fn play_queue_smart_shuffle(
+        self: &Arc<Self>,
+        mut tracks: Vec<Track>,
+        seed_hint: Option<String>,
+    ) {
+        if tracks.is_empty() {
+            return;
+        }
+        // Shuffle initial list
+        if tracks.len() > 1 {
+            let mut x = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(7);
+            for i in (1..tracks.len()).rev() {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                let j = (x as usize) % (i + 1);
+                tracks.swap(i, j);
+            }
+        }
+        {
+            let mut st = self.state.write();
+            st.shuffle = true;
+            st.smart_shuffle = true;
+            st.ai_injected_ids.clear();
+            st.settings.shuffle = true;
+            st.settings.smart_shuffle = true;
+            let _ = st.settings.save();
+        }
+        self.play_queue(tracks, 0, false).await;
+        self.inject_smart_shuffle_tracks(seed_hint).await;
+    }
+
+    /// Configure the real-time stratum-dsp AI DJ automix engine.
+    pub async fn set_dj_config(
+        self: &Arc<Self>,
+        enabled: bool,
+        style: DjTransitionStyle,
+        transition_secs: f32,
+        beatmatch: bool,
+    ) {
+        let secs = transition_secs.clamp(4.0, 18.0);
+        let cfg = DjConfig {
+            enabled,
+            style,
+            transition_secs: secs,
+            beatmatch,
+        };
+        {
+            let mut st = self.state.write();
+            st.dj_enabled = enabled;
+            st.dj_style = style;
+            st.dj_transition_secs = secs;
+            st.dj_beatmatch = beatmatch;
+            st.settings.dj_enabled = enabled;
+            st.settings.dj_style = style.as_str_id().to_string();
+            st.settings.dj_transition_secs = secs;
+            st.settings.dj_beatmatch = beatmatch;
+            let _ = st.settings.save();
+        }
+        self.audio.send(AudioCommand::SetDjConfig(cfg));
+
+        if enabled {
+            // Immediately analyze active & next tracks if playing
+            let cur_track = self.state.read().current_track.clone();
+            if let Some(tr) = cur_track {
+                if !self.state.read().dj_analyses.contains_key(&tr.id) {
+                    if let Ok((req, _)) = self.resolve_track_request(&tr, true).await {
+                        self.spawn_dj_analyze(&req);
+                    }
+                }
+            }
+            *self.preloaded_track_id.write() = None;
+            self.maybe_preload_next().await;
+        }
+    }
+
+    /// Analyze upcoming tracks with `stratum-dsp` (BPM + Camelot key) and reorder the queue into
+    /// a harmonically smooth DJ set!
+    pub async fn sort_queue_for_dj_mix(self: &Arc<Self>) {
+        let (cur_track, upcoming) = {
+            let mut st = self.state.write();
+            if st.dj_sorting {
+                return;
+            }
+            let start = st.queue_index + 1;
+            if start + 1 >= st.queue.len() {
+                self.emit(CoreNotification::Toast(
+                    "В очереди мало треков для DJ-сортировки".into(),
+                ));
+                return;
+            }
+            st.dj_sorting = true;
+            let cur = st.current_track.clone();
+            let batch: Vec<Track> = st.queue[start..].iter().take(12).cloned().collect();
+            (cur, batch)
+        };
+
+        self.emit(CoreNotification::Toast(format!(
+            "AI DJ: анализирую BPM и тональность {} треков...",
+            upcoming.len()
+        )));
+
+        // Analyze current + up to 12 upcoming tracks (cached tracks skip instantly!)
+        let mut to_analyze = Vec::new();
+        if let Some(ref c) = cur_track {
+            to_analyze.push(c.clone());
+        }
+        to_analyze.extend(upcoming.iter().cloned());
+
+        for tr in to_analyze {
+            if self.state.read().dj_analyses.contains_key(&tr.id) {
+                continue;
+            }
+            if let Ok((req, _)) = self.resolve_track_request(&tr, false).await {
+                let media = req.media;
+                let dur_ms = req.duration_ms;
+                if let Ok(Ok(analysis)) =
+                    tokio::task::spawn_blocking(move || analyze_track_media(&media, dur_ms)).await
+                {
+                    self.state
+                        .write()
+                        .dj_analyses
+                        .insert(tr.id.clone(), analysis.clone());
+                    self.audio.send(AudioCommand::UpdateTrackDjAnalysis {
+                        track_id: tr.id,
+                        analysis,
+                    });
+                }
+            }
+        }
+
+        let ordered_count = {
+            let mut st = self.state.write();
+            st.dj_sorting = false;
+            let start = st.queue_index + 1;
+            let batch_len = st.queue.len().saturating_sub(start).min(12);
+            if batch_len >= 2 {
+                let anchor = st
+                    .current_track
+                    .as_ref()
+                    .and_then(|c| st.dj_analyses.get(&c.id))
+                    .cloned();
+                let slice_analyses: Vec<Option<TrackDjAnalysis>> = st.queue[start..start + batch_len]
+                    .iter()
+                    .map(|t| st.dj_analyses.get(&t.id).cloned())
+                    .collect();
+                let order = plan_dj_mix_order(&slice_analyses, anchor.as_ref());
+                let old_slice: Vec<Track> = st.queue[start..start + batch_len].to_vec();
+                for (dst, src_idx) in order.into_iter().enumerate() {
+                    st.queue[start + dst] = old_slice[src_idx].clone();
+                }
+                batch_len
+            } else {
+                0
+            }
+        };
+
+        *self.preloaded_track_id.write() = None;
+        self.maybe_preload_next().await;
+
+        if ordered_count >= 2 {
+            self.emit(CoreNotification::Toast(format!(
+                "AI DJ: {ordered_count} треков выстроены по BPM и Camelot-тональности"
+            )));
+        }
+    }
+
+    /// Turn on AI DJ mode, launch a playlist, and automatically order the mix harmonically!
+    pub async fn play_queue_dj_mix(self: &Arc<Self>, tracks: Vec<Track>, start_index: usize) {
+        if tracks.is_empty() {
+            return;
+        }
+        let (style, secs, beatmatch) = {
+            let st = self.state.read();
+            (st.dj_style, st.dj_transition_secs, st.dj_beatmatch)
+        };
+        self.set_dj_config(true, style, secs, beatmatch).await;
+        self.play_queue(tracks, start_index, false).await;
+        let me = self.clone();
+        tokio::spawn(async move {
+            me.sort_queue_for_dj_mix().await;
+        });
     }
 
     pub fn set_repeat(&self, mode: RepeatMode) {
@@ -1263,6 +1727,8 @@ impl PlayerCore {
             }
             st.is_playing = snap.is_playing;
             st.is_buffering = snap.is_buffering;
+            st.dj_mixing = snap.dj_mixing;
+            st.dj_mix_progress = snap.dj_mix_progress;
             if let Some(err) = snap.last_error {
                 st.last_error = Some(err);
             }

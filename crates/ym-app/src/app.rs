@@ -20,7 +20,7 @@ use ym_api::{
     Album, AlbumWithTracks, ArtistBriefInfo, AudioQuality, Playlist, PlusInfo, SearchResponse,
     Track, TrackLyrics, UserAccount, WaveSettingsResponse,
 };
-use ym_audio::{EqSettings, EQ_BANDS_HZ, EQ_BAND_LABELS};
+use ym_audio::{DjTransitionStyle, EqSettings, EQ_BANDS_HZ, EQ_BAND_LABELS};
 use ym_cache::RepeatMode;
 use ym_core::{updater, CoreNotification, PlayerCore, PlayerUiState};
 
@@ -191,7 +191,6 @@ impl Render for DragPreview {
 struct LibraryContextMenu {
     key: String,
     original_title: String,
-    subtitle: String,
     cover_url: Option<String>,
     is_album: bool,
     wave_seed: String,
@@ -1512,14 +1511,8 @@ impl YmApp {
         }
     }
 
-    fn play_source(
-        &mut self,
-        source: TrackSource,
-        start_index: usize,
-        shuffle: bool,
-        cx: &mut Context<Self>,
-    ) {
-        let tracks: Vec<Track> = match source {
+    fn tracks_for_source(&self, source: TrackSource) -> Vec<Track> {
+        match source {
             TrackSource::LikedAll => self.ui.liked_tracks.clone(),
             TrackSource::LikedFiltered => {
                 let q = self.likes_filter.to_lowercase();
@@ -1570,7 +1563,17 @@ impl YmApp {
                 Some(HomeBlock::Chart { tracks, .. }) => tracks.clone(),
                 _ => Vec::new(),
             },
-        };
+        }
+    }
+
+    fn play_source(
+        &mut self,
+        source: TrackSource,
+        start_index: usize,
+        shuffle: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let tracks = self.tracks_for_source(source);
         if tracks.is_empty() {
             return;
         }
@@ -1579,6 +1582,38 @@ impl YmApp {
         } else {
             self.play_list(tracks, start_index, cx);
         }
+    }
+
+    fn play_source_smart_shuffle(
+        &mut self,
+        source: TrackSource,
+        seed_hint: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let tracks = self.tracks_for_source(source);
+        if tracks.is_empty() {
+            return;
+        }
+        self.right_open = true;
+        self.right_tab = RightTab::Queue;
+        let c = self.core.clone();
+        self.rt
+            .spawn(async move { c.play_queue_smart_shuffle(tracks, seed_hint).await });
+        cx.notify();
+    }
+
+    fn play_source_dj_mix(&mut self, source: TrackSource, cx: &mut Context<Self>) {
+        let tracks = self.tracks_for_source(source);
+        if tracks.is_empty() {
+            return;
+        }
+        self.right_open = true;
+        self.right_tab = RightTab::Queue;
+        self.show_toast("AI DJ-микс запущен — подбираю переходы...");
+        let c = self.core.clone();
+        self.rt
+            .spawn(async move { c.play_queue_dj_mix(tracks, 0).await });
+        cx.notify();
     }
 
     fn play_list(&mut self, tracks: Vec<Track>, start_index: usize, cx: &mut Context<Self>) {
@@ -2438,7 +2473,6 @@ impl YmApp {
                                     this.lib_context_menu = Some(LibraryContextMenu {
                                         key: rmb_key.clone(),
                                         original_title: rmb_orig.clone(),
-                                        subtitle: rmb_sub.clone(),
                                         cover_url: rmb_cover.clone(),
                                         is_album: false,
                                         wave_seed: wave_seed.clone(),
@@ -2554,7 +2588,6 @@ impl YmApp {
                                     this.lib_context_menu = Some(LibraryContextMenu {
                                         key: rmb_key.clone(),
                                         original_title: rmb_orig.clone(),
-                                        subtitle: rmb_sub.clone(),
                                         cover_url: rmb_cover.clone(),
                                         is_album: true,
                                         wave_seed: wave_seed.clone(),
@@ -5061,6 +5094,56 @@ impl YmApp {
                                         this.play_source(TrackSource::LikedFiltered, 0, true, cx);
                                     }))
                                     .child(icon(Icon::Shuffle, self.s(20.0), theme::text_secondary())),
+                            )
+                            .child(
+                                div()
+                                    .id("likes_smart_shuf")
+                                    .px_3p5()
+                                    .h(self.spx(34.))
+                                    .rounded_full()
+                                    .bg(rgba(0xb794f41e))
+                                    .border_1()
+                                    .border_color(rgba(0xb794f455))
+                                    .hover(|s| s.bg(rgba(0xb794f433)))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(0xd6bcfa))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.play_source_smart_shuffle(
+                                            TrackSource::LikedFiltered,
+                                            Some("user:onyourwave".into()),
+                                            cx,
+                                        );
+                                    }))
+                                    .child(icon(Icon::StarFilled, self.s(12.0), rgb(0xd6bcfa).into()))
+                                    .child("Умный шафл"),
+                            )
+                            .child(
+                                div()
+                                    .id("likes_dj_mix")
+                                    .px_3p5()
+                                    .h(self.spx(34.))
+                                    .rounded_full()
+                                    .bg(rgba(0xffcc001c))
+                                    .border_1()
+                                    .border_color(rgba(0xffcc0050))
+                                    .hover(|s| s.bg(rgba(0xffcc0030)))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .text_xs()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(theme::accent_gold())
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.play_source_dj_mix(TrackSource::LikedFiltered, cx);
+                                    }))
+                                    .child(icon(Icon::Eq, self.s(13.0), theme::accent_gold()))
+                                    .child("DJ-микс"),
                             ),
                     )
                     .child(div().w(self.spx(260.)).child(self.render_input_box(
@@ -5314,7 +5397,6 @@ impl YmApp {
                                     this.lib_context_menu = Some(LibraryContextMenu {
                                         key: rmb_key.clone(),
                                         original_title: rmb_orig.clone(),
-                                        subtitle: rmb_sub.clone(),
                                         cover_url: rmb_cover.clone(),
                                         is_album: true,
                                         wave_seed: wave_seed.clone(),
@@ -5552,7 +5634,6 @@ impl YmApp {
                                     this.lib_context_menu = Some(LibraryContextMenu {
                                         key: rmb_key.clone(),
                                         original_title: rmb_orig.clone(),
-                                        subtitle: rmb_sub.clone(),
                                         cover_url: rmb_cover.clone(),
                                         is_album: false,
                                         wave_seed: wave_seed.clone(),
@@ -5951,6 +6032,59 @@ impl YmApp {
             )
             .child(
                 div()
+                    .id("alb_smart_shuf")
+                    .px_3p5()
+                    .h(self.spx(36.))
+                    .rounded_full()
+                    .bg(rgba(0xb794f41e))
+                    .border_1()
+                    .border_color(rgba(0xb794f455))
+                    .hover(|s| s.bg(rgba(0xb794f433)))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(0xd6bcfa))
+                    .on_click(cx.listener({
+                        let aid_s = alb.id.clone();
+                        move |this, _, _, cx| {
+                            this.play_source_smart_shuffle(
+                                TrackSource::Album,
+                                Some(format!("album:{aid_s}")),
+                                cx,
+                            );
+                        }
+                    }))
+                    .child(icon(Icon::StarFilled, self.s(12.0), rgb(0xd6bcfa).into()))
+                    .child("Умный шафл"),
+            )
+            .child(
+                div()
+                    .id("alb_dj_mix")
+                    .px_3p5()
+                    .h(self.spx(36.))
+                    .rounded_full()
+                    .bg(rgba(0xffcc001c))
+                    .border_1()
+                    .border_color(rgba(0xffcc0050))
+                    .hover(|s| s.bg(rgba(0xffcc0030)))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .text_xs()
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(theme::accent_gold())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.play_source_dj_mix(TrackSource::Album, cx);
+                    }))
+                    .child(icon(Icon::Eq, self.s(13.0), theme::accent_gold()))
+                    .child("DJ-микс"),
+            )
+            .child(
+                div()
                     .id("alb_wave")
                     .px_4()
                     .h(self.spx(36.))
@@ -6185,6 +6319,56 @@ impl YmApp {
                         this.play_source(TrackSource::Playlist, 0, true, cx);
                     }))
                     .child(icon(Icon::Shuffle, self.s(20.0), theme::text_secondary())),
+            )
+            .child(
+                div()
+                    .id("pl_smart_shuf")
+                    .px_3p5()
+                    .h(self.spx(36.))
+                    .rounded_full()
+                    .bg(rgba(0xb794f41e))
+                    .border_1()
+                    .border_color(rgba(0xb794f455))
+                    .hover(|s| s.bg(rgba(0xb794f433)))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(0xd6bcfa))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.play_source_smart_shuffle(
+                            TrackSource::Playlist,
+                            Some(format!("playlist:{owner_uid}_{kind}")),
+                            cx,
+                        );
+                    }))
+                    .child(icon(Icon::StarFilled, self.s(12.0), rgb(0xd6bcfa).into()))
+                    .child("Умный шафл"),
+            )
+            .child(
+                div()
+                    .id("pl_dj_mix")
+                    .px_3p5()
+                    .h(self.spx(36.))
+                    .rounded_full()
+                    .bg(rgba(0xffcc001c))
+                    .border_1()
+                    .border_color(rgba(0xffcc0050))
+                    .hover(|s| s.bg(rgba(0xffcc0030)))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .text_xs()
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(theme::accent_gold())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.play_source_dj_mix(TrackSource::Playlist, cx);
+                    }))
+                    .child(icon(Icon::Eq, self.s(13.0), theme::accent_gold()))
+                    .child("DJ-микс"),
             )
             .child(
                 div()
@@ -7423,31 +7607,352 @@ impl YmApp {
                 col
             }
             RightTab::Queue => {
-                let mut col = div().flex().flex_col().gap_1().px_3().pb_4().child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .px_1()
-                        .pb_2()
+                let dj_on = self.ui.dj_enabled;
+                let dj_style = self.ui.dj_style;
+                let dj_secs = self.ui.dj_transition_secs;
+                let dj_bm = self.ui.dj_beatmatch;
+
+                let cur_dj = self
+                    .ui
+                    .current_track
+                    .as_ref()
+                    .and_then(|t| self.ui.dj_analyses.get(&t.id));
+                let next_dj = self
+                    .ui
+                    .queue
+                    .get(self.ui.queue_index + 1)
+                    .and_then(|t| self.ui.dj_analyses.get(&t.id));
+
+                let deck_summary = match (cur_dj, next_dj) {
+                    (Some(a), Some(b)) => format!(
+                        "{:.0} BPM {}  →  {:.0} BPM {}",
+                        a.bpm, a.camelot, b.bpm, b.camelot
+                    ),
+                    (Some(a), None) if a.bpm > 0.0 => {
+                        format!("Сейчас: {:.0} BPM {}", a.bpm, a.camelot)
+                    }
+                    _ => "Автосведение + BPM/Camelot (stratum-dsp)".to_string(),
+                };
+
+                let mut dj_card = div()
+                    .mb_2()
+                    .p_3()
+                    .rounded(px(10.))
+                    .bg(if dj_on {
+                        rgba(0xffcc0014)
+                    } else {
+                        theme::bg_card().into()
+                    })
+                    .border_1()
+                    .border_color(if self.ui.dj_mixing {
+                        theme::accent_gold()
+                    } else if dj_on {
+                        rgba(0xffcc0044).into()
+                    } else {
+                        rgba(0xffffff12).into()
+                    })
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(icon(
+                                        Icon::Eq,
+                                        self.s(14.0),
+                                        if dj_on {
+                                            theme::accent_gold()
+                                        } else {
+                                            theme::text_secondary()
+                                        },
+                                    ))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(if dj_on {
+                                                theme::accent_gold()
+                                            } else {
+                                                theme::white()
+                                            })
+                                            .child(if self.ui.dj_mixing {
+                                                format!(
+                                                    "AI DJ • СВЕДЕНИЕ {}%",
+                                                    (self.ui.dj_mix_progress * 100.0).round() as u32
+                                                )
+                                            } else {
+                                                "AI DJ Автомикс".to_string()
+                                            }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("dj_hud_toggle")
+                                    .px_2p5()
+                                    .py_0p5()
+                                    .rounded_full()
+                                    .bg(if dj_on {
+                                        theme::accent_gold()
+                                    } else {
+                                        theme::bg_chip()
+                                    })
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(if dj_on {
+                                        theme::text_dark()
+                                    } else {
+                                        theme::text_secondary()
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let next = !this.ui.dj_enabled;
+                                        let c = this.core.clone();
+                                        let st = this.ui.dj_style;
+                                        let sc = this.ui.dj_transition_secs;
+                                        let bm = this.ui.dj_beatmatch;
+                                        this.rt.spawn(async move {
+                                            c.set_dj_config(next, st, sc, bm).await;
+                                        });
+                                        this.show_toast(if next {
+                                            "AI DJ включён — бесшовные переходы активны"
+                                        } else {
+                                            "AI DJ выключен"
+                                        });
+                                        cx.notify();
+                                    }))
+                                    .child(if dj_on { "ВКЛ" } else { "ВЫКЛ" }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme::text_secondary())
+                            .child(deck_summary),
+                    );
+
+                if self.ui.dj_mixing {
+                    dj_card = dj_card.child(
+                        div()
+                            .w_full()
+                            .h(px(4.))
+                            .rounded_full()
+                            .bg(rgba(0xffffff1a))
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .h_full()
+                                    .w(relative(self.ui.dj_mix_progress.clamp(0.02, 1.0)))
+                                    .rounded_full()
+                                    .bg(theme::accent_gold()),
+                            ),
+                    );
+                }
+
+                if dj_on {
+                    let styles = [
+                        DjTransitionStyle::BassSwap,
+                        DjTransitionStyle::FilterSweep,
+                        DjTransitionStyle::SmoothPower,
+                        DjTransitionStyle::QuickCut,
+                    ];
+                    let mut st_row = div().flex().flex_wrap().gap_1();
+                    for (si, s_opt) in styles.into_iter().enumerate() {
+                        let sel = dj_style == s_opt;
+                        st_row = st_row.child(
+                            div()
+                                .id(SharedString::from(format!("dj_st_{si}")))
+                                .px_2()
+                                .py_0p5()
+                                .rounded(px(6.))
+                                .bg(if sel { theme::white() } else { theme::bg_chip() })
+                                .cursor_pointer()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(if sel {
+                                    theme::text_dark()
+                                } else {
+                                    theme::text_secondary()
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let c = this.core.clone();
+                                    let sc = this.ui.dj_transition_secs;
+                                    let bm = this.ui.dj_beatmatch;
+                                    this.rt.spawn(async move {
+                                        c.set_dj_config(true, s_opt, sc, bm).await;
+                                    });
+                                    cx.notify();
+                                }))
+                                .child(s_opt.label()),
+                        );
+                    }
+
+                    let mut len_row = div().flex().items_center().justify_between().gap_1().child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .children([6.0f32, 10.0, 14.0].into_iter().enumerate().map(
+                                |(li, sec)| {
+                                    let sel = (dj_secs - sec).abs() < 1.5;
+                                    div()
+                                        .id(SharedString::from(format!("dj_len_{li}")))
+                                        .px_2()
+                                        .py_0p5()
+                                        .rounded(px(6.))
+                                        .bg(if sel {
+                                            rgba(0xffcc0030).into()
+                                        } else {
+                                            theme::bg_chip()
+                                        })
+                                        .cursor_pointer()
+                                        .text_xs()
+                                        .text_color(if sel {
+                                            theme::accent_gold()
+                                        } else {
+                                            theme::text_secondary()
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            let c = this.core.clone();
+                                            let st = this.ui.dj_style;
+                                            let bm = this.ui.dj_beatmatch;
+                                            this.rt.spawn(async move {
+                                                c.set_dj_config(true, st, sec, bm).await;
+                                            });
+                                            cx.notify();
+                                        }))
+                                        .child(format!("{}с", sec as u32))
+                                },
+                            )),
+                    );
+
+                    len_row = len_row.child(
+                        div()
+                            .id("dj_bm_btn")
+                            .px_2()
+                            .py_0p5()
+                            .rounded(px(6.))
+                            .bg(if dj_bm {
+                                rgba(0xffcc0028).into()
+                            } else {
+                                theme::bg_chip()
+                            })
+                            .cursor_pointer()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(if dj_bm {
+                                theme::accent_gold()
+                            } else {
+                                theme::text_muted()
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let c = this.core.clone();
+                                let st = this.ui.dj_style;
+                                let sc = this.ui.dj_transition_secs;
+                                let next_bm = !this.ui.dj_beatmatch;
+                                this.rt.spawn(async move {
+                                    c.set_dj_config(true, st, sc, next_bm).await;
+                                });
+                                cx.notify();
+                            }))
+                            .child(if dj_bm { "BPM Sync ✓" } else { "BPM Sync" }),
+                    );
+
+                    dj_card = dj_card
+                        .child(st_row)
+                        .child(len_row)
                         .child(
                             div()
+                                .id("dj_sort_btn")
+                                .w_full()
+                                .py_1p5()
+                                .rounded(px(7.))
+                                .bg(rgba(0xffffff12))
+                                .hover(|s| s.bg(rgba(0xffffff20)))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .gap_1p5()
                                 .text_xs()
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(theme::text_secondary())
-                                .child(format!("В очереди: {}", self.ui.queue.len())),
-                        )
-                        .child(self.action_chip(
-                            "q_clear",
-                            "Очистить",
-                            cx.listener(|this, _, _, cx| {
-                                this.core.clear_upcoming_queue();
-                                cx.notify();
-                            }),
-                        )),
-                );
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme::white())
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let c = this.core.clone();
+                                    this.rt.spawn(async move { c.sort_queue_for_dj_mix().await });
+                                    cx.notify();
+                                }))
+                                .child(if self.ui.dj_sorting {
+                                    "Анализирую треки..."
+                                } else {
+                                    "Упорядочить сет (BPM + Camelot)"
+                                }),
+                        );
+                }
+
+                let mut col = div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .px_3()
+                    .pb_4()
+                    .child(dj_card)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .px_1()
+                            .pb_2()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(theme::text_secondary())
+                                    .child(format!("В очереди: {}", self.ui.queue.len())),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(self.action_chip(
+                                        "q_smart_add",
+                                        "✦ +AI",
+                                        cx.listener(|this, _, _, cx| {
+                                            let c = this.core.clone();
+                                            this.rt.spawn(async move {
+                                                c.inject_smart_shuffle_tracks(None).await;
+                                            });
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(self.action_chip(
+                                        "q_clear",
+                                        "Очистить",
+                                        cx.listener(|this, _, _, cx| {
+                                            this.core.clear_upcoming_queue();
+                                            cx.notify();
+                                        }),
+                                    )),
+                            ),
+                    );
                 for (i, tr) in self.ui.queue.iter().enumerate() {
                     let cur = i == self.ui.queue_index;
+                    let is_ai = self.ui.ai_injected_ids.contains(&tr.id);
+                    let dj_tag = self.ui.dj_analyses.get(&tr.id).and_then(|a| {
+                        if a.bpm > 0.0 {
+                            Some(format!("{:.0} {}", a.bpm, a.camelot))
+                        } else {
+                            None
+                        }
+                    });
                     col = col.child(
                         div()
                             .id(SharedString::from(format!("qrow_{i}")))
@@ -7483,25 +7988,67 @@ impl YmApp {
                             .child(
                                 div()
                                     .flex_1()
+                                    .min_w_0()
                                     .overflow_hidden()
                                     .flex()
                                     .flex_col()
                                     .child(
                                         div()
-                                            .text_xs()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(if cur {
-                                                theme::accent_gold()
-                                            } else {
-                                                theme::white()
-                                            })
-                                            .child(truncate(&tr.display_title(), 22)),
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(if cur {
+                                                        theme::accent_gold()
+                                                    } else {
+                                                        theme::white()
+                                                    })
+                                                    .child(tr.display_title()),
+                                            )
+                                            .when(is_ai, |d| {
+                                                d.child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .px_1()
+                                                        .rounded(px(4.))
+                                                        .bg(rgba(0xb794f428))
+                                                        .text_size(px(9.5))
+                                                        .font_weight(FontWeight::BOLD)
+                                                        .text_color(rgb(0xd6bcfa))
+                                                        .child("✦ AI"),
+                                                )
+                                            }),
                                     )
                                     .child(
                                         div()
-                                            .text_xs()
-                                            .text_color(theme::text_secondary())
-                                            .child(truncate(&tr.artist_names(), 24)),
+                                            .flex()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .text_xs()
+                                                    .text_color(theme::text_secondary())
+                                                    .child(tr.artist_names()),
+                                            )
+                                            .when_some(dj_tag, |d, tag| {
+                                                d.child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .text_size(px(9.5))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(theme::accent_gold())
+                                                        .child(tag),
+                                                )
+                                            }),
                                     ),
                             )
                             .when(cur && self.ui.is_playing, |d| {
@@ -8345,26 +8892,35 @@ impl YmApp {
                     .child(
                         div()
                             .id(eid("pb_shuf"))
+                            .relative()
                             .p_1p5()
                             .rounded_full()
+                            .when(self.ui.smart_shuffle, |d| d.bg(rgba(0xb794f422)))
                             .hover(|s| s.bg(theme::bg_row_hover()))
                             .active(|s| s.opacity(0.7))
                             .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .gap_0p5()
                             .on_click(cx.listener(|this, _, _, cx| {
-                                let next = !this.ui.shuffle;
-                                this.core.set_shuffle(next);
-                                this.ui.shuffle = next;
+                                let c = this.core.clone();
+                                this.rt.spawn(async move { c.cycle_shuffle_mode(None).await });
                                 cx.notify();
                             }))
                             .child(icon(
                                 Icon::Shuffle,
                                 16.0,
-                                if self.ui.shuffle {
+                                if self.ui.smart_shuffle {
+                                    rgb(0xd6bcfa).into()
+                                } else if self.ui.shuffle {
                                     theme::accent_gold()
                                 } else {
                                     theme::text_secondary()
                                 },
-                            )),
+                            ))
+                            .when(self.ui.smart_shuffle, |d| {
+                                d.child(icon(Icon::StarFilled, 9.0, rgb(0xd6bcfa).into()))
+                            }),
                     )
                     .child(
                         div()
@@ -8535,6 +9091,73 @@ impl YmApp {
                     div()
                         .pr_0p5()
                         .child(eq_bars(self.anim_clock, true, theme::accent_gold(), 13.0)),
+                )
+            })
+            .when(!compact, |d| {
+                let dj_on = self.ui.dj_enabled;
+                let dj_mixing = self.ui.dj_mixing;
+                let dj_label = if dj_mixing {
+                    format!("MIX {}%", (self.ui.dj_mix_progress * 100.0).round() as u32)
+                } else if dj_on {
+                    if let Some(a) = self
+                        .ui
+                        .current_track
+                        .as_ref()
+                        .and_then(|t| self.ui.dj_analyses.get(&t.id))
+                        .filter(|a| a.bpm > 0.0)
+                    {
+                        format!("DJ {:.0} {}", a.bpm, a.camelot)
+                    } else {
+                        "DJ".to_string()
+                    }
+                } else {
+                    "DJ".to_string()
+                };
+                d.child(
+                    div()
+                        .id(eid("pb_dj_btn"))
+                        .px_2()
+                        .py_0p5()
+                        .rounded(px(5.))
+                        .bg(if dj_mixing {
+                            theme::accent_gold()
+                        } else if dj_on {
+                            rgba(0xffcc0028).into()
+                        } else {
+                            theme::bg_chip()
+                        })
+                        .hover(|s| s.bg(theme::bg_chip_hover()))
+                        .cursor_pointer()
+                        .text_xs()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(if dj_mixing {
+                            theme::text_dark()
+                        } else if dj_on {
+                            theme::accent_gold()
+                        } else {
+                            theme::text_muted()
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            let next = !this.ui.dj_enabled;
+                            let c = this.core.clone();
+                            let st = this.ui.dj_style;
+                            let sc = this.ui.dj_transition_secs;
+                            let bm = this.ui.dj_beatmatch;
+                            if next {
+                                this.right_open = true;
+                                this.right_tab = RightTab::Queue;
+                            }
+                            this.rt.spawn(async move {
+                                c.set_dj_config(next, st, sc, bm).await;
+                            });
+                            this.show_toast(if next {
+                                "AI DJ включён (stratum-dsp)"
+                            } else {
+                                "AI DJ выключен"
+                            });
+                            cx.notify();
+                        }))
+                        .child(dj_label),
                 )
             })
             .when(!self.ui.quality_badge.is_empty() && !compact, |d| {
@@ -9485,6 +10108,8 @@ impl YmApp {
             .id("ctx_menu_backdrop")
             .absolute()
             .inset_0()
+            .occlude()
+            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
@@ -9819,6 +10444,8 @@ impl YmApp {
             .id("lib_ctx_backdrop")
             .absolute()
             .inset_0()
+            .occlude()
+            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
@@ -9913,7 +10540,6 @@ impl YmApp {
                                     this.lib_context_menu = Some(LibraryContextMenu {
                                         key: k.clone(),
                                         original_title: orig.clone(),
-                                        subtitle: rmb_sub.clone(),
                                         cover_url: cov.clone(),
                                         is_album: true,
                                         wave_seed: wave_seed.clone(),
@@ -10012,7 +10638,6 @@ impl YmApp {
                                             this.lib_context_menu = Some(LibraryContextMenu {
                                                 key: k.clone(),
                                                 original_title: orig.clone(),
-                                                subtitle: rmb_sub.clone(),
                                                 cover_url: cov.clone(),
                                                 is_album: false,
                                                 wave_seed: wave_seed.clone(),
@@ -10111,6 +10736,7 @@ impl YmApp {
             }))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
             .child(
                 div()
                     .flex()
@@ -10187,6 +10813,8 @@ impl YmApp {
             .id("fld_pop_backdrop")
             .absolute()
             .inset_0()
+            .occlude()
+            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
@@ -10302,6 +10930,8 @@ impl YmApp {
             .id("fctx_backdrop")
             .absolute()
             .inset_0()
+            .occlude()
+            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
@@ -10346,6 +10976,8 @@ impl YmApp {
             .id("input_modal_backdrop")
             .absolute()
             .inset_0()
+            .occlude()
+            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
             .bg(rgba(0x000000aa))
             .flex()
             .items_center()

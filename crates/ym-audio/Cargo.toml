@@ -14,6 +14,7 @@ symphonia.workspace = true
 rubato.workspace = true
 ringbuf.workspace = true
 cpal.workspace = true
+stratum-dsp = "2.2"
 ym-api = { path = "../ym-api" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
