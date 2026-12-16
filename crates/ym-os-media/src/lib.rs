@@ -65,13 +65,19 @@ pub use mobile_bridge::{MobileCommand, MobileMediaItem, MobilePlaybackSnapshot};
 #[cfg(target_os = "linux")]
 mod linux;
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+mod macos;
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 mod fallback;
 
 #[cfg(target_os = "linux")]
 pub use linux::OsMediaController;
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+pub use macos::OsMediaController;
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub use fallback::OsMediaController;
 
 pub type MediaEventReceiver = mpsc::UnboundedReceiver<MediaEvent>;

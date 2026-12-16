@@ -10205,6 +10205,7 @@ name = "ym-os-media"
 version = "0.4.1"
 dependencies = [
  "anyhow",
+ "cc",
  "ksni",
  "parking_lot",
  "serde",

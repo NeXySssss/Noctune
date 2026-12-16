@@ -16,3 +16,6 @@ ym-cache = { path = "../ym-cache" }
 [target.'cfg(target_os = "linux")'.dependencies]
 zbus = { version = "5", default-features = false, features = ["tokio"] }
 ksni = "0.2"
+
+[target.'cfg(target_os = "macos")'.build-dependencies]
+cc = "1"
