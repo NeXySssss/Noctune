@@ -121,6 +121,8 @@ pub struct PlayerCore {
     preloaded_track_id: Arc<RwLock<Option<String>>>,
     preloaded_track_meta: Arc<RwLock<Option<Track>>>,
     last_finished_counter: Arc<RwLock<u64>>,
+    play_generation: Arc<std::sync::atomic::AtomicU64>,
+    loading_inflight: Arc<std::sync::atomic::AtomicUsize>,
     liked_revision: Arc<RwLock<i64>>,
     cover_map: Arc<RwLock<HashMap<String, PathBuf>>>,
     dj_inflight: Arc<RwLock<HashSet<String>>>,
@@ -262,6 +264,8 @@ impl PlayerCore {
             preloaded_track_id: Arc::new(RwLock::new(None)),
             preloaded_track_meta: Arc::new(RwLock::new(None)),
             last_finished_counter: Arc::new(RwLock::new(0)),
+            play_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            loading_inflight: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             liked_revision: Arc::new(RwLock::new(likes_rev)),
             cover_map: Arc::new(RwLock::new(HashMap::new())),
             dj_inflight: Arc::new(RwLock::new(HashSet::new())),
@@ -1074,20 +1078,40 @@ impl PlayerCore {
     }
 
     async fn play_current_index(self: &Arc<Self>, start_playing: bool) {
-        let track = {
+        let my_gen = self
+            .play_generation
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+            + 1;
+        let (target_idx, track) = {
             let st = self.state.read();
-            st.queue.get(st.queue_index).cloned()
+            (st.queue_index, st.queue.get(st.queue_index).cloned())
         };
         let Some(track) = track else { return };
 
+        // Mark an async track load in-flight so tick()'s safety-net NEVER rewinds queue_index
+        // back to the previous track while resolve_track_request() is awaiting network!
+        struct LoadGuard(Arc<std::sync::atomic::AtomicUsize>);
+        impl Drop for LoadGuard {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+            }
+        }
+        self.loading_inflight
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        let _load_guard = LoadGuard(self.loading_inflight.clone());
+
         // Scrobble previous track if any
         self.report_previous_play(false).await;
+        if self.play_generation.load(std::sync::atomic::Ordering::Acquire) != my_gen {
+            return;
+        }
 
         *self.play_session_id.write() = Uuid::new_v4().to_string();
-        *self.preloaded_track_id.write() = None;
+        self.clear_preload_sync();
 
         {
             let mut st = self.state.write();
+            st.queue_index = target_idx.min(st.queue.len().saturating_sub(1));
             st.current_track = Some(track.clone());
             st.is_buffering = true;
             st.position_secs = 0.0;
@@ -1109,12 +1133,21 @@ impl PlayerCore {
 
         match self.resolve_track_request(&track, start_playing).await {
             Ok((req, badge)) => {
-                self.state.write().quality_badge = badge;
+                // Drop stale async load if the user already skipped to another track!
+                if self.play_generation.load(std::sync::atomic::Ordering::Acquire) != my_gen {
+                    return;
+                }
+                {
+                    let mut st = self.state.write();
+                    st.queue_index = target_idx.min(st.queue.len().saturating_sub(1));
+                    st.current_track = Some(track.clone());
+                    st.quality_badge = badge;
+                    st.dj_neural_status.clear();
+                }
                 *self.active_track_req.write() = Some(req.clone());
                 *self.next_track_req.write() = None;
                 *self.neural_ready_pair.write() = None;
                 *self.neural_inflight.write() = None;
-                self.state.write().dj_neural_status.clear();
                 self.spawn_dj_analyze(&req);
                 self.audio.send(AudioCommand::LoadTrack(req));
                 self.save_session_now();
@@ -1124,6 +1157,9 @@ impl PlayerCore {
                 self.maybe_preload_next().await;
             }
             Err(e) => {
+                if self.play_generation.load(std::sync::atomic::Ordering::Acquire) != my_gen {
+                    return;
+                }
                 let msg = format!("Не удалось загрузить «{}»: {e}", track.title);
                 tracing::error!("{msg}");
                 {
@@ -1140,12 +1176,19 @@ impl PlayerCore {
     async fn maybe_preload_next(self: &Arc<Self>) {
         let next_track = {
             let st = self.state.read();
+            let cur_id = st.current_track.as_ref().map(|t| t.id.as_str());
             if st.repeat == RepeatMode::Track {
                 st.queue.get(st.queue_index).cloned()
             } else if st.queue_index + 1 < st.queue.len() {
-                st.queue.get(st.queue_index + 1).cloned()
+                st.queue
+                    .get(st.queue_index + 1)
+                    .filter(|t| cur_id != Some(t.id.as_str()))
+                    .cloned()
             } else if st.repeat == RepeatMode::Playlist && !st.queue.is_empty() {
-                st.queue.first().cloned()
+                st.queue
+                    .first()
+                    .filter(|t| st.queue.len() == 1 || cur_id != Some(t.id.as_str()))
+                    .cloned()
             } else {
                 None
             }
@@ -2391,17 +2434,18 @@ impl PlayerCore {
 
         {
             let mut st = self.state.write();
-            if snap.track_id.is_some() {
+            let load_busy = self.loading_inflight.load(std::sync::atomic::Ordering::Acquire) > 0;
+            if snap.track_id.is_some() && !load_busy {
                 st.position_secs = snap.position_secs;
             }
-            if snap.duration_secs > 0.0 {
+            if snap.duration_secs > 0.0 && !load_busy {
                 st.duration_secs = snap.duration_secs;
             }
             st.is_playing = snap.is_playing;
             if snap.is_playing && snap.track_id != st.discord_played_track {
                 st.discord_played_track.clone_from(&snap.track_id);
             }
-            st.is_buffering = snap.is_buffering;
+            st.is_buffering = snap.is_buffering || load_busy;
             st.dj_mixing = snap.dj_mixing;
             st.dj_mix_progress = snap.dj_mix_progress;
             if st.dj_active_fx != snap.dj_active_fx {
@@ -2436,6 +2480,8 @@ impl PlayerCore {
 
         if let Some(next_id) = gapless_next {
             // Audio engine already switched seamlessly to the preloaded next track!
+            self.play_generation
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
             self.report_previous_play(true).await;
             let preloaded_fallback = self.preloaded_track_meta.read().clone();
             let switched_track = {
@@ -2516,32 +2562,56 @@ impl PlayerCore {
                 self.next_track().await;
             }
         } else {
-            // Safety-net sync: if audio engine's playing track_id ever diverges from UI current_track, heal immediately!
-            if let Some(ref playing_id) = snap.track_id {
-                let diverged = self
-                    .state
-                    .read()
-                    .current_track
-                    .as_ref()
-                    .map(|t| t.id.as_str() != playing_id.as_str())
-                    .unwrap_or(false);
-                if diverged && !snap.dj_mixing {
-                    let meta_fb = self.preloaded_track_meta.read().clone();
-                    let mut st = self.state.write();
-                    if let Some(idx) = st.queue.iter().position(|t| t.id == *playing_id) {
-                        let tr = st.queue[idx].clone();
-                        st.queue_index = idx;
-                        st.current_cover_path = tr
-                            .cover_url(600)
-                            .and_then(|u| self.cover_map.read().get(&u).cloned());
-                        st.duration_secs = tr.duration_secs();
-                        st.current_track = Some(tr);
-                    } else if let Some(tr) = meta_fb.filter(|m| m.id == *playing_id) {
-                        st.current_cover_path = tr
-                            .cover_url(600)
-                            .and_then(|u| self.cover_map.read().get(&u).cloned());
-                        st.duration_secs = tr.duration_secs();
-                        st.current_track = Some(tr);
+            // Safety-net sync: ONLY heal divergence when NO track load is in flight and AudioEngine
+            // has settled (prevents rewinding queue_index back to the old track while Next is loading!).
+            let load_busy = self.loading_inflight.load(std::sync::atomic::Ordering::Acquire) > 0;
+            let cur_matches_active = self
+                .active_track_req
+                .read()
+                .as_ref()
+                .zip(snap.track_id.as_ref())
+                .map(|(req, playing)| req.track_id == *playing)
+                .unwrap_or(true);
+            if !load_busy && !snap.is_buffering && cur_matches_active {
+                if let Some(ref playing_id) = snap.track_id {
+                    let diverged = self
+                        .state
+                        .read()
+                        .current_track
+                        .as_ref()
+                        .map(|t| t.id.as_str() != playing_id.as_str())
+                        .unwrap_or(false);
+                    if diverged && !snap.dj_mixing {
+                        let meta_fb = self.preloaded_track_meta.read().clone();
+                        let mut st = self.state.write();
+                        if let Some(rel) = st
+                            .queue
+                            .get(st.queue_index + 1..)
+                            .and_then(|tail| tail.iter().position(|t| t.id == *playing_id))
+                        {
+                            let idx = st.queue_index + 1 + rel;
+                            let tr = st.queue[idx].clone();
+                            st.queue_index = idx;
+                            st.current_cover_path = tr
+                                .cover_url(600)
+                                .and_then(|u| self.cover_map.read().get(&u).cloned());
+                            st.duration_secs = tr.duration_secs();
+                            st.current_track = Some(tr);
+                        } else if let Some(idx) = st.queue.iter().position(|t| t.id == *playing_id) {
+                            let tr = st.queue[idx].clone();
+                            st.queue_index = idx;
+                            st.current_cover_path = tr
+                                .cover_url(600)
+                                .and_then(|u| self.cover_map.read().get(&u).cloned());
+                            st.duration_secs = tr.duration_secs();
+                            st.current_track = Some(tr);
+                        } else if let Some(tr) = meta_fb.filter(|m| m.id == *playing_id) {
+                            st.current_cover_path = tr
+                                .cover_url(600)
+                                .and_then(|u| self.cover_map.read().get(&u).cloned());
+                            st.duration_secs = tr.duration_secs();
+                            st.current_track = Some(tr);
+                        }
                     }
                 }
             }
