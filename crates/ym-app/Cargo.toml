@@ -7,7 +7,11 @@ edition.workspace = true
 name = "ym-native"
 path = "src/main.rs"
 
+[build-dependencies]
+embed-resource = "3"
+
 [dependencies]
+chrono.workspace = true
 anyhow.workspace = true
 tokio.workspace = true
 tracing.workspace = true
@@ -28,3 +32,8 @@ gpui_platform = { version = "0.3.0", features = ["wayland"] }
 
 [target.'cfg(not(target_os = "linux"))'.dependencies]
 gpui_platform = "0.3.0"
+
+[target.'cfg(windows)'.dependencies]
+raw-window-handle = "0.6"
+tray-icon = { version = "0.21.3", default-features = false }
+windows-sys = { version = "0.61", features = ["Win32_UI_WindowsAndMessaging"] }

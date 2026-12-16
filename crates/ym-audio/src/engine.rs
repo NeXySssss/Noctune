@@ -168,6 +168,11 @@ impl AudioEngine {
         let _ = self.cmd_tx.send(cmd);
     }
 
+    /// Approximate RMS of the latest output block before volume scaling.
+    pub fn signal_level(&self) -> f32 {
+        f32::from_bits(self.shared.level_bits.load(Ordering::Relaxed))
+    }
+
     pub fn snapshot(&self) -> AudioTelemetry {
         let mut snap = self.telemetry.lock().clone();
         let played = self.shared.played_frames.load(Ordering::Relaxed);

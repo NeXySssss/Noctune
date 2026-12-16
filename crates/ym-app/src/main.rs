@@ -4,7 +4,12 @@
 )]
 
 mod app;
+#[cfg(windows)]
+mod desktop;
+mod fireworks;
+mod garland;
 mod icons;
+mod karaoke;
 mod theme;
 mod widgets;
 
@@ -110,11 +115,18 @@ fn main() -> anyhow::Result<()> {
                 app_id: Some("ym-native".to_string()),
                 titlebar: Some(TitlebarOptions {
                     title: Some("Яндекс Музыка".into()),
+                    appears_transparent: cfg!(windows),
                     ..Default::default()
                 }),
                 ..Default::default()
             },
-            move |window, cx| cx.new(|cx| YmApp::new(core_clone, rt_clone, rx, window, cx)),
+            move |window, cx| {
+                #[cfg(windows)]
+                if enable_tray && let Err(error) = desktop::install_tray(window, cx, core_clone.clone()) {
+                    tracing::warn!("Не удалось создать значок в трее: {error:#}");
+                }
+                cx.new(|cx| YmApp::new(core_clone, rt_clone, rx, window, cx))
+            },
         );
         cx.spawn(async move |_| {
             if let Err(e) = open_task.await {

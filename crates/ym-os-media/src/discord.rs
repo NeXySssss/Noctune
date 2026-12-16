@@ -1,4 +1,4 @@
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::io::{Read, Write};
 use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -19,6 +19,7 @@ pub struct DiscordPresence {
     pub position_secs: f64,
     pub duration_secs: f64,
     pub is_playing: bool,
+    pub show_time: bool,
 }
 
 enum RpcMsg {
@@ -55,12 +56,36 @@ impl Drop for DiscordRpcClient {
     }
 }
 
-#[derive(Clone)]
 struct SentState {
-    track_id: String,
-    is_playing: bool,
+    presence: DiscordPresence,
     start_ms: i64,
-    end_ms: i64,
+    sent_at: Instant,
+}
+
+impl SentState {
+    fn matches(&self, next: &DiscordPresence, start_ms: i64) -> bool {
+        let last = &self.presence;
+        // A periodic refresh also detects a restarted Discord client.
+        if self.sent_at.elapsed() >= Duration::from_secs(60)
+            || last.track_id != next.track_id
+            || last.is_playing != next.is_playing
+            || last.show_time != next.show_time
+            || last.cover_url != next.cover_url
+            || last.title != next.title
+            || last.artist != next.artist
+            || last.album != next.album
+            || last.track_url != next.track_url
+        {
+            return false;
+        }
+        !next.show_time
+            || (last.duration_secs == next.duration_secs
+                && if next.is_playing {
+                    self.start_ms.abs_diff(start_ms) < 1000
+                } else {
+                    last.position_secs.floor() == next.position_secs.floor()
+                })
+    }
 }
 
 fn worker_loop(rx: mpsc::Receiver<RpcMsg>, initial_enabled: bool) {
@@ -71,7 +96,9 @@ fn worker_loop(rx: mpsc::Receiver<RpcMsg>, initial_enabled: bool) {
     let mut last_connect_try = Instant::now() - Duration::from_secs(60);
 
     loop {
-        let timeout = if enabled && conn.is_none() && latest.as_ref().is_some_and(|p| p.is_playing) {
+        let reconnect =
+            enabled && conn.is_none() && latest.as_ref().is_some_and(|p| !p.track_id.is_empty());
+        let timeout = if reconnect {
             Duration::from_secs(4)
         } else {
             Duration::from_secs(30)
@@ -115,9 +142,7 @@ fn worker_loop(rx: mpsc::Receiver<RpcMsg>, initial_enabled: bool) {
                 }
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                if enabled && conn.is_none() && latest.as_ref().is_some_and(|p| p.is_playing) {
-                    dirty = true;
-                }
+                dirty = reconnect;
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 if let Some(ref mut c) = conn {
@@ -135,20 +160,12 @@ fn worker_loop(rx: mpsc::Receiver<RpcMsg>, initial_enabled: bool) {
             continue;
         };
 
-        // Just like Spotify: clear Discord activity when paused/stopped
-        if !p.is_playing || p.track_id.is_empty() {
-            if last_sent.as_ref().is_some_and(|s| s.is_playing) {
-                if let Some(ref mut c) = conn {
-                    if send_clear_activity(c).is_err() {
-                        conn = None;
-                    }
-                }
-                last_sent = Some(SentState {
-                    track_id: p.track_id.clone(),
-                    is_playing: false,
-                    start_ms: 0,
-                    end_ms: 0,
-                });
+        if p.track_id.is_empty() {
+            if last_sent.take().is_some()
+                && let Some(c) = &mut conn
+                && send_clear_activity(c).is_err()
+            {
+                conn = None;
             }
             continue;
         }
@@ -160,21 +177,13 @@ fn worker_loop(rx: mpsc::Receiver<RpcMsg>, initial_enabled: bool) {
         let pos_ms = (p.position_secs.max(0.0) * 1000.0).round() as i64;
         let dur_ms = (p.duration_secs.max(0.0) * 1000.0).round() as i64;
         let start_ms = now_ms - pos_ms;
-        let end_ms = if dur_ms > 1000 {
-            start_ms + dur_ms
-        } else {
-            0
-        };
+        let end_ms = if dur_ms > 1000 { start_ms + dur_ms } else { 0 };
 
-        // Deduplicate: skip redundant updates unless track changed, play resumed, or user seeked > 2.5s
-        if let Some(ref prev) = last_sent {
-            if prev.is_playing
-                && prev.track_id == p.track_id
-                && (prev.start_ms - start_ms).abs() < 2500
-                && (prev.end_ms - end_ms).abs() < 2500
-            {
-                continue;
-            }
+        if last_sent
+            .as_ref()
+            .is_some_and(|prev| prev.matches(p, start_ms))
+        {
+            continue;
         }
 
         // Connect lazily with backoff so we never spam if Discord isn't running
@@ -196,13 +205,12 @@ fn worker_loop(rx: mpsc::Receiver<RpcMsg>, initial_enabled: bool) {
         }
 
         if let Some(ref mut c) = conn {
-            match send_listening_activity(c, p, start_ms, end_ms) {
+            match set_activity(c, listening_activity(p, start_ms, end_ms)) {
                 Ok(()) => {
                     last_sent = Some(SentState {
-                        track_id: p.track_id.clone(),
-                        is_playing: true,
+                        presence: p.clone(),
                         start_ms,
-                        end_ms,
+                        sent_at: Instant::now(),
                     });
                 }
                 Err(e) => {
@@ -233,14 +241,32 @@ fn discord_str(s: &str) -> String {
     }
 }
 
-fn send_listening_activity(
-    sock: &mut DiscordIpcSocket,
-    p: &DiscordPresence,
-    start_ms: i64,
-    end_ms: i64,
-) -> anyhow::Result<()> {
+fn clock(seconds: f64) -> String {
+    let s = seconds.max(0.).floor() as u64;
+    if s >= 3600 {
+        format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
+    } else {
+        format!("{}:{:02}", s / 60, s % 60)
+    }
+}
+
+fn listening_activity(p: &DiscordPresence, start_ms: i64, end_ms: i64) -> Value {
     let details = discord_str(&p.title);
-    let state = discord_str(&p.artist);
+    let mut state = if p.is_playing {
+        "▶ Играет"
+    } else {
+        "⏸ Пауза"
+    }
+    .to_owned();
+    if p.show_time && !p.is_playing {
+        state.push_str(&format!(" · {}", clock(p.position_secs)));
+        if p.duration_secs > 0.0 {
+            state.push_str(&format!(" / {}", clock(p.duration_secs)));
+        }
+    }
+    if !p.artist.trim().is_empty() {
+        state.push_str(&format!(" · {}", p.artist));
+    }
 
     let mut activity = serde_json::Map::new();
     // ActivityType::Listening = 2 -> renders "Слушает Яндекс Музыку" + live progress bar!
@@ -248,9 +274,9 @@ fn send_listening_activity(
     // StatusDisplayType::Details = 2 -> shows "♫ • <Track Title>" in server member list!
     activity.insert("status_display_type".into(), json!(2));
     activity.insert("details".into(), json!(details));
-    activity.insert("state".into(), json!(state));
+    activity.insert("state".into(), json!(discord_str(&state)));
 
-    if end_ms > start_ms {
+    if p.show_time && p.is_playing && end_ms > start_ms {
         activity.insert(
             "timestamps".into(),
             json!({
@@ -258,7 +284,7 @@ fn send_listening_activity(
                 "end": end_ms,
             }),
         );
-    } else {
+    } else if p.show_time && p.is_playing {
         activity.insert("timestamps".into(), json!({ "start": start_ms }));
     }
 
@@ -266,7 +292,7 @@ fn send_listening_activity(
     if p.cover_url.starts_with("http://") || p.cover_url.starts_with("https://") {
         assets.insert("large_image".into(), json!(p.cover_url));
     }
-    if !p.album.trim().is_empty() {
+    if !assets.is_empty() && !p.album.trim().is_empty() {
         assets.insert("large_text".into(), json!(discord_str(&p.album)));
     }
     if !assets.is_empty() {
@@ -283,32 +309,35 @@ fn send_listening_activity(
         );
     }
 
-    let payload = json!({
-        "cmd": "SET_ACTIVITY",
-        "args": {
-            "pid": std::process::id(),
-            "activity": Value::Object(activity),
-        },
-        "nonce": uuid::Uuid::new_v4().to_string(),
-    });
-
-    sock.send_frame(1, &payload)?;
-    let _ = sock.recv_frame()?;
-    Ok(())
+    Value::Object(activity)
 }
 
 fn send_clear_activity(sock: &mut DiscordIpcSocket) -> anyhow::Result<()> {
+    set_activity(sock, Value::Null)
+}
+
+fn set_activity(sock: &mut DiscordIpcSocket, activity: Value) -> anyhow::Result<()> {
     let payload = json!({
         "cmd": "SET_ACTIVITY",
         "args": {
             "pid": std::process::id(),
-            "activity": Value::Null,
+            "activity": activity,
         },
         "nonce": uuid::Uuid::new_v4().to_string(),
     });
     sock.send_frame(1, &payload)?;
-    let _ = sock.recv_frame()?;
-    Ok(())
+    loop {
+        let (op, reply) = sock.recv_frame()?;
+        if op == 2 || reply["evt"] == "ERROR" {
+            anyhow::bail!(
+                "Discord rejected SET_ACTIVITY: {}",
+                reply["data"]["message"]
+            );
+        }
+        if op == 1 && reply["nonce"] == payload["nonce"] {
+            return Ok(());
+        }
+    }
 }
 
 // ─────────────────────────── Cross-Platform Local IPC Transport ───────────────────────────
@@ -431,5 +460,83 @@ impl DiscordIpcSocket {
         {
             self.pipe.read_exact(buf)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn playing() -> DiscordPresence {
+        DiscordPresence {
+            track_id: "42".into(),
+            title: "Зимний свет".into(),
+            artist: "Север".into(),
+            album: "Декабрь".into(),
+            cover_url: "https://example.org/cover.jpg".into(),
+            track_url: "https://music.yandex.ru/track/42".into(),
+            position_secs: 84.4,
+            duration_secs: 232.,
+            is_playing: true,
+            show_time: true,
+        }
+    }
+
+    #[test]
+    fn playing_keeps_art_and_live_timestamps() {
+        let p = playing();
+        let activity = listening_activity(&p, 1000, 233000);
+        assert_eq!(activity["details"], p.title);
+        assert_eq!(activity["state"], "▶ Играет · Север");
+        assert_eq!(activity["assets"]["large_image"], p.cover_url);
+        assert_eq!(activity["timestamps"], json!({"start":1000,"end":233000}));
+    }
+
+    #[test]
+    fn paused_clock_is_static_and_options_hide_fields() {
+        let mut p = playing();
+        p.is_playing = false;
+        let activity = listening_activity(&p, 1000, 233000);
+        assert_eq!(activity["state"], "⏸ Пауза · 1:24 / 3:52 · Север");
+        assert!(activity.get("timestamps").is_none());
+        assert_eq!(activity["assets"]["large_image"], p.cover_url);
+        p.show_time = false;
+        p.cover_url.clear();
+        let hidden = listening_activity(&p, 1000, 233000);
+        assert_eq!(hidden["state"], "⏸ Пауза · Север");
+        assert!(hidden.get("assets").is_none());
+        p.is_playing = true;
+        assert!(
+            listening_activity(&p, 1000, 233000)
+                .get("timestamps")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn update_after_seek_pause_resume_and_settings_changes() {
+        let mut p = playing();
+        let mut sent = SentState {
+            presence: p.clone(),
+            start_ms: 10000,
+            sent_at: Instant::now(),
+        };
+        assert!(sent.matches(&p, 10050));
+        assert!(!sent.matches(&p, 18000));
+        p.is_playing = false;
+        assert!(!sent.matches(&p, 10000));
+        sent.presence = p.clone();
+        assert!(sent.matches(&p, 20000));
+        p.position_secs += 10.;
+        assert!(!sent.matches(&p, 20000));
+        sent.presence = p.clone();
+        p.is_playing = true;
+        assert!(!sent.matches(&p, 10000));
+        sent.presence = p.clone();
+        p.show_time = false;
+        assert!(!sent.matches(&p, 10000));
+        sent.presence = p.clone();
+        p.cover_url.clear();
+        assert!(!sent.matches(&p, 10000));
     }
 }

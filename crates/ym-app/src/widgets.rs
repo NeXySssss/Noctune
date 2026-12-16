@@ -210,28 +210,40 @@ pub fn cover_glow_shadow(ambient: Hsla, playing_scale: f32) -> Vec<BoxShadow> {
     ]
 }
 
-/// Clean macOS toggle switch (pill + crisp white knob)
-pub fn macos_toggle(enabled: bool) -> gpui::Div {
-    div()
-        .w(px(40.))
-        .h(px(22.))
-        .rounded_full()
-        .p(px(2.))
-        .flex()
-        .items_center()
-        .bg(if enabled {
-            theme::accent_gold()
-        } else {
-            theme::bg_chip_hover()
-        })
-        .when(enabled, |d| d.justify_end())
-        .when(!enabled, |d| d.justify_start())
-        .child(
-            div()
-                .size(px(18.))
-                .rounded_full()
-                .bg(theme::white()),
-        )
+/// Animate only the knob and the track color, keeping the hit area fixed.
+pub fn macos_toggle(enabled: bool) -> impl IntoElement {
+    use gpui::{canvas, fill, point, size};
+    use std::time::Instant;
+
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            let now = Instant::now();
+            let t = window.with_global_id("toggle-motion".into(), |id, window| {
+                window.with_element_state(id, |previous: Option<(f32, bool, Instant)>, window| {
+                    let (mut value, was_on, last) =
+                        previous.unwrap_or((if enabled { 1.0 } else { 0.0 }, enabled, now));
+                    let dt = if was_on == enabled {
+                        (now - last).as_secs_f32()
+                    } else {
+                        0.0
+                    };
+                    if theme::advance(&mut value, enabled, dt, 0.16) {
+                        window.request_animation_frame();
+                    }
+                    (theme::smoothstep(value), (value, enabled, now))
+                })
+            });
+            let color = theme::lerp_hsla(theme::bg_chip_hover(), theme::accent_gold(), t);
+            window.paint_quad(fill(bounds, color).corner_radii(px(11.)));
+            let origin = bounds.origin + point(px(2. + 18. * t), px(2.));
+            let knob = Bounds::new(origin, size(px(18.), px(18.)));
+            window.paint_quad(fill(knob, theme::white()).corner_radii(px(9.)));
+        },
+    )
+    .w(px(40.))
+    .h(px(22.))
+    .flex_shrink_0()
 }
 
 /// Vertical studio bipolar graphic-EQ fader (-12 dB .. +12 dB).
