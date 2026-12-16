@@ -37,9 +37,9 @@
    - Пока рядом с `ym-native.exe` лежит пустой файл `portable`, все настройки, токен, база треков и кеш хранятся рядом в папке `data\` (ничего не пишется в `%APPDATA%`).
    - Если хотите обычное хранение в `%APPDATA%` — просто удалите файл `portable`.
 
-### macOS 12+ (Universal: Apple Silicon M1–M4 + Intel)
+### macOS (Apple Silicon M1–M4)
 
-1. Скачайте **`ym-native-macos-universal.dmg`** (или `.zip`) со страницы [Releases](https://github.com/NeXySssss/ym-rust/releases/tag/macos-universal).
+1. Скачайте **`ym-native-macos-arm64.dmg`** (или `.zip`) со страницы [Releases](https://github.com/NeXySssss/ym-rust/releases/latest).
 2. Перетащите `YM-Rust.app` в папку `Applications` (Программы).
 3. Так как сборка не подписана платным сертификатом Apple Developer, при первом запуске macOS может заблокировать приложение — снимите карантин командой в терминале:
    ```bash

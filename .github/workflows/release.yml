@@ -1,4 +1,4 @@
-name: Release (Linux + Windows + macOS + Android + iOS)
+name: Release (Linux + Windows + macOS Apple Silicon)
 
 on:
   push:
@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.3.0)"
+        description: "Release tag (e.g. v0.4.1)"
         required: true
-        default: "v0.3.0"
+        default: "v0.4.1"
       platform:
         description: "Platform to build (all, linux, windows, macos, android, ios)"
         required: false
@@ -84,35 +84,32 @@ jobs:
           tag_name: ${{ inputs.tag || github.ref_name }}
           files: dist/ym-native-windows-x64-portable.zip
 
-  macos-universal:
+  macos-arm64:
     needs: create-release
     if: ${{ github.event_name != 'workflow_dispatch' || inputs.platform == 'all' || inputs.platform == 'macos' }}
-    runs-on: macos-15
+    runs-on: macos-26
     env:
-      MACOSX_DEPLOYMENT_TARGET: "12.0"
+      MACOSX_DEPLOYMENT_TARGET: "15.0"
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-apple-darwin,x86_64-apple-darwin
+          targets: aarch64-apple-darwin
       - uses: Swatinem/rust-cache@v2
-      - name: Build Apple Silicon + Intel
-        run: |
-          cargo build --release --target aarch64-apple-darwin -p ym-app
-          cargo build --release --target x86_64-apple-darwin -p ym-app
-      - name: Package Universal2 .app, .zip, and .dmg
+      - name: Build Apple Silicon (arm64)
+        run: cargo build --release --target aarch64-apple-darwin -p ym-app
+      - name: Package Apple Silicon .app, .zip, and .dmg
         run: |
           set -euo pipefail
           TAG="${{ inputs.tag || github.ref_name }}"
           VER="${TAG#v}"
           APP="dist/YM-Rust.app"
           mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-          lipo -create \
-            target/aarch64-apple-darwin/release/ym-native \
-            target/x86_64-apple-darwin/release/ym-native \
-            -output "$APP/Contents/MacOS/ym-native"
+          cp target/aarch64-apple-darwin/release/ym-native "$APP/Contents/MacOS/ym-native"
           chmod +x "$APP/Contents/MacOS/ym-native"
-          lipo -info "$APP/Contents/MacOS/ym-native"
+          file "$APP/Contents/MacOS/ym-native"
           cat > "$APP/Contents/Info.plist" << EOF
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -127,31 +124,31 @@ jobs:
             <key>CFBundlePackageType</key><string>APPL</string>
             <key>CFBundleShortVersionString</key><string>${VER}</string>
             <key>CFBundleVersion</key><string>1</string>
-            <key>LSMinimumSystemVersion</key><string>12.0</string>
+            <key>LSMinimumSystemVersion</key><string>15.0</string>
             <key>NSHighResolutionCapable</key><true/>
             <key>NSSupportsAutomaticGraphicsSwitching</key><true/>
           </dict>
           </plist>
           EOF
           codesign --force --deep --sign - "$APP"
-          (cd dist && ditto -c -k --sequesterRsrc --keepParent YM-Rust.app ym-native-macos-universal.zip)
+          (cd dist && ditto -c -k --sequesterRsrc --keepParent YM-Rust.app ym-native-macos-arm64.zip)
           DMG_STAGE="dist/dmg-stage"
           mkdir -p "$DMG_STAGE"
           cp -R "$APP" "$DMG_STAGE/"
           ln -s /Applications "$DMG_STAGE/Applications"
-          hdiutil create -volname "YM-Rust" -srcfolder "$DMG_STAGE" -ov -format UDZO dist/ym-native-macos-universal.dmg
-          ls -lh dist/ym-native-macos-universal.dmg dist/ym-native-macos-universal.zip
+          hdiutil create -volname "YM-Rust" -srcfolder "$DMG_STAGE" -ov -format UDZO dist/ym-native-macos-arm64.dmg
+          ls -lh dist/ym-native-macos-arm64.dmg dist/ym-native-macos-arm64.zip
       - name: Publish macOS assets to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ inputs.tag || github.ref_name }}
           files: |
-            dist/ym-native-macos-universal.dmg
-            dist/ym-native-macos-universal.zip
+            dist/ym-native-macos-arm64.dmg
+            dist/ym-native-macos-arm64.zip
 
   android-arm64:
     needs: create-release
-    if: ${{ github.event_name != 'workflow_dispatch' || inputs.platform == 'all' || inputs.platform == 'android' }}
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.platform == 'android' }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -187,8 +184,8 @@ jobs:
 
   ios-arm64:
     needs: create-release
-    if: ${{ github.event_name != 'workflow_dispatch' || inputs.platform == 'all' || inputs.platform == 'ios' }}
-    runs-on: macos-15
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.platform == 'ios' }}
+    runs-on: macos-26
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
