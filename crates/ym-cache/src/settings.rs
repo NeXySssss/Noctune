@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::OnceLock;
-use ym_api::{AudioQuality, Track};
+use ym_api::{AudioQuality, RotorFeedbackPayload, Track};
 use ym_audio::EqSettings;
 
 static STORAGE_ROOT_OVERRIDE: OnceLock<PathBuf> = OnceLock::new();
@@ -83,8 +83,9 @@ pub struct LibraryFolder {
     pub items: Vec<String>,
 }
 
-/// Saved or recently-launched Yandex Wave preset (supports filter combos, track/artist/album/playlist seeds).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Saved or recently-launched Yandex Wave preset (supports filter combos, multi-seeds,
+/// track/artist/album/playlist seeds, and warmed-up session cloning/feedback history).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WavePreset {
     pub id: String,
     pub name: String,
@@ -93,6 +94,14 @@ pub struct WavePreset {
     pub subtitle: String,
     #[serde(default)]
     pub cover_url: Option<String>,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub saved_feedbacks: Vec<RotorFeedbackPayload>,
+    #[serde(default)]
+    pub incognito: bool,
+    #[serde(default)]
+    pub ai_content_reduced: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -168,6 +177,12 @@ pub struct AppSettings {
     pub folders: Vec<LibraryFolder>,
     pub wave_presets: Vec<WavePreset>,
     pub recent_waves: Vec<WavePreset>,
+    pub wave_ai_reduced: bool,
+    pub wave_incognito: bool,
+    pub wave_allow_explicit: bool,
+    pub wave_child_safe: bool,
+    pub wave_mood_level: u8,
+    pub wave_energy_level: u8,
 }
 
 impl Default for AppSettings {
@@ -208,6 +223,12 @@ impl Default for AppSettings {
             folders: Vec::new(),
             wave_presets: Vec::new(),
             recent_waves: Vec::new(),
+            wave_ai_reduced: true,
+            wave_incognito: false,
+            wave_allow_explicit: true,
+            wave_child_safe: false,
+            wave_mood_level: 2,
+            wave_energy_level: 2,
         }
     }
 }
@@ -321,6 +342,10 @@ impl AppSettings {
                 seeds,
                 subtitle,
                 cover_url,
+                session_id: None,
+                saved_feedbacks: Vec::new(),
+                incognito: self.wave_incognito,
+                ai_content_reduced: self.wave_ai_reduced,
             },
         );
         self.recent_waves.truncate(12);
@@ -333,8 +358,36 @@ impl AppSettings {
         subtitle: String,
         cover_url: Option<String>,
     ) -> WavePreset {
-        // Update existing preset if same seeds already saved
-        if let Some(existing) = self.wave_presets.iter_mut().find(|p| p.seeds == seeds) {
+        self.save_wave_preset_full(
+            name,
+            seeds,
+            subtitle,
+            cover_url,
+            None,
+            Vec::new(),
+            self.wave_incognito,
+            self.wave_ai_reduced,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn save_wave_preset_full(
+        &mut self,
+        name: String,
+        seeds: Vec<String>,
+        subtitle: String,
+        cover_url: Option<String>,
+        session_id: Option<String>,
+        saved_feedbacks: Vec<RotorFeedbackPayload>,
+        incognito: bool,
+        ai_content_reduced: bool,
+    ) -> WavePreset {
+        // When saving a warmed-up session snapshot (with session_id), allow multiple distinct
+        // presets even on the same base seeds (e.g. two different warmed-up "Моя волна" vibes)
+        // if the user gave it a different name.
+        if let Some(existing) = self.wave_presets.iter_mut().find(|p| {
+            p.seeds == seeds && (session_id.is_none() || p.name.eq_ignore_ascii_case(&name))
+        }) {
             existing.name = name;
             if !subtitle.is_empty() {
                 existing.subtitle = subtitle;
@@ -342,6 +395,14 @@ impl AppSettings {
             if cover_url.is_some() {
                 existing.cover_url = cover_url;
             }
+            if session_id.is_some() {
+                existing.session_id = session_id;
+            }
+            if !saved_feedbacks.is_empty() {
+                existing.saved_feedbacks = saved_feedbacks;
+            }
+            existing.incognito = incognito;
+            existing.ai_content_reduced = ai_content_reduced;
             return existing.clone();
         }
         let preset = WavePreset {
@@ -350,6 +411,10 @@ impl AppSettings {
             seeds,
             subtitle,
             cover_url,
+            session_id,
+            saved_feedbacks,
+            incognito,
+            ai_content_reduced,
         };
         self.wave_presets.insert(0, preset.clone());
         preset
@@ -452,5 +517,47 @@ mod tests {
         let saved = serde_json::to_string(&settings).unwrap();
         let restored: AppSettings = serde_json::from_str(&saved).unwrap();
         assert!(!restored.show_holiday_lights(date(2027, 12, 25)));
+    }
+
+    #[test]
+    fn wave_preset_preserves_warm_session_and_feedbacks() {
+        let mut settings: AppSettings = serde_json::from_str("{}").unwrap();
+        assert!(settings.wave_ai_reduced);
+        assert!(!settings.wave_incognito);
+        assert!(settings.wave_allow_explicit);
+        let fb = ym_api::RotorFeedbackPayload {
+            event: ym_api::RotorFeedbackEvent {
+                event_type: "like".into(),
+                timestamp: "2026-12-17T03:00:00Z".into(),
+                track_id: Some("12345".into()),
+                total_played_seconds: Some(42.0),
+            },
+            batch_id: Some("batch-1".into()),
+        };
+        let p1 = settings.save_wave_preset_full(
+            "Ночной кайф".into(),
+            vec!["user:onyourwave".into()],
+            "Персональный поток".into(),
+            None,
+            Some("sess-abc".into()),
+            vec![fb.clone()],
+            true,
+            true,
+        );
+        let p2 = settings.save_wave_preset_full(
+            "Утренний движ".into(),
+            vec!["user:onyourwave".into()],
+            "Персональный поток".into(),
+            None,
+            Some("sess-xyz".into()),
+            vec![fb],
+            false,
+            true,
+        );
+        assert_eq!(settings.wave_presets.len(), 2);
+        assert_eq!(p1.session_id.as_deref(), Some("sess-abc"));
+        assert_eq!(p2.session_id.as_deref(), Some("sess-xyz"));
+        assert!(p1.incognito);
+        assert!(p2.ai_content_reduced);
     }
 }

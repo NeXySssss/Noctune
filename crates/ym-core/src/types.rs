@@ -3,7 +3,8 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use ym_api::{
     AccountStatus, Album, AlbumWithTracks, Artist, ArtistBriefInfo, LandingResponse, Playlist,
-    SearchResponse, Track, TrackLyrics, WaveSettingsResponse, YnisonSnapshot,
+    RotorLastWave, RotorStationItem, RotorTrackParameters, SearchResponse, Track, TrackLyrics,
+    WaveSettingsResponse, YnisonSnapshot,
 };
 use ym_audio::{DjSetMode, DjTransitionStyle, TrackDjAnalysis};
 use ym_cache::{AppSettings, RepeatMode};
@@ -15,6 +16,14 @@ pub enum CoreNotification {
     LibraryUpdated,
     LandingLoaded(LandingResponse),
     WaveSettingsLoaded(WaveSettingsResponse),
+    RotorCatalogLoaded {
+        stations: Vec<RotorStationItem>,
+        dashboard: Vec<RotorStationItem>,
+        last_wave: Option<RotorLastWave>,
+        mood_level: u8,
+        energy_level: u8,
+    },
+    LastWaveUpdated(Option<RotorLastWave>),
     SearchLoaded(SearchResponse),
     ArtistLoaded(ArtistBriefInfo),
     AlbumLoaded(AlbumWithTracks),
@@ -68,6 +77,12 @@ pub struct PlayerUiState {
     pub wave_active: bool,
     pub wave_title: String,
     pub wave_seeds: Vec<String>,
+    pub wave_session_id: Option<String>,
+    pub wave_feedback_count: usize,
+    pub wave_incognito: bool,
+    pub wave_ai_reduced: bool,
+    pub wave_generative_active: bool,
+    pub wave_track_params: HashMap<String, RotorTrackParameters>,
     pub liked_ids: HashSet<String>,
     pub disliked_ids: HashSet<String>,
     pub liked_tracks: Vec<Track>,

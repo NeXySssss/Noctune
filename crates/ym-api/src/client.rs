@@ -270,12 +270,26 @@ impl YmClient {
         track_id: &str,
         album_id: Option<&str>,
     ) -> Result<Playlist> {
+        self.playlist_add_tracks_batch(kind, revision, &[(track_id, album_id)], 0)
+            .await
+    }
+
+    pub async fn playlist_add_tracks_batch(
+        &self,
+        kind: u64,
+        revision: i64,
+        tracks: &[(&str, Option<&str>)],
+        at_index: usize,
+    ) -> Result<Playlist> {
         let path = format!("users/{}/playlists/{kind}/change-relative", self.uid);
-        let track_obj = match album_id {
-            Some(aid) => json!({ "id": track_id, "albumId": aid }),
-            None => json!({ "id": track_id }),
-        };
-        let diff = json!([{ "op": "insert", "at": 0, "tracks": [track_obj] }]).to_string();
+        let track_objs: Vec<serde_json::Value> = tracks
+            .iter()
+            .map(|(tid, aid)| match aid {
+                Some(a) => json!({ "id": tid, "albumId": a }),
+                None => json!({ "id": tid }),
+            })
+            .collect();
+        let diff = json!([{ "op": "insert", "at": at_index, "tracks": track_objs }]).to_string();
         let rev_str = revision.to_string();
         self.send_json(
             self.request(Method::POST, &path)
@@ -382,14 +396,71 @@ impl YmClient {
     }
 
     pub async fn rotor_session_new(&self, seeds: Vec<String>) -> Result<RotorSessionResponse> {
-        let body = json!({
-            "seeds": seeds,
-            "includeTracksInResponse": true,
-            "includeWaveModel": true,
-            "interactive": true,
-        });
-        self.send_json(self.request(Method::POST, "rotor/session/new").json(&body))
-            .await
+        self.rotor_session_new_full(&RotorSessionNewOptions {
+            seeds,
+            allow_explicit: true,
+            ..Default::default()
+        })
+        .await
+    }
+
+    pub async fn rotor_session_new_full(
+        &self,
+        opts: &RotorSessionNewOptions,
+    ) -> Result<RotorSessionResponse> {
+        let mut body = serde_json::Map::new();
+        body.insert("seeds".into(), json!(opts.seeds));
+        body.insert("includeTracksInResponse".into(), json!(true));
+        body.insert("includeWaveModel".into(), json!(true));
+        body.insert("interactive".into(), json!(true));
+        body.insert("useIchwill".into(), json!(true));
+        if opts.incognito {
+            body.insert("incognito".into(), json!(true));
+        }
+        body.insert("allowExplicit".into(), json!(opts.allow_explicit));
+        if opts.child {
+            body.insert("child".into(), json!(true));
+        }
+        if let Some(ref tid) = opts.track_to_start_from {
+            body.insert("trackToStartFrom".into(), json!(tid));
+        }
+        if !opts.queue.is_empty() {
+            body.insert("queue".into(), json!(opts.queue));
+        }
+        if !opts.sessions.is_empty() {
+            body.insert("sessions".into(), json!(opts.sessions));
+        }
+        let mut req = self.request(Method::POST, "rotor/session/new").json(&body);
+        if opts.ai_content_reduced {
+            req = req.header("X-Yandex-Music-AI-Content-Rate", "reduced");
+        }
+        self.send_json(req).await
+    }
+
+    pub async fn rotor_session_clone(
+        &self,
+        session_id: &str,
+        queue: &[String],
+        feedbacks: &[RotorFeedbackPayload],
+        incognito: bool,
+        allow_explicit: bool,
+        ai_content_reduced: bool,
+    ) -> Result<RotorSessionResponse> {
+        let path = format!("rotor/session/{session_id}/clone");
+        let mut body = serde_json::Map::new();
+        body.insert("queue".into(), json!(queue));
+        body.insert("allowExplicit".into(), json!(allow_explicit));
+        if incognito {
+            body.insert("incognito".into(), json!(true));
+        }
+        if !feedbacks.is_empty() {
+            body.insert("feedbacks".into(), json!(feedbacks));
+        }
+        let mut req = self.request(Method::POST, &path).json(&body);
+        if ai_content_reduced {
+            req = req.header("X-Yandex-Music-AI-Content-Rate", "reduced");
+        }
+        self.send_json(req).await
     }
 
     pub async fn rotor_session_tracks(
@@ -397,10 +468,44 @@ impl YmClient {
         session_id: &str,
         queue: &[String],
     ) -> Result<RotorSessionResponse> {
-        let path = format!("rotor/session/{session_id}/tracks");
-        let body = json!({ "queue": queue });
-        self.send_json(self.request(Method::POST, &path).json(&body))
+        self.rotor_session_tracks_full(session_id, queue, &[], false)
             .await
+    }
+
+    pub async fn rotor_session_tracks_full(
+        &self,
+        session_id: &str,
+        queue: &[String],
+        feedbacks: &[RotorFeedbackPayload],
+        ai_content_reduced: bool,
+    ) -> Result<RotorSessionResponse> {
+        let path = format!("rotor/session/{session_id}/tracks");
+        let mut body = serde_json::Map::new();
+        body.insert("queue".into(), json!(queue));
+        if !feedbacks.is_empty() {
+            body.insert("feedbacks".into(), json!(feedbacks));
+        }
+        let mut req = self.request(Method::POST, &path).json(&body);
+        if ai_content_reduced {
+            req = req.header("X-Yandex-Music-AI-Content-Rate", "reduced");
+        }
+        self.send_json(req).await
+    }
+
+    pub async fn rotor_session_feedbacks_batch(
+        &self,
+        session_id: &str,
+        feedbacks: &[RotorFeedbackPayload],
+    ) -> Result<()> {
+        if feedbacks.is_empty() {
+            return Ok(());
+        }
+        let path = format!("rotor/session/{session_id}/feedbacks/");
+        let body = json!({ "feedbacks": feedbacks });
+        let _: serde_json::Value = self
+            .send_json(self.request(Method::POST, &path).json(&body))
+            .await?;
+        Ok(())
     }
 
     pub async fn rotor_session_feedback(
@@ -411,23 +516,25 @@ impl YmClient {
         total_played_seconds: Option<f64>,
         batch_id: Option<&str>,
     ) -> Result<()> {
+        let payload = RotorFeedbackPayload {
+            event: RotorFeedbackEvent {
+                event_type: event_type.to_string(),
+                timestamp: Utc::now().to_rfc3339(),
+                track_id: track_id.map(str::to_string),
+                total_played_seconds,
+            },
+            batch_id: batch_id.map(str::to_string),
+        };
+        if self
+            .rotor_session_feedbacks_batch(session_id, std::slice::from_ref(&payload))
+            .await
+            .is_ok()
+        {
+            return Ok(());
+        }
         let path = format!("rotor/session/{session_id}/feedback/");
-        let mut event = serde_json::Map::new();
-        event.insert("type".into(), json!(event_type));
-        event.insert("timestamp".into(), json!(Utc::now().to_rfc3339()));
-        if let Some(tid) = track_id {
-            event.insert("trackId".into(), json!(tid));
-        }
-        if let Some(secs) = total_played_seconds {
-            event.insert("totalPlayedSeconds".into(), json!(secs));
-        }
-        let mut body = serde_json::Map::new();
-        body.insert("event".into(), serde_json::Value::Object(event));
-        if let Some(bid) = batch_id {
-            body.insert("batchId".into(), json!(bid));
-        }
         let _: serde_json::Value = self
-            .send_json(self.request(Method::POST, &path).json(&body))
+            .send_json(self.request(Method::POST, &path).json(&payload))
             .await?;
         Ok(())
     }
@@ -438,6 +545,110 @@ impl YmClient {
                 .query(&[("seeds", "user:onyourwave")]),
         )
         .await
+    }
+
+    pub async fn rotor_stations_list(&self) -> Result<Vec<RotorStationItem>> {
+        self.send_json(self.request(Method::GET, "rotor/stations/list"))
+            .await
+    }
+
+    pub async fn rotor_stations_dashboard(&self) -> Result<RotorDashboardResponse> {
+        self.send_json(self.request(Method::GET, "rotor/stations/dashboard"))
+            .await
+    }
+
+    pub async fn rotor_station_info(&self, station_id: &str) -> Result<Option<RotorStationItem>> {
+        let path = format!("rotor/station/{station_id}/info");
+        let list: Vec<RotorStationItem> = self.send_json(self.request(Method::GET, &path)).await?;
+        Ok(list.into_iter().next())
+    }
+
+    pub async fn rotor_station_settings(
+        &self,
+        station_id: &str,
+        mood: u8,
+        energy: u8,
+        diversity: &str,
+        language: &str,
+    ) -> Result<()> {
+        let path = format!("rotor/station/{station_id}/settings");
+        let body = json!({
+            "mood": mood.clamp(1, 4),
+            "energy": energy.clamp(1, 4),
+            "diversity": diversity,
+            "language": language,
+        });
+        let _: serde_json::Value = self
+            .send_json(self.request(Method::POST, &path).json(&body))
+            .await?;
+        Ok(())
+    }
+
+    pub async fn rotor_station_settings2(
+        &self,
+        station_id: &str,
+        diversity: &str,
+        mood_energy: &str,
+        language: &str,
+    ) -> Result<()> {
+        let path = format!("rotor/station/{station_id}/settings2");
+        let body = json!({
+            "diversity": diversity,
+            "moodEnergy": mood_energy,
+            "language": language,
+        });
+        let _: serde_json::Value = self
+            .send_json(self.request(Method::POST, &path).json(&body))
+            .await?;
+        Ok(())
+    }
+
+    pub async fn rotor_wave_last(&self) -> Result<Option<RotorLastWave>> {
+        let val: serde_json::Value = self
+            .send_json(self.request(Method::GET, "rotor/wave/last"))
+            .await?;
+        if val.is_null() {
+            return Ok(None);
+        }
+        let parsed: RotorLastWave = serde_json::from_value(val)?;
+        if parsed.seeds.is_empty() && parsed.name.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(parsed))
+        }
+    }
+
+    pub async fn rotor_wave_last_reset(&self) -> Result<()> {
+        let _: serde_json::Value = self
+            .send_json(self.request(Method::POST, "rotor/wave/last/reset").json(&json!({})))
+            .await?;
+        Ok(())
+    }
+
+    pub async fn rotor_generative_stream(
+        &self,
+        station_id: &str,
+    ) -> Result<GenerativeStreamResponse> {
+        let path = format!("rotor/station/{station_id}/stream");
+        self.send_json(self.request(Method::GET, &path)).await
+    }
+
+    pub async fn rotor_generative_feedback(
+        &self,
+        station_id: &str,
+        stream_id: &str,
+        event_type: &str,
+    ) -> Result<()> {
+        let path = format!("rotor/station/{station_id}/feedback");
+        let body = json!({
+            "type": event_type,
+            "timestamp": Utc::now().to_rfc3339(),
+            "streamId": stream_id,
+        });
+        let _: serde_json::Value = self
+            .send_json(self.request(Method::POST, &path).json(&body))
+            .await?;
+        Ok(())
     }
 
     /// Report playback progress / completion to Yandex Music so recommendations & history stay in sync.

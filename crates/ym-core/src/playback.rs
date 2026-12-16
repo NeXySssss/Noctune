@@ -188,6 +188,10 @@ impl PlayerCore {
             self.clear_preload_sync();
             return;
         };
+        if next.id.starts_with("generative:") {
+            self.clear_preload_sync();
+            return;
+        }
         if self.preloaded_track_id.read().as_deref() == Some(next.id.as_str()) {
             return;
         }
@@ -222,17 +226,20 @@ impl PlayerCore {
             (st.current_track.clone(), st.position_secs, st.wave_active)
         };
         let Some(track) = track else { return };
-        if pos < 3.0 {
+        if track.id.starts_with("generative:") {
             return;
         }
         let pid = self.play_session_id.read().clone();
         let from = if wave { "desktop_win-radio" } else { "desktop_win-own_playlists" };
-        if wave {
+        if wave && (finished || pos >= 0.4) {
             self.send_rotor_feedback(
                 if finished { "trackFinished" } else { "skip" },
                 &track.id,
                 Some(pos),
             );
+        }
+        if pos < 3.0 {
+            return;
         }
         self.rt_handle.spawn(async move {
             let _ = cli.send_play_audio(&track, &pid, from, pos, pos).await;

@@ -279,9 +279,9 @@ impl PlayerCore {
                         if !st.liked_tracks.iter().any(|t| t.id == track.id) {
                             st.liked_tracks.insert(0, track.clone());
                         }
-                        self.send_rotor_feedback("like", &track.id, None);
                     }
                 }
+                self.send_rotor_feedback(if already { "unlike" } else { "like" }, &track.id, None);
                 self.sync_mobile_browse_tree();
                 self.emit(CoreNotification::LibraryUpdated);
             }
@@ -305,9 +305,13 @@ impl PlayerCore {
                 } else {
                     st.disliked_ids.insert(track.id.clone());
                     st.liked_ids.remove(&track.id);
-                    self.send_rotor_feedback("dislike", &track.id, None);
                 }
             }
+            self.send_rotor_feedback(
+                if already { "undislike" } else { "dislike" },
+                &track.id,
+                None,
+            );
             if !already {
                 let is_cur = self
                     .state

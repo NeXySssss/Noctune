@@ -541,11 +541,207 @@ pub struct RotorWave {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
+pub struct RotorMixFade {
+    #[serde(default)]
+    pub in_start: f64,
+    #[serde(default)]
+    pub in_stop: f64,
+    #[serde(default)]
+    pub out_start: f64,
+    #[serde(default)]
+    pub out_stop: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct RotorTrackParameters {
+    #[serde(default)]
+    pub bpm: Option<f32>,
+    #[serde(default)]
+    pub energy: Option<f32>,
+    #[serde(default)]
+    pub hue: Option<f32>,
+    #[serde(default)]
+    pub user_collection_hue: Option<f32>,
+    #[serde(default)]
+    pub mix_fade: Option<RotorMixFade>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
 pub struct RotorSequenceItem {
     #[serde(default)]
     pub track: Track,
     #[serde(default)]
     pub liked: bool,
+    #[serde(default)]
+    pub track_parameters: Option<RotorTrackParameters>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct RotorFeedbackEvent {
+    #[serde(rename = "type")]
+    pub event_type: String,
+    pub timestamp: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub track_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total_played_seconds: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct RotorFeedbackPayload {
+    pub event: RotorFeedbackEvent,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub batch_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RotorPriorSession {
+    pub session_id: String,
+    #[serde(default)]
+    pub seeds: Vec<String>,
+    #[serde(default)]
+    pub feedbacks: Vec<RotorFeedbackPayload>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct RotorSessionNewOptions {
+    pub seeds: Vec<String>,
+    pub incognito: bool,
+    pub allow_explicit: bool,
+    pub child: bool,
+    pub ai_content_reduced: bool,
+    pub track_to_start_from: Option<String>,
+    pub queue: Vec<String>,
+    pub sessions: Vec<RotorPriorSession>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct RotorStationIcon {
+    #[serde(default)]
+    pub background_color: Option<String>,
+    #[serde(default)]
+    pub image_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct RotorStationSettings {
+    #[serde(default)]
+    pub mood: Option<u8>,
+    #[serde(default)]
+    pub energy: Option<u8>,
+    #[serde(default)]
+    pub diversity: Option<String>,
+    #[serde(default)]
+    pub language: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct RotorStationSettings2 {
+    #[serde(default)]
+    pub diversity: Option<String>,
+    #[serde(default)]
+    pub mood_energy: Option<String>,
+    #[serde(default)]
+    pub language: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct RotorStation {
+    #[serde(default)]
+    pub id: WaveSettingId,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub icon: Option<RotorStationIcon>,
+    #[serde(default)]
+    pub id_for_from: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct RotorStationItem {
+    #[serde(default)]
+    pub station: RotorStation,
+    #[serde(default)]
+    pub settings: Option<RotorStationSettings>,
+    #[serde(default)]
+    pub settings2: Option<RotorStationSettings2>,
+    #[serde(default)]
+    pub rup_title: Option<String>,
+    #[serde(default)]
+    pub rup_description: Option<String>,
+}
+
+impl RotorStationItem {
+    pub fn seed(&self) -> String {
+        self.station.id.seed_str()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct RotorDashboardResponse {
+    #[serde(default)]
+    pub dashboard_id: String,
+    #[serde(default)]
+    pub stations: Vec<RotorStationItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct RotorLastWave {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub station_id: String,
+    #[serde(default)]
+    pub seeds: Vec<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct GenerativeStreamData {
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub subtitle: String,
+    #[serde(default)]
+    pub background_color: Option<String>,
+    #[serde(default)]
+    pub image_url: Option<String>,
+    #[serde(default)]
+    pub explanations: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct GenerativeStreamInfo {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct GenerativeStreamResponse {
+    #[serde(default)]
+    pub data: GenerativeStreamData,
+    #[serde(default)]
+    pub stream: GenerativeStreamInfo,
+    #[serde(default)]
+    pub version: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

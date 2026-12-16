@@ -145,4 +145,20 @@ impl PlayerCore {
         let _ = st.settings.save();
     }
 
+    pub fn set_wave_options(
+        &self,
+        ai_reduced: bool,
+        incognito: bool,
+        allow_explicit: bool,
+        child_safe: bool,
+    ) {
+        let mut st = self.state.write();
+        st.settings.wave_ai_reduced = ai_reduced;
+        st.settings.wave_incognito = incognito;
+        st.settings.wave_allow_explicit = allow_explicit;
+        st.settings.wave_child_safe = child_safe;
+        st.wave_ai_reduced = ai_reduced;
+        st.wave_incognito = incognito;
+        let _ = st.settings.save();
+    }
 }

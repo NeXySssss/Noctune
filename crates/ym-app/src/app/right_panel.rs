@@ -197,6 +197,157 @@ impl YmApp {
                                 ),
                         );
 
+                    // Live Wave 999% control card right in Now Playing (Save warm session / Clone / Seamless continue)
+                    if self.ui.wave_active && !self.ui.wave_generative_active {
+                        let w_title = if !self.ui.wave_title.is_empty() {
+                            self.ui.wave_title.clone()
+                        } else if !self.active_wave_title.is_empty() {
+                            self.active_wave_title.clone()
+                        } else {
+                            "Моя волна".to_string()
+                        };
+                        let mut meta_parts = Vec::new();
+                        if self.ui.wave_feedback_count > 0 {
+                            meta_parts.push(format!("{} сигналов", self.ui.wave_feedback_count));
+                        }
+                        if self.ui.wave_ai_reduced {
+                            meta_parts.push("Без AI".to_string());
+                        }
+                        if self.ui.wave_incognito {
+                            meta_parts.push("Инкогнито".to_string());
+                        }
+                        let meta_line = if meta_parts.is_empty() {
+                            "Активная сессия Rotor v2".to_string()
+                        } else {
+                            meta_parts.join(" · ")
+                        };
+                        col = col.child(
+                            div()
+                                .p_3()
+                                .rounded(px(10.))
+                                .bg(rgba(0xffcc0012))
+                                .border_1()
+                                .border_color(rgba(0xffcc0038))
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(icon(Icon::Wave, 14.0, theme::accent_gold()))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .overflow_hidden()
+                                                .flex()
+                                                .flex_col()
+                                                .child(
+                                                    div()
+                                                        .truncate()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::BOLD)
+                                                        .text_color(theme::accent_gold())
+                                                        .child(w_title),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .truncate()
+                                                        .text_size(px(10.5))
+                                                        .text_color(theme::text_secondary())
+                                                        .child(meta_line),
+                                                ),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .child(
+                                            div()
+                                                .id("np_wave_save_btn")
+                                                .flex_1()
+                                                .py_1()
+                                                .px_2()
+                                                .rounded(px(7.))
+                                                .bg(rgba(0xffcc0026))
+                                                .hover(|s| s.bg(rgba(0xffcc003d)))
+                                                .cursor_pointer()
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .gap_1()
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme::accent_gold())
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.open_save_current_wave_modal(window, cx);
+                                                }))
+                                                .child(icon(Icon::StarFilled, 12.0, theme::accent_gold()))
+                                                .child("Сохранить"),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("np_wave_clone_btn")
+                                                .flex_1()
+                                                .py_1()
+                                                .px_2()
+                                                .rounded(px(7.))
+                                                .bg(theme::bg_chip())
+                                                .hover(|s| s.bg(theme::bg_chip_hover()))
+                                                .cursor_pointer()
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme::white())
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    let c = this.core.clone();
+                                                    this.rt.spawn(async move {
+                                                        c.clone_current_wave().await;
+                                                    });
+                                                    cx.notify();
+                                                }))
+                                                .child("⟳ Клон"),
+                                        ),
+                                ),
+                        );
+                    } else if !self.ui.wave_generative_active {
+                        col = col.child(
+                            div()
+                                .id("np_seamless_wave_btn")
+                                .w_full()
+                                .py_1p5()
+                                .px_3()
+                                .rounded(px(8.))
+                                .bg(theme::bg_card())
+                                .border_1()
+                                .border_color(rgba(0xffffff14))
+                                .hover(|s| s.bg(theme::bg_card_hover()))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .gap_1p5()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme::text_secondary())
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let c = this.core.clone();
+                                    this.rt.spawn(async move {
+                                        c.continue_wave_from_current_track().await;
+                                    });
+                                    cx.notify();
+                                }))
+                                .child(icon(Icon::Wave, 13.0, theme::accent_gold()))
+                                .child("Бесшовно продолжить волной"),
+                        );
+                    }
+
                     // "Далее в очереди" card (just like Spotify right sidebar!)
                     if let Some(next_tr) = self.ui.queue.get(self.ui.queue_index + 1) {
                         let next_idx = self.ui.queue_index + 1;
@@ -742,6 +893,25 @@ impl YmApp {
                                                 c.inject_smart_shuffle_tracks(None).await;
                                             });
                                             cx.notify();
+                                        }),
+                                    ))
+                                    .child(self.action_chip(
+                                        "q_to_playlist",
+                                        "+ Плейлист",
+                                        cx.listener(|this, _, window, cx| {
+                                            let def = if this.ui.wave_active
+                                                && !this.ui.wave_title.is_empty()
+                                            {
+                                                this.ui.wave_title.clone()
+                                            } else {
+                                                "Мой микс Noctune".to_string()
+                                            };
+                                            this.open_input_modal(
+                                                InputModal::SaveQueueAsPlaylist,
+                                                def,
+                                                window,
+                                                cx,
+                                            );
                                         }),
                                     ))
                                     .child(self.action_chip(

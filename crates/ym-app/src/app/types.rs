@@ -208,10 +208,26 @@ pub(super) enum InputModal {
         seeds: Vec<String>,
         subtitle: String,
         cover_url: Option<String>,
+        capture_live_session: bool,
     },
     RenameWavePreset {
         preset_id: String,
     },
+    SaveQueueAsPlaylist,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum WaveCatalogTab {
+    Dashboard,
+    Generative,
+    MicroGenres,
+    Genres,
+    Moods,
+    Activities,
+    Epochs,
+    Languages,
+    Personal,
+    Mixes,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -219,6 +235,7 @@ pub(super) enum ActiveField {
     None,
     Search,
     LikesFilter,
+    WaveStationSearch,
     NewPlaylist,
     RenamePlaylist,
     AuthToken,

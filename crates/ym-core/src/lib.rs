@@ -18,7 +18,7 @@ use std::sync::Arc;
 use tokio::sync::mpsc;
 use uuid::Uuid;
 use ym_api::{
-    Track, YmClient,
+    RotorFeedbackPayload, Track, YmClient,
 };
 use ym_audio::{
     AudioCommand, AudioEngine, DjConfig, DjSetMode,
@@ -32,7 +32,10 @@ use ym_os_media::{
 struct RotorState {
     session_id: String,
     batch_id: Option<String>,
+    seeds: Vec<String>,
     refilling: bool,
+    pending_feedbacks: Vec<RotorFeedbackPayload>,
+    history_feedbacks: Vec<RotorFeedbackPayload>,
 }
 
 pub struct PlayerCore {
@@ -159,6 +162,8 @@ impl PlayerCore {
             wave_active: init_wave_active,
             wave_title: init_wave_title,
             wave_seeds: init_wave_seeds,
+            wave_incognito: settings.wave_incognito,
+            wave_ai_reduced: settings.wave_ai_reduced,
             ai_injected_ids: init_ai_ids,
             volume: settings.volume,
             muted: settings.muted,

@@ -32,8 +32,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use ym_api::{
-    auto_discover_token, load_saved_auth, oauth_authorize_url, AccountStatus, AlbumWithTracks, ArtistBriefInfo, Playlist, PlusInfo, SearchResponse,
-    Track, TrackLyrics, UserAccount, WaveSettingsResponse,
+    auto_discover_token, load_saved_auth, oauth_authorize_url, AccountStatus, AlbumWithTracks,
+    ArtistBriefInfo, Playlist, PlusInfo, RotorLastWave, RotorStationItem, SearchResponse, Track,
+    TrackLyrics, UserAccount, WaveSettingsResponse,
 };
 use ym_core::{updater, CoreNotification, PlayerCore, PlayerUiState};
 
@@ -70,6 +71,13 @@ pub struct YmApp {
     landing_blocks: Vec<HomeBlock>,
     landing_loaded: bool,
     wave_settings: Option<WaveSettingsResponse>,
+    rotor_stations: Vec<RotorStationItem>,
+    rotor_dashboard: Vec<RotorStationItem>,
+    rotor_last_wave: Option<RotorLastWave>,
+    rotor_catalog_loaded: bool,
+    wave_catalog_tab: WaveCatalogTab,
+    wave_station_search: String,
+    wave_base_seed: Option<(String, String)>,
     selected_wave_seeds: HashSet<String>,
     active_wave_seeds: Vec<String>,
     active_wave_title: String,
@@ -217,6 +225,13 @@ impl YmApp {
             landing_blocks: Vec::new(),
             landing_loaded: false,
             wave_settings: None,
+            rotor_stations: Vec::new(),
+            rotor_dashboard: Vec::new(),
+            rotor_last_wave: None,
+            rotor_catalog_loaded: false,
+            wave_catalog_tab: WaveCatalogTab::Dashboard,
+            wave_station_search: String::new(),
+            wave_base_seed: None,
             selected_wave_seeds: HashSet::new(),
             active_wave_seeds: restored_wave_seeds,
             active_wave_title: restored_wave_title,
@@ -416,6 +431,10 @@ impl YmApp {
                         || snap.repeat != this.ui.repeat
                         || snap.is_buffering != this.ui.is_buffering
                         || snap.wave_active != this.ui.wave_active
+                        || snap.wave_generative_active != this.ui.wave_generative_active
+                        || snap.wave_feedback_count != this.ui.wave_feedback_count
+                        || snap.wave_title != this.ui.wave_title
+                        || snap.wave_session_id != this.ui.wave_session_id
                         || snap.quality_badge != this.ui.quality_badge
                         || (snap.position_secs - this.ui.position_secs).abs() > 0.35
                     {
@@ -454,6 +473,19 @@ impl YmApp {
                         }
                         this.ui.repeat = snap.repeat;
                         this.ui.wave_active = snap.wave_active;
+                        this.ui.wave_generative_active = snap.wave_generative_active;
+                        this.ui.wave_feedback_count = snap.wave_feedback_count;
+                        this.ui.wave_incognito = snap.wave_incognito;
+                        this.ui.wave_ai_reduced = snap.wave_ai_reduced;
+                        if snap.wave_title != this.ui.wave_title {
+                            this.ui.wave_title = snap.wave_title.clone();
+                        }
+                        if snap.wave_seeds != this.ui.wave_seeds {
+                            this.ui.wave_seeds = snap.wave_seeds.clone();
+                        }
+                        if snap.wave_session_id != this.ui.wave_session_id {
+                            this.ui.wave_session_id = snap.wave_session_id.clone();
+                        }
                         this.ui.queue_index = snap.queue_index;
                         if snap.quality_badge != this.ui.quality_badge {
                             this.ui.quality_badge = snap.quality_badge.clone();

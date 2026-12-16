@@ -19,7 +19,10 @@ impl PlayerCore {
             *self.rotor.write() = None;
             let mut st = self.state.write();
             st.wave_active = false;
+            st.wave_generative_active = false;
             st.wave_title.clear();
+            st.wave_session_id = None;
+            st.wave_feedback_count = 0;
             st.ai_injected_ids.clear();
         }
         let idx = start_index.min(tracks.len() - 1);

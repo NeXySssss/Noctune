@@ -314,6 +314,8 @@ impl YmApp {
                         )),
                 )
                 .when(!compact, |d| {
+                    let is_wave = self.ui.wave_active && !self.ui.wave_generative_active;
+                    let is_gen = self.ui.wave_generative_active;
                     d.child(
                         div()
                             .id(eid("pb_dislike"))
@@ -330,6 +332,43 @@ impl YmApp {
                             }))
                             .child(icon(Icon::Dislike, 15.0, theme::text_muted())),
                     )
+                    .when(is_wave, |d2| {
+                        d2.child(
+                            div()
+                                .id(eid("pb_save_wave"))
+                                .flex_shrink_0()
+                                .p_1p5()
+                                .rounded_full()
+                                .bg(rgba(0xffcc001c))
+                                .hover(|s| s.bg(rgba(0xffcc0036)))
+                                .active(|s| s.opacity(0.75))
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_save_current_wave_modal(window, cx);
+                                }))
+                                .child(icon(Icon::StarFilled, 14.0, theme::accent_gold())),
+                        )
+                    })
+                    .when(!is_wave && !is_gen, |d2| {
+                        d2.child(
+                            div()
+                                .id(eid("pb_continue_wave"))
+                                .flex_shrink_0()
+                                .p_1p5()
+                                .rounded_full()
+                                .hover(|s| s.bg(theme::bg_row_hover()))
+                                .active(|s| s.opacity(0.75))
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let c = this.core.clone();
+                                    this.rt.spawn(async move {
+                                        c.continue_wave_from_current_track().await;
+                                    });
+                                    cx.notify();
+                                }))
+                                .child(icon(Icon::Wave, 15.0, theme::text_secondary())),
+                        )
+                    })
                 })
         } else {
             div()

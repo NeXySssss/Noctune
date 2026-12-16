@@ -38,14 +38,19 @@ pub enum TrackMediaInput {
         key_hex: Option<String>,
         codec_hint: Option<String>,
     },
+    /// Endless HLS MPEG-TS audio stream (Yandex Generative Neuromusic `.m3u8`).
+    HlsStream {
+        master_url: String,
+        codec_hint: Option<String>,
+    },
 }
 
 impl TrackMediaInput {
     pub fn codec_hint(&self) -> Option<&str> {
         match self {
-            Self::LocalFile { codec_hint, .. } | Self::EncrawUrl { codec_hint, .. } => {
-                codec_hint.as_deref()
-            }
+            Self::LocalFile { codec_hint, .. }
+            | Self::EncrawUrl { codec_hint, .. }
+            | Self::HlsStream { codec_hint, .. } => codec_hint.as_deref(),
         }
     }
 
@@ -58,6 +63,8 @@ impl TrackMediaInput {
         } else if hint.contains("aac") {
             Some("aac")
         } else if hint.contains("mp3") {
+            Some("mp3")
+        } else if matches!(self, Self::HlsStream { .. }) {
             Some("mp3")
         } else if let Self::LocalFile { path, .. } = self {
             path.extension().and_then(|s| s.to_str())
@@ -403,6 +410,194 @@ impl MediaSource for StreamingEncrawSource {
     }
 }
 
+/// Extract raw elementary audio frames (MP3 / ADTS AAC) from 188-byte MPEG-TS packets.
+fn demux_mpegts_audio(ts_data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(ts_data.len());
+    let mut i = 0usize;
+    while i + 188 <= ts_data.len() {
+        if ts_data[i] != 0x47 {
+            // Resync to next 0x47 sync byte
+            i += 1;
+            continue;
+        }
+        let pusi = (ts_data[i + 1] & 0x40) != 0;
+        let pid = (((ts_data[i + 1] & 0x1F) as u16) << 8) | (ts_data[i + 2] as u16);
+        let afc = (ts_data[i + 3] & 0x30) >> 4;
+        let mut pos = i + 4;
+        if afc == 2 || afc == 3 {
+            if pos >= i + 188 {
+                i += 188;
+                continue;
+            }
+            let adapt_len = ts_data[pos] as usize;
+            pos = pos.saturating_add(1 + adapt_len);
+        }
+        // Skip PAT (0x0000), CAT (0x0001), PMT (typically 0x1000), NULL (0x1FFF)
+        if (afc == 1 || afc == 3) && pos < i + 188 && pid >= 0x0020 && pid != 0x1000 && pid != 0x1FFF {
+            let mut payload = &ts_data[pos..i + 188];
+            if pusi && payload.len() >= 9 && payload[0] == 0x00 && payload[1] == 0x00 && payload[2] == 0x01 {
+                let hdr_len = 9 + (payload[8] as usize);
+                if hdr_len <= payload.len() {
+                    payload = &payload[hdr_len..];
+                } else {
+                    payload = &[];
+                }
+            }
+            out.extend_from_slice(payload);
+        }
+        i += 188;
+    }
+    out
+}
+
+fn resolve_hls_url(base: &str, entry: &str) -> String {
+    if entry.starts_with("http://") || entry.starts_with("https://") {
+        entry.to_string()
+    } else if let Some((prefix, _)) = base.rsplit_once('/') {
+        format!("{prefix}/{entry}")
+    } else {
+        entry.to_string()
+    }
+}
+
+/// Infinite streaming MediaSource for Yandex Generative Neuromusic HLS (`.m3u8` -> `.ts` -> MP3).
+pub struct HlsAudioSource {
+    media_playlist_url: String,
+    seen_segments: VecDeque<String>,
+    pending_urls: VecDeque<String>,
+    buf: Vec<u8>,
+    buf_pos: usize,
+    total_read: u64,
+}
+
+impl HlsAudioSource {
+    pub fn open(master_url: String) -> Result<Self> {
+        let master_txt = STREAM_HTTP
+            .get(&master_url)
+            .send()
+            .context("Failed to fetch HLS master playlist")?
+            .error_for_status()?
+            .text()?;
+        let mut media_url = master_url.clone();
+        for line in master_txt.lines() {
+            let l = line.trim();
+            if !l.is_empty() && !l.starts_with('#') {
+                media_url = resolve_hls_url(&master_url, l);
+                break;
+            }
+        }
+        let mut src = Self {
+            media_playlist_url: media_url,
+            seen_segments: VecDeque::new(),
+            pending_urls: VecDeque::new(),
+            buf: Vec::new(),
+            buf_pos: 0,
+            total_read: 0,
+        };
+        src.refresh_playlist()
+            .context("Failed to fetch initial HLS media playlist")?;
+        src.fetch_next_segment()
+            .context("Failed to fetch initial HLS audio segment")?;
+        Ok(src)
+    }
+
+    fn refresh_playlist(&mut self) -> Result<()> {
+        let txt = STREAM_HTTP
+            .get(&self.media_playlist_url)
+            .send()?
+            .error_for_status()?
+            .text()?;
+        for line in txt.lines() {
+            let l = line.trim();
+            if l.is_empty() || l.starts_with('#') {
+                continue;
+            }
+            let seg_url = resolve_hls_url(&self.media_playlist_url, l);
+            // Strip query string for dedup key if needed, or compare full URL
+            if !self.seen_segments.iter().any(|s| s == &seg_url) {
+                self.seen_segments.push_back(seg_url.clone());
+                if self.seen_segments.len() > 256 {
+                    self.seen_segments.pop_front();
+                }
+                self.pending_urls.push_back(seg_url);
+            }
+        }
+        Ok(())
+    }
+
+    fn fetch_next_segment(&mut self) -> io::Result<bool> {
+        for attempt in 0..4 {
+            if self.pending_urls.is_empty() {
+                if let Err(e) = self.refresh_playlist() {
+                    tracing::warn!("HLS playlist refresh error: {e:#}");
+                }
+                if self.pending_urls.is_empty() {
+                    if attempt < 3 {
+                        std::thread::sleep(Duration::from_millis(1200));
+                        continue;
+                    }
+                    return Ok(false);
+                }
+            }
+            if let Some(url) = self.pending_urls.pop_front() {
+                match STREAM_HTTP.get(&url).send().and_then(|r| r.error_for_status()) {
+                    Ok(resp) => match resp.bytes() {
+                        Ok(b) => {
+                            let audio = demux_mpegts_audio(&b);
+                            if !audio.is_empty() {
+                                self.buf = audio;
+                                self.buf_pos = 0;
+                                return Ok(true);
+                            }
+                        }
+                        Err(e) => tracing::warn!("HLS segment read error: {e}"),
+                    },
+                    Err(e) => tracing::warn!("HLS segment HTTP error: {e}"),
+                }
+            }
+        }
+        Ok(false)
+    }
+}
+
+impl Read for HlsAudioSource {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        while self.buf_pos >= self.buf.len() {
+            if !self.fetch_next_segment()? {
+                return Ok(0);
+            }
+        }
+        let avail = self.buf.len() - self.buf_pos;
+        let n = avail.min(out.len());
+        out[..n].copy_from_slice(&self.buf[self.buf_pos..self.buf_pos + n]);
+        self.buf_pos += n;
+        self.total_read += n as u64;
+        Ok(n)
+    }
+}
+
+impl Seek for HlsAudioSource {
+    fn seek(&mut self, _style: SeekFrom) -> io::Result<u64> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "HLS live stream is not seekable",
+        ))
+    }
+}
+
+impl MediaSource for HlsAudioSource {
+    fn is_seekable(&self) -> bool {
+        false
+    }
+
+    fn byte_len(&self) -> Option<u64> {
+        None
+    }
+}
+
 pub fn open_media_source(input: &TrackMediaInput) -> Result<Box<dyn MediaSource>> {
     match input {
         TrackMediaInput::LocalFile { path, .. } => {
@@ -414,5 +609,50 @@ pub fn open_media_source(input: &TrackMediaInput) -> Result<Box<dyn MediaSource>
             let src = StreamingEncrawSource::open(url.clone(), key_hex.clone())?;
             Ok(Box::new(src))
         }
+        TrackMediaInput::HlsStream { master_url, .. } => {
+            let src = HlsAudioSource::open(master_url.clone())?;
+            Ok(Box::new(src))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_demux_mpegts_audio_extracts_pes_payload_and_skips_pat_pmt() {
+        let mut ts = Vec::new();
+        // 1. PAT packet (PID 0x0000) — must be skipped
+        let mut pat = [0u8; 188];
+        pat[0] = 0x47;
+        pat[1] = 0x40;
+        pat[2] = 0x00;
+        pat[3] = 0x10;
+        pat[4..8].copy_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
+        ts.extend_from_slice(&pat);
+
+        // 2. Audio PES packet (PID 0x0100, PUSI=1, PES header len = 9 + 5 = 14)
+        let mut aud = [0u8; 188];
+        aud[0] = 0x47;
+        aud[1] = 0x41; // PUSI + PID high 0x01
+        aud[2] = 0x00; // PID low 0x00 -> 0x0100
+        aud[3] = 0x10; // payload only
+        // PES start code + stream id 0xC0 + 5 optional bytes
+        aud[4] = 0x00;
+        aud[5] = 0x00;
+        aud[6] = 0x01;
+        aud[7] = 0xC0;
+        aud[12] = 5; // PES header data length
+        // MP3 sync word right after 9+5=14 PES header bytes (offset 4 + 14 = 18)
+        aud[18] = 0xFF;
+        aud[19] = 0xFB;
+        aud[20] = 0xB2;
+        aud[21] = 0x04;
+        ts.extend_from_slice(&aud);
+
+        let extracted = demux_mpegts_audio(&ts);
+        assert_eq!(extracted.len(), 188 - 18);
+        assert_eq!(&extracted[0..4], &[0xFF, 0xFB, 0xB2, 0x04]);
     }
 }

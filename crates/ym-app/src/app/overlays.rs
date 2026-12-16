@@ -78,6 +78,7 @@ impl YmApp {
 
         let tr1 = track.clone();
         let tr2 = track.clone();
+        let tr2_mix = track.clone();
         let tr3 = track.clone();
         let tr4 = track.clone();
         let tr5 = track.clone();
@@ -129,6 +130,24 @@ impl YmApp {
                         tr2.cover_url(300),
                         cx,
                     );
+                })),
+            ))
+            .child(item_row(
+                "ctx_wave_mix",
+                Icon::Plus,
+                "В конструктор волны",
+                false,
+                Box::new(cx.listener(move |this, _, _, cx| {
+                    this.context_menu = None;
+                    this.wave_base_seed = Some((
+                        format!("track:{}", tr2_mix.id),
+                        format!("Трек: {}", tr2_mix.title),
+                    ));
+                    this.navigate(Page::Wave, cx);
+                    this.show_toast(format!(
+                        "«{}» добавлен базой в конструктор Волны",
+                        tr2_mix.title
+                    ));
                 })),
             ))
             .child(item_row(
@@ -1085,6 +1104,11 @@ impl YmApp {
             InputModal::RenameWavePreset { .. } => {
                 ("Переименовать пресет", "Название пресета...", "Сохранить")
             }
+            InputModal::SaveQueueAsPlaylist => (
+                "Сохранить очередь в плейлист",
+                "Название нового плейлиста...",
+                "Создать плейлист",
+            ),
         };
 
         div()

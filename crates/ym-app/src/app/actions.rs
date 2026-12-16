@@ -163,6 +163,23 @@ impl YmApp {
                 self.landing_loaded = true;
             }
             CoreNotification::WaveSettingsLoaded(ws) => self.wave_settings = Some(ws),
+            CoreNotification::RotorCatalogLoaded {
+                stations,
+                dashboard,
+                last_wave,
+                mood_level,
+                energy_level,
+            } => {
+                self.rotor_stations = stations;
+                self.rotor_dashboard = dashboard;
+                self.rotor_last_wave = last_wave;
+                self.rotor_catalog_loaded = true;
+                self.ui.settings.wave_mood_level = mood_level;
+                self.ui.settings.wave_energy_level = energy_level;
+            }
+            CoreNotification::LastWaveUpdated(last) => {
+                self.rotor_last_wave = last;
+            }
             CoreNotification::SearchLoaded(sr) => {
                 self.search_loading = false;
                 if let Some(ref tb) = sr.tracks {
@@ -319,7 +336,11 @@ impl YmApp {
             }
             Page::Wave => {
                 if self.wave_settings.is_none() {
-                    self.rt.spawn(async move { c.load_wave_settings().await });
+                    let c1 = c.clone();
+                    self.rt.spawn(async move { c1.load_wave_settings().await });
+                }
+                if !self.rotor_catalog_loaded {
+                    self.rt.spawn(async move { c.load_rotor_catalog().await });
                 }
             }
             Page::Collection(CollectionTab::Likes) => {}
@@ -462,6 +483,7 @@ impl YmApp {
                 seeds,
                 subtitle,
                 cover_url,
+                capture_live_session,
             } => {
                 let name = if value.is_empty() {
                     "Мой пресет волны".to_string()
@@ -469,10 +491,27 @@ impl YmApp {
                     value
                 };
                 let n = name.clone();
+                let (sid, fbs, incog, ai_red) = if capture_live_session {
+                    self.core.snapshot_active_wave_for_preset()
+                } else {
+                    (
+                        None,
+                        Vec::new(),
+                        self.ui.settings.wave_incognito,
+                        self.ui.settings.wave_ai_reduced,
+                    )
+                };
+                let fb_cnt = fbs.len();
                 self.core.mutate_settings(|s| {
-                    s.save_wave_preset(n, seeds, subtitle, cover_url);
+                    s.save_wave_preset_full(n, seeds, subtitle, cover_url, sid, fbs, incog, ai_red);
                 });
-                self.show_toast(format!("Пресет «{name}» сохранён"));
+                if capture_live_session && fb_cnt > 0 {
+                    self.show_toast(format!(
+                        "Разогретый пресет «{name}» сохранён ({fb_cnt} сигналов)"
+                    ));
+                } else {
+                    self.show_toast(format!("Пресет «{name}» сохранён"));
+                }
             }
             InputModal::RenameWavePreset { preset_id } => {
                 if !value.is_empty() {
@@ -485,8 +524,64 @@ impl YmApp {
                     self.show_toast(format!("Пресет переименован в «{value}»"));
                 }
             }
+            InputModal::SaveQueueAsPlaylist => {
+                let name = if value.is_empty() {
+                    if self.ui.wave_active && !self.ui.wave_title.is_empty() {
+                        self.ui.wave_title.clone()
+                    } else {
+                        "Очередь Noctune".to_string()
+                    }
+                } else {
+                    value
+                };
+                self.show_toast(format!("Создаю плейлист «{name}»..."));
+                let c = self.core.clone();
+                self.rt
+                    .spawn(async move { c.save_queue_to_playlist(name).await });
+            }
         }
         cx.notify();
+    }
+
+    pub(super) fn open_save_current_wave_modal(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let seeds = if !self.ui.wave_seeds.is_empty() {
+            self.ui.wave_seeds.clone()
+        } else if !self.active_wave_seeds.is_empty() {
+            self.active_wave_seeds.clone()
+        } else {
+            vec!["user:onyourwave".to_string()]
+        };
+        let sub = if !self.active_wave_subtitle.is_empty() {
+            self.active_wave_subtitle.clone()
+        } else {
+            self.describe_wave_seeds(&seeds)
+        };
+        let default_name = if !self.ui.wave_title.is_empty() {
+            self.ui.wave_title.clone()
+        } else if !self.active_wave_title.is_empty() {
+            self.active_wave_title.clone()
+        } else {
+            sub.clone()
+        };
+        let cover = self
+            .active_wave_cover
+            .clone()
+            .or_else(|| self.ui.current_track.as_ref().and_then(|t| t.cover_url(300)));
+        self.open_input_modal(
+            InputModal::SaveWavePreset {
+                seeds,
+                subtitle: sub,
+                cover_url: cover,
+                capture_live_session: self.ui.wave_active,
+            },
+            default_name,
+            window,
+            cx,
+        );
     }
 
     pub(super) fn describe_wave_seeds(&self, seeds: &[String]) -> String {
@@ -505,20 +600,22 @@ impl YmApp {
                 labels.push("По плейлисту".to_string());
             } else {
                 let known = match s.as_str() {
-                    "moodEnergy:active" => Some("Бодрое"),
-                    "moodEnergy:fun" => Some("Весёлое"),
-                    "moodEnergy:calm" => Some("Спокойное"),
-                    "moodEnergy:sad" => Some("Грустное"),
-                    "diversity:favorite" => Some("Любимое"),
-                    "diversity:discover" => Some("Незнакомое"),
-                    "diversity:popular" => Some("Популярное"),
-                    "language:russian" => Some("Русский"),
-                    "language:not-russian" => Some("Иностранный"),
-                    "language:without-words" => Some("Без слов"),
+                    "moodEnergy:active" | "settingMoodEnergy:active" => Some("Бодрое"),
+                    "moodEnergy:fun" | "settingMoodEnergy:fun" => Some("Весёлое"),
+                    "moodEnergy:calm" | "settingMoodEnergy:calm" => Some("Спокойное"),
+                    "moodEnergy:sad" | "settingMoodEnergy:sad" => Some("Грустное"),
+                    "diversity:favorite" | "settingDiversity:favorite" => Some("Любимое"),
+                    "diversity:discover" | "settingDiversity:discover" => Some("Незнакомое"),
+                    "diversity:popular" | "settingDiversity:popular" => Some("Популярное"),
+                    "language:russian" | "settingLanguage:russian" => Some("Русский"),
+                    "language:not-russian" | "settingLanguage:not-russian" => Some("Иностранный"),
+                    "language:without-words" | "settingLanguage:without-words" => Some("Без слов"),
                     _ => None,
                 };
                 if let Some(k) = known {
                     labels.push(k.to_string());
+                } else if let Some(st) = self.rotor_stations.iter().find(|st| st.seed() == *s) {
+                    labels.push(st.station.name.clone());
                 } else if let Some(ref ws) = self.wave_settings {
                     if let Some(found) = ws
                         .blocks
@@ -824,7 +921,9 @@ impl YmApp {
             match key {
                 "backspace" => {
                     self.active_text_mut().pop();
-                    if self.active_field == ActiveField::LikesFilter {
+                    if self.active_field == ActiveField::LikesFilter
+                        || self.active_field == ActiveField::WaveStationSearch
+                    {
                         self.center_scroll.reset();
                     }
                     cx.notify();
@@ -866,7 +965,9 @@ impl YmApp {
                         if let Some(ref ch) = ks.key_char {
                             if !ch.chars().any(|c| c.is_control()) {
                                 self.active_text_mut().push_str(ch);
-                                if self.active_field == ActiveField::LikesFilter {
+                                if self.active_field == ActiveField::LikesFilter
+                                    || self.active_field == ActiveField::WaveStationSearch
+                                {
                                     self.center_scroll.reset();
                                 }
                                 cx.notify();
@@ -923,6 +1024,7 @@ impl YmApp {
         match self.active_field {
             ActiveField::Search => &mut self.search_query,
             ActiveField::LikesFilter => &mut self.likes_filter,
+            ActiveField::WaveStationSearch => &mut self.wave_station_search,
             ActiveField::NewPlaylist => &mut self.new_playlist_name,
             ActiveField::RenamePlaylist => &mut self.playlist_rename_input,
             ActiveField::AuthToken => &mut self.token_input,
