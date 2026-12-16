@@ -108,6 +108,7 @@ pub struct PlayerCore {
     pub state: Arc<RwLock<PlayerUiState>>,
     client: Arc<RwLock<Option<YmClient>>>,
     audio: Arc<AudioEngine>,
+    rt_handle: tokio::runtime::Handle,
     cache: Arc<CacheStore>,
     os_media: Arc<OsMediaController>,
     discord: DiscordRpcClient,
@@ -248,6 +249,7 @@ impl PlayerCore {
             state: Arc::new(RwLock::new(ui_state)),
             client: Arc::new(RwLock::new(None)),
             audio,
+            rt_handle: tokio::runtime::Handle::current(),
             cache,
             os_media,
             discord,
@@ -734,23 +736,45 @@ impl PlayerCore {
         self.emit(CoreNotification::Toast("Добавлено в конец очереди".into()));
     }
 
+    fn clear_preload_sync(&self) {
+        *self.preloaded_track_id.write() = None;
+        *self.preloaded_track_meta.write() = None;
+        *self.next_track_req.write() = None;
+        *self.neural_ready_pair.write() = None;
+        *self.neural_inflight.write() = None;
+        self.audio.send(AudioCommand::ClearPreload);
+    }
+
     pub fn remove_from_queue(&self, index: usize) {
-        let mut st = self.state.write();
-        if index < st.queue.len() && index != st.queue_index {
-            st.queue.remove(index);
-            if index < st.queue_index {
-                st.queue_index -= 1;
+        let mut need_clear = false;
+        {
+            let mut st = self.state.write();
+            if index < st.queue.len() && index != st.queue_index {
+                let was_next = index == st.queue_index + 1;
+                st.queue.remove(index);
+                if index < st.queue_index {
+                    st.queue_index -= 1;
+                }
+                if was_next {
+                    need_clear = true;
+                }
             }
+        }
+        if need_clear {
+            self.clear_preload_sync();
         }
     }
 
     pub fn clear_upcoming_queue(&self) {
-        let mut st = self.state.write();
-        if st.queue.is_empty() {
-            return;
+        {
+            let mut st = self.state.write();
+            if st.queue.is_empty() {
+                return;
+            }
+            let cur = st.queue_index.min(st.queue.len() - 1);
+            st.queue.truncate(cur + 1);
         }
-        let cur = st.queue_index.min(st.queue.len() - 1);
-        st.queue.truncate(cur + 1);
+        self.clear_preload_sync();
     }
 
     pub async fn jump_to_queue_index(self: &Arc<Self>, index: usize) {
@@ -1118,7 +1142,10 @@ impl PlayerCore {
                 None
             }
         };
-        let Some(next) = next_track else { return };
+        let Some(next) = next_track else {
+            self.clear_preload_sync();
+            return;
+        };
         if self.preloaded_track_id.read().as_deref() == Some(next.id.as_str()) {
             return;
         }
@@ -1128,9 +1155,14 @@ impl PlayerCore {
             self.request_cover(u);
         }
 
+        let expected_id = next.id.clone();
         let me = self.clone();
         tokio::spawn(async move {
             if let Ok((req, _)) = me.resolve_track_request(&next, true).await {
+                // Drop stale async preload if repeat mode or queue changed while resolving!
+                if me.preloaded_track_id.read().as_deref() != Some(expected_id.as_str()) {
+                    return;
+                }
                 *me.next_track_req.write() = Some(req.clone());
                 *me.neural_ready_pair.write() = None;
                 me.spawn_dj_analyze(&req);
@@ -1436,7 +1468,7 @@ impl PlayerCore {
                     st.ai_injected_ids.clear();
                     let _ = st.settings.save();
                 }
-                *self.preloaded_track_id.write() = None;
+                self.clear_preload_sync();
                 self.maybe_preload_next().await;
                 self.emit(CoreNotification::Toast("Перемешивание выключено".into()));
             }
@@ -1709,7 +1741,7 @@ impl PlayerCore {
             st.queue.extend(merged);
         }
 
-        *self.preloaded_track_id.write() = None;
+        self.clear_preload_sync();
         self.save_session_now();
         self.maybe_preload_next().await;
         self.emit(CoreNotification::Toast(format!(
@@ -1805,7 +1837,7 @@ impl PlayerCore {
                     }
                 }
             }
-            *self.preloaded_track_id.write() = None;
+            self.clear_preload_sync();
             self.maybe_preload_next().await;
             self.maybe_spawn_neural_dj_render(None);
         } else {
@@ -1987,11 +2019,21 @@ impl PlayerCore {
         });
     }
 
-    pub fn set_repeat(&self, mode: RepeatMode) {
-        let mut st = self.state.write();
-        st.repeat = mode;
-        st.settings.repeat = mode;
-        let _ = st.settings.save();
+    pub fn set_repeat(self: &Arc<Self>, mode: RepeatMode) {
+        {
+            let mut st = self.state.write();
+            st.repeat = mode;
+            st.settings.repeat = mode;
+            let _ = st.settings.save();
+        }
+        // Immediately drop any stale preloaded track (e.g. Track-repeat self-preload!)
+        // and asynchronously preload the real next track + update MPRIS LoopStatus.
+        self.clear_preload_sync();
+        let me = self.clone();
+        self.rt_handle.spawn(async move {
+            me.maybe_preload_next().await;
+            me.push_mpris_now().await;
+        });
     }
 
     pub fn set_quality(&self, q: AudioQuality) {
@@ -2393,12 +2435,20 @@ impl PlayerCore {
                 } else {
                     0
                 };
-                // Find the EXACT track that the audio engine switched to — even if the user
-                // reordered, shuffled, or edited the queue while the transition was running!
+                // Find the EXACT track that the audio engine switched to — prefer expected_idx,
+                // then search FORWARD from queue_index + 1 so duplicate IDs earlier in the queue
+                // never rewind playback into a loop!
                 let resolved: Option<(Option<usize>, Track)> = if let Some(tr) =
                     st.queue.get(expected_idx).filter(|t| t.id == next_id).cloned()
                 {
                     Some((Some(expected_idx), tr))
+                } else if let Some(rel) = st
+                    .queue
+                    .get(st.queue_index + 1..)
+                    .and_then(|tail| tail.iter().position(|t| t.id == next_id))
+                {
+                    let found_idx = st.queue_index + 1 + rel;
+                    Some((Some(found_idx), st.queue[found_idx].clone()))
                 } else if let Some(found_idx) = st.queue.iter().position(|t| t.id == next_id) {
                     Some((Some(found_idx), st.queue[found_idx].clone()))
                 } else if let Some(meta) = preloaded_fallback.filter(|m| m.id == next_id) {

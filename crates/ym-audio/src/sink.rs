@@ -94,7 +94,7 @@ pub fn start_audio_sink(
     {
         match start_pipewire_sink(cons, shared.clone()) {
             Ok(handle) => {
-                tracing::info!("Started native PipeWire audio sink (application.name = Yandex Music, 512/48000)");
+                tracing::info!("Started native PipeWire audio sink (application.name = Yandex Music, 1024/48000)");
                 return Ok(handle);
             }
             Err((err, returned_cons)) => {
@@ -167,7 +167,7 @@ fn start_pipewire_sink(
                 *pw::keys::APP_ICON_NAME => "yandexmusic",
                 *pw::keys::NODE_NAME => "yandex-music",
                 *pw::keys::NODE_DESCRIPTION => "Yandex Music",
-                *pw::keys::NODE_LATENCY => "512/48000",
+                *pw::keys::NODE_LATENCY => "1024/48000",
             };
 
             let stream = match pw::stream::StreamBox::new(&core, "Yandex Music", props) {
@@ -195,14 +195,20 @@ fn start_pipewire_sink(
                     let Some(mut buffer) = stream.dequeue_buffer() else {
                         return;
                     };
+                    let requested = buffer.requested() as usize;
                     let datas = buffer.datas_mut();
                     if datas.is_empty() {
                         return;
                     }
                     let data = &mut datas[0];
                     if let Some(slice) = data.data() {
-                        // Stereo f32 = 8 bytes per frame
-                        let n_frames = (slice.len() / 8).min(512);
+                        // Stereo f32 = 8 bytes per frame; honor exact PipeWire graph quantum (`buffer.requested()`)!
+                        let max_frames = slice.len() / 8;
+                        let n_frames = if requested > 0 {
+                            requested.min(max_frames)
+                        } else {
+                            max_frames.min(1024)
+                        };
                         let n_samples = n_frames * 2;
                         let n_bytes = n_samples * 4;
                         let f32_slice: &mut [f32] = unsafe {

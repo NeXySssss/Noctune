@@ -27,5 +27,5 @@ ndarray = "0.15"
 stem-splitter-core = { version = "1.2", default-features = false, features = ["coreml", "xnnpack"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-pipewire = "0.9"
+pipewire = { version = "0.9", features = ["v0_3_49"] }
 libspa = "0.9"

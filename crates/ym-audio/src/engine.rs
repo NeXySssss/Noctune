@@ -24,8 +24,8 @@ use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
 use symphonia::core::units::Time;
 
-/// Ring buffer holds ~0.5 seconds of 48kHz stereo f32 (48000 samples = ~192 KiB) — tiny RAM, zero underruns.
-const RINGBUF_SAMPLES: usize = 48_000 * 2 / 2;
+/// Ring buffer holds 1.5 seconds of 48kHz stereo f32 (144000 samples = ~576 KiB) — absorbs CPU/game spikes with zero underruns.
+const RINGBUF_SAMPLES: usize = 48_000 * 2 * 3 / 2;
 
 #[derive(Debug, Clone)]
 pub struct PlayTrackRequest {
@@ -59,6 +59,7 @@ pub struct PreRenderedTransition {
 pub enum AudioCommand {
     LoadTrack(PlayTrackRequest),
     PreloadNext(PlayTrackRequest),
+    ClearPreload,
     UpdateTrackDjAnalysis {
         track_id: String,
         analysis: TrackDjAnalysis,
@@ -405,6 +406,9 @@ fn decoder_loop(
 
     let mut active: Option<ActiveDecoder> = None;
     let mut preloaded: Option<ActiveDecoder> = None;
+    let mut preload_gen: u64 = 0;
+    let mut preload_inflight_id: Option<String> = None;
+    let (preload_tx, preload_rx) = mpsc::channel::<(u64, ActiveDecoder)>();
     let mut pending_neural: Option<PreRenderedTransition> = None;
     let mut active_neural: Option<ActiveNeuralPlayback> = None;
     let mut norm_enabled = true;
@@ -418,6 +422,29 @@ fn decoder_loop(
     let mut flush_ring = false;
 
     loop {
+        // Harvest any background-opened next track without blocking decoding!
+        while let Ok((req_gen, dec)) = preload_rx.try_recv() {
+            if req_gen == preload_gen && dj_proc.is_none() && active_neural.is_none() {
+                let nb = dec
+                    .req
+                    .dj_analysis
+                    .as_ref()
+                    .map(|a| a.bpm)
+                    .filter(|&b| b > 0.0);
+                let nc = dec
+                    .req
+                    .dj_analysis
+                    .as_ref()
+                    .map(|a| a.camelot.clone())
+                    .filter(|s| !s.is_empty());
+                preload_inflight_id = None;
+                preloaded = Some(dec);
+                let mut t = telemetry.lock();
+                t.next_bpm = nb;
+                t.next_camelot = nc;
+            }
+        }
+
         // Drain all pending commands first
         loop {
             let cmd = if active.is_none() {
@@ -459,6 +486,8 @@ fn decoder_loop(
                             .filter(|s| !s.is_empty());
                     }
                     // If this exact track was already preloaded for gapless, grab it instantly!
+                    preload_gen = preload_gen.wrapping_add(1);
+                    preload_inflight_id = None;
                     let opened = if preloaded
                         .as_ref()
                         .map(|p| p.req.track_id == req.track_id)
@@ -520,42 +549,49 @@ fn decoder_loop(
                         }
                     }
                 }
+                Ok(AudioCommand::ClearPreload) => {
+                    preload_gen = preload_gen.wrapping_add(1);
+                    preload_inflight_id = None;
+                    if dj_proc.is_none() && active_neural.is_none() {
+                        preloaded = None;
+                        pending_neural = None;
+                        let mut t = telemetry.lock();
+                        t.next_bpm = None;
+                        t.next_camelot = None;
+                    }
+                }
                 Ok(AudioCommand::PreloadNext(req)) => {
+                    let already_ready = preloaded
+                        .as_ref()
+                        .map(|p| p.req.track_id == req.track_id)
+                        .unwrap_or(false);
+                    let already_inflight = preload_inflight_id.as_deref() == Some(req.track_id.as_str());
                     if dj_proc.is_none()
                         && active_neural.is_none()
-                        && preloaded
-                            .as_ref()
-                            .map(|p| p.req.track_id != req.track_id)
-                            .unwrap_or(true)
+                        && !already_ready
+                        && !already_inflight
                     {
-                        // Drop any stale neural transition targeting a different next track
+                        // Drop any stale preloaded track or neural transition targeting a different track
+                        preloaded = None;
                         if pending_neural
                             .as_ref()
                             .is_some_and(|p| p.to_track_id != req.track_id)
                         {
                             pending_neural = None;
                         }
-                        match ActiveDecoder::open(req) {
-                            Ok(dec) => {
-                                let nb = dec
-                                    .req
-                                    .dj_analysis
-                                    .as_ref()
-                                    .map(|a| a.bpm)
-                                    .filter(|&b| b > 0.0);
-                                let nc = dec
-                                    .req
-                                    .dj_analysis
-                                    .as_ref()
-                                    .map(|a| a.camelot.clone())
-                                    .filter(|s| !s.is_empty());
-                                preloaded = Some(dec);
-                                let mut t = telemetry.lock();
-                                t.next_bpm = nb;
-                                t.next_camelot = nc;
-                            }
-                            Err(e) => tracing::warn!("Gapless preload skipped: {e:#}"),
-                        }
+                        preload_gen = preload_gen.wrapping_add(1);
+                        let my_gen = preload_gen;
+                        preload_inflight_id = Some(req.track_id.clone());
+                        let tx = preload_tx.clone();
+                        // Open stream + Symphonia probe off the decoder thread so playback NEVER stutters!
+                        let _ = std::thread::Builder::new()
+                            .name("ym-preload".into())
+                            .spawn(move || match ActiveDecoder::open(req) {
+                                Ok(dec) => {
+                                    let _ = tx.send((my_gen, dec));
+                                }
+                                Err(e) => tracing::warn!("Gapless preload skipped: {e:#}"),
+                            });
                     }
                 }
                 Ok(AudioCommand::UpdateTrackDjAnalysis { track_id, analysis }) => {
@@ -636,6 +672,8 @@ fn decoder_loop(
                 Ok(AudioCommand::Stop) => {
                     shared.playing.store(false, Ordering::Release);
                     shared.flush_requested.store(true, Ordering::Release);
+                    preload_gen = preload_gen.wrapping_add(1);
+                    preload_inflight_id = None;
                     dj_proc = None;
                     active_neural = None;
                     pending_neural = None;
@@ -665,7 +703,14 @@ fn decoder_loop(
         }
 
         if flush_ring {
-            // Let the real-time consumer drain quickly when paused, or simply overwrite smoothly.
+            // Wait up to ~25ms for the real-time audio sink to consume the flush flag so we never
+            // push fresh samples of a new/seeked track before the old ringbuf tail is discarded.
+            for _ in 0..12 {
+                if !shared.flush_requested.load(Ordering::Acquire) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
             flush_ring = false;
         }
 
