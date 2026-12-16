@@ -268,20 +268,22 @@ impl PlayerCore {
         };
         match res {
             Ok(()) => {
-                let mut st = self.state.write();
-                if already {
-                    st.liked_ids.remove(&track.id);
-                    st.liked_tracks.retain(|t| t.id != track.id);
-                } else {
-                    st.liked_ids.insert(track.id.clone());
-                    st.disliked_ids.remove(&track.id);
-                    if !st.liked_tracks.iter().any(|t| t.id == track.id) {
-                        st.liked_tracks.insert(0, track.clone());
+                {
+                    let mut st = self.state.write();
+                    if already {
+                        st.liked_ids.remove(&track.id);
+                        st.liked_tracks.retain(|t| t.id != track.id);
+                    } else {
+                        st.liked_ids.insert(track.id.clone());
+                        st.disliked_ids.remove(&track.id);
+                        if !st.liked_tracks.iter().any(|t| t.id == track.id) {
+                            st.liked_tracks.insert(0, track.clone());
+                        }
+                        self.send_rotor_feedback("like", &track.id, None);
                     }
-                    self.send_rotor_feedback("like", &track.id, None);
                 }
                 self.sync_mobile_browse_tree();
-        self.emit(CoreNotification::LibraryUpdated);
+                self.emit(CoreNotification::LibraryUpdated);
             }
             Err(e) => self.emit(CoreNotification::Toast(format!("Ошибка лайка: {e}"))),
         }
