@@ -19,8 +19,10 @@ unsafe extern "C" {
         art_path: *const c_char,
         duration_secs: f64,
         position_secs: f64,
+        volume: f64,
         can_next: bool,
         can_prev: bool,
+        is_liked: bool,
     );
     fn ym_macos_media_seeked(position_secs: f64);
 }
@@ -35,6 +37,10 @@ extern "C" fn on_macos_media_event(kind: i32, arg: i64) {
         5 => MediaEvent::Next,
         6 => MediaEvent::Previous,
         7 => MediaEvent::SetPositionUs(arg.max(0)),
+        8 => MediaEvent::SetVolume((arg.clamp(0, 1000) as f64) / 1000.0),
+        9 => MediaEvent::ToggleLike,
+        10 => MediaEvent::Raise,
+        11 => MediaEvent::Quit,
         _ => return,
     };
     let _ = tx.send(ev);
@@ -45,9 +51,8 @@ struct LastPushed {
     at: Instant,
 }
 
-/// Native macOS MediaPlayer controller (`MPNowPlayingInfoCenter` + `MPRemoteCommandCenter`).
-/// Populates the macOS Menu Bar / Control Center Now Playing widget, hardware media keys,
-/// AirPods controls, and Dynamic Island utilities.
+/// Native macOS MediaPlayer + Menu Bar Mini-Player controller
+/// (`MPNowPlayingInfoCenter` + `MPRemoteCommandCenter` + `NSStatusItem` + `NSPopover`).
 pub struct OsMediaController {
     last: Mutex<Option<LastPushed>>,
 }
@@ -62,7 +67,9 @@ impl OsMediaController {
         unsafe {
             ym_macos_media_init(on_macos_media_event);
         }
-        tracing::info!("Registered macOS MediaPlayer (MPNowPlayingInfoCenter + MPRemoteCommandCenter)");
+        tracing::info!(
+            "Registered macOS MediaPlayer + Menu Bar Widget (NSStatusItem + NSPopover + MPNowPlayingInfoCenter)"
+        );
         Ok((
             Self {
                 last: Mutex::new(None),
@@ -89,7 +96,9 @@ impl OsMediaController {
                         || prev.snap.art_url != next.art_url
                         || prev.snap.duration_us != next.duration_us
                         || prev.snap.can_go_next != next.can_go_next
-                        || prev.snap.can_go_previous != next.can_go_previous;
+                        || prev.snap.can_go_previous != next.can_go_previous
+                        || prev.snap.is_liked != next.is_liked
+                        || (prev.snap.volume - next.volume).abs() > 0.01;
                     if meta_changed {
                         true
                     } else if next.status == PlaybackStatus::Playing {
@@ -127,8 +136,10 @@ impl OsMediaController {
                 art_c.as_ptr(),
                 next.duration_us as f64 / 1_000_000.0,
                 next.position_us as f64 / 1_000_000.0,
+                next.volume.clamp(0.0, 1.0),
                 next.can_go_next,
                 next.can_go_previous,
+                next.is_liked,
             );
         }
 

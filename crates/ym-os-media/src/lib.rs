@@ -37,6 +37,7 @@ pub struct MediaStateSnapshot {
     pub repeat: RepeatMode,
     pub can_go_next: bool,
     pub can_go_previous: bool,
+    pub is_liked: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -54,6 +55,7 @@ pub enum MediaEvent {
     SetRepeat(RepeatMode),
     Raise,
     ToggleWindow,
+    ToggleLike,
     Quit,
 }
 

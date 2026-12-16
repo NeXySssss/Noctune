@@ -1,6 +1,8 @@
 #import <AppKit/AppKit.h>
 #import <Foundation/Foundation.h>
 #import <MediaPlayer/MediaPlayer.h>
+#import <QuartzCore/QuartzCore.h>
+#include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
 
@@ -14,18 +16,558 @@ enum {
     YM_EVT_NEXT = 5,
     YM_EVT_PREVIOUS = 6,
     YM_EVT_SET_POSITION_US = 7,
+    YM_EVT_SET_VOLUME_MILLE = 8,
+    YM_EVT_TOGGLE_LIKE = 9,
+    YM_EVT_RAISE = 10,
+    YM_EVT_QUIT = 11,
 };
 
 static YmMediaCallback g_cb = NULL;
-static BOOL g_initialized = NO;
-static NSString *g_cachedArtPath = nil;
-static MPMediaItemArtwork *g_cachedArtwork = nil;
 
-static void register_commands_on_main(void) {
-    if (g_initialized) {
+static NSImage *sf_symbol(NSString *name, CGFloat ptSize, NSFontWeight weight) {
+    NSImage *img = [NSImage imageWithSystemSymbolName:name accessibilityDescription:nil];
+    if (!img) return nil;
+    NSImageSymbolConfiguration *cfg = [NSImageSymbolConfiguration configurationWithPointSize:ptSize weight:weight];
+    NSImage *styled = [img imageWithSymbolConfiguration:cfg];
+    return styled ?: img;
+}
+
+static NSString *fmt_mmss(double secs) {
+    if (!isfinite(secs) || secs < 0.0) secs = 0.0;
+    NSInteger total = (NSInteger)llround(floor(secs));
+    return [NSString stringWithFormat:@"%ld:%02ld", (long)(total / 60), (long)(total % 60)];
+}
+
+@interface YmFlippedView : NSView
+@end
+@implementation YmFlippedView
+- (BOOL)isFlipped { return YES; }
+@end
+
+@interface YmPassthroughImageView : NSImageView
+@end
+@implementation YmPassthroughImageView
+- (NSView *)hitTest:(NSPoint)point { (void)point; return nil; }
+@end
+
+@interface YmPassthroughTextField : NSTextField
+@end
+@implementation YmPassthroughTextField
+- (NSView *)hitTest:(NSPoint)point { (void)point; return nil; }
+@end
+
+@interface YmMenuBarController : NSObject <NSPopoverDelegate>
+@property (nonatomic, strong) NSStatusItem *statusItem;
+@property (nonatomic, strong) YmPassthroughImageView *barCoverView;
+@property (nonatomic, strong) YmPassthroughTextField *barTitleLabel;
+@property (nonatomic, strong) NSButton *barPrevBtn;
+@property (nonatomic, strong) NSButton *barPlayBtn;
+@property (nonatomic, strong) NSButton *barNextBtn;
+
+@property (nonatomic, strong) NSPopover *popover;
+@property (nonatomic, strong) NSImageView *popCoverView;
+@property (nonatomic, strong) NSTextField *popTitleLabel;
+@property (nonatomic, strong) NSTextField *popArtistLabel;
+@property (nonatomic, strong) NSTextField *popAlbumLabel;
+@property (nonatomic, strong) NSButton *popLikeBtn;
+@property (nonatomic, strong) NSSlider *popSeekSlider;
+@property (nonatomic, strong) NSTextField *popElapsedLabel;
+@property (nonatomic, strong) NSTextField *popDurationLabel;
+@property (nonatomic, strong) NSButton *popPrevBtn;
+@property (nonatomic, strong) NSButton *popPlayBtn;
+@property (nonatomic, strong) NSButton *popNextBtn;
+@property (nonatomic, strong) NSImageView *popVolIcon;
+@property (nonatomic, strong) NSSlider *popVolSlider;
+
+@property (nonatomic, strong) NSTimer *tickTimer;
+@property (nonatomic, assign) int32_t status;
+@property (nonatomic, assign) double durationSecs;
+@property (nonatomic, assign) double basePosSecs;
+@property (nonatomic, assign) CFAbsoluteTime basePosTime;
+@property (nonatomic, assign) BOOL isLiked;
+@property (nonatomic, assign) BOOL isSeeking;
+@property (nonatomic, strong) NSString *cachedArtPath;
+@property (nonatomic, strong) NSImage *cachedImage;
+@property (nonatomic, strong) MPMediaItemArtwork *cachedArtwork;
+@end
+
+@implementation YmMenuBarController
+
+- (NSButton *)makeSymbolButton:(NSString *)sym
+                        ptSize:(CGFloat)pt
+                        weight:(NSFontWeight)w
+                         frame:(NSRect)frame
+                        action:(SEL)sel {
+    NSButton *btn = [[NSButton alloc] initWithFrame:frame];
+    btn.bordered = NO;
+    btn.bezelStyle = NSBezelStyleInline;
+    btn.buttonType = NSButtonTypeMomentaryChange;
+    btn.imagePosition = NSImageOnly;
+    btn.image = sf_symbol(sym, pt, w);
+    btn.target = self;
+    btn.action = sel;
+    btn.focusRingType = NSFocusRingTypeNone;
+    return btn;
+}
+
+- (void)setupUI {
+    self.statusItem = [[NSStatusBar systemStatusBar] statusItemWithLength:NSVariableStatusItemLength];
+    NSStatusBarButton *btn = self.statusItem.button;
+    btn.title = @"";
+    btn.image = nil;
+    btn.target = self;
+    btn.action = @selector(togglePopover:);
+    btn.toolTip = @"Яндекс Музыка";
+
+    // Menu bar inline cover (18x18 rounded)
+    self.barCoverView = [[YmPassthroughImageView alloc] initWithFrame:NSMakeRect(6, 2, 18, 18)];
+    self.barCoverView.imageScaling = NSImageScaleProportionallyUpOrDown;
+    self.barCoverView.wantsLayer = YES;
+    self.barCoverView.layer.cornerRadius = 4.0;
+    self.barCoverView.layer.masksToBounds = YES;
+    self.barCoverView.image = sf_symbol(@"music.note", 13.0, NSFontWeightMedium);
+    [btn addSubview:self.barCoverView];
+
+    // Menu bar inline track label ("Track — Artist")
+    self.barTitleLabel = [[YmPassthroughTextField alloc] initWithFrame:NSMakeRect(28, 3, 120, 16)];
+    self.barTitleLabel.editable = NO;
+    self.barTitleLabel.selectable = NO;
+    self.barTitleLabel.bordered = NO;
+    self.barTitleLabel.drawsBackground = NO;
+    self.barTitleLabel.font = [NSFont systemFontOfSize:12.0 weight:NSFontWeightMedium];
+    self.barTitleLabel.textColor = [NSColor labelColor];
+    self.barTitleLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+    self.barTitleLabel.usesSingleLineMode = YES;
+    self.barTitleLabel.cell.truncatesLastVisibleLine = YES;
+    self.barTitleLabel.stringValue = @"";
+    [btn addSubview:self.barTitleLabel];
+
+    // Menu bar inline transport controls (Prev / PlayPause / Next)
+    self.barPrevBtn = [self makeSymbolButton:@"backward.fill" ptSize:10.5 weight:NSFontWeightSemibold frame:NSMakeRect(0, 1, 20, 20) action:@selector(onPrev:)];
+    self.barPlayBtn = [self makeSymbolButton:@"play.fill" ptSize:11.5 weight:NSFontWeightSemibold frame:NSMakeRect(0, 1, 20, 20) action:@selector(onPlayPause:)];
+    self.barNextBtn = [self makeSymbolButton:@"forward.fill" ptSize:10.5 weight:NSFontWeightSemibold frame:NSMakeRect(0, 1, 20, 20) action:@selector(onNext:)];
+    self.barPrevBtn.hidden = YES;
+    self.barPlayBtn.hidden = YES;
+    self.barNextBtn.hidden = YES;
+    [btn addSubview:self.barPrevBtn];
+    [btn addSubview:self.barPlayBtn];
+    [btn addSubview:self.barNextBtn];
+
+    [self layoutStatusBarWithText:@"" hasTrack:NO];
+    [self buildPopover];
+}
+
+- (void)layoutStatusBarWithText:(NSString *)text hasTrack:(BOOL)hasTrack {
+    NSStatusBarButton *btn = self.statusItem.button;
+    if (!btn) return;
+    CGFloat h = btn.bounds.size.height > 10 ? btn.bounds.size.height : 22.0;
+
+    if (!hasTrack) {
+        self.barCoverView.frame = NSMakeRect(6, floor((h - 16.0) / 2.0), 16, 16);
+        self.barCoverView.layer.cornerRadius = 0.0;
+        self.barCoverView.image = sf_symbol(@"music.note", 13.0, NSFontWeightMedium);
+        self.barTitleLabel.hidden = YES;
+        self.barPrevBtn.hidden = YES;
+        self.barPlayBtn.hidden = YES;
+        self.barNextBtn.hidden = YES;
+        self.statusItem.length = 28.0;
         return;
     }
-    g_initialized = YES;
+
+    self.barTitleLabel.hidden = NO;
+    self.barPrevBtn.hidden = NO;
+    self.barPlayBtn.hidden = NO;
+    self.barNextBtn.hidden = NO;
+    self.barTitleLabel.stringValue = text;
+
+    NSDictionary *attrs = @{ NSFontAttributeName: self.barTitleLabel.font };
+    CGFloat measured = ceil([text sizeWithAttributes:attrs].width) + 4.0;
+    CGFloat labelW = fmin(fmax(measured, 40.0), 185.0);
+
+    CGFloat x = 6.0;
+    self.barCoverView.frame = NSMakeRect(x, floor((h - 18.0) / 2.0), 18.0, 18.0);
+    self.barCoverView.layer.cornerRadius = 4.0;
+    x += 18.0 + 6.0;
+
+    self.barTitleLabel.frame = NSMakeRect(x, floor((h - 16.0) / 2.0), labelW, 16.0);
+    x += labelW + 6.0;
+
+    CGFloat btnY = floor((h - 20.0) / 2.0);
+    self.barPrevBtn.frame = NSMakeRect(x, btnY, 19.0, 20.0); x += 19.0;
+    self.barPlayBtn.frame = NSMakeRect(x, btnY, 21.0, 20.0); x += 21.0;
+    self.barNextBtn.frame = NSMakeRect(x, btnY, 19.0, 20.0); x += 19.0 + 5.0;
+
+    self.statusItem.length = x;
+}
+
+- (void)buildPopover {
+    const CGFloat W = 320.0;
+    const CGFloat H = 244.0;
+
+    NSVisualEffectView *bg = [[NSVisualEffectView alloc] initWithFrame:NSMakeRect(0, 0, W, H)];
+    bg.material = NSVisualEffectMaterialPopover;
+    bg.blendingMode = NSVisualEffectBlendingModeBehindWindow;
+    bg.state = NSVisualEffectStateActive;
+
+    YmFlippedView *root = [[YmFlippedView alloc] initWithFrame:NSMakeRect(0, 0, W, H)];
+    [bg addSubview:root];
+
+    // Cover art (64x64 rounded)
+    self.popCoverView = [[NSImageView alloc] initWithFrame:NSMakeRect(16, 16, 64, 64)];
+    self.popCoverView.imageScaling = NSImageScaleProportionallyUpOrDown;
+    self.popCoverView.wantsLayer = YES;
+    self.popCoverView.layer.cornerRadius = 10.0;
+    self.popCoverView.layer.masksToBounds = YES;
+    self.popCoverView.layer.backgroundColor = [[NSColor colorWithWhite:1.0 alpha:0.06] CGColor];
+    self.popCoverView.layer.borderWidth = 0.5;
+    self.popCoverView.layer.borderColor = [[NSColor colorWithWhite:1.0 alpha:0.14] CGColor];
+    self.popCoverView.image = sf_symbol(@"music.note", 26.0, NSFontWeightMedium);
+    [root addSubview:self.popCoverView];
+
+    // Title
+    self.popTitleLabel = [[NSTextField alloc] initWithFrame:NSMakeRect(92, 18, 178, 20)];
+    self.popTitleLabel.editable = NO;
+    self.popTitleLabel.selectable = NO;
+    self.popTitleLabel.bordered = NO;
+    self.popTitleLabel.drawsBackground = NO;
+    self.popTitleLabel.font = [NSFont systemFontOfSize:14.0 weight:NSFontWeightSemibold];
+    self.popTitleLabel.textColor = [NSColor labelColor];
+    self.popTitleLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+    self.popTitleLabel.usesSingleLineMode = YES;
+    self.popTitleLabel.stringValue = @"Ничего не играет";
+    [root addSubview:self.popTitleLabel];
+
+    // Artist
+    self.popArtistLabel = [[NSTextField alloc] initWithFrame:NSMakeRect(92, 40, 178, 17)];
+    self.popArtistLabel.editable = NO;
+    self.popArtistLabel.selectable = NO;
+    self.popArtistLabel.bordered = NO;
+    self.popArtistLabel.drawsBackground = NO;
+    self.popArtistLabel.font = [NSFont systemFontOfSize:12.0 weight:NSFontWeightRegular];
+    self.popArtistLabel.textColor = [NSColor secondaryLabelColor];
+    self.popArtistLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+    self.popArtistLabel.usesSingleLineMode = YES;
+    self.popArtistLabel.stringValue = @"Яндекс Музыка";
+    [root addSubview:self.popArtistLabel];
+
+    // Album
+    self.popAlbumLabel = [[NSTextField alloc] initWithFrame:NSMakeRect(92, 59, 178, 15)];
+    self.popAlbumLabel.editable = NO;
+    self.popAlbumLabel.selectable = NO;
+    self.popAlbumLabel.bordered = NO;
+    self.popAlbumLabel.drawsBackground = NO;
+    self.popAlbumLabel.font = [NSFont systemFontOfSize:11.0 weight:NSFontWeightRegular];
+    self.popAlbumLabel.textColor = [NSColor tertiaryLabelColor];
+    self.popAlbumLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+    self.popAlbumLabel.usesSingleLineMode = YES;
+    self.popAlbumLabel.stringValue = @"";
+    [root addSubview:self.popAlbumLabel];
+
+    // Like button
+    self.popLikeBtn = [self makeSymbolButton:@"heart" ptSize:16.0 weight:NSFontWeightMedium frame:NSMakeRect(276, 32, 28, 28) action:@selector(onToggleLike:)];
+    self.popLikeBtn.contentTintColor = [NSColor secondaryLabelColor];
+    self.popLikeBtn.toolTip = @"Нравится";
+    [root addSubview:self.popLikeBtn];
+
+    // Seek slider + timestamps
+    self.popSeekSlider = [NSSlider sliderWithValue:0.0 minValue:0.0 maxValue:1.0 target:self action:@selector(onSeekSlider:)];
+    self.popSeekSlider.frame = NSMakeRect(16, 94, W - 32, 18);
+    self.popSeekSlider.continuous = YES;
+    self.popSeekSlider.controlSize = NSControlSizeSmall;
+    [root addSubview:self.popSeekSlider];
+
+    self.popElapsedLabel = [[NSTextField alloc] initWithFrame:NSMakeRect(16, 113, 64, 14)];
+    self.popElapsedLabel.editable = NO;
+    self.popElapsedLabel.bordered = NO;
+    self.popElapsedLabel.drawsBackground = NO;
+    self.popElapsedLabel.font = [NSFont monospacedDigitSystemFontOfSize:10.0 weight:NSFontWeightRegular];
+    self.popElapsedLabel.textColor = [NSColor secondaryLabelColor];
+    self.popElapsedLabel.stringValue = @"0:00";
+    [root addSubview:self.popElapsedLabel];
+
+    self.popDurationLabel = [[NSTextField alloc] initWithFrame:NSMakeRect(W - 80, 113, 64, 14)];
+    self.popDurationLabel.editable = NO;
+    self.popDurationLabel.bordered = NO;
+    self.popDurationLabel.drawsBackground = NO;
+    self.popDurationLabel.alignment = NSTextAlignmentRight;
+    self.popDurationLabel.font = [NSFont monospacedDigitSystemFontOfSize:10.0 weight:NSFontWeightRegular];
+    self.popDurationLabel.textColor = [NSColor secondaryLabelColor];
+    self.popDurationLabel.stringValue = @"0:00";
+    [root addSubview:self.popDurationLabel];
+
+    // Transport controls
+    self.popPrevBtn = [self makeSymbolButton:@"backward.fill" ptSize:18.0 weight:NSFontWeightSemibold frame:NSMakeRect(86, 136, 36, 32) action:@selector(onPrev:)];
+    self.popPlayBtn = [self makeSymbolButton:@"play.circle.fill" ptSize:34.0 weight:NSFontWeightRegular frame:NSMakeRect(138, 128, 44, 44) action:@selector(onPlayPause:)];
+    self.popNextBtn = [self makeSymbolButton:@"forward.fill" ptSize:18.0 weight:NSFontWeightSemibold frame:NSMakeRect(198, 136, 36, 32) action:@selector(onNext:)];
+    [root addSubview:self.popPrevBtn];
+    [root addSubview:self.popPlayBtn];
+    [root addSubview:self.popNextBtn];
+
+    // Volume row
+    self.popVolIcon = [[NSImageView alloc] initWithFrame:NSMakeRect(16, 181, 16, 16)];
+    self.popVolIcon.image = sf_symbol(@"speaker.wave.2.fill", 12.0, NSFontWeightMedium);
+    self.popVolIcon.contentTintColor = [NSColor secondaryLabelColor];
+    [root addSubview:self.popVolIcon];
+
+    self.popVolSlider = [NSSlider sliderWithValue:0.8 minValue:0.0 maxValue:1.0 target:self action:@selector(onVolumeSlider:)];
+    self.popVolSlider.frame = NSMakeRect(38, 180, W - 54, 18);
+    self.popVolSlider.continuous = YES;
+    self.popVolSlider.controlSize = NSControlSizeSmall;
+    [root addSubview:self.popVolSlider];
+
+    // Divider
+    NSBox *sep = [[NSBox alloc] initWithFrame:NSMakeRect(16, 207, W - 32, 1)];
+    sep.boxType = NSBoxSeparator;
+    [root addSubview:sep];
+
+    // Footer buttons
+    NSButton *openBtn = [[NSButton alloc] initWithFrame:NSMakeRect(14, 213, 150, 24)];
+    openBtn.bordered = NO;
+    openBtn.buttonType = NSButtonTypeMomentaryChange;
+    openBtn.imagePosition = NSImageLeft;
+    openBtn.image = sf_symbol(@"macwindow", 12.0, NSFontWeightMedium);
+    openBtn.title = @" Открыть окно";
+    openBtn.font = [NSFont systemFontOfSize:12.0 weight:NSFontWeightMedium];
+    openBtn.alignment = NSTextAlignmentLeft;
+    openBtn.target = self;
+    openBtn.action = @selector(onRaiseWindow:);
+    [root addSubview:openBtn];
+
+    NSButton *quitBtn = [[NSButton alloc] initWithFrame:NSMakeRect(W - 94, 213, 80, 24)];
+    quitBtn.bordered = NO;
+    quitBtn.buttonType = NSButtonTypeMomentaryChange;
+    quitBtn.imagePosition = NSImageLeft;
+    quitBtn.image = sf_symbol(@"power", 11.5, NSFontWeightMedium);
+    quitBtn.title = @" Выйти";
+    quitBtn.font = [NSFont systemFontOfSize:12.0 weight:NSFontWeightRegular];
+    quitBtn.contentTintColor = [NSColor secondaryLabelColor];
+    quitBtn.alignment = NSTextAlignmentRight;
+    quitBtn.target = self;
+    quitBtn.action = @selector(onQuit:);
+    [root addSubview:quitBtn];
+
+    NSViewController *vc = [[NSViewController alloc] init];
+    vc.view = bg;
+
+    self.popover = [[NSPopover alloc] init];
+    self.popover.contentSize = NSMakeSize(W, H);
+    self.popover.behavior = NSPopoverBehaviorTransient;
+    self.popover.animates = YES;
+    self.popover.delegate = self;
+    self.popover.contentViewController = vc;
+}
+
+- (double)livePositionSecs {
+    double pos = self.basePosSecs;
+    if (self.status == 1) {
+        pos += (CFAbsoluteTimeGetCurrent() - self.basePosTime);
+    }
+    if (self.durationSecs > 0.0) {
+        if (pos > self.durationSecs) pos = self.durationSecs;
+    }
+    if (pos < 0.0) pos = 0.0;
+    return pos;
+}
+
+- (void)refreshProgressUI {
+    if (self.isSeeking) return;
+    double pos = [self livePositionSecs];
+    self.popSeekSlider.maxValue = self.durationSecs > 0.0 ? self.durationSecs : 1.0;
+    self.popSeekSlider.doubleValue = pos;
+    self.popElapsedLabel.stringValue = fmt_mmss(pos);
+    self.popDurationLabel.stringValue = fmt_mmss(self.durationSecs);
+}
+
+- (void)togglePopover:(id)sender {
+    (void)sender;
+    if (self.popover.isShown) {
+        [self.popover performClose:nil];
+    } else if (self.statusItem.button) {
+        [self refreshProgressUI];
+        [self.popover showRelativeToRect:self.statusItem.button.bounds
+                                  ofView:self.statusItem.button
+                           preferredEdge:NSRectEdgeMinY];
+        [self.popover.contentViewController.view.window makeKeyWindow];
+        [self startTimer];
+    }
+}
+
+- (void)popoverDidClose:(NSNotification *)notification {
+    (void)notification;
+    [self stopTimer];
+}
+
+- (void)startTimer {
+    if (self.tickTimer) return;
+    self.tickTimer = [NSTimer scheduledTimerWithTimeInterval:0.5
+                                                      target:self
+                                                    selector:@selector(onTick:)
+                                                    userInfo:nil
+                                                     repeats:YES];
+}
+
+- (void)stopTimer {
+    [self.tickTimer invalidate];
+    self.tickTimer = nil;
+}
+
+- (void)onTick:(NSTimer *)timer {
+    (void)timer;
+    if (self.popover.isShown) {
+        [self refreshProgressUI];
+    }
+}
+
+- (void)onPlayPause:(id)sender {
+    (void)sender;
+    if (g_cb) g_cb(YM_EVT_PLAY_PAUSE, 0);
+}
+
+- (void)onNext:(id)sender {
+    (void)sender;
+    if (g_cb) g_cb(YM_EVT_NEXT, 0);
+}
+
+- (void)onPrev:(id)sender {
+    (void)sender;
+    if (g_cb) g_cb(YM_EVT_PREVIOUS, 0);
+}
+
+- (void)onToggleLike:(id)sender {
+    (void)sender;
+    if (g_cb) g_cb(YM_EVT_TOGGLE_LIKE, 0);
+}
+
+- (void)onSeekSlider:(NSSlider *)slider {
+    NSEvent *ev = [[NSApplication sharedApplication] currentEvent];
+    double val = slider.doubleValue;
+    self.popElapsedLabel.stringValue = fmt_mmss(val);
+    if (ev && ev.type == NSEventTypeLeftMouseDragged) {
+        self.isSeeking = YES;
+        return;
+    }
+    self.isSeeking = NO;
+    self.basePosSecs = val;
+    self.basePosTime = CFAbsoluteTimeGetCurrent();
+    if (g_cb) g_cb(YM_EVT_SET_POSITION_US, (int64_t)(val * 1000000.0));
+}
+
+- (void)onVolumeSlider:(NSSlider *)slider {
+    double v = fmin(fmax(slider.doubleValue, 0.0), 1.0);
+    self.popVolIcon.image = sf_symbol(v <= 0.005 ? @"speaker.slash.fill" : @"speaker.wave.2.fill", 12.0, NSFontWeightMedium);
+    if (g_cb) g_cb(YM_EVT_SET_VOLUME_MILLE, (int64_t)llround(v * 1000.0));
+}
+
+- (void)onRaiseWindow:(id)sender {
+    (void)sender;
+    [self.popover performClose:nil];
+    [[NSApplication sharedApplication] unhide:nil];
+    [[NSApplication sharedApplication] activateIgnoringOtherApps:YES];
+    for (NSWindow *win in [[NSApplication sharedApplication] windows]) {
+        if (win.canBecomeMainWindow) {
+            if (win.isMiniaturized) [win deminiaturize:nil];
+            [win makeKeyAndOrderFront:nil];
+        }
+    }
+    if (g_cb) g_cb(YM_EVT_RAISE, 0);
+}
+
+- (void)onQuit:(id)sender {
+    (void)sender;
+    [self.popover performClose:nil];
+    if (g_cb) g_cb(YM_EVT_QUIT, 0);
+}
+
+- (void)updateState:(int32_t)status
+              title:(NSString *)title
+             artist:(NSString *)artist
+              album:(NSString *)album
+            artPath:(NSString *)artPath
+       durationSecs:(double)durationSecs
+       positionSecs:(double)positionSecs
+             volume:(double)volume
+            canNext:(BOOL)canNext
+            canPrev:(BOOL)canPrev
+            isLiked:(BOOL)isLiked {
+    self.status = status;
+    self.durationSecs = durationSecs;
+    self.basePosSecs = positionSecs;
+    self.basePosTime = CFAbsoluteTimeGetCurrent();
+    self.isLiked = isLiked;
+
+    // Load cover image if path changed
+    if (artPath.length > 0 && ![artPath isEqualToString:self.cachedArtPath]) {
+        NSImage *img = [[NSImage alloc] initWithContentsOfFile:artPath];
+        if (img && img.size.width > 0 && img.size.height > 0) {
+            self.cachedImage = img;
+            self.cachedArtPath = [artPath copy];
+            CGSize sz = CGSizeMake(img.size.width, img.size.height);
+            self.cachedArtwork = [[MPMediaItemArtwork alloc] initWithBoundsSize:sz requestHandler:^NSImage * _Nonnull(CGSize size) {
+                (void)size;
+                return img;
+            }];
+        } else {
+            self.cachedImage = nil;
+            self.cachedArtwork = nil;
+            self.cachedArtPath = nil;
+        }
+    } else if (artPath.length == 0) {
+        self.cachedImage = nil;
+        self.cachedArtwork = nil;
+        self.cachedArtPath = nil;
+    }
+
+    BOOL hasTrack = (status != 0 && title.length > 0);
+    BOOL isPlaying = (status == 1);
+
+    // Update menu bar strip
+    NSString *barText = title;
+    if (artist.length > 0 && title.length > 0) {
+        barText = [NSString stringWithFormat:@"%@ — %@", title, artist];
+    }
+    self.barPlayBtn.image = sf_symbol(isPlaying ? @"pause.fill" : @"play.fill", 11.5, NSFontWeightSemibold);
+    self.barNextBtn.enabled = canNext;
+    self.barPrevBtn.enabled = canPrev;
+    [self layoutStatusBarWithText:barText hasTrack:hasTrack];
+    if (hasTrack) {
+        self.barCoverView.image = self.cachedImage ?: sf_symbol(@"music.note", 13.0, NSFontWeightMedium);
+    }
+
+    // Update popover UI
+    self.popTitleLabel.stringValue = hasTrack ? title : @"Ничего не играет";
+    self.popArtistLabel.stringValue = (hasTrack && artist.length > 0) ? artist : @"Яндекс Музыка";
+    self.popAlbumLabel.stringValue = hasTrack ? album : @"";
+    self.popCoverView.image = self.cachedImage ?: sf_symbol(@"music.note", 26.0, NSFontWeightMedium);
+    self.popPlayBtn.image = sf_symbol(isPlaying ? @"pause.circle.fill" : @"play.circle.fill", 34.0, NSFontWeightRegular);
+    self.popNextBtn.enabled = canNext;
+    self.popPrevBtn.enabled = canPrev;
+
+    self.popLikeBtn.image = sf_symbol(isLiked ? @"heart.fill" : @"heart", 16.0, NSFontWeightMedium);
+    self.popLikeBtn.contentTintColor = isLiked
+        ? [NSColor colorWithSRGBRed:1.0 green:0.23 blue:0.36 alpha:1.0]
+        : [NSColor secondaryLabelColor];
+    self.popLikeBtn.enabled = hasTrack;
+
+    self.popVolSlider.doubleValue = volume;
+    self.popVolIcon.image = sf_symbol(volume <= 0.005 ? @"speaker.slash.fill" : @"speaker.wave.2.fill", 12.0, NSFontWeightMedium);
+
+    [self refreshProgressUI];
+}
+
+@end
+
+static BOOL g_commands_initialized = NO;
+static YmMenuBarController *g_controller = nil;
+
+static void ensure_initialized_on_main(void) {
+    if (!g_controller) {
+        g_controller = [[YmMenuBarController alloc] init];
+        [g_controller setupUI];
+    }
+    if (g_commands_initialized) {
+        return;
+    }
+    g_commands_initialized = YES;
 
     MPRemoteCommandCenter *cc = [MPRemoteCommandCenter sharedCommandCenter];
 
@@ -86,7 +628,7 @@ static void register_commands_on_main(void) {
 void ym_macos_media_init(YmMediaCallback cb) {
     g_cb = cb;
     dispatch_async(dispatch_get_main_queue(), ^{
-        register_commands_on_main();
+        ensure_initialized_on_main();
     });
 }
 
@@ -98,8 +640,10 @@ void ym_macos_media_update(
     const char *art_path_c,
     double duration_secs,
     double position_secs,
+    double volume,
     bool can_next,
-    bool can_prev
+    bool can_prev,
+    bool is_liked
 ) {
     NSString *title = title_c ? [NSString stringWithUTF8String:title_c] : @"";
     NSString *artist = artist_c ? [NSString stringWithUTF8String:artist_c] : @"";
@@ -107,14 +651,25 @@ void ym_macos_media_update(
     NSString *artPath = art_path_c ? [NSString stringWithUTF8String:art_path_c] : @"";
 
     dispatch_async(dispatch_get_main_queue(), ^{
-        register_commands_on_main();
+        ensure_initialized_on_main();
+
+        [g_controller updateState:status
+                            title:title
+                           artist:artist
+                            album:album
+                          artPath:artPath
+                     durationSecs:duration_secs
+                     positionSecs:position_secs
+                           volume:volume
+                          canNext:can_next ? YES : NO
+                          canPrev:can_prev ? YES : NO
+                          isLiked:is_liked ? YES : NO];
 
         MPRemoteCommandCenter *cc = [MPRemoteCommandCenter sharedCommandCenter];
         cc.nextTrackCommand.enabled = can_next ? YES : NO;
         cc.previousTrackCommand.enabled = can_prev ? YES : NO;
 
         MPNowPlayingInfoCenter *center = [MPNowPlayingInfoCenter defaultCenter];
-
         if (status == 0 || title.length == 0) {
             center.playbackState = MPNowPlayingPlaybackStateStopped;
             center.nowPlayingInfo = nil;
@@ -136,25 +691,8 @@ void ym_macos_media_update(
         info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = @(position_secs >= 0.0 ? position_secs : 0.0);
         info[MPNowPlayingInfoPropertyDefaultPlaybackRate] = @(1.0);
         info[MPNowPlayingInfoPropertyPlaybackRate] = @(status == 1 ? 1.0 : 0.0);
-
-        if (artPath.length > 0) {
-            if (![artPath isEqualToString:g_cachedArtPath]) {
-                NSImage *img = [[NSImage alloc] initWithContentsOfFile:artPath];
-                if (img && img.size.width > 0 && img.size.height > 0) {
-                    CGSize sz = CGSizeMake(img.size.width, img.size.height);
-                    g_cachedArtwork = [[MPMediaItemArtwork alloc] initWithBoundsSize:sz requestHandler:^NSImage * _Nonnull(CGSize size) {
-                        (void)size;
-                        return img;
-                    }];
-                    g_cachedArtPath = [artPath copy];
-                } else {
-                    g_cachedArtwork = nil;
-                    g_cachedArtPath = nil;
-                }
-            }
-            if (g_cachedArtwork != nil) {
-                info[MPMediaItemPropertyArtwork] = g_cachedArtwork;
-            }
+        if (g_controller.cachedArtwork != nil) {
+            info[MPMediaItemPropertyArtwork] = g_controller.cachedArtwork;
         }
 
         center.nowPlayingInfo = info;
@@ -166,6 +704,11 @@ void ym_macos_media_update(
 
 void ym_macos_media_seeked(double position_secs) {
     dispatch_async(dispatch_get_main_queue(), ^{
+        if (g_controller) {
+            g_controller.basePosSecs = position_secs >= 0.0 ? position_secs : 0.0;
+            g_controller.basePosTime = CFAbsoluteTimeGetCurrent();
+            [g_controller refreshProgressUI];
+        }
         MPNowPlayingInfoCenter *center = [MPNowPlayingInfoCenter defaultCenter];
         NSDictionary *cur = center.nowPlayingInfo;
         if (cur != nil) {

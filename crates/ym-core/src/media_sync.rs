@@ -28,6 +28,12 @@ impl PlayerCore {
             MediaEvent::SetRepeat(r) => self.set_repeat(r),
             MediaEvent::Raise => self.emit(CoreNotification::RaiseWindow),
             MediaEvent::ToggleWindow => self.emit(CoreNotification::ToggleWindow),
+            MediaEvent::ToggleLike => {
+                let cur = self.state.read().current_track.clone();
+                if let Some(t) = cur {
+                    self.toggle_like_track(t).await;
+                }
+            }
             MediaEvent::Quit => self.emit(CoreNotification::QuitApp),
         }
         self.push_mpris_now().await;
@@ -316,6 +322,11 @@ impl PlayerCore {
                 repeat: st.repeat,
                 can_go_next: !st.queue.is_empty(),
                 can_go_previous: !st.queue.is_empty(),
+                is_liked: st
+                    .current_track
+                    .as_ref()
+                    .map(|t| st.liked_ids.contains(&t.id))
+                    .unwrap_or(false),
             };
             (snap, dp)
         };
