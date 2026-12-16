@@ -1,0 +1,715 @@
+use super::types::*;
+use super::YmApp;
+use crate::theme::{self};
+use crate::widgets::{
+    bar_slider, macos_toggle,
+};
+use gpui::{
+    div, prelude::*, px, relative, rgb, rgba,
+    Context, FontWeight, SharedString,
+};
+use ym_api::AudioQuality;
+use ym_core::updater;
+
+impl YmApp {
+    pub(super) fn discord_option(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        option: fn(&mut ym_cache::AppSettings) -> &mut bool,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        div()
+            .id(id)
+            .flex()
+            .items_center()
+            .justify_between()
+            .pl_4()
+            .gap_3()
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, _, cx| {
+                let next = !*option(&mut this.ui.settings);
+                *option(&mut this.ui.settings) = next;
+                this.core.mutate_settings(|settings| *option(settings) = next);
+                cx.notify();
+            }))
+            .child(div().text_sm().text_color(theme::text_secondary()).child(label))
+            .child(macos_toggle(enabled))
+    }
+
+    pub(super) fn render_settings(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let s = &self.ui.settings;
+        let usage = self.cache_usage.map_or_else(
+            || "Подсчёт размера кеша…".to_string(),
+            |(covers, offline)| format!("Обложки: {:.1} МБ • Офлайн: {:.1} МБ",
+                covers as f64 / 1048576.0, offline as f64 / 1048576.0),
+        );
+
+        let q_btn = |q: AudioQuality, active: AudioQuality, cx: &mut Context<Self>| {
+            let is_a = q == active;
+            div()
+                .id(SharedString::from(format!("q_{}", q.api_str())))
+                .px_4()
+                .py_2()
+                .rounded_full()
+                .cursor_pointer()
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .bg(if is_a {
+                    theme::white()
+                } else {
+                    theme::bg_chip()
+                })
+                .text_color(if is_a {
+                    theme::text_dark()
+                } else {
+                    theme::white()
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.core.set_quality(q);
+                    this.ui.settings.quality = q;
+                    this.show_toast(format!("Качество: {}", q.label()));
+                    cx.notify();
+                }))
+                .child(q.label())
+        };
+
+        let ynison_info = match &self.ui.ynison {
+            Some(y) => format!(
+                "Устройств: {} • Активное: {} • Трек: {}",
+                y.device_count,
+                y.active_device_name.as_deref().unwrap_or("нет"),
+                y.current_track_id.as_deref().unwrap_or("—")
+            ),
+            None => "Нажми «Синхронизировать», чтобы проверить устройства".into(),
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .px_6()
+            .pb_8()
+            .child(div().text_2xl().font_weight(FontWeight::BOLD).child("Настройки"))
+            .child(
+                div()
+                    .p_5()
+                    .rounded(px(10.))
+                    .bg(theme::bg_card())
+                    .flex()
+                    .flex_col()
+                    .gap_4()
+                    .child(div().text_base().font_weight(FontWeight::BOLD).child("Качество звука"))
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .child(q_btn(AudioQuality::Lossless, s.quality, cx))
+                            .child(q_btn(AudioQuality::High, s.quality, cx))
+                            .child(q_btn(AudioQuality::Standard, s.quality, cx)),
+                    )
+                    .child(
+                        div()
+                            .id("set_norm")
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let next = !this.ui.settings.normalization;
+                                this.core.set_normalization(next);
+                                this.ui.settings.normalization = next;
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(theme::text_primary())
+                                    .child("Нормализация громкости (R128 / ReplayGain -14 LUFS)"),
+                            )
+                            .child(macos_toggle(s.normalization)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_4()
+                            .child(
+                                div()
+                                    .w(px(150.))
+                                    .text_sm()
+                                    .text_color(theme::text_secondary())
+                                    .child(format!("Кроссфейд: {:.0} сек", s.crossfade_secs)),
+                            )
+                            .child(bar_slider(
+                                "xfade_sl",
+                                s.crossfade_secs / 10.0,
+                                18.0,
+                                theme::accent_gold(),
+                                theme::bg_chip(),
+                                Some(220.0),
+                                cx.listener(|this, &ratio: &f32, _, cx| {
+                                    let secs = (ratio * 10.0).round();
+                                    this.core.set_crossfade(secs);
+                                    this.ui.settings.crossfade_secs = secs;
+                                    cx.notify();
+                                }),
+                            )),
+                    ),
+            )
+            .child(
+                div()
+                    .p_5()
+                    .rounded(px(10.))
+                    .bg(theme::bg_card())
+                    .flex()
+                    .flex_col()
+                    .gap_4()
+                    .child(div().text_base().font_weight(FontWeight::BOLD).child("Интерфейс и масштаб"))
+                    .child(
+                        div()
+                            .id("set_holiday_lights")
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_4()
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let enabled = !this.ui.settings.holiday_lights;
+                                this.ui.settings.holiday_lights = enabled;
+                                this.core.mutate_settings(|settings| settings.holiday_lights = enabled);
+                                this.refresh_holiday_lights();
+                                cx.notify();
+                            }))
+                            .child(
+                                div().flex_1().min_w_0().flex().flex_col().gap_1()
+                                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD)
+                                        .child("Новогодняя гирлянда"))
+                                    .child(div().text_xs().text_color(theme::text_muted())
+                                        .child("С 15 декабря по 15 января. Лампочки переливаются в такт музыке и лопаются по нажатию. 31 декабря и в новогоднюю полночь появится салют.")),
+                            )
+                            .child(macos_toggle(s.holiday_lights)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_4()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .text_color(theme::text_primary())
+                                            .child(format!(
+                                                "Масштаб интерфейса: {}%",
+                                                (self.ui_scale * 100.0).round() as u32
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme::text_muted())
+                                            .child("Горячие клавиши: Ctrl + / Ctrl − / Ctrl 0"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(self.action_chip(
+                                        "ui_scale_down",
+                                        "−5%",
+                                        cx.listener(|this, _, _, cx| {
+                                            this.set_ui_scale(this.ui_scale - 0.05, cx);
+                                        }),
+                                    ))
+                                    .child(bar_slider(
+                                        "ui_scale_sl",
+                                        ((self.ui_scale - 0.75) / 0.75).clamp(0.0, 1.0),
+                                        18.0,
+                                        theme::accent_gold(),
+                                        theme::bg_chip(),
+                                        Some(160.0),
+                                        cx.listener(|this, &ratio: &f32, _, cx| {
+                                            this.set_ui_scale(0.75 + ratio * 0.75, cx);
+                                        }),
+                                    ))
+                                    .child(self.action_chip(
+                                        "ui_scale_up",
+                                        "+5%",
+                                        cx.listener(|this, _, _, cx| {
+                                            this.set_ui_scale(this.ui_scale + 0.05, cx);
+                                        }),
+                                    ))
+                                    .child(self.action_chip(
+                                        "ui_scale_reset",
+                                        "100%",
+                                        cx.listener(|this, _, _, cx| {
+                                            this.set_ui_scale(1.0, cx);
+                                        }),
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .pt_2()
+                            .border_t_1()
+                            .border_color(theme::hairline())
+                            .flex()
+                            .flex_col()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme::text_primary())
+                                            .child("Цветовая гамма"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme::text_muted())
+                                            .child("Акцентный цвет и фон интерфейса применяются мгновенно"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_2()
+                                    .children(theme::ACCENT_PRESETS.iter().enumerate().map(|(ai, p)| {
+                                        let active = self.ui.settings.theme_accent == p.id
+                                            || (self.ui.settings.theme_accent.is_empty() && ai == 0);
+                                        let pid = p.id.to_string();
+                                        let bg_now = self.ui.settings.theme_bg.clone();
+                                        div()
+                                            .id(SharedString::from(format!("accent_sw_{ai}")))
+                                            .px_2p5()
+                                            .py_1()
+                                            .rounded_full()
+                                            .bg(if active {
+                                                theme::bg_chip_hover()
+                                            } else {
+                                                theme::bg_chip()
+                                            })
+                                            .border_1()
+                                            .border_color(if active {
+                                                rgb(p.primary_hex)
+                                            } else {
+                                                rgba(0xffffff14)
+                                            })
+                                            .hover(|s| s.bg(theme::bg_chip_hover()))
+                                            .cursor_pointer()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                theme::apply_theme(&pid, &bg_now);
+                                                this.ui.settings.theme_accent = pid.clone();
+                                                this.core.set_theme(pid.clone(), bg_now.clone());
+                                                cx.notify();
+                                            }))
+                                            .child(
+                                                div()
+                                                    .size(px(12.))
+                                                    .rounded_full()
+                                                    .bg(rgb(p.primary_hex)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(if active {
+                                                        FontWeight::BOLD
+                                                    } else {
+                                                        FontWeight::MEDIUM
+                                                    })
+                                                    .text_color(if active {
+                                                        theme::white()
+                                                    } else {
+                                                        theme::text_secondary()
+                                                    })
+                                                    .child(p.label),
+                                            )
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_2()
+                                    .children(theme::BG_PRESETS.iter().enumerate().map(|(bi, b)| {
+                                        let active = self.ui.settings.theme_bg == b.id
+                                            || (self.ui.settings.theme_bg.is_empty() && bi == 0);
+                                        let bid = b.id.to_string();
+                                        let acc_now = self.ui.settings.theme_accent.clone();
+                                        div()
+                                            .id(SharedString::from(format!("bg_sw_{bi}")))
+                                            .px_2p5()
+                                            .py_1()
+                                            .rounded(px(8.))
+                                            .bg(rgb(b.island_hex))
+                                            .border_1()
+                                            .border_color(if active {
+                                                theme::accent_gold()
+                                            } else {
+                                                rgba(0xffffff1a).into()
+                                            })
+                                            .hover(|s| s.border_color(theme::white()))
+                                            .cursor_pointer()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                theme::apply_theme(&acc_now, &bid);
+                                                this.ui.settings.theme_bg = bid.clone();
+                                                this.core.set_theme(acc_now.clone(), bid.clone());
+                                                cx.notify();
+                                            }))
+                                            .child(
+                                                div()
+                                                    .size(px(12.))
+                                                    .rounded(px(3.))
+                                                    .bg(rgb(b.outer_hex))
+                                                    .border_1()
+                                                    .border_color(rgba(0xffffff33)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(if active {
+                                                        FontWeight::BOLD
+                                                    } else {
+                                                        FontWeight::MEDIUM
+                                                    })
+                                                    .text_color(if active {
+                                                        theme::white()
+                                                    } else {
+                                                        theme::text_secondary()
+                                                    })
+                                                    .child(b.label),
+                                            )
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme::text_secondary())
+                                    .child(format!(
+                                        "Ширина панелей: левая {:.0} px • правая {:.0} px (тяни границу мышкой)",
+                                        self.sidebar_width, self.right_panel_width
+                                    )),
+                            )
+                            .child(self.action_chip(
+                                "reset_panels",
+                                "Сбросить панели",
+                                cx.listener(|this, _, _, cx| {
+                                    this.sidebar_width = 274.0;
+                                    this.right_panel_width = 302.0;
+                                    this.core.set_ui_layout(
+                                        this.ui_scale,
+                                        this.sidebar_width,
+                                        this.right_panel_width,
+                                    );
+                                    this.show_toast("Ширина панелей сброшена");
+                                    cx.notify();
+                                }),
+                            )),
+                    ),
+            )
+            .child(
+                div()
+                    .p_5()
+                    .rounded(px(10.))
+                    .bg(theme::bg_card())
+                    .flex()
+                    .flex_col()
+                    .gap_4()
+                    .child(div().text_base().font_weight(FontWeight::BOLD).child("Система и Ynison"))
+                    .child(
+                        div()
+                            .id("set_tray")
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let next = !this.ui.settings.minimize_to_tray;
+                                this.core.set_minimize_to_tray(next);
+                                this.ui.settings.minimize_to_tray = next;
+                                cx.notify();
+                            }))
+                            .child(div().text_sm().child("Скрывать в трей при закрытии окна"))
+                            .child(macos_toggle(s.minimize_to_tray)),
+                    )
+                    .child(
+                        div()
+                            .id("set_discord")
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let next = !this.ui.settings.discord_rpc_enabled;
+                                this.core.set_discord_rpc_enabled(next);
+                                this.ui.settings.discord_rpc_enabled = next;
+                                cx.notify();
+                            }))
+                            .gap_3()
+                            .child(div().flex_1().min_w_0().flex().flex_col().gap_1()
+                                .child(div().text_sm().font_weight(FontWeight::SEMIBOLD)
+                                    .child("Discord Rich Presence"))
+                                .child(div().text_xs().text_color(theme::text_muted())
+                                    .child("Показывать трек и исполнителя в профиле Discord. Для этого откройте Discord на компьютере.")))
+                            .child(macos_toggle(s.discord_rpc_enabled)),
+                    )
+                    .when(s.discord_rpc_enabled, |d| {
+                        d.child(self.discord_option("rpc_cover", "Показывать обложку",
+                            |s| &mut s.discord_show_cover, s.discord_show_cover, cx))
+                            .child(self.discord_option("rpc_time", "Показывать время и длительность",
+                                |s| &mut s.discord_show_time, s.discord_show_time, cx))
+                            .child(self.discord_option("rpc_pause", "Оставлять статус на паузе",
+                                |s| &mut s.discord_show_paused, s.discord_show_paused, cx))
+                    })
+                    .child(
+                        div()
+                            .id("set_yn")
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let next = !this.ui.settings.ynison_enabled;
+                                this.core.set_ynison_enabled(next);
+                                this.ui.settings.ynison_enabled = next;
+                                cx.notify();
+                            }))
+                            .child(div().text_sm().child("Синхронизация устройств (Ynison WebSocket)"))
+                            .child(macos_toggle(s.ynison_enabled)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(div().text_xs().text_color(theme::text_secondary()).child(ynison_info))
+                            .child(self.action_chip(
+                                "yn_sync_now",
+                                "Синхронизировать",
+                                cx.listener(|this, _, _, cx| {
+                                    this.show_toast("Синхронизация Ynison...");
+                                    let c = this.core.clone();
+                                    this.rt.spawn(async move { c.refresh_ynison().await });
+                                    cx.notify();
+                                }),
+                            )),
+                    ),
+            )
+            .child(
+                div()
+                    .p_5()
+                    .rounded(px(10.))
+                    .bg(theme::bg_card())
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .text_base()
+                                            .font_weight(FontWeight::BOLD)
+                                            .child(format!(
+                                                "Обновления (текущая v{})",
+                                                updater::CURRENT_VERSION
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme::text_secondary())
+                                            .child(
+                                                self.update_status_msg.clone().unwrap_or_else(|| {
+                                                    format!(
+                                                        "Источник: github.com/{}/releases",
+                                                        updater::GITHUB_REPO
+                                                    )
+                                                }),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .when_some(self.available_update.clone(), |d, upd| {
+                                        let busy = self.update_progress.is_some();
+                                        let ver_label = upd.version.clone();
+                                        d.child(
+                                            div()
+                                                .id("set_install_upd")
+                                                .px_3p5()
+                                                .py_1p5()
+                                                .rounded_full()
+                                                .bg(theme::accent_gold())
+                                                .hover(|s| s.bg(theme::accent_gold_hover()))
+                                                .active(|s| s.opacity(0.75))
+                                                .cursor_pointer()
+                                                .text_xs()
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(theme::text_dark())
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    if this.update_progress.is_some() {
+                                                        return;
+                                                    }
+                                                    this.update_progress = Some(0.0);
+                                                    this.update_status_msg = Some(format!(
+                                                        "Скачиваю {}...",
+                                                        upd.asset_name
+                                                    ));
+                                                    let c = this.core.clone();
+                                                    let info = upd.clone();
+                                                    this.rt.spawn(async move {
+                                                        c.install_update(info).await;
+                                                    });
+                                                    cx.notify();
+                                                }))
+                                                .child(if busy {
+                                                    format!(
+                                                        "Установка {:.0}%...",
+                                                        self.update_progress.unwrap_or(0.0) * 100.0
+                                                    )
+                                                } else {
+                                                    format!("Установить v{ver_label}")
+                                                }),
+                                        )
+                                    })
+                                    .child(self.action_chip(
+                                        "set_check_upd",
+                                        if self.update_checking {
+                                            "Проверяю..."
+                                        } else {
+                                            "Проверить обновления"
+                                        },
+                                        cx.listener(|this, _, _, cx| {
+                                            if this.update_checking {
+                                                return;
+                                            }
+                                            this.update_checking = true;
+                                            this.update_status_msg =
+                                                Some("Проверяю GitHub Releases...".into());
+                                            let c = this.core.clone();
+                                            this.rt.spawn(async move {
+                                                c.check_for_updates(false).await;
+                                            });
+                                            cx.notify();
+                                        }),
+                                    )),
+                            ),
+                    )
+                    .when_some(self.update_progress, |d, frac| {
+                        d.child(
+                            div()
+                                .w_full()
+                                .h(px(6.))
+                                .rounded_full()
+                                .bg(theme::bg_chip())
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .h_full()
+                                        .w(relative(frac.clamp(0.0, 1.0)))
+                                        .rounded_full()
+                                        .bg(theme::accent_gold()),
+                                ),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .p_5()
+                    .rounded(px(10.))
+                    .bg(theme::bg_card())
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(div().text_base().font_weight(FontWeight::BOLD).child("Кеш и аккаунт"))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme::text_secondary())
+                                    .child(format!(
+                                        "{usage} • {}",
+                                        self.ui
+                                            .account
+                                            .as_ref()
+                                            .map(|a| format!("{} (UID {})", a.account.login, a.account.uid))
+                                            .unwrap_or_default()
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .child(self.action_chip(
+                                "clear_cov",
+                                "Очистить обложки",
+                                cx.listener(|this, _, _, cx| {
+                                    let _ = this.core.cache().clear_cover_cache();
+                                    this.scan_cache_usage(cx);
+                                    this.cover_paths.clear();
+                                    this.cover_ambients.clear();
+                                    this.requested_covers.borrow_mut().clear();
+                                    this.pending_covers.borrow_mut().clear();
+                                    this.show_toast("Кеш обложек очищен");
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(self.action_chip(
+                                "btn_logout",
+                                "Выйти",
+                                cx.listener(|this, _, _, cx| {
+                                    this.core.logout();
+                                    this.auth_required = true;
+                                    this.active_field = ActiveField::AuthToken;
+                                    cx.notify();
+                                }),
+                            )),
+                    ),
+            )
+    }
+
+}

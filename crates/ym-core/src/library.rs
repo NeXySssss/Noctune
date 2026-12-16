@@ -1,0 +1,458 @@
+use crate::{CoreNotification, PlayerCore};
+use anyhow::Result;
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::sync::Arc;
+use ym_api::{
+    clear_auth, decode_hex_key, decrypt_encraw_in_place, save_auth, AccountStatus, StoredAuth, Track, YmClient, YnisonClient,
+};
+use ym_audio::AudioCommand;
+
+impl PlayerCore {
+    /// Authenticate with a Yandex OAuth token, validate against `account/status`, persist, and sync library.
+    pub async fn login_with_token(self: &Arc<Self>, token: String) -> Result<AccountStatus> {
+        let tmp = YmClient::new(token.clone(), 0)?;
+        let status = tmp.account_status().await?;
+        let uid = status.account.uid;
+        if uid == 0 {
+            anyhow::bail!("Токен недействителен (uid = 0)");
+        }
+        let client = tmp.with_uid(uid);
+        *self.client.write() = Some(client);
+        let _ = save_auth(&StoredAuth {
+            token,
+            uid,
+            login: status.account.login.clone(),
+        });
+        self.state.write().account = Some(status.clone());
+        self.emit(CoreNotification::AuthReady(status.clone()));
+
+        // Kick off landing, wave settings, library & Ynison IN PARALLEL so Home renders in <300ms!
+        let me1 = self.clone();
+        tokio::spawn(async move {
+            me1.load_landing().await;
+        });
+        let me2 = self.clone();
+        tokio::spawn(async move {
+            me2.load_wave_settings().await;
+        });
+        let me3 = self.clone();
+        tokio::spawn(async move {
+            me3.sync_library().await;
+            if me3.state.read().settings.ynison_enabled {
+                me3.refresh_ynison().await;
+            }
+        });
+        let me4 = self.clone();
+        tokio::spawn(async move {
+            me4.restore_playback_after_auth().await;
+        });
+
+        Ok(status)
+    }
+
+    pub fn logout(&self) {
+        clear_auth();
+        *self.client.write() = None;
+        self.audio.send(AudioCommand::Stop);
+        let mut st = self.state.write();
+        st.account = None;
+        st.current_track = None;
+        st.discord_played_track = None;
+        st.is_playing = false;
+        self.emit(CoreNotification::AuthRequired(None));
+    }
+
+    pub async fn sync_library(self: &Arc<Self>) {
+        let Some(cli) = self.client() else { return };
+
+        // 1. Likes (incremental by revision!)
+        if let Ok(lib) = cli.get_liked_track_ids().await {
+            let ids: HashSet<String> = lib.tracks.iter().map(|t| t.id.clone()).collect();
+            self.state.write().liked_ids = ids;
+
+            let old_rev = *self.liked_revision.read();
+            let cached_empty = self.state.read().liked_tracks.is_empty();
+            if lib.revision != old_rev || cached_empty {
+                let id_list: Vec<String> = lib.tracks.iter().map(|t| t.id.clone()).collect();
+                if let Ok(tracks) = cli.get_tracks(&id_list).await {
+                    let _ = self.cache.save_liked_tracks(lib.revision, &tracks);
+                    *self.liked_revision.write() = lib.revision;
+                    self.state.write().liked_tracks = tracks;
+                }
+            }
+        }
+
+        // 2. Dislikes
+        if let Ok(dis) = cli.get_disliked_track_ids().await {
+            self.state.write().disliked_ids = dis.tracks.into_iter().map(|t| t.id).collect();
+        }
+
+        // 3. Playlists (own + liked editorial/yearly/other playlists like "Мой 2026", "Мой 2025", etc.)
+        {
+            let mut merged = Vec::new();
+            let mut seen = HashSet::new();
+            if let Ok(own) = cli.get_playlists().await {
+                for pl in own {
+                    if seen.insert((pl.owner_uid(), pl.kind)) {
+                        merged.push(pl);
+                    }
+                }
+            }
+            if let Ok(liked_pls) = cli.get_liked_playlists().await {
+                for pl in liked_pls {
+                    if seen.insert((pl.owner_uid(), pl.kind)) {
+                        merged.push(pl);
+                    }
+                }
+            }
+            if !merged.is_empty() {
+                let _ = self.cache.save_playlists(&merged);
+                self.state.write().playlists = merged;
+            }
+        }
+
+        // 4. Liked albums & artists
+        if let Ok(albums) = cli.get_liked_albums().await {
+            self.state.write().liked_albums = albums;
+        }
+        if let Ok(artists) = cli.get_liked_artists().await {
+            self.state.write().liked_artists = artists;
+        }
+
+        self.sync_mobile_browse_tree();
+        self.emit(CoreNotification::LibraryUpdated);
+    }
+
+    pub async fn load_landing(self: &Arc<Self>) {
+        let Some(cli) = self.client() else { return };
+        match cli.get_landing().await {
+            Ok(resp) => self.emit(CoreNotification::LandingLoaded(resp)),
+            Err(e) => tracing::warn!("Landing load failed: {e:#}"),
+        }
+    }
+
+    pub async fn load_wave_settings(self: &Arc<Self>) {
+        let Some(cli) = self.client() else { return };
+        if let Ok(ws) = cli.rotor_wave_settings().await {
+            self.emit(CoreNotification::WaveSettingsLoaded(ws));
+        }
+    }
+
+    pub async fn search(self: &Arc<Self>, query: String, kind: String) {
+        let Some(cli) = self.client() else { return };
+        if query.trim().is_empty() {
+            return;
+        }
+        match cli.search(query.trim(), &kind, 0).await {
+            Ok(res) => self.emit(CoreNotification::SearchLoaded(res)),
+            Err(e) => self.emit(CoreNotification::Toast(format!("Ошибка поиска: {e}"))),
+        }
+    }
+
+    pub async fn load_artist(self: &Arc<Self>, artist_id: String) {
+        let Some(cli) = self.client() else { return };
+        match cli.get_artist_brief(&artist_id).await {
+            Ok(info) => self.emit(CoreNotification::ArtistLoaded(info)),
+            Err(e) => self.emit(CoreNotification::Toast(format!("Ошибка артиста: {e}"))),
+        }
+    }
+
+    pub async fn load_album(self: &Arc<Self>, album_id: String) {
+        let Some(cli) = self.client() else { return };
+        match cli.get_album_with_tracks(&album_id).await {
+            Ok(alb) => self.emit(CoreNotification::AlbumLoaded(alb)),
+            Err(e) => self.emit(CoreNotification::Toast(format!("Ошибка альбома: {e}"))),
+        }
+    }
+
+    pub async fn load_playlist(self: &Arc<Self>, owner_uid: u64, kind: u64) {
+        let Some(cli) = self.client() else { return };
+        match cli.get_playlist(owner_uid, kind).await {
+            Ok(pl) => self.emit(CoreNotification::PlaylistLoaded(pl)),
+            Err(e) => self.emit(CoreNotification::Toast(format!("Ошибка плейлиста: {e}"))),
+        }
+    }
+
+    pub async fn load_lyrics(self: &Arc<Self>, track_id: String) {
+        let Some(cli) = self.client() else { return };
+        match cli.get_lyrics(&track_id).await {
+            Ok(lyr) => self.emit(CoreNotification::LyricsLoaded(lyr)),
+            Err(e) => self.emit(CoreNotification::LyricsFailed(e.to_string())),
+        }
+    }
+
+    pub async fn create_playlist(self: &Arc<Self>, title: String) {
+        let Some(cli) = self.client() else { return };
+        if title.trim().is_empty() {
+            return;
+        }
+        match cli.create_playlist(title.trim(), "private").await {
+            Ok(pl) => {
+                self.emit(CoreNotification::Toast(format!("Плейлист «{}» создан", pl.title)));
+                self.sync_library().await;
+            }
+            Err(e) => self.emit(CoreNotification::Toast(format!("Не удалось создать плейлист: {e}"))),
+        }
+    }
+
+    pub async fn rename_playlist(self: &Arc<Self>, kind: u64, new_title: String) {
+        let Some(cli) = self.client() else { return };
+        match cli.rename_playlist(kind, new_title.trim()).await {
+            Ok(pl) => {
+                self.emit(CoreNotification::Toast(format!("Переименовано в «{}»", pl.title)));
+                self.sync_library().await;
+                self.emit(CoreNotification::PlaylistLoaded(pl));
+            }
+            Err(e) => self.emit(CoreNotification::Toast(format!("Ошибка переименования: {e}"))),
+        }
+    }
+
+    pub async fn delete_playlist(self: &Arc<Self>, kind: u64) {
+        let Some(cli) = self.client() else { return };
+        match cli.delete_playlist(kind).await {
+            Ok(()) => {
+                self.emit(CoreNotification::Toast("Плейлист удалён".into()));
+                self.sync_library().await;
+            }
+            Err(e) => self.emit(CoreNotification::Toast(format!("Ошибка удаления: {e}"))),
+        }
+    }
+
+    pub async fn add_track_to_playlist(self: &Arc<Self>, kind: u64, track: Track) {
+        let Some(cli) = self.client() else { return };
+        let owner_uid = cli.uid();
+        match cli.get_playlist(owner_uid, kind).await {
+            Ok(pl) => {
+                match cli
+                    .playlist_add_track(kind, pl.revision, &track.id, track.album_id())
+                    .await
+                {
+                    Ok(updated) => {
+                        self.emit(CoreNotification::Toast(format!(
+                            "Добавлено в «{}»",
+                            updated.title
+                        )));
+                        self.sync_library().await;
+                    }
+                    Err(e) => self.emit(CoreNotification::Toast(format!("Ошибка добавления: {e}"))),
+                }
+            }
+            Err(e) => self.emit(CoreNotification::Toast(format!("Ошибка плейлиста: {e}"))),
+        }
+    }
+
+    pub async fn remove_track_from_playlist(self: &Arc<Self>, kind: u64, index: usize) {
+        let Some(cli) = self.client() else { return };
+        let owner_uid = cli.uid();
+        if let Ok(pl) = cli.get_playlist(owner_uid, kind).await {
+            match cli.playlist_remove_track(kind, pl.revision, index).await {
+                Ok(updated) => {
+                    self.emit(CoreNotification::Toast("Трек удалён из плейлиста".into()));
+                    self.emit(CoreNotification::PlaylistLoaded(updated));
+                    self.sync_library().await;
+                }
+                Err(e) => self.emit(CoreNotification::Toast(format!("Ошибка удаления: {e}"))),
+            }
+        }
+    }
+
+
+    pub async fn toggle_like_track(self: &Arc<Self>, track: Track) {
+        let Some(cli) = self.client() else { return };
+        let already = self.state.read().liked_ids.contains(&track.id);
+        let res = if already {
+            cli.unlike_track(&track.id).await
+        } else {
+            cli.like_track(&track.id).await
+        };
+        match res {
+            Ok(()) => {
+                let mut st = self.state.write();
+                if already {
+                    st.liked_ids.remove(&track.id);
+                    st.liked_tracks.retain(|t| t.id != track.id);
+                } else {
+                    st.liked_ids.insert(track.id.clone());
+                    st.disliked_ids.remove(&track.id);
+                    if !st.liked_tracks.iter().any(|t| t.id == track.id) {
+                        st.liked_tracks.insert(0, track.clone());
+                    }
+                    self.send_rotor_feedback("like", &track.id, None);
+                }
+                self.sync_mobile_browse_tree();
+        self.emit(CoreNotification::LibraryUpdated);
+            }
+            Err(e) => self.emit(CoreNotification::Toast(format!("Ошибка лайка: {e}"))),
+        }
+    }
+
+    pub async fn dislike_track(self: &Arc<Self>, track: Track) {
+        let Some(cli) = self.client() else { return };
+        let already = self.state.read().disliked_ids.contains(&track.id);
+        let res = if already {
+            cli.undislike_track(&track.id).await
+        } else {
+            cli.dislike_track(&track.id).await
+        };
+        if res.is_ok() {
+            {
+                let mut st = self.state.write();
+                if already {
+                    st.disliked_ids.remove(&track.id);
+                } else {
+                    st.disliked_ids.insert(track.id.clone());
+                    st.liked_ids.remove(&track.id);
+                    self.send_rotor_feedback("dislike", &track.id, None);
+                }
+            }
+            if !already {
+                let is_cur = self
+                    .state
+                    .read()
+                    .current_track
+                    .as_ref()
+                    .map(|t| t.id == track.id)
+                    .unwrap_or(false);
+                if is_cur {
+                    self.next_track().await;
+                }
+            }
+        }
+    }
+
+    /// Download & decrypt a track for offline playback.
+    pub async fn download_offline_track(self: &Arc<Self>, track: Track) {
+        let Some(cli) = self.client() else { return };
+        let quality = self.state.read().settings.quality;
+        let tid = track.id.clone();
+
+        let result: Result<()> = async {
+            let info = cli.get_file_info(&tid, quality).await?;
+            let url = info
+                .best_url()
+                .ok_or_else(|| anyhow::anyhow!("Нет URL для скачивания"))?
+                .to_string();
+            let mut bytes = cli.http().get(&url).send().await?.bytes().await?.to_vec();
+            if info.transport == "encraw" {
+                if let Some(ref key_hex) = info.key {
+                    let key = decode_hex_key(key_hex)?;
+                    decrypt_encraw_in_place(&key, 0, &mut bytes);
+                }
+            }
+            let ext = if info.codec.contains("mp4") {
+                "m4a"
+            } else if info.codec.contains("flac") {
+                "flac"
+            } else if info.codec.contains("aac") {
+                "aac"
+            } else {
+                "mp3"
+            };
+            let dest = self.cache.offline_dir().join(format!("{tid}.{ext}"));
+            let tmp = dest.with_extension("tmp");
+            tokio::fs::write(&tmp, &bytes).await?;
+            tokio::fs::rename(&tmp, &dest).await?;
+            self.cache
+                .save_offline_track(&track, dest, &info.codec, bytes.len() as u64)?;
+            Ok(())
+        }
+        .await;
+
+        match result {
+            Ok(()) => {
+                let offline_list = self.cache.list_offline_tracks();
+                let mut st = self.state.write();
+                st.offline_ids = offline_list.iter().map(|(t, _)| t.id.clone()).collect();
+                st.offline_tracks = offline_list
+                    .into_iter()
+                    .map(|(t, e)| (t, e.size_bytes))
+                    .collect();
+                self.emit(CoreNotification::DownloadProgress {
+                    track_id: tid,
+                    done: true,
+                    error: None,
+                });
+                self.emit(CoreNotification::Toast(format!("Скачано: {}", track.title)));
+            }
+            Err(e) => {
+                self.emit(CoreNotification::DownloadProgress {
+                    track_id: tid,
+                    done: false,
+                    error: Some(e.to_string()),
+                });
+                self.emit(CoreNotification::Toast(format!("Ошибка загрузки: {e}")));
+            }
+        }
+    }
+
+    pub fn remove_offline_track(&self, track_id: &str) {
+        let _ = self.cache.remove_offline_track(track_id);
+        let offline_list = self.cache.list_offline_tracks();
+        let mut st = self.state.write();
+        st.offline_ids = offline_list.iter().map(|(t, _)| t.id.clone()).collect();
+        st.offline_tracks = offline_list
+            .into_iter()
+            .map(|(t, e)| (t, e.size_bytes))
+            .collect();
+        self.emit(CoreNotification::Toast("Удалено из офлайн-кеша".into()));
+    }
+
+    pub async fn refresh_ynison(self: &Arc<Self>) {
+        let Some(cli) = self.client() else { return };
+        let yn = YnisonClient::new(cli.token());
+        match yn.pull_state().await {
+            Ok(snap) => {
+                self.state.write().ynison = Some(snap.clone());
+                self.emit(CoreNotification::YnisonUpdated(snap));
+            }
+            Err(e) => {
+                tracing::debug!("Ynison sync skipped: {e:#}");
+            }
+        }
+    }
+
+    pub fn request_cover(self: &Arc<Self>, url: String) {
+        if let Some(p) = self.cover_map.read().get(&url).cloned() {
+            self.emit(CoreNotification::CoverReady { url, path: p });
+            return;
+        }
+        let disk_path = self.cache.cover_cache_path(&url);
+        if disk_path.exists() {
+            self.cover_map.write().insert(url.clone(), disk_path.clone());
+            self.maybe_update_current_cover(&url, &disk_path);
+            self.emit(CoreNotification::CoverReady {
+                url,
+                path: disk_path,
+            });
+            return;
+        }
+        {
+            let mut inf = self.cover_inflight.write();
+            if !inf.insert(url.clone()) {
+                return;
+            }
+        }
+        let me = self.clone();
+        tokio::spawn(async move {
+            let res = me.cache.ensure_cover_cached(&url).await;
+            me.cover_inflight.write().remove(&url);
+            if let Ok(path) = res {
+                me.cover_map.write().insert(url.clone(), path.clone());
+                me.maybe_update_current_cover(&url, &path);
+                me.emit(CoreNotification::CoverReady { url, path });
+                me.push_mpris_now().await;
+            }
+        });
+    }
+
+    pub(super) fn maybe_update_current_cover(&self, url: &str, path: &PathBuf) {
+        let mut st = self.state.write();
+        if let Some(ref cur) = st.current_track {
+            if cur.cover_url(600).as_deref() == Some(url) {
+                st.current_cover_path = Some(path.clone());
+            }
+        }
+    }
+
+}

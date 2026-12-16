@@ -1,0 +1,1467 @@
+mod actions;
+mod detail;
+mod eq;
+mod fullscreen;
+mod home;
+mod library;
+mod lyrics;
+mod overlays;
+mod player_bar;
+mod right_panel;
+mod settings;
+mod sidebar;
+mod tracks;
+mod types;
+mod wave;
+
+pub use types::{CollectionTab, Page, RightTab, SearchTab};
+use types::*;
+
+use crate::icons::{icon, Icon};
+use crate::theme::{self};
+use crate::widgets::soft_card_shadow;
+use gpui::{
+    div, img, linear_color_stop, linear_gradient, point, prelude::*, px, rgb, rgba,
+    Context, FocusHandle, FontWeight, Hsla, MouseButton, NavigationDirection,
+    ObjectFit, Pixels, SharedString, Window,
+};
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::sync::mpsc;
+use ym_api::{
+    auto_discover_token, load_saved_auth, oauth_authorize_url, AccountStatus, AlbumWithTracks, ArtistBriefInfo, Playlist, PlusInfo, SearchResponse,
+    Track, TrackLyrics, UserAccount, WaveSettingsResponse,
+};
+use ym_core::{updater, CoreNotification, PlayerCore, PlayerUiState};
+
+pub struct YmApp {
+    core: Arc<PlayerCore>,
+    rt: Arc<tokio::runtime::Runtime>,
+    ui: PlayerUiState,
+    focus_handle: FocusHandle,
+
+    // Auth
+    auth_required: bool,
+    auth_busy: bool,
+    token_input: String,
+    auth_error: Option<String>,
+
+    // Navigation & Layout (Spotify 3-pane Bento)
+    page: Page,
+    back_stack: Vec<Page>,
+    forward_stack: Vec<Page>,
+    right_open: bool,
+    right_tab: RightTab,
+    fullscreen: bool,
+    sidebar_filter: SidebarFilter,
+    context_menu: Option<TrackContextMenu>,
+    lib_context_menu: Option<LibraryContextMenu>,
+    folder_popover: Option<FolderPopover>,
+    folder_context_menu: Option<FolderContextMenu>,
+    input_modal: Option<InputModal>,
+    modal_input: String,
+    playlist_picker_track: Option<Track>,
+    active_field: ActiveField,
+
+    // Data
+    landing_blocks: Vec<HomeBlock>,
+    landing_loaded: bool,
+    wave_settings: Option<WaveSettingsResponse>,
+    selected_wave_seeds: HashSet<String>,
+    active_wave_seeds: Vec<String>,
+    active_wave_title: String,
+    active_wave_subtitle: String,
+    active_wave_cover: Option<String>,
+    search_query: String,
+    search_tab: SearchTab,
+    search_result: Option<SearchResponse>,
+    search_loading: bool,
+    artist_detail: Option<ArtistBriefInfo>,
+    album_detail: Option<AlbumWithTracks>,
+    playlist_detail: Option<Playlist>,
+    playlist_rename_input: String,
+    detail_loading: bool,
+
+    // Collection
+    likes_filter: String,
+    creating_playlist: bool,
+    new_playlist_name: String,
+
+    // Lyrics
+    lyrics: Option<TrackLyrics>,
+    lyrics_track_id: Option<String>,
+    lyrics_error: Option<String>,
+
+    // Local cover path + ambient color cache (GPUI renders PathBuf natively on GPU!)
+    cover_paths: HashMap<String, PathBuf>,
+    cover_ambients: HashMap<String, Hsla>,
+    requested_covers: RefCell<HashSet<String>>,
+    pending_covers: RefCell<Vec<String>>,
+
+    // UI Scaling & Resizable Panel Layout
+    ui_scale: f32,
+    sidebar_width: f32,
+    right_panel_width: f32,
+    viewport_w: f32,
+    viewport_h: f32,
+    dragging_resize: Option<ResizeDrag>,
+
+    // Native Monitor-Refresh-Rate VSync Animation & Karaoke Engine (ZERO FPS cap!)
+    last_frame_at: Instant,
+    anim_clock: f32,
+    frame_pending: bool,
+    cache_usage: Option<(u64, u64)>,
+    cache_scan: Option<gpui::Task<()>>,
+    garland: crate::garland::Garland,
+    fireworks: crate::fireworks::Fireworks,
+    lights_visible: bool,
+    live_pos_secs: f64,
+    playback_clock: crate::karaoke::PlaybackClock,
+    lyrics_layouts: [crate::karaoke::Layout; 2],
+    cur_header_tint: Hsla,
+    cur_fs_ambient: Hsla,
+    page_anim: f32,
+    right_width_anim: f32,
+    right_tab_anim: f32,
+    fs_anim: f32,
+    cover_play_scale: f32,
+    track_swap_anim: f32,
+    dj_mix_visual_prog: f32,
+    vol_visual: f32,
+    overlay_anim: f32,
+    had_overlay: bool,
+    karaoke_focus: bool,
+    karaoke_anim: f32,
+    lyrics_scroll: SmoothScroll,
+    fs_lyrics_scroll: SmoothScroll,
+    center_scroll: SmoothScroll,
+    right_scroll: SmoothScroll,
+    sidebar_scroll: SmoothScroll,
+    folder_scroll: SmoothScroll,
+    modal_scroll: SmoothScroll,
+    lyrics_user_cooldown: f32,
+    toast_text: Option<String>,
+    toast_ttl_secs: f32,
+    toast_anim: f32,
+
+    // Auto-Updater
+    available_update: Option<updater::UpdateInfo>,
+    update_checking: bool,
+    update_progress: Option<f32>,
+    update_status_msg: Option<String>,
+}
+
+
+impl YmApp {
+    pub fn new(
+        core: Arc<PlayerCore>,
+        rt: Arc<tokio::runtime::Runtime>,
+        mut notify_rx: mpsc::UnboundedReceiver<CoreNotification>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut ui = core.state.read().clone();
+        theme::apply_theme(&ui.settings.theme_accent, &ui.settings.theme_bg);
+        let init_vol = if ui.muted { 0.0 } else { ui.volume };
+        if ui.account.is_none() {
+            if let Some(saved) = load_saved_auth() {
+                ui.account = Some(AccountStatus {
+                    account: UserAccount {
+                        uid: saved.uid,
+                        login: saved.login,
+                        display_name: None,
+                        full_name: None,
+                    },
+                    plus: PlusInfo { has_plus: true },
+                });
+            }
+        }
+
+        let focus_handle = cx.focus_handle();
+        focus_handle.focus(window, cx);
+
+        let restored_pos = ui.position_secs;
+        let restored_wave_seeds = ui.wave_seeds.clone();
+        let restored_wave_title = ui.wave_title.clone();
+
+        let lights_visible = ui.settings.show_holiday_lights(chrono::Local::now().date_naive());
+        let mut app = Self {
+            core: core.clone(),
+            rt: rt.clone(),
+            ui,
+            focus_handle,
+            auth_required: false,
+            auth_busy: true,
+            token_input: String::new(),
+            auth_error: None,
+            page: Page::Home,
+            back_stack: Vec::new(),
+            forward_stack: Vec::new(),
+            right_open: true,
+            right_tab: RightTab::NowPlaying,
+            fullscreen: false,
+            sidebar_filter: SidebarFilter::Playlists,
+            context_menu: None,
+            lib_context_menu: None,
+            folder_popover: None,
+            folder_context_menu: None,
+            input_modal: None,
+            modal_input: String::new(),
+            playlist_picker_track: None,
+            active_field: ActiveField::None,
+            landing_blocks: Vec::new(),
+            landing_loaded: false,
+            wave_settings: None,
+            selected_wave_seeds: HashSet::new(),
+            active_wave_seeds: restored_wave_seeds,
+            active_wave_title: restored_wave_title,
+            active_wave_subtitle: String::new(),
+            active_wave_cover: None,
+            search_query: String::new(),
+            search_tab: SearchTab::All,
+            search_result: None,
+            search_loading: false,
+            artist_detail: None,
+            album_detail: None,
+            playlist_detail: None,
+            playlist_rename_input: String::new(),
+            detail_loading: false,
+            likes_filter: String::new(),
+            creating_playlist: false,
+            new_playlist_name: String::new(),
+            lyrics: None,
+            lyrics_track_id: None,
+            lyrics_error: None,
+            cover_paths: HashMap::new(),
+            cover_ambients: HashMap::new(),
+            requested_covers: RefCell::new(HashSet::new()),
+            pending_covers: RefCell::new(Vec::new()),
+            ui_scale: core.state.read().settings.ui_scale.clamp(0.75, 1.50),
+            sidebar_width: core.state.read().settings.sidebar_width.clamp(190.0, 440.0),
+            right_panel_width: core
+                .state
+                .read()
+                .settings
+                .right_panel_width
+                .clamp(240.0, 540.0),
+            viewport_w: 1280.0,
+            viewport_h: 900.0,
+            dragging_resize: None,
+            last_frame_at: Instant::now(),
+            anim_clock: 0.0,
+            frame_pending: false,
+            cache_usage: None,
+            cache_scan: None,
+            garland: Default::default(),
+            fireworks: Default::default(),
+            lights_visible,
+            live_pos_secs: restored_pos,
+            playback_clock: Default::default(),
+            lyrics_layouts: Default::default(),
+            cur_header_tint: rgb(0x2a2314).into(),
+            cur_fs_ambient: rgb(0x2d2418).into(),
+            page_anim: 1.0,
+            right_width_anim: 1.0,
+            right_tab_anim: 1.0,
+            fs_anim: 0.0,
+            cover_play_scale: 0.0,
+            track_swap_anim: 1.0,
+            dj_mix_visual_prog: 0.0,
+            vol_visual: init_vol,
+            overlay_anim: 0.0,
+            had_overlay: false,
+            karaoke_focus: false,
+            karaoke_anim: 0.0,
+            lyrics_scroll: SmoothScroll::new(),
+            fs_lyrics_scroll: SmoothScroll::new(),
+            center_scroll: SmoothScroll::new(),
+            right_scroll: SmoothScroll::new(),
+            sidebar_scroll: SmoothScroll::new(),
+            folder_scroll: SmoothScroll::new(),
+            modal_scroll: SmoothScroll::new(),
+            lyrics_user_cooldown: 0.0,
+            toast_text: None,
+            toast_ttl_secs: 0.0,
+            toast_anim: 0.0,
+            available_update: None,
+            update_checking: false,
+            update_progress: None,
+            update_status_msg: None,
+        };
+
+        // Covers are fetched lazily on demand by `cover_img()` for only what is actually visible.
+        // Kick off auto-login on our dedicated Tokio runtime (NEVER blocks GPUI!)
+        if let Some(tok) = auto_discover_token() {
+            let c = core.clone();
+            rt.spawn(async move {
+                if let Err(e) = c.login_with_token(tok).await {
+                    c.emit(CoreNotification::AuthRequired(Some(e.to_string())));
+                }
+            });
+        } else {
+            app.auth_busy = false;
+            app.auth_required = true;
+            app.active_field = ActiveField::AuthToken;
+        }
+
+        // Silent background check for GitHub Releases updates 4s after launch
+        {
+            let c_upd = core.clone();
+            rt.spawn(async move {
+                tokio::time::sleep(Duration::from_secs(4)).await;
+                c_upd.check_for_updates(true).await;
+            });
+        }
+
+        // Lightweight background Core Sync Loop (80ms) — strictly for notifications & audio telemetry.
+        // All animations & smooth scrolling run at NATIVE MONITOR VSYNC HZ via `window.request_animation_frame()`!
+        cx.spawn(async move |this, cx| {
+            #[cfg(all(target_os = "linux", target_env = "gnu"))]
+            let mut last_tick = Instant::now();
+            let mut last_calendar_check = Instant::now();
+            let mut last_playing = false;
+            let mut last_track_id: Option<String> = None;
+            let mut last_vol_pct = 0u32;
+            let mut last_queue_len = 0usize;
+            #[cfg(all(target_os = "linux", target_env = "gnu"))]
+            let mut trim_accum = 0.0f32;
+
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(80))
+                    .await;
+
+                let now = Instant::now();
+
+                let mut notifs = Vec::new();
+                while let Ok(n) = notify_rx.try_recv() {
+                    notifs.push(n);
+                }
+
+                let ok = this.update(cx, |this, cx| {
+                    let mut dirty = !notifs.is_empty();
+                    if now.duration_since(last_calendar_check) >= Duration::from_secs(1) {
+                        last_calendar_check = now;
+                        dirty |= this.refresh_holiday_lights();
+                    }
+                    let mut library_notif = false;
+                    for n in notifs {
+                        if matches!(
+                            n,
+                            CoreNotification::LibraryUpdated
+                                | CoreNotification::AuthReady(_)
+                                | CoreNotification::YnisonUpdated(_)
+                        ) {
+                            library_notif = true;
+                        }
+                        this.handle_notification(n, cx);
+                    }
+
+                    // 1. Sync authoritative core state without deep-cloning 700+ library tracks on every tick!
+                    let snap = this.core.state.read();
+                    let cur_id = snap.current_track.as_ref().map(|t| t.id.clone());
+                    let vol_pct = (snap.volume * 100.0).round() as u32;
+                    let qlen = snap.queue.len();
+                    let playing = snap.is_playing;
+
+                    let track_changed = cur_id != last_track_id;
+                    let library_changed = library_notif
+                        || snap.liked_ids.len() != this.ui.liked_ids.len()
+                        || snap.liked_tracks.len() != this.ui.liked_tracks.len()
+                        || snap.playlists.len() != this.ui.playlists.len()
+                        || snap.offline_ids.len() != this.ui.offline_ids.len()
+                        || snap.history_tracks.len() != this.ui.history_tracks.len();
+                    let queue_changed = qlen != last_queue_len
+                        || snap.queue_index != this.ui.queue_index
+                        || track_changed;
+
+                    if library_changed {
+                        this.ui = snap.clone();
+                        last_playing = playing;
+                        last_track_id = cur_id.clone();
+                        last_vol_pct = vol_pct;
+                        last_queue_len = qlen;
+                        dirty = true;
+                    } else if playing != last_playing
+                        || track_changed
+                        || vol_pct != last_vol_pct
+                        || queue_changed
+                        || snap.muted != this.ui.muted
+                        || snap.shuffle != this.ui.shuffle
+                        || snap.smart_shuffle != this.ui.smart_shuffle
+                        || snap.ai_injected_ids.len() != this.ui.ai_injected_ids.len()
+                        || snap.dj_enabled != this.ui.dj_enabled
+                        || snap.dj_style != this.ui.dj_style
+                        || snap.dj_set_mode != this.ui.dj_set_mode
+                        || (snap.dj_transition_secs - this.ui.dj_transition_secs).abs() > 0.1
+                        || snap.dj_beatmatch != this.ui.dj_beatmatch
+                        || snap.dj_mixing != this.ui.dj_mixing
+                        || (snap.dj_mix_progress - this.ui.dj_mix_progress).abs() > 0.015
+                        || snap.dj_active_fx != this.ui.dj_active_fx
+                        || snap.dj_next_track.as_ref().map(|t| t.id.as_str())
+                            != this.ui.dj_next_track.as_ref().map(|t| t.id.as_str())
+                        || snap.dj_neural_status != this.ui.dj_neural_status
+                        || snap.dj_sorting != this.ui.dj_sorting
+                        || snap.dj_analyses.len() != this.ui.dj_analyses.len()
+                        || snap.repeat != this.ui.repeat
+                        || snap.is_buffering != this.ui.is_buffering
+                        || snap.wave_active != this.ui.wave_active
+                        || snap.quality_badge != this.ui.quality_badge
+                        || (snap.position_secs - this.ui.position_secs).abs() > 0.35
+                    {
+                        this.ui.is_playing = snap.is_playing;
+                        this.ui.is_buffering = snap.is_buffering;
+                        this.ui.position_secs = snap.position_secs;
+                        this.ui.duration_secs = snap.duration_secs;
+                        this.ui.volume = snap.volume;
+                        this.ui.muted = snap.muted;
+                        this.ui.shuffle = snap.shuffle;
+                        this.ui.smart_shuffle = snap.smart_shuffle;
+                        this.ui.dj_enabled = snap.dj_enabled;
+                        this.ui.dj_style = snap.dj_style;
+                        this.ui.dj_set_mode = snap.dj_set_mode;
+                        this.ui.dj_transition_secs = snap.dj_transition_secs;
+                        this.ui.dj_beatmatch = snap.dj_beatmatch;
+                        this.ui.dj_mixing = snap.dj_mixing;
+                        this.ui.dj_mix_progress = snap.dj_mix_progress;
+                        if snap.dj_active_fx != this.ui.dj_active_fx {
+                            this.ui.dj_active_fx = snap.dj_active_fx.clone();
+                        }
+                        if snap.dj_next_track.as_ref().map(|t| t.id.as_str())
+                            != this.ui.dj_next_track.as_ref().map(|t| t.id.as_str())
+                        {
+                            this.ui.dj_next_track = snap.dj_next_track.clone();
+                        }
+                        if snap.dj_neural_status != this.ui.dj_neural_status {
+                            this.ui.dj_neural_status = snap.dj_neural_status.clone();
+                        }
+                        this.ui.dj_sorting = snap.dj_sorting;
+                        if snap.dj_analyses.len() != this.ui.dj_analyses.len() {
+                            this.ui.dj_analyses = snap.dj_analyses.clone();
+                        }
+                        if snap.ai_injected_ids.len() != this.ui.ai_injected_ids.len() {
+                            this.ui.ai_injected_ids = snap.ai_injected_ids.clone();
+                        }
+                        this.ui.repeat = snap.repeat;
+                        this.ui.wave_active = snap.wave_active;
+                        this.ui.queue_index = snap.queue_index;
+                        if snap.quality_badge != this.ui.quality_badge {
+                            this.ui.quality_badge = snap.quality_badge.clone();
+                        }
+                        if track_changed {
+                            this.ui.current_track = snap.current_track.clone();
+                        }
+                        if queue_changed {
+                            this.ui.queue = snap.queue.clone();
+                        }
+                        last_playing = playing;
+                        last_track_id = cur_id.clone();
+                        last_vol_pct = vol_pct;
+                        last_queue_len = qlen;
+                        dirty = true;
+                    }
+                    drop(snap);
+
+                    if track_changed {
+                        this.playback_clock = Default::default();
+                        this.track_swap_anim = 0.0;
+                        this.lyrics_user_cooldown = 0.0;
+                        this.lyrics_scroll.reset();
+                        this.fs_lyrics_scroll.reset();
+                    }
+
+                    // Prefetch high-res cover only when NowPlaying or Fullscreen needs it,
+                    // otherwise small 200px cover suffices for bottom bar + ambient tint!
+                    this.flush_pending_covers();
+                    if let Some(ref cur) = this.ui.current_track {
+                        if this.fullscreen || (this.right_open && this.right_tab == RightTab::NowPlaying) {
+                            this.request_cover(cur.cover_url(600));
+                        } else {
+                            this.request_cover(cur.cover_url(200));
+                        }
+                    }
+                    if (this.right_open && this.right_tab == RightTab::Lyrics) || this.fullscreen {
+                        this.ensure_lyrics_for_current();
+                    }
+
+                    if dirty {
+                        cx.notify();
+                    }
+
+                    // Periodically return freed glibc heap arenas back to the Linux kernel
+                    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+                    {
+                        trim_accum += (now - last_tick).as_secs_f32().min(0.25);
+                        last_tick = now;
+                        if trim_accum >= 5.0 {
+                            trim_accum = 0.0;
+                            unsafe extern "C" {
+                                fn malloc_trim(pad: usize) -> i32;
+                            }
+                            unsafe {
+                                malloc_trim(0);
+                            }
+                        }
+                    }
+                });
+                if ok.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        app
+    }
+
+    #[inline]
+    fn s(&self, v: f32) -> f32 {
+        v * self.ui_scale
+    }
+
+    #[inline]
+    fn spx(&self, v: f32) -> Pixels {
+        px(v * self.ui_scale)
+    }
+
+    /// Compute responsive sidebar & right-panel widths so all 3 panes ALWAYS fit inside
+    /// `self.viewport_w` and the center island never gets crushed below 360px.
+    fn effective_pane_widths(&self) -> (f32, f32, f32) {
+        let vw = self.viewport_w.max(640.0);
+        let right_slide = theme::smoothstep(self.right_width_anim);
+        let mut sb = self.s(self.sidebar_width);
+        let mut rp = self.s(self.right_panel_width) * right_slide;
+        let gutters = 24.0 + 8.0 * right_slide;
+        let min_center = 360.0;
+        let budget = (vw - min_center - gutters).max(160.0);
+
+        if sb + rp > budget {
+            let ratio = budget / (sb + rp).max(1.0);
+            sb = (sb * ratio).max(150.0);
+            rp = (rp * ratio).max(if right_slide > 0.01 { 180.0 * right_slide } else { 0.0 });
+            if sb + rp > budget && right_slide > 0.01 {
+                sb = (budget - rp).max(130.0);
+            }
+        }
+        let center = (vw - sb - rp - gutters).max(260.0);
+        (sb, center, rp)
+    }
+
+    fn center_w(&self) -> f32 {
+        self.effective_pane_widths().1
+    }
+
+    fn set_ui_scale(&mut self, next: f32, cx: &mut Context<Self>) {
+        let clamped = (next.clamp(0.75, 1.50) * 20.0).round() / 20.0;
+        if (clamped - self.ui_scale).abs() > 0.001 {
+            self.ui_scale = clamped;
+            self.ui.settings.ui_scale = clamped;
+            self.core
+                .set_ui_layout(self.ui_scale, self.sidebar_width, self.right_panel_width);
+            self.show_toast(format!("Масштаб: {}%", (clamped * 100.0).round() as u32));
+            cx.notify();
+        }
+    }
+
+    fn flush_pending_covers(&mut self) {
+        let batch: Vec<String> = {
+            let mut q = self.pending_covers.borrow_mut();
+            if q.is_empty() {
+                return;
+            }
+            let take = q.len().min(32);
+            q.drain(..take).collect()
+        };
+        for u in batch {
+            self.request_cover(Some(u));
+        }
+    }
+
+
+    fn show_toast(&mut self, msg: impl Into<String>) {
+        self.toast_text = Some(msg.into());
+        self.toast_ttl_secs = 2.8;
+    }
+
+    /// Computes active line index and smoothly damp-scrolls the visible Karaoke ScrollHandle
+    /// so the currently sung line glides cleanly into the 36% optical focal zone.
+    fn step_karaoke_autoscroll(&mut self, dt: f32) -> bool {
+        let Some(ref lyr) = self.lyrics else {
+            return false;
+        };
+        if !lyr.synced || lyr.lines.is_empty() {
+            return false;
+        }
+        let fs_visible = self.fullscreen || self.fs_anim > 0.1;
+        let rp_visible = !fs_visible && self.right_open && self.right_tab == RightTab::Lyrics;
+        if !fs_visible && !rp_visible {
+            return false;
+        }
+
+        let focus = crate::karaoke::Focus::at(lyr, self.live_pos_secs);
+
+        // Child 0 in lyrics scroll container is the top spacer/intro block, so line `i` is child `i + 1`!
+        let target_child = focus.index.map(|i| i + 1).unwrap_or(0);
+        let handle = if fs_visible {
+            &self.fs_lyrics_scroll
+        } else {
+            &self.lyrics_scroll
+        };
+
+        let Some(item_bounds) = handle.bounds_for_item(target_child) else {
+            return false;
+        };
+        let vp = handle.bounds();
+        let vp_h = f32::from(vp.size.height);
+        if vp_h < 20.0 {
+            return false;
+        }
+        let max_y = f32::from(handle.max_offset().y).max(0.0);
+        if max_y <= 0.5 {
+            return false;
+        }
+
+        let vp_top = f32::from(vp.top());
+        let midpoint = |b: gpui::Bounds<Pixels>| f32::from(b.top()) + f32::from(b.size.height) * 0.5;
+        let current = midpoint(item_bounds);
+        let previous = handle.bounds_for_item(target_child.saturating_sub(1))
+            .map_or(current, midpoint);
+        let item_center = previous + (current - previous) * focus.blend;
+        let focus_ratio = if fs_visible { 0.38 } else { 0.35 };
+        let target_y = ((vp_top + vp_h * focus_ratio) - item_center).clamp(-max_y, 0.0);
+        let cur_y = f32::from(handle.offset().y);
+        if (target_y - cur_y).abs() > 0.15 {
+            // Focus already eases the handoff. Limit only the catch-up after a seek or scroll.
+            let delta = target_y - cur_y;
+            let limit = (800.0 + 6.0 * delta.abs()) * dt;
+            let next_y = cur_y + delta.clamp(-limit, limit);
+            handle.set_offset(point(px(0.), px(next_y)));
+            true
+        } else {
+            false
+        }
+    }
+
+    fn request_cover(&mut self, url: Option<String>) {
+        let Some(u) = url else { return };
+        if self.cover_paths.contains_key(&u) {
+            return;
+        }
+        // The core handles cache hits too. Keep filesystem access off the render thread.
+        let c = self.core.clone();
+        self.rt.spawn(async move {
+            c.request_cover(u);
+        });
+    }
+
+    fn prefetch_tracks(&mut self, tracks: &[Track], max: usize) {
+        for t in tracks.iter().take(max) {
+            self.request_cover(t.cover_url(100));
+        }
+    }
+
+    fn current_ambient(&self) -> Option<Hsla> {
+        let cur = self.ui.current_track.as_ref()?;
+        if let Some(u600) = cur.cover_url(600) {
+            if let Some(&c) = self.cover_ambients.get(&u600) {
+                return Some(c);
+            }
+        }
+        let u200 = cur.cover_url(200)?;
+        self.cover_ambients.get(&u200).copied()
+    }
+
+    fn ensure_lyrics_for_current(&mut self) {
+        let cur_id = self.ui.current_track.as_ref().map(|t| t.id.clone());
+        if cur_id.is_none() || cur_id == self.lyrics_track_id {
+            return;
+        }
+        if let Some(tid) = cur_id {
+            self.lyrics_track_id = Some(tid.clone());
+            self.lyrics = None;
+            self.lyrics_error = None;
+            let c = self.core.clone();
+            self.rt.spawn(async move { c.load_lyrics(tid).await });
+        }
+    }
+
+
+    // ─────────────────────────── Artwork Helper ───────────────────────────
+
+    fn cover_img(&self, url: Option<String>, size_px: f32, radius_px: f32) -> gpui::Div {
+        let sz = self.s(size_px);
+        let rad = self.s(radius_px);
+        let box_div = div()
+            .size(px(sz))
+            .flex_shrink_0()
+            .rounded(px(rad))
+            .overflow_hidden()
+            .bg(theme::bg_card_hover())
+            .flex()
+            .items_center()
+            .justify_center();
+
+        if let Some(ref u) = url {
+            if let Some(path) = self.cover_paths.get(u) {
+                return box_div.child(img(path.clone()).size(px(sz)).object_fit(ObjectFit::Cover));
+            }
+            // Auto-fetch any rendered cover that isn't cached yet (fixes missing covers >30!)
+            if self.requested_covers.borrow_mut().insert(u.clone()) {
+                self.pending_covers.borrow_mut().push(u.clone());
+            }
+        }
+        box_div.child(icon(
+            Icon::Note,
+            (sz * 0.36).max(14.0),
+            theme::text_muted(),
+        ))
+    }
+
+    fn liked_gradient_cover(&self, size_px: f32, radius_px: f32) -> gpui::Div {
+        let sz = self.s(size_px);
+        let rad = self.s(radius_px);
+        div()
+            .size(px(sz))
+            .flex_shrink_0()
+            .rounded(px(rad))
+            .bg(linear_gradient(
+                135.0,
+                linear_color_stop(theme::liked_purple(), 0.0),
+                linear_color_stop(theme::liked_pink(), 1.0),
+            ))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(icon(Icon::HeartFilled, sz * 0.44, theme::white()))
+    }
+
+    fn render_input_box(
+        &self,
+        id: &'static str,
+        field: ActiveField,
+        value: &str,
+        placeholder: &'static str,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let focused = self.active_field == field;
+        let is_empty = value.is_empty();
+        let display: SharedString = if is_empty {
+            placeholder.into()
+        } else if focused {
+            format!("{value}|").into()
+        } else {
+            value.to_string().into()
+        };
+
+        div()
+            .id(id)
+            .flex()
+            .items_center()
+            .gap_2()
+            .px_3()
+            .h(self.spx(36.))
+            .rounded_full()
+            .bg(theme::bg_input())
+            .border_1()
+            .border_color(if focused {
+                theme::white()
+            } else {
+                rgba(0xffffff10).into()
+            })
+            .cursor_text()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, window, cx| {
+                    this.focus_handle.focus(window, cx);
+                    this.active_field = field;
+                    cx.notify();
+                }),
+            )
+            .child(icon(Icon::Search, 15.0, theme::text_secondary()))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_sm()
+                    .text_color(if is_empty {
+                        theme::text_muted()
+                    } else {
+                        theme::text_primary()
+                    })
+                    .child(display),
+            )
+            .when(!is_empty, |d| {
+                d.child(
+                    div()
+                        .id(SharedString::from(format!("{id}_clear")))
+                        .p_1()
+                        .rounded_full()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme::bg_row_hover()))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.active_field = field;
+                            this.active_text_mut().clear();
+                            cx.notify();
+                        }))
+                        .child(icon(Icon::Close, 13.0, theme::text_secondary())),
+                )
+            })
+    }
+
+
+    // ─────────────────────────── Settings View ───────────────────────────
+
+    fn refresh_holiday_lights(&mut self) -> bool {
+        let today = chrono::Local::now().date_naive();
+        let visible = self.ui.settings.show_holiday_lights(today);
+        if let Some(year) = self.fireworks.check(today, visible, self.ui.settings.last_fireworks_year) {
+            self.ui.settings.last_fireworks_year = Some(year);
+            self.core.mutate_settings(|settings| settings.last_fireworks_year = Some(year));
+        }
+        if self.lights_visible == visible {
+            return self.fireworks.elapsed().is_some();
+        }
+        self.lights_visible = visible;
+        self.garland = Default::default();
+        true
+    }
+
+    fn top_inset(&self) -> f32 {
+        if self.lights_visible {
+            crate::garland::HEIGHT
+        } else if cfg!(windows) {
+            32.0
+        } else {
+            0.0
+        }
+    }
+
+    fn lights_width(&self) -> f32 {
+        #[cfg(windows)]
+        let controls = crate::desktop::CONTROLS_WIDTH;
+        #[cfg(not(windows))]
+        let controls = 0.0;
+        (self.viewport_w - controls).max(0.0)
+    }
+
+    fn with_titlebar(&self, root: gpui::Div, _window: &Window, cx: &mut Context<Self>) -> gpui::Div {
+        #[cfg(windows)]
+        let root = root.child(crate::desktop::titlebar(_window.is_maximized(), self.top_inset()));
+
+        root.when(self.lights_visible, |d| {
+            d.child(self.garland.render(self.lights_width(), |app| &mut app.garland, cx))
+        })
+    }
+
+    fn scan_cache_usage(&mut self, cx: &mut Context<Self>) {
+        let cache = self.core.cache().clone();
+        let scan = cx.background_executor().spawn(async move { cache.cache_usage_bytes() });
+        self.cache_scan = Some(cx.spawn(async move |this, cx| {
+            let usage = scan.await;
+            let _ = this.update(cx, |this, cx| {
+                this.cache_usage = Some(usage);
+                cx.notify();
+            });
+        }));
+    }
+
+
+    // ─────────────────────────── Auth & Overlays ───────────────────────────
+
+    fn render_auth(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .size_full()
+            .bg(theme::bg_outer())
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .w(px(440.))
+                    .p_8()
+                    .rounded(px(14.))
+                    .bg(theme::bg_island())
+                    .flex()
+                    .flex_col()
+                    .gap_4()
+                    .child(
+                        div()
+                            .text_2xl()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(theme::white())
+                            .child("Яндекс Музыка"),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(theme::text_secondary())
+                            .child("Войди через Яндекс OAuth или вставь токен y0_..."),
+                    )
+                    .child(
+                        div()
+                            .id("auth_open_br")
+                            .h(px(42.))
+                            .rounded_full()
+                            .bg(theme::accent_gold())
+                            .hover(|s| s.bg(theme::accent_gold_hover()))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_sm()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(theme::text_dark())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let _ = open::that(oauth_authorize_url());
+                                this.show_toast("Открыл Яндекс OAuth в браузере");
+                                cx.notify();
+                            }))
+                            .child("Войти через Яндекс в браузере"),
+                    )
+                    .child(self.render_input_box(
+                        "auth_tok_in",
+                        ActiveField::AuthToken,
+                        &self.token_input,
+                        "Вставь URL после входа или токен (Ctrl+V, Enter)...",
+                        cx,
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .child(self.action_chip(
+                                "auth_submit",
+                                if self.auth_busy { "Вход..." } else { "Войти" },
+                                cx.listener(|this, _, _, cx| this.submit_token(cx)),
+                            ))
+                            .child(self.action_chip(
+                                "auth_auto",
+                                "Автоимпорт с ПК",
+                                cx.listener(|this, _, _, cx| {
+                                    if let Some(tok) = auto_discover_token() {
+                                        this.token_input = tok;
+                                        this.submit_token(cx);
+                                    } else {
+                                        this.auth_error = Some("Токен на ПК не найден".into());
+                                        cx.notify();
+                                    }
+                                }),
+                            )),
+                    )
+                    .when_some(self.auth_error.clone(), |d, e| {
+                        d.child(div().text_xs().text_color(theme::danger_red()).child(e))
+                    }),
+            )
+    }
+
+
+    fn center_header_tint(&self) -> Hsla {
+        match &self.page {
+            Page::Home => self
+                .current_ambient()
+                .unwrap_or_else(|| rgb(0x2a2314).into()),
+            Page::Collection(CollectionTab::Likes) => rgb(0x3a2678).into(),
+            Page::Album(_) => self
+                .album_detail
+                .as_ref()
+                .and_then(|a| a.cover_url(400))
+                .and_then(|u| self.cover_ambients.get(&u).copied())
+                .unwrap_or_else(|| rgb(0x27272e).into()),
+            Page::Playlist { .. } => self
+                .playlist_detail
+                .as_ref()
+                .and_then(|p| p.cover_url(400))
+                .and_then(|u| self.cover_ambients.get(&u).copied())
+                .unwrap_or_else(|| rgb(0x243342).into()),
+            Page::Artist(_) => self
+                .artist_detail
+                .as_ref()
+                .and_then(|a| a.artist.cover_url(400))
+                .and_then(|u| self.cover_ambients.get(&u).copied())
+                .unwrap_or_else(|| rgb(0x2a2520).into()),
+            Page::Eq => rgb(0x2a2414).into(),
+            _ => rgb(0x1b1b20).into(),
+        }
+    }
+    /// Advance all smooth scrolls & UI animations locked 1:1 to the monitor's native VSync refresh rate
+    /// (60 / 120 / 144 / 165 / 240 / 360 Hz — zero artificial FPS cap, 0% CPU when idle!).
+    fn step_vsync_frame(&mut self, window: &mut Window) {
+        let now = Instant::now();
+        // The first redraw after idle starts the transition at its actual starting point.
+        let dt = if self.frame_pending {
+            (now - self.last_frame_at).as_secs_f32().min(0.05)
+        } else {
+            0.0
+        };
+        self.last_frame_at = now;
+
+        let mut animating = self.ui.is_playing || self.ui.is_buffering || self.ui.dj_mixing;
+
+        // 1. Live lock-free audio clock for monitor-Hz seekbar & Karaoke sweep
+        let live_pos = if self.ui.is_playing && !self.ui.is_buffering {
+            let p = self.core.live_position_secs();
+            if p > 0.0 || self.ui.position_secs < 0.5 {
+                p
+            } else {
+                self.ui.position_secs
+            }
+        } else {
+            self.ui.position_secs
+        };
+        self.live_pos_secs = self.playback_clock.sample(
+            live_pos, dt, self.ui.is_playing && !self.ui.is_buffering,
+        );
+
+        if animating {
+            self.anim_clock = (self.anim_clock + dt) % 628.3185;
+        }
+
+        // 2. Smooth inertial VSync scrolling across ALL 7 scrollable panels & popovers
+        let scrolled = self.center_scroll.tick(dt)
+            | self.sidebar_scroll.tick(dt)
+            | self.right_scroll.tick(dt)
+            | self.lyrics_scroll.tick(dt)
+            | self.fs_lyrics_scroll.tick(dt)
+            | self.folder_scroll.tick(dt)
+            | self.modal_scroll.tick(dt);
+        if scrolled {
+            animating = true;
+        }
+
+        // 3. Page & tab smooth opacity transitions
+        animating |= theme::advance(&mut self.page_anim, true, dt, 0.20);
+        animating |= theme::advance(&mut self.right_tab_anim, true, dt, 0.17);
+
+        // 4. Overlay / popover / context menu / modal fade-in
+        let has_overlay = self.context_menu.is_some()
+            || self.lib_context_menu.is_some()
+            || self.folder_context_menu.is_some()
+            || self.folder_popover.is_some()
+            || self.playlist_picker_track.is_some()
+            || self.input_modal.is_some();
+        if has_overlay && !self.had_overlay {
+            self.overlay_anim = 0.0;
+        }
+        self.had_overlay = has_overlay;
+        if has_overlay {
+            animating |= theme::advance(&mut self.overlay_anim, true, dt, 0.15);
+        }
+
+        // 5. Smooth damped volume slider
+        let target_vol = if self.ui.muted { 0.0 } else { self.ui.volume };
+        if (self.vol_visual - target_vol).abs() > 0.002 {
+            self.vol_visual = theme::damp(self.vol_visual, target_vol, 18.0, dt);
+            if (self.vol_visual - target_vol).abs() <= 0.002 {
+                self.vol_visual = target_vol;
+            }
+            animating = true;
+        }
+
+        // 6. Track swap fade & DJ mix progress interpolation
+        animating |= theme::advance(&mut self.track_swap_anim, true, dt, 0.25);
+        if self.ui.dj_mixing {
+            let target_p = self.ui.dj_mix_progress.clamp(0.0, 1.0);
+            if self.dj_mix_visual_prog > target_p + 0.20 {
+                self.dj_mix_visual_prog = target_p;
+            } else {
+                self.dj_mix_visual_prog =
+                    theme::damp(self.dj_mix_visual_prog, target_p, 8.5, dt).clamp(0.0, 1.0);
+            }
+            animating = true;
+        } else if self.dj_mix_visual_prog > 0.001 {
+            self.dj_mix_visual_prog = 0.0;
+        }
+
+        // 7. Right panel slide, Fullscreen zoom, Karaoke focus, Cover scale
+        animating |= theme::advance(&mut self.right_width_anim, self.right_open, dt, 0.24);
+        animating |= theme::advance(&mut self.fs_anim, self.fullscreen, dt, 0.29);
+        animating |= theme::advance(&mut self.karaoke_anim, self.karaoke_focus, dt, 0.28);
+        animating |= theme::advance(&mut self.cover_play_scale, self.ui.is_playing, dt, 0.36);
+
+        // 8. Ambient gradient morphing
+        let target_tint = self.center_header_tint();
+        if theme::color_dist(self.cur_header_tint, target_tint) > 0.003 {
+            let k = 1.0 - (-5.0 * dt).exp();
+            self.cur_header_tint = theme::lerp_hsla(self.cur_header_tint, target_tint, k);
+            animating = true;
+        }
+        let target_fs_amb = self
+            .current_ambient()
+            .unwrap_or_else(|| rgb(0x2d2418).into());
+        if theme::color_dist(self.cur_fs_ambient, target_fs_amb) > 0.003 {
+            let k = 1.0 - (-4.0 * dt).exp();
+            self.cur_fs_ambient = theme::lerp_hsla(self.cur_fs_ambient, target_fs_amb, k);
+            animating = true;
+        }
+
+        if self.lights_visible {
+            let rms = (self.ui.current_track.is_some() && self.ui.is_playing && !self.ui.is_buffering)
+                .then(|| self.core.signal_level());
+            let beat_phase = self.ui.current_track.as_ref()
+                .and_then(|track| self.ui.dj_analyses.get(&track.id))
+                .filter(|a| a.bpm > 0.0)
+                .map(|a| (self.live_pos_secs - a.beat_offset_secs) * f64::from(a.bpm) / 60.0);
+            animating |= self.garland.step(
+                self.lights_width(), dt, self.current_ambient(), rms, beat_phase,
+            );
+        }
+
+        // 9. Toast fade-in / fade-out
+        if self.toast_text.is_some() {
+            if self.toast_ttl_secs > 0.0 {
+                self.toast_ttl_secs = (self.toast_ttl_secs - dt).max(0.0);
+                theme::advance(&mut self.toast_anim, true, dt, 0.18);
+                animating = true;
+            } else if theme::advance(&mut self.toast_anim, false, dt, 0.22) {
+                animating = true;
+            } else {
+                self.toast_text = None;
+            }
+        }
+
+        // 10. Karaoke auto-scroll
+        if self.lyrics_user_cooldown > 0.0 {
+            self.lyrics_user_cooldown = (self.lyrics_user_cooldown - dt).max(0.0);
+            animating = true;
+        } else if self.step_karaoke_autoscroll(dt) {
+            animating = true;
+        }
+
+        // Request next compositor VSync frame ONLY while something is actively moving!
+        animating |= self.fireworks.elapsed().is_some();
+        self.frame_pending = animating && window.is_visible();
+        if self.frame_pending {
+            window.request_animation_frame();
+        }
+    }
+}
+
+
+impl Render for YmApp {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Track live viewport size for responsive breakpoints & apply global UI scale
+        let vp = window.viewport_size();
+        self.viewport_w = f32::from(vp.width).max(320.0);
+        self.viewport_h = f32::from(vp.height).max(320.0);
+        self.step_vsync_frame(window);
+        window.set_rem_size(px(16.0 * self.ui_scale));
+
+        let dragging_edge = self.dragging_resize.map(|d| d.edge);
+
+        let root_div = div()
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(Self::handle_key_down))
+            // Mouse Back / Forward side buttons (browser & Spotify style!)
+            .on_mouse_down(
+                MouseButton::Navigate(NavigationDirection::Back),
+                cx.listener(|this, _, _, cx| this.go_back(cx)),
+            )
+            .on_mouse_down(
+                MouseButton::Navigate(NavigationDirection::Forward),
+                cx.listener(|this, _, _, cx| this.go_forward(cx)),
+            )
+            // Global mouse move & mouse up for smooth panel resizing
+            .on_mouse_move(cx.listener(|this, ev: &gpui::MouseMoveEvent, _, cx| {
+                if let Some(drag) = this.dragging_resize {
+                    if ev.pressed_button == Some(MouseButton::Left) {
+                        let dx = (f32::from(ev.position.x) - drag.start_x) / this.ui_scale;
+                        match drag.edge {
+                            ResizeEdge::Left => {
+                                this.sidebar_width = (drag.start_width + dx).clamp(190.0, 440.0);
+                            }
+                            ResizeEdge::Right => {
+                                this.right_panel_width =
+                                    (drag.start_width - dx).clamp(240.0, 540.0);
+                            }
+                        }
+                        cx.notify();
+                    } else {
+                        this.dragging_resize = None;
+                        this.core.set_ui_layout(
+                            this.ui_scale,
+                            this.sidebar_width,
+                            this.right_panel_width,
+                        );
+                        cx.notify();
+                    }
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if this.dragging_resize.take().is_some() {
+                        this.core.set_ui_layout(
+                            this.ui_scale,
+                            this.sidebar_width,
+                            this.right_panel_width,
+                        );
+                        cx.notify();
+                    }
+                }),
+            )
+            .size_full()
+            .font_family(if cfg!(target_os = "windows") {
+                "Segoe UI"
+            } else if cfg!(target_os = "macos") {
+                ".AppleSystemUIFont"
+            } else {
+                "Adwaita Sans"
+            })
+            .text_color(theme::text_primary())
+            .bg(theme::bg_outer())
+            .pt(px(self.top_inset()))
+            .relative();
+
+        if self.auth_required {
+            let auth = root_div
+                .child(self.render_auth(cx))
+                .when_some(self.fireworks.elapsed(), |d, t| d.child(crate::fireworks::render(t)));
+            return self.with_titlebar(auth, window, cx);
+        }
+
+        if self.page == Page::Settings {
+            if self.cache_scan.is_none() {
+                self.scan_cache_usage(cx);
+            }
+        } else {
+            self.cache_scan = None;
+        }
+        let fully_fullscreen = self.fullscreen && self.fs_anim >= 1.0;
+
+        let toast_ease = theme::smoothstep(self.toast_anim);
+        let toast_bottom = 90.0 - (1.0 - toast_ease) * 16.0;
+
+        let mut out = root_div.flex().flex_col();
+        if !fully_fullscreen {
+            let center_body: gpui::AnyElement = match self.page.clone() {
+                Page::Home => self.render_home(cx).into_any_element(),
+                Page::Wave => self.render_wave(cx).into_any_element(),
+                Page::Search => self.render_search(cx).into_any_element(),
+                Page::Collection(t) => self.render_collection(t, cx).into_any_element(),
+                Page::Artist(_) => self.render_artist_detail(cx).into_any_element(),
+                Page::Album(_) => self.render_album_detail(cx).into_any_element(),
+                Page::Playlist { .. } => self.render_playlist_detail(cx).into_any_element(),
+                Page::Eq => self.render_eq_studio(cx).into_any_element(),
+                Page::Settings => self.render_settings(cx).into_any_element(),
+            };
+
+            // Smooth ambient tint morph + pure GPU opacity page fade (zero pixel jumping!)
+            let tint = self.cur_header_tint;
+            let page_ease = 0.5 + 0.5 * theme::smoothstep(self.page_anim);
+
+            let center_island = div()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .rounded(px(10.))
+                .overflow_hidden()
+                .bg(linear_gradient(
+                    180.0,
+                    linear_color_stop(tint, 0.0),
+                    linear_color_stop(theme::bg_island(), 0.36),
+                ))
+                .flex()
+                .flex_col()
+                .child(self.render_center_topbar(cx))
+                .child(
+                    div()
+                        .id("center_main_scroll")
+                        .track_scroll(&self.center_scroll)
+                        .on_scroll(cx.listener(|this, ev: &gpui::ScrollEvent, _, cx| {
+                            if this.center_scroll.on_wheel(ev) {
+                                cx.stop_propagation();
+                                cx.notify();
+                            }
+                        }))
+                        .flex_1()
+                        .overflow_y_scroll()
+                        .child(div().opacity(page_ease).child(center_body)),
+                );
+
+            let left_handle = div()
+                .id("resize_left_handle")
+                .w(px(8.))
+                .h_full()
+                .flex_shrink_0()
+                .cursor_col_resize()
+                .flex()
+                .items_center()
+                .justify_center()
+                .group("rsz_l")
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, ev: &gpui::MouseDownEvent, _, cx| {
+                        this.dragging_resize = Some(ResizeDrag {
+                            edge: ResizeEdge::Left,
+                            start_x: f32::from(ev.position.x),
+                            start_width: this.sidebar_width,
+                        });
+                        cx.notify();
+                    }),
+                )
+                .child(
+                    div()
+                        .w(px(2.))
+                        .h(if dragging_edge == Some(ResizeEdge::Left) {
+                            px(120.)
+                        } else {
+                            px(48.)
+                        })
+                        .rounded_full()
+                        .bg(if dragging_edge == Some(ResizeEdge::Left) {
+                            theme::accent_gold()
+                        } else {
+                            rgba(0xffffff00).into()
+                        })
+                        .group_hover("rsz_l", |s| s.bg(rgba(0xffffff44)).h(px(96.))),
+                );
+
+            let mut workspace = div()
+                .flex_1()
+                .w_full()
+                .overflow_hidden()
+                .flex()
+                .px_2()
+                .pt_2()
+                .child(self.render_sidebar(cx))
+                .child(left_handle)
+                .child(center_island);
+
+            if self.right_open || self.right_width_anim > 0.01 {
+                let right_handle = div()
+                    .id("resize_right_handle")
+                    .w(px(8. * theme::smoothstep(self.right_width_anim)))
+                    .h_full()
+                    .flex_shrink_0()
+                    .cursor_col_resize()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .group("rsz_r")
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, ev: &gpui::MouseDownEvent, _, cx| {
+                            this.dragging_resize = Some(ResizeDrag {
+                                edge: ResizeEdge::Right,
+                                start_x: f32::from(ev.position.x),
+                                start_width: this.right_panel_width,
+                            });
+                            cx.notify();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .w(px(2.))
+                            .h(if dragging_edge == Some(ResizeEdge::Right) {
+                                px(120.)
+                            } else {
+                                px(48.)
+                            })
+                            .rounded_full()
+                            .bg(if dragging_edge == Some(ResizeEdge::Right) {
+                                theme::accent_gold()
+                            } else {
+                                rgba(0xffffff00).into()
+                            })
+                            .group_hover("rsz_r", |s| s.bg(rgba(0xffffff44)).h(px(96.))),
+                    );
+
+                workspace = workspace
+                    .child(right_handle)
+                    .child(self.render_right_island(cx));
+            }
+
+            out = out
+                .child(workspace)
+                .child(self.render_player_bar("main", false, cx));
+        }
+
+        let overlay_fade = 0.20 + 0.80 * theme::smoothstep(self.overlay_anim);
+        let elem = out
+            .when(self.fullscreen || self.fs_anim > 0.01, |d| {
+                d.child(self.render_fullscreen(cx))
+            })
+            .when_some(self.fireworks.elapsed(), |d, t| d.child(crate::fireworks::render(t)))
+            .when_some(self.toast_text.clone(), |d, msg| {
+                d.child(
+                    div()
+                        .absolute()
+                        .bottom(px(toast_bottom))
+                        .right(px(24.))
+                        .opacity(toast_ease)
+                        .px_4()
+                        .py_2p5()
+                        .rounded(px(8.))
+                        .bg(theme::accent_gold())
+                        .text_sm()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(theme::text_dark())
+                        .shadow(soft_card_shadow())
+                        .child(msg),
+                )
+            })
+            .when_some(self.folder_popover.clone(), |d, pop| {
+                d.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .opacity(overlay_fade)
+                        .child(self.render_folder_popover(&pop, cx)),
+                )
+            })
+            .when_some(self.folder_context_menu.clone(), |d, menu| {
+                d.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .opacity(overlay_fade)
+                        .child(self.render_folder_context_menu(&menu, cx)),
+                )
+            })
+            .when_some(self.lib_context_menu.clone(), |d, menu| {
+                d.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .opacity(overlay_fade)
+                        .child(self.render_lib_context_menu(&menu, cx)),
+                )
+            })
+            .when_some(self.context_menu.clone(), |d, menu| {
+                d.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .opacity(overlay_fade)
+                        .child(self.render_context_menu(&menu, cx)),
+                )
+            })
+            .when_some(self.playlist_picker_track.clone(), |d, tr| {
+                d.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .opacity(overlay_fade)
+                        .child(self.render_playlist_picker(&tr, cx)),
+                )
+            })
+            .when_some(self.input_modal.clone(), |d, modal| {
+                d.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .opacity(overlay_fade)
+                        .child(self.render_input_modal(&modal, cx)),
+                )
+            });
+
+        // Kick off fetching for any newly rendered uncached covers immediately!
+        self.flush_pending_covers();
+        self.with_titlebar(elem, window, cx)
+    }
+}
+

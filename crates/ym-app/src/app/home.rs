@@ -1,0 +1,756 @@
+use super::types::*;
+use super::YmApp;
+use crate::icons::{icon, Icon};
+use crate::theme::{self, format_mmss};
+use crate::widgets::{
+    eq_bars, soft_card_shadow,
+};
+use gpui::{
+    div, linear_color_stop, linear_gradient, prelude::*, px, rgb, rgba,
+    Context, FontWeight, MouseButton, SharedString,
+};
+use ym_api::Track;
+
+impl YmApp {
+    // ─────────────────────────── Home View (Spotify + YT Music) ───────────────────────────
+
+    pub(super) fn render_home(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let wave_playing = self.ui.wave_active && self.ui.is_playing;
+
+        // 1. YT Music-style mood chips row + unmistakable 1-click "▶ Моя волна" button!
+        let moods: &[(&str, &[&str])] = &[
+            ("Заряд энергии", &["user:onyourwave", "moodEnergy:active"]),
+            ("Спокойное", &["user:onyourwave", "moodEnergy:calm"]),
+            ("Весёлое", &["user:onyourwave", "moodEnergy:fun"]),
+            ("Грустное", &["user:onyourwave", "moodEnergy:sad"]),
+            ("Незнакомое", &["user:onyourwave", "diversity:discover"]),
+            ("Любимое", &["user:onyourwave", "diversity:favorite"]),
+            ("Без слов", &["user:onyourwave", "language:without-words"]),
+        ];
+
+        let mut mood_bar = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .child(
+                div()
+                    .id("home_wave_go")
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_4()
+                    .h(px(36.))
+                    .rounded_full()
+                    .bg(theme::accent_gold())
+                    .hover(|s| s.bg(theme::accent_gold_hover()))
+                    .active(|s| s.opacity(0.78))
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| this.start_default_wave(cx)))
+                    .child(if wave_playing {
+                        div()
+                            .flex()
+                            .items_center()
+                            .child(eq_bars(self.anim_clock, true, theme::text_dark(), 14.0))
+                    } else {
+                        div().child(icon(Icon::Play, 15.0, theme::text_dark()))
+                    })
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(theme::text_dark())
+                            .child(if wave_playing {
+                                "Моя волна • Пауза"
+                            } else {
+                                "Моя волна"
+                            }),
+                    ),
+            );
+
+        for (i, (label, seeds)) in moods.iter().enumerate() {
+            let svec: Vec<String> = seeds.iter().map(|s| s.to_string()).collect();
+            let title = (*label).to_string();
+            mood_bar = mood_bar.child(
+                div()
+                    .id(SharedString::from(format!("mood_chip_{i}")))
+                    .px_3p5()
+                    .h(px(34.))
+                    .rounded(px(8.))
+                    .bg(theme::bg_chip())
+                    .hover(|s| s.bg(theme::bg_chip_hover()))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme::text_primary())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.start_wave(svec.clone(), title.clone(), cx);
+                    }))
+                    .child(*label),
+            );
+        }
+
+        mood_bar = mood_bar.child(
+            div()
+                .id("mood_tune_btn")
+                .px_3()
+                .h(px(34.))
+                .rounded(px(8.))
+                .bg(theme::bg_chip())
+                .hover(|s| s.bg(theme::bg_chip_hover()))
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .text_xs()
+                .text_color(theme::text_secondary())
+                .on_click(cx.listener(|this, _, _, cx| this.navigate(Page::Wave, cx)))
+                .child(icon(Icon::Sliders, 13.0, theme::text_secondary()))
+                .child("Настроить"),
+        );
+
+        // 2. Responsive Spotify Quick-Access Grid (3 cols when wide, 2 cols when narrow!)
+        let cols_per_row = if self.center_w() < 560.0 { 2 } else { 3 };
+        let mut quick_tiles: Vec<gpui::AnyElement> = Vec::with_capacity(6);
+
+        // Tile 0: Моя волна
+        quick_tiles.push(
+            div()
+                .id("qtile_wave")
+                .group("qt_wave")
+                .flex_1()
+                .min_w_0()
+                .h(self.spx(58.))
+                .rounded(px(6.))
+                .overflow_hidden()
+                .bg(rgba(0xffffff12))
+                .hover(|s| s.bg(rgba(0xffffff22)))
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .gap_3()
+                .pr_3()
+                .on_click(cx.listener(|this, _, _, cx| this.start_default_wave(cx)))
+                .child(
+                    div()
+                        .size(self.spx(58.))
+                        .flex_shrink_0()
+                        .bg(linear_gradient(
+                            135.0,
+                            linear_color_stop(rgb(0xffcc00), 0.0),
+                            linear_color_stop(rgb(0xff6b00), 1.0),
+                        ))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(icon(Icon::Wave, self.s(24.0), theme::text_dark())),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_sm()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(theme::white())
+                        .child("Моя волна"),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .size(self.spx(34.))
+                        .rounded_full()
+                        .bg(theme::accent_gold())
+                        .shadow(soft_card_shadow())
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(icon(
+                            if wave_playing {
+                                Icon::Pause
+                            } else {
+                                Icon::Play
+                            },
+                            self.s(14.0),
+                            theme::text_dark(),
+                        )),
+                )
+                .into_any_element(),
+        );
+
+        // Tile 1: Мне нравится
+        quick_tiles.push(
+            div()
+                .id("qtile_likes")
+                .group("qt_likes")
+                .flex_1()
+                .min_w_0()
+                .h(self.spx(58.))
+                .rounded(px(6.))
+                .overflow_hidden()
+                .bg(rgba(0xffffff12))
+                .hover(|s| s.bg(rgba(0xffffff22)))
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .gap_3()
+                .pr_3()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.navigate(Page::Collection(CollectionTab::Likes), cx);
+                }))
+                .child(self.liked_gradient_cover(58.0, 0.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_sm()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(theme::white())
+                        .child("Мне нравится"),
+                )
+                .child(
+                    div()
+                        .id("qtile_likes_play")
+                        .flex_shrink_0()
+                        .size(self.spx(34.))
+                        .rounded_full()
+                        .bg(theme::accent_gold())
+                        .opacity(0.0)
+                        .group_hover("qt_likes", |s| s.opacity(1.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.play_source(TrackSource::LikedAll, 0, false, cx);
+                        }))
+                        .child(icon(Icon::Play, self.s(14.0), theme::text_dark())),
+                )
+                .into_any_element(),
+        );
+
+        // Tiles 2..6: Top 4 user playlists
+        for (idx, pl) in self.ui.playlists.iter().take(4).enumerate() {
+            let owner = pl.owner_uid();
+            let kind = pl.kind;
+            let grp = SharedString::from(format!("qt_pl_{idx}"));
+            quick_tiles.push(
+                div()
+                    .id(SharedString::from(format!("qtile_pl_{idx}")))
+                    .group(grp)
+                    .flex_1()
+                    .min_w_0()
+                    .h(self.spx(58.))
+                    .rounded(px(6.))
+                    .overflow_hidden()
+                    .bg(rgba(0xffffff12))
+                    .hover(|s| s.bg(rgba(0xffffff22)))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .pr_3()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.navigate(
+                            Page::Playlist {
+                                owner_uid: owner,
+                                kind,
+                            },
+                            cx,
+                        );
+                    }))
+                    .child(self.cover_img(pl.cover_url(100), 58.0, 0.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_sm()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(theme::white())
+                            .child(pl.title.clone()),
+                    )
+                    .into_any_element(),
+            );
+        }
+
+        let mut quick_grid = div().flex().flex_col().gap_2p5();
+        let mut iter = quick_tiles.into_iter();
+        while let Some(first) = iter.next() {
+            let mut row = div().flex().gap_2p5().child(first);
+            for _ in 1..cols_per_row {
+                if let Some(el) = iter.next() {
+                    row = row.child(el);
+                }
+            }
+            quick_grid = quick_grid.child(row);
+        }
+
+        let mut body = div()
+            .flex()
+            .flex_col()
+            .gap_6()
+            .px_6()
+            .pb_8()
+            .child(mood_bar);
+
+        // Saved user Wave Presets strip right on Home for 1-click launch!
+        if !self.ui.settings.wave_presets.is_empty() {
+            let mut preset_row = div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(theme::text_muted())
+                        .pr_1()
+                        .child("МОИ ПРЕСЕТЫ:"),
+                );
+            for (pi, pr) in self.ui.settings.wave_presets.iter().enumerate() {
+                let seeds = pr.seeds.clone();
+                let name = pr.name.clone();
+                let sub = pr.subtitle.clone();
+                let cov = pr.cover_url.clone();
+                let active_now = self.ui.wave_active && self.active_wave_seeds == pr.seeds;
+                preset_row = preset_row.child(
+                    div()
+                        .id(SharedString::from(format!("home_wp_{pi}")))
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .px_3()
+                        .h(px(32.))
+                        .rounded_full()
+                        .bg(if active_now {
+                            rgba(0xffcc0028)
+                        } else {
+                            rgba(0xffcc0014)
+                        })
+                        .border_1()
+                        .border_color(if active_now {
+                            theme::accent_gold()
+                        } else {
+                            rgba(0xffcc0038).into()
+                        })
+                        .hover(|s| s.bg(rgba(0xffcc002a)))
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.start_wave_full(
+                                seeds.clone(),
+                                name.clone(),
+                                Some(sub.clone()),
+                                cov.clone(),
+                                cx,
+                            );
+                        }))
+                        .child(icon(Icon::StarFilled, self.s(12.0), theme::accent_gold()))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme::white())
+                                .child(pr.name.clone()),
+                        ),
+                );
+            }
+            body = body.child(preset_row);
+        }
+
+        body = body.child(quick_grid);
+
+        // 3. Pre-parsed Landing blocks from Yandex Music API (ZERO JSON parsing per frame!)
+        if self.landing_loaded {
+            for (bi, block) in self.landing_blocks.iter().enumerate() {
+                match block {
+                    HomeBlock::Playlists { title, items } => {
+                        let mut shelf = div()
+                            .id(SharedString::from(format!("shelf_pl_{bi}")))
+                            .flex()
+                            .gap_4()
+                            .overflow_x_scroll()
+                            .pb_2();
+                        for (ei, pl) in items.iter().take(8).enumerate() {
+                            let owner = pl.owner_uid();
+                            let kind = pl.kind;
+                            let grp = SharedString::from(format!("card_pl_{bi}_{ei}"));
+                            shelf = shelf.child(
+                                div()
+                                    .id(SharedString::from(format!("c_pl_{bi}_{ei}")))
+                                    .group(grp.clone())
+                                    .w(self.spx(178.))
+                                    .flex_shrink_0()
+                                    .p_2p5()
+                                    .rounded(px(8.))
+                                    .bg(theme::bg_card())
+                                    .hover(|s| s.bg(theme::bg_card_hover()))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_2p5()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.navigate(
+                                            Page::Playlist {
+                                                owner_uid: owner,
+                                                kind,
+                                            },
+                                            cx,
+                                        );
+                                    }))
+                                    .child(
+                                        div()
+                                            .relative()
+                                            .size(self.spx(158.))
+                                            .shadow(soft_card_shadow())
+                                            .child(self.cover_img(pl.cover_url(300), 158.0, 7.0))
+                                            .child(
+                                                div()
+                                                    .absolute()
+                                                    .right_2()
+                                                    .bottom_2()
+                                                    .size(self.spx(42.))
+                                                    .rounded_full()
+                                                    .bg(theme::accent_gold())
+                                                    .shadow(soft_card_shadow())
+                                                    .opacity(0.0)
+                                                    .group_hover(grp, |s| s.opacity(1.0))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .child(icon(
+                                                        Icon::Play,
+                                                        self.s(18.0),
+                                                        theme::text_dark(),
+                                                    )),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_0p5()
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(theme::white())
+                                                    .child(truncate(&pl.title, 20)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(theme::text_secondary())
+                                                    .child(format!("{} треков", pl.track_count)),
+                                            ),
+                                    ),
+                            );
+                        }
+                        body = body.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_3()
+                                .child(
+                                    div()
+                                        .text_xl()
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(theme::white())
+                                        .child(title.clone()),
+                                )
+                                .child(shelf),
+                        );
+                    }
+                    HomeBlock::Albums { title, items } => {
+                        let mut shelf = div()
+                            .id(SharedString::from(format!("shelf_nr_{bi}")))
+                            .flex()
+                            .gap_4()
+                            .overflow_x_scroll()
+                            .pb_2();
+                        for (ei, alb) in items.iter().take(10).enumerate() {
+                            let aid = alb.id.clone();
+                            let grp = SharedString::from(format!("card_nr_{bi}_{ei}"));
+                            shelf = shelf.child(
+                                div()
+                                    .id(SharedString::from(format!("c_nr_{bi}_{ei}")))
+                                    .group(grp.clone())
+                                    .w(self.spx(178.))
+                                    .flex_shrink_0()
+                                    .p_2p5()
+                                    .rounded(px(8.))
+                                    .bg(theme::bg_card())
+                                    .hover(|s| s.bg(theme::bg_card_hover()))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_2p5()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.navigate(Page::Album(aid.clone()), cx);
+                                    }))
+                                    .child(
+                                        div()
+                                            .relative()
+                                            .size(self.spx(158.))
+                                            .shadow(soft_card_shadow())
+                                            .child(self.cover_img(alb.cover_url(300), 158.0, 7.0))
+                                            .child(
+                                                div()
+                                                    .absolute()
+                                                    .right_2()
+                                                    .bottom_2()
+                                                    .size(self.spx(42.))
+                                                    .rounded_full()
+                                                    .bg(theme::accent_gold())
+                                                    .shadow(soft_card_shadow())
+                                                    .opacity(0.0)
+                                                    .group_hover(grp, |s| s.opacity(1.0))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .child(icon(
+                                                        Icon::Play,
+                                                        self.s(18.0),
+                                                        theme::text_dark(),
+                                                    )),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_0p5()
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(theme::white())
+                                                    .child(truncate(&alb.title, 20)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(theme::text_secondary())
+                                                    .child(truncate(&alb.artist_names(), 22)),
+                                            ),
+                                    ),
+                            );
+                        }
+                        body = body.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_3()
+                                .child(
+                                    div()
+                                        .text_xl()
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(theme::white())
+                                        .child(title.clone()),
+                                )
+                                .child(shelf),
+                        );
+                    }
+                    HomeBlock::Chart { title, tracks } => {
+                        let mut left_col = div().flex_1().flex().flex_col().gap_1();
+                        let mut right_col = div().flex_1().flex().flex_col().gap_1();
+                        let src = TrackSource::HomeChart(bi);
+                        for (i, tr) in tracks.iter().enumerate() {
+                            let row_el = self.render_compact_home_track(tr, i, src, cx);
+                            if i < 6 {
+                                left_col = left_col.child(row_el);
+                            } else {
+                                right_col = right_col.child(row_el);
+                            }
+                        }
+                        body = body.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_3()
+                                .child(
+                                    div()
+                                        .text_xl()
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(theme::white())
+                                        .child(title.clone()),
+                                )
+                                .child(div().flex().gap_4().child(left_col).child(right_col)),
+                        );
+                    }
+                }
+            }
+        } else {
+            body = body.child(
+                div()
+                    .text_sm()
+                    .text_color(theme::text_muted())
+                    .child("Загружаю рекомендации Яндекс Музыки..."),
+            );
+        }
+
+        body
+    }
+
+    pub(super) fn render_compact_home_track(
+        &self,
+        track: &Track,
+        idx: usize,
+        source: TrackSource,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let is_cur = self
+            .ui
+            .current_track
+            .as_ref()
+            .map(|t| t.id == track.id)
+            .unwrap_or(false);
+        let liked = self.ui.liked_ids.contains(&track.id);
+
+        let chart_alb_id = track
+            .albums
+            .first()
+            .map(|a| a.id.clone())
+            .filter(|s| !s.is_empty());
+        let mut chart_artists = div()
+            .flex()
+            .items_center()
+            .overflow_hidden()
+            .text_xs()
+            .text_color(theme::text_secondary());
+        if track.artists.is_empty() {
+            chart_artists = chart_artists.child(track.artist_names());
+        } else {
+            for (ai, art) in track.artists.iter().enumerate() {
+                if ai > 0 {
+                    chart_artists = chart_artists.child(div().mr_1().child(","));
+                }
+                let aid = art.id.clone();
+                chart_artists = chart_artists.child(
+                    div()
+                        .id(SharedString::from(format!("hc_art_{idx}_{ai}")))
+                        .truncate()
+                        .when(!aid.is_empty(), |d| {
+                            d.cursor_pointer()
+                                .hover(|s| s.text_color(theme::white()).underline())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.navigate(Page::Artist(aid.clone()), cx);
+                                }))
+                        })
+                        .child(art.name.clone()),
+                );
+            }
+        }
+
+        div()
+            .id(SharedString::from(format!("hchart_{idx}")))
+            .flex()
+            .items_center()
+            .gap_3()
+            .px_2()
+            .py_1p5()
+            .rounded(px(6.))
+            .when(is_cur, |d| d.bg(theme::bg_row_active()))
+            .hover(|s| s.bg(theme::bg_row_hover()))
+            .cursor_pointer()
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.open_track_menu_from_source(source, idx, None, ev.position, cx);
+                }),
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.play_source(source, idx, false, cx);
+            }))
+            .child(
+                div()
+                    .w(self.spx(20.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(if is_cur && self.ui.is_playing {
+                        eq_bars(self.anim_clock, true, theme::accent_gold(), self.s(14.0))
+                    } else {
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(if is_cur {
+                                theme::accent_gold()
+                            } else {
+                                theme::text_muted()
+                            })
+                            .child(format!("{}", idx + 1))
+                    }),
+            )
+            .child(self.cover_img(track.cover_url(100), 44.0, 5.0))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .items_start()
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("hc_tit_{idx}")))
+                            .max_w_full()
+                            .truncate()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(if is_cur {
+                                theme::accent_gold()
+                            } else {
+                                theme::white()
+                            })
+                            .when_some(chart_alb_id, |d, aid| {
+                                d.cursor_pointer()
+                                    .hover(|s| s.underline())
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.navigate(Page::Album(aid.clone()), cx);
+                                    }))
+                            })
+                            .child(track.display_title()),
+                    )
+                    .child(chart_artists),
+            )
+            .child(
+                div()
+                    .id(SharedString::from(format!("hchart_like_{idx}")))
+                    .p_1p5()
+                    .rounded_full()
+                    .hover(|s| s.bg(theme::bg_row_hover()))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.toggle_like_from_source(source, idx);
+                    }))
+                    .child(icon(
+                        if liked {
+                            Icon::HeartFilled
+                        } else {
+                            Icon::HeartOutline
+                        },
+                        self.s(15.0),
+                        if liked {
+                            theme::heart_red()
+                        } else {
+                            theme::text_muted()
+                        },
+                    )),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme::text_muted())
+                    .child(format_mmss(track.duration_secs())),
+            )
+    }
+
+}
