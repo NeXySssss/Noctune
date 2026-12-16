@@ -4,12 +4,88 @@
 
 use crate::theme;
 use gpui::{
-    Bounds, Hsla, PathBuilder, Pixels, Point, Window, canvas, fill, hsla, point, prelude::*, px,
-    rgba, size,
+    canvas, fill, point, prelude::*, px, size, Bounds, Hsla, PathBuilder, Pixels, Point, Window,
 };
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
 
 const BAND_COUNT: usize = 32;
+
+/// Monitor-Hz ballistic state for the GPU visualizer (smooth attack, gravity peaks, clean rest settle).
+#[derive(Debug, Clone)]
+pub struct VisualizerState {
+    pub bands: [f32; BAND_COUNT],
+    pub peaks: [f32; BAND_COUNT],
+    pub peak_holds: [f32; BAND_COUNT],
+    pub energy: f32,
+    pub phase: f32,
+}
+
+impl Default for VisualizerState {
+    fn default() -> Self {
+        Self {
+            bands: [0.0; BAND_COUNT],
+            peaks: [0.0; BAND_COUNT],
+            peak_holds: [0.0; BAND_COUNT],
+            energy: 0.0,
+            phase: 0.0,
+        }
+    }
+}
+
+impl VisualizerState {
+    /// Step frame-rate-independent spectrum ballistics at native monitor VSync.
+    pub fn step(&mut self, raw: [f32; BAND_COUNT], dt: f32, playing: bool) {
+        let dt = if dt.is_finite() {
+            dt.clamp(0.0005, 0.05)
+        } else {
+            1.0 / 60.0
+        };
+        let atk_alpha = 1.0 - (-dt / 0.022).exp();
+        let rel_alpha = 1.0 - (-dt / if playing { 0.145 } else { 0.11 }).exp();
+
+        let mut weighted_sum = 0.0f32;
+        for i in 0..BAND_COUNT {
+            let target = if playing {
+                sanitize_band(raw[i])
+            } else {
+                0.0
+            };
+            let cur = self.bands[i];
+            let alpha = if target >= cur { atk_alpha } else { rel_alpha };
+            let next = (cur + (target - cur) * alpha).clamp(0.0, 1.0);
+            self.bands[i] = if !playing && next < 0.002 { 0.0 } else { next };
+
+            if self.bands[i] >= self.peaks[i] {
+                self.peaks[i] = self.bands[i];
+                self.peak_holds[i] = 0.24;
+            } else if self.peak_holds[i] > 0.0 {
+                self.peak_holds[i] = (self.peak_holds[i] - dt).max(0.0);
+            } else {
+                self.peaks[i] = (self.peaks[i] - dt * 0.90).max(self.bands[i]).max(0.0);
+                if !playing && self.peaks[i] < 0.002 {
+                    self.peaks[i] = 0.0;
+                }
+            }
+
+            let weight = if i < 8 { 1.35 } else if i < 20 { 1.0 } else { 0.75 };
+            weighted_sum += self.bands[i] * weight;
+        }
+
+        let target_energy = (weighted_sum / (BAND_COUNT as f32 * 0.65)).clamp(0.0, 1.0);
+        let e_alpha = 1.0 - (-dt / 0.08).exp();
+        self.energy = (self.energy + (target_energy - self.energy) * e_alpha).clamp(0.0, 1.0);
+        if playing {
+            self.phase = (self.phase + dt * (1.2 + self.energy * 3.4)).rem_euclid(TAU);
+        } else if self.energy < 0.002 {
+            self.energy = 0.0;
+        }
+    }
+
+    /// True while any bar or falling peak cap still has visible motion.
+    pub fn is_settling(&self) -> bool {
+        self.bands.iter().any(|&v| v > 0.003) || self.peaks.iter().any(|&p| p > 0.003)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum VisualizerStyle {
@@ -37,6 +113,7 @@ fn sanitize_band(v: f32) -> f32 {
     }
 }
 
+#[cfg(test)]
 fn sanitize_spectrum(raw: [f32; BAND_COUNT]) -> [f32; BAND_COUNT] {
     let mut out = [0.0f32; BAND_COUNT];
     for (dst, src) in out.iter_mut().zip(raw.iter()) {
@@ -45,24 +122,25 @@ fn sanitize_spectrum(raw: [f32; BAND_COUNT]) -> [f32; BAND_COUNT] {
     out
 }
 
-/// Render a crisp GPU audio visualizer for a 32-band normalized spectrum (`0.0..=1.0`).
+/// Render a studio-grade GPU audio visualizer driven by monitor-VSync ballistics.
 ///
 /// Supported styles:
-/// - `"bars"`: 32 evenly spaced vertical rounded bars with dark background tracks
-///   and luminous accent opacity (`0.22 + 0.78 * val`).
-/// - `"wave"`: smooth continuous stereo-mirrored filled/stroked wave ribbon with soft glow.
-/// - `"radial"`: centered circular acoustic ring (Noctune / Teenage Engineering aesthetic).
-///
-/// Unknown styles fall back cleanly to `"bars"`. Non-finite or out-of-range inputs are clamped
-/// so the visualizer always renders a quiet minimal baseline with zero `NaN` geometry.
+/// - `"bars"`: 32 precision gradient spectrum bars with floating peak-hold caps and 0 dB floor.
+/// - `"wave"`: dual-harmonic acoustic wave ribbon with translucent ambient glow and crisp core.
+/// - `"radial"`: open concentric polar ring designed to frame album art or illuminate stage views.
 pub fn render_visualizer(
-    spectrum: [f32; 32],
+    state: &VisualizerState,
     style: &str,
     accent: Hsla,
+    accent2: Hsla,
     height_px: f32,
+    show_peaks: bool,
 ) -> impl IntoElement {
     let mode = VisualizerStyle::from_str(style);
-    let bands = sanitize_spectrum(spectrum);
+    let bands = state.bands;
+    let peaks = state.peaks;
+    let energy = state.energy;
+    let phase = state.phase;
     let height = if height_px.is_finite() {
         height_px.max(16.0)
     } else {
@@ -78,10 +156,22 @@ pub fn render_visualizer(
                 return;
             }
 
+            let ctx = VizCanvas {
+                bounds,
+                w,
+                h,
+                bands: &bands,
+                peaks: &peaks,
+                energy,
+                phase,
+                accent,
+                accent2,
+                show_peaks,
+            };
             match mode {
-                VisualizerStyle::Bars => paint_bars(bounds, w, h, &bands, accent, window),
-                VisualizerStyle::Wave => paint_wave(bounds, w, h, &bands, accent, window),
-                VisualizerStyle::Radial => paint_radial(bounds, w, h, &bands, accent, window),
+                VisualizerStyle::Bars => paint_bars(&ctx, window),
+                VisualizerStyle::Wave => paint_wave(&ctx, window),
+                VisualizerStyle::Radial => paint_radial(&ctx, window),
             }
         },
     )
@@ -89,63 +179,139 @@ pub fn render_visualizer(
     .h(px(height))
 }
 
-fn paint_bars(
+/// Subtle live 32-band RTA spectrum backdrop rendered behind the parametric/graphic EQ curve.
+pub fn render_eq_rta(state: &VisualizerState, accent: Hsla) -> impl IntoElement {
+    let bands = state.bands;
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            let w = f32::from(bounds.size.width);
+            let h = f32::from(bounds.size.height);
+            if w < 24.0 || h < 20.0 {
+                return;
+            }
+            let pad_x = 12.0;
+            let usable_w = (w - pad_x * 2.0).max(16.0);
+            let base_y = h - 4.0;
+            let max_h = (h - 10.0).max(8.0);
+            let at = |x: f32, y: f32| bounds.origin + point(px(x), px(y));
+
+            let mut pts = [Point::<Pixels>::default(); BAND_COUNT];
+            let mut active = false;
+            for i in 0..BAND_COUNT {
+                let prev = bands[i.saturating_sub(1)];
+                let cur = bands[i];
+                let next = bands[(i + 1).min(BAND_COUNT - 1)];
+                let sm = (prev * 0.22 + cur * 0.56 + next * 0.22).clamp(0.0, 1.0);
+                if sm > 0.005 {
+                    active = true;
+                }
+                let u = i as f32 / (BAND_COUNT - 1) as f32;
+                let x = pad_x + u * usable_w;
+                let y = base_y - sm * max_h * 0.85;
+                pts[i] = at(x, y);
+            }
+            if !active {
+                return;
+            }
+
+            let mut area = PathBuilder::fill();
+            area.move_to(at(pad_x, base_y));
+            trace_smooth_polyline(&mut area, &pts, false);
+            area.line_to(at(pad_x + usable_w, base_y));
+            area.close();
+            if let Ok(path) = area.build() {
+                window.paint_path(path, theme::with_alpha(accent, 0.11));
+            }
+
+            let mut stroke = PathBuilder::stroke(px(1.25));
+            trace_smooth_polyline(&mut stroke, &pts, true);
+            if let Ok(path) = stroke.build() {
+                window.paint_path(path, theme::with_alpha(accent, 0.28));
+            }
+        },
+    )
+    .absolute()
+    .inset_0()
+    .size_full()
+}
+
+struct VizCanvas<'a> {
     bounds: Bounds<Pixels>,
     w: f32,
     h: f32,
-    bands: &[f32; BAND_COUNT],
+    bands: &'a [f32; BAND_COUNT],
+    peaks: &'a [f32; BAND_COUNT],
+    energy: f32,
+    phase: f32,
     accent: Hsla,
-    window: &mut Window,
-) {
-    let pad_x = 4.0f32.min(w * 0.04);
-    let pad_y = 3.0f32.min(h * 0.12);
+    accent2: Hsla,
+    show_peaks: bool,
+}
+
+fn paint_bars(ctx: &VizCanvas<'_>, window: &mut Window) {
+    let &VizCanvas {
+        bounds,
+        w,
+        h,
+        bands,
+        peaks,
+        accent,
+        accent2,
+        show_peaks,
+        ..
+    } = ctx;
+    let pad_x = 6.0f32.min(w * 0.03);
+    let pad_y = 4.0f32.min(h * 0.10);
     let usable_w = (w - pad_x * 2.0).max(BAND_COUNT as f32 * 2.0);
     let usable_h = (h - pad_y * 2.0).max(4.0);
 
     let slot = usable_w / BAND_COUNT as f32;
-    let gap = (slot * 0.28).clamp(1.2, 4.0);
-    let bar_w = (slot - gap).max(1.8);
+    let gap = (slot * 0.26).clamp(1.5, 6.0);
+    let bar_w = (slot - gap).max(2.0);
     let total_w = bar_w * BAND_COUNT as f32 + gap * (BAND_COUNT - 1) as f32;
     let start_x = ((w - total_w) * 0.5).max(0.0);
 
-    let radius = px(2.0f32.min(bar_w * 0.5));
-    let track_color = theme::with_alpha(theme::white(), 0.055);
-    let min_bar_h = 2.5f32.min(usable_h);
+    let radius = px(2.5f32.min(bar_w * 0.45));
+    let track_color = theme::with_alpha(theme::white(), 0.045);
+    let min_bar_h = 2.0f32.min(usable_h);
 
-    for (i, &val) in bands.iter().enumerate() {
+    for i in 0..BAND_COUNT {
+        let val = bands[i];
+        let peak_val = peaks[i].max(val);
         let x = start_x + i as f32 * (bar_w + gap);
+        let band_tint = theme::lerp_hsla(accent, accent2, (i as f32 / (BAND_COUNT - 1) as f32) * 0.65);
 
-        // Subtle dark background track behind every bar
         let track_rect = Bounds::new(
             bounds.origin + point(px(x), px(pad_y)),
             size(px(bar_w), px(usable_h)),
         );
         window.paint_quad(fill(track_rect, track_color).corner_radii(radius));
 
-        // Luminous accent bar growing from the baseline
         let bar_h = min_bar_h + val * (usable_h - min_bar_h);
         let y = pad_y + (usable_h - bar_h);
-        let alpha = (0.22 + 0.78 * val).clamp(0.0, 1.0);
+        let alpha = (0.20 + 0.78 * val).clamp(0.0, 1.0);
 
         let bar_rect = Bounds::new(
             bounds.origin + point(px(x), px(y)),
             size(px(bar_w), px(bar_h)),
         );
-        window.paint_quad(fill(bar_rect, theme::with_alpha(accent, alpha)).corner_radii(radius));
+        window.paint_quad(fill(bar_rect, theme::with_alpha(band_tint, alpha)).corner_radii(radius));
 
-        // Crisp hi-fi specular top edge when active
-        if val > 0.08 && bar_h >= 6.0 {
-            let cap_h = 1.5f32.min(bar_h * 0.25);
+        if show_peaks && peak_val > 0.03 {
+            let cap_h = 2.0f32.min(usable_h * 0.12);
+            let peak_y = (pad_y + usable_h - (min_bar_h + peak_val * (usable_h - min_bar_h)))
+                .max(pad_y);
             let cap_rect = Bounds::new(
-                bounds.origin + point(px(x), px(y)),
+                bounds.origin + point(px(x), px(peak_y)),
                 size(px(bar_w), px(cap_h)),
             );
             window.paint_quad(
                 fill(
                     cap_rect,
-                    theme::with_alpha(theme::white(), 0.14 + 0.22 * val),
+                    theme::with_alpha(theme::white(), (0.35 + 0.55 * peak_val).clamp(0.0, 0.92)),
                 )
-                .corner_radii(radius),
+                .corner_radii(px(1.0)),
             );
         }
     }
@@ -183,15 +349,19 @@ fn trace_smooth_polyline(path: &mut PathBuilder, pts: &[Point<Pixels>], move_sta
     path.line_to(pts[n - 1]);
 }
 
-fn paint_wave(
-    bounds: Bounds<Pixels>,
-    w: f32,
-    h: f32,
-    bands: &[f32; BAND_COUNT],
-    accent: Hsla,
-    window: &mut Window,
-) {
-    let pad_x = 6.0f32.min(w * 0.05);
+fn paint_wave(ctx: &VizCanvas<'_>, window: &mut Window) {
+    let &VizCanvas {
+        bounds,
+        w,
+        h,
+        bands,
+        energy,
+        phase,
+        accent,
+        accent2,
+        ..
+    } = ctx;
+    let pad_x = 8.0f32.min(w * 0.04);
     let usable_w = (w - pad_x * 2.0).max(8.0);
     let mid_y = h * 0.5;
     let max_amp = (h * 0.5 - 4.0).max(2.0);
@@ -199,35 +369,35 @@ fn paint_wave(
 
     let mut upper = [Point::<Pixels>::default(); BAND_COUNT];
     let mut lower = [Point::<Pixels>::default(); BAND_COUNT];
+    let mut harmonic = [Point::<Pixels>::default(); BAND_COUNT];
     let mut peak = 0.0f32;
 
     for i in 0..BAND_COUNT {
         let u = i as f32 / (BAND_COUNT - 1) as f32;
         let x = pad_x + u * usable_w;
-        // Light 3-tap acoustic smoothing for organic ribbon contour
         let prev = bands[i.saturating_sub(1)];
         let cur = bands[i];
         let next = bands[(i + 1).min(BAND_COUNT - 1)];
-        let smoothed = prev * 0.2 + cur * 0.6 + next * 0.2;
-        // Gentle Hann-like edge taper so ribbon settles neatly at left/right margins
-        let edge = (u * PI).sin().clamp(0.0, 1.0).powf(0.32);
-        let amp = smoothed * edge * max_amp;
+        let smoothed = prev * 0.22 + cur * 0.56 + next * 0.22;
+        let edge = (u * PI).sin().clamp(0.0, 1.0).powf(0.35);
+        let ripple = 1.0 + 0.12 * (u * TAU * 2.0 + phase).sin() * energy;
+        let amp = (smoothed * edge * ripple * max_amp).clamp(0.0, max_amp);
         if amp > peak {
             peak = amp;
         }
         upper[i] = at(x, mid_y - amp);
-        lower[i] = at(x, mid_y + amp);
+        lower[i] = at(x, mid_y + amp * 0.72);
+        let h_off = (u * TAU * 3.0 - phase * 1.4).sin() * amp * 0.45;
+        harmonic[i] = at(x, mid_y - h_off);
     }
 
-    // Quiet precision baseline across the center
     let mut baseline = PathBuilder::stroke(px(1.0));
     baseline.move_to(at(pad_x, mid_y));
     baseline.line_to(at(pad_x + usable_w, mid_y));
     if let Ok(path) = baseline.build() {
-        window.paint_path(path, theme::with_alpha(theme::white(), 0.09));
+        window.paint_path(path, theme::with_alpha(theme::white(), 0.08));
     }
 
-    // Stereo-mirrored translucent ribbon fill when signal is present
     if peak > 0.6 {
         let mut lower_rev = [Point::<Pixels>::default(); BAND_COUNT];
         for i in 0..BAND_COUNT {
@@ -238,90 +408,72 @@ fn paint_wave(
         trace_smooth_polyline(&mut ribbon, &lower_rev, false);
         ribbon.close();
         if let Ok(path) = ribbon.build() {
-            let fill_alpha = (0.08 + 0.12 * (peak / max_amp).clamp(0.0, 1.0)).clamp(0.0, 0.22);
+            let fill_alpha = (0.09 + 0.15 * (peak / max_amp).clamp(0.0, 1.0)).clamp(0.0, 0.24);
             window.paint_path(path, theme::with_alpha(accent, fill_alpha));
         }
-    }
 
-    // Soft translucent glow stroke (6.0px, alpha 0.18)
-    let glow_color = theme::with_alpha(accent, 0.18);
-    let mut upper_glow = PathBuilder::stroke(px(6.0));
-    trace_smooth_polyline(&mut upper_glow, &upper, true);
-    if let Ok(path) = upper_glow.build() {
-        window.paint_path(path, glow_color);
-    }
-    if peak > 0.6 {
-        let mut lower_glow = PathBuilder::stroke(px(6.0));
-        trace_smooth_polyline(&mut lower_glow, &lower, true);
-        if let Ok(path) = lower_glow.build() {
-            window.paint_path(path, theme::with_alpha(accent, 0.14));
+        let mut harm_stroke = PathBuilder::stroke(px(1.5));
+        trace_smooth_polyline(&mut harm_stroke, &harmonic, true);
+        if let Ok(path) = harm_stroke.build() {
+            window.paint_path(path, theme::with_alpha(accent2, 0.34));
         }
     }
 
-    // Crisp primary wave stroke (2.2px)
-    let mut upper_stroke = PathBuilder::stroke(px(2.2));
+    let mut upper_glow = PathBuilder::stroke(px(6.5));
+    trace_smooth_polyline(&mut upper_glow, &upper, true);
+    if let Ok(path) = upper_glow.build() {
+        window.paint_path(path, theme::with_alpha(accent2, 0.18));
+    }
+
+    let mut upper_stroke = PathBuilder::stroke(px(2.4));
     trace_smooth_polyline(&mut upper_stroke, &upper, true);
     if let Ok(path) = upper_stroke.build() {
-        let core_alpha = if peak > 0.6 { 0.94 } else { 0.42 };
+        let core_alpha = if peak > 0.6 { 0.96 } else { 0.40 };
         window.paint_path(path, theme::with_alpha(accent, core_alpha));
     }
 
     if peak > 0.6 {
-        let mut lower_stroke = PathBuilder::stroke(px(2.2));
+        let mut lower_stroke = PathBuilder::stroke(px(1.6));
         trace_smooth_polyline(&mut lower_stroke, &lower, true);
         if let Ok(path) = lower_stroke.build() {
-            window.paint_path(path, theme::with_alpha(accent, 0.58));
+            window.paint_path(path, theme::with_alpha(accent, 0.42));
         }
     }
 }
 
-fn paint_radial(
-    bounds: Bounds<Pixels>,
-    w: f32,
-    h: f32,
-    bands: &[f32; BAND_COUNT],
-    accent: Hsla,
-    window: &mut Window,
-) {
+fn paint_radial(ctx: &VizCanvas<'_>, window: &mut Window) {
+    let &VizCanvas {
+        bounds,
+        w,
+        h,
+        bands,
+        peaks,
+        energy,
+        accent,
+        accent2,
+        ..
+    } = ctx;
     let cx = bounds.origin.x + bounds.size.width * 0.5;
     let cy = bounds.origin.y + bounds.size.height * 0.5;
-    let r_fit = (w.min(h) * 0.5 - 3.0).max(8.0);
-    let r_base = r_fit * 0.56;
-    let r_spike_max = r_fit * 0.38;
+    let r_fit = (w.min(h) * 0.5 - 4.0).max(12.0);
+    // Leaves inner core cleanly open so Fullscreen cover art sits unobstructed inside the halo
+    let r_base = r_fit * 0.62;
+    let r_spike_max = r_fit * 0.36;
 
-    let mut energy_sum = 0.0f32;
-    for &b in bands {
-        energy_sum += b;
-    }
-    let avg_energy = (energy_sum / BAND_COUNT as f32).clamp(0.0, 1.0);
-
-    // Sleek obsidian disc backdrop (Noctune / Teenage Engineering precision aesthetic)
-    let r_disc = r_fit * 0.96;
-    let disc_bounds = Bounds::new(
-        point(cx - px(r_disc), cy - px(r_disc)),
-        size(px(r_disc * 2.0), px(r_disc * 2.0)),
-    );
-    let mut disc = fill(disc_bounds, hsla(240.0 / 360.0, 0.10, 0.07, 0.72));
-    disc.corner_radii = px(r_disc).into();
-    disc.border_widths = px(1.0).into();
-    disc.border_color = theme::with_alpha(theme::white(), 0.08);
-    window.paint_quad(disc);
-
-    // Subtle concentric base ring
+    // Subtle concentric guide ring
     let base_bounds = Bounds::new(
         point(cx - px(r_base), cy - px(r_base)),
         size(px(r_base * 2.0), px(r_base * 2.0)),
     );
-    let mut base_ring = fill(base_bounds, rgba(0x00000000));
+    let mut base_ring = fill(base_bounds, gpui::rgba(0x00000000));
     base_ring.corner_radii = px(r_base).into();
     base_ring.border_widths = px(1.0).into();
-    base_ring.border_color = theme::with_alpha(theme::white(), 0.12);
+    base_ring.border_color = theme::with_alpha(accent, 0.14 + 0.16 * energy);
     window.paint_quad(base_ring);
 
-    // 64 polar segments symmetrically mirrored across the 32 bands for seamless 360° continuity
     const POLAR_SEGMENTS: usize = 64;
     let mut ring_pts = [Point::<Pixels>::default(); POLAR_SEGMENTS];
-    for i in 0..POLAR_SEGMENTS {
+    for (i, slot) in ring_pts.iter_mut().enumerate() {
         let idx = if i < BAND_COUNT {
             i
         } else {
@@ -331,30 +483,40 @@ fn paint_radial(
         let cur = bands[idx];
         let next = bands[(idx + 1).min(BAND_COUNT - 1)];
         let val = prev * 0.2 + cur * 0.6 + next * 0.2;
+        let peak_val = peaks[idx].max(val);
 
         let theta = -FRAC_PI_2 + (i as f32 / POLAR_SEGMENTS as f32) * TAU;
         let r = r_base + val * r_spike_max;
-        ring_pts[i] = point(cx + px(r * theta.cos()), cy + px(r * theta.sin()));
+        *slot = point(cx + px(r * theta.cos()), cy + px(r * theta.sin()));
 
-        // Crisp radial band ticks on every even polar step (32 acoustic spokes)
-        if i % 2 == 0 {
-            let spike_len = 2.0f32.min(r_spike_max) + val * (r_spike_max - 1.0).max(0.0);
-            let inner = point(cx + px(r_base * theta.cos()), cy + px(r_base * theta.sin()));
-            let outer = point(
-                cx + px((r_base + spike_len) * theta.cos()),
-                cy + px((r_base + spike_len) * theta.sin()),
+        let spike_len = 2.0f32.min(r_spike_max) + val * (r_spike_max - 2.0).max(0.0);
+        let inner = point(cx + px(r_base * theta.cos()), cy + px(r_base * theta.sin()));
+        let outer = point(
+            cx + px((r_base + spike_len) * theta.cos()),
+            cy + px((r_base + spike_len) * theta.sin()),
+        );
+        let spoke_color = theme::lerp_hsla(accent, accent2, (idx as f32 / 31.0) * 0.6);
+        let mut spoke = PathBuilder::stroke(px(1.8));
+        spoke.move_to(inner);
+        spoke.line_to(outer);
+        if let Ok(path) = spoke.build() {
+            window.paint_path(path, theme::with_alpha(spoke_color, 0.22 + 0.65 * val));
+        }
+
+        if peak_val > 0.05 && i % 2 == 0 {
+            let pr = r_base + peak_val * r_spike_max + 2.0;
+            let p_dot = Bounds::new(
+                point(cx + px(pr * theta.cos() - 1.25), cy + px(pr * theta.sin() - 1.25)),
+                size(px(2.5), px(2.5)),
             );
-            let mut spoke = PathBuilder::stroke(px(1.5));
-            spoke.move_to(inner);
-            spoke.line_to(outer);
-            if let Ok(path) = spoke.build() {
-                window.paint_path(path, theme::with_alpha(accent, 0.22 + 0.62 * val));
-            }
+            window.paint_quad(
+                fill(p_dot, theme::with_alpha(theme::white(), 0.28 + 0.55 * peak_val))
+                    .corner_radii(px(1.25)),
+            );
         }
     }
 
-    // Soft outer glow halo around the 64-segment acoustic ring
-    let mut halo = PathBuilder::stroke(px(5.2));
+    let mut halo = PathBuilder::stroke(px(6.0));
     for (i, &p) in ring_pts.iter().enumerate() {
         if i == 0 {
             halo.move_to(p);
@@ -364,11 +526,10 @@ fn paint_radial(
     }
     halo.close();
     if let Ok(path) = halo.build() {
-        window.paint_path(path, theme::with_alpha(accent, 0.16 + 0.08 * avg_energy));
+        window.paint_path(path, theme::with_alpha(accent2, 0.16 + 0.12 * energy));
     }
 
-    // Crisp primary acoustic contour ring
-    let mut contour = PathBuilder::stroke(px(2.0));
+    let mut contour = PathBuilder::stroke(px(2.2));
     for (i, &p) in ring_pts.iter().enumerate() {
         if i == 0 {
             contour.move_to(p);
@@ -378,34 +539,9 @@ fn paint_radial(
     }
     contour.close();
     if let Ok(path) = contour.build() {
-        let contour_alpha = if avg_energy > 0.01 { 0.92 } else { 0.45 };
+        let contour_alpha = if energy > 0.01 { 0.92 } else { 0.42 };
         window.paint_path(path, theme::with_alpha(accent, contour_alpha));
     }
-
-    // Machined obsidian inner hub + precision indicator dot
-    let r_hub = (r_base * 0.44).max(3.5);
-    let hub_bounds = Bounds::new(
-        point(cx - px(r_hub), cy - px(r_hub)),
-        size(px(r_hub * 2.0), px(r_hub * 2.0)),
-    );
-    let mut hub = fill(hub_bounds, hsla(240.0 / 360.0, 0.10, 0.05, 0.94));
-    hub.corner_radii = px(r_hub).into();
-    hub.border_widths = px(1.0).into();
-    hub.border_color = theme::with_alpha(theme::white(), 0.09);
-    window.paint_quad(hub);
-
-    let r_dot = (r_hub * 0.28).clamp(1.5, 3.0);
-    let dot_bounds = Bounds::new(
-        point(cx - px(r_dot), cy - px(r_dot)),
-        size(px(r_dot * 2.0), px(r_dot * 2.0)),
-    );
-    window.paint_quad(
-        fill(
-            dot_bounds,
-            theme::with_alpha(accent, 0.30 + 0.65 * avg_energy),
-        )
-        .corner_radii(px(r_dot)),
-    );
 }
 
 #[cfg(test)]
@@ -434,6 +570,24 @@ mod tests {
                 .iter()
                 .all(|v| v.is_finite() && (0.0..=1.0).contains(v))
         );
+    }
+
+    #[test]
+    fn visualizer_state_attacks_decays_and_settles() {
+        let mut st = VisualizerState::default();
+        assert!(!st.is_settling());
+        let mut hot = [0.0f32; BAND_COUNT];
+        hot[4] = 0.9;
+        st.step(hot, 0.016, true);
+        assert!(st.bands[4] > 0.2);
+        assert!(st.peaks[4] >= st.bands[4]);
+        assert!(st.is_settling());
+
+        for _ in 0..160 {
+            st.step([0.0; BAND_COUNT], 0.02, false);
+        }
+        assert!(!st.is_settling());
+        assert_eq!(st.energy, 0.0);
     }
 
     #[test]

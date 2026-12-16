@@ -149,7 +149,7 @@ impl YmApp {
                                     Icon::Play
                                 },
                                 13.0,
-                                theme::text_dark(),
+                                theme::text_on_accent(),
                             )),
                     ),
             )
@@ -375,15 +375,15 @@ impl YmApp {
                             rgba(0x00000000).into()
                         })
                         .bg(if is_open {
-                            rgba(0xffcc0016)
+                            theme::with_alpha(theme::accent_gold(), 0.10)
                         } else {
-                            rgba(0x00000000)
+                            rgba(0x00000000).into()
                         })
                         .cursor_pointer()
                         .hover(|s| s.bg(theme::bg_row_hover()))
                         .drag_over::<DragLibraryItem>(|style, _, _, _| {
                             style
-                                .bg(rgba(0xffcc0028))
+                                .bg(theme::with_alpha(theme::accent_gold(), 0.18))
                                 .border_1()
                                 .border_color(theme::accent_gold())
                         })
@@ -436,9 +436,9 @@ impl YmApp {
                                 .size(self.spx(46.))
                                 .flex_shrink_0()
                                 .rounded(px(7.))
-                                .bg(rgba(0xffcc001e))
+                                .bg(theme::with_alpha(theme::accent_gold(), 0.12))
                                 .border_1()
-                                .border_color(rgba(0xffcc0038))
+                                .border_color(theme::with_alpha(theme::accent_gold(), 0.24))
                                 .flex()
                                 .items_center()
                                 .justify_center()
@@ -800,6 +800,18 @@ impl YmApp {
                             .gap_1()
                             .child(
                                 div()
+                                    .id("btn_albums_sb")
+                                    .p_1p5()
+                                    .rounded_full()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(theme::bg_row_hover()))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.navigate(Page::Collection(CollectionTab::Albums), cx);
+                                    }))
+                                    .child(icon(Icon::Playlist, 15.0, theme::text_secondary())),
+                            )
+                            .child(
+                                div()
                                     .id("btn_history_sb")
                                     .p_1p5()
                                     .rounded_full()
@@ -1021,7 +1033,7 @@ impl YmApp {
                                 .items_center()
                                 .text_xs()
                                 .font_weight(FontWeight::BOLD)
-                                .text_color(theme::text_dark())
+                                .text_color(theme::text_on_accent())
                                 .whitespace_nowrap()
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.navigate(Page::Settings, cx);
@@ -1053,7 +1065,7 @@ impl YmApp {
                                         .flex()
                                         .items_center()
                                         .justify_center()
-                                        .child(icon(Icon::Note, self.s(12.0), theme::text_dark())),
+                                        .child(icon(Icon::Note, self.s(12.0), theme::text_on_accent())),
                                 )
                                 .child(
                                     div()

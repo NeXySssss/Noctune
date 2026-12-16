@@ -12,15 +12,22 @@ pub(crate) struct PlaybackClock {
 }
 
 impl PlaybackClock {
-    pub(crate) fn sample(&mut self, secs: f64, dt: f32, playing: bool) -> f64 {
+    pub(crate) fn sample(&mut self, secs: f64, dt: f32, playing: bool, speed: f32) -> f64 {
         let previous = self.previous.replace(secs);
-        let dt = f64::from(dt);
-        if !playing || dt <= 0.0 || previous.is_none_or(|p| !(0.0..=0.15).contains(&(secs - p))) {
+        let dt = f64::from(dt.max(0.0));
+        let spd = f64::from(speed.clamp(0.25, 4.0));
+        if !playing
+            || dt <= 0.0
+            || previous.is_none_or(|p| {
+                let delta = secs - p;
+                delta < -0.02 || delta > 0.25
+            })
+        {
             self.shown = secs;
         } else {
-            let predicted = self.shown + dt;
+            let predicted = self.shown + dt * spd;
             let corrected = predicted + (secs - predicted) * (1.0 - (-10.0 * dt).exp());
-            self.shown = corrected.max(self.shown).min(secs + 0.035);
+            self.shown = corrected.max(self.shown).min(secs + 0.035 * spd);
         }
         self.shown
     }
@@ -142,19 +149,19 @@ mod tests {
     #[test]
     fn block_clock_advances_each_frame_and_stops_when_stalled() {
         let mut clock = PlaybackClock::default();
-        let mut last = clock.sample(0.0, 0.0, true);
+        let mut last = clock.sample(0.0, 0.0, true, 1.0);
         for frame in 1..=120 {
             let audio = (frame * 50 / 120) as f64 / 50.0;
-            let now = clock.sample(audio, 1.0 / 120.0, true);
+            let now = clock.sample(audio, 1.0 / 120.0, true, 1.0);
             assert!((0.005..0.012).contains(&(now - last)));
             last = now;
         }
         for _ in 0..120 {
-            assert!(clock.sample(1.0, 1.0 / 120.0, true) <= 1.035);
+            assert!(clock.sample(1.0, 1.0 / 120.0, true, 1.0) <= 1.035);
         }
-        assert_eq!(clock.sample(1.0, 0.016, false), 1.0);
-        assert_eq!(clock.sample(32.0, 0.016, true), 32.0);
-        assert_eq!(clock.sample(0.0, 0.016, true), 0.0);
+        assert_eq!(clock.sample(1.0, 0.016, false, 1.0), 1.0);
+        assert_eq!(clock.sample(32.0, 0.016, true, 1.0), 32.0);
+        assert_eq!(clock.sample(0.0, 0.016, true, 1.0), 0.0);
     }
 
     #[test]

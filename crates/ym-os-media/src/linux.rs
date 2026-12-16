@@ -104,31 +104,26 @@ fn build_metadata_map(st: &MediaStateSnapshot) -> HashMap<String, OwnedValue> {
     if st.duration_us > 0 {
         map.insert("mpris:length".into(), OwnedValue::from(st.duration_us));
     }
-    if !st.art_url.is_empty() {
-        if let Ok(v) = OwnedValue::try_from(Value::from(st.art_url.clone())) {
+    if !st.art_url.is_empty()
+        && let Ok(v) = OwnedValue::try_from(Value::from(st.art_url.clone())) {
             map.insert("mpris:artUrl".into(), v);
         }
-    }
-    if !st.title.is_empty() {
-        if let Ok(v) = OwnedValue::try_from(Value::from(st.title.clone())) {
+    if !st.title.is_empty()
+        && let Ok(v) = OwnedValue::try_from(Value::from(st.title.clone())) {
             map.insert("xesam:title".into(), v);
         }
-    }
-    if !st.artists.is_empty() {
-        if let Ok(v) = OwnedValue::try_from(Value::from(st.artists.clone())) {
+    if !st.artists.is_empty()
+        && let Ok(v) = OwnedValue::try_from(Value::from(st.artists.clone())) {
             map.insert("xesam:artist".into(), v);
         }
-    }
-    if !st.album.is_empty() {
-        if let Ok(v) = OwnedValue::try_from(Value::from(st.album.clone())) {
+    if !st.album.is_empty()
+        && let Ok(v) = OwnedValue::try_from(Value::from(st.album.clone())) {
             map.insert("xesam:album".into(), v);
         }
-    }
-    if !st.track_url.is_empty() {
-        if let Ok(v) = OwnedValue::try_from(Value::from(st.track_url.clone())) {
+    if !st.track_url.is_empty()
+        && let Ok(v) = OwnedValue::try_from(Value::from(st.track_url.clone())) {
             map.insert("xesam:url".into(), v);
         }
-    }
     map
 }
 
@@ -191,7 +186,8 @@ impl MediaPlayer2Player {
 
     #[zbus(property)]
     async fn rate(&self) -> f64 {
-        1.0
+        let s = self.shared.state.read().playback_speed;
+        if s >= 0.25 { s } else { 1.0 }
     }
 
     #[zbus(property)]
@@ -232,12 +228,12 @@ impl MediaPlayer2Player {
 
     #[zbus(property)]
     async fn minimum_rate(&self) -> f64 {
-        1.0
+        0.5
     }
 
     #[zbus(property)]
     async fn maximum_rate(&self) -> f64 {
-        1.0
+        2.0
     }
 
     #[zbus(property)]
@@ -520,8 +516,8 @@ impl OsMediaController {
         let repeat_changed = prev.repeat != next.repeat;
         let nav_changed = prev.can_go_next != next.can_go_next || prev.can_go_previous != next.can_go_previous;
 
-        if let Some(ref conn) = self.conn {
-            if let Ok(iface_ref) = conn
+        if let Some(ref conn) = self.conn
+            && let Ok(iface_ref) = conn
                 .object_server()
                 .interface::<_, MediaPlayer2Player>("/org/mpris/MediaPlayer2")
                 .await
@@ -548,25 +544,22 @@ impl OsMediaController {
                     let _ = iface.can_go_previous_changed(emitter).await;
                 }
             }
-        }
 
-        if (meta_changed || status_changed) && self.tray_handle.is_some() {
-            if let Some(ref th) = self.tray_handle {
+        if (meta_changed || status_changed) && self.tray_handle.is_some()
+            && let Some(ref th) = self.tray_handle {
                 th.update(|_| {});
             }
-        }
     }
 
     pub async fn emit_seeked(&self, position_us: i64) {
         self.shared.state.write().position_us = position_us;
-        if let Some(ref conn) = self.conn {
-            if let Ok(iface_ref) = conn
+        if let Some(ref conn) = self.conn
+            && let Ok(iface_ref) = conn
                 .object_server()
                 .interface::<_, MediaPlayer2Player>("/org/mpris/MediaPlayer2")
                 .await
             {
                 let _ = MediaPlayer2Player::seeked(iface_ref.signal_emitter(), position_us).await;
             }
-        }
     }
 }

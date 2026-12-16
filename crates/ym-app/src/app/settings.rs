@@ -35,7 +35,7 @@ impl YmApp {
                 cx.notify();
             }))
             .child(div().text_sm().text_color(theme::text_secondary()).child(label))
-            .child(macos_toggle(enabled))
+            .child(macos_toggle(SharedString::from(format!("{id}_tog")), enabled))
     }
 
     pub(super) fn render_settings(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -128,7 +128,7 @@ impl YmApp {
                                     .text_color(theme::text_primary())
                                     .child("Нормализация громкости (R128 / ReplayGain -14 LUFS)"),
                             )
-                            .child(macos_toggle(s.normalization)),
+                            .child(macos_toggle("set_norm_tog", s.normalization)),
                     )
                     .child(
                         div()
@@ -189,7 +189,7 @@ impl YmApp {
                                     .child(div().text_xs().text_color(theme::text_muted())
                                         .child("С 15 декабря по 15 января. Лампочки переливаются в такт музыке и лопаются по нажатию. 31 декабря и в новогоднюю полночь появится салют.")),
                             )
-                            .child(macos_toggle(s.holiday_lights)),
+                            .child(macos_toggle("set_lights_tog", s.holiday_lights)),
                     )
                     .child(
                         div()
@@ -226,7 +226,7 @@ impl YmApp {
                                             .child("Мягкий падающий снег по всему интерфейсу и волнистые снежные шапки на панелях и плеере."),
                                     ),
                             )
-                            .child(macos_toggle(s.snow_effect)),
+                            .child(macos_toggle("set_snow_tog", s.snow_effect)),
                     )
                     .child(
                         div()
@@ -495,7 +495,7 @@ impl YmApp {
                                 cx.notify();
                             }))
                             .child(div().text_sm().child("Скрывать в трей при закрытии окна"))
-                            .child(macos_toggle(s.minimize_to_tray)),
+                            .child(macos_toggle("set_tray_tog", s.minimize_to_tray)),
                     )
                     .when(cfg!(target_os = "macos"), |d| {
                         d.child(
@@ -532,7 +532,7 @@ impl YmApp {
                                                 .child("Обложка, название, артист и кнопки в правом углу бара. Системную кнопку [▶] macOS можно скрыть в «Пункт управления → Исполняется»."),
                                         ),
                                 )
-                                .child(macos_toggle(s.macos_menubar_widget)),
+                                .child(macos_toggle("set_mac_tog", s.macos_menubar_widget)),
                         )
                     })
                     .child(
@@ -554,7 +554,7 @@ impl YmApp {
                                     .child("Discord Rich Presence"))
                                 .child(div().text_xs().text_color(theme::text_muted())
                                     .child("Показывать трек и исполнителя в профиле Discord. Для этого откройте Discord на компьютере.")))
-                            .child(macos_toggle(s.discord_rpc_enabled)),
+                            .child(macos_toggle("set_rpc_tog", s.discord_rpc_enabled)),
                     )
                     .when(s.discord_rpc_enabled, |d| {
                         d.child(self.discord_option("rpc_cover", "Показывать обложку",
@@ -578,7 +578,7 @@ impl YmApp {
                                 cx.notify();
                             }))
                             .child(div().text_sm().child("Синхронизация устройств (Ynison WebSocket)"))
-                            .child(macos_toggle(s.ynison_enabled)),
+                            .child(macos_toggle("set_yn_tog", s.ynison_enabled)),
                     )
                     .child(
                         div()
@@ -659,7 +659,7 @@ impl YmApp {
                                                 .cursor_pointer()
                                                 .text_xs()
                                                 .font_weight(FontWeight::BOLD)
-                                                .text_color(theme::text_dark())
+                                                .text_color(theme::text_on_accent())
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     if this.update_progress.is_some() {
                                                         return;
@@ -762,24 +762,37 @@ impl YmApp {
                             .child(self.action_chip(
                                 "clear_cov",
                                 "Очистить обложки",
-                                cx.listener(|this, _, _, cx| {
-                                    let _ = this.core.cache().clear_cover_cache();
+                                cx.listener(|this, _, window, cx| {
+                                    let _ = this.core.clear_cover_cache();
                                     this.scan_cache_usage(cx);
                                     this.cover_paths.clear();
                                     this.cover_ambients.clear();
                                     this.requested_covers.borrow_mut().clear();
                                     this.pending_covers.borrow_mut().clear();
+                                    this.cover_cache.update(cx, |cache, cx| {
+                                        cache.clear(window, cx);
+                                    });
                                     this.show_toast("Кеш обложек очищен");
                                     cx.notify();
                                 }),
                             ))
                             .child(self.action_chip(
                                 "btn_logout",
-                                "Выйти",
+                                if self.confirm_logout {
+                                    "Точно выйти?"
+                                } else {
+                                    "Выйти"
+                                },
                                 cx.listener(|this, _, _, cx| {
-                                    this.core.logout();
-                                    this.auth_required = true;
-                                    this.active_field = ActiveField::AuthToken;
+                                    if this.confirm_logout {
+                                        this.confirm_logout = false;
+                                        this.core.logout();
+                                        this.auth_required = true;
+                                        this.active_field = ActiveField::AuthToken;
+                                    } else {
+                                        this.confirm_logout = true;
+                                        this.show_toast("Нажми «Точно выйти?» ещё раз для выхода");
+                                    }
                                     cx.notify();
                                 }),
                             )),

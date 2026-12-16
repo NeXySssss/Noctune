@@ -8,14 +8,14 @@ type Aes128Ctr = ctr::Ctr128BE<aes::Aes128>;
 
 pub const APP_VERSION: &str = "5.128.0";
 
-pub fn client_header() -> &'static str {
+pub fn client_header() -> String {
     #[cfg(any(target_os = "windows", target_os = "macos"))]
     {
-        "YandexMusicDesktopAppWindows/5.128.0"
+        format!("YandexMusicDesktopAppWindows/{APP_VERSION}")
     }
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
-        "YandexMusicDesktopAppLinux/5.128.0"
+        format!("YandexMusicDesktopAppLinux/{APP_VERSION}")
     }
 }
 

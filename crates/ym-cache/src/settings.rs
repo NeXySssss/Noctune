@@ -355,6 +355,17 @@ impl Default for AppSettings {
     }
 }
 
+pub struct WavePresetDraft {
+    pub name: String,
+    pub seeds: Vec<String>,
+    pub subtitle: String,
+    pub cover_url: Option<String>,
+    pub session_id: Option<String>,
+    pub saved_feedbacks: Vec<RotorFeedbackPayload>,
+    pub incognito: bool,
+    pub ai_content_reduced: bool,
+}
+
 impl AppSettings {
     /// Local calendar dates, including both ends of the holiday season.
     pub fn show_holiday_lights(&self, date: chrono::NaiveDate) -> bool {
@@ -404,11 +415,10 @@ impl AppSettings {
         for f in &mut self.folders {
             f.items.retain(|k| k != key);
         }
-        if let Some(target) = self.folders.iter_mut().find(|f| f.id == folder_id) {
-            if !target.items.iter().any(|k| k == key) {
+        if let Some(target) = self.folders.iter_mut().find(|f| f.id == folder_id)
+            && !target.items.iter().any(|k| k == key) {
                 target.items.push(key.to_string());
             }
-        }
     }
 
     pub fn remove_item_from_folders(&mut self, key: &str) -> bool {
@@ -473,37 +483,17 @@ impl AppSettings {
         self.recent_waves.truncate(12);
     }
 
-    pub fn save_wave_preset(
-        &mut self,
-        name: String,
-        seeds: Vec<String>,
-        subtitle: String,
-        cover_url: Option<String>,
-    ) -> WavePreset {
-        self.save_wave_preset_full(
+    pub fn save_wave_preset_full(&mut self, draft: WavePresetDraft) -> WavePreset {
+        let WavePresetDraft {
             name,
             seeds,
             subtitle,
             cover_url,
-            None,
-            Vec::new(),
-            self.wave_incognito,
-            self.wave_ai_reduced,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn save_wave_preset_full(
-        &mut self,
-        name: String,
-        seeds: Vec<String>,
-        subtitle: String,
-        cover_url: Option<String>,
-        session_id: Option<String>,
-        saved_feedbacks: Vec<RotorFeedbackPayload>,
-        incognito: bool,
-        ai_content_reduced: bool,
-    ) -> WavePreset {
+            session_id,
+            saved_feedbacks,
+            incognito,
+            ai_content_reduced,
+        } = draft;
         // When saving a warmed-up session snapshot (with session_id), allow multiple distinct
         // presets even on the same base seeds (e.g. two different warmed-up "Моя волна" vibes)
         // if the user gave it a different name.
@@ -550,11 +540,10 @@ pub fn portable_root() -> Option<PathBuf> {
     if let Some(root) = STORAGE_ROOT_OVERRIDE.get() {
         return Some(root.clone());
     }
-    if let Some(env_dir) = std::env::var_os("YM_PORTABLE_DIR") {
-        if !env_dir.is_empty() {
+    if let Some(env_dir) = std::env::var_os("YM_PORTABLE_DIR")
+        && !env_dir.is_empty() {
             return Some(PathBuf::from(env_dir));
         }
-    }
     let exe_dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
     let has_flag = std::env::args().any(|a| a == "--portable");
     if has_flag
@@ -622,7 +611,7 @@ impl AppSettings {
 
 #[cfg(test)]
 mod tests {
-    use super::{AppSettings, ModulesConfig, NoctuneBackup, TrackBookmark};
+    use super::{AppSettings, ModulesConfig, NoctuneBackup, TrackBookmark, WavePresetDraft};
     use chrono::NaiveDate;
     use std::collections::HashMap;
     use ym_api::Track;
@@ -658,26 +647,26 @@ mod tests {
             },
             batch_id: Some("batch-1".into()),
         };
-        let p1 = settings.save_wave_preset_full(
-            "Ночной кайф".into(),
-            vec!["user:onyourwave".into()],
-            "Персональный поток".into(),
-            None,
-            Some("sess-abc".into()),
-            vec![fb.clone()],
-            true,
-            true,
-        );
-        let p2 = settings.save_wave_preset_full(
-            "Утренний движ".into(),
-            vec!["user:onyourwave".into()],
-            "Персональный поток".into(),
-            None,
-            Some("sess-xyz".into()),
-            vec![fb],
-            false,
-            true,
-        );
+        let p1 = settings.save_wave_preset_full(WavePresetDraft {
+            name: "Ночной кайф".into(),
+            seeds: vec!["user:onyourwave".into()],
+            subtitle: "Персональный поток".into(),
+            cover_url: None,
+            session_id: Some("sess-abc".into()),
+            saved_feedbacks: vec![fb.clone()],
+            incognito: true,
+            ai_content_reduced: true,
+        });
+        let p2 = settings.save_wave_preset_full(WavePresetDraft {
+            name: "Утренний движ".into(),
+            seeds: vec!["user:onyourwave".into()],
+            subtitle: "Персональный поток".into(),
+            cover_url: None,
+            session_id: Some("sess-xyz".into()),
+            saved_feedbacks: vec![fb],
+            incognito: false,
+            ai_content_reduced: true,
+        });
         assert_eq!(settings.wave_presets.len(), 2);
         assert_eq!(p1.session_id.as_deref(), Some("sess-abc"));
         assert_eq!(p2.session_id.as_deref(), Some("sess-xyz"));

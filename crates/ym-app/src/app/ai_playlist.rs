@@ -5,18 +5,10 @@ use crate::theme::{self};
 use crate::widgets::compact_toggle;
 use gpui::{
     canvas, div, fill, linear_color_stop, linear_gradient, point, prelude::*, px, rgba, size,
-    Bounds, Context, FontWeight, Hsla, SharedString,
+    Bounds, Context, FontWeight, SharedString,
 };
 use ym_api::Track;
 use ym_core::{AiPlaylistRequest, BpmBand, EnergyArc};
-
-fn accent_ink(accent: Hsla) -> Hsla {
-    if accent.l > 0.58 {
-        theme::text_dark()
-    } else {
-        theme::white()
-    }
-}
 
 impl YmApp {
     pub(super) fn trigger_ai_playlist_generate(&mut self, cx: &mut Context<Self>) {
@@ -32,16 +24,14 @@ impl YmApp {
             .iter()
             .map(|(seed, _)| seed.clone())
             .collect();
-        if self.ai_pl_anchor_current {
-            if let Some(ref cur) = self.ui.current_track {
-                if !cur.id.starts_with("generative:") {
+        if self.ai_pl_anchor_current
+            && let Some(ref cur) = self.ui.current_track
+                && !cur.id.starts_with("generative:") {
                     let s = format!("track:{}", cur.id);
                     if !extra_seeds.contains(&s) {
                         extra_seeds.push(s);
                     }
                 }
-            }
-        }
 
         let req = AiPlaylistRequest {
             prompt: self.ai_pl_prompt.clone(),
@@ -64,10 +54,10 @@ impl YmApp {
     pub(super) fn render_ai_playlist(&self, cx: &mut Context<Self>) -> gpui::Div {
         let accent = theme::accent_gold();
         let accent_hover = theme::accent_gold_hover();
-        let ink = accent_ink(accent);
+        let ink = theme::text_on_accent();
         let surface = theme::bg_card();
         let surface_2 = theme::bg_chip();
-        let recessed = rgba(0x0c0c0fdd);
+        let recessed = theme::bg_recessed();
 
         let prompt_focused = self.active_field == ActiveField::AiPlaylistPrompt;
         let genre_search_focused = self.active_field == ActiveField::AiPlaylistGenreSearch;
@@ -356,8 +346,13 @@ impl YmApp {
                     .bg(if active { theme::white() } else { rgba(0x00000000).into() })
                     .hover(move |s| s.bg(if active { theme::white() } else { rgba(0xffffff0c).into() }))
                     .on_click(cx.listener(move |this, _, _, cx| {
+                        let changed = this.ai_pl_count != n;
                         this.ai_pl_count = n;
-                        cx.notify();
+                        if changed && this.ai_pl_result.is_some() && !this.ai_pl_generating {
+                            this.trigger_ai_playlist_generate(cx);
+                        } else {
+                            cx.notify();
+                        }
                     }))
                     .child(
                         div()
@@ -394,8 +389,13 @@ impl YmApp {
                     .bg(if active { theme::white() } else { rgba(0x00000000).into() })
                     .hover(move |s| s.bg(if active { theme::white() } else { rgba(0xffffff0c).into() }))
                     .on_click(cx.listener(move |this, _, _, cx| {
+                        let changed = this.ai_pl_familiarity != pct;
                         this.ai_pl_familiarity = pct;
-                        cx.notify();
+                        if changed && this.ai_pl_result.is_some() && !this.ai_pl_generating {
+                            this.trigger_ai_playlist_generate(cx);
+                        } else {
+                            cx.notify();
+                        }
                     }))
                     .child(
                         div()
@@ -437,8 +437,13 @@ impl YmApp {
                     .bg(if active { theme::white() } else { rgba(0x00000000).into() })
                     .hover(move |s| s.bg(if active { theme::white() } else { rgba(0xffffff0c).into() }))
                     .on_click(cx.listener(move |this, _, _, cx| {
+                        let changed = this.ai_pl_arc != arc;
                         this.ai_pl_arc = arc;
-                        cx.notify();
+                        if changed && this.ai_pl_result.is_some() && !this.ai_pl_generating {
+                            this.trigger_ai_playlist_generate(cx);
+                        } else {
+                            cx.notify();
+                        }
                     }))
                     .child(
                         div()
@@ -475,8 +480,13 @@ impl YmApp {
                     .bg(if active { theme::white() } else { rgba(0x00000000).into() })
                     .hover(move |s| s.bg(if active { theme::white() } else { rgba(0xffffff0c).into() }))
                     .on_click(cx.listener(move |this, _, _, cx| {
+                        let changed = this.ai_pl_bpm != band;
                         this.ai_pl_bpm = band;
-                        cx.notify();
+                        if changed && this.ai_pl_result.is_some() && !this.ai_pl_generating {
+                            this.trigger_ai_playlist_generate(cx);
+                        } else {
+                            cx.notify();
+                        }
                     }))
                     .child(
                         div()
@@ -545,7 +555,7 @@ impl YmApp {
                     ),
             );
 
-        if let Some(ref cur) = self
+        if let Some(cur) = self
             .ui
             .current_track
             .as_ref()
@@ -760,7 +770,7 @@ impl YmApp {
                     .px_2p5()
                     .py_1()
                     .rounded(px(6.))
-                    .bg(if pinned { accent } else { recessed.into() })
+                    .bg(if pinned { accent } else { recessed })
                     .hover(move |s| {
                         s.bg(if pinned {
                             accent_hover
@@ -1000,14 +1010,9 @@ impl YmApp {
             .w_full()
             .h(px(36.));
 
-            let all_tracks: Vec<Track> = gen_pl.tracks.iter().map(|t| t.track.clone()).collect();
-            let play_tracks = all_tracks.clone();
-            let save_tracks = all_tracks.clone();
-
             let mut list = div().flex().flex_col().gap_0p5();
             for (idx, item) in gen_pl.tracks.iter().enumerate() {
                 let tr = &item.track;
-                let row_tracks = all_tracks.clone();
                 let is_cur = self
                     .ui
                     .current_track
@@ -1036,8 +1041,11 @@ impl YmApp {
                         .items_center()
                         .gap_3()
                         .on_click(cx.listener(move |this, _, _, cx| {
+                            let Some(ref res) = this.ai_pl_result else {
+                                return;
+                            };
+                            let q: Vec<Track> = res.tracks.iter().map(|t| t.track.clone()).collect();
                             let c = this.core.clone();
-                            let q = row_tracks.clone();
                             this.rt.spawn(async move { c.play_queue(q, idx, false).await });
                             cx.notify();
                         }))
@@ -1074,18 +1082,8 @@ impl YmApp {
                                         .child(tr.artist_names()),
                                 ),
                         )
-                        .when(item.from_library, |d| {
-                            d.child(
-                                div()
-                                    .px_2()
-                                    .py_0p5()
-                                    .rounded(px(5.))
-                                    .bg(rgba(0xffffff0c))
-                                    .whitespace_nowrap()
-                                    .text_size(px(10.0))
-                                    .text_color(theme::text_secondary())
-                                    .child("Медиатека"),
-                            )
+                        .when(self.ui.liked_ids.contains(&tr.id), |d| {
+                            d.child(icon(Icon::HeartFilled, 12.0, theme::accent_gold()))
                         })
                         .when(!bpm_txt.is_empty(), |d| {
                             d.child(
@@ -1114,11 +1112,10 @@ impl YmApp {
                                 .cursor_pointer()
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     cx.stop_propagation();
-                                    if let Some(ref mut res) = this.ai_pl_result {
-                                        if idx < res.tracks.len() {
+                                    if let Some(ref mut res) = this.ai_pl_result
+                                        && idx < res.tracks.len() {
                                             res.tracks.remove(idx);
                                         }
-                                    }
                                     cx.notify();
                                 }))
                                 .child(icon(Icon::Close, 11.0, theme::text_muted())),
@@ -1153,7 +1150,7 @@ impl YmApp {
                                         .px_2p5()
                                         .py_1()
                                         .rounded(px(7.))
-                                        .bg(if title_focused { recessed } else { rgba(0x00000000) })
+                                        .bg(if title_focused { recessed } else { rgba(0x00000000).into() })
                                         .when(title_focused, |d| {
                                             d.border_1()
                                                 .border_color(theme::with_alpha(accent, 0.55))
@@ -1202,9 +1199,13 @@ impl YmApp {
                                         .flex()
                                         .items_center()
                                         .gap_1p5()
-                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            let Some(q) = this.ai_pl_result.as_ref().map(|r| {
+                                                r.tracks.iter().map(|t| t.track.clone()).collect::<Vec<_>>()
+                                            }) else {
+                                                return;
+                                            };
                                             let c = this.core.clone();
-                                            let q = play_tracks.clone();
                                             this.rt.spawn(async move {
                                                 c.play_queue(q, 0, false).await;
                                             });
@@ -1232,10 +1233,15 @@ impl YmApp {
                                         .flex()
                                         .items_center()
                                         .gap_1p5()
-                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                        .on_click(cx.listener(|this, _, _, cx| {
                                             if this.ai_pl_saving {
                                                 return;
                                             }
+                                            let Some(trs) = this.ai_pl_result.as_ref().map(|r| {
+                                                r.tracks.iter().map(|t| t.track.clone()).collect::<Vec<_>>()
+                                            }) else {
+                                                return;
+                                            };
                                             let title = if this.ai_pl_title_input.trim().is_empty() {
                                                 this.ai_pl_result
                                                     .as_ref()
@@ -1249,7 +1255,6 @@ impl YmApp {
                                                 "Сохраняю «{title}» в Яндекс Музыку..."
                                             ));
                                             let c = this.core.clone();
-                                            let trs = save_tracks.clone();
                                             this.rt.spawn(async move {
                                                 c.save_tracks_as_playlist(title, trs).await;
                                             });

@@ -30,11 +30,10 @@ pub fn auth_config_path() -> PathBuf {
     if let Some(root) = AUTH_ROOT_OVERRIDE.get() {
         return root.join("config").join("auth.json");
     }
-    if let Some(env_dir) = std::env::var_os("YM_PORTABLE_DIR") {
-        if !env_dir.is_empty() {
+    if let Some(env_dir) = std::env::var_os("YM_PORTABLE_DIR")
+        && !env_dir.is_empty() {
             return PathBuf::from(env_dir).join("config").join("auth.json");
         }
-    }
     if let Some(exe_dir) = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(|d| d.to_path_buf()))
@@ -101,17 +100,13 @@ pub fn auto_discover_token() -> Option<String> {
             for entry in entries.flatten() {
                 let name = entry.file_name();
                 let name = name.to_string_lossy();
-                if name.starts_with("cider_ctl_ym_auth_") && name.ends_with(".json") {
-                    if let Ok(text) = std::fs::read_to_string(entry.path()) {
-                        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) {
-                            if let Some(tok) = val.get("token").and_then(|v| v.as_str()) {
-                                if tok.starts_with("y0_") && tok.len() > 25 {
+                if name.starts_with("cider_ctl_ym_auth_") && name.ends_with(".json")
+                    && let Ok(text) = std::fs::read_to_string(entry.path())
+                        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&text)
+                            && let Some(tok) = val.get("token").and_then(|v| v.as_str())
+                                && tok.starts_with("y0_") && tok.len() > 25 {
                                     return Some(tok.to_string());
                                 }
-                            }
-                        }
-                    }
-                }
             }
         }
     }
@@ -136,11 +131,10 @@ pub fn auto_discover_token() -> Option<String> {
             files.sort();
             files.reverse();
             for path in files {
-                if let Ok(bytes) = std::fs::read(&path) {
-                    if let Some(tok) = extract_y0_token(&bytes) {
+                if let Ok(bytes) = std::fs::read(&path)
+                    && let Some(tok) = extract_y0_token(&bytes) {
                         return Some(tok);
                     }
-                }
             }
         }
     }
@@ -159,11 +153,10 @@ fn extract_y0_token(data: &[u8]) -> Option<String> {
             {
                 end += 1;
             }
-            if end - i >= 35 && end - i <= 200 {
-                if let Ok(s) = std::str::from_utf8(&data[i..end]) {
+            if end - i >= 35 && end - i <= 200
+                && let Ok(s) = std::str::from_utf8(&data[i..end]) {
                     return Some(s.to_string());
                 }
-            }
             i = end;
         } else {
             i += 1;

@@ -112,7 +112,7 @@ impl PlayerCore {
         }
     }
 
-    pub(crate) fn is_track_blocked_in_state(st: &PlayerUiState, track: &Track) -> bool {
+    pub fn is_track_blocked_in_state(st: &PlayerUiState, track: &Track) -> bool {
         let mods = &st.settings.modules;
         if !mods.trashbin {
             return false;
@@ -140,19 +140,13 @@ impl PlayerCore {
         false
     }
 
-    /// Returns `true` if Trashbin is active and the track or one of its artists is blacklisted.
-    pub fn is_track_blocked(&self, track: &Track) -> bool {
-        let st = self.state.read();
-        Self::is_track_blocked_in_state(&st, track)
-    }
-
-    pub fn block_artist(&self, artist: String) {
+    pub fn block_artist(self: &Arc<Self>, artist: String) {
         let trimmed = artist.trim().to_string();
         if trimmed.is_empty() {
             return;
         }
         let lower = trimmed.to_lowercase();
-        let added = {
+        let (added, cur_blocked) = {
             let mut st = self.state.write();
             let exists = st
                 .settings
@@ -160,15 +154,29 @@ impl PlayerCore {
                 .blocked_artists
                 .iter()
                 .any(|a| a.trim().to_lowercase() == lower);
-            if !exists {
+            let added = if !exists {
                 st.settings.modules.blocked_artists.push(trimmed.clone());
                 let _ = st.settings.save();
                 true
             } else {
                 false
-            }
+            };
+            let cur_blocked = st
+                .current_track
+                .as_ref()
+                .is_some_and(|t| Self::is_track_blocked_in_state(&st, t));
+            (added, cur_blocked)
         };
         if added {
+            self.clear_preload_sync();
+            let me = self.clone();
+            self.rt_handle.spawn(async move {
+                if cur_blocked {
+                    me.next_track().await;
+                } else {
+                    me.maybe_preload_next().await;
+                }
+            });
             self.emit(CoreNotification::LibraryUpdated);
             self.emit(CoreNotification::Toast(format!(
                 "Артист «{trimmed}» добавлен в чёрный список"
@@ -192,14 +200,14 @@ impl PlayerCore {
         self.emit(CoreNotification::LibraryUpdated);
     }
 
-    pub fn block_track(&self, track_id: String) {
+    pub fn block_track(self: &Arc<Self>, track_id: String) {
         let trimmed = track_id.trim().to_string();
         if trimmed.is_empty() {
             return;
         }
-        let added = {
+        let (added, cur_blocked) = {
             let mut st = self.state.write();
-            if !st
+            let added = if !st
                 .settings
                 .modules
                 .blocked_tracks
@@ -211,9 +219,23 @@ impl PlayerCore {
                 true
             } else {
                 false
-            }
+            };
+            let cur_blocked = st
+                .current_track
+                .as_ref()
+                .is_some_and(|t| Self::is_track_blocked_in_state(&st, t));
+            (added, cur_blocked)
         };
         if added {
+            self.clear_preload_sync();
+            let me = self.clone();
+            self.rt_handle.spawn(async move {
+                if cur_blocked {
+                    me.next_track().await;
+                } else {
+                    me.maybe_preload_next().await;
+                }
+            });
             self.emit(CoreNotification::LibraryUpdated);
             self.emit(CoreNotification::Toast(
                 "Трек добавлен в чёрный список".into(),
@@ -326,8 +348,9 @@ impl PlayerCore {
     }
 
     pub async fn jump_to_bookmark(self: &Arc<Self>, bm: TrackBookmark) {
-        let (is_cur_loaded, queue_match) = {
+        let (blocked, is_cur_loaded, queue_match) = {
             let st = self.state.read();
+            let blocked = Self::is_track_blocked_in_state(&st, &bm.track);
             let cur_matches = st
                 .current_track
                 .as_ref()
@@ -335,8 +358,14 @@ impl PlayerCore {
                 .unwrap_or(false);
             let audio_matches = self.audio.snapshot().track_id.as_deref() == Some(bm.track.id.as_str());
             let q_idx = st.queue.iter().position(|t| t.id == bm.track.id);
-            (cur_matches && audio_matches, q_idx)
+            (blocked, cur_matches && audio_matches, q_idx)
         };
+        if blocked {
+            self.emit(CoreNotification::Toast(
+                "Трек в чёрном списке модуля Trashbin".into(),
+            ));
+            return;
+        }
 
         if is_cur_loaded {
             self.seek_secs(bm.position_secs).await;
@@ -347,11 +376,12 @@ impl PlayerCore {
         }
 
         if let Some(idx) = queue_match {
-            self.jump_to_queue_index(idx).await;
+            self.state.write().queue_index = idx;
+            self.play_current_index_at(true, bm.position_secs).await;
+            self.sync_mobile_browse_tree();
         } else {
-            self.play_queue(vec![bm.track], 0, false).await;
+            self.play_queue_at(vec![bm.track], 0, bm.position_secs).await;
         }
-        self.seek_secs(bm.position_secs).await;
     }
 
     pub async fn load_track_credits(&self, track_id: String) {
@@ -398,6 +428,7 @@ impl PlayerCore {
                 });
             }
             Err(e) => {
+                self.emit(CoreNotification::LyricsTranslationFailed);
                 self.emit(CoreNotification::Toast(format!(
                     "Ошибка перевода текста: {e}"
                 )));
@@ -405,13 +436,16 @@ impl PlayerCore {
         }
     }
 
-    pub fn load_listening_stats(&self, days: Option<i64>) {
+    pub fn load_listening_stats(self: &Arc<Self>, days: Option<i64>) {
         let since_ts = days
             .map(|d| Utc::now().timestamp() - d.max(0) * 86_400)
             .unwrap_or(0);
-        let events = self.cache.load_play_events(since_ts, 100_000);
-        let report = stats::build_stats_report(&events);
-        self.emit(CoreNotification::ListeningStatsLoaded(report));
+        let me = self.clone();
+        self.rt_handle.spawn_blocking(move || {
+            let events = me.cache.load_play_events(since_ts, 100_000);
+            let report = stats::build_stats_report(&events);
+            me.emit(CoreNotification::ListeningStatsLoaded(report));
+        });
     }
 
     pub fn set_local_audio_override(&self, track_id: String, path: String) {
@@ -503,23 +537,6 @@ impl PlayerCore {
         self.rt_handle.spawn(async move {
             me.reload_uncensor_manifests(true).await;
         });
-    }
-
-    pub fn toggle_uncensor_manifest_url(self: &Arc<Self>, url: &str) {
-        let target = url.trim();
-        let already = self
-            .state
-            .read()
-            .settings
-            .modules
-            .effective_uncensor_manifest_urls()
-            .iter()
-            .any(|u| u == target);
-        if already {
-            self.remove_uncensor_manifest_url(target);
-        } else {
-            self.add_uncensor_manifest_url(target.to_string());
-        }
     }
 
     pub fn set_uncensor_external_warn_acked(&self, acked: bool) {
@@ -651,7 +668,16 @@ impl PlayerCore {
     }
 
     pub fn start_jam_host(self: &Arc<Self>) {
-        let port = self.state.read().settings.modules.jam_port;
+        let (jam_on, port) = {
+            let st = self.state.read();
+            (st.settings.modules.jam_enabled, st.settings.modules.jam_port)
+        };
+        if !jam_on {
+            self.emit(CoreNotification::Toast(
+                "Сначала включи модуль «Совместное прослушивание (Jam)»".into(),
+            ));
+            return;
+        }
         let initial = self.build_jam_sync_msg();
         match self
             .jam
@@ -674,6 +700,12 @@ impl PlayerCore {
     }
 
     pub fn join_jam_room(self: &Arc<Self>, url: String) {
+        if !self.state.read().settings.modules.jam_enabled {
+            self.emit(CoreNotification::Toast(
+                "Сначала включи модуль «Совместное прослушивание (Jam)»".into(),
+            ));
+            return;
+        }
         let trimmed = url.trim().to_string();
         if trimmed.is_empty() {
             self.emit(CoreNotification::Toast("Укажи адрес Jam-комнаты".into()));
@@ -716,7 +748,16 @@ impl PlayerCore {
             }
             jam::JamIncomingEvent::GuestAddedTrack(track) => {
                 let title = track.display_title();
-                self.state.write().queue.push(track);
+                let is_next = {
+                    let mut st = self.state.write();
+                    st.queue.push(track);
+                    st.queue_revision = st.queue_revision.wrapping_add(1);
+                    st.queue.len() == st.queue_index + 2
+                };
+                if is_next {
+                    self.clear_preload_sync();
+                    self.maybe_preload_next().await;
+                }
                 self.emit(CoreNotification::Toast(format!(
                     "Jam: гость добавил «{title}»"
                 )));
@@ -760,6 +801,7 @@ impl PlayerCore {
                             st.wave_generative_active = false;
                             st.queue = new_queue;
                             st.queue_index = new_idx;
+                            st.queue_revision = st.queue_revision.wrapping_add(1);
                         }
                         self.play_current_index(is_playing).await;
                         if position_secs > 1.5 {
@@ -773,6 +815,7 @@ impl PlayerCore {
                         let mut st = self.state.write();
                         st.queue = queue;
                         st.queue_index = queue_index.min(st.queue.len().saturating_sub(1));
+                        st.queue_revision = st.queue_revision.wrapping_add(1);
                     }
                     if is_playing && !cur_playing {
                         self.play();
@@ -984,6 +1027,7 @@ impl PlayerCore {
         self.audio.send(AudioCommand::SetDjConfig(dj_cfg));
         self.os_media.set_menubar_widget_enabled(macos_widget);
         self.discord.set_enabled(discord_enabled);
+        self.clear_preload_sync();
 
         self.sync_mobile_browse_tree();
         self.emit(CoreNotification::LibraryUpdated);

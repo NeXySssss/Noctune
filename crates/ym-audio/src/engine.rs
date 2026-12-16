@@ -11,7 +11,7 @@ use parking_lot::Mutex;
 use ringbuf::traits::{Observer, Producer, Split};
 use ringbuf::HeapRb;
 use rubato::{FftFixedInOut, Resampler};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::Arc;
 use std::time::Duration;
@@ -91,6 +91,7 @@ pub struct AudioTelemetry {
     pub is_playing: bool,
     pub is_buffering: bool,
     pub finished_counter: u64,
+    pub last_finished_was_error: bool,
     pub gapless_switched_track_id: Option<String>,
     pub last_error: Option<String>,
     pub dj_mixing: bool,
@@ -115,6 +116,7 @@ impl Default for AudioTelemetry {
             is_playing: false,
             is_buffering: false,
             finished_counter: 0,
+            last_finished_was_error: false,
             gapless_switched_track_id: None,
             last_error: None,
             dj_mixing: false,
@@ -273,8 +275,15 @@ pub struct AudioEngine {
     shared: Arc<OutputShared>,
     telemetry: Arc<Mutex<AudioTelemetry>>,
     base_pos_frames: Arc<AtomicU64>,
-    volume: Arc<Mutex<(f32, bool)>>,
+    pos_seq: Arc<AtomicU64>,
+    has_active_track: Arc<AtomicBool>,
     _sink: AudioSinkHandle,
+}
+
+impl Drop for AudioEngine {
+    fn drop(&mut self) {
+        let _ = self.cmd_tx.send(AudioCommand::Shutdown);
+    }
 }
 
 impl AudioEngine {
@@ -282,24 +291,33 @@ impl AudioEngine {
         let rb = HeapRb::<f32>::new(RINGBUF_SAMPLES);
         let (prod, cons) = rb.split();
 
-        let shared = Arc::new(OutputShared::new());
-        shared.dsp.lock().set_volume(initial_volume, false);
+        let shared = Arc::new(OutputShared::new(initial_volume));
 
         let sink = start_audio_sink(cons, shared.clone())?;
         let (cmd_tx, cmd_rx) = mpsc::channel::<AudioCommand>();
         let telemetry = Arc::new(Mutex::new(AudioTelemetry::default()));
         let base_pos_frames = Arc::new(AtomicU64::new(0));
-        let volume = Arc::new(Mutex::new((initial_volume.clamp(0.0, 1.0), false)));
+        let pos_seq = Arc::new(AtomicU64::new(0));
+        let has_active_track = Arc::new(AtomicBool::new(false));
 
         let dec_shared = shared.clone();
         let dec_telemetry = telemetry.clone();
         let dec_base = base_pos_frames.clone();
-        let dec_vol = volume.clone();
+        let dec_seq = pos_seq.clone();
+        let dec_active = has_active_track.clone();
 
         std::thread::Builder::new()
             .name("ym-decoder".into())
             .spawn(move || {
-                decoder_loop(cmd_rx, prod, dec_shared, dec_telemetry, dec_base, dec_vol);
+                decoder_loop(
+                    cmd_rx,
+                    prod,
+                    dec_shared,
+                    dec_telemetry,
+                    dec_base,
+                    dec_seq,
+                    dec_active,
+                );
             })
             .context("Failed to spawn audio decoder thread")?;
 
@@ -308,7 +326,8 @@ impl AudioEngine {
             shared,
             telemetry,
             base_pos_frames,
-            volume,
+            pos_seq,
+            has_active_track,
             _sink: sink,
         })
     }
@@ -321,14 +340,11 @@ impl AudioEngine {
                 self.telemetry.lock().is_playing = *p;
             }
             AudioCommand::SetVolume(v) => {
-                let mut g = self.volume.lock();
-                g.0 = v.clamp(0.0, 1.0);
-                self.shared.dsp.lock().set_volume(g.0, g.1);
+                let muted = self.shared.muted.load(Ordering::Acquire);
+                self.shared.set_volume(*v, muted);
             }
             AudioCommand::SetMuted(m) => {
-                let mut g = self.volume.lock();
-                g.1 = *m;
-                self.shared.dsp.lock().set_volume(g.0, g.1);
+                self.shared.muted.store(*m, Ordering::Release);
             }
             AudioCommand::SetEq(eq) => {
                 *self.shared.eq_dirty.lock() = Some(eq.clone());
@@ -348,21 +364,29 @@ impl AudioEngine {
         let _ = self.cmd_tx.send(cmd);
     }
 
+    /// Wait-free, lock-free audio position in seconds without mutex locking or heap allocations.
+    pub fn position_secs(&self) -> Option<f64> {
+        if !self.has_active_track.load(Ordering::Acquire) {
+            return None;
+        }
+        let total_frames = read_consistent_frames(&self.pos_seq, &self.base_pos_frames, &self.shared.played_frames);
+        Some(total_frames as f64 / OUTPUT_SAMPLE_RATE as f64)
+    }
+
     /// Approximate RMS of the latest output block before volume scaling.
     pub fn signal_level(&self) -> f32 {
         f32::from_bits(self.shared.level_bits.load(Ordering::Relaxed))
     }
 
-    /// Lock-free 32-band logarithmic real-time audio spectrum (`0.0..=1.0`, ~45 Hz .. ~15.5 kHz).
+    /// Lock-free 32-band logarithmic real-time audio spectrum (`0.0..=1.0`, ~34 Hz .. ~16 kHz).
     pub fn spectrum(&self) -> [f32; 32] {
         self.shared.spectrum()
     }
 
     pub fn snapshot(&self) -> AudioTelemetry {
         let mut snap = self.telemetry.lock().clone();
-        let played = self.shared.played_frames.load(Ordering::Relaxed);
-        let base = self.base_pos_frames.load(Ordering::Relaxed);
-        let total_frames = base.saturating_add(played);
+        let total_frames =
+            read_consistent_frames(&self.pos_seq, &self.base_pos_frames, &self.shared.played_frames);
         snap.position_secs = total_frames as f64 / OUTPUT_SAMPLE_RATE as f64;
         if snap.duration_secs > 0.0 && snap.position_secs > snap.duration_secs {
             snap.position_secs = snap.duration_secs;
@@ -374,14 +398,43 @@ impl AudioEngine {
     pub fn take_gapless_switch(&self) -> Option<String> {
         self.telemetry.lock().gapless_switched_track_id.take()
     }
+}
 
-    pub fn volume(&self) -> f32 {
-        self.volume.lock().0
+#[inline]
+fn read_consistent_frames(
+    seq: &AtomicU64,
+    base_pos_frames: &AtomicU64,
+    played_frames: &AtomicU64,
+) -> u64 {
+    for _ in 0..8 {
+        let s1 = seq.load(Ordering::Acquire);
+        if s1 & 1 == 1 {
+            std::hint::spin_loop();
+            continue;
+        }
+        let base = base_pos_frames.load(Ordering::Acquire);
+        let played = played_frames.load(Ordering::Acquire);
+        let s2 = seq.load(Ordering::Acquire);
+        if s1 == s2 {
+            return base.saturating_add(played);
+        }
     }
+    base_pos_frames
+        .load(Ordering::Relaxed)
+        .saturating_add(played_frames.load(Ordering::Relaxed))
+}
 
-    pub fn is_muted(&self) -> bool {
-        self.volume.lock().1
-    }
+#[inline]
+fn reset_position_seqlock(
+    seq: &AtomicU64,
+    base_pos_frames: &AtomicU64,
+    played_frames: &AtomicU64,
+    new_base: u64,
+) {
+    seq.fetch_add(1, Ordering::AcqRel);
+    base_pos_frames.store(new_base, Ordering::Release);
+    played_frames.store(0, Ordering::Release);
+    seq.fetch_add(1, Ordering::Release);
 }
 
 fn format_stream_quality(
@@ -440,8 +493,8 @@ fn format_stream_quality(
         (Some(frames), Some(rate)) if frames > 0 && rate > 0 => frames as f64 / rate as f64,
         _ => req_duration_ms as f64 / 1000.0,
     };
-    if let Some(bytes) = byte_len.filter(|&b| b > 0) {
-        if dur_secs > 1.0 {
+    if let Some(bytes) = byte_len.filter(|&b| b > 0)
+        && dur_secs > 1.0 {
             let raw_kbps = (bytes as f64 * 8.0) / (dur_secs * 1000.0);
             const TIERS: &[u32] = &[64, 96, 128, 160, 192, 224, 256, 320];
             let snapped = TIERS
@@ -456,7 +509,6 @@ fn format_stream_quality(
                 .unwrap_or_else(|| (raw_kbps.round() as u32).clamp(32, 1500));
             return Some(format!("{codec_label} {snapped}"));
         }
-    }
     Some(codec_label.to_string())
 }
 
@@ -469,6 +521,7 @@ struct ActiveDecoder {
     resampler: Option<FftFixedInOut<f32>>,
     resamp_in_l: Vec<f32>,
     resamp_in_r: Vec<f32>,
+    resamp_scratch: [Vec<f32>; 2],
     pending_out: Vec<f32>,
     pending_offset: usize,
     decoded_frames: u64,
@@ -526,6 +579,7 @@ impl ActiveDecoder {
             resampler,
             resamp_in_l: Vec::with_capacity(4096),
             resamp_in_r: Vec::with_capacity(4096),
+            resamp_scratch: [Vec::with_capacity(1024), Vec::with_capacity(1024)],
             pending_out: Vec::with_capacity(8192),
             pending_offset: 0,
             decoded_frames: 0,
@@ -549,6 +603,9 @@ impl ActiveDecoder {
             },
         )?;
         self.decoder.reset();
+        if let Some(ref mut rs) = self.resampler {
+            rs.reset();
+        }
         self.resamp_in_l.clear();
         self.resamp_in_r.clear();
         self.pending_out.clear();
@@ -608,9 +665,11 @@ impl ActiveDecoder {
                 }
                 let needed = rs.input_frames_next();
                 while self.resamp_in_l.len() >= needed {
-                    let chunk_l: Vec<f32> = self.resamp_in_l.drain(..needed).collect();
-                    let chunk_r: Vec<f32> = self.resamp_in_r.drain(..needed).collect();
-                    let out = rs.process(&[chunk_l, chunk_r], None)?;
+                    self.resamp_scratch[0].clear();
+                    self.resamp_scratch[1].clear();
+                    self.resamp_scratch[0].extend(self.resamp_in_l.drain(..needed));
+                    self.resamp_scratch[1].extend(self.resamp_in_r.drain(..needed));
+                    let out = rs.process(&self.resamp_scratch, None)?;
                     if out.len() == 2 {
                         let n = out[0].len();
                         self.pending_out.reserve(n * 2);
@@ -646,8 +705,6 @@ struct ActiveNeuralPlayback {
     transition: PreRenderedTransition,
     /// Current sample offset (interleaved stereo, always even) in `transition.pcm_48k`.
     offset: usize,
-    /// Short 20ms tail splice from Deck A blended over the first 20ms of `pcm_48k`.
-    entry_blend: Vec<f32>,
     /// Short 20ms tail of `pcm_48k` saved to blend cleanly into Deck B on handoff.
     exit_blend_frames: usize,
 }
@@ -668,11 +725,9 @@ fn decoder_loop(
     shared: Arc<OutputShared>,
     telemetry: Arc<Mutex<AudioTelemetry>>,
     base_pos_frames: Arc<AtomicU64>,
-    _volume: Arc<Mutex<(f32, bool)>>,
+    pos_seq: Arc<AtomicU64>,
+    has_active_track: Arc<AtomicBool>,
 ) {
-    // Keep sink norm_gain fixed at 1.0 FOREVER — all R128 loudness scaling happens per-sample
-    // BEFORE pushing into ringbuf so there is NEVER a volume spike/dip across transitions!
-    shared.dsp.lock().set_norm_gain(1.0);
 
     let mut active: Option<ActiveDecoder> = None;
     let mut preloaded: Option<ActiveDecoder> = None;
@@ -763,7 +818,9 @@ fn decoder_loop(
                     preload_inflight_id = None;
                     let opened = if preloaded
                         .as_ref()
-                        .map(|p| p.req.track_id == req.track_id)
+                        .map(|p| {
+                            p.req.track_id == req.track_id && p.req.media.same_source(&req.media)
+                        })
                         .unwrap_or(false)
                     {
                         let mut d = preloaded.take().unwrap();
@@ -779,14 +836,13 @@ fn decoder_loop(
                     match opened {
                         Ok(mut dec) => {
                             let mut init_frame = 0u64;
-                            if req.start_position_secs > 0.25 {
-                                if let Ok(fpos) = dec.seek(req.start_position_secs) {
+                            if req.start_position_secs > 0.25
+                                && let Ok(fpos) = dec.seek(req.start_position_secs) {
                                     init_frame = fpos;
                                 }
-                            }
                             shared.flush_requested.store(true, Ordering::Release);
-                            base_pos_frames.store(init_frame, Ordering::Relaxed);
-                            shared.played_frames.store(0, Ordering::Relaxed);
+                            reset_position_seqlock(&pos_seq, &base_pos_frames, &shared.played_frames, init_frame);
+                            has_active_track.store(true, Ordering::Release);
                             let cur_bpm = dec
                                 .req
                                 .dj_analysis
@@ -817,7 +873,9 @@ fn decoder_loop(
                         Err(e) => {
                             tracing::error!("Failed to open audio stream for {}: {e:#}", req.track_id);
                             active = None;
+                            has_active_track.store(false, Ordering::Release);
                             let mut t = telemetry.lock();
+                            t.track_id = None;
                             t.stream_quality = None;
                             t.is_buffering = false;
                             t.is_playing = false;
@@ -873,22 +931,20 @@ fn decoder_loop(
                 Ok(AudioCommand::UpdateTrackDjAnalysis { track_id, analysis }) => {
                     let bpm_opt = (analysis.bpm > 0.0).then_some(analysis.bpm);
                     let cam_opt = (!analysis.camelot.is_empty()).then(|| analysis.camelot.clone());
-                    if let Some(ref mut dec) = active {
-                        if dec.req.track_id == track_id {
+                    if let Some(ref mut dec) = active
+                        && dec.req.track_id == track_id {
                             dec.req.dj_analysis = Some(analysis.clone());
                             let mut t = telemetry.lock();
                             t.current_bpm = bpm_opt;
                             t.current_camelot = cam_opt.clone();
                         }
-                    }
-                    if let Some(ref mut pdec) = preloaded {
-                        if pdec.req.track_id == track_id {
+                    if let Some(ref mut pdec) = preloaded
+                        && pdec.req.track_id == track_id {
                             pdec.req.dj_analysis = Some(analysis);
                             let mut t = telemetry.lock();
                             t.next_bpm = bpm_opt;
                             t.next_camelot = cam_opt;
                         }
-                    }
                 }
                 Ok(AudioCommand::SetPreRenderedTransition(tr)) => {
                     if active_neural.is_none() && dj_proc.is_none() {
@@ -934,8 +990,7 @@ fn decoder_loop(
                         match dec.seek(secs) {
                             Ok(frame_pos) => {
                                 shared.flush_requested.store(true, Ordering::Release);
-                                base_pos_frames.store(frame_pos, Ordering::Relaxed);
-                                shared.played_frames.store(0, Ordering::Relaxed);
+                                reset_position_seqlock(&pos_seq, &base_pos_frames, &shared.played_frames, frame_pos);
                                 flush_ring = true;
                                 let mut t = telemetry.lock();
                                 t.dj_mixing = false;
@@ -956,10 +1011,11 @@ fn decoder_loop(
                     pending_neural = None;
                     active = None;
                     preloaded = None;
+                    has_active_track.store(false, Ordering::Release);
                     speed_pitch.reset();
-                    base_pos_frames.store(0, Ordering::Relaxed);
-                    shared.played_frames.store(0, Ordering::Relaxed);
+                    reset_position_seqlock(&pos_seq, &base_pos_frames, &shared.played_frames, 0);
                     let mut t = telemetry.lock();
+                    t.track_id = None;
                     t.stream_quality = None;
                     t.is_playing = false;
                     t.is_buffering = false;
@@ -977,13 +1033,35 @@ fn decoder_loop(
                     speed,
                     pitch_semitones,
                 }) => {
+                    let prev_s = speed_pitch.speed();
+                    let prev_p = speed_pitch.pitch_semitones();
                     speed_pitch.set_params(speed, pitch_semitones);
-                    shared
-                        .speed_bits
-                        .store(speed_pitch.speed().to_bits(), Ordering::Relaxed);
+                    let new_s = speed_pitch.speed();
+                    let new_p = speed_pitch.pitch_semitones();
+                    shared.speed_bits.store(new_s.to_bits(), Ordering::Relaxed);
+                    let changed = (new_s - prev_s).abs() > 0.005 || (new_p - prev_p).abs() > 0.02;
+                    if changed && dj_proc.is_none() && active_neural.is_none()
+                        && let Some(ref mut dec) = active {
+                            let cur_frames = read_consistent_frames(
+                                &pos_seq,
+                                &base_pos_frames,
+                                &shared.played_frames,
+                            );
+                            let cur_secs = cur_frames as f64 / OUTPUT_SAMPLE_RATE as f64;
+                            if let Ok(frame_pos) = dec.seek(cur_secs) {
+                                shared.flush_requested.store(true, Ordering::Release);
+                                reset_position_seqlock(
+                                    &pos_seq,
+                                    &base_pos_frames,
+                                    &shared.played_frames,
+                                    frame_pos,
+                                );
+                                flush_ring = true;
+                            }
+                        }
                     let mut t = telemetry.lock();
-                    t.speed = speed_pitch.speed();
-                    t.pitch_semitones = speed_pitch.pitch_semitones();
+                    t.speed = new_s;
+                    t.pitch_semitones = new_p;
                 }
                 Ok(AudioCommand::SetPlaying(_))
                 | Ok(AudioCommand::SetVolume(_))
@@ -994,13 +1072,15 @@ fn decoder_loop(
         }
 
         if flush_ring {
-            // Wait up to ~25ms for the real-time audio sink to consume the flush flag so we never
-            // push fresh samples of a new/seeked track before the old ringbuf tail is discarded.
-            for _ in 0..12 {
-                if !shared.flush_requested.load(Ordering::Acquire) {
-                    break;
+            // Wait for the real-time audio sink to consume the flush flag while playing so
+            // fresh samples are never discarded by a delayed flush across large buffers.
+            if shared.playing.load(Ordering::Acquire) {
+                for _ in 0..40 {
+                    if !shared.flush_requested.load(Ordering::Acquire) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
                 }
-                std::thread::sleep(Duration::from_millis(2));
             }
             flush_ring = false;
         }
@@ -1098,7 +1178,6 @@ fn decoder_loop(
                 active_neural = Some(ActiveNeuralPlayback {
                     transition: tr,
                     offset: entry_offset_samples,
-                    entry_blend,
                     exit_blend_frames: (OUTPUT_SAMPLE_RATE as usize) * 60 / 1000, // 60ms needle for exact exit lock!
                 });
                 let mut t = telemetry.lock();
@@ -1113,8 +1192,7 @@ fn decoder_loop(
         if active_neural.is_none()
             && dj_proc.is_none()
             && (dj_cfg.enabled || crossfade_secs > 0.5 || manual_mix_now)
-        {
-            if let Some(ref mut next_dec) = preloaded {
+            && let Some(ref mut next_dec) = preloaded {
                 let dur_a = dec.req.duration_ms as f64 / 1000.0;
                 let use_dj = dj_cfg.enabled || manual_mix_now;
                 let t_secs = if use_dj {
@@ -1192,13 +1270,11 @@ fn decoder_loop(
                     );
 
                     // Always cue Deck B cleanly to its intro_cue_secs (leading silence skip only, never mid-lyric!)
-                    if use_dj {
-                        if let Some(ref b) = next_dec.req.dj_analysis {
-                            if b.intro_cue_secs > 0.15 && b.intro_cue_secs < 6.0 {
+                    if use_dj
+                        && let Some(ref b) = next_dec.req.dj_analysis
+                            && b.intro_cue_secs > 0.15 && b.intro_cue_secs < 6.0 {
                                 let _ = next_dec.seek(b.intro_cue_secs);
                             }
-                        }
-                    }
 
                     let fx_name = proc.fx_label.to_string();
                     let next_tid = next_dec.req.track_id.clone();
@@ -1210,7 +1286,6 @@ fn decoder_loop(
                     t.dj_next_track_id = Some(next_tid);
                 }
             }
-        }
 
         // Wait briefly if ringbuf has plenty of samples already
         if prod.vacant_len() < 2048 {
@@ -1251,7 +1326,6 @@ fn decoder_loop(
             // Deck B (~420ms window around `resume_b_at_secs`) so exit has 0.00ms beat jump & 0.00 dB jump!
             let finished_np = active_neural.take().unwrap();
             let tail_slice = &finished_np.transition.pcm_48k[finished_np.offset..];
-            let _ = &finished_np.entry_blend;
 
             if let Some(mut next_dec) = preloaded.take() {
                 let gain_b = track_norm_gain(&next_dec.req, norm_enabled);
@@ -1315,7 +1389,7 @@ fn decoder_loop(
                     mix_out_buf.push(tail_slice[idx_t] * w_a + bl * w_b);
                     mix_out_buf.push(tail_slice[idx_t + 1] * w_a + br * w_b);
                 }
-                push_all_pcm(&mut prod, &mix_out_buf, &mut scaled_buf, &mut speed_pitch);
+                push_all_pcm(&mut prod, &mix_out_buf, &mut scaled_buf, &mut speed_pitch, &shared.playing);
 
                 // Put the EXACT unscaled remaining frames of `raw_b_window` right after `matched_lag + tail_frames`
                 // back at the front of `next_dec.pending_out` so Deck B continues without missing ONE sample!
@@ -1350,8 +1424,7 @@ fn decoder_loop(
                     .map(|a| a.camelot.clone())
                     .filter(|s| !s.is_empty());
 
-                base_pos_frames.store(cur_deck_b_pos, Ordering::Relaxed);
-                shared.played_frames.store(0, Ordering::Relaxed);
+                reset_position_seqlock(&pos_seq, &base_pos_frames, &shared.played_frames, cur_deck_b_pos);
                 let next_q = next_dec.stream_quality.clone();
                 active = Some(next_dec);
 
@@ -1409,7 +1482,7 @@ fn decoder_loop(
                     let consumed_frames =
                         proc.mix_frames(&dec.pending_out[dec.pending_offset..], &mut mix_out_buf);
                     dec.pending_offset += consumed_frames * 2;
-                    push_all_pcm(&mut prod, &mix_out_buf, &mut scaled_buf, &mut speed_pitch);
+                    push_all_pcm(&mut prod, &mix_out_buf, &mut scaled_buf, &mut speed_pitch, &shared.playing);
                     telemetry.lock().dj_mix_progress = proc.progress();
                 } else {
                     promote_next = true;
@@ -1461,8 +1534,7 @@ fn decoder_loop(
                         .map(|a| a.camelot.clone())
                         .filter(|s| !s.is_empty());
 
-                    base_pos_frames.store(cur_deck_b_pos, Ordering::Relaxed);
-                    shared.played_frames.store(0, Ordering::Relaxed);
+                    reset_position_seqlock(&pos_seq, &base_pos_frames, &shared.played_frames, cur_deck_b_pos);
                     let next_q = next_dec.stream_quality.clone();
                     active = Some(next_dec);
 
@@ -1531,8 +1603,7 @@ fn decoder_loop(
                         .as_ref()
                         .map(|a| a.camelot.clone())
                         .filter(|s| !s.is_empty());
-                    base_pos_frames.store(0, Ordering::Relaxed);
-                    shared.played_frames.store(0, Ordering::Relaxed);
+                    reset_position_seqlock(&pos_seq, &base_pos_frames, &shared.played_frames, 0);
                     let next_q = next_dec.stream_quality.clone();
                     active = Some(next_dec);
                     let mut t = telemetry.lock();
@@ -1557,20 +1628,27 @@ fn decoder_loop(
                         continue;
                     }
                     active = None;
+                    has_active_track.store(false, Ordering::Release);
                     shared.playing.store(false, Ordering::Release);
                     let mut t = telemetry.lock();
+                    t.track_id = None;
                     t.stream_quality = None;
                     t.is_playing = false;
+                    t.last_finished_was_error = false;
                     t.finished_counter = t.finished_counter.wrapping_add(1);
                 }
             }
             Err(e) => {
                 tracing::error!("Audio decode error: {e:#}");
                 active = None;
+                has_active_track.store(false, Ordering::Release);
                 shared.playing.store(false, Ordering::Release);
                 let mut t = telemetry.lock();
+                t.track_id = None;
+                t.stream_quality = None;
                 t.is_playing = false;
                 t.last_error = Some(format!("Ошибка воспроизведения: {e}"));
+                t.last_finished_was_error = true;
                 t.finished_counter = t.finished_counter.wrapping_add(1);
             }
         }
@@ -1617,9 +1695,13 @@ fn push_all_pcm(
     slice: &[f32],
     scaled_buf: &mut Vec<f32>,
     speed_pitch: &mut SpeedPitchProcessor,
+    playing: &AtomicBool,
 ) {
     let mut off = 0;
     while off < slice.len() || speed_pitch.has_pending() {
+        if !playing.load(Ordering::Acquire) {
+            break;
+        }
         let consumed = push_pcm_chunk(prod, &slice[off..], 1.0, scaled_buf, speed_pitch);
         off += consumed;
         if (off < slice.len() || speed_pitch.has_pending())

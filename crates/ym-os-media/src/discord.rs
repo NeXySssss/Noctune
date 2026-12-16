@@ -371,28 +371,26 @@ impl DiscordIpcSocket {
 
         let mut dirs: Vec<PathBuf> = Vec::new();
         for key in ["XDG_RUNTIME_DIR", "TMPDIR", "TMP", "TEMP"] {
-            if let Ok(val) = std::env::var(key) {
-                if !val.is_empty() {
+            if let Ok(val) = std::env::var(key)
+                && !val.is_empty() {
                     let base = PathBuf::from(&val);
                     dirs.push(base.clone());
                     dirs.push(base.join("app/com.discordapp.Discord"));
                     dirs.push(base.join("app/dev.vencord.Vesktop"));
                     dirs.push(base.join("snap.discord"));
                 }
-            }
         }
         dirs.push(PathBuf::from("/tmp"));
 
         for dir in dirs {
             for i in 0..10 {
                 let candidate = dir.join(format!("discord-ipc-{i}"));
-                if candidate.exists() {
-                    if let Ok(stream) = UnixStream::connect(&candidate) {
+                if candidate.exists()
+                    && let Ok(stream) = UnixStream::connect(&candidate) {
                         let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
                         let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
                         return Ok(Self { stream });
                     }
-                }
             }
         }
         anyhow::bail!("No Discord IPC socket found")

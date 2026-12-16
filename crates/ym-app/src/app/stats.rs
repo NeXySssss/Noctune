@@ -76,6 +76,16 @@ fn stats_section_card(
     card_shell().p_5().flex().flex_col().gap_3().child(header).child(body)
 }
 
+struct RankedRowArgs {
+    id: String,
+    rank: usize,
+    title: String,
+    subtitle: Option<String>,
+    total_secs: f64,
+    plays: u32,
+    share: f32,
+}
+
 impl YmApp {
     fn reload_stats(&mut self, days: Option<i64>, cx: &mut Context<Self>) {
         self.stats_days = days;
@@ -155,9 +165,9 @@ impl YmApp {
                 div().id("stats_empty_reload_btn").mt_1().px_4().py_2().rounded(px(8.))
                     .bg(theme::accent_gold()).hover(|s| s.bg(theme::accent_gold_hover()))
                     .cursor_pointer().flex().items_center().gap_2()
-                    .text_xs().font_weight(FontWeight::BOLD).text_color(theme::text_dark()).whitespace_nowrap()
+                    .text_xs().font_weight(FontWeight::BOLD).text_color(theme::text_on_accent()).whitespace_nowrap()
                     .on_click(cx.listener(|this, _, _, cx| this.reload_stats(this.stats_days, cx)))
-                    .child(icon(Icon::Repeat, 13.0, theme::text_dark()))
+                    .child(icon(Icon::Repeat, 13.0, theme::text_on_accent()))
                     .child(btn_label),
             )
     }
@@ -217,8 +227,7 @@ impl YmApp {
         let max_f = max_bucket.max(1) as f32;
 
         let mut bars_row = div().w_full().flex().items_end().gap(px(4.0));
-        for hour in 0..24usize {
-            let count = rep.hourly_plays[hour];
+        for (hour, &count) in rep.hourly_plays.iter().enumerate() {
             let ratio = count as f32 / max_f;
             let is_peak = max_bucket > 0 && count > 0 && ratio >= 0.72;
             let is_top_peak = max_bucket > 0 && hour == peak_hour;
@@ -253,16 +262,16 @@ impl YmApp {
         stats_section_card(Icon::Wave, theme::accent_gold(), "Активность по часам суток", peak_lbl, plot)
     }
 
-    fn render_ranked_row(
-        &self,
-        id: String,
-        rank: usize,
-        title: String,
-        subtitle: Option<String>,
-        total_secs: f64,
-        plays: u32,
-        share: f32,
-    ) -> gpui::Stateful<gpui::Div> {
+    fn render_ranked_row(&self, row: RankedRowArgs) -> gpui::Stateful<gpui::Div> {
+        let RankedRowArgs {
+            id,
+            rank,
+            title,
+            subtitle,
+            total_secs,
+            plays,
+            share,
+        } = row;
         let (rank_color, bar_color) = rank_style(rank);
 
         div().id(SharedString::from(id)).w_full().min_w_0().px_3().py_2().rounded(px(8.))
@@ -299,15 +308,15 @@ impl YmApp {
                 let share = (t.plays as f32 / max_plays).clamp(0.06, 1.0);
                 let (tid, title_q, artist_q) = (t.track_id.clone(), t.title.clone(), t.artist.clone());
                 list = list.child(
-                    self.render_ranked_row(
-                        format!("stats_top_track_{i}"),
-                        i + 1,
-                        non_empty_or(&t.title, "Без названия"),
-                        Some(non_empty_or(&t.artist, "Неизвестный артист")),
-                        t.total_secs,
-                        t.plays,
+                    self.render_ranked_row(RankedRowArgs {
+                        id: format!("stats_top_track_{i}"),
+                        rank: i + 1,
+                        title: non_empty_or(&t.title, "Без названия"),
+                        subtitle: Some(non_empty_or(&t.artist, "Неизвестный артист")),
+                        total_secs: t.total_secs,
+                        plays: t.plays,
                         share,
-                    )
+                    })
                     .on_click(cx.listener(move |this, _, _, cx| this.play_or_search_stat_track(&tid, &title_q, &artist_q, cx))),
                 );
             }
@@ -328,7 +337,15 @@ impl YmApp {
                 let share = (a.plays as f32 / max_plays).clamp(0.06, 1.0);
                 let artist_click = a.artist.clone();
                 list = list.child(
-                    self.render_ranked_row(format!("stats_top_artist_{i}"), i + 1, a.artist.clone(), None, a.total_secs, a.plays, share)
+                    self.render_ranked_row(RankedRowArgs {
+                        id: format!("stats_top_artist_{i}"),
+                        rank: i + 1,
+                        title: a.artist.clone(),
+                        subtitle: None,
+                        total_secs: a.total_secs,
+                        plays: a.plays,
+                        share,
+                    })
                         .on_click(cx.listener(move |this, _, _, cx| {
                             let q = artist_click.trim().to_string();
                             if !q.is_empty() {

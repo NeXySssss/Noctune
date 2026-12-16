@@ -48,6 +48,11 @@ impl PlayerCore {
                     Some("LOCAL".to_string()),
                 ));
             }
+            self.emit(CoreNotification::Toast(format!(
+                "Локальная подмена для «{}» не найдена: {}",
+                track.display_title(),
+                path.display()
+            )));
         }
 
         // 2. Offline local file takes priority — zero network, instant play!
@@ -88,7 +93,7 @@ impl PlayerCore {
                     .send()
                     .await
                 {
-                    Ok(resp) if resp.status().as_u16() == 405 => {
+                    Ok(resp) if !resp.status().is_success() => {
                         self.http
                             .get(&url)
                             .header("Range", "bytes=0-0")
@@ -151,9 +156,9 @@ impl PlayerCore {
                 .as_ref()
                 .and_then(|m| m.audio_source_ids.get(&track.id).cloned())
                 .filter(|id| !id.is_empty() && id != &track.id);
-            if let Some(alt_id) = alt_source_id {
-                if let Ok(info) = cli.get_file_info(&alt_id, quality).await {
-                    if let Some(url) = info.best_url().map(|s| s.to_string()) {
+            if let Some(alt_id) = alt_source_id
+                && let Ok(info) = cli.get_file_info(&alt_id, quality).await
+                    && let Some(url) = info.best_url().map(|s| s.to_string()) {
                         let badge = info.badge();
                         let key_hex = if info.transport == "encraw" {
                             info.key.clone()
@@ -179,8 +184,6 @@ impl PlayerCore {
                             Some("UNCENSOR".to_string()),
                         ));
                     }
-                }
-            }
         }
 
         let (stream_track_id, mut uncensor_badge) = if prefer_original {
@@ -259,6 +262,14 @@ impl PlayerCore {
 
 
     pub(super) async fn play_current_index(self: &Arc<Self>, start_playing: bool) {
+        self.play_current_index_at(start_playing, 0.0).await;
+    }
+
+    pub(super) async fn play_current_index_at(
+        self: &Arc<Self>,
+        start_playing: bool,
+        start_position_secs: f64,
+    ) {
         let my_gen = self
             .play_generation
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
@@ -352,17 +363,29 @@ impl PlayerCore {
         self.state.write().history_tracks = self.cache.load_history(100);
 
         match self.resolve_track_request(&track, start_playing).await {
-            Ok((req, badge, uncensor_badge)) => {
+            Ok((mut req, badge, uncensor_badge)) => {
                 // Drop stale async load if the user already skipped to another track!
                 if self.play_generation.load(std::sync::atomic::Ordering::Acquire) != my_gen {
                     return;
                 }
+                if start_position_secs > 0.0 {
+                    let dur = track.duration_secs();
+                    req.start_position_secs = if dur > 1.0 {
+                        start_position_secs.clamp(0.0, (dur - 0.5).max(0.0))
+                    } else {
+                        start_position_secs.max(0.0)
+                    };
+                }
+                let start_pos = req.start_position_secs;
+                self.current_track_gen
+                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                 {
                     let mut st = self.state.write();
                     st.queue_index = target_idx.min(st.queue.len().saturating_sub(1));
                     st.current_track = Some(track.clone());
                     st.quality_badge = badge;
                     st.current_track_uncensor_badge = uncensor_badge;
+                    st.position_secs = start_pos;
                     st.is_playing = start_playing;
                     st.dj_neural_status.clear();
                 }
@@ -486,6 +509,17 @@ impl PlayerCore {
 
 
     pub(super) async fn report_previous_play(&self, finished: bool) {
+        let tr_gen = self
+            .current_track_gen
+            .load(std::sync::atomic::Ordering::Acquire);
+        if tr_gen == 0
+            || self
+                .last_reported_track_gen
+                .swap(tr_gen, std::sync::atomic::Ordering::AcqRel)
+                == tr_gen
+        {
+            return;
+        }
         let (track, pos, dur, wave, stats_enabled, bpm) = {
             let st = self.state.read();
             let tr = st.current_track.clone();
@@ -556,8 +590,8 @@ impl PlayerCore {
                     let st = me.state.read();
                     (st.current_track.clone(), st.position_secs)
                 };
-                if let Some(tr) = track {
-                    if let Ok((mut req, badge, uncensor_badge)) =
+                if let Some(tr) = track
+                    && let Ok((mut req, badge, uncensor_badge)) =
                         me.resolve_track_request(&tr, true).await
                     {
                         req.start_position_secs = pos;
@@ -568,13 +602,14 @@ impl PlayerCore {
                             st.is_playing = true;
                         }
                         *me.active_track_req.write() = Some(req.clone());
+                        me.current_track_gen
+                            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                         me.spawn_dj_analyze(&req);
                         me.audio.send(AudioCommand::LoadTrack(req));
                         me.trigger_dynamic_lights_for_track(&tr);
                         me.broadcast_jam_state_if_host();
                         me.maybe_preload_next().await;
                     }
-                }
             });
             return;
         }
@@ -653,20 +688,37 @@ impl PlayerCore {
         }
         let prev_idx = {
             let st = self.state.read();
-            if st.queue.is_empty() {
+            let len = st.queue.len();
+            if len == 0 {
                 None
-            } else if st.queue_index > 0 {
-                Some(st.queue_index - 1)
-            } else if st.repeat == RepeatMode::Playlist {
-                Some(st.queue.len() - 1)
             } else {
-                Some(0)
+                let mut found = None;
+                for idx in (0..st.queue_index).rev() {
+                    if !Self::is_track_blocked_in_state(&st, &st.queue[idx]) {
+                        found = Some(idx);
+                        break;
+                    }
+                }
+                if found.is_none() && st.repeat == RepeatMode::Playlist {
+                    for idx in (st.queue_index + 1..len).rev() {
+                        if !Self::is_track_blocked_in_state(&st, &st.queue[idx]) {
+                            found = Some(idx);
+                            break;
+                        }
+                    }
+                }
+                if found.is_none() && !Self::is_track_blocked_in_state(&st, &st.queue[st.queue_index]) {
+                    found = Some(st.queue_index);
+                }
+                found
             }
         };
         if let Some(idx) = prev_idx {
             self.state.write().queue_index = idx;
             self.play_current_index(true).await;
-        self.sync_mobile_browse_tree();
+            self.sync_mobile_browse_tree();
+        } else {
+            self.seek_secs(0.0).await;
         }
     }
 

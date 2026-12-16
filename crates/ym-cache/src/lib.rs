@@ -3,6 +3,6 @@ pub mod store;
 
 pub use settings::{
     cache_dir, config_dir, data_dir, set_storage_root, AppSettings, LibraryFolder, ModulesConfig,
-    NoctuneBackup, PlaybackSession, RepeatMode, TrackBookmark, WavePreset,
+    NoctuneBackup, PlaybackSession, RepeatMode, TrackBookmark, WavePreset, WavePresetDraft,
 };
 pub use store::{CacheStore, OfflineEntry, PlayEventRecord};

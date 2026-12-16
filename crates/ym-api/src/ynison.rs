@@ -29,10 +29,6 @@ impl YnisonClient {
         }
     }
 
-    pub fn device_id(&self) -> &str {
-        &self.device_id
-    }
-
     fn build_ws_proto(&self, redirect_ticket: Option<&str>) -> String {
         let device_info = json!({
             "app_name": "YandexMusicDesktop",
@@ -141,13 +137,10 @@ impl YnisonClient {
                 .await
                 .ok()
                 .flatten()
-        {
-            if let Ok(txt) = reply.to_text() {
-                if let Ok(v) = serde_json::from_str::<serde_json::Value>(txt) {
+            && let Ok(txt) = reply.to_text()
+                && let Ok(v) = serde_json::from_str::<serde_json::Value>(txt) {
                     snap = parse_ynison_state(&v);
                 }
-            }
-        }
         let _ = hub_ws.close(None).await;
         Ok(snap)
     }
@@ -184,16 +177,14 @@ fn parse_ynison_state(v: &serde_json::Value) -> YnisonSnapshot {
             .get("current_playable_index")
             .and_then(|x| x.as_i64())
             .unwrap_or(-1);
-        if idx >= 0 {
-            if let Some(list) = pq.get("playable_list").and_then(|x| x.as_array()) {
-                if let Some(item) = list.get(idx as usize) {
+        if idx >= 0
+            && let Some(list) = pq.get("playable_list").and_then(|x| x.as_array())
+                && let Some(item) = list.get(idx as usize) {
                     snap.current_track_id = item
                         .get("playable_id")
                         .and_then(|x| x.as_str())
                         .map(str::to_string);
                 }
-            }
-        }
     }
     snap
 }

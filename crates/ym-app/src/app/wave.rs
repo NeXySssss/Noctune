@@ -9,15 +9,6 @@ use gpui::{
 };
 use ym_api::RotorStationItem;
 
-/// Readable foreground ink (dark on bright accents like Gold/Amber, white on Crimson/Violet).
-fn accent_ink(accent: Hsla) -> Hsla {
-    if accent.l > 0.58 {
-        theme::text_dark()
-    } else {
-        theme::white()
-    }
-}
-
 fn station_category_label(item_type: &str) -> &'static str {
     match item_type {
         "micro-genre" => "Микрожанр",
@@ -83,10 +74,10 @@ impl YmApp {
     pub(super) fn render_wave(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let accent = theme::accent_gold();
         let accent_hover = theme::accent_gold_hover();
-        let ink = accent_ink(accent);
+        let ink = theme::text_on_accent();
         let surface = theme::bg_card();
         let surface_2 = theme::bg_chip();
-        let recessed = rgba(0x0c0c0fdd);
+        let recessed = theme::bg_recessed();
 
         let wave_playing = self.ui.wave_active && self.ui.is_playing;
         let has_mix = !self.selected_wave_seeds.is_empty() || self.wave_base_seed.is_some();
@@ -120,7 +111,7 @@ impl YmApp {
         };
 
         let center_w = self.center_w();
-        let wide_bento = center_w >= 720.0;
+        let wide_bento = center_w >= 860.0;
 
         // ── 01. Full-Bleed Atmospheric Hero (ZERO box border, ZERO eyebrow clutter) ──
         let disc_phase = if wave_playing {
@@ -180,11 +171,12 @@ impl YmApp {
                     }),
             );
 
+        type WaveAction = Box<dyn Fn(&mut YmApp, &mut gpui::Window, &mut Context<YmApp>)>;
         let quiet_action = |id: &'static str,
                             ic: Icon,
                             ic_col: Hsla,
                             label: &'static str,
-                            on_click: Box<dyn Fn(&mut Self, &mut gpui::Window, &mut Context<Self>)>| {
+                            on_click: WaveAction| {
             div()
                 .id(id)
                 .flex()
@@ -282,11 +274,12 @@ impl YmApp {
         let no_explicit = !self.ui.settings.wave_allow_explicit;
         let child_safe = self.ui.settings.wave_child_safe;
 
+        type WaveTapAction = Box<dyn Fn(&mut YmApp, &mut Context<YmApp>)>;
         let switch_row_item = |id: &'static str,
                                toggle_id: &'static str,
                                label: &'static str,
                                on: bool,
-                               on_tap: Box<dyn Fn(&mut Self, &mut Context<Self>)>| {
+                               on_tap: WaveTapAction| {
             div()
                 .id(id)
                 .flex()
@@ -528,7 +521,7 @@ impl YmApp {
             .child(controls_bar);
 
         // ── 02. Studio Bento Grid (Left: Vibe Mixer | Right: Tactile XY Energy Map) ──
-        let mixer_card = self.render_wave_mixer_card(accent, accent_hover, ink, surface, surface_2, recessed, cx);
+        let mixer_card = self.render_wave_mixer_card(cx);
         let xy_card = self.render_wave_xy_card(accent, surface, recessed, cx);
 
         let bento_row = if wide_bento {
@@ -551,8 +544,7 @@ impl YmApp {
         let presets_block = self.render_wave_presets_block(accent, surface, surface_2, cx);
 
         // ── 04. Stations (700) & Generative Neuromusic Explorer ──
-        let catalog_block =
-            self.render_wave_catalog_block(accent, ink, surface, surface_2, recessed, center_w, cx);
+        let catalog_block = self.render_wave_catalog_block(center_w, cx);
 
         div()
             .flex()
@@ -649,17 +641,13 @@ impl YmApp {
         .flex_shrink_0()
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn render_wave_mixer_card(
-        &self,
-        accent: Hsla,
-        accent_hover: Hsla,
-        ink: Hsla,
-        surface: Hsla,
-        surface_2: Hsla,
-        recessed: gpui::Rgba,
-        cx: &mut Context<Self>,
-    ) -> gpui::Div {
+    fn render_wave_mixer_card(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let accent = theme::accent_gold();
+        let accent_hover = theme::accent_gold_hover();
+        let ink = theme::text_on_accent();
+        let surface = theme::bg_card();
+        let surface_2 = theme::bg_chip();
+        let recessed = theme::bg_recessed();
         let has_mix = !self.selected_wave_seeds.is_empty() || self.wave_base_seed.is_some();
         let mix_count =
             self.selected_wave_seeds.len() + usize::from(self.wave_base_seed.is_some());
@@ -918,7 +906,8 @@ impl YmApp {
                     .gap_3()
                     .child(
                         div()
-                            .w(self.spx(88.))
+                            .w(self.spx(94.))
+                            .min_w(px(76.))
                             .flex_shrink_0()
                             .whitespace_nowrap()
                             .text_xs()
@@ -1025,7 +1014,7 @@ impl YmApp {
         &self,
         accent: Hsla,
         surface: Hsla,
-        recessed: gpui::Rgba,
+        recessed: Hsla,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let cur_m = self.ui.settings.wave_mood_level.clamp(1, 4);
@@ -1040,9 +1029,9 @@ impl YmApp {
                 let ox = f32::from(bounds.origin.x);
                 let oy = f32::from(bounds.origin.y);
 
-                // Coordinate positions inside padded inner field
-                let pad_x = 22.0;
-                let pad_y = 24.0;
+                // Coordinate positions inside padded inner field clear of axis labels
+                let pad_x = 58.0;
+                let pad_y = 26.0;
                 let iw = (w - pad_x * 2.0).max(20.0);
                 let ih = (h - pad_y * 2.0).max(20.0);
                 let nx = (cur_m as f32 - 0.5) / 4.0;
@@ -1105,8 +1094,8 @@ impl YmApp {
         let mut hit_rows = div()
             .absolute()
             .inset_0()
-            .px(px(22.))
-            .py(px(24.))
+            .px(px(58.))
+            .py(px(26.))
             .flex()
             .flex_col();
         for e_val in [4u8, 3, 2, 1] {
@@ -1646,17 +1635,12 @@ impl YmApp {
         div().flex().flex_col().gap_3().child(header).child(grid)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn render_wave_catalog_block(
-        &self,
-        accent: Hsla,
-        ink: Hsla,
-        surface: Hsla,
-        surface_2: Hsla,
-        recessed: gpui::Rgba,
-        center_w: f32,
-        cx: &mut Context<Self>,
-    ) -> gpui::Div {
+    fn render_wave_catalog_block(&self, center_w: f32, cx: &mut Context<Self>) -> gpui::Div {
+        let accent = theme::accent_gold();
+        let ink = theme::text_on_accent();
+        let surface = theme::bg_card();
+        let surface_2 = theme::bg_chip();
+        let recessed = theme::bg_recessed();
         let total = self.rotor_stations.len();
         let search_focused = self.active_field == ActiveField::WaveStationSearch;
         let query = self.wave_station_search.trim().to_lowercase();

@@ -32,6 +32,7 @@ pub struct MediaStateSnapshot {
     pub art_url: String,
     pub duration_us: i64,
     pub position_us: i64,
+    pub playback_speed: f64,
     pub volume: f64,
     pub shuffle: bool,
     pub repeat: RepeatMode,

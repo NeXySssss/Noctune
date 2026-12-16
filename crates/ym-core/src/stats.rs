@@ -74,12 +74,11 @@ pub fn build_stats_report(events: &[PlayEventRecord]) -> ListeningStatsReport {
         completion_sum += completion_ratio;
         completion_count += 1;
 
-        if let Some(bpm) = ev.bpm {
-            if bpm.is_finite() && (MIN_VALID_BPM..=MAX_VALID_BPM).contains(&bpm) {
+        if let Some(bpm) = ev.bpm
+            && bpm.is_finite() && (MIN_VALID_BPM..=MAX_VALID_BPM).contains(&bpm) {
                 bpm_sum += bpm as f64;
                 bpm_count += 1;
             }
-        }
 
         let track_key = if !ev.track_id.is_empty() {
             ev.track_id.clone()
@@ -116,18 +115,19 @@ pub fn build_stats_report(events: &[PlayEventRecord]) -> ListeningStatsReport {
                 track_entry.artist = ev.artist.clone();
             }
 
-            let artist_name = ev.artist.trim();
-            if !artist_name.is_empty() {
-                let artist_entry =
-                    artist_map
+            for raw_artist in ev.artist.split(", ") {
+                let artist_name = raw_artist.trim();
+                if !artist_name.is_empty() {
+                    let artist_entry = artist_map
                         .entry(artist_name.to_string())
                         .or_insert_with(|| TopArtistStat {
                             artist: artist_name.to_string(),
                             plays: 0,
                             total_secs: 0.0,
                         });
-                artist_entry.plays += 1;
-                artist_entry.total_secs += played_secs;
+                    artist_entry.plays += 1;
+                    artist_entry.total_secs += played_secs;
+                }
             }
         }
 
@@ -217,12 +217,11 @@ mod tests {
         track_id: &str,
         title: &str,
         artist: &str,
-        duration_secs: f64,
-        played_secs: f64,
-        skipped: bool,
+        timing: (f64, f64, bool),
         bpm: Option<f32>,
         played_at: i64,
     ) -> PlayEventRecord {
+        let (duration_secs, played_secs, skipped) = timing;
         PlayEventRecord {
             track_id: track_id.to_string(),
             title: title.to_string(),
@@ -256,15 +255,15 @@ mod tests {
 
         let events = vec![
             // Full play of t1 (Artist A) at 09:30, valid BPM 120
-            make_event("t1", "Alpha", "Artist A", 200.0, 200.0, false, Some(120.0), ts_morning),
+            make_event("t1", "Alpha", "Artist A", (200.0, 200.0, false), Some(120.0), ts_morning),
             // Second full play of t1 (Artist A) at 09:30, valid BPM 140
-            make_event("t1", "Alpha", "Artist A", 200.0, 180.0, false, Some(140.0), ts_morning),
+            make_event("t1", "Alpha", "Artist A", (200.0, 180.0, false), Some(140.0), ts_morning),
             // Skipped after 20s (>= 15s -> counts as BOTH play and skip!), BPM out of bounds (ignored)
-            make_event("t2", "Beta", "Artist B", 200.0, 20.0, true, Some(30.0), ts_evening),
+            make_event("t2", "Beta", "Artist B", (200.0, 20.0, true), Some(30.0), ts_evening),
             // Quick skip of t3 after 10s (< 15s -> skip only, NOT a play), BPM out of bounds (ignored)
-            make_event("t3", "Gamma", "Artist C", 200.0, 10.0, true, Some(260.0), ts_evening),
+            make_event("t3", "Gamma", "Artist C", (200.0, 10.0, true), Some(260.0), ts_evening),
             // Second quick skip of t3 -> t3 should be #1 most skipped
-            make_event("t3", "Gamma", "Artist C", 200.0, 10.0, true, None, ts_evening),
+            make_event("t3", "Gamma", "Artist C", (200.0, 10.0, true), None, ts_evening),
         ];
 
         let report = build_stats_report(&events);
@@ -320,9 +319,7 @@ mod tests {
                 &format!("play-{i}"),
                 &format!("Track {i}"),
                 &format!("Artist {i}"),
-                180.0,
-                180.0,
-                false,
+                (180.0, 180.0, false),
                 Some(110.0),
                 ts,
             ));
@@ -330,9 +327,7 @@ mod tests {
                 &format!("skip-{i}"),
                 &format!("Skipped {i}"),
                 &format!("SkipArtist {i}"),
-                180.0,
-                4.0,
-                true,
+                (180.0, 4.0, true),
                 None,
                 ts,
             ));

@@ -9,7 +9,7 @@ use gpui::{
 impl YmApp {
     /// Full Karaoke synchronized lyrics scroller:
     /// - Direct children indexed by `ScrollHandle::bounds_for_item(i + 1)` for smooth spring auto-scroll
-    /// - Real-time 60 FPS word-by-word Karaoke sweep on the active line + hairline progress underline
+    /// - Real-time monitor-VSync word-by-word Karaoke sweep on the active line + hairline progress underline
     /// - Animated pulsing 3-dot instrumental indicator (`• • •`) during intros and long pauses
     /// - Apple Music depth-of-field opacity falloff + click any line to seek immediately
     pub(super) fn render_lyrics_scroll(

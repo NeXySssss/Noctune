@@ -98,38 +98,54 @@ impl PlayerCore {
             if let Some(err) = snap.last_error {
                 st.last_error = Some(err);
             }
-            if !load_busy {
-                if let (Some(cur_id), Some(ref sq)) = (
+            if !load_busy
+                && let (Some(cur_id), Some(sq)) = (
                     st.current_track.as_ref().map(|t| t.id.as_str()),
                     snap.stream_quality.as_ref(),
-                ) {
-                    if snap.track_id.as_deref() == Some(cur_id) {
-                        if let Some(enriched) = enrich_quality_badge(&st.quality_badge, sq) {
-                            if enriched != st.quality_badge {
+                )
+                    && snap.track_id.as_deref() == Some(cur_id)
+                        && let Some(enriched) = enrich_quality_badge(&st.quality_badge, sq)
+                            && enriched != st.quality_badge {
                                 st.quality_badge = enriched;
                             }
-                        }
-                    }
-                }
-            }
         }
 
-        // A–B Loop check
+        // A–B Loop check (module-gated, lightweight seek + 300ms debounce, no disk flush)
         if gapless_next.is_none() && !finished_now {
-            let (ab_a, ab_b) = {
+            let (enabled, ab_a, ab_b) = {
                 let st = self.state.read();
-                (st.ab_loop_a, st.ab_loop_b)
+                (st.settings.modules.ab_loop, st.ab_loop_a, st.ab_loop_b)
             };
-            if let (Some(a), Some(b)) = (ab_a, ab_b) {
-                if snap.is_playing && snap.position_secs >= b && b > a + 0.3 {
-                    self.seek_secs(a).await;
+            if enabled
+                && let (Some(a), Some(b)) = (ab_a, ab_b)
+                && snap.is_playing
+                && snap.position_secs >= b
+                && b > a + 0.3
+            {
+                let now_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
+                let prev_ms = self
+                    .ab_loop_last_seek_ms
+                    .load(std::sync::atomic::Ordering::Acquire);
+                if now_ms.saturating_sub(prev_ms) >= 300 {
+                    self.ab_loop_last_seek_ms
+                        .store(now_ms, std::sync::atomic::Ordering::Release);
+                    self.audio.send(AudioCommand::SeekSecs(a));
+                    self.state.write().position_secs = a;
+                    self.os_media.emit_seeked((a * 1_000_000.0) as i64).await;
                 }
             }
         }
 
         // Sleep Timer countdown + smooth 10-second fade-out
-        let sleep_end = self.state.read().sleep_timer_end_ts;
-        if let Some(end_ts) = sleep_end {
+        let (sleep_mod_on, sleep_end, user_vol) = {
+            let st = self.state.read();
+            (
+                st.settings.modules.sleep_timer,
+                st.sleep_timer_end_ts,
+                st.volume,
+            )
+        };
+        if sleep_mod_on && let Some(end_ts) = sleep_end {
             let now_ms = chrono::Utc::now().timestamp_millis();
             let remaining_secs = (end_ts * 1000 - now_ms) as f64 / 1000.0;
             if remaining_secs <= 0.0 {
@@ -137,9 +153,10 @@ impl PlayerCore {
                     .sleep_fade_orig_vol
                     .write()
                     .take()
-                    .unwrap_or_else(|| self.state.read().volume);
+                    .unwrap_or(user_vol);
                 self.state.write().sleep_timer_end_ts = None;
                 self.pause();
+                tokio::time::sleep(std::time::Duration::from_millis(40)).await;
                 self.audio.send(AudioCommand::SetVolume(restore_vol));
                 self.emit(CoreNotification::Toast(
                     "Таймер сна: воспроизведение остановлено".into(),
@@ -147,12 +164,16 @@ impl PlayerCore {
             } else if remaining_secs <= 10.0 {
                 let base_vol = {
                     let mut orig = self.sleep_fade_orig_vol.write();
-                    if let Some(v) = *orig {
-                        v
-                    } else {
-                        let cur_v = self.state.read().volume;
-                        *orig = Some(cur_v);
-                        cur_v
+                    match *orig {
+                        Some(v) if (user_vol - v).abs() > 0.02 => {
+                            *orig = Some(user_vol);
+                            user_vol
+                        }
+                        Some(v) => v,
+                        None => {
+                            *orig = Some(user_vol);
+                            user_vol
+                        }
                     }
                 };
                 let factor = (remaining_secs / 10.0).clamp(0.0, 1.0) as f32;
@@ -169,21 +190,12 @@ impl PlayerCore {
 
             let sleep_after = {
                 let mut st = self.state.write();
-                let v = st.sleep_after_current;
-                if v {
+                let v = st.settings.modules.sleep_timer && st.sleep_after_current;
+                if st.sleep_after_current {
                     st.sleep_after_current = false;
                 }
                 v
             };
-            if sleep_after {
-                self.pause();
-                self.clear_preload_sync();
-                self.emit(CoreNotification::Toast(
-                    "Таймер сна: пауза после трека".into(),
-                ));
-                self.push_mpris_now().await;
-                return;
-            }
 
             let preloaded_fallback = self.preloaded_track_meta.read().clone();
             let switched_track = {
@@ -226,7 +238,7 @@ impl PlayerCore {
                         .cover_url(300)
                         .and_then(|u| self.cover_map.read().get(&u).cloned());
                     st.duration_secs = tr.duration_secs();
-                    st.position_secs = snap.position_secs;
+                    st.position_secs = if sleep_after { 0.0 } else { snap.position_secs };
                     st.dj_next_track = None;
                     st.ab_loop_a = None;
                     st.ab_loop_b = None;
@@ -234,12 +246,11 @@ impl PlayerCore {
                         self.preloaded_track_badges.read().clone()
                     {
                         if bid == tr.id {
-                            if let Some(ref sq) = snap.stream_quality {
-                                if snap.track_id.as_deref() == Some(tr.id.as_str()) {
-                                    if let Some(enriched) = enrich_quality_badge(&badge, sq) {
-                                        badge = enriched;
-                                    }
-                                }
+                            if let Some(ref sq) = snap.stream_quality
+                                && snap.track_id.as_deref() == Some(tr.id.as_str())
+                                && let Some(enriched) = enrich_quality_badge(&badge, sq)
+                            {
+                                badge = enriched;
                             }
                             st.quality_badge = badge;
                             st.current_track_uncensor_badge = uncensor_badge;
@@ -254,13 +265,19 @@ impl PlayerCore {
                     None
                 }
             };
+            self.current_track_gen
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
             if let Some(tr) = switched_track {
                 if let Some(u) = tr.cover_url(300) {
                     self.request_cover(u);
                 }
-                let _ = self.cache.record_history(&tr);
-                self.send_rotor_feedback("trackStarted", &tr.id, None);
-                self.trigger_dynamic_lights_for_track(&tr);
+                if !sleep_after {
+                    let _ = self.cache.record_history(&tr);
+                    self.state.write().history_tracks = self.cache.load_history(100);
+                    self.sync_mobile_browse_tree();
+                    self.send_rotor_feedback("trackStarted", &tr.id, None);
+                    self.trigger_dynamic_lights_for_track(&tr);
+                }
                 self.broadcast_jam_state_if_host();
             }
             let promoted = self.next_track_req.write().take();
@@ -272,17 +289,36 @@ impl PlayerCore {
             *self.preloaded_track_id.write() = None;
             *self.preloaded_track_meta.write() = None;
             self.state.write().dj_neural_status.clear();
+            if sleep_after {
+                self.pause();
+                self.audio.send(AudioCommand::SeekSecs(0.0));
+                self.clear_preload_sync();
+                self.save_session_now();
+                self.emit(CoreNotification::Toast(
+                    "Таймер сна: пауза после трека".into(),
+                ));
+                self.push_mpris_now().await;
+                return;
+            }
             self.save_session_now();
             self.maybe_refill_rotor().await;
             self.maybe_preload_next().await;
             self.push_mpris_now().await;
         } else if finished_now {
             // Track finished without gapless preload — advance automatically!
-            self.report_previous_play(true).await;
+            if snap.last_finished_was_error {
+                let cur_gen = self
+                    .current_track_gen
+                    .load(std::sync::atomic::Ordering::Acquire);
+                self.last_reported_track_gen
+                    .store(cur_gen, std::sync::atomic::Ordering::Release);
+            } else {
+                self.report_previous_play(true).await;
+            }
             let sleep_after = {
                 let mut st = self.state.write();
-                let v = st.sleep_after_current;
-                if v {
+                let v = st.settings.modules.sleep_timer && st.sleep_after_current;
+                if st.sleep_after_current {
                     st.sleep_after_current = false;
                 }
                 v
@@ -313,8 +349,8 @@ impl PlayerCore {
                 .zip(snap.track_id.as_ref())
                 .map(|(req, playing)| req.track_id == *playing)
                 .unwrap_or(true);
-            if !load_busy && !snap.is_buffering && cur_matches_active {
-                if let Some(ref playing_id) = snap.track_id {
+            if !load_busy && !snap.is_buffering && cur_matches_active
+                && let Some(ref playing_id) = snap.track_id {
                     let diverged = self
                         .state
                         .read()
@@ -355,12 +391,11 @@ impl PlayerCore {
                         }
                     }
                 }
-            }
-            // Periodically checkpoint playback timestamp every ~4 seconds while playing
+            // Periodically checkpoint playback timestamp every ~30 seconds while playing
             if snap.is_playing && snap.track_id.is_some() {
                 let should_save = {
                     let (ref prev_id, prev_pos) = *self.last_saved_session_pos.read();
-                    prev_id != &snap.track_id || (snap.position_secs - prev_pos).abs() >= 4.0
+                    prev_id != &snap.track_id || (snap.position_secs - prev_pos).abs() >= 30.0
                 };
                 if should_save {
                     self.save_session_now();
@@ -442,6 +477,7 @@ impl PlayerCore {
                 duration_us: (st.duration_secs * 1_000_000.0) as i64,
                 position_us: (st.position_secs * 1_000_000.0) as i64,
                 volume: if st.muted { 0.0 } else { st.volume as f64 },
+                playback_speed: st.playback_speed as f64,
                 shuffle: st.shuffle,
                 repeat: st.repeat,
                 can_go_next: !st.queue.is_empty(),
@@ -661,10 +697,10 @@ impl PlayerCore {
                     }
                 } else if let Some(rest) = id.strip_prefix("play:pl:") {
                     let mut parts = rest.split(':');
-                    if let (Some(owner_s), Some(kind_s)) = (parts.next(), parts.next()) {
-                        if let (Ok(owner), Ok(kind)) = (owner_s.parse::<u64>(), kind_s.parse::<u64>()) {
-                            if let Some(client) = self.client() {
-                                if let Ok(pl) = client.get_playlist(owner, kind).await {
+                    if let (Some(owner_s), Some(kind_s)) = (parts.next(), parts.next())
+                        && let (Ok(owner), Ok(kind)) = (owner_s.parse::<u64>(), kind_s.parse::<u64>())
+                            && let Some(client) = self.client()
+                                && let Ok(pl) = client.get_playlist(owner, kind).await {
                                     let tracks: Vec<Track> = pl
                                         .tracks
                                         .into_iter()
@@ -674,15 +710,12 @@ impl PlayerCore {
                                         self.play_queue(tracks, 0, false).await;
                                     }
                                 }
-                            }
-                        }
-                    }
                 } else if let Some(rest) = id.strip_prefix("play:queue:") {
                     if let Ok(idx) = rest.parse::<usize>() {
                         self.jump_to_queue_index(idx).await;
                     }
-                } else if let Some(rest) = id.strip_prefix("play:offline:") {
-                    if let Ok(idx) = rest.parse::<usize>() {
+                } else if let Some(rest) = id.strip_prefix("play:offline:")
+                    && let Ok(idx) = rest.parse::<usize>() {
                         let tracks: Vec<Track> = self
                             .state
                             .read()
@@ -694,22 +727,18 @@ impl PlayerCore {
                             self.play_queue(tracks, idx, false).await;
                         }
                     }
-                }
             }
             MobileCommand::SearchAndPlay(query) => {
                 let q = query.trim().to_string();
                 if q.is_empty() {
                     self.start_wave(vec!["user:onyourwave".into()], "Моя волна".into())
                         .await;
-                } else if let Some(client) = self.client() {
-                    if let Ok(res) = client.search(&q, "track", 0).await {
-                        if let Some(tr_res) = res.tracks {
-                            if !tr_res.results.is_empty() {
+                } else if let Some(client) = self.client()
+                    && let Ok(res) = client.search(&q, "track", 0).await
+                        && let Some(tr_res) = res.tracks
+                            && !tr_res.results.is_empty() {
                                 self.play_queue(tr_res.results, 0, false).await;
                             }
-                        }
-                    }
-                }
             }
         }
         self.sync_mobile_browse_tree();
@@ -725,9 +754,7 @@ fn enrich_quality_badge(current: &str, stream_q: &str) -> Option<String> {
         Some(format!("MANIFEST · {stream_q}"))
     } else if current == "LOCAL" || current.starts_with("LOCAL · ") {
         Some(format!("LOCAL · {stream_q}"))
-    } else if current == "FLAC" && stream_q.starts_with("FLAC ") {
-        Some(stream_q.to_string())
-    } else if current.is_empty() {
+    } else if (current == "FLAC" && stream_q.starts_with("FLAC ")) || current.is_empty() {
         Some(stream_q.to_string())
     } else {
         None

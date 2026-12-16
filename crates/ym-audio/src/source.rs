@@ -120,6 +120,28 @@ impl TrackMediaInput {
         }
     }
 
+    pub fn same_source(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::LocalFile { path: a, .. }, Self::LocalFile { path: b, .. }) => a == b,
+            (
+                Self::EncrawUrl {
+                    url: ua,
+                    key_hex: ka,
+                    ..
+                },
+                Self::EncrawUrl {
+                    url: ub,
+                    key_hex: kb,
+                    ..
+                },
+            ) => ua == ub && ka == kb,
+            (Self::HlsStream { master_url: a, .. }, Self::HlsStream { master_url: b, .. }) => {
+                a == b
+            }
+            _ => false,
+        }
+    }
+
     pub fn extension_hint(&self) -> Option<&str> {
         let hint = self.codec_hint().unwrap_or("").to_lowercase();
         if hint.contains("mp4") || hint.contains("m4a") {
@@ -130,10 +152,24 @@ impl TrackMediaInput {
             Some("aac")
         } else if hint.contains("mp3") {
             Some("mp3")
+        } else if hint.contains("ogg") || hint.contains("opus") {
+            Some("ogg")
         } else if matches!(self, Self::HlsStream { .. }) {
             Some("mp3")
         } else if let Self::LocalFile { path, .. } = self {
             path.extension().and_then(|s| s.to_str())
+        } else if let Self::EncrawUrl { url, .. } = self {
+            let clean = url.split(['?', '#']).next().unwrap_or(url);
+            let ext = clean.rsplit('.').next()?;
+            match ext.to_ascii_lowercase().as_str() {
+                "flac" => Some("flac"),
+                "mp3" => Some("mp3"),
+                "m4a" | "mp4" => Some("m4a"),
+                "aac" => Some("aac"),
+                "ogg" | "opus" => Some("ogg"),
+                "wav" => Some("wav"),
+                _ => None,
+            }
         } else {
             None
         }
@@ -172,12 +208,10 @@ impl ChunkCache {
                 .order
                 .iter()
                 .position(|&c| c < protect_from && c != 0)
-            {
-                if let Some(old) = self.order.remove(pos) {
+                && let Some(old) = self.order.remove(pos) {
                     self.map.remove(&old);
                     continue;
                 }
-            }
             if let Some(old) = self.order.pop_front() {
                 self.map.remove(&old);
             } else {
@@ -357,18 +391,32 @@ impl StreamingEncrawSource {
 
         // Fetch first chunk (0..CHUNK_SIZE-1) to get exact Content-Range total size AND prime header!
         let end = CHUNK_SIZE - 1;
-        let (mut first_chunk, total_len) =
+        let (mut first_chunk, reported_total) =
             http_get_range_bytes(&url, &format!("bytes=0-{end}"))
                 .context("HTTP Range initial request failed")?;
-        let total_len = total_len.unwrap_or(0).max(first_chunk.len() as u64);
-        let total_chunks = total_len.div_ceil(CHUNK_SIZE);
+        let full_response_returned = reported_total.is_none()
+            || reported_total == Some(first_chunk.len() as u64);
+        let total_len = if let Some(t) = reported_total {
+            t.max(first_chunk.len() as u64)
+        } else {
+            first_chunk.len() as u64
+        };
+        let total_chunks = total_len.div_ceil(CHUNK_SIZE).max(1);
 
         if let Some(ref k) = key {
             decrypt_encraw_in_place(k, 0, &mut first_chunk);
         }
 
         let mut cache = ChunkCache::new();
-        cache.insert(0, first_chunk, 0);
+        if full_response_returned && first_chunk.len() as u64 > CHUNK_SIZE {
+            // Server ignored `Range` and returned the whole audio file in a single 200 OK body:
+            // slice it directly into CHUNK_SIZE cache entries so Read never re-fetches chunk 1!
+            for (idx, piece) in first_chunk.chunks(CHUNK_SIZE as usize).enumerate() {
+                cache.insert(idx as u64, piece.to_vec(), 0);
+            }
+        } else {
+            cache.insert(0, first_chunk, 0);
+        }
 
         let shared = Arc::new(SharedStream {
             url,
@@ -495,6 +543,15 @@ fn demux_mpegts_audio(ts_data: &[u8]) -> Vec<u8> {
 fn resolve_hls_url(base: &str, entry: &str) -> String {
     if entry.starts_with("http://") || entry.starts_with("https://") {
         entry.to_string()
+    } else if entry.starts_with('/') {
+        if let Some(scheme_end) = base.find("://") {
+            let after_scheme = &base[scheme_end + 3..];
+            let host_end = after_scheme.find('/').unwrap_or(after_scheme.len());
+            let origin = &base[..scheme_end + 3 + host_end];
+            format!("{origin}{entry}")
+        } else {
+            entry.to_string()
+        }
     } else if let Some((prefix, _)) = base.rsplit_once('/') {
         format!("{prefix}/{entry}")
     } else {
@@ -509,7 +566,6 @@ pub struct HlsAudioSource {
     pending_urls: VecDeque<String>,
     buf: Vec<u8>,
     buf_pos: usize,
-    total_read: u64,
 }
 
 impl HlsAudioSource {
@@ -530,7 +586,6 @@ impl HlsAudioSource {
             pending_urls: VecDeque::new(),
             buf: Vec::new(),
             buf_pos: 0,
-            total_read: 0,
         };
         src.refresh_playlist()
             .context("Failed to fetch initial HLS media playlist")?;
@@ -605,7 +660,6 @@ impl Read for HlsAudioSource {
         let n = avail.min(out.len());
         out[..n].copy_from_slice(&self.buf[self.buf_pos..self.buf_pos + n]);
         self.buf_pos += n;
-        self.total_read += n as u64;
         Ok(n)
     }
 }

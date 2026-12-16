@@ -79,10 +79,6 @@ impl OsMediaController {
         ))
     }
 
-    pub fn bus_name(&self) -> &str {
-        "macos-now-playing"
-    }
-
     pub fn set_menubar_widget_enabled(&self, enabled: bool) {
         unsafe {
             ym_macos_media_set_menubar_visible(enabled);

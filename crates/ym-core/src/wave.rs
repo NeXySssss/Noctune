@@ -582,8 +582,8 @@ impl PlayerCore {
         let last_wave = last_res.ok().flatten();
         let (mood_lvl, energy_lvl) = {
             let mut st = self.state.write();
-            if let Ok(Some(info)) = info_res {
-                if let Some(ref s) = info.settings {
+            if let Ok(Some(info)) = info_res
+                && let Some(ref s) = info.settings {
                     if let Some(m) = s.mood {
                         st.settings.wave_mood_level = m.clamp(1, 4);
                     }
@@ -591,7 +591,6 @@ impl PlayerCore {
                         st.settings.wave_energy_level = e.clamp(1, 4);
                     }
                 }
-            }
             (st.settings.wave_mood_level, st.settings.wave_energy_level)
         };
         self.emit(CoreNotification::RotorCatalogLoaded {
@@ -607,15 +606,28 @@ impl PlayerCore {
     pub async fn set_wave_mood_energy_grid(self: &Arc<Self>, mood: u8, energy: u8) {
         let m = mood.clamp(1, 4);
         let e = energy.clamp(1, 4);
-        {
+        let (diversity, language) = {
             let mut st = self.state.write();
             st.settings.wave_mood_level = m;
             st.settings.wave_energy_level = e;
             let _ = st.settings.save();
-        }
+            let div = st
+                .wave_seeds
+                .iter()
+                .find_map(|s| s.strip_prefix("diversity:"))
+                .unwrap_or("default")
+                .to_string();
+            let lang = st
+                .wave_seeds
+                .iter()
+                .find_map(|s| s.strip_prefix("language:"))
+                .unwrap_or("any")
+                .to_string();
+            (div, lang)
+        };
         let Some(cli) = self.client() else { return };
         match cli
-            .rotor_station_settings("user:onyourwave", m, e, "default", "any")
+            .rotor_station_settings("user:onyourwave", m, e, &diversity, &language)
             .await
         {
             Ok(()) => {
@@ -625,6 +637,9 @@ impl PlayerCore {
             }
             Err(err) => {
                 tracing::warn!("set_wave_mood_energy_grid failed: {err:#}");
+                self.emit(CoreNotification::Toast(format!(
+                    "Не удалось применить настройки волны: {err}"
+                )));
             }
         }
     }

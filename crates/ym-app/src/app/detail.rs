@@ -74,7 +74,7 @@ impl YmApp {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.play_source(TrackSource::ArtistPopular, 0, false, cx);
                     }))
-                    .child(icon(Icon::Play, 22.0, theme::text_dark())),
+                    .child(icon(Icon::Play, 22.0, theme::text_on_accent())),
             )
             .child(
                 div()
@@ -262,7 +262,7 @@ impl YmApp {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.play_source(TrackSource::Album, 0, false, cx);
                     }))
-                    .child(icon(Icon::Play, self.s(22.0), theme::text_dark())),
+                    .child(icon(Icon::Play, self.s(22.0), theme::text_on_accent())),
             )
             .child(
                 div()
@@ -300,10 +300,10 @@ impl YmApp {
                     .px_3p5()
                     .h(self.spx(36.))
                     .rounded_full()
-                    .bg(rgba(0xffcc001c))
+                    .bg(theme::with_alpha(theme::accent_gold(), 0.12))
                     .border_1()
-                    .border_color(rgba(0xffcc0050))
-                    .hover(|s| s.bg(rgba(0xffcc0030)))
+                    .border_color(theme::with_alpha(theme::accent_gold(), 0.32))
+                    .hover(|s| s.bg(theme::with_alpha(theme::accent_gold(), 0.20)))
                     .cursor_pointer()
                     .flex()
                     .items_center()
@@ -350,7 +350,7 @@ impl YmApp {
                     .h(self.spx(36.))
                     .rounded_full()
                     .bg(if alb_pinned {
-                        rgba(0xffcc0022).into()
+                        theme::with_alpha(theme::accent_gold(), 0.14)
                     } else {
                         theme::bg_chip()
                     })
@@ -549,7 +549,7 @@ impl YmApp {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.play_transformed_source(TrackSource::Playlist, 0, false, cx);
                     }))
-                    .child(icon(Icon::Play, self.s(22.0), theme::text_dark())),
+                    .child(icon(Icon::Play, self.s(22.0), theme::text_on_accent())),
             )
             .child(
                 div()
@@ -596,10 +596,10 @@ impl YmApp {
                     .px_3p5()
                     .h(self.spx(36.))
                     .rounded_full()
-                    .bg(rgba(0xffcc001c))
+                    .bg(theme::with_alpha(theme::accent_gold(), 0.12))
                     .border_1()
-                    .border_color(rgba(0xffcc0050))
-                    .hover(|s| s.bg(rgba(0xffcc0030)))
+                    .border_color(theme::with_alpha(theme::accent_gold(), 0.32))
+                    .hover(|s| s.bg(theme::with_alpha(theme::accent_gold(), 0.20)))
                     .cursor_pointer()
                     .flex()
                     .items_center()
@@ -659,6 +659,8 @@ impl YmApp {
                         .whitespace_nowrap()
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.combine_pl_a = Some((owner_uid, kind));
+                            this.modules_tab = ModulesTab::Library;
+                            this.expanded_module = Some("playlist_tools");
                             this.navigate(Page::Modules, cx);
                         }))
                         .child(icon(Icon::Plus, self.s(13.0), theme::accent_gold()))
@@ -672,7 +674,7 @@ impl YmApp {
                     .h(self.spx(36.))
                     .rounded_full()
                     .bg(if pl_pinned {
-                        rgba(0xffcc0022).into()
+                        theme::with_alpha(theme::accent_gold(), 0.14)
                     } else {
                         theme::bg_chip()
                     })
@@ -778,26 +780,52 @@ impl YmApp {
                     "Переименовать (Enter)...",
                     cx,
                 )))
-                .child(
+                .child({
+                    let confirming = self.confirm_delete_playlist == Some((owner_uid, kind));
                     div()
                         .id("pl_del")
                         .px_3()
                         .h(px(34.))
                         .rounded_full()
-                        .bg(theme::bg_chip())
-                        .hover(|s| s.bg(theme::bg_chip_hover()))
+                        .bg(if confirming {
+                            theme::danger_red()
+                        } else {
+                            theme::bg_chip()
+                        })
+                        .hover(|s| {
+                            if confirming {
+                                s.bg(theme::danger_red())
+                            } else {
+                                s.bg(theme::bg_chip_hover())
+                            }
+                        })
                         .cursor_pointer()
                         .flex()
                         .items_center()
                         .text_xs()
-                        .text_color(theme::danger_red())
+                        .font_weight(if confirming {
+                            FontWeight::BOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
+                        .text_color(if confirming {
+                            theme::white()
+                        } else {
+                            theme::danger_red()
+                        })
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            let c = this.core.clone();
-                            this.navigate(Page::Collection(CollectionTab::Playlists), cx);
-                            this.rt.spawn(async move { c.delete_playlist(kind).await });
+                            if this.confirm_delete_playlist == Some((owner_uid, kind)) {
+                                this.confirm_delete_playlist = None;
+                                let c = this.core.clone();
+                                this.navigate(Page::Collection(CollectionTab::Playlists), cx);
+                                this.rt.spawn(async move { c.delete_playlist(kind).await });
+                            } else {
+                                this.confirm_delete_playlist = Some((owner_uid, kind));
+                                cx.notify();
+                            }
                         }))
-                        .child("Удалить"),
-                );
+                        .child(if confirming { "Точно удалить?" } else { "Удалить" })
+                });
         }
 
         let rem_kind = if is_mine && kind != 3 { Some(kind) } else { None };

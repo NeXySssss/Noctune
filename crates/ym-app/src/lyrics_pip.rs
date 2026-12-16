@@ -5,40 +5,34 @@ use gpui::{
     TitlebarOptions, Window, WindowBounds, WindowHandle, WindowKind, WindowOptions,
 };
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+use ym_api::TrackLyrics;
 use ym_core::PlayerCore;
 
 const FALLBACK_LYRIC_TEXT: &str = "Нет синхронизированного текста";
 
 #[derive(Debug, Clone, Default)]
 pub struct PipLyricsSnapshot {
+    pub revision: u64,
     pub track_title: String,
     pub track_artist: String,
+    pub duration_secs: f64,
     pub is_playing: bool,
-    pub current_line: String,
-    pub translated_line: Option<String>,
-    pub next_line: String,
-    pub progress: f32,
-}
-
-impl PipLyricsSnapshot {
-    fn differs_from(&self, other: &Self) -> bool {
-        self.track_title != other.track_title
-            || self.track_artist != other.track_artist
-            || self.is_playing != other.is_playing
-            || self.current_line != other.current_line
-            || self.translated_line != other.translated_line
-            || self.next_line != other.next_line
-            || (self.progress - other.progress).abs() > 0.001
-    }
+    pub playback_speed: f32,
+    pub lyrics: Option<TrackLyrics>,
+    pub translations: Option<Vec<String>>,
+    pub closed: bool,
 }
 
 pub struct PipLyricsView {
     core: Arc<PlayerCore>,
     rt: Arc<tokio::runtime::Runtime>,
     snapshot: Arc<RwLock<PipLyricsSnapshot>>,
-    last_rendered: PipLyricsSnapshot,
+    last_revision: u64,
+    last_playing: bool,
     last_theme: (Hsla, Hsla),
+    clock: crate::karaoke::PlaybackClock,
+    last_frame_at: Option<Instant>,
 }
 
 impl PipLyricsView {
@@ -48,28 +42,36 @@ impl PipLyricsView {
         snapshot: Arc<RwLock<PipLyricsSnapshot>>,
         cx: &mut Context<Self>,
     ) -> Self {
-        let initial = snapshot
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+        let initial = {
+            let mut s = snapshot.write().unwrap_or_else(|e| e.into_inner());
+            s.closed = false;
+            s.clone()
+        };
         let initial_theme = (theme::bg_island(), theme::accent_gold());
 
+        // Low-overhead state watcher only for track/lyrics/pause transitions when idle;
+        // smooth lyric sweeps and progress use true monitor VSync via `request_animation_frame`.
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
-                    .timer(Duration::from_millis(80))
+                    .timer(Duration::from_millis(300))
                     .await;
 
                 let ok = this.update(cx, |this, cx| {
-                    let current = this
-                        .snapshot
-                        .read()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .clone();
+                    let (rev, playing) = {
+                        let s = this.snapshot.read().unwrap_or_else(|e| e.into_inner());
+                        (s.revision, s.is_playing)
+                    };
                     let cur_theme = (theme::bg_island(), theme::accent_gold());
+                    let core_playing = this.core.state.read().is_playing;
 
-                    if current.differs_from(&this.last_rendered) || cur_theme != this.last_theme {
-                        this.last_rendered = current;
+                    if rev != this.last_revision
+                        || playing != this.last_playing
+                        || core_playing != this.last_playing
+                        || cur_theme != this.last_theme
+                    {
+                        this.last_revision = rev;
+                        this.last_playing = playing || core_playing;
                         this.last_theme = cur_theme;
                         cx.notify();
                     }
@@ -85,49 +87,131 @@ impl PipLyricsView {
             core,
             rt,
             snapshot,
-            last_rendered: initial,
+            last_revision: initial.revision,
+            last_playing: initial.is_playing,
             last_theme: initial_theme,
+            clock: Default::default(),
+            last_frame_at: None,
+        }
+    }
+}
+
+impl Drop for PipLyricsView {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.snapshot.write() {
+            guard.closed = true;
         }
     }
 }
 
 impl Render for PipLyricsView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let now = Instant::now();
+        let dt = self
+            .last_frame_at
+            .replace(now)
+            .map(|prev| (now - prev).as_secs_f32().clamp(0.0, 0.05))
+            .unwrap_or(0.0);
+
         let snap = self
             .snapshot
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
+        self.last_revision = snap.revision;
 
-        let title = snap.track_title.trim();
-        let artist = snap.track_artist.trim();
-        let track_meta = match (title.is_empty(), artist.is_empty()) {
-            (false, false) => format!("{title} · {artist}"),
-            (false, true) => title.to_string(),
-            (true, false) => artist.to_string(),
+        let core_snap = {
+            let st = self.core.state.read();
+            (
+                st.is_playing,
+                st.playback_speed,
+                st.duration_secs,
+                st.current_track
+                    .as_ref()
+                    .map(|t| (t.display_title(), t.artist_names())),
+            )
+        };
+        let is_playing = core_snap.0;
+        let speed = if snap.playback_speed > 0.1 {
+            snap.playback_speed
+        } else {
+            core_snap.1
+        };
+        let duration_secs = if core_snap.2 > 0.5 {
+            core_snap.2
+        } else {
+            snap.duration_secs
+        };
+        self.last_playing = is_playing;
+
+        let raw_pos = self.core.live_position_secs();
+        let live_pos = self.clock.sample(raw_pos, dt, is_playing, speed);
+
+        if is_playing && window.is_visible() {
+            window.request_animation_frame();
+        } else {
+            self.last_frame_at = None;
+        }
+
+        let (title, artist) = if let Some((t, a)) = core_snap.3 {
+            (t, a)
+        } else {
+            (snap.track_title.clone(), snap.track_artist.clone())
+        };
+        let track_meta = match (title.trim().is_empty(), artist.trim().is_empty()) {
+            (false, false) => format!("{} · {}", title.trim(), artist.trim()),
+            (false, true) => title.trim().to_string(),
+            (true, false) => artist.trim().to_string(),
             (true, true) => "Noctune".to_string(),
         };
 
-        let current_trimmed = snap.current_line.trim();
-        let has_current = !current_trimmed.is_empty();
+        let (current_line, translated, next_line) = if let Some(ref lyr) = snap.lyrics {
+            let focus = crate::karaoke::Focus::at(lyr, live_pos);
+            if let Some(idx) = focus.index {
+                let cur = lyr
+                    .lines
+                    .get(idx)
+                    .map(|l| l.text.trim().to_string())
+                    .unwrap_or_default();
+                let tr = snap
+                    .translations
+                    .as_ref()
+                    .and_then(|vec| vec.get(idx))
+                    .map(|t| t.trim().to_string())
+                    .filter(|t| !t.is_empty() && *t != cur);
+                let nxt = lyr
+                    .lines
+                    .get(idx + 1..)
+                    .and_then(|rest| rest.iter().find(|l| !l.text.trim().is_empty()))
+                    .map(|l| l.text.trim().to_string())
+                    .unwrap_or_default();
+                (cur, tr, nxt)
+            } else {
+                let first = lyr
+                    .lines
+                    .iter()
+                    .find(|l| !l.text.trim().is_empty())
+                    .map(|l| l.text.trim().to_string())
+                    .unwrap_or_default();
+                (first, None, String::new())
+            }
+        } else {
+            (String::new(), None, String::new())
+        };
+
+        let has_current = !current_line.is_empty();
         let active_line = if has_current {
-            current_trimmed.to_string()
+            current_line
         } else {
             FALLBACK_LYRIC_TEXT.to_string()
         };
+        let next_line = (!next_line.is_empty()).then_some(next_line);
 
-        let translated = snap
-            .translated_line
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-
-        let next_trimmed = snap.next_line.trim();
-        let next_line = (!next_trimmed.is_empty()).then(|| next_trimmed.to_string());
-
-        let progress = snap.progress.clamp(0.0, 1.0);
-        let is_playing = snap.is_playing;
+        let progress = if duration_secs > 0.5 {
+            (live_pos / duration_secs).clamp(0.0, 1.0) as f32
+        } else {
+            0.0
+        };
 
         let top_row = div()
             .w_full()
@@ -200,13 +284,16 @@ impl Render for PipLyricsView {
                             .hover(|s| s.bg(theme::bg_chip_hover()))
                             .active(|s| s.opacity(0.75))
                             .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            .on_click(cx.listener(|this, _, window, cx| {
                                 this.core.toggle_play_pause();
                                 let playing = this.core.state.read().is_playing;
                                 if let Ok(mut guard) = this.snapshot.write() {
                                     guard.is_playing = playing;
                                 }
-                                this.last_rendered.is_playing = playing;
+                                this.last_playing = playing;
+                                if playing {
+                                    window.request_animation_frame();
+                                }
                                 cx.notify();
                             }))
                             .child(icon(
@@ -244,7 +331,10 @@ impl Render for PipLyricsView {
                             .hover(|s| s.bg(theme::bg_row_hover()))
                             .active(|s| s.opacity(0.7))
                             .cursor_pointer()
-                            .on_click(cx.listener(|_, _, window, _| {
+                            .on_click(cx.listener(|this, _, window, _| {
+                                if let Ok(mut guard) = this.snapshot.write() {
+                                    guard.closed = true;
+                                }
                                 window.remove_window();
                             }))
                             .child(icon(Icon::Close, 13.0, theme::text_muted())),

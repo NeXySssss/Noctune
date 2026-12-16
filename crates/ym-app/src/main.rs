@@ -28,7 +28,7 @@ use ym_core::PlayerCore;
 
 actions!(ym_app, [Quit, Hide]);
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
 fn tune_linux_allocator() {
     // Limit glibc malloc arenas & return large temporary buffers (audio PCM / covers / ONNX tensors)
     // straight back to the kernel via munmap on drop — slashes RSS/PSS by 100+ MiB!
@@ -56,7 +56,7 @@ fn main() -> anyhow::Result<()> {
         anyhow::bail!("Usage: ym-native --neural-dj-worker <job.json> <out.bin>");
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
     tune_linux_allocator();
 
     ym_core::updater::cleanup_old_binary();

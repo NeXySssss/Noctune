@@ -1,88 +1,135 @@
 use crate::dsp::{DspProcessor, EqSettings, OUTPUT_SAMPLE_RATE};
 use anyhow::Result;
 use parking_lot::Mutex;
-use ringbuf::traits::Consumer;
+use ringbuf::traits::{Consumer, Split};
 use ringbuf::HeapCons;
 use std::f32::consts::PI;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 
 pub const SPECTRUM_BANDS: usize = 32;
-const SPECTRUM_WINDOW: usize = 256;
-const SPECTRUM_MIN_HZ: f32 = 45.0;
-const SPECTRUM_MAX_HZ: f32 = 15_500.0;
-const SPECTRUM_MIN_DB: f32 = -56.0;
-const SPECTRUM_MAX_DB: f32 = -4.0;
-const SPECTRUM_ATTACK: f32 = 0.55;
-const SPECTRUM_RELEASE: f32 = 0.18;
+const FFT_SIZE: usize = 2048;
+const FFT_HOP: usize = 512;
+const SPECTRUM_MIN_HZ: f32 = 34.0;
+const SPECTRUM_MAX_HZ: f32 = 16_000.0;
+const SPECTRUM_MIN_DB: f32 = -60.0;
+const SPECTRUM_MAX_DB: f32 = -6.0;
+const SPECTRUM_ATTACK: f32 = 0.62;
+const SPECTRUM_RELEASE: f32 = 0.20;
 
-/// Zero-allocation real-time 32-band logarithmic Goertzel spectrum analyzer (~45 Hz .. ~15.5 kHz).
+/// Zero-allocation real-time 32-band logarithmic FFT spectrum analyzer (2048-pt Hann window,
+/// ~23.4 Hz bin resolution, 512-sample hop, +3.5 dB/oct pink spectral tilt, and adaptive ceiling).
 pub struct SpectrumAnalyzer {
-    hann: [f32; SPECTRUM_WINDOW],
-    coeff: [f32; SPECTRUM_BANDS],
-    cos_w: [f32; SPECTRUM_BANDS],
-    sin_w: [f32; SPECTRUM_BANDS],
-    buf: [f32; SPECTRUM_WINDOW],
-    fill: usize,
+    hann: [f32; FFT_SIZE],
+    bitrev: [u16; FFT_SIZE],
+    cos_tab: Vec<f32>,
+    sin_tab: Vec<f32>,
+    fft_re: [f32; FFT_SIZE],
+    fft_im: [f32; FFT_SIZE],
+    ring: [f32; FFT_SIZE],
+    ring_pos: usize,
+    hop_accum: usize,
+    bin_ranges: [(usize, usize); SPECTRUM_BANDS],
+    tilt_gain_db: [f32; SPECTRUM_BANDS],
     smoothed: [f32; SPECTRUM_BANDS],
+    agc_peak_db: f32,
 }
 
 impl SpectrumAnalyzer {
     pub fn new(sample_rate: u32) -> Self {
         let sr = sample_rate.max(1) as f32;
         let hann = std::array::from_fn(|n| {
-            0.5 * (1.0 - (2.0 * PI * n as f32 / SPECTRUM_WINDOW as f32).cos())
+            0.5 * (1.0 - (2.0 * PI * n as f32 / FFT_SIZE as f32).cos())
         });
-        let freqs = Self::band_frequencies_hz();
-        let mut coeff = [0.0f32; SPECTRUM_BANDS];
-        let mut cos_w = [0.0f32; SPECTRUM_BANDS];
-        let mut sin_w = [0.0f32; SPECTRUM_BANDS];
-        for b in 0..SPECTRUM_BANDS {
-            let omega = 2.0 * PI * freqs[b] / sr;
-            let c = omega.cos();
-            let s = omega.sin();
-            cos_w[b] = c;
-            sin_w[b] = s;
-            coeff[b] = 2.0 * c;
+        let bits = FFT_SIZE.trailing_zeros() as usize;
+        let bitrev = std::array::from_fn(|i| {
+            let mut x = i;
+            let mut r = 0usize;
+            for _ in 0..bits {
+                r = (r << 1) | (x & 1);
+                x >>= 1;
+            }
+            r as u16
+        });
+
+        let half = FFT_SIZE / 2;
+        let mut cos_tab = Vec::with_capacity(half);
+        let mut sin_tab = Vec::with_capacity(half);
+        for k in 0..half {
+            let ang = -2.0 * PI * k as f32 / FFT_SIZE as f32;
+            cos_tab.push(ang.cos());
+            sin_tab.push(ang.sin());
         }
+
+        let bin_hz = sr / FFT_SIZE as f32;
+        let max_bin = half - 1;
+        let ratio = SPECTRUM_MAX_HZ / SPECTRUM_MIN_HZ;
+        let mut bin_ranges = [(1usize, 1usize); SPECTRUM_BANDS];
+        let mut tilt_gain_db = [0.0f32; SPECTRUM_BANDS];
+
+        for b in 0..SPECTRUM_BANDS {
+            let t0 = (b as f32 - 0.5).max(0.0) / SPECTRUM_BANDS as f32;
+            let t1 = ((b as f32 + 0.5) / SPECTRUM_BANDS as f32).min(1.0);
+            let f_lo = SPECTRUM_MIN_HZ * ratio.powf(t0);
+            let f_hi = SPECTRUM_MIN_HZ * ratio.powf(t1);
+            let f_mid = SPECTRUM_MIN_HZ * ratio.powf(b as f32 / (SPECTRUM_BANDS - 1) as f32);
+
+            let mut lo = (f_lo / bin_hz).floor() as usize;
+            let mut hi = (f_hi / bin_hz).ceil() as usize;
+            lo = lo.clamp(1, max_bin);
+            hi = hi.clamp(lo, max_bin);
+            bin_ranges[b] = (lo, hi);
+
+            // Compensate -3 dB/oct natural music roll-off above 250 Hz while gently taming sub-bass mud
+            tilt_gain_db[b] = (f_mid / 250.0).log2() * 3.5;
+        }
+
         Self {
             hann,
-            coeff,
-            cos_w,
-            sin_w,
-            buf: [0.0; SPECTRUM_WINDOW],
-            fill: 0,
+            bitrev,
+            cos_tab,
+            sin_tab,
+            fft_re: [0.0; FFT_SIZE],
+            fft_im: [0.0; FFT_SIZE],
+            ring: [0.0; FFT_SIZE],
+            ring_pos: 0,
+            hop_accum: 0,
+            bin_ranges,
+            tilt_gain_db,
             smoothed: [0.0; SPECTRUM_BANDS],
+            agc_peak_db: SPECTRUM_MAX_DB,
         }
     }
 
-    /// Logarithmic center frequencies (Hz) for the 32 bands from ~45 Hz to ~15,500 Hz.
+    /// Logarithmic center frequencies (Hz) for the 32 bands (~34 Hz .. ~16 kHz).
     pub fn band_frequencies_hz() -> [f32; SPECTRUM_BANDS] {
         let ratio = SPECTRUM_MAX_HZ / SPECTRUM_MIN_HZ;
         let denom = (SPECTRUM_BANDS - 1) as f32;
         std::array::from_fn(|b| SPECTRUM_MIN_HZ * ratio.powf(b as f32 / denom))
     }
 
-    /// Accumulate interleaved stereo f32 samples and update `out` atomics every 256 mono samples.
-    /// Performs zero heap allocations.
+    /// Accumulate interleaved stereo f32 samples and run an overlapped 2048-pt FFT every 512 frames.
+    /// Performs zero heap allocations on the real-time audio path.
     pub fn process_interleaved(
         &mut self,
         interleaved: &[f32],
         out: &[AtomicU32; SPECTRUM_BANDS],
     ) {
-        for frame in interleaved.chunks_exact(2) {
-            self.buf[self.fill] = 0.5 * (frame[0] + frame[1]);
-            self.fill += 1;
-            if self.fill == SPECTRUM_WINDOW {
+        for pair in interleaved.as_chunks::<2>().0 {
+            self.ring[self.ring_pos] = 0.5 * (pair[0] + pair[1]);
+            self.ring_pos = (self.ring_pos + 1) & (FFT_SIZE - 1);
+            self.hop_accum += 1;
+            if self.hop_accum >= FFT_HOP {
+                self.hop_accum = 0;
                 self.compute_and_store(out);
-                self.fill = 0;
             }
         }
     }
 
-    /// Smoothly decay all 32 bands toward 0.0 (used when paused or silent).
+    /// Smoothly decay all 32 bands toward 0.0 when paused or silent.
     pub fn decay_silence(&mut self, out: &[AtomicU32; SPECTRUM_BANDS]) {
-        self.fill = 0;
+        self.ring.fill(0.0);
+        self.hop_accum = 0;
         let retain = 1.0 - SPECTRUM_RELEASE;
         for b in 0..SPECTRUM_BANDS {
             let mut next = self.smoothed[b] * retain;
@@ -94,38 +141,92 @@ impl SpectrumAnalyzer {
         }
     }
 
-    pub fn bands(&self) -> [f32; SPECTRUM_BANDS] {
-        self.smoothed
-    }
-
     fn compute_and_store(&mut self, out: &[AtomicU32; SPECTRUM_BANDS]) {
-        let mut windowed = [0.0f32; SPECTRUM_WINDOW];
-        for i in 0..SPECTRUM_WINDOW {
-            windowed[i] = self.buf[i] * self.hann[i];
+        // Permute sliding circular buffer with Hann window into bit-reversed FFT arrays.
+        let mut src = self.ring_pos;
+        for n in 0..FFT_SIZE {
+            let rev = self.bitrev[n] as usize;
+            self.fft_re[rev] = self.ring[src] * self.hann[n];
+            self.fft_im[rev] = 0.0;
+            src = (src + 1) & (FFT_SIZE - 1);
         }
 
-        // Coherent gain of periodic Hann window for a full-scale sine is N / 4.
-        let inv_norm = 4.0 / SPECTRUM_WINDOW as f32;
-        let db_span = SPECTRUM_MAX_DB - SPECTRUM_MIN_DB;
-
-        for b in 0..SPECTRUM_BANDS {
-            let c = self.coeff[b];
-            let mut s1 = 0.0f32;
-            let mut s2 = 0.0f32;
-            for &x in &windowed {
-                let s0 = x + c * s1 - s2;
-                s2 = s1;
-                s1 = s0;
+        // Iterative in-place radix-2 Cooley-Tukey FFT.
+        let mut half_size = 1usize;
+        let mut step = FFT_SIZE / 2;
+        while half_size < FFT_SIZE {
+            let block = half_size * 2;
+            let mut start = 0usize;
+            while start < FFT_SIZE {
+                let mut tw = 0usize;
+                for j in 0..half_size {
+                    let a = start + j;
+                    let b = a + half_size;
+                    let c = self.cos_tab[tw];
+                    let s = self.sin_tab[tw];
+                    let br = self.fft_re[b];
+                    let bi = self.fft_im[b];
+                    let tr = br * c - bi * s;
+                    let ti = br * s + bi * c;
+                    let ar = self.fft_re[a];
+                    let ai = self.fft_im[a];
+                    self.fft_re[b] = ar - tr;
+                    self.fft_im[b] = ai - ti;
+                    self.fft_re[a] = ar + tr;
+                    self.fft_im[a] = ai + ti;
+                    tw += step;
+                }
+                start += block;
             }
-            let re = s1 - s2 * self.cos_w[b];
-            let im = s2 * self.sin_w[b];
-            let mag = (re * re + im * im).sqrt() * inv_norm;
-            let db = if mag > 1e-7 {
-                20.0 * mag.log10()
+            half_size = block;
+            step >>= 1;
+        }
+
+        // Coherent gain of Hann window for a full-scale sine wave is N / 4.
+        let inv_norm_sq = (4.0 / FFT_SIZE as f32) * (4.0 / FFT_SIZE as f32);
+
+        let mut band_dbs = [SPECTRUM_MIN_DB; SPECTRUM_BANDS];
+        let mut frame_max_db = SPECTRUM_MIN_DB;
+        for b in 0..SPECTRUM_BANDS {
+            let (lo, hi) = self.bin_ranges[b];
+            let mut energy_sum = 0.0f32;
+            let mut peak_sq = 0.0f32;
+            for k in lo..=hi {
+                let re = self.fft_re[k];
+                let im = self.fft_im[k];
+                let mag_sq = (re * re + im * im) * inv_norm_sq;
+                energy_sum += mag_sq;
+                if mag_sq > peak_sq {
+                    peak_sq = mag_sq;
+                }
+            }
+            let count = (hi - lo + 1) as f32;
+            let rms_sq = energy_sum / count;
+            // Blend bin peak and band RMS so pure sine tones remain sharp while dense mixes show power.
+            let mag = (rms_sq * 0.5 + peak_sq * 0.5).sqrt();
+            let raw_db = if mag > 1e-7 {
+                20.0 * mag.log10() + self.tilt_gain_db[b]
             } else {
                 SPECTRUM_MIN_DB
             };
-            let target = ((db - SPECTRUM_MIN_DB) / db_span).clamp(0.0, 1.0);
+            band_dbs[b] = raw_db;
+            if raw_db > frame_max_db {
+                frame_max_db = raw_db;
+            }
+        }
+
+        // Gentle adaptive peak ceiling so quiet passages stay expressive and loud masters stay clean.
+        let clamped_peak = frame_max_db.clamp(SPECTRUM_MIN_DB + 18.0, 2.0);
+        if clamped_peak > self.agc_peak_db {
+            self.agc_peak_db += (clamped_peak - self.agc_peak_db) * 0.15;
+        } else {
+            self.agc_peak_db += (clamped_peak - self.agc_peak_db) * 0.008;
+        }
+        let ceiling_db = (0.55 * SPECTRUM_MAX_DB + 0.45 * self.agc_peak_db).clamp(-26.0, 0.0);
+        let db_span = (ceiling_db - SPECTRUM_MIN_DB).max(18.0);
+
+        for b in 0..SPECTRUM_BANDS {
+            let target = ((band_dbs[b] - SPECTRUM_MIN_DB) / db_span).clamp(0.0, 1.0);
             let prev = self.smoothed[b];
             let alpha = if target > prev {
                 SPECTRUM_ATTACK
@@ -147,26 +248,37 @@ pub struct OutputShared {
     pub playing: AtomicBool,
     pub flush_requested: AtomicBool,
     pub played_frames: AtomicU64,
+    pub volume_bits: AtomicU32,
+    pub muted: AtomicBool,
     pub(crate) level_bits: AtomicU32,
     pub(crate) speed_bits: AtomicU32,
     pub eq_dirty: Mutex<Option<EqSettings>>,
     pub spectrum: [AtomicU32; SPECTRUM_BANDS],
-    spectrum_analyzer: Mutex<SpectrumAnalyzer>,
+    spectrum_analyzer: Mutex<Box<SpectrumAnalyzer>>,
 }
 
 impl OutputShared {
-    pub fn new() -> Self {
+    pub fn new(initial_volume: f32) -> Self {
+        let vol = initial_volume.clamp(0.0, 1.0);
         Self {
             dsp: Mutex::new(DspProcessor::new(OUTPUT_SAMPLE_RATE)),
             playing: AtomicBool::new(false),
             flush_requested: AtomicBool::new(false),
             played_frames: AtomicU64::new(0),
+            volume_bits: AtomicU32::new(vol.to_bits()),
+            muted: AtomicBool::new(false),
             level_bits: AtomicU32::new(0),
             speed_bits: AtomicU32::new(1.0f32.to_bits()),
             eq_dirty: Mutex::new(None),
             spectrum: std::array::from_fn(|_| AtomicU32::new(0)),
-            spectrum_analyzer: Mutex::new(SpectrumAnalyzer::new(OUTPUT_SAMPLE_RATE)),
+            spectrum_analyzer: Mutex::new(Box::new(SpectrumAnalyzer::new(OUTPUT_SAMPLE_RATE))),
         }
+    }
+
+    pub fn set_volume(&self, volume: f32, muted: bool) {
+        self.volume_bits
+            .store(volume.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+        self.muted.store(muted, Ordering::Release);
     }
 
     /// Lock-free snapshot of the 32 logarithmic real-time spectrum bands (`0.0..=1.0`).
@@ -200,13 +312,18 @@ pub fn render_audio_block(
         let _ = cons.skip(usize::MAX);
     }
     let is_playing = shared.playing.load(Ordering::Acquire);
+    let vol = f32::from_bits(shared.volume_bits.load(Ordering::Relaxed));
+    let muted = shared.muted.load(Ordering::Acquire);
+
     let mut dsp = shared.dsp.lock();
     if flushed {
         dsp.reset_source_frame_accum();
     }
-    if let Some(eq) = shared.eq_dirty.lock().take() {
-        dsp.apply_eq(&eq);
-    }
+    if let Some(mut dirty) = shared.eq_dirty.try_lock()
+        && let Some(eq) = dirty.take() {
+            dsp.apply_eq(&eq);
+        }
+    dsp.set_volume(vol, muted);
     dsp.set_playing(is_playing);
 
     if !is_playing && dsp.is_effectively_silent() {
@@ -221,20 +338,25 @@ pub fn render_audio_block(
         out[popped..].fill(0.0);
     }
     if popped > 0 {
-        // Count source track stereo frames represented by the consumed output frames
         let speed = f32::from_bits(shared.speed_bits.load(Ordering::Relaxed)) as f64;
         let source_frames = dsp.advance_source_frames((popped / 2) as f64, speed);
         shared
             .played_frames
             .fetch_add(source_frames, Ordering::Relaxed);
     }
-    shared.level_bits.store(signal_level(out).to_bits(), Ordering::Relaxed);
+
+    // Apply EQ first so both signal level and FFT spectrum reflect the user's EQ curve
+    // while staying independent of master volume.
+    dsp.apply_eq_interleaved(out);
+    shared
+        .level_bits
+        .store(signal_level(out).to_bits(), Ordering::Relaxed);
     if is_playing {
         shared.update_spectrum(out);
     } else {
         shared.decay_spectrum();
     }
-    dsp.process_interleaved(out);
+    dsp.apply_output_gain(out);
 }
 
 // Sample one stereo pair in eight before volume scaling. No extra locks or allocations.
@@ -252,6 +374,7 @@ pub enum AudioSinkHandle {
     #[cfg(target_os = "linux")]
     PipeWire {
         stop: Arc<AtomicBool>,
+        quit_tx: pipewire::channel::Sender<()>,
         _thread: std::thread::JoinHandle<()>,
     },
     Cpal {
@@ -264,8 +387,9 @@ impl Drop for AudioSinkHandle {
     fn drop(&mut self) {
         match self {
             #[cfg(target_os = "linux")]
-            Self::PipeWire { stop, .. } => {
+            Self::PipeWire { stop, quit_tx, .. } => {
                 stop.store(true, Ordering::Release);
+                let _ = quit_tx.send(());
             }
             Self::Cpal { stop_tx, .. } => {
                 let _ = stop_tx.send(());
@@ -283,11 +407,11 @@ pub fn start_audio_sink(
         match start_pipewire_sink(cons, shared.clone()) {
             Ok(handle) => {
                 tracing::info!("Started native PipeWire audio sink (application.name = Noctune, 1024/48000)");
-                return Ok(handle);
+                Ok(handle)
             }
             Err((err, returned_cons)) => {
                 tracing::warn!("PipeWire sink unavailable ({err:#}), falling back to cpal");
-                return start_cpal_sink(returned_cons, shared);
+                start_cpal_sink(returned_cons, shared)
             }
         }
     }
@@ -307,7 +431,6 @@ fn start_pipewire_sink(
     use libspa::pod::Pod;
     use pipewire as pw;
 
-    // Quick probe before spawning thread so we can return `cons` cleanly if PipeWire daemon is absent.
     let pw_runtime_ok = std::env::var_os("XDG_RUNTIME_DIR")
         .map(|d| std::path::PathBuf::from(d).join("pipewire-0").exists())
         .unwrap_or(false);
@@ -317,10 +440,12 @@ fn start_pipewire_sink(
 
     let stop = Arc::new(AtomicBool::new(false));
     let stop_clone = stop.clone();
-
+    let cons_slot = Arc::new(Mutex::new(Some(cons)));
+    let cons_thread = cons_slot.clone();
+    let (quit_tx, quit_rx) = pw::channel::channel::<()>();
     let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<()>>(1);
 
-    let thread = std::thread::Builder::new()
+    let thread = match std::thread::Builder::new()
         .name("ym-pipewire".into())
         .spawn(move || {
             pw::init();
@@ -366,7 +491,13 @@ fn start_pipewire_sink(
                 }
             };
 
-            let mut cons_opt = Some(cons);
+            let _quit_attached = quit_rx.attach(mainloop.loop_(), {
+                let ml = mainloop.clone();
+                move |_| ml.quit()
+            });
+
+            let mut cons_opt: Option<HeapCons<f32>> = None;
+            let cons_for_cb = cons_thread.clone();
             let shared_cb = shared.clone();
             let stop_cb = stop_clone.clone();
             let weak_loop = mainloop.downgrade();
@@ -380,6 +511,9 @@ fn start_pipewire_sink(
                         }
                         return;
                     }
+                    if cons_opt.is_none() {
+                        cons_opt = cons_for_cb.lock().take();
+                    }
                     let Some(mut buffer) = stream.dequeue_buffer() else {
                         return;
                     };
@@ -390,7 +524,6 @@ fn start_pipewire_sink(
                     }
                     let data = &mut datas[0];
                     if let Some(slice) = data.data() {
-                        // Stereo f32 = 8 bytes per frame; honor exact PipeWire graph quantum (`buffer.requested()`)!
                         let max_frames = slice.len() / 8;
                         let n_frames = if requested > 0 {
                             requested.min(max_frames)
@@ -450,7 +583,11 @@ fn start_pipewire_sink(
                 }
             };
 
-            let mut params = [Pod::from_bytes(&values).expect("valid SPA format pod")];
+            let Some(pod) = Pod::from_bytes(&values) else {
+                let _ = ready_tx.send(Err(anyhow::anyhow!("Invalid SPA format pod")));
+                return;
+            };
+            let mut params = [pod];
             if let Err(e) = stream.connect(
                 libspa::utils::Direction::Output,
                 None,
@@ -465,20 +602,40 @@ fn start_pipewire_sink(
 
             let _ = ready_tx.send(Ok(()));
             mainloop.run();
-        })
-        .expect("spawn ym-pipewire thread");
+        }) {
+        Ok(t) => t,
+        Err(e) => {
+            let recovered = cons_slot.lock().take();
+            if let Some(c) = recovered {
+                return Err((anyhow::anyhow!("spawn ym-pipewire: {e}"), c));
+            }
+            unreachable!("consumer never moved before thread spawn");
+        }
+    };
 
     match ready_rx.recv() {
         Ok(Ok(())) => Ok(AudioSinkHandle::PipeWire {
             stop,
+            quit_tx,
             _thread: thread,
         }),
         Ok(Err(e)) => {
-            // Recreate empty dummy cons is impossible here; callers only fail when PipeWire itself died mid-connect.
-            // Just bail with error (won't happen when pipewire-0 exists and is healthy).
-            panic!("PipeWire stream init failed after socket check: {e:#}");
+            let _ = quit_tx.send(());
+            let _ = thread.join();
+            let recovered = cons_slot
+                .lock()
+                .take()
+                .unwrap_or_else(|| ringbuf::HeapRb::<f32>::new(4).split().1);
+            Err((e, recovered))
         }
-        Err(e) => panic!("PipeWire thread exited prematurely: {e}"),
+        Err(e) => {
+            let _ = thread.join();
+            let recovered = cons_slot
+                .lock()
+                .take()
+                .unwrap_or_else(|| ringbuf::HeapRb::<f32>::new(4).split().1);
+            Err((anyhow::anyhow!("PipeWire thread exited prematurely: {e}"), recovered))
+        }
     }
 }
 
@@ -606,11 +763,11 @@ mod tests {
 
     #[test]
     fn test_spectrum_detects_tone_and_decays_on_silence() {
-        let shared = OutputShared::new();
+        let shared = OutputShared::new(1.0);
         assert_eq!(shared.spectrum(), [0.0; SPECTRUM_BANDS]);
 
-        // Generate 4096 frames (~85 ms, 16 windows) of a 440 Hz stereo sine wave at -6 dBFS
-        let frames = 4096usize;
+        // Generate 8192 frames (~170 ms, 16 hops) of a 440 Hz stereo sine wave so initial ring-fill transient decays
+        let frames = 8192usize;
         let mut tone = Vec::with_capacity(frames * 2);
         for n in 0..frames {
             let s = 0.5 * (2.0 * PI * 440.0 * n as f32 / OUTPUT_SAMPLE_RATE as f32).sin();
@@ -624,7 +781,7 @@ mod tests {
             assert!(v.is_finite() && (0.0..=1.0).contains(&v));
         }
 
-        // Find the band closest to 440 Hz (mid-low band ~432 Hz, index 12)
+        // Find the band closest to 440 Hz and ensure sharp frequency localization
         let freqs = SpectrumAnalyzer::band_frequencies_hz();
         let target_band = freqs
             .iter()
@@ -633,23 +790,23 @@ mod tests {
             .map(|(i, _)| i)
             .unwrap();
         let peak_val = spec[target_band];
+        let sub_bass_val = spec[0];
         let far_high_val = spec[SPECTRUM_BANDS - 1];
 
         assert!(
             peak_val > 0.3,
-            "expected mid-low band {target_band} ({:.1} Hz) > 0.3, got {peak_val}",
+            "expected band {target_band} ({:.1} Hz) > 0.3, got {peak_val}",
             freqs[target_band]
         );
         assert!(
-            far_high_val < 0.05,
-            "expected far-high band ({:.1} Hz) near 0, got {far_high_val}",
-            freqs[SPECTRUM_BANDS - 1]
+            sub_bass_val < 0.05 && far_high_val < 0.05,
+            "expected crisp 2048-pt FFT selectivity (sub={sub_bass_val}, high={far_high_val})"
         );
 
-        // Feed silence blocks and verify smooth monotonic decay toward 0.0
-        let silence_block = vec![0.0f32; 256 * 2];
+        // Feed silence hops and verify smooth monotonic decay toward 0.0
+        let silence_block = vec![0.0f32; 512 * 2];
         let mut prev = peak_val;
-        for _ in 0..8 {
+        for _ in 0..6 {
             shared.update_spectrum(&silence_block);
             let cur = shared.spectrum()[target_band];
             assert!(
@@ -658,7 +815,6 @@ mod tests {
             );
             prev = cur;
         }
-        // Further pause/silence decay eventually reaches exact 0.0
         for _ in 0..64 {
             shared.decay_spectrum();
         }

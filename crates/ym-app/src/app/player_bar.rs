@@ -2,9 +2,7 @@ use super::types::*;
 use super::YmApp;
 use crate::icons::{icon, Icon};
 use crate::theme::{self, format_mmss};
-use crate::widgets::{
-    bar_slider, eq_bars,
-};
+use crate::widgets::bar_slider;
 use gpui::{
     div, linear_color_stop, linear_gradient, prelude::*, px, relative, rgb, rgba,
     Context, FontWeight, MouseButton, SharedString,
@@ -12,7 +10,7 @@ use gpui::{
 use ym_cache::RepeatMode;
 
 impl YmApp {
-    // ─────────────────────────── Bottom Player Bar (Spotify Pure Black) ───────────────────────────
+    // ─────────────────────────── Bottom Player Bar (Symmetric 3-Column) ───────────────────────────
 
     pub(super) fn render_player_bar(
         &self,
@@ -22,8 +20,11 @@ impl YmApp {
     ) -> impl IntoElement {
         let cur = self.ui.current_track.as_ref();
         let eid = |name: &str| SharedString::from(format!("{id_prefix}_{name}"));
-        let compact = self.viewport_w < 960.0;
-        let left_w = (self.viewport_w * 0.25).clamp(160.0, self.s(300.0));
+        let center_w = (self.viewport_w * 0.36)
+            .clamp(300.0, 560.0)
+            .min((self.viewport_w - 280.0).max(240.0));
+        let side_budget = ((self.viewport_w - center_w - 56.0) * 0.5).max(110.0);
+        let compact = side_budget < 245.0;
 
         let dj_next = if self.ui.dj_mixing {
             self.ui
@@ -37,15 +38,12 @@ impl YmApp {
         let swap_opacity = 0.42 + 0.58 * swap_ease;
 
         let left = if let (Some(tr_a), Some(tr_b)) = (cur, dj_next) {
-            // ── Smooth Zero-Jitter Live AI DJ Morph: [Трек A] ››› [Трек B] ──
-            // Strictly FIXED geometry (covers 36px, fixed height 54px, fixed width) — ZERO pixel jumping!
-            // Only pure GPU-composited opacity, color glow, and relative progress fill animate.
+            // Smooth Zero-Jitter Live AI DJ Morph: [Трек A] ››› [Трек B]
             let p = self.dj_mix_visual_prog.clamp(0.0, 1.0);
             let pe = theme::ease_in_out_cubic(p);
             let op_a = (1.0 - 0.55 * pe).clamp(0.42, 1.0);
             let op_b = (0.45 + 0.55 * pe).clamp(0.45, 1.0);
             let cover_sz = if compact { 32.0 } else { 36.0 };
-            // Smooth continuous sinusoidal pulse across 3 chevrons (no wrap-around snap!)
             let wave = self.anim_clock * 3.8;
             let chev_op = |idx: f32| -> f32 {
                 let v = 0.5 + 0.5 * (wave - idx * 1.15).cos();
@@ -55,10 +53,10 @@ impl YmApp {
             let accent2 = theme::accent_secondary();
 
             div()
-                .w(px(left_w))
+                .w_full()
                 .h(self.spx(54.))
-                .flex_shrink_0()
                 .min_w_0()
+                .overflow_hidden()
                 .px_2()
                 .rounded(px(10.))
                 .bg(linear_gradient(
@@ -71,7 +69,6 @@ impl YmApp {
                 .flex()
                 .items_center()
                 .gap_2()
-                // Outgoing Track A (cover_img handles ui_scale cleanly — zero overlap!)
                 .child(
                     div()
                         .flex_1()
@@ -110,7 +107,6 @@ impl YmApp {
                                 ),
                         ),
                 )
-                // Smooth glowing ››› connector + fixed-width progress capsule
                 .child(
                     div()
                         .w(px(30.))
@@ -126,24 +122,14 @@ impl YmApp {
                                 .gap(px(1.))
                                 .text_xs()
                                 .font_weight(FontWeight::EXTRA_BOLD)
-                                .child(
-                                    div()
-                                        .text_color(accent)
-                                        .opacity(chev_op(0.0))
-                                        .child("›"),
-                                )
+                                .child(div().text_color(accent).opacity(chev_op(0.0)).child("›"))
                                 .child(
                                     div()
                                         .text_color(theme::lerp_hsla(accent, accent2, 0.5))
                                         .opacity(chev_op(1.0))
                                         .child("›"),
                                 )
-                                .child(
-                                    div()
-                                        .text_color(accent2)
-                                        .opacity(chev_op(2.0))
-                                        .child("›"),
-                                ),
+                                .child(div().text_color(accent2).opacity(chev_op(2.0)).child("›")),
                         )
                         .child(
                             div()
@@ -165,7 +151,6 @@ impl YmApp {
                                 ),
                         ),
                 )
-                // Incoming Track B (border wraps scaled cover_img cleanly — zero overlap!)
                 .child(
                     div()
                         .flex_1()
@@ -216,10 +201,10 @@ impl YmApp {
             let first_alb = tr.albums.first().map(|a| a.id.clone()).filter(|s| !s.is_empty());
 
             div()
-                .w(px(left_w))
+                .flex_1()
                 .h(self.spx(54.))
-                .flex_shrink_0()
                 .min_w_0()
+                .overflow_hidden()
                 .opacity(swap_opacity)
                 .flex()
                 .items_center()
@@ -348,7 +333,7 @@ impl YmApp {
                             },
                         )),
                 )
-                .when(!compact, |d| {
+                .when(side_budget >= 255.0, |d| {
                     let is_wave = self.ui.wave_active && !self.ui.wave_generative_active;
                     let is_gen = self.ui.wave_generative_active;
                     d.child(
@@ -374,8 +359,8 @@ impl YmApp {
                                 .flex_shrink_0()
                                 .p_1p5()
                                 .rounded_full()
-                                .bg(rgba(0xffcc001c))
-                                .hover(|s| s.bg(rgba(0xffcc0036)))
+                                .bg(theme::with_alpha(theme::accent_gold(), 0.14))
+                                .hover(|s| s.bg(theme::with_alpha(theme::accent_gold(), 0.25)))
                                 .active(|s| s.opacity(0.75))
                                 .cursor_pointer()
                                 .on_click(cx.listener(|this, _, window, cx| {
@@ -384,7 +369,7 @@ impl YmApp {
                                 .child(icon(Icon::StarFilled, 14.0, theme::accent_gold())),
                         )
                     })
-                    .when(!is_wave && !is_gen, |d2| {
+                    .when(!is_wave && !is_gen && side_budget >= 310.0, |d2| {
                         d2.child(
                             div()
                                 .id(eid("pb_continue_wave"))
@@ -407,13 +392,13 @@ impl YmApp {
                 })
         } else {
             div()
-                .w(px(left_w))
-                .flex_shrink_0()
+                .flex_1()
                 .min_w_0()
+                .overflow_hidden()
                 .flex()
                 .items_center()
                 .gap_2p5()
-                .child(self.cover_img(None, if compact { 44.0 } else { 54.0 }, 6.0))
+                .child(self.cover_img(None, if compact { 42.0 } else { 48.0 }, 6.0))
                 .child(
                     div()
                         .flex_1()
@@ -439,7 +424,7 @@ impl YmApp {
         };
 
         let cat_jam_bpm = cur.and_then(|tr| {
-            if self.ui.settings.modules.cat_jam {
+            if self.ui.settings.modules.cat_jam && side_budget >= 310.0 {
                 Some(
                     self.ui
                         .dj_analyses
@@ -454,19 +439,23 @@ impl YmApp {
         });
 
         let left_slot = div()
-            .flex_shrink_0()
+            .flex_1()
+            .min_w_0()
+            .overflow_hidden()
             .flex()
             .items_center()
             .gap_2()
             .child(left)
             .when_some(cat_jam_bpm, |d, bpm| {
-                d.child(crate::cat_jam::render_cat_jam(
-                    self.anim_clock,
-                    bpm,
-                    self.ui.is_playing,
-                    theme::accent_gold(),
-                    28.0,
-                ))
+                d.child(
+                    div().flex_shrink_0().child(crate::cat_jam::render_cat_jam(
+                        self.anim_clock,
+                        bpm,
+                        self.ui.is_playing,
+                        theme::accent_gold(),
+                        26.0,
+                    )),
+                )
             });
 
         let repeat_ic = match self.ui.repeat {
@@ -484,8 +473,8 @@ impl YmApp {
         };
 
         let center = div()
-            .flex_1()
-            .max_w(px(620.))
+            .w(px(center_w))
+            .flex_shrink_0()
             .flex()
             .flex_col()
             .items_center()
@@ -620,13 +609,13 @@ impl YmApp {
                                 .py_0p5()
                                 .rounded(px(4.))
                                 .bg(if ab_active || ab_pending {
-                                    rgba(0xffcc0018)
+                                    theme::with_alpha(theme::accent_gold(), 0.14)
                                 } else {
-                                    rgba(0x00000000)
+                                    rgba(0x00000000).into()
                                 })
                                 .hover(|s| {
                                     if ab_active || ab_pending {
-                                        s.bg(rgba(0xffcc0028))
+                                        s.bg(theme::with_alpha(theme::accent_gold(), 0.24))
                                     } else {
                                         s.text_color(theme::white())
                                     }
@@ -680,7 +669,7 @@ impl YmApp {
                             .px_1p5()
                             .py(px(1.))
                             .rounded_full()
-                            .bg(rgba(0xffcc0028))
+                            .bg(theme::with_alpha(theme::accent_gold(), 0.16))
                             .text_size(px(10.0))
                             .font_weight(FontWeight::EXTRA_BOLD)
                             .text_color(theme::accent_gold())
@@ -889,19 +878,26 @@ impl YmApp {
             None
         };
 
+        let vol_w = if side_budget < 200.0 {
+            self.s(54.0)
+        } else if side_budget < 290.0 {
+            self.s(70.0)
+        } else {
+            self.s(86.0)
+        };
+        let show_viz_btn = self.ui.settings.modules.visualizer && side_budget >= 235.0;
+        let show_eq_btn = side_budget >= 210.0;
+        let show_badge = !self.ui.quality_badge.is_empty() && side_budget >= 310.0;
+        let show_vol_pct = side_budget >= 310.0;
+        let show_dj = side_budget >= 370.0;
+
         let right = div()
-            .flex_shrink_0()
+            .flex_1()
+            .min_w_0()
             .flex()
             .items_center()
             .justify_end()
-            .gap(px(if compact { 4.0 } else { 8.0 }))
-            .when(self.ui.is_playing && !compact, |d| {
-                d.child(
-                    div()
-                        .pr_0p5()
-                        .child(eq_bars(self.anim_clock, true, theme::accent_gold(), 13.0)),
-                )
-            })
+            .gap(px(if compact { 3.0 } else { 6.0 }))
             .when_some(sleep_label, |d, label| {
                 d.child(
                     div()
@@ -922,6 +918,7 @@ impl YmApp {
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme::accent_gold())
                         .on_click(cx.listener(|this, _, _, cx| {
+                            this.expanded_module = Some("sleep_timer");
                             this.navigate(Page::Modules, cx);
                         }))
                         .on_mouse_down(
@@ -939,7 +936,7 @@ impl YmApp {
                         .child(label),
                 )
             })
-            .when(!compact, |d| {
+            .when(show_dj, |d| {
                 let dj_on = self.ui.dj_enabled;
                 let dj_mixing = self.ui.dj_mixing;
                 let dj_label = if dj_mixing {
@@ -966,6 +963,7 @@ impl YmApp {
                 };
                 d.child(
                     div()
+                        .flex_shrink_0()
                         .flex()
                         .items_center()
                         .gap_1()
@@ -978,16 +976,22 @@ impl YmApp {
                                 .bg(if dj_mixing {
                                     theme::accent_gold()
                                 } else if dj_on {
-                                    rgba(0xffcc0028).into()
+                                    theme::with_alpha(theme::accent_gold(), 0.16)
                                 } else {
                                     theme::bg_chip()
                                 })
-                                .hover(|s| s.bg(theme::bg_chip_hover()))
+                                .hover(|s| {
+                                    if dj_mixing {
+                                        s.bg(theme::accent_gold_hover())
+                                    } else {
+                                        s.bg(theme::bg_chip_hover())
+                                    }
+                                })
                                 .cursor_pointer()
                                 .text_xs()
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(if dj_mixing {
-                                    theme::text_dark()
+                                    theme::text_on_accent()
                                 } else if dj_on {
                                     theme::accent_gold()
                                 } else {
@@ -1028,8 +1032,11 @@ impl YmApp {
                                     .px_1p5()
                                     .py_0p5()
                                     .rounded(px(5.))
-                                    .bg(rgba(0xffcc0026))
-                                    .hover(|s| s.bg(theme::accent_gold()))
+                                    .bg(theme::with_alpha(theme::accent_gold(), 0.16))
+                                    .hover(|s| {
+                                        s.bg(theme::accent_gold())
+                                            .text_color(theme::text_on_accent())
+                                    })
                                     .cursor_pointer()
                                     .text_xs()
                                     .font_weight(FontWeight::EXTRA_BOLD)
@@ -1044,9 +1051,11 @@ impl YmApp {
                         }),
                 )
             })
-            .when(!self.ui.quality_badge.is_empty() && !compact, |d| {
+            .when(show_badge, |d| {
                 d.child(
                     div()
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
                         .px_2()
                         .py_0p5()
                         .rounded(px(4.))
@@ -1055,6 +1064,31 @@ impl YmApp {
                         .font_weight(FontWeight::BOLD)
                         .text_color(theme::accent_gold())
                         .child(self.ui.quality_badge.clone()),
+                )
+            })
+            .when(show_viz_btn && id_prefix == "main", |d| {
+                let viz_open = self.visualizer_dock_open;
+                d.child(
+                    div()
+                        .id(eid("pb_viz"))
+                        .p_1p5()
+                        .rounded_full()
+                        .hover(|s| s.bg(theme::bg_row_hover()))
+                        .active(|s| s.opacity(0.7))
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.visualizer_dock_open = !this.visualizer_dock_open;
+                            cx.notify();
+                        }))
+                        .child(icon(
+                            Icon::Visualizer,
+                            16.0,
+                            if viz_open {
+                                theme::accent_gold()
+                            } else {
+                                theme::text_secondary()
+                            },
+                        )),
                 )
             })
             .child(
@@ -1097,27 +1131,29 @@ impl YmApp {
                         },
                     )),
             )
-            .child(
-                div()
-                    .id(eid("pb_eq"))
-                    .p_1p5()
-                    .rounded_full()
-                    .hover(|s| s.bg(theme::bg_row_hover()))
-                    .active(|s| s.opacity(0.7))
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| toggle_rt(RightTab::Eq, this, cx)))
-                    .child(icon(
-                        Icon::Eq,
-                        16.0,
-                        if (!self.fullscreen && self.right_open && self.right_tab == RightTab::Eq)
-                            || self.ui.settings.eq.enabled
-                        {
-                            theme::accent_gold()
-                        } else {
-                            theme::text_secondary()
-                        },
-                    )),
-            )
+            .when(show_eq_btn, |d| {
+                d.child(
+                    div()
+                        .id(eid("pb_eq"))
+                        .p_1p5()
+                        .rounded_full()
+                        .hover(|s| s.bg(theme::bg_row_hover()))
+                        .active(|s| s.opacity(0.7))
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| toggle_rt(RightTab::Eq, this, cx)))
+                        .child(icon(
+                            Icon::Eq,
+                            16.0,
+                            if (!self.fullscreen && self.right_open && self.right_tab == RightTab::Eq)
+                                || self.ui.settings.eq.enabled
+                            {
+                                theme::accent_gold()
+                            } else {
+                                theme::text_secondary()
+                            },
+                        )),
+                )
+            })
             .child(
                 div()
                     .id(eid("pb_fs"))
@@ -1181,7 +1217,7 @@ impl YmApp {
                         16.0,
                         theme::white(),
                         rgba(0xffffff28).into(),
-                        Some(if compact { self.s(64.0) } else { self.s(88.0) }),
+                        Some(vol_w),
                         cx.listener(|this, &ratio: &f32, _, cx| {
                             this.core.set_volume(ratio);
                             this.ui.volume = ratio;
@@ -1190,10 +1226,10 @@ impl YmApp {
                         }),
                     )),
             )
-            .when(!compact, |d| {
+            .when(show_vol_pct, |d| {
                 d.child(
                     div()
-                        .w(self.spx(40.))
+                        .w(self.spx(36.))
                         .flex_shrink_0()
                         .whitespace_nowrap()
                         .flex()
@@ -1206,7 +1242,7 @@ impl YmApp {
 
         div()
             .relative()
-            .h(self.spx(76.))
+            .h(self.spx(78.))
             .w_full()
             .flex_shrink_0()
             .px_4()
@@ -1219,7 +1255,7 @@ impl YmApp {
             .flex()
             .items_center()
             .justify_between()
-            .gap_4()
+            .gap_3()
             .when(self.ui.settings.snow_effect, |d| {
                 d.child(crate::snow::render_snow_cap(23, 10.5, 12.0))
             })

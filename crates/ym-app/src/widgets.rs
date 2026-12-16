@@ -120,7 +120,7 @@ where
         )
 }
 
-/// Live animated 3-bar equalizer indicator (dances smoothly at 60 FPS when playing, settles when paused).
+/// Live animated 3-bar equalizer indicator (dances smoothly at monitor VSync when playing, settles when paused).
 pub fn eq_bars(phase: f32, playing: bool, color: Hsla, height_px: f32) -> gpui::Div {
     let (h1, h2, h3) = if playing {
         let a = 0.25 + 0.75 * (0.5 + 0.5 * (phase * 5.4).sin());
@@ -210,52 +210,26 @@ pub fn cover_glow_shadow(ambient: Hsla, playing_scale: f32) -> Vec<BoxShadow> {
     ]
 }
 
-/// Animate only the knob and the track color, keeping the hit area fixed.
-pub fn macos_toggle(enabled: bool) -> impl IntoElement {
+fn spring_toggle(
+    id: gpui::ElementId,
+    enabled: bool,
+    w: f32,
+    h: f32,
+    inset: f32,
+    duration: f32,
+) -> impl IntoElement {
     use gpui::{canvas, fill, point, size};
     use std::time::Instant;
+
+    let radius = h * 0.5;
+    let knob_d = h - inset * 2.0;
+    let travel = (w - h).max(0.0);
 
     canvas(
         |_, _, _| (),
         move |bounds, _, window, _| {
             let now = Instant::now();
-            let t = window.with_global_id("toggle-motion".into(), |id, window| {
-                window.with_element_state(id, |previous: Option<(f32, bool, Instant)>, window| {
-                    let (mut value, was_on, last) =
-                        previous.unwrap_or((if enabled { 1.0 } else { 0.0 }, enabled, now));
-                    let dt = if was_on == enabled {
-                        (now - last).as_secs_f32()
-                    } else {
-                        0.0
-                    };
-                    if theme::advance(&mut value, enabled, dt, 0.16) {
-                        window.request_animation_frame();
-                    }
-                    (theme::smoothstep(value), (value, enabled, now))
-                })
-            });
-            let color = theme::lerp_hsla(theme::bg_chip_hover(), theme::accent_gold(), t);
-            window.paint_quad(fill(bounds, color).corner_radii(px(11.)));
-            let origin = bounds.origin + point(px(2. + 18. * t), px(2.));
-            let knob = Bounds::new(origin, size(px(18.), px(18.)));
-            window.paint_quad(fill(knob, theme::white()).corner_radii(px(9.)));
-        },
-    )
-    .w(px(40.))
-    .h(px(22.))
-    .flex_shrink_0()
-}
-
-/// Compact 32x18 macOS-style switch with independent per-ID VSync spring motion.
-pub fn compact_toggle(id: &'static str, enabled: bool) -> impl IntoElement {
-    use gpui::{canvas, fill, point, size};
-    use std::time::Instant;
-
-    canvas(
-        |_, _, _| (),
-        move |bounds, _, window, _| {
-            let now = Instant::now();
-            let t = window.with_global_id(id.into(), |gid, window| {
+            let t = window.with_global_id(id.clone(), |gid, window| {
                 window.with_element_state(gid, |previous: Option<(f32, bool, Instant)>, window| {
                     let (mut value, was_on, last) =
                         previous.unwrap_or((if enabled { 1.0 } else { 0.0 }, enabled, now));
@@ -264,22 +238,32 @@ pub fn compact_toggle(id: &'static str, enabled: bool) -> impl IntoElement {
                     } else {
                         0.0
                     };
-                    if theme::advance(&mut value, enabled, dt, 0.14) {
+                    if theme::advance(&mut value, enabled, dt, duration) {
                         window.request_animation_frame();
                     }
                     (theme::smoothstep(value), (value, enabled, now))
                 })
             });
             let color = theme::lerp_hsla(theme::bg_chip_hover(), theme::accent_gold(), t);
-            window.paint_quad(fill(bounds, color).corner_radii(px(9.)));
-            let origin = bounds.origin + point(px(2. + 14. * t), px(2.));
-            let knob = Bounds::new(origin, size(px(14.), px(14.)));
-            window.paint_quad(fill(knob, theme::white()).corner_radii(px(7.)));
+            window.paint_quad(fill(bounds, color).corner_radii(px(radius)));
+            let origin = bounds.origin + point(px(inset + travel * t), px(inset));
+            let knob = Bounds::new(origin, size(px(knob_d), px(knob_d)));
+            window.paint_quad(fill(knob, theme::white()).corner_radii(px(knob_d * 0.5)));
         },
     )
-    .w(px(32.))
-    .h(px(18.))
+    .w(px(w))
+    .h(px(h))
     .flex_shrink_0()
+}
+
+/// Animate only the knob and the track color, keeping the hit area fixed.
+pub fn macos_toggle(id: impl Into<gpui::ElementId>, enabled: bool) -> impl IntoElement {
+    spring_toggle(id.into(), enabled, 40.0, 22.0, 2.0, 0.16)
+}
+
+/// Compact 32x18 macOS-style switch with independent per-ID VSync spring motion.
+pub fn compact_toggle(id: impl Into<gpui::ElementId>, enabled: bool) -> impl IntoElement {
+    spring_toggle(id.into(), enabled, 32.0, 18.0, 2.0, 0.14)
 }
 
 /// Vertical studio bipolar graphic-EQ fader (-12 dB .. +12 dB).

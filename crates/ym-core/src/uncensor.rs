@@ -248,11 +248,10 @@ pub async fn load_manifests(
         .map(|u| (u.trim().to_string(), Err(anyhow::anyhow!("Отменено"))))
         .collect();
     while let Some(joined) = join_set.join_next().await {
-        if let Ok((idx, u, res)) = joined {
-            if let Some(slot) = ordered.get_mut(idx) {
+        if let Ok((idx, u, res)) = joined
+            && let Some(slot) = ordered.get_mut(idx) {
                 *slot = (u, res);
             }
-        }
     }
 
     let mut merged = ReplacementManifest::default();
@@ -389,18 +388,13 @@ pub async fn resolve_original_track(
     track: &Track,
     cache: &RwLock<HashMap<String, Option<Track>>>,
 ) -> (Track, Option<&'static str>) {
-    if let Some(orig) = track.substituted.as_deref() {
-        if orig.available
-            && !orig.id.is_empty()
-            && orig.id != track.id
-            && (orig.is_explicit() || !track.available)
-        {
-            return (orig.clone(), Some("original"));
-        }
-    }
-
-    if !track.is_clean_version() {
-        return (track.clone(), None);
+    if let Some(orig) = track.substituted.as_deref()
+        && orig.available
+        && !orig.id.is_empty()
+        && orig.id != track.id
+        && (orig.is_explicit() || !track.available)
+    {
+        return (orig.clone(), Some("original"));
     }
 
     if let Some(cached) = cache.read().get(&track.id).cloned() {
@@ -408,6 +402,10 @@ pub async fn resolve_original_track(
             Some(twin) => (twin, Some("explicit")),
             None => (track.clone(), None),
         };
+    }
+
+    if !track.is_clean_version() {
+        return (track.clone(), None);
     }
 
     let query = format!("{} {}", track.artist_names(), base_title(&track.title));

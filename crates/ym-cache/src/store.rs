@@ -139,10 +139,6 @@ impl CacheStore {
         })
     }
 
-    pub fn covers_dir(&self) -> &PathBuf {
-        &self.covers_dir
-    }
-
     pub fn offline_dir(&self) -> &PathBuf {
         &self.offline_dir
     }
@@ -151,15 +147,6 @@ impl CacheStore {
         let conn = self.conn.lock();
         conn.query_row("SELECT value FROM kv_meta WHERE key = ?1", [key], |r| r.get(0))
             .ok()
-    }
-
-    pub fn set_meta(&self, key: &str, value: &str) -> Result<()> {
-        let conn = self.conn.lock();
-        conn.execute(
-            "INSERT OR REPLACE INTO kv_meta (key, value) VALUES (?1, ?2)",
-            params![key, value],
-        )?;
-        Ok(())
     }
 
     pub fn upsert_tracks(&self, tracks: &[Track]) -> Result<()> {
@@ -209,15 +196,14 @@ impl CacheStore {
         let mut out = Vec::new();
         if let Ok(mut stmt) = conn.prepare(
             "SELECT t.json FROM liked_tracks l JOIN tracks t ON l.track_id = t.id ORDER BY l.pos ASC",
-        ) {
-            if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
+        )
+            && let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
                 for json in rows.flatten() {
                     if let Ok(t) = serde_json::from_str::<Track>(&json) {
                         out.push(t);
                     }
                 }
             }
-        }
         (rev, out)
     }
 
@@ -243,15 +229,14 @@ impl CacheStore {
     pub fn load_playlists(&self) -> Vec<Playlist> {
         let conn = self.conn.lock();
         let mut out = Vec::new();
-        if let Ok(mut stmt) = conn.prepare("SELECT json FROM playlists ORDER BY rowid ASC") {
-            if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
+        if let Ok(mut stmt) = conn.prepare("SELECT json FROM playlists ORDER BY rowid ASC")
+            && let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
                 for json in rows.flatten() {
                     if let Ok(p) = serde_json::from_str::<Playlist>(&json) {
                         out.push(p);
                     }
                 }
             }
-        }
         out
     }
 
@@ -277,17 +262,15 @@ impl CacheStore {
         let mut seen = HashSet::new();
         if let Ok(mut stmt) = conn.prepare(
             "SELECT t.json FROM history h JOIN tracks t ON h.track_id = t.id ORDER BY h.id DESC LIMIT ?1",
-        ) {
-            if let Ok(rows) = stmt.query_map([limit as i64], |r| r.get::<_, String>(0)) {
+        )
+            && let Ok(rows) = stmt.query_map([limit as i64], |r| r.get::<_, String>(0)) {
                 for json in rows.flatten() {
-                    if let Ok(t) = serde_json::from_str::<Track>(&json) {
-                        if seen.insert(t.id.clone()) {
+                    if let Ok(t) = serde_json::from_str::<Track>(&json)
+                        && seen.insert(t.id.clone()) {
                             out.push(t);
                         }
-                    }
                 }
             }
-        }
         out
     }
 
@@ -339,8 +322,8 @@ impl CacheStore {
             "SELECT t.json, o.track_id, o.file_path, o.codec, o.size_bytes
              FROM offline_tracks o JOIN tracks t ON o.track_id = t.id
              ORDER BY o.downloaded_at DESC",
-        ) {
-            if let Ok(rows) = stmt.query_map([], |r| {
+        )
+            && let Ok(rows) = stmt.query_map([], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     OfflineEntry {
@@ -352,14 +335,12 @@ impl CacheStore {
                 ))
             }) {
                 for item in rows.flatten() {
-                    if item.1.file_path.exists() {
-                        if let Ok(t) = serde_json::from_str::<Track>(&item.0) {
+                    if item.1.file_path.exists()
+                        && let Ok(t) = serde_json::from_str::<Track>(&item.0) {
                             out.push((t, item.1));
                         }
-                    }
                 }
             }
-        }
         out
     }
 
@@ -383,11 +364,10 @@ impl CacheStore {
     pub async fn ensure_cover_cached(&self, url: &str) -> Result<PathBuf> {
         let path = self.cover_cache_path(url);
         if path.exists() {
-            if let Ok(head) = std::fs::read(&path) {
-                if is_valid_image_bytes(&head) {
+            if let Ok(head) = std::fs::read(&path)
+                && is_valid_image_bytes(&head) {
                     return Ok(path);
                 }
-            }
             let _ = std::fs::remove_file(&path);
         }
         let resp = self.http.get(url).send().await?.error_for_status()?;
@@ -444,8 +424,8 @@ impl CacheStore {
              WHERE played_at >= ?1
              ORDER BY played_at DESC, id DESC
              LIMIT ?2",
-        ) {
-            if let Ok(rows) = stmt.query_map(params![since_ts, limit as i64], |r| {
+        )
+            && let Ok(rows) = stmt.query_map(params![since_ts, limit as i64], |r| {
                 Ok(PlayEventRecord {
                     track_id: r.get(0)?,
                     title: r.get(1)?,
@@ -461,7 +441,6 @@ impl CacheStore {
                     out.push(ev);
                 }
             }
-        }
         out
     }
 
@@ -493,15 +472,13 @@ impl CacheStore {
         let mut out: HashMap<String, Vec<String>> = HashMap::new();
         if let Ok(mut stmt) =
             conn.prepare("SELECT track_id, tag FROM track_tags ORDER BY track_id ASC, tag ASC")
-        {
-            if let Ok(rows) = stmt.query_map([], |r| {
+            && let Ok(rows) = stmt.query_map([], |r| {
                 Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
             }) {
                 for (tid, tag) in rows.flatten() {
                     out.entry(tid).or_default().push(tag);
                 }
             }
-        }
         out
     }
 
@@ -522,8 +499,8 @@ impl CacheStore {
     pub fn load_all_ratings(&self) -> HashMap<String, u8> {
         let conn = self.conn.lock();
         let mut out: HashMap<String, u8> = HashMap::new();
-        if let Ok(mut stmt) = conn.prepare("SELECT track_id, rating FROM track_ratings") {
-            if let Ok(rows) = stmt.query_map([], |r| {
+        if let Ok(mut stmt) = conn.prepare("SELECT track_id, rating FROM track_ratings")
+            && let Ok(rows) = stmt.query_map([], |r| {
                 Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
             }) {
                 for (tid, rating) in rows.flatten() {
@@ -532,7 +509,6 @@ impl CacheStore {
                     }
                 }
             }
-        }
         out
     }
 
@@ -544,6 +520,7 @@ impl CacheStore {
         let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
         {
+            tx.execute("DELETE FROM track_tags", [])?;
             let mut tag_stmt = tx.prepare(
                 "INSERT OR IGNORE INTO track_tags (track_id, tag) VALUES (?1, ?2)",
             )?;
@@ -584,7 +561,7 @@ fn is_valid_image_bytes(b: &[u8]) -> bool {
         || (&b[0..4] == b"GIF8")
 }
 
-fn dir_size(path: &PathBuf) -> u64 {
+fn dir_size(path: &std::path::Path) -> u64 {
     let mut sum = 0u64;
     if let Ok(entries) = std::fs::read_dir(path) {
         for e in entries.flatten() {

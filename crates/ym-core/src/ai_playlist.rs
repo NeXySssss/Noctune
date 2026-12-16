@@ -144,14 +144,13 @@ fn extract_numeric_hints(lower: &str) -> (Option<(u16, u16)>, Option<usize>) {
     for (i, tok) in tokens.iter().enumerate() {
         let next = tokens.get(i + 1).copied().unwrap_or("");
         if let Some((a, b)) = tok.split_once('-').or_else(|| tok.split_once('–')) {
-            if let (Ok(lo), Ok(hi)) = (a.parse::<u16>(), b.parse::<u16>()) {
-                if (60..=210).contains(&lo)
+            if let (Ok(lo), Ok(hi)) = (a.parse::<u16>(), b.parse::<u16>())
+                && (60..=210).contains(&lo)
                     && (60..=210).contains(&hi)
                     && (next.contains("bpm") || next.contains("бпм") || lower.contains("bpm") || lower.contains("темп"))
                 {
                     bpm = Some((lo.min(hi), lo.max(hi)));
                 }
-            }
         } else if let Ok(n) = tok.parse::<u16>() {
             if (60..=210).contains(&n) && (next.contains("bpm") || next.contains("бпм")) {
                 bpm = Some((n.saturating_sub(14).max(60), (n + 14).min(210)));
@@ -383,11 +382,10 @@ fn parse_prompt_to_plan(
 
     let suggested_title = if !trimmed.is_empty() {
         let mut chars: Vec<char> = trimmed.chars().take(42).collect();
-        if let Some(first) = chars.first_mut() {
-            for up in first.to_uppercase() {
-                *first = up;
-                break;
-            }
+        if let Some(first) = chars.first_mut()
+            && let Some(up) = first.to_uppercase().next()
+        {
+            *first = up;
         }
         chars.into_iter().collect()
     } else if !labels.is_empty() {
@@ -520,8 +518,8 @@ impl PlayerCore {
             stations_cache
         };
 
-        // Snapshot user's real library + dislikes + cached track parameters
-        let (liked_tracks, disliked_ids, liked_ids, known_params, library_artists) = {
+        // Snapshot user's real library + dislikes + cached track parameters + local history IDs
+        let (liked_tracks, disliked_ids, liked_ids, known_params, library_artists, local_history_ids) = {
             let st = self.state.read();
             let mut arts: Vec<(String, String)> = st
                 .liked_artists
@@ -535,12 +533,15 @@ impl PlayerCore {
                     }
                 }
             }
+            let hist_ids: HashSet<String> =
+                st.history_tracks.iter().map(|t| t.id.clone()).collect();
             (
                 st.liked_tracks.clone(),
                 st.disliked_ids.clone(),
                 st.liked_ids.clone(),
                 st.wave_track_params.clone(),
                 arts,
+                hist_ids,
             )
         };
 
@@ -548,13 +549,12 @@ impl PlayerCore {
 
         // Resolve any explicit "похоже на <Artist>" queries via live Yandex Search
         for aq in &plan.artist_queries {
-            if let Ok(sr) = cli.search(aq, "artist", 0).await {
-                if let Some(first_art) = sr.artists.and_then(|ab| ab.results.into_iter().next()) {
+            if let Ok(sr) = cli.search(aq, "artist", 0).await
+                && let Some(first_art) = sr.artists.and_then(|ab| ab.results.into_iter().next()) {
                     let seed = format!("artist:{}", first_art.id);
                     push_unique(&mut plan.seeds, seed);
                     push_unique(&mut plan.seed_labels, first_art.name);
                 }
-            }
         }
         // Make sure we still have a primary seed if search yielded nothing
         if !plan.seeds.iter().any(|s| !s.starts_with("setting")) {
@@ -595,6 +595,10 @@ impl PlayerCore {
             cli.rotor_session_new_full(&opts),
         );
         let server_history = hist_res.unwrap_or_default();
+        let mut recent_ids = local_history_ids;
+        for tr in &server_history {
+            recent_ids.insert(tr.id.clone());
+        }
 
         // Collect Rotor candidate pool with real Yandex BPM/energy/hue telemetry
         let mut rotor_pool: Vec<AiPlaylistTrack> = Vec::new();
@@ -610,7 +614,13 @@ impl PlayerCore {
             )
         };
 
-        let desired_pool = (target_count * 2).max(48);
+        let want_lib = ((target_count as f32) * (req.familiarity_pct as f32 / 100.0)).round() as usize;
+        let want_novel = target_count.saturating_sub(want_lib);
+        let desired_novel_pool = if want_novel == 0 {
+            0
+        } else {
+            want_novel + (want_novel / 3).max(12)
+        };
 
         if let Ok(first_resp) = sess_res {
             let sid = first_resp.radio_session_id.clone();
@@ -618,7 +628,9 @@ impl PlayerCore {
 
             let mut ingest = |seq: Vec<ym_api::RotorSequenceItem>,
                               pool: &mut Vec<AiPlaylistTrack>,
-                              qids: &mut Vec<String>| {
+                              qids: &mut Vec<String>|
+             -> usize {
+                let mut added = 0usize;
                 for item in seq {
                     let tr = item.track;
                     if !tr.available || disliked_ids.contains(&tr.id) {
@@ -643,14 +655,25 @@ impl PlayerCore {
                         from_library: from_lib,
                         track: tr,
                     });
+                    added += 1;
                 }
+                added
             };
 
             ingest(first_resp.sequence, &mut rotor_pool, &mut queue_ids);
 
-            // Refill Rotor up to 4 batches to build a rich candidate pool for BPM/arc filtering
-            for _ in 0..4 {
-                if rotor_pool.len() >= desired_pool || sid.is_empty() {
+            // Refill Rotor up to 12 batches when novel tracks are needed so 60-80 track
+            // "Только новое" playlists don't starve or fall back to library tracks!
+            let mut empty_batches = 0u8;
+            for _ in 0..12 {
+                if want_novel == 0 || sid.is_empty() {
+                    break;
+                }
+                let novel_count = rotor_pool
+                    .iter()
+                    .filter(|t| !t.from_library && !recent_ids.contains(&t.track.id))
+                    .count();
+                if novel_count >= desired_novel_pool {
                     break;
                 }
                 let tail: Vec<String> = queue_ids.iter().rev().take(15).cloned().collect();
@@ -662,7 +685,15 @@ impl PlayerCore {
                         if next_resp.sequence.is_empty() {
                             break;
                         }
-                        ingest(next_resp.sequence, &mut rotor_pool, &mut queue_ids);
+                        let added = ingest(next_resp.sequence, &mut rotor_pool, &mut queue_ids);
+                        if added == 0 {
+                            empty_batches += 1;
+                            if empty_batches >= 2 {
+                                break;
+                            }
+                        } else {
+                            empty_batches = 0;
+                        }
                     }
                     Err(_) => break,
                 }
@@ -674,8 +705,7 @@ impl PlayerCore {
             .seeds
             .iter()
             .find_map(|s| s.strip_prefix("track:"))
-        {
-            if let Ok(sim) = cli.get_similar_tracks(tid).await {
+            && let Ok(sim) = cli.get_similar_tracks(tid).await {
                 for tr in sim {
                     if !tr.available || disliked_ids.contains(&tr.id) {
                         continue;
@@ -693,9 +723,42 @@ impl PlayerCore {
                     }
                 }
             }
+
+        // If novel pool is still short for large "Только новое" / balanced requests, expand via similar tracks
+        let novel_so_far = rotor_pool
+            .iter()
+            .filter(|t| !t.from_library && !recent_ids.contains(&t.track.id))
+            .count();
+        if want_novel > 0 && novel_so_far < want_novel {
+            let seed_ids: Vec<String> = rotor_pool
+                .iter()
+                .filter(|t| !t.from_library)
+                .take(3)
+                .map(|t| t.track.id.clone())
+                .collect();
+            for tid in seed_ids {
+                if let Ok(sim) = cli.get_similar_tracks(&tid).await {
+                    for tr in sim {
+                        if !tr.available || disliked_ids.contains(&tr.id) {
+                            continue;
+                        }
+                        let key = track_dedup_key(&tr);
+                        if seen_ids.insert(tr.id.clone()) && seen_keys.insert(key) {
+                            let params = known_params.get(&tr.id);
+                            rotor_pool.push(AiPlaylistTrack {
+                                bpm: params.and_then(|p| p.bpm),
+                                energy: params.and_then(|p| p.energy),
+                                hue: params.and_then(|p| p.hue),
+                                from_library: liked_ids.contains(&tr.id),
+                                track: tr,
+                            });
+                        }
+                    }
+                }
+            }
         }
 
-        // Build personal library candidate pool (liked_tracks + server music-history) scored by relevance
+        // Build personal library candidate pool strictly from actual liked tracks!
         let mut lib_candidates: Vec<(i32, AiPlaylistTrack)> = Vec::new();
         let mut lib_seen: HashSet<String> = HashSet::new();
         let prompt_words: Vec<String> = req
@@ -706,18 +769,14 @@ impl PlayerCore {
             .map(str::to_string)
             .collect();
 
-        for (is_hist, tr) in server_history
-            .into_iter()
-            .map(|t| (true, t))
-            .chain(liked_tracks.into_iter().map(|t| (false, t)))
-        {
+        for tr in liked_tracks {
             if !tr.available || disliked_ids.contains(&tr.id) || !lib_seen.insert(tr.id.clone()) {
                 continue;
             }
             if !req.allow_explicit && is_explicit_track(&tr) {
                 continue;
             }
-            let mut score: i32 = if is_hist { 3 } else { 1 };
+            let mut score: i32 = if recent_ids.contains(&tr.id) { 3 } else { 1 };
             let title_low = tr.title.to_lowercase();
             let art_low = tr.artist_names().to_lowercase();
             // Boost if artist overlaps with Rotor's ML taste cluster for this prompt!
@@ -750,96 +809,17 @@ impl PlayerCore {
                 },
             ));
         }
-        lib_candidates.sort_by(|a, b| b.0.cmp(&a.0));
+        lib_candidates.sort_by_key(|a| std::cmp::Reverse(a.0));
 
-        // Combine Rotor discovery pool + personal library pool according to `familiarity_pct`
-        let want_lib = ((target_count as f32) * (req.familiarity_pct as f32 / 100.0)).round() as usize;
-        let mut selected: Vec<AiPlaylistTrack> = Vec::with_capacity(target_count);
-        let mut final_ids: HashSet<String> = HashSet::new();
-        let mut final_keys: HashSet<String> = HashSet::new();
-        let mut artist_counts: HashMap<String, usize> = HashMap::new();
-
-        let matches_bpm = |it: &AiPlaylistTrack, strict: bool| -> bool {
-            let Some((lo, hi)) = bpm_bounds else {
-                return true;
-            };
-            match it.bpm {
-                Some(b) => b >= lo && b <= hi,
-                None => !strict,
-            }
-        };
-
-        let mut try_add = |out: &mut Vec<AiPlaylistTrack>,
-                           item: AiPlaylistTrack,
-                           max_per_artist: usize|
-         -> bool {
-            if out.len() >= target_count {
-                return false;
-            }
-            if !req.allow_explicit && is_explicit_track(&item.track) {
-                return false;
-            }
-            let key = track_dedup_key(&item.track);
-            if final_ids.contains(&item.track.id) || final_keys.contains(&key) {
-                return false;
-            }
-            let art = item
-                .track
-                .artists
-                .first()
-                .map(|a| a.name.to_lowercase())
-                .unwrap_or_default();
-            if !art.is_empty() && *artist_counts.get(&art).unwrap_or(&0) >= max_per_artist {
-                return false;
-            }
-            final_ids.insert(item.track.id.clone());
-            final_keys.insert(key);
-            if !art.is_empty() {
-                *artist_counts.entry(art).or_insert(0) += 1;
-            }
-            out.push(item);
-            true
-        };
-
-        // 1. Pick library quota (preferring high-relevance tracks from likes/history + Rotor overlap)
-        let mut lib_added = 0usize;
-        for (_, item) in lib_candidates.iter() {
-            if lib_added >= want_lib {
-                break;
-            }
-            if matches_bpm(item, false) && try_add(&mut selected, item.clone(), 2) {
-                lib_added += 1;
-            }
-        }
-
-        // 2. Fill remaining with Rotor ML tracks matching strict BPM bounds first
-        for item in &rotor_pool {
-            if selected.len() >= target_count {
-                break;
-            }
-            if req.familiarity_pct == 0 && item.from_library {
-                continue;
-            }
-            if matches_bpm(item, true) {
-                try_add(&mut selected, item.clone(), 2);
-            }
-        }
-
-        // 3. Relaxed pass (if strict BPM narrowed pool too far)
-        for item in &rotor_pool {
-            if selected.len() >= target_count {
-                break;
-            }
-            try_add(&mut selected, item.clone(), 3);
-        }
-
-        // 4. Final fallback from library if still short
-        for (_, item) in lib_candidates {
-            if selected.len() >= target_count {
-                break;
-            }
-            try_add(&mut selected, item, 3);
-        }
+        let selected = select_balanced_tracks(
+            target_count,
+            req.familiarity_pct,
+            req.allow_explicit,
+            bpm_bounds,
+            &rotor_pool,
+            &lib_candidates,
+            &recent_ids,
+        );
 
         if selected.is_empty() {
             self.emit(CoreNotification::AiPlaylistFailed(
@@ -894,11 +874,17 @@ impl PlayerCore {
         tracks: Vec<Track>,
     ) {
         let Some(cli) = self.client() else {
+            self.emit(CoreNotification::AiPlaylistSaveFailed(
+                "Сначала войди в аккаунт".into(),
+            ));
             self.emit(CoreNotification::Toast("Сначала войди в аккаунт".into()));
             return;
         };
         let clean = title.trim().to_string();
         if clean.is_empty() || tracks.is_empty() {
+            self.emit(CoreNotification::AiPlaylistSaveFailed(
+                "Пустое название или список треков".into(),
+            ));
             return;
         }
         match cli.create_playlist(&clean, "private").await {
@@ -918,29 +904,186 @@ impl PlayerCore {
                             inserted += chunk.len();
                         }
                         Err(e) => {
-                            self.emit(CoreNotification::Toast(format!(
-                                "Сохранено {inserted} треков, затем ошибка: {e}"
-                            )));
+                            let msg = format!("Сохранено {inserted} треков, затем ошибка: {e}");
+                            self.emit(CoreNotification::Toast(msg.clone()));
+                            if inserted == 0 {
+                                self.emit(CoreNotification::AiPlaylistSaveFailed(msg));
+                            }
                             break;
                         }
                     }
                 }
-                self.sync_library().await;
-                self.emit(CoreNotification::AiPlaylistSaved {
-                    title: clean.clone(),
-                    track_count: inserted,
-                });
-                self.emit(CoreNotification::Toast(format!(
-                    "Плейлист «{clean}» сохранён в Яндекс Музыку ({inserted} треков)"
-                )));
+                if inserted > 0 {
+                    self.sync_library().await;
+                    self.emit(CoreNotification::AiPlaylistSaved {
+                        title: clean.clone(),
+                        track_count: inserted,
+                    });
+                    self.emit(CoreNotification::Toast(format!(
+                        "Плейлист «{clean}» сохранён в Яндекс Музыку ({inserted} треков)"
+                    )));
+                }
             }
             Err(e) => {
-                self.emit(CoreNotification::Toast(format!(
-                    "Ошибка создания плейлиста: {e}"
-                )));
+                let msg = format!("Ошибка создания плейлиста: {e}");
+                self.emit(CoreNotification::AiPlaylistSaveFailed(msg.clone()));
+                self.emit(CoreNotification::Toast(msg));
             }
         }
     }
+}
+
+/// Strictly select tracks matching the requested `familiarity_pct` balance:
+/// - `0` ("Только новое"): 0% library tracks (`!item.from_library`), preferring non-recent Rotor tracks.
+/// - `100` ("Только моё"): 100% liked library tracks (`item.from_library`).
+/// - `1..=99` (e.g. `35` / `70`): fills exact library quota first, then novel quota, using remaining
+///   items only for genuine pool shortfall.
+fn select_balanced_tracks(
+    target_count: usize,
+    familiarity_pct: u8,
+    allow_explicit: bool,
+    bpm_bounds: Option<(f32, f32)>,
+    rotor_pool: &[AiPlaylistTrack],
+    lib_candidates: &[(i32, AiPlaylistTrack)],
+    recent_ids: &HashSet<String>,
+) -> Vec<AiPlaylistTrack> {
+    let want_lib = if familiarity_pct == 0 {
+        0
+    } else if familiarity_pct >= 100 {
+        target_count
+    } else {
+        ((target_count as f32) * (familiarity_pct as f32 / 100.0)).round() as usize
+    };
+    let want_novel = target_count.saturating_sub(want_lib);
+
+    let mut selected: Vec<AiPlaylistTrack> = Vec::with_capacity(target_count);
+    let mut final_ids: HashSet<String> = HashSet::new();
+    let mut final_keys: HashSet<String> = HashSet::new();
+    let mut artist_counts: HashMap<String, usize> = HashMap::new();
+
+    let matches_bpm = |it: &AiPlaylistTrack, strict: bool| -> bool {
+        let Some((lo, hi)) = bpm_bounds else {
+            return true;
+        };
+        match it.bpm {
+            Some(b) => b >= lo && b <= hi,
+            None => !strict,
+        }
+    };
+
+    let mut try_add = |out: &mut Vec<AiPlaylistTrack>,
+                       item: AiPlaylistTrack,
+                       max_per_artist: usize,
+                       cap: usize|
+     -> bool {
+        if out.len() >= cap {
+            return false;
+        }
+        if !allow_explicit && is_explicit_track(&item.track) {
+            return false;
+        }
+        let key = format!(
+            "{}|{}",
+            item.track.title.trim().to_lowercase(),
+            item.track.artist_names().trim().to_lowercase()
+        );
+        if final_ids.contains(&item.track.id) || final_keys.contains(&key) {
+            return false;
+        }
+        let art = item
+            .track
+            .artists
+            .first()
+            .map(|a| a.name.to_lowercase())
+            .unwrap_or_default();
+        if !art.is_empty() && *artist_counts.get(&art).unwrap_or(&0) >= max_per_artist {
+            return false;
+        }
+        final_ids.insert(item.track.id.clone());
+        final_keys.insert(key);
+        if !art.is_empty() {
+            *artist_counts.entry(art).or_insert(0) += 1;
+        }
+        out.push(item);
+        true
+    };
+
+    if familiarity_pct == 0 {
+        for (strict, include_recent, max_art) in [(true, false, 2), (false, false, 3), (false, true, 4)] {
+            for item in rotor_pool {
+                if selected.len() >= target_count {
+                    break;
+                }
+                if item.from_library || (!include_recent && recent_ids.contains(&item.track.id)) {
+                    continue;
+                }
+                if matches_bpm(item, strict) {
+                    try_add(&mut selected, item.clone(), max_art, target_count);
+                }
+            }
+        }
+        return selected;
+    }
+
+    if familiarity_pct >= 100 {
+        for (strict, max_art) in [(true, 2), (false, 3), (false, 6)] {
+            for (_, item) in lib_candidates {
+                if selected.len() >= target_count {
+                    break;
+                }
+                if matches_bpm(item, strict) {
+                    try_add(&mut selected, item.clone(), max_art, target_count);
+                }
+            }
+        }
+        return selected;
+    }
+
+    // Mixed balance (35% / 70%): pick up to `want_lib` from library, then fill remainder with novel Rotor tracks
+    let mut lib_added = 0usize;
+    for (strict, max_art) in [(true, 2), (false, 2), (false, 4)] {
+        for (_, item) in lib_candidates {
+            if lib_added >= want_lib {
+                break;
+            }
+            if matches_bpm(item, strict) && try_add(&mut selected, item.clone(), max_art, target_count) {
+                lib_added += 1;
+            }
+        }
+    }
+
+    let novel_target_total = (selected.len() + want_novel).min(target_count);
+    for (strict, include_recent, max_art) in [(true, false, 2), (false, false, 3), (false, true, 4)] {
+        for item in rotor_pool {
+            if selected.len() >= novel_target_total {
+                break;
+            }
+            if item.from_library || (!include_recent && recent_ids.contains(&item.track.id)) {
+                continue;
+            }
+            if matches_bpm(item, strict) {
+                try_add(&mut selected, item.clone(), max_art, novel_target_total);
+            }
+        }
+    }
+
+    // Shortfall only: top up remaining slots from unused non-library tracks first, then library
+    for item in rotor_pool {
+        if selected.len() >= target_count {
+            break;
+        }
+        if !item.from_library {
+            try_add(&mut selected, item.clone(), 4, target_count);
+        }
+    }
+    for (_, item) in lib_candidates {
+        if selected.len() >= target_count {
+            break;
+        }
+        try_add(&mut selected, item.clone(), 4, target_count);
+    }
+
+    selected
 }
 
 #[cfg(test)]
@@ -1019,6 +1162,50 @@ mod tests {
             .unwrap()
             .0;
         assert!((2..=4).contains(&peak_pos), "expected peak near middle, got {peak_pos}");
+    }
+
+    #[test]
+    fn select_balanced_tracks_enforces_exact_familiarity_modes() {
+        let mut rotor_pool = Vec::new();
+        for i in 0..30 {
+            let mut tr = fake_track(&format!("new-{i}"), &format!("NewArt-{i}"), 0.5, 120.0);
+            tr.from_library = false;
+            rotor_pool.push(tr);
+        }
+        // Even if Rotor returns some library tracks mixed in:
+        for i in 0..20 {
+            let mut tr = fake_track(&format!("mixlib-{i}"), &format!("MixArt-{i}"), 0.5, 120.0);
+            tr.from_library = true;
+            rotor_pool.push(tr);
+        }
+
+        let mut lib_candidates = Vec::new();
+        for i in 0..50 {
+            let mut tr = fake_track(&format!("lib-{i}"), &format!("LibArt-{i}"), 0.5, 120.0);
+            tr.from_library = true;
+            lib_candidates.push((10, tr));
+        }
+        let recent = HashSet::new();
+
+        // 0% ("Только новое") on 60 requested tracks: must NEVER leak library tracks even on shortfall
+        let zero = select_balanced_tracks(60, 0, true, None, &rotor_pool, &lib_candidates, &recent);
+        assert_eq!(zero.len(), 30);
+        assert!(zero.iter().all(|t| !t.from_library));
+
+        // 35% of 40 = 14 library tracks
+        let mix35 = select_balanced_tracks(40, 35, true, None, &rotor_pool, &lib_candidates, &recent);
+        assert_eq!(mix35.len(), 40);
+        assert_eq!(mix35.iter().filter(|t| t.from_library).count(), 14);
+
+        // 70% of 40 = 28 library tracks
+        let mix70 = select_balanced_tracks(40, 70, true, None, &rotor_pool, &lib_candidates, &recent);
+        assert_eq!(mix70.len(), 40);
+        assert_eq!(mix70.iter().filter(|t| t.from_library).count(), 28);
+
+        // 100% ("Только моё") on 40 = 40 library tracks, zero non-library leakage
+        let full = select_balanced_tracks(40, 100, true, None, &rotor_pool, &lib_candidates, &recent);
+        assert_eq!(full.len(), 40);
+        assert!(full.iter().all(|t| t.from_library));
     }
 
     #[tokio::test]

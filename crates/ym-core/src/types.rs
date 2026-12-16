@@ -37,6 +37,7 @@ pub enum CoreNotification {
     AiPlaylistGenerated(GeneratedAiPlaylist),
     AiPlaylistFailed(String),
     AiPlaylistSaved { title: String, track_count: usize },
+    AiPlaylistSaveFailed(String),
     SearchLoaded(SearchResponse),
     ArtistLoaded(ArtistBriefInfo),
     AlbumLoaded(AlbumWithTracks),
@@ -51,6 +52,7 @@ pub enum CoreNotification {
         track_id: String,
         translations: Vec<String>,
     },
+    LyricsTranslationFailed,
     ListeningStatsLoaded(ListeningStatsReport),
     JamUpdated(JamSnapshot),
     CoverReady { url: String, path: PathBuf },
@@ -131,5 +133,6 @@ pub struct PlayerUiState {
     pub current_track_uncensor_badge: Option<String>,
     pub uncensor_manifest_count: usize,
     pub uncensor_manifest_statuses: Vec<(String, usize, Option<String>)>,
+    pub queue_revision: u64,
 }
 

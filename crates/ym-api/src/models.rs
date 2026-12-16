@@ -334,14 +334,6 @@ impl Track {
         self.duration_ms as f64 / 1000.0
     }
 
-    pub fn composite_id(&self) -> String {
-        if let Some(aid) = self.album_id() {
-            format!("{}:{aid}", self.id)
-        } else {
-            self.id.clone()
-        }
-    }
-
     pub fn is_explicit(&self) -> bool {
         self.content_warning
             .as_deref()

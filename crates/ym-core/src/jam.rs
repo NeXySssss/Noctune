@@ -165,28 +165,19 @@ impl JamController {
                     accepted = listener.accept() => {
                         match accepted {
                             Ok((stream, peer_addr)) => {
-                                let peer_shut_rx = shut_rx.clone();
-                                let peer_bcast_tx = bcast_tx.clone();
-                                let peer_latest = latest_state_arc.clone();
-                                let peer_snapshot = snapshot_arc.clone();
-                                let peer_session = session_arc.clone();
-                                let peer_counter = peer_count.clone();
-                                let peer_event_tx = event_tx.clone();
+                                let peer_ctx = HostPeerCtx {
+                                    my_session,
+                                    shut_rx: shut_rx.clone(),
+                                    bcast_tx: bcast_tx.clone(),
+                                    latest_host_state: latest_state_arc.clone(),
+                                    snapshot: snapshot_arc.clone(),
+                                    session_id: session_arc.clone(),
+                                    peer_count: peer_count.clone(),
+                                    event_tx: event_tx.clone(),
+                                };
 
                                 rt_clone.spawn(async move {
-                                    handle_host_peer(
-                                        stream,
-                                        peer_addr,
-                                        my_session,
-                                        peer_shut_rx,
-                                        peer_bcast_tx,
-                                        peer_latest,
-                                        peer_snapshot,
-                                        peer_session,
-                                        peer_counter,
-                                        peer_event_tx,
-                                    )
-                                    .await;
+                                    handle_host_peer(stream, peer_addr, peer_ctx).await;
                                 });
                             }
                             Err(err) => {
@@ -429,29 +420,41 @@ impl JamController {
         };
 
         let prev_tx = self.event_tx.write().take();
-        if emit_off_event && prev_role != JamRole::Off {
-            if let Some(tx) = prev_tx {
+        if emit_off_event && prev_role != JamRole::Off
+            && let Some(tx) = prev_tx {
                 let _ = tx.send(JamIncomingEvent::SnapshotChanged(JamSnapshot::default()));
             }
-        }
 
         next_session
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn handle_host_peer(
-    stream: tokio::net::TcpStream,
-    peer_addr: std::net::SocketAddr,
+struct HostPeerCtx {
     my_session: u64,
-    mut shut_rx: watch::Receiver<bool>,
+    shut_rx: watch::Receiver<bool>,
     bcast_tx: broadcast::Sender<JamWireMessage>,
     latest_host_state: Arc<RwLock<Option<JamWireMessage>>>,
     snapshot: Arc<RwLock<JamSnapshot>>,
     session_id: Arc<AtomicU64>,
     peer_count: Arc<AtomicUsize>,
     event_tx: mpsc::UnboundedSender<JamIncomingEvent>,
+}
+
+async fn handle_host_peer(
+    stream: tokio::net::TcpStream,
+    peer_addr: std::net::SocketAddr,
+    ctx: HostPeerCtx,
 ) {
+    let HostPeerCtx {
+        my_session,
+        mut shut_rx,
+        bcast_tx,
+        latest_host_state,
+        snapshot,
+        session_id,
+        peer_count,
+        event_tx,
+    } = ctx;
     let accept_res = tokio::select! {
         biased;
         _ = shut_rx.changed() => {
@@ -485,9 +488,9 @@ async fn handle_host_peer(
 
     let (mut ws_tx, mut ws_rx) = ws_stream.split();
 
-    if let Some(state_msg) = initial_state {
-        if let Ok(text) = serde_json::to_string(&state_msg) {
-            if ws_tx.send(Message::Text(text.into())).await.is_err() {
+    if let Some(state_msg) = initial_state
+        && let Ok(text) = serde_json::to_string(&state_msg)
+            && ws_tx.send(Message::Text(text.into())).await.is_err() {
                 decrement_host_peer(
                     my_session,
                     &bcast_tx,
@@ -498,8 +501,6 @@ async fn handle_host_peer(
                 );
                 return;
             }
-        }
-    }
 
     loop {
         tokio::select! {
@@ -513,24 +514,21 @@ async fn handle_host_peer(
             bcast = bcast_rx.recv() => {
                 match bcast {
                     Ok(wire_msg) => {
-                        if let Ok(text) = serde_json::to_string(&wire_msg) {
-                            if ws_tx.send(Message::Text(text.into())).await.is_err() {
+                        if let Ok(text) = serde_json::to_string(&wire_msg)
+                            && ws_tx.send(Message::Text(text.into())).await.is_err() {
                                 break;
                             }
-                        }
                     }
                     Err(broadcast::error::RecvError::Lagged(skipped)) => {
                         tracing::debug!(
                             "Noctune Jam peer {peer_addr} lagged by {skipped} messages, resending latest state"
                         );
                         let latest = latest_host_state.read().clone();
-                        if let Some(state_msg) = latest {
-                            if let Ok(text) = serde_json::to_string(&state_msg) {
-                                if ws_tx.send(Message::Text(text.into())).await.is_err() {
+                        if let Some(state_msg) = latest
+                            && let Ok(text) = serde_json::to_string(&state_msg)
+                                && ws_tx.send(Message::Text(text.into())).await.is_err() {
                                     break;
                                 }
-                            }
-                        }
                     }
                     Err(broadcast::error::RecvError::Closed) => break,
                 }
@@ -737,11 +735,10 @@ mod tests {
                 return;
             }
             while let Some(ev) = host_rx.recv().await {
-                if let JamIncomingEvent::SnapshotChanged(snap) = ev {
-                    if snap.peer_count == 1 {
+                if let JamIncomingEvent::SnapshotChanged(snap) = ev
+                    && snap.peer_count == 1 {
                         return;
                     }
-                }
             }
             panic!("host channel closed before peer_count reached 1");
         })

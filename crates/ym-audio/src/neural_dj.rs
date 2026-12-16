@@ -19,14 +19,14 @@ use symphonia::core::units::Time;
 
 const DEMUCS_SR: u32 = 44_100;
 const DEMUCS_T: usize = 343_980; // ~7.80s at 44,100 Hz
-#[allow(dead_code)]
+#[cfg(not(any(target_os = "android", target_os = "ios", all(target_os = "macos", target_arch = "x86_64"))))]
 const DEMUCS_OVERLAP: usize = 66_150; // 1.50s smooth Hann overlap-add
 
 static MODEL_READY: Mutex<bool> = Mutex::new(false);
 
 /// Ask glibc on Linux to return freed heap arenas/pages to the OS immediately after heavy AI work.
 pub fn trim_process_heap() {
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
     {
         unsafe extern "C" {
             fn malloc_trim(pad: usize) -> std::ffi::c_int;
@@ -48,8 +48,8 @@ pub fn is_neural_model_ready() -> bool {
         all(target_os = "macos", target_arch = "x86_64")
     )))]
     {
-        if let Ok(dir) = stem_splitter_core::io::paths::models_cache_dir() {
-            if let Ok(entries) = std::fs::read_dir(dir) {
+        if let Ok(dir) = stem_splitter_core::io::paths::models_cache_dir()
+            && let Ok(entries) = std::fs::read_dir(dir) {
                 for e in entries.flatten() {
                     let name = e.file_name();
                     let s = name.to_string_lossy();
@@ -58,7 +58,6 @@ pub fn is_neural_model_ready() -> bool {
                     }
                 }
             }
-        }
     }
     false
 }
@@ -101,10 +100,10 @@ pub fn ensure_neural_model_ready(
     let cb_dl = on_progress.clone();
     let last_pct = Arc::new(Mutex::new(255u8));
     stem_splitter_core::set_download_progress_callback(move |done, total| {
-        if total > 0 {
-            let pct = ((done.saturating_mul(100)) / total).min(100) as u8;
+        if let Some(raw_pct) = (done.saturating_mul(100)).checked_div(total) {
+            let pct = raw_pct.min(100) as u8;
             let mut lp = last_pct.lock();
-            if *lp != pct && (pct % 5 == 0 || pct == 100) {
+            if *lp != pct && (pct.is_multiple_of(5) || pct == 100) {
                 *lp = pct;
                 let mb_done = done as f64 / (1024.0 * 1024.0);
                 let mb_tot = total as f64 / (1024.0 * 1024.0);
@@ -372,12 +371,8 @@ fn separate_four_stems(interleaved_44k: &[f32]) -> Result<FourStems> {
         }
     }
 
-    for f in 0..total_frames {
-        let inv = if weights[f] > 1e-6 {
-            1.0 / weights[f]
-        } else {
-            1.0
-        };
+    for (f, &w_sum) in weights.iter().enumerate().take(total_frames) {
+        let inv = if w_sum > 1e-6 { 1.0 / w_sum } else { 1.0 };
         let i = f * 2;
         out_vocals[i] *= inv;
         out_vocals[i + 1] *= inv;
@@ -1363,7 +1358,7 @@ pub fn read_transition_file(path: &std::path::Path) -> Result<PreRenderedTransit
     let mut raw_pcm = vec![0u8; hdr.sample_count.saturating_mul(4)];
     f.read_exact(&mut raw_pcm)?;
     let mut pcm_48k = Vec::with_capacity(hdr.sample_count);
-    for chunk in raw_pcm.chunks_exact(4) {
+    for chunk in raw_pcm.as_chunks::<4>().0 {
         pcm_48k.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
     }
     Ok(PreRenderedTransition {

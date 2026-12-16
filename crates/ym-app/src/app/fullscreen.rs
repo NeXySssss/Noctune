@@ -31,9 +31,13 @@ impl YmApp {
         );
         let mesh_angle = 312.0 + (self.anim_clock * 0.21).cos() * 26.0;
 
-        // Animated Apple Music-style cover size (grows smoothly on Play, settles down on Pause)
+        // Responsive animated cover size clamped against both viewport width and height
         let cover_scale = theme::smoothstep(self.cover_play_scale);
-        let cover_px = 296.0 + 56.0 * cover_scale;
+        let max_cover = ((self.viewport_h - 330.0).min(self.viewport_w * 0.34)).clamp(176.0, 348.0);
+        let cover_px = (max_cover - 42.0) + 42.0 * cover_scale;
+        let viz_on = self.ui.settings.modules.visualizer;
+        let viz_style = self.ui.settings.modules.visualizer_style.clone();
+        let viz_radial_behind_cover = viz_on && viz_style == "radial";
 
         let mode_pill = |id: &'static str, label: &'static str, karaoke: bool, cx: &mut Context<Self>| {
             let active = self.karaoke_focus == karaoke;
@@ -113,7 +117,7 @@ impl YmApp {
                                 .px_1p5()
                                 .py_0p5()
                                 .rounded(px(4.))
-                                .bg(rgba(0xffcc0022))
+                                .bg(theme::with_alpha(theme::accent_gold(), 0.16))
                                 .text_xs()
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(theme::accent_gold())
@@ -126,6 +130,58 @@ impl YmApp {
                     .flex()
                     .items_center()
                     .gap_2p5()
+                    .when(viz_on, |d| {
+                        let viz_pill = |id: &'static str, key: &'static str, label: &'static str| {
+                            let active = viz_style == key;
+                            div()
+                                .id(id)
+                                .px_2p5()
+                                .py_1()
+                                .rounded_full()
+                                .cursor_pointer()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .whitespace_nowrap()
+                                .bg(if active {
+                                    theme::accent_gold()
+                                } else {
+                                    rgba(0xffffff00).into()
+                                })
+                                .text_color(if active {
+                                    theme::text_on_accent()
+                                } else {
+                                    theme::text_secondary()
+                                })
+                                .hover(|s| {
+                                    if active {
+                                        s.bg(theme::accent_gold_hover())
+                                    } else {
+                                        s.bg(rgba(0xffffff18)).text_color(theme::white())
+                                    }
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.ui.settings.modules.visualizer_style = key.into();
+                                    this.core.mutate_settings(|s| {
+                                        s.modules.visualizer_style = key.into();
+                                    });
+                                    cx.notify();
+                                }))
+                                .child(label)
+                        };
+                        d.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .p_0p5()
+                                .rounded_full()
+                                .bg(rgba(0x00000055))
+                                .border_1()
+                                .border_color(rgba(0xffffff14))
+                                .child(viz_pill("fs_viz_bars", "bars", "Спектр"))
+                                .child(viz_pill("fs_viz_wave", "wave", "Волна"))
+                                .child(viz_pill("fs_viz_radial", "radial", "Кольцо")),
+                        )
+                    })
                     .child(
                         div()
                             .flex()
@@ -252,11 +308,15 @@ impl YmApp {
                     .child(self.cover_img(tr.cover_url(100), 42.0, 8.0))
                     .child(
                         div()
+                            .min_w_0()
+                            .max_w(px(360.))
                             .flex()
                             .flex_col()
                             .child(
                                 div()
                                     .id("fs_k_title")
+                                    .truncate()
+                                    .whitespace_nowrap()
                                     .text_sm()
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(theme::white())
@@ -268,11 +328,13 @@ impl YmApp {
                                                 this.navigate(Page::Album(aid.clone()), cx);
                                             }))
                                     })
-                                    .child(truncate(&tr.display_title(), 42)),
+                                    .child(tr.display_title()),
                             )
                             .child(
                                 div()
                                     .id("fs_k_artist")
+                                    .truncate()
+                                    .whitespace_nowrap()
                                     .text_xs()
                                     .text_color(theme::text_secondary())
                                     .when_some(fs_k_art, |d, aid| {
@@ -283,7 +345,7 @@ impl YmApp {
                                                 this.navigate(Page::Artist(aid.clone()), cx);
                                             }))
                                     })
-                                    .child(truncate(&tr.artist_names(), 44)),
+                                    .child(tr.artist_names()),
                             ),
                     )
                     .child(
@@ -358,8 +420,14 @@ impl YmApp {
                 let fs_alb_id2 = fs_alb_id.clone();
                 let fs_art_id = tr.artists.first().map(|a| a.id.clone()).filter(|s| !s.is_empty());
 
+                let frame_h = if viz_radial_behind_cover {
+                    max_cover * 1.48
+                } else {
+                    max_cover + 18.0
+                };
                 div()
                     .flex_1()
+                    .min_w_0()
                     .flex()
                     .flex_col()
                     .items_center()
@@ -367,12 +435,31 @@ impl YmApp {
                     .gap_3()
                     .px_6()
                     .child(
-                        // Fixed-height frame so cover grows/shrinks smoothly without shifting text below
+                        // Relative artwork stage; when radial style is active, concentric rays hug the cover cleanly
                         div()
-                            .size(self.spx(364.))
+                            .relative()
+                            .size(px(frame_h))
                             .flex()
                             .items_center()
                             .justify_center()
+                            .when(viz_radial_behind_cover, |d| {
+                                d.child(
+                                    div()
+                                        .absolute()
+                                        .inset_0()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(crate::visualizer::render_visualizer(
+                                            &self.visualizer_state,
+                                            "radial",
+                                            theme::accent_gold(),
+                                            theme::accent_secondary(),
+                                            frame_h,
+                                            true,
+                                        )),
+                                )
+                            })
                             .child(
                                 div()
                                     .rounded(px(16.))
@@ -385,6 +472,8 @@ impl YmApp {
                             .id("fs_split_title")
                             .pt_1()
                             .max_w(px(460.))
+                            .truncate()
+                            .whitespace_nowrap()
                             .text_2xl()
                             .font_weight(FontWeight::EXTRA_BOLD)
                             .text_color(theme::white())
@@ -396,12 +485,14 @@ impl YmApp {
                                         this.navigate(Page::Album(aid.clone()), cx);
                                     }))
                             })
-                            .child(truncate(&tr.display_title(), 38)),
+                            .child(tr.display_title()),
                     )
                     .child(
                         div()
                             .id("fs_split_artist")
                             .max_w(px(460.))
+                            .truncate()
+                            .whitespace_nowrap()
                             .text_base()
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme::text_secondary())
@@ -413,12 +504,15 @@ impl YmApp {
                                         this.navigate(Page::Artist(aid.clone()), cx);
                                     }))
                             })
-                            .child(truncate(&tr.artist_names(), 44)),
+                            .child(tr.artist_names()),
                     )
                     .when(!album_str.is_empty(), |d| {
                         d.child(
                             div()
                                 .id("fs_split_album")
+                                .max_w(px(460.))
+                                .truncate()
+                                .whitespace_nowrap()
                                 .text_xs()
                                 .text_color(theme::text_muted())
                                 .when_some(fs_alb_id2, |d, aid| {
@@ -429,7 +523,7 @@ impl YmApp {
                                             this.navigate(Page::Album(aid.clone()), cx);
                                         }))
                                 })
-                                .child(truncate(&album_str, 46)),
+                                .child(album_str),
                         )
                     })
                     .child(
@@ -611,21 +705,26 @@ impl YmApp {
                     )
                     .child(topbar)
                     .child(main_stage)
-                    .when(self.ui.settings.modules.visualizer, |d| {
-                        d.child(
-                            div()
-                                .w_full()
-                                .flex_shrink_0()
-                                .px_8()
-                                .pb_1()
-                                .child(crate::visualizer::render_visualizer(
-                                    self.core.spectrum(),
-                                    &self.ui.settings.modules.visualizer_style,
-                                    theme::accent_gold(),
-                                    52.0,
-                                )),
-                        )
-                    })
+                    .when(
+                        viz_on && (!viz_radial_behind_cover || self.karaoke_anim >= 0.5),
+                        |d| {
+                            d.child(
+                                div()
+                                    .w_full()
+                                    .flex_shrink_0()
+                                    .px_8()
+                                    .pb_2()
+                                    .child(crate::visualizer::render_visualizer(
+                                        &self.visualizer_state,
+                                        &viz_style,
+                                        theme::accent_gold(),
+                                        theme::accent_secondary(),
+                                        92.0,
+                                        true,
+                                    )),
+                            )
+                        },
+                    )
                     .child(self.render_player_bar("fs", true, cx)),
             )
     }

@@ -144,14 +144,6 @@ impl EqSettings {
         }
     }
 
-    pub fn gain_at(&self, i: usize) -> f32 {
-        if self.gains_db.len() == EQ_BANDS_COUNT {
-            self.gains_db[i]
-        } else {
-            self.normalized_gains()[i]
-        }
-    }
-
     pub fn set_gain(&mut self, i: usize, db: f32) {
         self.ensure_32();
         if i < EQ_BANDS_COUNT {
@@ -339,7 +331,6 @@ pub struct DspProcessor {
     /// Instant 8 ms pause/play envelope (0.0 = paused, 1.0 = playing)
     play_env: f32,
     play_target: f32,
-    norm_gain: f32,
     /// Fractional accumulator for source-frame position tracking under non-1.0 playback speed.
     source_frame_accum: f64,
 }
@@ -356,7 +347,6 @@ impl DspProcessor {
             target_gain: studio_gain(0.5),
             play_env: 0.0,
             play_target: 0.0,
-            norm_gain: 1.0,
             source_frame_accum: 0.0,
         }
     }
@@ -367,10 +357,6 @@ impl DspProcessor {
 
     pub fn set_playing(&mut self, playing: bool) {
         self.play_target = if playing { 1.0 } else { 0.0 };
-    }
-
-    pub fn set_norm_gain(&mut self, norm: f32) {
-        self.norm_gain = norm.clamp(0.1, 3.0);
     }
 
     pub fn apply_eq(&mut self, eq: &EqSettings) {
@@ -410,15 +396,32 @@ impl DspProcessor {
         self.source_frame_accum = 0.0;
     }
 
-    /// Process interleaved stereo f32 frames in-place with smooth ramps, 32-band EQ, normalization, and soft-clip safety.
-    pub fn process_interleaved(&mut self, samples: &mut [f32]) {
-        // 10 ms volume ramp, 8 ms pause/play ramp
+    /// Stage 1: Apply 32-band EQ + preamp in-place (pre-volume, so spectrum metering reflects EQ).
+    pub fn apply_eq_interleaved(&mut self, samples: &mut [f32]) {
+        let run_eq =
+            self.eq_enabled && (!self.active_bands.is_empty() || (self.eq_preamp - 1.0).abs() > 1e-4);
+        if !run_eq {
+            return;
+        }
+        for frame in samples.as_chunks_mut::<2>().0 {
+            let mut l = frame[0] * self.eq_preamp;
+            let mut r = frame[1] * self.eq_preamp;
+            for &idx in &self.active_bands {
+                let (nl, nr) = self.bands[idx].process_stereo(l, r);
+                l = nl;
+                r = nr;
+            }
+            frame[0] = l;
+            frame[1] = r;
+        }
+    }
+
+    /// Stage 2: Apply smooth 10 ms volume ramp, 8 ms play/pause envelope, and soft-clip safety.
+    pub fn apply_output_gain(&mut self, samples: &mut [f32]) {
         let vol_step = 1.0 / (self.sample_rate * 0.010).max(1.0);
         let env_step = 1.0 / (self.sample_rate * 0.008).max(1.0);
-        let run_eq = self.eq_enabled && (!self.active_bands.is_empty() || (self.eq_preamp - 1.0).abs() > 1e-4);
 
-        for frame in samples.chunks_exact_mut(2) {
-            // Ramp volume gain
+        for frame in samples.as_chunks_mut::<2>().0 {
             let diff_g = self.target_gain - self.current_gain;
             if diff_g.abs() <= vol_step {
                 self.current_gain = self.target_gain;
@@ -426,7 +429,6 @@ impl DspProcessor {
                 self.current_gain += diff_g.signum() * vol_step;
             }
 
-            // Ramp play/pause envelope
             let diff_e = self.play_target - self.play_env;
             if diff_e.abs() <= env_step {
                 self.play_env = self.play_target;
@@ -434,23 +436,16 @@ impl DspProcessor {
                 self.play_env += diff_e.signum() * env_step;
             }
 
-            let mut l = frame[0];
-            let mut r = frame[1];
-
-            if run_eq {
-                l *= self.eq_preamp;
-                r *= self.eq_preamp;
-                for &idx in &self.active_bands {
-                    let (nl, nr) = self.bands[idx].process_stereo(l, r);
-                    l = nl;
-                    r = nr;
-                }
-            }
-
-            let total_gain = self.current_gain * self.play_env * self.norm_gain;
-            frame[0] = soft_limit(l * total_gain);
-            frame[1] = soft_limit(r * total_gain);
+            let total_gain = self.current_gain * self.play_env;
+            frame[0] = soft_limit(frame[0] * total_gain);
+            frame[1] = soft_limit(frame[1] * total_gain);
         }
+    }
+
+    /// Process interleaved stereo f32 frames in-place with EQ, smooth volume/pause ramps, and soft-clip safety.
+    pub fn process_interleaved(&mut self, samples: &mut [f32]) {
+        self.apply_eq_interleaved(samples);
+        self.apply_output_gain(samples);
     }
 }
 

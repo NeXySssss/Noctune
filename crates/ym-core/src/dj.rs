@@ -153,11 +153,19 @@ impl PlayerCore {
             let me_status = me.clone();
             let res = tokio::task::spawn_blocking(move || -> anyhow::Result<ym_audio::PreRenderedTransition> {
                 use std::io::BufRead;
+                struct TempFileGuard(std::path::PathBuf);
+                impl Drop for TempFileGuard {
+                    fn drop(&mut self) {
+                        let _ = std::fs::remove_file(&self.0);
+                    }
+                }
                 let exe = std::env::current_exe()?;
                 let uid = Uuid::new_v4();
                 let tmp = std::env::temp_dir();
                 let job_path = tmp.join(format!("ym-dj-job-{uid}.json"));
                 let out_path = tmp.join(format!("ym-dj-out-{uid}.bin"));
+                let _job_guard = TempFileGuard(job_path.clone());
+                let _out_guard = TempFileGuard(out_path.clone());
                 std::fs::write(&job_path, serde_json::to_vec(&job)?)?;
 
                 let mut cmd = std::process::Command::new(&exe);
@@ -182,13 +190,10 @@ impl PlayerCore {
                     }
                 }
                 let status = child.wait()?;
-                let _ = std::fs::remove_file(&job_path);
                 if !status.success() {
-                    let _ = std::fs::remove_file(&out_path);
                     anyhow::bail!("AI worker exited with {status}");
                 }
                 let tr = read_transition_file(&out_path)?;
-                let _ = std::fs::remove_file(&out_path);
                 Ok(tr)
             })
             .await;
@@ -279,12 +284,11 @@ impl PlayerCore {
                     .as_ref()
                     .map(|r| r.track_id != tr.id)
                     .unwrap_or(true);
-                if need_active || !self.state.read().dj_analyses.contains_key(&tr.id) {
-                    if let Ok((req, _, _)) = self.resolve_track_request(&tr, true).await {
+                if (need_active || !self.state.read().dj_analyses.contains_key(&tr.id))
+                    && let Ok((req, _, _)) = self.resolve_track_request(&tr, true).await {
                         *self.active_track_req.write() = Some(req.clone());
                         self.spawn_dj_analyze(&req);
                     }
-                }
             }
             self.clear_preload_sync();
             self.maybe_preload_next().await;
@@ -321,12 +325,11 @@ impl PlayerCore {
                 .as_ref()
                 .map(|r| r.track_id != cur.id)
                 .unwrap_or(true);
-            if need_a {
-                if let Ok((req, _, _)) = self.resolve_track_request(cur, true).await {
+            if need_a
+                && let Ok((req, _, _)) = self.resolve_track_request(cur, true).await {
                     *self.active_track_req.write() = Some(req.clone());
                     self.spawn_dj_analyze(&req);
                 }
-            }
         }
 
         // Ensure Deck B is loaded before firing!
@@ -401,10 +404,26 @@ impl PlayerCore {
                 if let Ok(Ok(analysis)) =
                     tokio::task::spawn_blocking(move || analyze_track_media(&media, dur_ms)).await
                 {
-                    self.state
-                        .write()
-                        .dj_analyses
-                        .insert(tr.id.clone(), analysis.clone());
+                    {
+                        let mut st = self.state.write();
+                        if st.dj_analyses.len() >= 96 {
+                            let cur_id = st.current_track.as_ref().map(|c| c.id.clone());
+                            let keep_ids: std::collections::HashSet<String> = st
+                                .queue
+                                .iter()
+                                .skip(st.queue_index)
+                                .take(24)
+                                .map(|q| q.id.clone())
+                                .collect();
+                            st.dj_analyses.retain(|id, _| {
+                                cur_id.as_deref() == Some(id.as_str()) || keep_ids.contains(id)
+                            });
+                            if st.dj_analyses.len() >= 96 {
+                                st.dj_analyses.clear();
+                            }
+                        }
+                        st.dj_analyses.insert(tr.id.clone(), analysis.clone());
+                    }
                     self.audio.send(AudioCommand::UpdateTrackDjAnalysis {
                         track_id: tr.id,
                         analysis,
@@ -433,13 +452,15 @@ impl PlayerCore {
                 for (dst, src_idx) in order.into_iter().enumerate() {
                     st.queue[start + dst] = old_slice[src_idx].clone();
                 }
+                st.queue_revision = st.queue_revision.wrapping_add(1);
                 batch_len
             } else {
                 0
             }
         };
 
-        *self.preloaded_track_id.write() = None;
+        self.clear_preload_sync();
+        self.broadcast_jam_state_if_host();
         self.maybe_preload_next().await;
 
         if ordered_count >= 2 {

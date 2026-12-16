@@ -5,8 +5,7 @@ use crate::widgets::{
     vertical_eq_slider,
 };
 use gpui::{
-    div, prelude::*, px, rgb,
-    Context, FontWeight, SharedString,
+    div, prelude::*, px, rgb, Context, FontWeight, SharedString,
 };
 use ym_audio::{EqSettings, EQ_BANDS_HZ, EQ_BAND_LABELS};
 
@@ -164,10 +163,14 @@ impl YmApp {
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
+                    .gap_3()
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
                             .flex()
                             .flex_col()
                             .gap_1()
@@ -187,6 +190,7 @@ impl YmApp {
                     )
                     .child(
                         div()
+                            .flex_shrink_0()
                             .flex()
                             .items_center()
                             .gap_3()
@@ -227,7 +231,7 @@ impl YmApp {
                                             })
                                             .child(if eq.enabled { "ВКЛ" } else { "ВЫКЛ" }),
                                     )
-                                    .child(macos_toggle(eq.enabled)),
+                                    .child(macos_toggle("seq_eq_toggle", eq.enabled)),
                             ),
                     ),
             )
@@ -243,6 +247,7 @@ impl YmApp {
                     .child(
                         div()
                             .flex()
+                            .flex_wrap()
                             .items_center()
                             .gap_3()
                             .child(
@@ -264,6 +269,7 @@ impl YmApp {
                                     let mut next = this.ui.settings.eq.clone();
                                     next.ensure_32();
                                     next.preamp_db = ((ratio * 18.0 - 12.0) * 2.0).round() / 2.0;
+                                    next.enabled = true;
                                     this.core.set_eq(next.clone());
                                     this.ui.settings.eq = next;
                                     cx.notify();
@@ -293,10 +299,31 @@ impl YmApp {
                     .rounded(px(12.))
                     .bg(theme::bg_card())
                     .flex()
-                    .items_start()
-                    .gap_2()
-                    .child(div().pt(px(22.)).child(scale_col))
-                    .child(faders_row),
+                    .flex_col()
+                    .gap_3()
+                    .when(self.ui.settings.modules.visualizer, |d| {
+                        d.child(
+                            div()
+                                .relative()
+                                .w_full()
+                                .h(px(54.))
+                                .rounded(px(8.))
+                                .bg(theme::bg_recessed())
+                                .overflow_hidden()
+                                .child(crate::visualizer::render_eq_rta(
+                                    &self.visualizer_state,
+                                    theme::accent_gold(),
+                                )),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .items_start()
+                            .gap_2()
+                            .child(div().pt(px(22.)).child(scale_col))
+                            .child(faders_row),
+                    ),
             )
     }
 

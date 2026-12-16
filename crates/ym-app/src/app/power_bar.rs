@@ -3,14 +3,14 @@ use super::YmApp;
 use crate::icons::{Icon, icon};
 use crate::theme;
 use crate::widgets::soft_card_shadow;
-use gpui::{Context, FontWeight, MouseButton, SharedString, div, prelude::*, px, rgb, rgba};
+use gpui::{Context, FontWeight, MouseButton, SharedString, div, prelude::*, px, rgba};
 use std::collections::HashSet;
 use ym_core::CoreNotification;
 
 #[derive(Debug, Clone)]
 pub(super) enum PowerAction {
     Navigate(Page),
-    PlayTrack(ym_api::Track),
+    PlayTrack(Box<ym_api::Track>),
     StartWaveStation { seed: String, title: String },
     TogglePlayPause,
     NextTrack,
@@ -98,7 +98,7 @@ fn score_str(haystack: &str, query_lower: &str, allow_subseq: bool) -> u8 {
 }
 
 fn push_top(out: &mut Vec<PowerBarItem>, mut matched: Vec<(u8, PowerBarItem)>, limit: usize) {
-    matched.sort_by(|a, b| b.0.cmp(&a.0));
+    matched.sort_by_key(|a| std::cmp::Reverse(a.0));
     out.extend(matched.into_iter().take(limit).map(|(_, item)| item));
 }
 
@@ -145,27 +145,29 @@ impl YmApp {
             "Переключить случайный / умный порядок"
         };
 
+        let m = &self.ui.settings.modules;
         let commands = [
-            (None, "Главная", "Главная", "главная home main старт рекомендации витрина", "Рекомендации, чарты и новые релизы".into(), Icon::Home, PowerAction::Navigate(Page::Home)),
-            (Some(0), "Моя волна", "Моя волна", "моя волна wave поток радио станции rotor", "Персональный поток и 700+ станций".into(), Icon::Wave, PowerAction::Navigate(Page::Wave)),
-            (Some(3), "AI-плейлист", "AI-плейлист", "ai-плейлист ai playlist ии генерация плейлист студия", "Генерация плейлиста по текстовому описанию".into(), Icon::Star, PowerAction::Navigate(Page::AiPlaylist)),
-            (Some(1), "Модули", "Модули", "модули modules плагины расширения spicetify", "Настройка расширений и функций Noctune".into(), Icon::Sliders, PowerAction::Navigate(Page::Modules)),
-            (Some(2), "Статистика", "Статистика", "статистика stats аналитика история топ прослушивания", "История и аналитика прослушиваний".into(), Icon::History, PowerAction::Navigate(Page::Stats)),
-            (Some(5), "Настройки", "Настройки", "настройки settings параметры тема кэш качество звук", "Звук, тема оформления, кэш и аккаунт".into(), Icon::Settings, PowerAction::Navigate(Page::Settings)),
-            (Some(4), "Эквалайзер", "Эквалайзер", "эквалайзер eq equalizer звук частоты бас пресеты", "10-полосный параметрический EQ".into(), Icon::Eq, PowerAction::Navigate(Page::Eq)),
-            (Some(6), play_title, play_title, "пауза воспроизвести играть стоп play pause toggle", play_sub, play_icon, PowerAction::TogglePlayPause),
-            (None, "Следующий трек", "Следующий трек", "следующий трек пропустить скип next skip track", "Переключить на следующий трек в очереди".into(), Icon::Next, PowerAction::NextTrack),
-            (None, "Случайный порядок", "Случайный порядок", "случайный порядок перемешать шафл shuffle smart", shuffle_sub.into(), Icon::Shuffle, PowerAction::ToggleShuffle),
-            (Some(7), "Полный экран", "Полноэкранный режим", "полный экран полноэкранный режим fullscreen f11 караоке", "Обложка и синхронный текст во всё окно".into(), Icon::Fullscreen, PowerAction::ToggleFullscreen),
-            (Some(8), "PiP текст", "PiP текст", "pip текст лирика мини окно плавающий текст lyrics", "Плавающее мини-окно с текстом песни".into(), Icon::Lyrics, PowerAction::TogglePipLyrics),
-            (None, "A–B петля", "A–B петля", "a–b петля a-b ab loop повтор отрезок цикл фрагмент", ab_sub, Icon::Repeat, PowerAction::ToggleCycleAbLoop),
-            (Some(9), "Бэкап", "Сохранить бэкап", "бэкап backup экспорт сохранить резервная копия json", "Экспорт настроек, тегов и оценок в JSON".into(), Icon::Offline, PowerAction::ExportBackup),
-            (Some(10), "Jam комната", "Создать Jam-комнату", "jam комната джем совместное прослушивание хост сеть", "Совместное прослушивание в реальном времени".into(), Icon::Link, PowerAction::StartJamHost),
+            (true, None, "Главная", "Главная", "главная home main старт рекомендации витрина", "Рекомендации, чарты и новые релизы".into(), Icon::Home, PowerAction::Navigate(Page::Home)),
+            (true, Some(0), "Моя волна", "Моя волна", "моя волна wave поток радио станции rotor", "Персональный поток и 700+ станций".into(), Icon::Wave, PowerAction::Navigate(Page::Wave)),
+            (true, Some(3), "AI-плейлист", "AI-плейлист", "ai-плейлист ai playlist ии генерация плейлист студия", "Генерация плейлиста по текстовому описанию".into(), Icon::Star, PowerAction::Navigate(Page::AiPlaylist)),
+            (true, Some(1), "Модули", "Модули", "модули modules плагины расширения spicetify", "Настройка расширений и функций Noctune".into(), Icon::Sliders, PowerAction::Navigate(Page::Modules)),
+            (m.listening_stats, Some(2), "Статистика", "Статистика", "статистика stats аналитика история топ прослушивания", "История и аналитика прослушиваний".into(), Icon::History, PowerAction::Navigate(Page::Stats)),
+            (true, Some(5), "Настройки", "Настройки", "настройки settings параметры тема кэш качество звук", "Звук, тема оформления, кэш и аккаунт".into(), Icon::Settings, PowerAction::Navigate(Page::Settings)),
+            (true, Some(4), "Эквалайзер", "Эквалайзер", "эквалайзер eq equalizer звук частоты бас пресеты", "10-полосный параметрический EQ".into(), Icon::Eq, PowerAction::Navigate(Page::Eq)),
+            (true, Some(6), play_title, play_title, "пауза воспроизвести играть стоп play pause toggle", play_sub, play_icon, PowerAction::TogglePlayPause),
+            (true, None, "Следующий трек", "Следующий трек", "следующий трек пропустить скип next skip track", "Переключить на следующий трек в очереди".into(), Icon::Next, PowerAction::NextTrack),
+            (true, None, "Случайный порядок", "Случайный порядок", "случайный порядок перемешать шафл shuffle smart", shuffle_sub.into(), Icon::Shuffle, PowerAction::ToggleShuffle),
+            (true, Some(7), "Полный экран", "Полноэкранный режим", "полный экран полноэкранный режим fullscreen f11 караоке", "Обложка и синхронный текст во всё окно".into(), Icon::Fullscreen, PowerAction::ToggleFullscreen),
+            (m.pip_lyrics, Some(8), "PiP текст", "PiP текст", "pip текст лирика мини окно плавающий текст lyrics", "Плавающее мини-окно с текстом песни".into(), Icon::Lyrics, PowerAction::TogglePipLyrics),
+            (m.ab_loop, None, "A–B петля", "A–B петля", "a–b петля a-b ab loop повтор отрезок цикл фрагмент", ab_sub, Icon::Repeat, PowerAction::ToggleCycleAbLoop),
+            (true, Some(9), "Бэкап", "Сохранить бэкап", "бэкап backup экспорт сохранить резервная копия json", "Экспорт настроек, тегов и оценок в JSON".into(), Icon::Offline, PowerAction::ExportBackup),
+            (m.jam_enabled, Some(10), "Jam комната", "Создать Jam-комнату", "jam комната джем совместное прослушивание хост сеть", "Совместное прослушивание в реальном времени".into(), Icon::Link, PowerAction::StartJamHost),
         ];
 
         if query.is_empty() {
             let mut defaults: Vec<_> = commands.into_iter()
-                .filter_map(|(slot, _, def_title, _, sub, ic, act)| {
+                .filter(|(enabled, ..)| *enabled)
+                .filter_map(|(_, slot, _, def_title, _, sub, ic, act)| {
                     slot.map(|s| (s, PowerBarItem::new(ic, def_title, sub, "Команда", act)))
                 })
                 .collect();
@@ -176,7 +178,10 @@ impl YmApp {
         let mut items = Vec::with_capacity(14);
 
         let mut matched_cmds = Vec::new();
-        for (_, title, _, kw, sub, ic, act) in commands {
+        for (enabled, _, title, _, kw, sub, ic, act) in commands {
+            if !enabled {
+                continue;
+            }
             let best = score_str(title, &query, true).max(fuzzy_match_score(kw, &query, false).unwrap_or(0));
             if best > 0 {
                 matched_cmds.push((best, PowerBarItem::new(ic, title, sub, "Команда", act)));
@@ -217,7 +222,7 @@ impl YmApp {
                 } else {
                     artists
                 };
-                matched_tracks.push((best, PowerBarItem::new(Icon::Note, title, sub, "Трек", PowerAction::PlayTrack(track.clone()))));
+                matched_tracks.push((best, PowerBarItem::new(Icon::Note, title, sub, "Трек", PowerAction::PlayTrack(Box::new(track.clone())))));
             }
         }
         push_top(&mut items, matched_tracks, 6);
@@ -289,11 +294,10 @@ impl YmApp {
                 continue;
             }
             let mut best = score_str(&st.station.name, &query, false).max(score_str(&st.station.id.tag, &query, false));
-            if best == 0 {
-                if let Some(ref rup) = st.rup_title {
+            if best == 0
+                && let Some(ref rup) = st.rup_title {
                     best = score_str(rup, &query, false);
                 }
-            }
             if best == 0 && st.rup_description.as_deref().is_some_and(|d| score_str(d, &query, false) > 0) {
                 best = 1;
             }
@@ -323,7 +327,7 @@ impl YmApp {
 
         match action {
             PowerAction::Navigate(page) => self.navigate(page, cx),
-            PowerAction::PlayTrack(track) => self.play_list(vec![track], 0, cx),
+            PowerAction::PlayTrack(track) => self.play_list(vec![*track], 0, cx),
             PowerAction::StartWaveStation { seed, title } => self.start_wave(vec![seed], title, cx),
             PowerAction::TogglePlayPause => { self.core.toggle_play_pause(); cx.notify(); }
             PowerAction::NextTrack => {
@@ -375,6 +379,9 @@ impl YmApp {
         } else {
             (self.power_bar_selected.min(count - 1) as isize + delta).rem_euclid(count as isize) as usize
         };
+        if count > 0 {
+            self.power_bar_scroll.scroll_to_item(self.power_bar_selected);
+        }
         cx.notify();
     }
 
@@ -431,7 +438,7 @@ impl YmApp {
             })
             .child(div().flex_shrink_0().text_xs().font_weight(FontWeight::MEDIUM).text_color(theme::text_muted()).whitespace_nowrap().child("Esc"));
 
-        let mut list = div().id("power_bar_list").w_full().max_h(px(440.)).overflow_y_scroll()
+        let mut list = div().id("power_bar_list").track_scroll(&self.power_bar_scroll).w_full().max_h(px(440.)).overflow_y_scroll()
             .p_1p5().flex().flex_col().gap_0p5();
 
         for (idx, item) in items.into_iter().enumerate() {
@@ -465,14 +472,14 @@ impl YmApp {
             );
         }
 
-        let footer = div().w_full().px_4().py_2().bg(rgb(0x121216))
+        let footer = div().w_full().px_4().py_2().bg(theme::bg_recessed())
             .border_t_1().border_color(theme::hairline())
             .flex().items_center().justify_between().gap_3()
             .child(div().text_xs().text_color(theme::text_muted()).whitespace_nowrap().child("↑↓ выбор · Enter открыть · Esc закрыть"))
             .child(div().text_xs().text_color(theme::text_muted()).whitespace_nowrap().child("Ctrl+K"));
 
         let modal_card = div().w(px(580.)).max_w(px(max_modal_w)).mt(px(88.))
-            .rounded(px(14.)).bg(rgb(0x16161a)).border_1().border_color(theme::hairline())
+            .rounded(px(14.)).bg(theme::bg_popover()).border_1().border_color(theme::hairline())
             .shadow(soft_card_shadow()).overflow_hidden().flex().flex_col()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())

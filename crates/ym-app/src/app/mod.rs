@@ -221,6 +221,12 @@ pub struct YmApp {
     expanded_module: Option<&'static str>,
     pending_uncensor_manifest: Option<(String, String)>,
     np_speed_expanded: bool,
+    visualizer_state: crate::visualizer::VisualizerState,
+    visualizer_dock_open: bool,
+    power_bar_scroll: gpui::ScrollHandle,
+    confirm_delete_playlist: Option<(u64, u64)>,
+    confirm_logout: bool,
+    track_credits_loading: bool,
 }
 
 
@@ -235,8 +241,8 @@ impl YmApp {
         let mut ui = core.state.read().clone();
         theme::apply_theme(&ui.settings.theme_accent, &ui.settings.theme_bg);
         let init_vol = if ui.muted { 0.0 } else { ui.volume };
-        if ui.account.is_none() {
-            if let Some(saved) = load_saved_auth() {
+        if ui.account.is_none()
+            && let Some(saved) = load_saved_auth() {
                 ui.account = Some(AccountStatus {
                     account: UserAccount {
                         uid: saved.uid,
@@ -247,7 +253,6 @@ impl YmApp {
                     plus: PlusInfo { has_plus: true },
                 });
             }
-        }
 
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
@@ -262,6 +267,7 @@ impl YmApp {
         let init_ha_token = ui.settings.modules.ha_token.clone();
         let init_ha_entity = ui.settings.modules.ha_entity.clone();
         let init_jam_url = ui.settings.modules.jam_last_url.clone();
+        let init_viz_dock = ui.settings.modules.visualizer;
         let cover_cache = image_cache::LruImageCache::new(cx);
         let mut app = Self {
             core: core.clone(),
@@ -424,6 +430,12 @@ impl YmApp {
             expanded_module: None,
             pending_uncensor_manifest: None,
             np_speed_expanded: false,
+            visualizer_state: crate::visualizer::VisualizerState::default(),
+            visualizer_dock_open: init_viz_dock,
+            power_bar_scroll: gpui::ScrollHandle::new(),
+            confirm_delete_playlist: None,
+            confirm_logout: false,
+            track_credits_loading: false,
         };
 
         // Covers are fetched lazily on demand by `cover_img()` for only what is actually visible.
@@ -460,15 +472,14 @@ impl YmApp {
             let mut last_track_id: Option<String> = None;
             let mut last_vol_pct = 0u32;
             let mut last_queue_len = 0usize;
+            let mut last_queue_rev = 0u64;
             let mut passive_tick_count: u32 = 0;
-            let mut snow_active_cached = app.ui.settings.snow_effect;
             #[cfg(all(target_os = "linux", target_env = "gnu"))]
             let mut trim_accum = 0.0f32;
 
             loop {
-                let tick_ms = if snow_active_cached { 33 } else { 80 };
                 cx.background_executor()
-                    .timer(Duration::from_millis(tick_ms))
+                    .timer(Duration::from_millis(80))
                     .await;
 
                 let now = Instant::now();
@@ -502,6 +513,7 @@ impl YmApp {
                     let cur_id = snap.current_track.as_ref().map(|t| t.id.clone());
                     let vol_pct = (snap.volume * 100.0).round() as u32;
                     let qlen = snap.queue.len();
+                    let qrev = snap.queue_revision;
                     let playing = snap.is_playing;
 
                     let track_changed = cur_id != last_track_id;
@@ -512,6 +524,7 @@ impl YmApp {
                         || snap.offline_ids.len() != this.ui.offline_ids.len()
                         || snap.history_tracks.len() != this.ui.history_tracks.len();
                     let queue_changed = qlen != last_queue_len
+                        || qrev != last_queue_rev
                         || snap.queue_index != this.ui.queue_index
                         || track_changed;
 
@@ -521,6 +534,7 @@ impl YmApp {
                         last_track_id = cur_id.clone();
                         last_vol_pct = vol_pct;
                         last_queue_len = qlen;
+                        last_queue_rev = qrev;
                         dirty = true;
                     } else if playing != last_playing
                         || track_changed
@@ -638,11 +652,13 @@ impl YmApp {
                         }
                         if queue_changed {
                             this.ui.queue = snap.queue.clone();
+                            this.ui.queue_revision = qrev;
                         }
                         last_playing = playing;
                         last_track_id = cur_id.clone();
                         last_vol_pct = vol_pct;
                         last_queue_len = qlen;
+                        last_queue_rev = qrev;
                         dirty = true;
                     }
                     drop(snap);
@@ -660,16 +676,12 @@ impl YmApp {
                         this.track_credits_id = None;
                     }
 
-                    // Passive playback & snowfall cadence when high-FPS VSync is not needed:
-                    // ~30 FPS (33ms) for smooth snowfall, ~12.5 FPS (80ms) for holiday lights, ~4 FPS for seekbar/clock.
-                    // Drops idle/playback CPU dramatically while keeping scrolling & karaoke at native monitor VSync!
-                    snow_active_cached = this.ui.settings.snow_effect;
+                    // Passive seekbar/clock tick when VSync animations are idle (~4 Hz while playing, ~12.5 Hz if lights).
                     if !this.frame_pending {
                         passive_tick_count = passive_tick_count.wrapping_add(1);
-                        if snow_active_cached {
-                            dirty = true;
-                        } else if this.ui.is_playing
-                            && (this.lights_visible || passive_tick_count % 3 == 0)
+                        if this.ui.settings.snow_effect
+                            || (this.ui.is_playing
+                                && (this.lights_visible || passive_tick_count.is_multiple_of(3)))
                         {
                             dirty = true;
                         }
@@ -880,11 +892,10 @@ impl YmApp {
     fn current_ambient(&self) -> Option<Hsla> {
         let cur = self.ui.current_track.as_ref()?;
         for size in [400, 300, 200, 100] {
-            if let Some(u) = cur.cover_url(size) {
-                if let Some(&c) = self.cover_ambients.get(&u) {
+            if let Some(u) = cur.cover_url(size)
+                && let Some(&c) = self.cover_ambients.get(&u) {
                     return Some(c);
                 }
-            }
         }
         None
     }
@@ -1207,7 +1218,12 @@ impl YmApp {
     fn step_vsync_frame(&mut self, window: &mut Window) {
         let now = Instant::now();
         // Advance smoothly both on native VSync frames and passive playback/snow ticks.
-        let dt = if self.frame_pending || self.ui.is_playing || self.ui.settings.snow_effect {
+        let dt = if self.frame_pending
+            || self.ui.is_playing
+            || self.ui.settings.snow_effect
+            || self.lights_visible
+            || self.visualizer_state.is_settling()
+        {
             (now - self.last_frame_at).as_secs_f32().clamp(0.0, 0.25)
         } else {
             0.0
@@ -1217,11 +1233,13 @@ impl YmApp {
             self.snow_clock = (self.snow_clock + dt) % 3600.0;
         }
 
-        // Only engage full monitor VSync (120/144/240 Hz) when high-FPS motion is actually visible:
-        // karaoke lyrics sweep, fullscreen player, DJ mix bar, buffering spinner, scrolling, or transitions.
+        // Only engage full monitor VSync when smooth motion is actually visible.
         let high_fps_playback = self.ui.is_playing
             && (self.fullscreen || (self.right_open && self.right_tab == RightTab::Lyrics));
-        let mut animating = high_fps_playback || self.ui.is_buffering || self.ui.dj_mixing;
+        let mut animating = high_fps_playback
+            || self.ui.is_buffering
+            || self.ui.dj_mixing
+            || self.ui.settings.snow_effect;
 
         // 1. Live lock-free audio clock for monitor-Hz seekbar & Karaoke sweep
         let live_pos = if self.ui.is_playing && !self.ui.is_buffering {
@@ -1235,7 +1253,10 @@ impl YmApp {
             self.ui.position_secs
         };
         self.live_pos_secs = self.playback_clock.sample(
-            live_pos, dt, self.ui.is_playing && !self.ui.is_buffering,
+            live_pos,
+            dt,
+            self.ui.is_playing && !self.ui.is_buffering,
+            self.ui.playback_speed,
         );
 
         if self.ui.is_playing || animating {
@@ -1327,11 +1348,10 @@ impl YmApp {
                 .and_then(|track| self.ui.dj_analyses.get(&track.id))
                 .filter(|a| a.bpm > 0.0)
                 .map(|a| (self.live_pos_secs - a.beat_offset_secs) * f64::from(a.bpm) / 60.0);
-            let _ = self.garland.step(
+            let moving = self.garland.step(
                 self.lights_width(), dt, self.current_ambient(), rms, beat_phase,
             );
-            // Full VSync only for bulb pops/hovers/power fades; passive color glow runs at 12.5 FPS!
-            animating |= self.garland.has_interactive_motion();
+            animating |= self.ui.is_playing || moving || self.garland.has_interactive_motion();
         }
 
         // 9. Toast fade-in / fade-out
@@ -1355,11 +1375,30 @@ impl YmApp {
             animating = true;
         }
 
+        // 11. GPU Visualizer ballistics — strictly VSync-gated to visible surfaces!
+        let playing_audio = self.ui.is_playing && !self.ui.is_buffering;
+        let viz_visible = self.ui.settings.modules.visualizer
+            && (self.fullscreen
+                || self.visualizer_dock_open
+                || (!self.fullscreen && self.right_open && self.right_tab == RightTab::Eq)
+                || self.page == Page::Eq
+                || (self.page == Page::Modules
+                    && self.expanded_module == Some("visualizer")));
+        if viz_visible {
+            let raw_spec = if playing_audio {
+                self.core.spectrum()
+            } else {
+                [0.0; 32]
+            };
+            self.visualizer_state.step(raw_spec, dt, playing_audio);
+            animating |= playing_audio || self.visualizer_state.is_settling();
+        } else if self.visualizer_state.is_settling() {
+            self.visualizer_state.step([0.0; 32], dt, false);
+        }
+
         // Request next compositor VSync frame ONLY while something is actively moving!
         animating |= self.fireworks.elapsed().is_some();
-        animating |= self.ui.is_playing
-            && !self.ui.is_buffering
-            && (self.ui.settings.modules.visualizer || self.ui.settings.modules.cat_jam);
+        animating |= playing_audio && self.ui.settings.modules.cat_jam;
         if self.pip_window.is_some() {
             self.sync_pip_snapshot();
         }
@@ -1384,6 +1423,11 @@ impl Render for YmApp {
         }
 
         let dragging_edge = self.dragging_resize.map(|d| d.edge);
+
+        self.cover_cache.update(cx, |cache, cx| {
+            cache.begin_frame();
+            cache.sweep_stale(window, cx);
+        });
 
         let root_div = div()
             .image_cache(self.cover_cache.clone())
@@ -1623,9 +1667,100 @@ impl Render for YmApp {
                     .child(self.render_right_island(cx));
             }
 
-            out = out
-                .child(workspace)
-                .child(self.render_player_bar("main", false, cx));
+            let mut main_col = out.child(workspace);
+            if self.ui.settings.modules.visualizer && self.visualizer_dock_open && !self.fullscreen
+            {
+                let cur_style = self.ui.settings.modules.visualizer_style.clone();
+                let mode_pill = |id: &'static str, key: &'static str, label: &'static str| {
+                    let active = cur_style == key;
+                    div()
+                        .id(id)
+                        .px_2()
+                        .py_0p5()
+                        .rounded_full()
+                        .cursor_pointer()
+                        .text_size(px(10.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .bg(if active {
+                            theme::accent_gold()
+                        } else {
+                            rgba(0x00000055).into()
+                        })
+                        .text_color(if active {
+                            theme::text_on_accent()
+                        } else {
+                            theme::text_secondary()
+                        })
+                        .hover(|s| {
+                            if active {
+                                s.bg(theme::accent_gold_hover())
+                            } else {
+                                s.bg(theme::bg_chip_hover()).text_color(theme::white())
+                            }
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.ui.settings.modules.visualizer_style = key.into();
+                            this.core.mutate_settings(|s| {
+                                s.modules.visualizer_style = key.into();
+                            });
+                            cx.notify();
+                        }))
+                        .child(label)
+                };
+                main_col = main_col.child(
+                    div()
+                        .relative()
+                        .w_full()
+                        .h(self.spx(68.))
+                        .flex_shrink_0()
+                        .px_4()
+                        .bg(theme::bg_recessed())
+                        .border_t_1()
+                        .border_color(theme::hairline())
+                        .flex()
+                        .items_center()
+                        .child(crate::visualizer::render_visualizer(
+                            &self.visualizer_state,
+                            &cur_style,
+                            theme::accent_gold(),
+                            theme::accent_secondary(),
+                            self.s(62.0),
+                            true,
+                        ))
+                        .child(
+                            div()
+                                .absolute()
+                                .top_1p5()
+                                .right_3()
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded_full()
+                                .bg(rgba(0x00000072))
+                                .border_1()
+                                .border_color(theme::hairline())
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .child(mode_pill("dock_viz_bars", "bars", "Спектр"))
+                                .child(mode_pill("dock_viz_wave", "wave", "Волна"))
+                                .child(mode_pill("dock_viz_radial", "radial", "Кольцо"))
+                                .child(
+                                    div()
+                                        .id("dock_viz_close")
+                                        .p_0p5()
+                                        .rounded_full()
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(theme::bg_chip()))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.visualizer_dock_open = false;
+                                            cx.notify();
+                                        }))
+                                        .child(icon(Icon::Close, 11.0, theme::text_muted())),
+                                ),
+                        ),
+                );
+            }
+            out = main_col.child(self.render_player_bar("main", false, cx));
         }
 
         let overlay_fade = 0.20 + 0.80 * theme::smoothstep(self.overlay_anim);
@@ -1648,7 +1783,7 @@ impl Render for YmApp {
                         .px_4()
                         .py_2p5()
                         .rounded(px(10.))
-                        .bg(rgb(0x1c1c22))
+                        .bg(theme::bg_popover())
                         .border_1()
                         .border_color(rgba(0xffffff1a))
                         .shadow(soft_card_shadow())

@@ -70,11 +70,12 @@ impl YmApp {
             .min((self.viewport_h - est_h - 12.0).max(8.0))
             .max(8.0);
 
+        type MenuClick = Box<dyn Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static>;
         let item_row = |id: &'static str,
                         ic: Icon,
                         label: &'static str,
                         danger: bool,
-                        on_click: Box<dyn Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static>| {
+                        on_click: MenuClick| {
             let fg = if danger {
                 theme::danger_red()
             } else {
@@ -111,12 +112,15 @@ impl YmApp {
         };
 
         let tr1 = track.clone();
+        let tr_tail = track.clone();
+        let tr_jam = track.clone();
         let tr2 = track.clone();
         let tr2_mix = track.clone();
         let tr3 = track.clone();
         let tr4 = track.clone();
         let tr5 = track.clone();
         let tr6 = track.clone();
+        let menu_max_h = (self.viewport_h - 16.0).max(180.0);
 
         let mut card = div()
             .id("ctx_menu_card")
@@ -124,9 +128,11 @@ impl YmApp {
             .left(px(left_x))
             .top(px(top_y))
             .w(px(menu_w))
+            .max_h(px(menu_max_h))
+            .overflow_y_scroll()
             .p_1()
             .rounded(px(8.))
-            .bg(rgb(0x1f1f24))
+            .bg(theme::bg_popover())
             .border_1()
             .border_color(rgba(0xffffff1c))
             .shadow(soft_card_shadow())
@@ -146,11 +152,41 @@ impl YmApp {
                 false,
                 Box::new(cx.listener(move |this, _, _, cx| {
                     this.context_menu = None;
-                    this.core.enqueue_next(tr1.clone());
+                    let c = this.core.clone();
+                    let t = tr1.clone();
+                    this.rt.spawn(async move {
+                        c.enqueue_next(t).await;
+                    });
                     this.show_toast("Добавлено следующим в очередь");
                     cx.notify();
                 })),
             ))
+            .child(item_row(
+                "ctx_tail",
+                Icon::Queue,
+                "В конец очереди",
+                false,
+                Box::new(cx.listener(move |this, _, _, cx| {
+                    this.context_menu = None;
+                    this.core.enqueue_tail(tr_tail.clone());
+                    this.show_toast("Добавлено в конец очереди");
+                    cx.notify();
+                })),
+            ))
+            .when(self.ui.jam.role == ym_core::JamRole::Guest, |d| {
+                d.child(item_row(
+                    "ctx_jam_add",
+                    Icon::Link,
+                    "Добавить в комнату Jam",
+                    false,
+                    Box::new(cx.listener(move |this, _, _, cx| {
+                        this.context_menu = None;
+                        this.core.jam_guest_add_track(tr_jam.clone());
+                        this.show_toast("Отправлено в комнату Jam");
+                        cx.notify();
+                    })),
+                ))
+            })
             .child(item_row(
                 "ctx_wave",
                 Icon::Wave,
@@ -544,15 +580,18 @@ impl YmApp {
         );
         let wave_cover = menu.cover_url.clone();
 
+        let lib_max_h = (self.viewport_h - 16.0).max(180.0);
         let mut card = div()
             .id("lib_ctx_card")
             .absolute()
             .left(px(left_x))
             .top(px(top_y))
             .w(px(menu_w))
+            .max_h(px(lib_max_h))
+            .overflow_y_scroll()
             .p_1p5()
             .rounded(px(10.))
-            .bg(rgb(0x282828))
+            .bg(theme::bg_popover())
             .border_1()
             .border_color(rgba(0xffffff1c))
             .shadow(soft_card_shadow())
@@ -978,10 +1017,10 @@ impl YmApp {
                             ),
                     );
                 }
-            } else if let Some(rest) = item_key.strip_prefix("pl:") {
-                if let Some((o_str, k_str)) = rest.split_once(':') {
-                    if let (Ok(owner), Ok(kind)) = (o_str.parse::<u64>(), k_str.parse::<u64>()) {
-                        if let Some(pl) = self
+            } else if let Some(rest) = item_key.strip_prefix("pl:")
+                && let Some((o_str, k_str)) = rest.split_once(':')
+                    && let (Ok(owner), Ok(kind)) = (o_str.parse::<u64>(), k_str.parse::<u64>())
+                        && let Some(pl) = self
                             .ui
                             .playlists
                             .iter()
@@ -1079,9 +1118,6 @@ impl YmApp {
                                     ),
                             );
                         }
-                    }
-                }
-            }
         }
 
         if shown == 0 {
@@ -1523,60 +1559,10 @@ impl YmApp {
                                     .cursor_pointer()
                                     .text_xs()
                                     .font_weight(FontWeight::BOLD)
-                                    .text_color(theme::text_dark())
+                                    .text_color(theme::text_on_accent())
                                     .whitespace_nowrap()
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        match this.input_modal.as_ref() {
-                                            Some(InputModal::AddTrackTag { .. })
-                                            | Some(InputModal::SetLocalAudioOverride { .. })
-                                            | Some(InputModal::AddBookmark) => {
-                                                let taken = this.input_modal.take();
-                                                let val = this.modal_input.trim().to_string();
-                                                this.modal_input.clear();
-                                                this.active_field = ActiveField::None;
-                                                match taken {
-                                                    Some(InputModal::AddTrackTag {
-                                                        track_id,
-                                                        ..
-                                                    }) => {
-                                                        if !val.is_empty() {
-                                                            for tag in val
-                                                                .split(',')
-                                                                .map(|s| s.trim())
-                                                                .filter(|s| !s.is_empty())
-                                                            {
-                                                                this.core
-                                                                    .add_track_tag(&track_id, tag);
-                                                            }
-                                                            this.show_toast(format!(
-                                                                "Тег добавлен: {val}"
-                                                            ));
-                                                        }
-                                                    }
-                                                    Some(InputModal::SetLocalAudioOverride {
-                                                        track_id,
-                                                        ..
-                                                    }) => {
-                                                        if val.is_empty() {
-                                                            this.core
-                                                                .clear_local_audio_override(
-                                                                    &track_id,
-                                                                );
-                                                        } else {
-                                                            this.core.set_local_audio_override(
-                                                                track_id, val,
-                                                            );
-                                                        }
-                                                    }
-                                                    Some(InputModal::AddBookmark) => {
-                                                        this.core.add_current_bookmark(val);
-                                                    }
-                                                    _ => {}
-                                                }
-                                                cx.notify();
-                                            }
-                                            _ => this.submit_input_modal(cx),
-                                        }
+                                        this.submit_input_modal(cx);
                                     }))
                                     .child(action_label),
                             ),
@@ -1586,6 +1572,7 @@ impl YmApp {
 
     pub(super) fn render_playlist_picker(&self, track: &Track, cx: &mut Context<Self>) -> impl IntoElement {
         let my_uid = self.ui.account.as_ref().map(|a| a.account.uid).unwrap_or(0);
+        let list_max_h = (self.viewport_h - 180.0).clamp(160.0, 360.0);
         let mut list = div()
             .id("picker_scroll")
             .track_scroll(&self.modal_scroll)
@@ -1595,15 +1582,17 @@ impl YmApp {
                     cx.notify();
                 }
             }))
-            .h(px(340.))
+            .max_h(px(list_max_h))
             .overflow_y_scroll()
             .flex()
             .flex_col()
             .gap_1();
+        let mut editable_count = 0usize;
         for (i, pl) in self.ui.playlists.iter().enumerate() {
             if pl.owner_uid() != my_uid || pl.kind == 3 {
                 continue;
             }
+            editable_count += 1;
             let kind = pl.kind;
             let tr = track.clone();
             list = list.child(
@@ -1628,24 +1617,45 @@ impl YmApp {
                     .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(pl.title.clone())),
             );
         }
+        if editable_count == 0 {
+            list = list.child(
+                div()
+                    .py_6()
+                    .text_sm()
+                    .text_color(theme::text_muted())
+                    .child("Нет своих плейлистов. Создай новый в боковой панели."),
+            );
+        }
 
         div()
+            .id("picker_backdrop")
             .absolute()
             .inset_0()
             .bg(rgba(0x000000aa))
             .flex()
             .items_center()
             .justify_center()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.playlist_picker_track = None;
+                    cx.notify();
+                }),
+            )
             .child(
                 div()
                     .w(px(400.))
+                    .max_w(px((self.viewport_w - 32.0).max(280.0)))
                     .p_5()
                     .rounded(px(12.))
-                    .bg(theme::bg_island())
+                    .bg(theme::bg_popover())
+                    .border_1()
+                    .border_color(theme::hairline())
                     .shadow(soft_card_shadow())
                     .flex()
                     .flex_col()
                     .gap_3()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(
                         div()
                             .flex()

@@ -190,34 +190,6 @@ impl YmClient {
         self.send_json(self.request(Method::GET, &path)).await
     }
 
-    pub async fn like_artist(&self, artist_id: &str) -> Result<()> {
-        let path = format!("users/{}/likes/artists/add", self.uid);
-        let _: serde_json::Value = self
-            .send_json(self.request(Method::POST, &path).query(&[("artist-id", artist_id)]))
-            .await?;
-        Ok(())
-    }
-
-    pub async fn unlike_artist(&self, artist_id: &str) -> Result<()> {
-        let path = format!("users/{}/likes/artists/{artist_id}/remove", self.uid);
-        let _: serde_json::Value = self.send_json(self.request(Method::POST, &path)).await?;
-        Ok(())
-    }
-
-    pub async fn like_album(&self, album_id: &str) -> Result<()> {
-        let path = format!("users/{}/likes/albums/add", self.uid);
-        let _: serde_json::Value = self
-            .send_json(self.request(Method::POST, &path).query(&[("album-id", album_id)]))
-            .await?;
-        Ok(())
-    }
-
-    pub async fn unlike_album(&self, album_id: &str) -> Result<()> {
-        let path = format!("users/{}/likes/albums/{album_id}/remove", self.uid);
-        let _: serde_json::Value = self.send_json(self.request(Method::POST, &path)).await?;
-        Ok(())
-    }
-
     pub async fn get_playlists(&self) -> Result<Vec<Playlist>> {
         let path = format!("users/{}/playlists/list", self.uid);
         self.send_json(self.request(Method::GET, &path)).await
@@ -337,23 +309,6 @@ impl YmClient {
         self.send_json(self.request(Method::GET, &path)).await
     }
 
-    pub async fn get_artist_tracks(&self, artist_id: &str, page: u32, page_size: u32) -> Result<Vec<Track>> {
-        let path = format!("artists/{artist_id}/tracks");
-        let val: serde_json::Value = self
-            .send_json(self.request(Method::GET, &path).query(&[
-                ("page", &page.to_string()),
-                ("page-size", &page_size.to_string()),
-            ]))
-            .await?;
-        let tracks = val
-            .get("tracks")
-            .cloned()
-            .map(serde_json::from_value)
-            .transpose()?
-            .unwrap_or_default();
-        Ok(tracks)
-    }
-
     pub async fn get_album_with_tracks(&self, album_id: &str) -> Result<AlbumWithTracks> {
         let path = format!("albums/{album_id}/with-tracks");
         self.send_json(self.request(Method::GET, &path)).await
@@ -370,19 +325,23 @@ impl YmClient {
                 ("timeStamp", ts.to_string()),
                 ("format", fmt.to_string()),
             ]);
-            if let Ok(meta) = self.send_json::<LyricsApiResponse>(rb).await {
-                if let Some(url) = meta.download_url {
-                    let text = self.http.get(&url).send().await?.text().await?;
-                    let lines = if synced {
-                        parse_lrc(&text)
-                    } else {
-                        text.lines()
-                            .map(|l| LyricLine {
-                                time_secs: 0.0,
-                                text: l.trim().to_string(),
-                            })
-                            .collect()
-                    };
+            if let Ok(meta) = self.send_json::<LyricsApiResponse>(rb).await
+                && let Some(url) = meta.download_url
+                && let Ok(resp) = self.http.get(&url).send().await
+                && let Ok(ok_resp) = resp.error_for_status()
+                && let Ok(text) = ok_resp.text().await
+            {
+                let lines = if synced {
+                    parse_lrc(&text)
+                } else {
+                    text.lines()
+                        .map(|l| LyricLine {
+                            time_secs: 0.0,
+                            text: l.trim().to_string(),
+                        })
+                        .collect()
+                };
+                if !lines.is_empty() {
                     return Ok(TrackLyrics {
                         track_id: track_id.to_string(),
                         synced,
@@ -508,37 +467,6 @@ impl YmClient {
         Ok(())
     }
 
-    pub async fn rotor_session_feedback(
-        &self,
-        session_id: &str,
-        event_type: &str,
-        track_id: Option<&str>,
-        total_played_seconds: Option<f64>,
-        batch_id: Option<&str>,
-    ) -> Result<()> {
-        let payload = RotorFeedbackPayload {
-            event: RotorFeedbackEvent {
-                event_type: event_type.to_string(),
-                timestamp: Utc::now().to_rfc3339(),
-                track_id: track_id.map(str::to_string),
-                total_played_seconds,
-            },
-            batch_id: batch_id.map(str::to_string),
-        };
-        if self
-            .rotor_session_feedbacks_batch(session_id, std::slice::from_ref(&payload))
-            .await
-            .is_ok()
-        {
-            return Ok(());
-        }
-        let path = format!("rotor/session/{session_id}/feedback/");
-        let _: serde_json::Value = self
-            .send_json(self.request(Method::POST, &path).json(&payload))
-            .await?;
-        Ok(())
-    }
-
     pub async fn rotor_wave_settings(&self) -> Result<WaveSettingsResponse> {
         self.send_json(
             self.request(Method::GET, "rotor/wave/settings")
@@ -576,25 +504,6 @@ impl YmClient {
             "mood": mood.clamp(1, 4),
             "energy": energy.clamp(1, 4),
             "diversity": diversity,
-            "language": language,
-        });
-        let _: serde_json::Value = self
-            .send_json(self.request(Method::POST, &path).json(&body))
-            .await?;
-        Ok(())
-    }
-
-    pub async fn rotor_station_settings2(
-        &self,
-        station_id: &str,
-        diversity: &str,
-        mood_energy: &str,
-        language: &str,
-    ) -> Result<()> {
-        let path = format!("rotor/station/{station_id}/settings2");
-        let body = json!({
-            "diversity": diversity,
-            "moodEnergy": mood_energy,
             "language": language,
         });
         let _: serde_json::Value = self
@@ -664,11 +573,10 @@ impl YmClient {
         for tab in resp.history_tabs {
             for item in tab.items {
                 for entry in item.tracks {
-                    if let Some(track) = entry.data.and_then(|d| d.full_model) {
-                        if !track.id.is_empty() && seen.insert(track.id.clone()) {
+                    if let Some(track) = entry.data.and_then(|d| d.full_model)
+                        && !track.id.is_empty() && seen.insert(track.id.clone()) {
                             out.push(track);
                         }
-                    }
                 }
             }
         }
@@ -774,20 +682,33 @@ impl YmClient {
 pub fn parse_lrc(lrc: &str) -> Vec<LyricLine> {
     let mut lines = Vec::new();
     for raw in lrc.lines() {
-        let s = raw.trim();
-        if !s.starts_with('[') {
-            continue;
-        }
-        if let Some(close) = s.find(']') {
-            let tag = &s[1..close];
-            let text = s[close + 1..].trim();
-            if let Some((m, sec)) = tag.split_once(':') {
-                if let (Ok(mins), Ok(secs)) = (m.trim().parse::<f64>(), sec.trim().parse::<f64>()) {
-                    lines.push(LyricLine {
-                        time_secs: mins * 60.0 + secs,
-                        text: text.to_string(),
-                    });
+        let mut rest = raw.trim();
+        let mut timestamps = Vec::new();
+        while rest.starts_with('[') {
+            let Some(close) = rest.find(']') else {
+                break;
+            };
+            let tag = &rest[1..close];
+            if let Some((m, sec)) = tag.split_once(':')
+                && let (Ok(mins), Ok(secs)) = (m.trim().parse::<f64>(), sec.trim().parse::<f64>())
+            {
+                timestamps.push(mins * 60.0 + secs);
+                rest = rest[close + 1..].trim_start();
+            } else {
+                // Stop if this leading tag is metadata like [ar:...] or malformed
+                if timestamps.is_empty() {
+                    rest = "";
                 }
+                break;
+            }
+        }
+        if !timestamps.is_empty() {
+            let text = rest.trim();
+            for t in timestamps {
+                lines.push(LyricLine {
+                    time_secs: t,
+                    text: text.to_string(),
+                });
             }
         }
     }
@@ -950,5 +871,18 @@ mod tests {
                 + b.len().saturating_sub(1);
             assert!(joined_len <= 1400);
         }
+    }
+
+    #[test]
+    fn parse_lrc_expands_multi_timestamps_and_ignores_meta() {
+        let sample = "[ar:Artist]\n[00:10.00][01:05.50]Repeated chorus\n[00:20.25]Verse line";
+        let parsed = parse_lrc(sample);
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed[0].text, "Repeated chorus");
+        assert!((parsed[0].time_secs - 10.0).abs() < 1e-6);
+        assert_eq!(parsed[1].text, "Verse line");
+        assert!((parsed[1].time_secs - 20.25).abs() < 1e-6);
+        assert_eq!(parsed[2].text, "Repeated chorus");
+        assert!((parsed[2].time_secs - 65.5).abs() < 1e-6);
     }
 }

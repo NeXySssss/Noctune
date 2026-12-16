@@ -55,7 +55,6 @@ impl TrackSortMode {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)]
 pub enum CollectionTab {
     Likes,
     Playlists,
@@ -306,7 +305,7 @@ pub(super) enum ActiveField {
     ModuleUncensorManifest,
 }
 
-/// Inertial 120 FPS smooth vertical scroll wrapper around GPUI's `ScrollHandle`.
+/// Inertial monitor-VSync smooth vertical scroll wrapper around GPUI's `ScrollHandle`.
 /// Intercepts mouse-wheel / trackpad `ScrollEvent` ticks and exponentially damps `offset().y`
 /// toward a strictly clamped target, settling cleanly to 0% CPU once velocity < 0.35px.
 pub(super) struct SmoothScroll {

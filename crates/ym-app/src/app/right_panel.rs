@@ -53,12 +53,16 @@ impl YmApp {
             .flex()
             .items_center()
             .justify_between()
+            .gap_2()
             .px_4()
             .pt_4()
             .pb_3()
             .child(
                 div()
+                    .flex_1()
+                    .min_w_0()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .gap_1p5()
                     .child(tab_btn("rt_np", "Трек", RightTab::NowPlaying, cx))
@@ -503,9 +507,9 @@ impl YmApp {
                             div()
                                 .p_3()
                                 .rounded(px(10.))
-                                .bg(rgba(0xffcc0012))
+                                .bg(theme::with_alpha(theme::accent_gold(), 0.08))
                                 .border_1()
-                                .border_color(rgba(0xffcc0038))
+                                .border_color(theme::with_alpha(theme::accent_gold(), 0.24))
                                 .flex()
                                 .flex_col()
                                 .gap_2()
@@ -551,8 +555,8 @@ impl YmApp {
                                                 .py_1()
                                                 .px_2()
                                                 .rounded(px(7.))
-                                                .bg(rgba(0xffcc0026))
-                                                .hover(|s| s.bg(rgba(0xffcc003d)))
+                                                .bg(theme::with_alpha(theme::accent_gold(), 0.16))
+                                                .hover(|s| s.bg(theme::with_alpha(theme::accent_gold(), 0.25)))
                                                 .cursor_pointer()
                                                 .flex()
                                                 .items_center()
@@ -868,7 +872,14 @@ impl YmApp {
                                     }),
                             );
 
-                        if credits_loaded {
+                        if self.track_credits_loading {
+                            credits_section = credits_section.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme::text_muted())
+                                    .child("Загружаю сведения…"),
+                            );
+                        } else if credits_loaded {
                             if self.track_credits.is_empty() {
                                 credits_section = credits_section.child(
                                     div()
@@ -1062,15 +1073,15 @@ impl YmApp {
                     .p_3()
                     .rounded(px(10.))
                     .bg(if dj_on {
-                        rgba(0xffcc0014)
+                        theme::with_alpha(theme::accent_gold(), 0.08)
                     } else {
-                        theme::bg_card().into()
+                        theme::bg_card()
                     })
                     .border_1()
                     .border_color(if self.ui.dj_mixing {
                         theme::accent_gold()
                     } else if dj_on {
-                        rgba(0xffcc0044).into()
+                        theme::with_alpha(theme::accent_gold(), 0.28)
                     } else {
                         rgba(0xffffff12).into()
                     })
@@ -1135,7 +1146,7 @@ impl YmApp {
                                     .text_xs()
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(if dj_on {
-                                        theme::text_dark()
+                                        theme::text_on_accent()
                                     } else {
                                         theme::text_secondary()
                                     })
@@ -1230,7 +1241,7 @@ impl YmApp {
                             .gap_1p5()
                             .text_xs()
                             .font_weight(FontWeight::EXTRA_BOLD)
-                            .text_color(theme::text_dark())
+                            .text_color(theme::text_on_accent())
                             .on_click(cx.listener(|this, _, _, cx| {
                                 let c = this.core.clone();
                                 this.rt.spawn(async move { c.trigger_dj_mix_now().await });
@@ -1252,7 +1263,7 @@ impl YmApp {
                                     .py_1()
                                     .rounded(px(6.))
                                     .bg(if sel {
-                                        rgba(0xffcc002e).into()
+                                        theme::with_alpha(theme::accent_gold(), 0.18)
                                     } else {
                                         theme::bg_chip()
                                     })
@@ -1342,7 +1353,7 @@ impl YmApp {
                                         .py_0p5()
                                         .rounded(px(6.))
                                         .bg(if sel {
-                                            rgba(0xffcc0030).into()
+                                            theme::with_alpha(theme::accent_gold(), 0.20)
                                         } else {
                                             theme::bg_chip()
                                         })
@@ -1377,7 +1388,7 @@ impl YmApp {
                             .py_0p5()
                             .rounded(px(6.))
                             .bg(if dj_bm {
-                                rgba(0xffcc0028).into()
+                                theme::with_alpha(theme::accent_gold(), 0.16)
                             } else {
                                 theme::bg_chip()
                             })
@@ -1446,7 +1457,11 @@ impl YmApp {
                             .queue
                             .get(self.ui.queue_index.saturating_add(1)..)
                             .unwrap_or(&[]);
-                        let upcoming_secs: f64 = upcoming.iter().map(|t| t.duration_secs()).sum();
+                        let upcoming_secs: f64 = upcoming
+                            .iter()
+                            .filter(|t| !ym_core::PlayerCore::is_track_blocked_in_state(&self.ui, t))
+                            .map(|t| t.duration_secs())
+                            .sum();
                         let speed = (self.ui.playback_speed as f64).max(0.5);
                         let rem_secs = ((cur_rem + upcoming_secs) / speed).max(0.0);
                         let total_secs = rem_secs.round() as u64;
@@ -1491,8 +1506,10 @@ impl YmApp {
                     .child(
                         div()
                             .flex()
+                            .flex_wrap()
                             .items_center()
                             .justify_between()
+                            .gap_1p5()
                             .px_1()
                             .pb_2()
                             .child(
@@ -1505,6 +1522,7 @@ impl YmApp {
                             .child(
                                 div()
                                     .flex()
+                                    .flex_wrap()
                                     .items_center()
                                     .gap_1()
                                     .child(self.action_chip(
@@ -1550,7 +1568,7 @@ impl YmApp {
                 // Dynamically virtualize Queue list so even 1,000+ tracks only render ~22 visible rows
                 // (prevents decoding hundreds of off-screen cover textures into RAM!)
                 let q_total = self.ui.queue.len();
-                let q_row_h: f32 = 50.0;
+                let q_row_h: f32 = self.s(50.0);
                 let header_est: f32 = if dj_on { 330.0 } else { 145.0 }
                     + if has_queue_time { 20.0 } else { 0.0 };
                 let scroll_y = (-f32::from(self.right_scroll.offset().y)).max(0.0);
@@ -1571,6 +1589,7 @@ impl YmApp {
                 for i in q_start..q_end {
                     let tr = &self.ui.queue[i];
                     let cur = i == self.ui.queue_index;
+                    let is_blocked = !cur && ym_core::PlayerCore::is_track_blocked_in_state(&self.ui, tr);
                     let is_ai = self.ui.ai_injected_ids.contains(&tr.id);
                     let dj_tag = self.ui.dj_analyses.get(&tr.id).and_then(|a| {
                         if a.bpm > 0.0 {
@@ -1590,6 +1609,7 @@ impl YmApp {
                             .px_1p5()
                             .rounded(px(6.))
                             .when(cur, |d| d.bg(theme::bg_row_active()))
+                            .when(is_blocked, |d| d.opacity(0.45))
                             .hover(|s| s.bg(theme::bg_row_hover()))
                             .cursor_pointer()
                             .on_mouse_down(
@@ -1763,16 +1783,24 @@ impl YmApp {
                     );
                 }
 
-                // Mini 32-band frequency curve visualizer right inside the side panel
+                // Mini 32-band frequency curve + live RTA spectrum backdrop right inside the side panel
                 let mut curve_bars = div()
-                    .h(px(46.))
+                    .relative()
+                    .h(px(52.))
                     .px_2()
                     .py_1p5()
                     .rounded(px(8.))
                     .bg(theme::bg_card())
+                    .overflow_hidden()
                     .flex()
                     .items_center()
-                    .gap(px(2.0));
+                    .gap(px(2.0))
+                    .when(self.ui.settings.modules.visualizer, |d| {
+                        d.child(crate::visualizer::render_eq_rta(
+                            &self.visualizer_state,
+                            theme::accent_gold(),
+                        ))
+                    });
                 for &db in &gains_norm {
                     let n = ((db + 12.0) / 24.0).clamp(0.0, 1.0);
                     let (top_f, h_f, col) = if n >= 0.5 {
@@ -1829,6 +1857,7 @@ impl YmApp {
                             let mut next = this.ui.settings.eq.clone();
                             next.ensure_32();
                             next.preamp_db = ((ratio * 18.0 - 12.0) * 2.0).round() / 2.0;
+                            next.enabled = true;
                             this.core.set_eq(next.clone());
                             this.ui.settings.eq = next;
                             cx.notify();
@@ -1948,7 +1977,7 @@ impl YmApp {
                                     .font_weight(FontWeight::BOLD)
                                     .child("32-полосный EQ"),
                             )
-                            .child(macos_toggle(eq.enabled)),
+                            .child(macos_toggle("rp_eq_toggle", eq.enabled)),
                     )
                     .child(
                         div()

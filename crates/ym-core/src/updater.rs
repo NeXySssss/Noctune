@@ -1,7 +1,6 @@
 use anyhow::{Context, Result};
 use futures_util::StreamExt;
 use serde::Deserialize;
-#[allow(unused_imports)]
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -12,8 +11,6 @@ pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub struct UpdateInfo {
     pub version: String,
     pub tag: String,
-    pub notes: String,
-    pub html_url: String,
     pub asset_name: String,
     pub download_url: String,
     pub size_bytes: u64,
@@ -22,9 +19,6 @@ pub struct UpdateInfo {
 #[derive(Debug, Deserialize)]
 struct GhRelease {
     tag_name: String,
-    #[serde(default)]
-    body: String,
-    html_url: String,
     #[serde(default)]
     assets: Vec<GhAsset>,
 }
@@ -141,8 +135,6 @@ pub async fn check_for_update() -> Result<Option<UpdateInfo>> {
     Ok(Some(UpdateInfo {
         version,
         tag: rel.tag_name,
-        notes: rel.body,
-        html_url: rel.html_url,
         asset_name: asset.name.clone(),
         download_url: asset.browser_download_url.clone(),
         size_bytes: asset.size,

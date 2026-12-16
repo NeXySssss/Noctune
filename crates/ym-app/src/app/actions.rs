@@ -196,6 +196,10 @@ impl YmApp {
             CoreNotification::AiPlaylistSaved { .. } => {
                 self.ai_pl_saving = false;
             }
+            CoreNotification::AiPlaylistSaveFailed(err) => {
+                self.ai_pl_saving = false;
+                self.show_toast(err);
+            }
             CoreNotification::SearchLoaded(sr) => {
                 self.search_loading = false;
                 if let Some(ref tb) = sr.tracks {
@@ -269,6 +273,7 @@ impl YmApp {
                 self.lyrics_error = Some(e);
             }
             CoreNotification::TrackCreditsLoaded { track_id, credits } => {
+                self.track_credits_loading = false;
                 if self.ui.current_track.as_ref().map(|t| t.id.as_str()) == Some(track_id.as_str()) {
                     self.track_credits_id = Some(track_id);
                     self.track_credits = credits;
@@ -281,8 +286,13 @@ impl YmApp {
                 if self.lyrics_track_id.as_deref() == Some(track_id.as_str()) {
                     self.lyrics_translations_track_id = Some(track_id);
                     self.lyrics_translations = translations;
+                    self.lyrics_layouts = Default::default();
                 }
                 self.lyrics_translating = false;
+            }
+            CoreNotification::LyricsTranslationFailed => {
+                self.lyrics_translating = false;
+                self.lyrics_translate_enabled = false;
             }
             CoreNotification::ListeningStatsLoaded(report) => {
                 self.stats_loading = false;
@@ -295,7 +305,7 @@ impl YmApp {
                 if self.cover_paths.get(&url) == Some(&path) {
                     return;
                 }
-                if self.cover_paths.len() >= 300 {
+                if self.cover_paths.len() >= 2000 {
                     self.cover_paths.clear();
                     self.cover_ambients.clear();
                     self.requested_covers.borrow_mut().clear();
@@ -353,6 +363,12 @@ impl YmApp {
                 cx.activate(true);
             }
             CoreNotification::QuitApp => {
+                if let Some(handle) = self.pip_window.take() {
+                    if let Ok(mut guard) = self.pip_snapshot.write() {
+                        guard.closed = true;
+                    }
+                    let _ = handle;
+                }
                 self.core.save_session_now();
                 cx.quit();
             }
@@ -361,6 +377,8 @@ impl YmApp {
 
     pub(super) fn navigate(&mut self, target: Page, cx: &mut Context<Self>) {
         self.context_menu = None;
+        self.confirm_delete_playlist = None;
+        self.confirm_logout = false;
         self.fullscreen = false;
         if self.page != target {
             self.back_stack.push(self.page.clone());
@@ -586,7 +604,16 @@ impl YmApp {
                 };
                 let fb_cnt = fbs.len();
                 self.core.mutate_settings(|s| {
-                    s.save_wave_preset_full(n, seeds, subtitle, cover_url, sid, fbs, incog, ai_red);
+                    s.save_wave_preset_full(ym_cache::WavePresetDraft {
+                        name: n,
+                        seeds,
+                        subtitle,
+                        cover_url,
+                        session_id: sid,
+                        saved_feedbacks: fbs,
+                        incognito: incog,
+                        ai_content_reduced: ai_red,
+                    });
                 });
                 if capture_live_session && fb_cnt > 0 {
                     self.show_toast(format!(
@@ -624,21 +651,19 @@ impl YmApp {
             }
             InputModal::AddTrackTag { track_id, .. } => {
                 if !value.is_empty() {
-                    self.core.add_track_tag(&track_id, &value);
-                    self.show_toast(format!("Тег «{value}» добавлен"));
+                    for tag in value.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                        self.core.add_track_tag(&track_id, tag);
+                    }
+                    self.show_toast(format!("Тег добавлен: {value}"));
                 }
             }
             InputModal::SetLocalAudioOverride { track_id, .. } => {
                 if value.is_empty() {
                     self.core.clear_local_audio_override(&track_id);
                 } else {
-                    let expanded = if let Some(rest) = value.strip_prefix("~/") {
-                        std::env::var_os("HOME")
-                            .map(|h| std::path::PathBuf::from(h).join(rest).to_string_lossy().to_string())
-                            .unwrap_or_else(|| value.clone())
-                    } else {
-                        value
-                    };
+                    let expanded = super::modules::expand_tilde(&value)
+                        .to_string_lossy()
+                        .to_string();
                     self.core.set_local_audio_override(track_id, expanded);
                 }
             }
@@ -686,6 +711,7 @@ impl YmApp {
             .pip_snapshot
             .write()
             .unwrap_or_else(|e| e.into_inner());
+        snap.revision = snap.revision.wrapping_add(1);
         if let Some(ref tr) = self.ui.current_track {
             snap.track_title = tr.display_title();
             snap.track_artist = tr.artist_names();
@@ -693,52 +719,17 @@ impl YmApp {
             snap.track_title.clear();
             snap.track_artist.clear();
         }
+        snap.duration_secs = self.ui.duration_secs;
         snap.is_playing = self.ui.is_playing;
-        snap.progress = if self.ui.duration_secs > 0.5 {
-            (self.live_pos_secs / self.ui.duration_secs).clamp(0.0, 1.0) as f32
+        snap.playback_speed = self.ui.playback_speed;
+        snap.lyrics = self.lyrics.clone();
+        snap.translations = if self.lyrics_translate_enabled
+            && self.lyrics_translations_track_id.as_deref() == self.lyrics_track_id.as_deref()
+        {
+            Some(self.lyrics_translations.clone())
         } else {
-            0.0
+            None
         };
-        if let Some(ref lyr) = self.lyrics {
-            let focus = crate::karaoke::Focus::at(lyr, self.live_pos_secs);
-            if let Some(idx) = focus.index {
-                snap.current_line = lyr
-                    .lines
-                    .get(idx)
-                    .map(|l| l.text.clone())
-                    .unwrap_or_default();
-                snap.translated_line = if self.lyrics_translate_enabled
-                    && self.lyrics_translations_track_id.as_deref()
-                        == self.lyrics_track_id.as_deref()
-                {
-                    self.lyrics_translations
-                        .get(idx)
-                        .filter(|t| !t.trim().is_empty() && *t != &snap.current_line)
-                        .cloned()
-                } else {
-                    None
-                };
-                snap.next_line = lyr
-                    .lines
-                    .get(idx + 1..)
-                    .and_then(|rest| rest.iter().find(|l| !l.text.trim().is_empty()))
-                    .map(|l| l.text.clone())
-                    .unwrap_or_default();
-            } else {
-                snap.current_line = lyr
-                    .lines
-                    .iter()
-                    .find(|l| !l.text.trim().is_empty())
-                    .map(|l| l.text.clone())
-                    .unwrap_or_default();
-                snap.translated_line = None;
-                snap.next_line.clear();
-            }
-        } else {
-            snap.current_line.clear();
-            snap.translated_line = None;
-            snap.next_line.clear();
-        }
     }
 
     pub(super) fn ensure_credits_for_current(&mut self) {
@@ -756,6 +747,7 @@ impl YmApp {
         }
         self.track_credits_id = Some(tid.clone());
         self.track_credits.clear();
+        self.track_credits_loading = true;
         let c = self.core.clone();
         self.rt.spawn(async move {
             c.load_track_credits(tid).await;
@@ -1181,12 +1173,12 @@ impl YmApp {
         // If typing in an active text input, handle UTF-8 text editing + Ctrl+V paste!
         if self.active_field != ActiveField::None {
             if (ks.modifiers.control || ks.modifiers.platform) && (key == "v" || key == "м") {
-                if let Some(item) = cx.read_from_clipboard() {
-                    if let Some(txt) = item.text() {
-                        self.active_text_mut().push_str(&txt);
+                if let Some(item) = cx.read_from_clipboard()
+                    && let Some(txt) = item.text() {
+                        let clean = txt.replace(['\r', '\n'], " ");
+                        self.active_text_mut().push_str(&clean);
                         cx.notify();
                     }
-                }
                 return;
             }
             match key {
@@ -1245,15 +1237,66 @@ impl YmApp {
                         self.active_field = ActiveField::None;
                         cx.notify();
                     }
+                    ActiveField::ModuleWledUrl
+                    | ActiveField::ModuleHaUrl
+                    | ActiveField::ModuleHaToken
+                    | ActiveField::ModuleHaEntity => {
+                        self.save_lights();
+                        self.active_field = ActiveField::None;
+                        self.show_toast("Настройки подсветки сохранены");
+                        cx.notify();
+                    }
+                    ActiveField::ModuleJamUrl => {
+                        let url = self.module_jam_url_input.trim().to_string();
+                        if !url.is_empty() {
+                            self.core.join_jam_room(url);
+                        }
+                        self.active_field = ActiveField::None;
+                        cx.notify();
+                    }
+                    ActiveField::ModuleBackupPath => {
+                        self.active_field = ActiveField::None;
+                        self.import_backup(cx);
+                    }
+                    ActiveField::ModuleCombineTitle => {
+                        self.active_field = ActiveField::None;
+                        cx.notify();
+                    }
+                    ActiveField::ModuleUncensorManifest => {
+                        let u = self.module_uncensor_manifest_input.trim().to_string();
+                        self.active_field = ActiveField::None;
+                        if !u.is_empty() {
+                            let is_remote = u.starts_with("http://") || u.starts_with("https://");
+                            if is_remote && !self.ui.settings.modules.uncensor_external_warn_acked {
+                                self.pending_uncensor_manifest = Some((truncate(&u, 32), u));
+                            } else {
+                                let mut next = self.ui.settings.modules.effective_uncensor_manifest_urls();
+                                if !next.iter().any(|x| x == &u) {
+                                    next.push(u);
+                                }
+                                self.ui.settings.modules.uncensor_manifest_urls = next;
+                                self.ui.settings.modules.uncensor_manifest_url.clear();
+                                self.module_uncensor_manifest_input.clear();
+                                let saved = self.ui.settings.modules.uncensor_manifest_urls.clone();
+                                self.core.mutate_modules(|m| {
+                                    m.uncensor_manifest_urls = saved;
+                                    m.uncensor_manifest_url.clear();
+                                });
+                                let c = self.core.clone();
+                                self.rt.spawn(async move { c.reload_uncensor_manifests(true).await });
+                            }
+                        }
+                        cx.notify();
+                    }
                     _ => {
                         self.active_field = ActiveField::None;
                         cx.notify();
                     }
                 },
                 _ => {
-                    if !ks.modifiers.control && !ks.modifiers.alt && !ks.modifiers.platform {
-                        if let Some(ref ch) = ks.key_char {
-                            if !ch.chars().any(|c| c.is_control()) {
+                    if !ks.modifiers.control && !ks.modifiers.alt && !ks.modifiers.platform
+                        && let Some(ref ch) = ks.key_char
+                            && !ch.chars().any(|c| c.is_control()) {
                                 self.active_text_mut().push_str(ch);
                                 if self.active_field == ActiveField::PowerBar {
                                     self.power_bar_selected = 0;
@@ -1265,8 +1308,6 @@ impl YmApp {
                                 }
                                 cx.notify();
                             }
-                        }
-                    }
                 }
             }
             return;
@@ -1287,7 +1328,11 @@ impl YmApp {
                     }
                 }
                 "right" => {
-                    let target = self.live_pos_secs + 5.0;
+                    let target = if self.ui.duration_secs > 0.0 {
+                        (self.live_pos_secs + 5.0).min(self.ui.duration_secs)
+                    } else {
+                        self.live_pos_secs + 5.0
+                    };
                     self.live_pos_secs = target;
                     let c = self.core.clone();
                     self.rt.spawn(async move { c.seek_secs(target).await });

@@ -10,6 +10,15 @@ use gpui::{
 use std::collections::BTreeSet;
 use ym_api::Track;
 
+struct TrackRowArgs<'a> {
+    track: &'a Track,
+    display_idx: usize,
+    orig_idx: usize,
+    source: TrackSource,
+    use_transformed_play: bool,
+    removable_playlist_kind: Option<u64>,
+}
+
 impl YmApp {
     pub(super) fn has_active_track_view_transform(&self) -> bool {
         let sort_enabled =
@@ -333,9 +342,9 @@ impl YmApp {
             self.s(130.0)
         };
         let right_w = if self.ui.settings.modules.tagify {
-            self.spx(124.)
+            self.spx(148.)
         } else {
-            self.spx(96.)
+            self.spx(116.)
         };
         div()
             .flex()
@@ -372,20 +381,32 @@ impl YmApp {
         removable_playlist_kind: Option<u64>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        self.render_track_row_inner(track, idx, idx, source, false, removable_playlist_kind, cx)
+        self.render_track_row_inner(
+            TrackRowArgs {
+                track,
+                display_idx: idx,
+                orig_idx: idx,
+                source,
+                use_transformed_play: false,
+                removable_playlist_kind,
+            },
+            cx,
+        )
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn render_track_row_inner(
         &self,
-        track: &Track,
-        display_idx: usize,
-        orig_idx: usize,
-        source: TrackSource,
-        use_transformed_play: bool,
-        removable_playlist_kind: Option<u64>,
+        args: TrackRowArgs<'_>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let TrackRowArgs {
+            track,
+            display_idx,
+            orig_idx,
+            source,
+            use_transformed_play,
+            removable_playlist_kind,
+        } = args;
         let cw = self.center_w();
         let show_album = cw >= 620.0;
         let album_w = if cw >= 820.0 {
@@ -429,9 +450,9 @@ impl YmApp {
 
         let show_tagify = self.ui.settings.modules.tagify;
         let right_w = if show_tagify {
-            self.spx(124.)
+            self.spx(148.)
         } else {
-            self.spx(96.)
+            self.spx(116.)
         };
         let rating_badge = if show_tagify {
             self.ui
@@ -671,6 +692,7 @@ impl YmApp {
                                 "tr_lk_{}_{}",
                                 track.id, display_idx
                             )))
+                            .flex_shrink_0()
                             .p_1()
                             .rounded_full()
                             .hover(|s| s.bg(theme::bg_chip()))
@@ -694,7 +716,10 @@ impl YmApp {
                     )
                     .child(
                         div()
-                            .w(self.spx(36.))
+                            .w(self.spx(38.))
+                            .flex_shrink_0()
+                            .flex()
+                            .justify_end()
                             .text_xs()
                             .whitespace_nowrap()
                             .text_color(theme::text_secondary())
@@ -706,6 +731,7 @@ impl YmApp {
                                 "tr_mn_{}_{}",
                                 track.id, display_idx
                             )))
+                            .flex_shrink_0()
                             .p_1()
                             .rounded_full()
                             .hover(|s| s.bg(theme::bg_chip()))
@@ -733,29 +759,6 @@ impl YmApp {
                             )),
                     )
             })
-    }
-
-    /// True O(1) virtualized track list driven by `self.center_scroll`:
-    /// renders ONLY the ~25-35 visible rows + overscan, even for 1,700+ track playlists,
-    /// with zero "Show more" buttons and instant lazy cover loading on scroll!
-    #[allow(dead_code)]
-    pub(super) fn render_virtual_tracks(
-        &self,
-        tracks: &[&Track],
-        source: TrackSource,
-        removable_playlist_kind: Option<u64>,
-        header_offset_px: f32,
-        cx: &mut Context<Self>,
-    ) -> gpui::Div {
-        let indexed: Vec<(usize, &Track)> = tracks.iter().copied().enumerate().collect();
-        self.render_virtual_tracks_transformed(
-            &indexed,
-            source,
-            false,
-            removable_playlist_kind,
-            header_offset_px,
-            cx,
-        )
     }
 
     pub(super) fn render_virtual_tracks_transformed(
@@ -821,12 +824,14 @@ impl YmApp {
         }
         for (display_idx, &(orig_idx, track)) in tracks.iter().enumerate().take(end).skip(start) {
             list = list.child(self.render_track_row_inner(
-                track,
-                display_idx,
-                orig_idx,
-                source,
-                use_transformed_play,
-                removable_playlist_kind,
+                TrackRowArgs {
+                    track,
+                    display_idx,
+                    orig_idx,
+                    source,
+                    use_transformed_play,
+                    removable_playlist_kind,
+                },
                 cx,
             ));
         }

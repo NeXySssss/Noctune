@@ -92,21 +92,25 @@ impl PlayerCore {
         {
             let mut merged = Vec::new();
             let mut seen = HashSet::new();
-            if let Ok(own) = cli.get_playlists().await {
+            let own_res = cli.get_playlists().await;
+            let own_ok = own_res.is_ok();
+            if let Ok(own) = own_res {
                 for pl in own {
                     if seen.insert((pl.owner_uid(), pl.kind)) {
                         merged.push(pl);
                     }
                 }
             }
-            if let Ok(liked_pls) = cli.get_liked_playlists().await {
+            let liked_pls_res = cli.get_liked_playlists().await;
+            let liked_ok = liked_pls_res.is_ok();
+            if let Ok(liked_pls) = liked_pls_res {
                 for pl in liked_pls {
                     if seen.insert((pl.owner_uid(), pl.kind)) {
                         merged.push(pl);
                     }
                 }
             }
-            if !merged.is_empty() {
+            if own_ok || liked_ok {
                 let _ = self.cache.save_playlists(&merged);
                 self.state.write().playlists = merged;
             }
@@ -305,7 +309,14 @@ impl PlayerCore {
                 } else {
                     st.disliked_ids.insert(track.id.clone());
                     st.liked_ids.remove(&track.id);
+                    st.liked_tracks.retain(|t| t.id != track.id);
                 }
+            }
+            if !already {
+                let rev = *self.liked_revision.read();
+                let likes_copy = self.state.read().liked_tracks.clone();
+                let _ = self.cache.save_liked_tracks(rev, &likes_copy);
+                self.emit(CoreNotification::LibraryUpdated);
             }
             self.send_rotor_feedback(
                 if already { "undislike" } else { "dislike" },
@@ -339,13 +350,20 @@ impl PlayerCore {
                 .best_url()
                 .ok_or_else(|| anyhow::anyhow!("Нет URL для скачивания"))?
                 .to_string();
-            let mut bytes = cli.http().get(&url).send().await?.bytes().await?.to_vec();
-            if info.transport == "encraw" {
-                if let Some(ref key_hex) = info.key {
+            let mut bytes = cli
+                .http()
+                .get(&url)
+                .send()
+                .await?
+                .error_for_status()?
+                .bytes()
+                .await?
+                .to_vec();
+            if info.transport == "encraw"
+                && let Some(ref key_hex) = info.key {
                     let key = decode_hex_key(key_hex)?;
                     decrypt_encraw_in_place(&key, 0, &mut bytes);
                 }
-            }
             let ext = if info.codec.contains("mp4") {
                 "m4a"
             } else if info.codec.contains("flac") {
@@ -425,7 +443,7 @@ impl PlayerCore {
         }
         let disk_path = self.cache.cover_cache_path(&url);
         if disk_path.exists() {
-            self.cover_map.write().insert(url.clone(), disk_path.clone());
+            self.insert_cover_map(&url, disk_path.clone());
             self.maybe_update_current_cover(&url, &disk_path);
             self.emit(CoreNotification::CoverReady {
                 url,
@@ -444,7 +462,7 @@ impl PlayerCore {
             let res = me.cache.ensure_cover_cached(&url).await;
             me.cover_inflight.write().remove(&url);
             if let Ok(path) = res {
-                me.cover_map.write().insert(url.clone(), path.clone());
+                me.insert_cover_map(&url, path.clone());
                 me.maybe_update_current_cover(&url, &path);
                 me.emit(CoreNotification::CoverReady { url, path });
                 me.push_mpris_now().await;
@@ -452,15 +470,34 @@ impl PlayerCore {
         });
     }
 
-    pub(super) fn maybe_update_current_cover(&self, url: &str, path: &PathBuf) {
-        let mut st = self.state.write();
-        if let Some(ref cur) = st.current_track {
-            if cur.cover_url(300).as_deref() == Some(url)
-                || cur.cover_url(600).as_deref() == Some(url)
-            {
-                st.current_cover_path = Some(path.clone());
-            }
+    fn insert_cover_map(&self, url: &str, path: PathBuf) {
+        let mut map = self.cover_map.write();
+        if map.len() >= 2000 && !map.contains_key(url) {
+            let st = self.state.read();
+            let cur_urls: [Option<String>; 2] = [
+                st.current_track.as_ref().and_then(|t| t.cover_url(300)),
+                st.current_track.as_ref().and_then(|t| t.cover_url(600)),
+            ];
+            map.retain(|k, _| cur_urls.iter().flatten().any(|u| u == k));
         }
+        map.insert(url.to_string(), path);
+    }
+
+    pub fn clear_cover_cache(&self) -> Result<()> {
+        self.cover_map.write().clear();
+        self.cover_inflight.write().clear();
+        self.state.write().current_cover_path = None;
+        self.cache.clear_cover_cache()
+    }
+
+    pub(super) fn maybe_update_current_cover(&self, url: &str, path: &std::path::Path) {
+        let mut st = self.state.write();
+        if let Some(ref cur) = st.current_track
+            && (cur.cover_url(300).as_deref() == Some(url)
+                || cur.cover_url(600).as_deref() == Some(url))
+            {
+                st.current_cover_path = Some(path.to_path_buf());
+            }
     }
 
 }

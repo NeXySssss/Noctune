@@ -163,6 +163,12 @@ pub fn bg_card() -> Hsla {
 pub fn bg_card_hover() -> Hsla {
     rgb(cur_bg().hover_hex).into()
 }
+pub fn bg_recessed() -> Hsla {
+    lerp_hsla(bg_outer(), bg_island(), 0.45)
+}
+pub fn bg_popover() -> Hsla {
+    lerp_hsla(bg_card(), bg_card_hover(), 0.35)
+}
 pub fn bg_chip() -> Hsla {
     rgba(0xffffff17).into()
 }
@@ -193,6 +199,36 @@ pub fn text_muted() -> Hsla {
 }
 pub fn text_dark() -> Hsla {
     rgb(0x000000).into()
+}
+
+#[inline]
+fn srgb_luminance(c: Hsla) -> f32 {
+    let r: Rgba = c.into();
+    let lin = |x: f32| {
+        if x <= 0.03928 {
+            x / 12.92
+        } else {
+            ((x + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * lin(r.r) + 0.7152 * lin(r.g) + 0.0722 * lin(r.b)
+}
+
+fn contrast_ratio(a: f32, b: f32) -> f32 {
+    let (hi, lo) = if a > b { (a, b) } else { (b, a) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+/// Accessible ink color for solid `accent_gold()` fills across all accent presets.
+pub fn text_on_accent() -> Hsla {
+    let bg = srgb_luminance(accent_gold());
+    if contrast_ratio(bg, srgb_luminance(text_dark()))
+        >= contrast_ratio(bg, srgb_luminance(white()))
+    {
+        text_dark()
+    } else {
+        white()
+    }
 }
 
 // Dynamic primary accent + hover + secondary accent
@@ -345,6 +381,27 @@ pub fn sample_ambient_color(path: &Path) -> Option<Hsla> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn text_on_accent_meets_contrast_for_all_presets() {
+        for preset in ACCENT_PRESETS {
+            apply_theme(preset.id, "obsidian");
+            let fg_lum = srgb_luminance(text_on_accent());
+            let bg_lum = srgb_luminance(accent_gold());
+            let (hi, lo) = if fg_lum > bg_lum {
+                (fg_lum, bg_lum)
+            } else {
+                (bg_lum, fg_lum)
+            };
+            let ratio = (hi + 0.05) / (lo + 0.05);
+            assert!(
+                ratio >= 4.5,
+                "preset {} contrast ratio too low: {ratio:.2}",
+                preset.id
+            );
+        }
+        apply_theme("gold", "obsidian");
+    }
 
     #[test]
     fn motion_is_independent_of_refresh_rate() {

@@ -12,10 +12,20 @@ impl PlayerCore {
         start_index: usize,
         keep_rotor: bool,
     ) {
+        self.play_queue_opts(tracks, start_index, keep_rotor, true)
+            .await;
+    }
+
+    pub async fn play_queue_at(
+        self: &Arc<Self>,
+        tracks: Vec<Track>,
+        start_index: usize,
+        start_position_secs: f64,
+    ) {
         if tracks.is_empty() {
             return;
         }
-        if !keep_rotor {
+        {
             *self.rotor.write() = None;
             let mut st = self.state.write();
             st.wave_active = false;
@@ -24,48 +34,44 @@ impl PlayerCore {
             st.wave_session_id = None;
             st.wave_feedback_count = 0;
             st.ai_injected_ids.clear();
-        }
-        let idx = start_index.min(tracks.len() - 1);
-        let (need_shuffle, need_smart_shuffle) = {
-            let mut st = self.state.write();
+            let idx = start_index.min(tracks.len() - 1);
             st.queue = tracks;
-            if st.shuffle && !keep_rotor && st.queue.len() > 2 {
-                // Keep chosen track at front (index 0) and shuffle the rest so Queue view matches play order
-                st.queue.swap(0, idx);
-                st.queue_index = 0;
-                (true, st.smart_shuffle)
-            } else {
-                st.queue_index = idx;
-                (false, false)
-            }
-        };
-        if need_shuffle {
-            self.shuffle_upcoming_queue();
+            st.queue_index = idx;
+            st.queue_revision = st.queue_revision.wrapping_add(1);
         }
-        self.play_current_index(true).await;
+        self.play_current_index_at(true, start_position_secs).await;
         self.sync_mobile_browse_tree();
-        if need_smart_shuffle {
-            let me = self.clone();
-            self.rt_handle.spawn(async move {
-                me.inject_smart_shuffle_tracks(None).await;
-            });
-        }
     }
 
-    pub fn enqueue_next(&self, track: Track) {
-        let mut st = self.state.write();
-        if st.queue.is_empty() {
-            st.queue.push(track);
-            st.queue_index = 0;
-        } else {
-            let pos = (st.queue_index + 1).min(st.queue.len());
-            st.queue.insert(pos, track);
+    pub async fn enqueue_next(self: &Arc<Self>, track: Track) {
+        {
+            let mut st = self.state.write();
+            if st.queue.is_empty() {
+                st.queue.push(track);
+                st.queue_index = 0;
+            } else {
+                let pos = (st.queue_index + 1).min(st.queue.len());
+                st.queue.insert(pos, track);
+            }
+            st.queue_revision = st.queue_revision.wrapping_add(1);
         }
+        self.clear_preload_sync();
+        self.broadcast_jam_state_if_host();
+        self.maybe_preload_next().await;
         self.emit(CoreNotification::Toast("Добавлено следующим в очередь".into()));
     }
 
     pub fn enqueue_tail(&self, track: Track) {
-        self.state.write().queue.push(track);
+        let is_next = {
+            let mut st = self.state.write();
+            st.queue.push(track);
+            st.queue_revision = st.queue_revision.wrapping_add(1);
+            st.queue.len() == st.queue_index + 2
+        };
+        if is_next {
+            self.clear_preload_sync();
+        }
+        self.broadcast_jam_state_if_host();
         self.emit(CoreNotification::Toast("Добавлено в конец очереди".into()));
     }
 
@@ -89,6 +95,7 @@ impl PlayerCore {
                 if index < st.queue_index {
                     st.queue_index -= 1;
                 }
+                st.queue_revision = st.queue_revision.wrapping_add(1);
                 if was_next {
                     need_clear = true;
                 }
@@ -97,6 +104,7 @@ impl PlayerCore {
         if need_clear {
             self.clear_preload_sync();
         }
+        self.broadcast_jam_state_if_host();
     }
 
     pub fn clear_upcoming_queue(&self) {
@@ -107,8 +115,10 @@ impl PlayerCore {
             }
             let cur = st.queue_index.min(st.queue.len() - 1);
             st.queue.truncate(cur + 1);
+            st.queue_revision = st.queue_revision.wrapping_add(1);
         }
         self.clear_preload_sync();
+        self.broadcast_jam_state_if_host();
     }
 
     pub async fn jump_to_queue_index(self: &Arc<Self>, index: usize) {
@@ -156,6 +166,9 @@ impl PlayerCore {
                     let _ = st.settings.save();
                 }
                 self.shuffle_upcoming_queue();
+                self.clear_preload_sync();
+                self.broadcast_jam_state_if_host();
+                self.maybe_preload_next().await;
                 self.emit(CoreNotification::Toast("Перемешивание включено".into()));
             }
             2 => {
@@ -188,11 +201,13 @@ impl PlayerCore {
                             .filter(|t| !injected.contains(&t.id))
                             .collect();
                         st.queue.extend(tail);
+                        st.queue_revision = st.queue_revision.wrapping_add(1);
                     }
                     st.ai_injected_ids.clear();
                     let _ = st.settings.save();
                 }
                 self.clear_preload_sync();
+                self.broadcast_jam_state_if_host();
                 self.maybe_preload_next().await;
                 self.emit(CoreNotification::Toast("Перемешивание выключено".into()));
             }
@@ -208,7 +223,8 @@ impl PlayerCore {
         let mut x = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos() as u64)
-            .unwrap_or(42);
+            .unwrap_or(42)
+            | 1;
         let len = st.queue.len();
         for i in (start + 1..len).rev() {
             x ^= x << 13;
@@ -217,6 +233,7 @@ impl PlayerCore {
             let j = start + (x as usize) % (i - start + 1);
             st.queue.swap(i, j);
         }
+        st.queue_revision = st.queue_revision.wrapping_add(1);
     }
 
     pub(super) fn track_dedup_key(t: &Track) -> (String, String) {
@@ -349,22 +366,30 @@ impl PlayerCore {
             }));
         }
 
-        let mut candidates: Vec<Track> = Vec::with_capacity(needed_new);
+        let mut raw_tracks = Vec::new();
         for h in handles {
             if let Ok(tracks) = h.await {
-                for tr in tracks {
-                    if candidates.len() >= needed_new {
-                        break;
-                    }
-                    let key = Self::track_dedup_key(&tr);
-                    if !disliked.contains(&tr.id)
-                        && !existing_ids.contains(&tr.id)
-                        && !existing_keys.contains(&key)
-                    {
-                        existing_ids.insert(tr.id.clone());
-                        existing_keys.insert(key);
-                        candidates.push(tr);
-                    }
+                raw_tracks.extend(tracks);
+            }
+        }
+        let mut candidates: Vec<Track> = Vec::with_capacity(needed_new);
+        {
+            let st_guard = self.state.read();
+            for tr in raw_tracks {
+                if candidates.len() >= needed_new {
+                    break;
+                }
+                if Self::is_track_blocked_in_state(&st_guard, &tr) {
+                    continue;
+                }
+                let key = Self::track_dedup_key(&tr);
+                if !disliked.contains(&tr.id)
+                    && !existing_ids.contains(&tr.id)
+                    && !existing_keys.contains(&key)
+                {
+                    existing_ids.insert(tr.id.clone());
+                    existing_keys.insert(key);
+                    candidates.push(tr);
                 }
             }
         }
@@ -381,7 +406,8 @@ impl PlayerCore {
             let mut x = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_nanos() as u64)
-                .unwrap_or(1337);
+                .unwrap_or(1337)
+                | 1;
             for i in (1..candidates.len()).rev() {
                 x ^= x << 13;
                 x ^= x >> 7;
@@ -451,21 +477,22 @@ impl PlayerCore {
                 for tr in user_tail {
                     merged.push(tr);
                     since_ai += 1;
-                    if since_ai >= spacing {
-                        if let Some(ai_tr) = ai_iter.next() {
+                    if since_ai >= spacing
+                        && let Some(ai_tr) = ai_iter.next() {
                             merged.push(ai_tr);
                             since_ai = 0;
                         }
-                    }
                 }
                 // Any tiny overflow (if AI > user_tail/2) goes gently at the end
                 merged.extend(ai_iter);
             }
 
             st.queue.extend(merged);
+            st.queue_revision = st.queue_revision.wrapping_add(1);
         }
 
         self.clear_preload_sync();
+        self.broadcast_jam_state_if_host();
         self.save_session_now();
         self.maybe_preload_next().await;
         self.emit(CoreNotification::Toast(format!(
@@ -487,7 +514,8 @@ impl PlayerCore {
             let mut x = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_nanos() as u64)
-                .unwrap_or(7);
+                .unwrap_or(7)
+                | 1;
             for i in (1..tracks.len()).rev() {
                 x ^= x << 13;
                 x ^= x >> 7;
@@ -505,8 +533,55 @@ impl PlayerCore {
             st.settings.smart_shuffle = true;
             let _ = st.settings.save();
         }
-        self.play_queue(tracks, 0, false).await;
+        self.play_queue_opts(tracks, 0, false, false).await;
         self.inject_smart_shuffle_tracks(seed_hint).await;
+    }
+
+    async fn play_queue_opts(
+        self: &Arc<Self>,
+        tracks: Vec<Track>,
+        start_index: usize,
+        keep_rotor: bool,
+        allow_smart_shuffle: bool,
+    ) {
+        if tracks.is_empty() {
+            return;
+        }
+        if !keep_rotor {
+            *self.rotor.write() = None;
+            let mut st = self.state.write();
+            st.wave_active = false;
+            st.wave_generative_active = false;
+            st.wave_title.clear();
+            st.wave_session_id = None;
+            st.wave_feedback_count = 0;
+            st.ai_injected_ids.clear();
+        }
+        let idx = start_index.min(tracks.len() - 1);
+        let (need_shuffle, need_smart_shuffle) = {
+            let mut st = self.state.write();
+            st.queue = tracks;
+            st.queue_revision = st.queue_revision.wrapping_add(1);
+            if st.shuffle && !keep_rotor && st.queue.len() > 2 {
+                st.queue.swap(0, idx);
+                st.queue_index = 0;
+                (true, allow_smart_shuffle && st.smart_shuffle)
+            } else {
+                st.queue_index = idx;
+                (false, false)
+            }
+        };
+        if need_shuffle {
+            self.shuffle_upcoming_queue();
+        }
+        self.play_current_index(true).await;
+        self.sync_mobile_browse_tree();
+        if need_smart_shuffle {
+            let me = self.clone();
+            self.rt_handle.spawn(async move {
+                me.inject_smart_shuffle_tracks(None).await;
+            });
+        }
     }
 
 }

@@ -676,7 +676,7 @@ impl DjTransitionProcessor {
                 },
             ),
             DjTransitionStyle::FilterSweep => (transition_secs.clamp(5.0, 12.0), "FILTER SWEEP"),
-            DjTransitionStyle::RollDrop => (transition_secs.min(5.0).max(3.5), "QUICK MIX"),
+            DjTransitionStyle::RollDrop => (transition_secs.clamp(3.5, 5.0), "QUICK MIX"),
         };
 
         Self {
@@ -707,11 +707,6 @@ impl DjTransitionProcessor {
 
     pub fn is_done(&self) -> bool {
         self.elapsed_frames >= self.total_frames
-    }
-
-    pub fn wants_drop_entry(&self) -> bool {
-        // NEVER cut randomly into the middle of vocals — always enter cleanly from intro_cue_secs!
-        false
     }
 
     pub fn push_deck_b(&mut self, interleaved: &[f32]) {
@@ -814,7 +809,7 @@ impl DjTransitionProcessor {
                     };
                     let (bl, br) = self.sample_deck_b(ratio as f64);
 
-                    if self.elapsed_frames % 64 == 0 {
+                    if self.elapsed_frames.is_multiple_of(64) {
                         // Gently scoop vocal presence on Deck A (-7 dB) as Deck B takes over
                         let duck_db = -7.5 * smoothstep((t - 0.15) / 0.45);
                         self.vocal_duck_a.set_peaking(1800.0, 0.75, duck_db, sr);
@@ -862,7 +857,7 @@ impl DjTransitionProcessor {
                     };
                     let (bl, br) = self.sample_deck_b(ratio as f64);
 
-                    if self.elapsed_frames % 64 == 0 {
+                    if self.elapsed_frames.is_multiple_of(64) {
                         let hz = 24.0 * (75.0f32).powf(smoothstep(t)); // smooth 24 Hz -> 1800 Hz
                         self.sweep_a.set_highpass(hz, 0.82, sr);
                     }

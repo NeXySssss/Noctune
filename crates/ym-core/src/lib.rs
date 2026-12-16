@@ -49,6 +49,8 @@ struct RotorState {
     history_feedbacks: Vec<RotorFeedbackPayload>,
 }
 
+type PreloadedBadges = (String, String, Option<String>);
+
 pub struct PlayerCore {
     pub state: Arc<RwLock<PlayerUiState>>,
     client: Arc<RwLock<Option<YmClient>>>,
@@ -63,9 +65,12 @@ pub struct PlayerCore {
     play_session_id: Arc<RwLock<String>>,
     preloaded_track_id: Arc<RwLock<Option<String>>>,
     preloaded_track_meta: Arc<RwLock<Option<Track>>>,
-    preloaded_track_badges: Arc<RwLock<Option<(String, String, Option<String>)>>>,
+    preloaded_track_badges: Arc<RwLock<Option<PreloadedBadges>>>,
     last_finished_counter: Arc<RwLock<u64>>,
     play_generation: Arc<std::sync::atomic::AtomicU64>,
+    current_track_gen: Arc<std::sync::atomic::AtomicU64>,
+    last_reported_track_gen: Arc<std::sync::atomic::AtomicU64>,
+    ab_loop_last_seek_ms: Arc<std::sync::atomic::AtomicU64>,
     loading_inflight: Arc<std::sync::atomic::AtomicUsize>,
     liked_revision: Arc<RwLock<i64>>,
     cover_map: Arc<RwLock<HashMap<String, PathBuf>>>,
@@ -133,6 +138,9 @@ impl PlayerCore {
             .unwrap_or_else(|_| reqwest::Client::new());
 
         let restored_session = PlaybackSession::load();
+        let has_restored_track = restored_session
+            .as_ref()
+            .is_some_and(|s| !s.queue.is_empty());
         let (
             init_track,
             init_queue,
@@ -231,6 +239,11 @@ impl PlayerCore {
             preloaded_track_badges: Arc::new(RwLock::new(None)),
             last_finished_counter: Arc::new(RwLock::new(0)),
             play_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            current_track_gen: Arc::new(std::sync::atomic::AtomicU64::new(u64::from(
+                has_restored_track,
+            ))),
+            last_reported_track_gen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            ab_loop_last_seek_ms: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             loading_inflight: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             liked_revision: Arc::new(RwLock::new(likes_rev)),
             cover_map: Arc::new(RwLock::new(HashMap::new())),
@@ -290,14 +303,14 @@ impl PlayerCore {
             }
         });
 
-        // Background task 2: 20 Hz telemetry, MPRIS sync, gapless detection & auto-advance
+        // Background task 2: core telemetry, MPRIS sync, gapless detection & auto-advance
         let core_tick = core.clone();
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_millis(120));
             let mut mpris_counter = 0u32;
             loop {
                 interval.tick().await;
-                core_tick.tick(mpris_counter % 2 == 0).await;
+                core_tick.tick(mpris_counter.is_multiple_of(2)).await;
                 mpris_counter = mpris_counter.wrapping_add(1);
             }
         });
@@ -314,17 +327,14 @@ impl PlayerCore {
         self.audio.signal_level()
     }
 
-    /// Lock-free / sub-10ms audio-clock position in seconds for 60 FPS seekbar & karaoke rendering.
+    /// Wait-free audio-clock position in seconds for native-VSync seekbar & karaoke rendering.
     pub fn live_position_secs(&self) -> f64 {
-        let snap = self.audio.snapshot();
-        if snap.track_id.is_some() {
-            snap.position_secs
-        } else {
-            self.state.read().position_secs
-        }
+        self.audio
+            .position_secs()
+            .unwrap_or_else(|| self.state.read().position_secs)
     }
 
-    /// Persist the current playback session (track, exact timestamp, queue, active wave) atomically.
+    /// Persist the current playback session (track, exact timestamp, queue, active wave) atomically on a blocking worker.
     pub fn save_session_now(&self) {
         let live_pos = self.live_position_secs();
         let (session, track_id) = {
@@ -344,9 +354,10 @@ impl PlayerCore {
             };
             (s, tid)
         };
-        if session.save().is_ok() {
-            *self.last_saved_session_pos.write() = (track_id, live_pos);
-        }
+        *self.last_saved_session_pos.write() = (track_id, live_pos);
+        self.rt_handle.spawn_blocking(move || {
+            let _ = session.save();
+        });
     }
 
     async fn restore_playback_after_auth(self: &Arc<Self>) {

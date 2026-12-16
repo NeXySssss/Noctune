@@ -11,6 +11,113 @@ use gpui::{
 use ym_api::Track;
 
 impl YmApp {
+    fn render_collection_folders_row(&self, prefix: &'static str, cx: &mut Context<Self>) -> gpui::Div {
+        let mut folders_row = div().flex().flex_wrap().items_center().gap_2p5();
+        for (fi, folder) in self.ui.settings.folders.iter().enumerate() {
+            let fid = folder.id.clone();
+            let fid_click = fid.clone();
+            let fid_rmb = fid.clone();
+            let fid_drop = fid.clone();
+            let fname = folder.name.clone();
+            let fname_drop = fname.clone();
+            let cnt = folder.items.len();
+            folders_row = folders_row.child(
+                div()
+                    .id(SharedString::from(format!("{prefix}_fld_{fi}")))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_3p5()
+                    .py_2()
+                    .rounded(px(10.))
+                    .bg(theme::with_alpha(theme::accent_gold(), 0.09))
+                    .border_1()
+                    .border_color(theme::with_alpha(theme::accent_gold(), 0.22))
+                    .hover(|s| s.bg(theme::with_alpha(theme::accent_gold(), 0.16)))
+                    .cursor_pointer()
+                    .drag_over::<DragLibraryItem>(|s, _, _, _| {
+                        s.bg(theme::with_alpha(theme::accent_gold(), 0.24))
+                            .border_color(theme::accent_gold())
+                    })
+                    .on_drop(cx.listener(move |this, dragged: &DragLibraryItem, _, cx| {
+                        let k = dragged.key.clone();
+                        let f = fid_drop.clone();
+                        this.core.mutate_settings(|s| s.move_item_to_folder(&k, &f));
+                        this.show_toast(format!(
+                            "«{}» → папка «{}»",
+                            dragged.title, fname_drop
+                        ));
+                        cx.notify();
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                            this.close_all_popovers();
+                            this.folder_popover = Some(FolderPopover {
+                                folder_id: fid_click.clone(),
+                                x: f32::from(ev.position.x),
+                                y: f32::from(ev.position.y) + 12.0,
+                            });
+                            cx.notify();
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            this.close_all_popovers();
+                            this.folder_context_menu = Some(FolderContextMenu {
+                                folder_id: fid_rmb.clone(),
+                                x: f32::from(ev.position.x),
+                                y: f32::from(ev.position.y),
+                            });
+                            cx.notify();
+                        }),
+                    )
+                    .child(icon(Icon::Folder, self.s(16.0), theme::accent_gold()))
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::white())
+                            .child(fname),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme::text_secondary())
+                            .child(format!("{cnt}")),
+                    ),
+            );
+        }
+        folders_row.child(
+            div()
+                .id(SharedString::from(format!("{prefix}_add_fld")))
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .px_3()
+                .py_2()
+                .rounded(px(10.))
+                .bg(theme::bg_chip())
+                .hover(|s| s.bg(theme::bg_chip_hover()))
+                .cursor_pointer()
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme::text_secondary())
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.open_input_modal(
+                        InputModal::CreateFolder { initial_item: None },
+                        String::new(),
+                        window,
+                        cx,
+                    );
+                }))
+                .child(icon(Icon::FolderPlus, self.s(15.0), theme::text_secondary()))
+                .child("Новая папка"),
+        )
+    }
+
     // ─────────────────────────── Search View ───────────────────────────
 
     pub(super) fn render_search(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -59,8 +166,8 @@ impl YmApp {
         if self.search_loading {
             col = col.child(div().text_sm().text_color(theme::text_secondary()).child("Ищу..."));
         } else if let Some(ref sr) = self.search_result {
-            if let Some(ref ab) = sr.artists {
-                if !ab.results.is_empty() {
+            if let Some(ref ab) = sr.artists
+                && !ab.results.is_empty() {
                     let mut grid = div().flex().flex_wrap().gap_4();
                     for (i, a) in ab.results.iter().take(6).enumerate() {
                         let aid = a.id.clone();
@@ -104,9 +211,8 @@ impl YmApp {
                             .child(grid),
                     );
                 }
-            }
-            if let Some(ref tb) = sr.tracks {
-                if !tb.results.is_empty() {
+            if let Some(ref tb) = sr.tracks
+                && !tb.results.is_empty() {
                     let mut list = div().flex().flex_col().child(self.render_table_header());
                     for (i, tr) in tb.results.iter().take(25).enumerate() {
                         list = list.child(self.render_track_row(tr, i, TrackSource::Search, None, cx));
@@ -120,9 +226,8 @@ impl YmApp {
                             .child(list),
                     );
                 }
-            }
-            if let Some(ref albs) = sr.albums {
-                if !albs.results.is_empty() {
+            if let Some(ref albs) = sr.albums
+                && !albs.results.is_empty() {
                     let mut grid = div().flex().flex_wrap().gap_4();
                     for (i, alb) in albs.results.iter().take(8).enumerate() {
                         let aid = alb.id.clone();
@@ -171,9 +276,8 @@ impl YmApp {
                             .child(grid),
                     );
                 }
-            }
-            if let Some(ref pls) = sr.playlists {
-                if !pls.results.is_empty() {
+            if let Some(ref pls) = sr.playlists
+                && !pls.results.is_empty() {
                     let mut grid = div().flex().flex_wrap().gap_4();
                     for (i, pl) in pls.results.iter().take(8).enumerate() {
                         let owner = pl.owner_uid();
@@ -221,7 +325,6 @@ impl YmApp {
                             .child(grid),
                     );
                 }
-            }
         } else {
             col = col.child(
                 div()
@@ -340,7 +443,7 @@ impl YmApp {
                                             cx,
                                         );
                                     }))
-                                    .child(icon(Icon::Play, self.s(22.0), theme::text_dark())),
+                                    .child(icon(Icon::Play, self.s(22.0), theme::text_on_accent())),
                             )
                             .child(
                                 div()
@@ -393,10 +496,10 @@ impl YmApp {
                                     .px_3p5()
                                     .h(self.spx(34.))
                                     .rounded_full()
-                                    .bg(rgba(0xffcc001c))
+                                    .bg(theme::with_alpha(theme::accent_gold(), 0.12))
                                     .border_1()
-                                    .border_color(rgba(0xffcc0050))
-                                    .hover(|s| s.bg(rgba(0xffcc0030)))
+                                    .border_color(theme::with_alpha(theme::accent_gold(), 0.32))
+                                    .hover(|s| s.bg(theme::with_alpha(theme::accent_gold(), 0.20)))
                                     .cursor_pointer()
                                     .flex()
                                     .items_center()
@@ -498,110 +601,7 @@ impl YmApp {
                     .child(grid)
             }
             CollectionTab::Albums => {
-                // Folders row (clickable -> floating popover, droppable -> move album into folder!)
-                let mut folders_row = div().flex().flex_wrap().items_center().gap_2p5();
-                for (fi, folder) in self.ui.settings.folders.iter().enumerate() {
-                    let fid = folder.id.clone();
-                    let fid_click = fid.clone();
-                    let fid_rmb = fid.clone();
-                    let fid_drop = fid.clone();
-                    let fname = folder.name.clone();
-                    let fname_drop = fname.clone();
-                    let cnt = folder.items.len();
-                    folders_row = folders_row.child(
-                        div()
-                            .id(SharedString::from(format!("coll_alb_fld_{fi}")))
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .px_3p5()
-                            .py_2()
-                            .rounded(px(10.))
-                            .bg(rgba(0xffcc0016))
-                            .border_1()
-                            .border_color(rgba(0xffcc0038))
-                            .hover(|s| s.bg(rgba(0xffcc0028)))
-                            .cursor_pointer()
-                            .drag_over::<DragLibraryItem>(|s, _, _, _| {
-                                s.bg(rgba(0xffcc003a)).border_color(theme::accent_gold())
-                            })
-                            .on_drop(cx.listener(move |this, dragged: &DragLibraryItem, _, cx| {
-                                let k = dragged.key.clone();
-                                let f = fid_drop.clone();
-                                this.core.mutate_settings(|s| s.move_item_to_folder(&k, &f));
-                                this.show_toast(format!(
-                                    "«{}» → папка «{}»",
-                                    dragged.title, fname_drop
-                                ));
-                                cx.notify();
-                            }))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
-                                    this.close_all_popovers();
-                                    this.folder_popover = Some(FolderPopover {
-                                        folder_id: fid_click.clone(),
-                                        x: f32::from(ev.position.x),
-                                        y: f32::from(ev.position.y) + 12.0,
-                                    });
-                                    cx.notify();
-                                }),
-                            )
-                            .on_mouse_down(
-                                MouseButton::Right,
-                                cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
-                                    cx.stop_propagation();
-                                    this.close_all_popovers();
-                                    this.folder_context_menu = Some(FolderContextMenu {
-                                        folder_id: fid_rmb.clone(),
-                                        x: f32::from(ev.position.x),
-                                        y: f32::from(ev.position.y),
-                                    });
-                                    cx.notify();
-                                }),
-                            )
-                            .child(icon(Icon::Folder, self.s(16.0), theme::accent_gold()))
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme::white())
-                                    .child(fname),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme::text_secondary())
-                                    .child(format!("{cnt}")),
-                            ),
-                    );
-                }
-                folders_row = folders_row.child(
-                    div()
-                        .id("coll_alb_add_fld")
-                        .flex()
-                        .items_center()
-                        .gap_1p5()
-                        .px_3()
-                        .py_2()
-                        .rounded(px(10.))
-                        .bg(theme::bg_chip())
-                        .hover(|s| s.bg(theme::bg_chip_hover()))
-                        .cursor_pointer()
-                        .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme::text_secondary())
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.open_input_modal(
-                                InputModal::CreateFolder { initial_item: None },
-                                String::new(),
-                                window,
-                                cx,
-                            );
-                        }))
-                        .child(icon(Icon::FolderPlus, self.s(15.0), theme::text_secondary()))
-                        .child("Новая папка"),
-                );
+                let folders_row = self.render_collection_folders_row("coll_alb", cx);
 
                 let mut indices: Vec<usize> = (0..self.ui.liked_albums.len()).collect();
                 indices.sort_by_key(|&i| {
@@ -727,109 +727,7 @@ impl YmApp {
                     .child(grid)
             }
             CollectionTab::Playlists => {
-                let mut folders_row = div().flex().flex_wrap().items_center().gap_2p5();
-                for (fi, folder) in self.ui.settings.folders.iter().enumerate() {
-                    let fid = folder.id.clone();
-                    let fid_click = fid.clone();
-                    let fid_rmb = fid.clone();
-                    let fid_drop = fid.clone();
-                    let fname = folder.name.clone();
-                    let fname_drop = fname.clone();
-                    let cnt = folder.items.len();
-                    folders_row = folders_row.child(
-                        div()
-                            .id(SharedString::from(format!("coll_pl_fld_{fi}")))
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .px_3p5()
-                            .py_2()
-                            .rounded(px(10.))
-                            .bg(rgba(0xffcc0016))
-                            .border_1()
-                            .border_color(rgba(0xffcc0038))
-                            .hover(|s| s.bg(rgba(0xffcc0028)))
-                            .cursor_pointer()
-                            .drag_over::<DragLibraryItem>(|s, _, _, _| {
-                                s.bg(rgba(0xffcc003a)).border_color(theme::accent_gold())
-                            })
-                            .on_drop(cx.listener(move |this, dragged: &DragLibraryItem, _, cx| {
-                                let k = dragged.key.clone();
-                                let f = fid_drop.clone();
-                                this.core.mutate_settings(|s| s.move_item_to_folder(&k, &f));
-                                this.show_toast(format!(
-                                    "«{}» → папка «{}»",
-                                    dragged.title, fname_drop
-                                ));
-                                cx.notify();
-                            }))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
-                                    this.close_all_popovers();
-                                    this.folder_popover = Some(FolderPopover {
-                                        folder_id: fid_click.clone(),
-                                        x: f32::from(ev.position.x),
-                                        y: f32::from(ev.position.y) + 12.0,
-                                    });
-                                    cx.notify();
-                                }),
-                            )
-                            .on_mouse_down(
-                                MouseButton::Right,
-                                cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
-                                    cx.stop_propagation();
-                                    this.close_all_popovers();
-                                    this.folder_context_menu = Some(FolderContextMenu {
-                                        folder_id: fid_rmb.clone(),
-                                        x: f32::from(ev.position.x),
-                                        y: f32::from(ev.position.y),
-                                    });
-                                    cx.notify();
-                                }),
-                            )
-                            .child(icon(Icon::Folder, self.s(16.0), theme::accent_gold()))
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme::white())
-                                    .child(fname),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme::text_secondary())
-                                    .child(format!("{cnt}")),
-                            ),
-                    );
-                }
-                folders_row = folders_row.child(
-                    div()
-                        .id("coll_pl_add_fld")
-                        .flex()
-                        .items_center()
-                        .gap_1p5()
-                        .px_3()
-                        .py_2()
-                        .rounded(px(10.))
-                        .bg(theme::bg_chip())
-                        .hover(|s| s.bg(theme::bg_chip_hover()))
-                        .cursor_pointer()
-                        .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme::text_secondary())
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.open_input_modal(
-                                InputModal::CreateFolder { initial_item: None },
-                                String::new(),
-                                window,
-                                cx,
-                            );
-                        }))
-                        .child(icon(Icon::FolderPlus, self.s(15.0), theme::text_secondary()))
-                        .child("Новая папка"),
-                );
+                let folders_row = self.render_collection_folders_row("coll_pl", cx);
 
                 let mut indices: Vec<usize> = (0..self.ui.playlists.len()).collect();
                 indices.sort_by_key(|&i| {
