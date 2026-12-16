@@ -50,16 +50,75 @@ static NSString *fmt_mmss(double secs) {
 - (NSView *)hitTest:(NSPoint)point { (void)point; return nil; }
 @end
 
-@interface YmPassthroughTextField : NSTextField
+@interface YmMenuBarTextView : NSView
+@property (nonatomic, copy) NSString *trackTitle;
+@property (nonatomic, copy) NSString *trackArtist;
 @end
-@implementation YmPassthroughTextField
+
+@implementation YmMenuBarTextView
+- (BOOL)isFlipped { return YES; }
 - (NSView *)hitTest:(NSPoint)point { (void)point; return nil; }
+
+- (CGFloat)preferredWidth {
+    NSFont *titleFont = [NSFont systemFontOfSize:9.5 weight:NSFontWeightSemibold];
+    NSFont *artistFont = [NSFont systemFontOfSize:8.5 weight:NSFontWeightRegular];
+    CGFloat tw = self.trackTitle.length > 0
+        ? ceil([self.trackTitle sizeWithAttributes:@{ NSFontAttributeName: titleFont }].width)
+        : 0.0;
+    CGFloat aw = self.trackArtist.length > 0
+        ? ceil([self.trackArtist sizeWithAttributes:@{ NSFontAttributeName: artistFont }].width)
+        : 0.0;
+    CGFloat w = fmax(tw, aw) + 4.0;
+    return fmin(fmax(w, 44.0), 150.0);
+}
+
+- (void)drawRect:(NSRect)dirtyRect {
+    (void)dirtyRect;
+    if (self.trackTitle.length == 0) return;
+
+    NSMutableParagraphStyle *ps = [[NSMutableParagraphStyle alloc] init];
+    ps.lineBreakMode = NSLineBreakByTruncatingTail;
+    ps.alignment = NSTextAlignmentLeft;
+
+    CGFloat w = self.bounds.size.width;
+    CGFloat h = self.bounds.size.height;
+
+    if (self.trackArtist.length > 0) {
+        NSDictionary *titleAttrs = @{
+            NSFontAttributeName: [NSFont systemFontOfSize:9.5 weight:NSFontWeightSemibold],
+            NSForegroundColorAttributeName: [NSColor labelColor],
+            NSParagraphStyleAttributeName: ps,
+        };
+        NSDictionary *artistAttrs = @{
+            NSFontAttributeName: [NSFont systemFontOfSize:8.5 weight:NSFontWeightRegular],
+            NSForegroundColorAttributeName: [NSColor secondaryLabelColor],
+            NSParagraphStyleAttributeName: ps,
+        };
+        CGFloat topY = fmax(0.0, floor((h - 21.0) / 2.0));
+        [self.trackTitle drawWithRect:NSMakeRect(0, topY, w, 12.0)
+                              options:NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingTruncatesLastVisibleLine
+                           attributes:titleAttrs];
+        [self.trackArtist drawWithRect:NSMakeRect(0, topY + 10.5, w, 11.0)
+                               options:NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingTruncatesLastVisibleLine
+                            attributes:artistAttrs];
+    } else {
+        NSDictionary *titleAttrs = @{
+            NSFontAttributeName: [NSFont systemFontOfSize:11.5 weight:NSFontWeightMedium],
+            NSForegroundColorAttributeName: [NSColor labelColor],
+            NSParagraphStyleAttributeName: ps,
+        };
+        CGFloat y = fmax(0.0, floor((h - 15.0) / 2.0));
+        [self.trackTitle drawWithRect:NSMakeRect(0, y, w, 15.0)
+                              options:NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingTruncatesLastVisibleLine
+                           attributes:titleAttrs];
+    }
+}
 @end
 
 @interface YmMenuBarController : NSObject <NSPopoverDelegate>
 @property (nonatomic, strong) NSStatusItem *statusItem;
 @property (nonatomic, strong) YmPassthroughImageView *barCoverView;
-@property (nonatomic, strong) YmPassthroughTextField *barTitleLabel;
+@property (nonatomic, strong) YmMenuBarTextView *barTextView;
 @property (nonatomic, strong) NSButton *barPrevBtn;
 @property (nonatomic, strong) NSButton *barPlayBtn;
 @property (nonatomic, strong) NSButton *barNextBtn;
@@ -128,19 +187,10 @@ static NSString *fmt_mmss(double secs) {
     self.barCoverView.image = sf_symbol(@"music.note", 13.0, NSFontWeightMedium);
     [btn addSubview:self.barCoverView];
 
-    // Menu bar inline track label ("Track — Artist")
-    self.barTitleLabel = [[YmPassthroughTextField alloc] initWithFrame:NSMakeRect(28, 3, 120, 16)];
-    self.barTitleLabel.editable = NO;
-    self.barTitleLabel.selectable = NO;
-    self.barTitleLabel.bordered = NO;
-    self.barTitleLabel.drawsBackground = NO;
-    self.barTitleLabel.font = [NSFont systemFontOfSize:12.0 weight:NSFontWeightMedium];
-    self.barTitleLabel.textColor = [NSColor labelColor];
-    self.barTitleLabel.lineBreakMode = NSLineBreakByTruncatingTail;
-    self.barTitleLabel.usesSingleLineMode = YES;
-    self.barTitleLabel.cell.truncatesLastVisibleLine = YES;
-    self.barTitleLabel.stringValue = @"";
-    [btn addSubview:self.barTitleLabel];
+    // Menu bar inline 2-line stacked Title + Artist view (CoreText drawn, zero bezel clipping)
+    self.barTextView = [[YmMenuBarTextView alloc] initWithFrame:NSMakeRect(30, 0, 110, 22)];
+    self.barTextView.wantsLayer = YES;
+    [btn addSubview:self.barTextView];
 
     // Menu bar inline transport controls (Prev / PlayPause / Next)
     self.barPrevBtn = [self makeSymbolButton:@"backward.fill" ptSize:10.5 weight:NSFontWeightSemibold frame:NSMakeRect(0, 1, 20, 20) action:@selector(onPrev:)];
@@ -153,11 +203,11 @@ static NSString *fmt_mmss(double secs) {
     [btn addSubview:self.barPlayBtn];
     [btn addSubview:self.barNextBtn];
 
-    [self layoutStatusBarWithText:@"" hasTrack:NO];
+    [self layoutStatusBarWithTitle:@"" artist:@"" hasTrack:NO];
     [self buildPopover];
 }
 
-- (void)layoutStatusBarWithText:(NSString *)text hasTrack:(BOOL)hasTrack {
+- (void)layoutStatusBarWithTitle:(NSString *)title artist:(NSString *)artist hasTrack:(BOOL)hasTrack {
     NSStatusBarButton *btn = self.statusItem.button;
     if (!btn) return;
     CGFloat h = btn.bounds.size.height > 10 ? btn.bounds.size.height : 22.0;
@@ -166,38 +216,41 @@ static NSString *fmt_mmss(double secs) {
         self.barCoverView.frame = NSMakeRect(6, floor((h - 16.0) / 2.0), 16, 16);
         self.barCoverView.layer.cornerRadius = 0.0;
         self.barCoverView.image = sf_symbol(@"music.note", 13.0, NSFontWeightMedium);
-        self.barTitleLabel.hidden = YES;
+        self.barTextView.hidden = YES;
         self.barPrevBtn.hidden = YES;
         self.barPlayBtn.hidden = YES;
         self.barNextBtn.hidden = YES;
         self.statusItem.length = 28.0;
+        [btn setNeedsDisplay:YES];
         return;
     }
 
-    self.barTitleLabel.hidden = NO;
+    self.barTextView.hidden = NO;
     self.barPrevBtn.hidden = NO;
     self.barPlayBtn.hidden = NO;
     self.barNextBtn.hidden = NO;
-    self.barTitleLabel.stringValue = text;
+    self.barTextView.trackTitle = title;
+    self.barTextView.trackArtist = artist;
 
-    NSDictionary *attrs = @{ NSFontAttributeName: self.barTitleLabel.font };
-    CGFloat measured = ceil([text sizeWithAttributes:attrs].width) + 4.0;
-    CGFloat labelW = fmin(fmax(measured, 40.0), 185.0);
+    CGFloat labelW = [self.barTextView preferredWidth];
 
     CGFloat x = 6.0;
     self.barCoverView.frame = NSMakeRect(x, floor((h - 18.0) / 2.0), 18.0, 18.0);
     self.barCoverView.layer.cornerRadius = 4.0;
     x += 18.0 + 6.0;
 
-    self.barTitleLabel.frame = NSMakeRect(x, floor((h - 16.0) / 2.0), labelW, 16.0);
-    x += labelW + 6.0;
+    self.barTextView.frame = NSMakeRect(x, 0.0, labelW, h);
+    x += labelW + 5.0;
 
     CGFloat btnY = floor((h - 20.0) / 2.0);
-    self.barPrevBtn.frame = NSMakeRect(x, btnY, 19.0, 20.0); x += 19.0;
-    self.barPlayBtn.frame = NSMakeRect(x, btnY, 21.0, 20.0); x += 21.0;
-    self.barNextBtn.frame = NSMakeRect(x, btnY, 19.0, 20.0); x += 19.0 + 5.0;
+    self.barPrevBtn.frame = NSMakeRect(x, btnY, 18.0, 20.0); x += 18.0;
+    self.barPlayBtn.frame = NSMakeRect(x, btnY, 20.0, 20.0); x += 20.0;
+    self.barNextBtn.frame = NSMakeRect(x, btnY, 18.0, 20.0); x += 18.0 + 5.0;
 
     self.statusItem.length = x;
+    [self.barTextView setNeedsDisplay:YES];
+    [btn setNeedsLayout:YES];
+    [btn setNeedsDisplay:YES];
 }
 
 - (void)buildPopover {
@@ -225,42 +278,30 @@ static NSString *fmt_mmss(double secs) {
     [root addSubview:self.popCoverView];
 
     // Title
-    self.popTitleLabel = [[NSTextField alloc] initWithFrame:NSMakeRect(92, 18, 178, 20)];
-    self.popTitleLabel.editable = NO;
-    self.popTitleLabel.selectable = NO;
-    self.popTitleLabel.bordered = NO;
-    self.popTitleLabel.drawsBackground = NO;
+    self.popTitleLabel = [NSTextField labelWithString:@"Ничего не играет"];
+    self.popTitleLabel.frame = NSMakeRect(92, 18, 178, 20);
     self.popTitleLabel.font = [NSFont systemFontOfSize:14.0 weight:NSFontWeightSemibold];
     self.popTitleLabel.textColor = [NSColor labelColor];
     self.popTitleLabel.lineBreakMode = NSLineBreakByTruncatingTail;
     self.popTitleLabel.usesSingleLineMode = YES;
-    self.popTitleLabel.stringValue = @"Ничего не играет";
     [root addSubview:self.popTitleLabel];
 
     // Artist
-    self.popArtistLabel = [[NSTextField alloc] initWithFrame:NSMakeRect(92, 40, 178, 17)];
-    self.popArtistLabel.editable = NO;
-    self.popArtistLabel.selectable = NO;
-    self.popArtistLabel.bordered = NO;
-    self.popArtistLabel.drawsBackground = NO;
+    self.popArtistLabel = [NSTextField labelWithString:@"Noctune"];
+    self.popArtistLabel.frame = NSMakeRect(92, 40, 178, 17);
     self.popArtistLabel.font = [NSFont systemFontOfSize:12.0 weight:NSFontWeightRegular];
     self.popArtistLabel.textColor = [NSColor secondaryLabelColor];
     self.popArtistLabel.lineBreakMode = NSLineBreakByTruncatingTail;
     self.popArtistLabel.usesSingleLineMode = YES;
-    self.popArtistLabel.stringValue = @"Noctune";
     [root addSubview:self.popArtistLabel];
 
     // Album
-    self.popAlbumLabel = [[NSTextField alloc] initWithFrame:NSMakeRect(92, 59, 178, 15)];
-    self.popAlbumLabel.editable = NO;
-    self.popAlbumLabel.selectable = NO;
-    self.popAlbumLabel.bordered = NO;
-    self.popAlbumLabel.drawsBackground = NO;
+    self.popAlbumLabel = [NSTextField labelWithString:@""];
+    self.popAlbumLabel.frame = NSMakeRect(92, 59, 178, 15);
     self.popAlbumLabel.font = [NSFont systemFontOfSize:11.0 weight:NSFontWeightRegular];
     self.popAlbumLabel.textColor = [NSColor tertiaryLabelColor];
     self.popAlbumLabel.lineBreakMode = NSLineBreakByTruncatingTail;
     self.popAlbumLabel.usesSingleLineMode = YES;
-    self.popAlbumLabel.stringValue = @"";
     [root addSubview:self.popAlbumLabel];
 
     // Like button
@@ -276,23 +317,17 @@ static NSString *fmt_mmss(double secs) {
     self.popSeekSlider.controlSize = NSControlSizeSmall;
     [root addSubview:self.popSeekSlider];
 
-    self.popElapsedLabel = [[NSTextField alloc] initWithFrame:NSMakeRect(16, 113, 64, 14)];
-    self.popElapsedLabel.editable = NO;
-    self.popElapsedLabel.bordered = NO;
-    self.popElapsedLabel.drawsBackground = NO;
+    self.popElapsedLabel = [NSTextField labelWithString:@"0:00"];
+    self.popElapsedLabel.frame = NSMakeRect(16, 113, 64, 14);
     self.popElapsedLabel.font = [NSFont monospacedDigitSystemFontOfSize:10.0 weight:NSFontWeightRegular];
     self.popElapsedLabel.textColor = [NSColor secondaryLabelColor];
-    self.popElapsedLabel.stringValue = @"0:00";
     [root addSubview:self.popElapsedLabel];
 
-    self.popDurationLabel = [[NSTextField alloc] initWithFrame:NSMakeRect(W - 80, 113, 64, 14)];
-    self.popDurationLabel.editable = NO;
-    self.popDurationLabel.bordered = NO;
-    self.popDurationLabel.drawsBackground = NO;
+    self.popDurationLabel = [NSTextField labelWithString:@"0:00"];
+    self.popDurationLabel.frame = NSMakeRect(W - 80, 113, 64, 14);
     self.popDurationLabel.alignment = NSTextAlignmentRight;
     self.popDurationLabel.font = [NSFont monospacedDigitSystemFontOfSize:10.0 weight:NSFontWeightRegular];
     self.popDurationLabel.textColor = [NSColor secondaryLabelColor];
-    self.popDurationLabel.stringValue = @"0:00";
     [root addSubview:self.popDurationLabel];
 
     // Transport controls
@@ -520,15 +555,11 @@ static NSString *fmt_mmss(double secs) {
     BOOL hasTrack = (status != 0 && title.length > 0);
     BOOL isPlaying = (status == 1);
 
-    // Update menu bar strip
-    NSString *barText = title;
-    if (artist.length > 0 && title.length > 0) {
-        barText = [NSString stringWithFormat:@"%@ — %@", title, artist];
-    }
+    // Update menu bar strip (2-line stacked Title + Artist)
     self.barPlayBtn.image = sf_symbol(isPlaying ? @"pause.fill" : @"play.fill", 11.5, NSFontWeightSemibold);
     self.barNextBtn.enabled = canNext;
     self.barPrevBtn.enabled = canPrev;
-    [self layoutStatusBarWithText:barText hasTrack:hasTrack];
+    [self layoutStatusBarWithTitle:title artist:artist hasTrack:hasTrack];
     if (hasTrack) {
         self.barCoverView.image = self.cachedImage ?: sf_symbol(@"music.note", 13.0, NSFontWeightMedium);
     }
