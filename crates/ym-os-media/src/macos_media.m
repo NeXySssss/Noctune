@@ -117,7 +117,7 @@ static NSString *fmt_mmss(double secs) {
     btn.image = nil;
     btn.target = self;
     btn.action = @selector(togglePopover:);
-    btn.toolTip = @"Яндекс Музыка";
+    btn.toolTip = @"Noctune";
 
     // Menu bar inline cover (18x18 rounded)
     self.barCoverView = [[YmPassthroughImageView alloc] initWithFrame:NSMakeRect(6, 2, 18, 18)];
@@ -247,7 +247,7 @@ static NSString *fmt_mmss(double secs) {
     self.popArtistLabel.textColor = [NSColor secondaryLabelColor];
     self.popArtistLabel.lineBreakMode = NSLineBreakByTruncatingTail;
     self.popArtistLabel.usesSingleLineMode = YES;
-    self.popArtistLabel.stringValue = @"Яндекс Музыка";
+    self.popArtistLabel.stringValue = @"Noctune";
     [root addSubview:self.popArtistLabel];
 
     // Album
@@ -535,7 +535,7 @@ static NSString *fmt_mmss(double secs) {
 
     // Update popover UI
     self.popTitleLabel.stringValue = hasTrack ? title : @"Ничего не играет";
-    self.popArtistLabel.stringValue = (hasTrack && artist.length > 0) ? artist : @"Яндекс Музыка";
+    self.popArtistLabel.stringValue = (hasTrack && artist.length > 0) ? artist : @"Noctune";
     self.popAlbumLabel.stringValue = hasTrack ? album : @"";
     self.popCoverView.image = self.cachedImage ?: sf_symbol(@"music.note", 26.0, NSFontWeightMedium);
     self.popPlayBtn.image = sf_symbol(isPlaying ? @"pause.circle.fill" : @"play.circle.fill", 34.0, NSFontWeightRegular);

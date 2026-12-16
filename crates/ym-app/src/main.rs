@@ -107,10 +107,10 @@ fn main() -> anyhow::Result<()> {
             KeyBinding::new("cmd-q", Quit, None),
             KeyBinding::new("cmd-h", Hide, None),
         ]);
-        cx.set_menus(vec![Menu::new("Яндекс Музыка").items(vec![
-            MenuItem::action("Скрыть Яндекс Музыку", Hide),
+        cx.set_menus(vec![Menu::new("Noctune").items(vec![
+            MenuItem::action("Скрыть Noctune", Hide),
             MenuItem::separator(),
-            MenuItem::action("Выйти из Яндекс Музыки", Quit),
+            MenuItem::action("Выйти из Noctune", Quit),
         ])]);
 
         let core_close = core.clone();
@@ -135,9 +135,9 @@ fn main() -> anyhow::Result<()> {
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 window_min_size: Some(size(px(960.), px(640.))),
-                app_id: Some("ym-native".to_string()),
+                app_id: Some("noctune".to_string()),
                 titlebar: Some(TitlebarOptions {
-                    title: Some("Яндекс Музыка".into()),
+                    title: Some("Noctune".into()),
                     appears_transparent: cfg!(windows),
                     ..Default::default()
                 }),

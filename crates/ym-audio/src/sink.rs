@@ -109,7 +109,7 @@ pub fn start_audio_sink(
     {
         match start_pipewire_sink(cons, shared.clone()) {
             Ok(handle) => {
-                tracing::info!("Started native PipeWire audio sink (application.name = Yandex Music, 1024/48000)");
+                tracing::info!("Started native PipeWire audio sink (application.name = Noctune, 1024/48000)");
                 return Ok(handle);
             }
             Err((err, returned_cons)) => {
@@ -178,14 +178,14 @@ fn start_pipewire_sink(
                 *pw::keys::MEDIA_TYPE => "Audio",
                 *pw::keys::MEDIA_CATEGORY => "Playback",
                 *pw::keys::MEDIA_ROLE => "Music",
-                *pw::keys::APP_NAME => "Yandex Music",
-                *pw::keys::APP_ICON_NAME => "yandexmusic",
-                *pw::keys::NODE_NAME => "yandex-music",
-                *pw::keys::NODE_DESCRIPTION => "Yandex Music",
+                *pw::keys::APP_NAME => "Noctune",
+                *pw::keys::APP_ICON_NAME => "noctune",
+                *pw::keys::NODE_NAME => "noctune",
+                *pw::keys::NODE_DESCRIPTION => "Noctune",
                 *pw::keys::NODE_LATENCY => "1024/48000",
             };
 
-            let stream = match pw::stream::StreamBox::new(&core, "Yandex Music", props) {
+            let stream = match pw::stream::StreamBox::new(&core, "Noctune", props) {
                 Ok(s) => s,
                 Err(e) => {
                     let _ = ready_tx.send(Err(anyhow::anyhow!("Stream::new: {e}")));

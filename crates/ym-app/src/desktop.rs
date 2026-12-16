@@ -10,7 +10,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_SHOW, ShowWindowAs
 use ym_core::PlayerCore;
 
 const BUTTON_WIDTH: f32 = 46.0;
-const TOOLTIP: &str = "Яндекс Музыка";
+const TOOLTIP: &str = "Noctune";
 pub(crate) const CONTROLS_WIDTH: f32 = 3.0 * BUTTON_WIDTH;
 
 pub(crate) fn titlebar(maximized: bool, height: f32) -> impl IntoElement {

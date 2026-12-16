@@ -5,18 +5,19 @@ fn main() -> io::Result<()> {
         return Ok(());
     }
 
-    // Windows accepts PNG frames in an ICO. Reuse the project's original artwork.
+    // Windows accepts PNG frames in an ICO. Reuse the Noctune icon artwork.
     let out = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo provides OUT_DIR"));
-    let sizes = ["mdpi", "hdpi", "xhdpi", "xxhdpi", "xxxhdpi"];
+    let sizes = [48u32, 64, 128, 256];
     let mut ico = vec![0, 0, 1, 0, sizes.len() as u8, 0];
     let mut frames = Vec::new();
-    for density in sizes {
-        let path = format!("../ym-mobile/resources/android/res/mipmap-{density}/ic_launcher.png");
+    for sz in sizes {
+        let path = format!("../../assets/icons/icon_{sz}.png");
         println!("cargo:rerun-if-changed={path}");
         let png = fs::read(path)?;
         let offset = 6 + 16 * sizes.len() + frames.len();
-        // PNG IHDR stores width and height in big-endian order.
-        ico.extend([png[19], png[23], 0, 0, 1, 0, 32, 0]);
+        // PNG IHDR stores width and height in big-endian order; 256 is encoded as 0 in ICO dir entry.
+        let dim = if sz >= 256 { 0u8 } else { sz as u8 };
+        ico.extend([dim, dim, 0, 0, 1, 0, 32, 0]);
         ico.extend((png.len() as u32).to_le_bytes());
         ico.extend((offset as u32).to_le_bytes());
         frames.extend(png);

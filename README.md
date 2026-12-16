@@ -1,6 +1,6 @@
-# YM-Rust (`ym-native`)
+# Noctune
 
-Нативный клиент Яндекс Музыки на чистом Rust (**GPUI 0.3**, без Electron, Chromium, WebView и Flutter).
+Нативный десктопный аудиоплеер на чистом Rust (**GPUI 0.3**, без Electron, Chromium, WebView и Flutter) с поддержкой Lossless FLAC, 32-полосного эквалайзера, AI DJ и караоке.
 
 > [!CAUTION]
 > ## Дисклеймер / Отказ от ответственности
@@ -39,11 +39,11 @@
 
 ### macOS (Apple Silicon M1–M4)
 
-1. Скачайте **`ym-native-macos-arm64.dmg`** (или `.zip`) со страницы [Releases](https://github.com/NeXySssss/ym-rust/releases/latest).
-2. Перетащите `YM-Rust.app` в папку `Applications` (Программы).
+1. Скачайте **`noctune-macos-arm64.dmg`** (или `.zip`) со страницы [Releases](https://github.com/NeXySssss/ym-rust/releases/latest).
+2. Перетащите `Noctune.app` в папку `Applications` (Программы).
 3. Так как сборка не подписана платным сертификатом Apple Developer, при первом запуске macOS может заблокировать приложение — снимите карантин командой в терминале:
    ```bash
-   xattr -cr /Applications/YM-Rust.app
+   xattr -cr /Applications/Noctune.app
    ```
 
 ### Linux (сборка из исходников)

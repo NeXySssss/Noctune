@@ -337,16 +337,19 @@ fn apply_archive_and_relaunch(archive_path: &Path, tmp_dir: &Path) -> Result<()>
         anyhow::bail!("Ошибка распаковки архива обновления");
     }
 
-    let new_app = extract_dir.join("YM-Rust.app");
-    if !new_app.is_dir() {
-        anyhow::bail!("В архиве обновления не найден YM-Rust.app");
-    }
+    let new_app = if extract_dir.join("Noctune.app").is_dir() {
+        extract_dir.join("Noctune.app")
+    } else if extract_dir.join("YM-Rust.app").is_dir() {
+        extract_dir.join("YM-Rust.app")
+    } else {
+        anyhow::bail!("В архиве обновления не найден Noctune.app");
+    };
 
     if let Some(cur_app) = find_macos_app_bundle(&exe) {
         let old_app = cur_app.with_extension("app.old");
         let _ = std::fs::remove_dir_all(&old_app);
         std::fs::rename(&cur_app, &old_app)
-            .context("Нет прав на замену YM-Rust.app (переместите в /Applications)")?;
+            .context("Нет прав на замену Noctune.app (переместите в /Applications)")?;
         if let Err(e) = std::fs::rename(&new_app, &cur_app) {
             let _ = std::fs::rename(&old_app, &cur_app);
             return Err(e.into());

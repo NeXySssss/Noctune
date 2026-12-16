@@ -589,7 +589,7 @@ impl YmApp {
                 div()
                     .text_sm()
                     .text_color(theme::text_muted())
-                    .child("Загружаю рекомендации Яндекс Музыки..."),
+                    .child("Загружаю рекомендации..."),
             );
         }
 

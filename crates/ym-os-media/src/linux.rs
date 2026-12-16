@@ -60,17 +60,17 @@ impl MediaPlayer2Root {
 
     #[zbus(property)]
     async fn identity(&self) -> &'static str {
-        "Yandex Music"
+        "Noctune"
     }
 
     #[zbus(property)]
     async fn desktop_entry(&self) -> &'static str {
-        "ym-native"
+        "noctune"
     }
 
     #[zbus(property)]
     async fn supported_uri_schemes(&self) -> Vec<&'static str> {
-        vec!["https", "yandexmusic"]
+        vec!["https", "noctune"]
     }
 
     #[zbus(property)]
@@ -277,13 +277,13 @@ struct YmTray {
 
 impl ksni::Tray for YmTray {
     fn id(&self) -> String {
-        "ym-native".into()
+        "noctune".into()
     }
 
     fn title(&self) -> String {
         let st = self.shared.state.read();
         if st.title.is_empty() {
-            "Yandex Music".into()
+            "Noctune".into()
         } else if st.artists.is_empty() {
             st.title.clone()
         } else {
@@ -292,7 +292,7 @@ impl ksni::Tray for YmTray {
     }
 
     fn icon_name(&self) -> String {
-        "yandexmusic".into()
+        "noctune".into()
     }
 
     fn activate(&mut self, _x: i32, _y: i32) {
@@ -304,7 +304,7 @@ impl ksni::Tray for YmTray {
         let st = self.shared.state.read();
         let is_playing = matches!(st.status, crate::PlaybackStatus::Playing);
         let now_label = if st.title.is_empty() {
-            "Yandex Music Native".to_string()
+            "Noctune".to_string()
         } else {
             format!("♪ {} — {}", st.title, st.artists.join(", "))
         };
@@ -369,7 +369,7 @@ pub struct OsMediaController {
 }
 
 impl OsMediaController {
-    /// Start MPRIS (`org.mpris.MediaPlayer2.<bus_suffix>`, default `"yandexmusic"`) and system tray.
+    /// Start MPRIS (`org.mpris.MediaPlayer2.<bus_suffix>`, default `"noctune"`) and system tray.
     pub async fn start(bus_suffix: Option<&str>, enable_tray: bool) -> Result<(Self, MediaEventReceiver)> {
         let (tx, rx) = mpsc::unbounded_channel();
         let shared = Arc::new(SharedMedia {
@@ -378,7 +378,7 @@ impl OsMediaController {
             fullscreen: RwLock::new(false),
         });
 
-        let suffix = bus_suffix.unwrap_or("yandexmusic");
+        let suffix = bus_suffix.unwrap_or("noctune");
         let primary_bus_name = format!("org.mpris.MediaPlayer2.{suffix}");
         let mut bus_name = primary_bus_name.clone();
 

@@ -893,7 +893,7 @@ impl YmApp {
                             .text_2xl()
                             .font_weight(FontWeight::BOLD)
                             .text_color(theme::white())
-                            .child("Яндекс Музыка"),
+                            .child("Noctune"),
                     )
                     .child(
                         div()

@@ -121,7 +121,7 @@ impl YnisonClient {
                     "info": {
                         "device_id": self.device_id,
                         "type": "WEB",
-                        "title": "Yandex Music Native (Linux)",
+                        "title": "Noctune",
                         "app_name": "YandexMusicDesktop"
                     },
                     "volume_info": { "volume": 0.5 },
