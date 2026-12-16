@@ -379,7 +379,8 @@ impl OsMediaController {
         });
 
         let suffix = bus_suffix.unwrap_or("yandexmusic");
-        let bus_name = format!("org.mpris.MediaPlayer2.{suffix}");
+        let primary_bus_name = format!("org.mpris.MediaPlayer2.{suffix}");
+        let mut bus_name = primary_bus_name.clone();
 
         let root = MediaPlayer2Root {
             shared: shared.clone(),
@@ -393,19 +394,67 @@ impl OsMediaController {
                 .serve_at("/org/mpris/MediaPlayer2", root)
                 .and_then(|b| b.serve_at("/org/mpris/MediaPlayer2", player))
             {
-                Ok(b) => match b.name(bus_name.as_str()) {
-                    Ok(b) => match b.build().await {
-                        Ok(c) => {
-                            tracing::info!("Registered MPRIS bus: {bus_name}");
+                Ok(b) => match b.build().await {
+                    Ok(c) => {
+                        // Claim without AllowReplacement / ReplaceExisting so another stray process
+                        // can never evict the running desktop player from org.mpris.MediaPlayer2.yandexmusic.
+                        let flags = zbus::fdo::RequestNameFlags::DoNotQueue.into();
+                        let claimed = match c
+                            .request_name_with_flags(primary_bus_name.as_str(), flags)
+                            .await
+                        {
+                            Ok(
+                                zbus::fdo::RequestNameReply::PrimaryOwner
+                                | zbus::fdo::RequestNameReply::AlreadyOwner,
+                            ) => {
+                                tracing::info!("Registered MPRIS bus: {primary_bus_name}");
+                                true
+                            }
+                            Ok(reply) => {
+                                tracing::warn!(
+                                    "MPRIS bus {primary_bus_name} already owned ({reply:?}), falling back to instance name"
+                                );
+                                false
+                            }
+                            Err(e) => {
+                                tracing::warn!(
+                                    "Could not claim MPRIS bus {primary_bus_name}: {e}, falling back to instance name"
+                                );
+                                false
+                            }
+                        };
+
+                        if claimed {
                             Some(c)
+                        } else {
+                            let fallback =
+                                format!("{primary_bus_name}.instance{}", std::process::id());
+                            match c.request_name_with_flags(fallback.as_str(), flags).await {
+                                Ok(
+                                    zbus::fdo::RequestNameReply::PrimaryOwner
+                                    | zbus::fdo::RequestNameReply::AlreadyOwner,
+                                ) => {
+                                    tracing::info!("Registered fallback MPRIS bus: {fallback}");
+                                    bus_name = fallback;
+                                    Some(c)
+                                }
+                                Ok(reply) => {
+                                    tracing::warn!(
+                                        "Could not claim fallback MPRIS bus {fallback}: {reply:?}"
+                                    );
+                                    None
+                                }
+                                Err(e) => {
+                                    tracing::warn!(
+                                        "Could not claim fallback MPRIS bus {fallback}: {e}"
+                                    );
+                                    None
+                                }
+                            }
                         }
-                        Err(e) => {
-                            tracing::warn!("Could not claim MPRIS bus {bus_name}: {e}");
-                            None
-                        }
-                    },
+                    }
                     Err(e) => {
-                        tracing::warn!("Invalid MPRIS bus name {bus_name}: {e}");
+                        tracing::warn!("Could not connect to Session D-Bus for MPRIS: {e}");
                         None
                     }
                 },

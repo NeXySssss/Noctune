@@ -102,7 +102,7 @@ pub fn ensure_core_started(storage_root: Option<PathBuf>) {
 
     let rt = tokio_rt();
     rt.spawn(async move {
-        match PlayerCore::start(None, false).await {
+        match PlayerCore::start(Some("ym_mobile"), false).await {
             Ok((core, mut rx)) => {
                 *core_slot().write() = Some(core.clone());
                 SignalToUI::set_ui_signal();
