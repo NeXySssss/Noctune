@@ -87,6 +87,7 @@ impl PlayerCore {
         audio.send(AudioCommand::SetDjConfig(dj_cfg));
 
         let (os_media, mut media_rx) = OsMediaController::start(bus_suffix, enable_tray).await?;
+        os_media.set_menubar_widget_enabled(settings.macos_menubar_widget);
         let os_media = Arc::new(os_media);
         let discord = DiscordRpcClient::start(settings.discord_rpc_enabled);
         let (notify_tx, notify_rx) = mpsc::unbounded_channel();

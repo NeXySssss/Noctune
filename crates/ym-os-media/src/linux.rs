@@ -496,6 +496,8 @@ impl OsMediaController {
         &self.bus_name
     }
 
+    pub fn set_menubar_widget_enabled(&self, _enabled: bool) {}
+
     /// Push updated playback state & emit D-Bus `PropertiesChanged` signals only for fields that changed.
     pub async fn update(&self, next: MediaStateSnapshot) {
         let prev = {

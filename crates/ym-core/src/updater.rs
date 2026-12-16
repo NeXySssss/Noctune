@@ -5,7 +5,7 @@ use serde::Deserialize;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-pub const GITHUB_REPO: &str = "NeXySssss/ym-rust";
+pub const GITHUB_REPO: &str = "NeXySssss/Noctune";
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[derive(Debug, Clone)]

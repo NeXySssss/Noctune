@@ -460,6 +460,44 @@ impl YmApp {
                             .child(div().text_sm().child("Скрывать в трей при закрытии окна"))
                             .child(macos_toggle(s.minimize_to_tray)),
                     )
+                    .when(cfg!(target_os = "macos"), |d| {
+                        d.child(
+                            div()
+                                .id("set_macos_bar")
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .cursor_pointer()
+                                .gap_3()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let next = !this.ui.settings.macos_menubar_widget;
+                                    this.core.set_macos_menubar_widget(next);
+                                    this.ui.settings.macos_menubar_widget = next;
+                                    cx.notify();
+                                }))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .child("Виджет плеера в строке меню (macOS)"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme::text_muted())
+                                                .child("Обложка, название, артист и кнопки в правом углу бара. Системную кнопку [▶] macOS можно скрыть в «Пункт управления → Исполняется»."),
+                                        ),
+                                )
+                                .child(macos_toggle(s.macos_menubar_widget)),
+                        )
+                    })
                     .child(
                         div()
                             .id("set_discord")

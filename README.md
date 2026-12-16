@@ -31,7 +31,7 @@
 
 ### Windows 10/11 (x64, Portable)
 
-1. Скачайте **`ym-native-windows-x64-portable.zip`** со страницы [Releases](https://github.com/NeXySssss/ym-rust/releases/tag/windows-portable).
+1. Скачайте **`noctune-windows-x64-portable.zip`** со страницы [Releases](https://github.com/NeXySssss/Noctune/releases/latest).
 2. Распакуйте архив в любую папку (хоть на флешку).
 3. Запустите `ym-native.exe`.
    - Пока рядом с `ym-native.exe` лежит пустой файл `portable`, все настройки, токен, база треков и кеш хранятся рядом в папке `data\` (ничего не пишется в `%APPDATA%`).
@@ -39,7 +39,7 @@
 
 ### macOS (Apple Silicon M1–M4)
 
-1. Скачайте **`noctune-macos-arm64.dmg`** (или `.zip`) со страницы [Releases](https://github.com/NeXySssss/ym-rust/releases/latest).
+1. Скачайте **`noctune-macos-arm64.dmg`** (или `.zip`) со страницы [Releases](https://github.com/NeXySssss/Noctune/releases/latest).
 2. Перетащите `Noctune.app` в папку `Applications` (Программы).
 3. Так как сборка не подписана платным сертификатом Apple Developer, при первом запуске macOS может заблокировать приложение — снимите карантин командой в терминале:
    ```bash
@@ -61,8 +61,8 @@
 
 Сборка и запуск:
 ```bash
-git clone https://github.com/NeXySssss/ym-rust.git
-cd ym-rust
+git clone https://github.com/NeXySssss/Noctune.git
+cd Noctune
 cargo build --release -p ym-app
 ./target/release/ym-native
 ```

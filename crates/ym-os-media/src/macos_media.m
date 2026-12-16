@@ -588,12 +588,14 @@ static NSString *fmt_mmss(double secs) {
 @end
 
 static BOOL g_commands_initialized = NO;
+static BOOL g_menubar_visible = YES;
 static YmMenuBarController *g_controller = nil;
 
 static void ensure_initialized_on_main(void) {
     if (!g_controller) {
         g_controller = [[YmMenuBarController alloc] init];
         [g_controller setupUI];
+        g_controller.statusItem.visible = g_menubar_visible;
     }
     if (g_commands_initialized) {
         return;
@@ -730,6 +732,18 @@ void ym_macos_media_update(
         center.playbackState = (status == 1)
             ? MPNowPlayingPlaybackStatePlaying
             : MPNowPlayingPlaybackStatePaused;
+    });
+}
+
+void ym_macos_media_set_menubar_visible(bool visible) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        g_menubar_visible = visible ? YES : NO;
+        if (g_controller && g_controller.statusItem) {
+            if (!g_menubar_visible && g_controller.popover.isShown) {
+                [g_controller.popover performClose:nil];
+            }
+            g_controller.statusItem.visible = g_menubar_visible;
+        }
     });
 }
 

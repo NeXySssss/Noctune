@@ -58,6 +58,15 @@ impl PlayerCore {
         let _ = st.settings.save();
     }
 
+    pub fn set_macos_menubar_widget(&self, v: bool) {
+        {
+            let mut st = self.state.write();
+            st.settings.macos_menubar_widget = v;
+            let _ = st.settings.save();
+        }
+        self.os_media.set_menubar_widget_enabled(v);
+    }
+
     pub fn set_ynison_enabled(&self, v: bool) {
         let mut st = self.state.write();
         st.settings.ynison_enabled = v;

@@ -15,6 +15,8 @@ impl OsMediaController {
         "native"
     }
 
+    pub fn set_menubar_widget_enabled(&self, _enabled: bool) {}
+
     pub async fn update(&self, _next: MediaStateSnapshot) {}
 
     pub async fn emit_seeked(&self, _position_us: i64) {}

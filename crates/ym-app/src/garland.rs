@@ -248,6 +248,12 @@ impl Garland {
         moving
     }
 
+    pub(crate) fn has_interactive_motion(&self) -> bool {
+        (self.power > 0.001 && self.power < 0.999)
+            || self.hovered.is_some()
+            || self.bulbs.iter().any(|b| b.age.is_some() || b.hover > 0.001)
+    }
+
     pub(crate) fn render<T: 'static>(
         &self,
         width: f32,

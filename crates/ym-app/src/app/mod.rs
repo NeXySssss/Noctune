@@ -103,6 +103,7 @@ pub struct YmApp {
 
     // UI Scaling & Resizable Panel Layout
     ui_scale: f32,
+    applied_rem_scale: f32,
     sidebar_width: f32,
     right_panel_width: f32,
     viewport_w: f32,
@@ -240,6 +241,7 @@ impl YmApp {
             requested_covers: RefCell::new(HashSet::new()),
             pending_covers: RefCell::new(Vec::new()),
             ui_scale: core.state.read().settings.ui_scale.clamp(0.75, 1.50),
+            applied_rem_scale: -1.0,
             sidebar_width: core.state.read().settings.sidebar_width.clamp(190.0, 440.0),
             right_panel_width: core
                 .state
@@ -326,6 +328,7 @@ impl YmApp {
             let mut last_track_id: Option<String> = None;
             let mut last_vol_pct = 0u32;
             let mut last_queue_len = 0usize;
+            let mut passive_tick_count: u32 = 0;
             #[cfg(all(target_os = "linux", target_env = "gnu"))]
             let mut trim_accum = 0.0f32;
 
@@ -473,18 +476,29 @@ impl YmApp {
                         this.fs_lyrics_scroll.reset();
                     }
 
-                    // Prefetch high-res cover only when NowPlaying or Fullscreen needs it,
-                    // otherwise small 200px cover suffices for bottom bar + ambient tint!
-                    this.flush_pending_covers();
-                    if let Some(ref cur) = this.ui.current_track {
-                        if this.fullscreen || (this.right_open && this.right_tab == RightTab::NowPlaying) {
-                            this.request_cover(cur.cover_url(600));
-                        } else {
-                            this.request_cover(cur.cover_url(200));
+                    // Passive playback cadence when high-FPS VSync is not needed:
+                    // ~12.5 FPS (80ms) if holiday lights are visible, ~4 FPS (240ms) for seekbar/clock only.
+                    // Slashes passive playback CPU by 10x-30x on 120Hz+ monitors while keeping scrolling & karaoke at native VSync!
+                    if this.ui.is_playing && !this.frame_pending {
+                        passive_tick_count = passive_tick_count.wrapping_add(1);
+                        if this.lights_visible || passive_tick_count % 3 == 0 {
+                            dirty = true;
                         }
                     }
-                    if (this.right_open && this.right_tab == RightTab::Lyrics) || this.fullscreen {
-                        this.ensure_lyrics_for_current();
+
+                    // Prefetch high-res cover only when track/state actually changed (avoid allocating URLs every 80ms!)
+                    this.flush_pending_covers();
+                    if track_changed || dirty {
+                        if let Some(ref cur) = this.ui.current_track {
+                            if this.fullscreen || (this.right_open && this.right_tab == RightTab::NowPlaying) {
+                                this.request_cover(cur.cover_url(600));
+                            } else {
+                                this.request_cover(cur.cover_url(200));
+                            }
+                        }
+                        if (this.right_open && this.right_tab == RightTab::Lyrics) || this.fullscreen {
+                            this.ensure_lyrics_for_current();
+                        }
                     }
 
                     if dirty {
@@ -991,15 +1005,19 @@ impl YmApp {
     /// (60 / 120 / 144 / 165 / 240 / 360 Hz — zero artificial FPS cap, 0% CPU when idle!).
     fn step_vsync_frame(&mut self, window: &mut Window) {
         let now = Instant::now();
-        // The first redraw after idle starts the transition at its actual starting point.
-        let dt = if self.frame_pending {
-            (now - self.last_frame_at).as_secs_f32().min(0.05)
+        // Advance smoothly both on native VSync frames and passive playback ticks.
+        let dt = if self.frame_pending || self.ui.is_playing {
+            (now - self.last_frame_at).as_secs_f32().clamp(0.0, 0.25)
         } else {
             0.0
         };
         self.last_frame_at = now;
 
-        let mut animating = self.ui.is_playing || self.ui.is_buffering || self.ui.dj_mixing;
+        // Only engage full monitor VSync (120/144/240 Hz) when high-FPS motion is actually visible:
+        // karaoke lyrics sweep, fullscreen player, DJ mix bar, buffering spinner, scrolling, or transitions.
+        let high_fps_playback = self.ui.is_playing
+            && (self.fullscreen || (self.right_open && self.right_tab == RightTab::Lyrics));
+        let mut animating = high_fps_playback || self.ui.is_buffering || self.ui.dj_mixing;
 
         // 1. Live lock-free audio clock for monitor-Hz seekbar & Karaoke sweep
         let live_pos = if self.ui.is_playing && !self.ui.is_buffering {
@@ -1016,7 +1034,7 @@ impl YmApp {
             live_pos, dt, self.ui.is_playing && !self.ui.is_buffering,
         );
 
-        if animating {
+        if self.ui.is_playing || animating {
             self.anim_clock = (self.anim_clock + dt) % 628.3185;
         }
 
@@ -1105,9 +1123,11 @@ impl YmApp {
                 .and_then(|track| self.ui.dj_analyses.get(&track.id))
                 .filter(|a| a.bpm > 0.0)
                 .map(|a| (self.live_pos_secs - a.beat_offset_secs) * f64::from(a.bpm) / 60.0);
-            animating |= self.garland.step(
+            let _ = self.garland.step(
                 self.lights_width(), dt, self.current_ambient(), rms, beat_phase,
             );
+            // Full VSync only for bulb pops/hovers/power fades; passive color glow runs at 12.5 FPS!
+            animating |= self.garland.has_interactive_motion();
         }
 
         // 9. Toast fade-in / fade-out
@@ -1148,7 +1168,10 @@ impl Render for YmApp {
         self.viewport_w = f32::from(vp.width).max(320.0);
         self.viewport_h = f32::from(vp.height).max(320.0);
         self.step_vsync_frame(window);
-        window.set_rem_size(px(16.0 * self.ui_scale));
+        if (self.ui_scale - self.applied_rem_scale).abs() > 0.001 {
+            window.set_rem_size(px(16.0 * self.ui_scale));
+            self.applied_rem_scale = self.ui_scale;
+        }
 
         let dragging_edge = self.dragging_resize.map(|d| d.edge);
 

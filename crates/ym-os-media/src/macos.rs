@@ -25,6 +25,7 @@ unsafe extern "C" {
         is_liked: bool,
     );
     fn ym_macos_media_seeked(position_secs: f64);
+    fn ym_macos_media_set_menubar_visible(visible: bool);
 }
 
 extern "C" fn on_macos_media_event(kind: i32, arg: i64) {
@@ -80,6 +81,12 @@ impl OsMediaController {
 
     pub fn bus_name(&self) -> &str {
         "macos-now-playing"
+    }
+
+    pub fn set_menubar_widget_enabled(&self, enabled: bool) {
+        unsafe {
+            ym_macos_media_set_menubar_visible(enabled);
+        }
     }
 
     pub async fn update(&self, next: MediaStateSnapshot) {
