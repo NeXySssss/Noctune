@@ -1,4 +1,5 @@
 mod actions;
+mod ai_playlist;
 mod detail;
 mod eq;
 mod fullscreen;
@@ -36,7 +37,9 @@ use ym_api::{
     ArtistBriefInfo, Playlist, PlusInfo, RotorLastWave, RotorStationItem, SearchResponse, Track,
     TrackLyrics, UserAccount, WaveSettingsResponse,
 };
-use ym_core::{updater, CoreNotification, PlayerCore, PlayerUiState};
+use ym_core::{
+    updater, BpmBand, CoreNotification, EnergyArc, GeneratedAiPlaylist, PlayerCore, PlayerUiState,
+};
 
 pub struct YmApp {
     core: Arc<PlayerCore>,
@@ -80,6 +83,20 @@ pub struct YmApp {
     wave_station_search: String,
     wave_base_seed: Option<(String, String)>,
     selected_wave_seeds: HashSet<String>,
+    // Native AI Playlist Studio
+    ai_pl_prompt: String,
+    ai_pl_title_input: String,
+    ai_pl_count: usize,
+    ai_pl_familiarity: u8,
+    ai_pl_bpm: BpmBand,
+    ai_pl_arc: EnergyArc,
+    ai_pl_ai_reduced: bool,
+    ai_pl_allow_explicit: bool,
+    ai_pl_anchor_current: bool,
+    ai_pl_generating: bool,
+    ai_pl_saving: bool,
+    ai_pl_error: Option<String>,
+    ai_pl_result: Option<GeneratedAiPlaylist>,
     active_wave_seeds: Vec<String>,
     active_wave_title: String,
     active_wave_subtitle: String,
@@ -235,6 +252,19 @@ impl YmApp {
             wave_station_search: String::new(),
             wave_base_seed: None,
             selected_wave_seeds: HashSet::new(),
+            ai_pl_prompt: String::new(),
+            ai_pl_title_input: String::new(),
+            ai_pl_count: 30,
+            ai_pl_familiarity: 35,
+            ai_pl_bpm: BpmBand::Any,
+            ai_pl_arc: EnergyArc::Wave,
+            ai_pl_ai_reduced: true,
+            ai_pl_allow_explicit: true,
+            ai_pl_anchor_current: false,
+            ai_pl_generating: false,
+            ai_pl_saving: false,
+            ai_pl_error: None,
+            ai_pl_result: None,
             active_wave_seeds: restored_wave_seeds,
             active_wave_title: restored_wave_title,
             active_wave_subtitle: String::new(),
@@ -1312,6 +1342,7 @@ impl Render for YmApp {
             let center_body: gpui::AnyElement = match self.page.clone() {
                 Page::Home => self.render_home(cx).into_any_element(),
                 Page::Wave => self.render_wave(cx).into_any_element(),
+                Page::AiPlaylist => self.render_ai_playlist(cx).into_any_element(),
                 Page::Search => self.render_search(cx).into_any_element(),
                 Page::Collection(t) => self.render_collection(t, cx).into_any_element(),
                 Page::Artist(_) => self.render_artist_detail(cx).into_any_element(),

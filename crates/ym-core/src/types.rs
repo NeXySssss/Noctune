@@ -1,3 +1,4 @@
+use crate::ai_playlist::GeneratedAiPlaylist;
 use crate::updater;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -24,6 +25,9 @@ pub enum CoreNotification {
         energy_level: u8,
     },
     LastWaveUpdated(Option<RotorLastWave>),
+    AiPlaylistGenerated(GeneratedAiPlaylist),
+    AiPlaylistFailed(String),
+    AiPlaylistSaved { title: String, track_count: usize },
     SearchLoaded(SearchResponse),
     ArtistLoaded(ArtistBriefInfo),
     AlbumLoaded(AlbumWithTracks),

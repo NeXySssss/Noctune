@@ -746,6 +746,50 @@ pub struct GenerativeStreamResponse {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
+pub struct MusicHistoryResponse {
+    #[serde(default)]
+    pub history_tabs: Vec<MusicHistoryTab>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct MusicHistoryTab {
+    #[serde(default)]
+    pub date: String,
+    #[serde(default)]
+    pub items: Vec<MusicHistoryContextItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct MusicHistoryContextItem {
+    #[serde(default)]
+    pub tracks: Vec<MusicHistoryTrackEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct MusicHistoryTrackEntry {
+    #[serde(default)]
+    pub data: Option<MusicHistoryTrackData>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct MusicHistoryTrackData {
+    #[serde(default)]
+    pub full_model: Option<Track>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct SimilarTracksResponse {
+    #[serde(default)]
+    pub similar_tracks: Vec<Track>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
 pub struct WaveSettingsResponse {
     #[serde(default)]
     pub blocks: Vec<WaveSettingsBlock>,

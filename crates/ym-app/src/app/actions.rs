@@ -180,6 +180,22 @@ impl YmApp {
             CoreNotification::LastWaveUpdated(last) => {
                 self.rotor_last_wave = last;
             }
+            CoreNotification::AiPlaylistGenerated(gen_pl) => {
+                self.ai_pl_generating = false;
+                self.ai_pl_saving = false;
+                self.ai_pl_error = None;
+                self.ai_pl_title_input = gen_pl.title.clone();
+                let trs: Vec<Track> = gen_pl.tracks.iter().map(|t| t.track.clone()).collect();
+                self.prefetch_tracks(&trs, 24);
+                self.ai_pl_result = Some(gen_pl);
+            }
+            CoreNotification::AiPlaylistFailed(err) => {
+                self.ai_pl_generating = false;
+                self.ai_pl_error = Some(err);
+            }
+            CoreNotification::AiPlaylistSaved { .. } => {
+                self.ai_pl_saving = false;
+            }
             CoreNotification::SearchLoaded(sr) => {
                 self.search_loading = false;
                 if let Some(ref tb) = sr.tracks {
@@ -334,7 +350,7 @@ impl YmApp {
                     self.rt.spawn(async move { c.load_landing().await });
                 }
             }
-            Page::Wave => {
+            Page::Wave | Page::AiPlaylist => {
                 if self.wave_settings.is_none() {
                     let c1 = c.clone();
                     self.rt.spawn(async move { c1.load_wave_settings().await });
@@ -955,6 +971,11 @@ impl YmApp {
                         }
                     }
                     ActiveField::ModalInput => self.submit_input_modal(cx),
+                    ActiveField::AiPlaylistPrompt => self.trigger_ai_playlist_generate(cx),
+                    ActiveField::AiPlaylistTitle => {
+                        self.active_field = ActiveField::None;
+                        cx.notify();
+                    }
                     _ => {
                         self.active_field = ActiveField::None;
                         cx.notify();
@@ -1025,6 +1046,8 @@ impl YmApp {
             ActiveField::Search => &mut self.search_query,
             ActiveField::LikesFilter => &mut self.likes_filter,
             ActiveField::WaveStationSearch => &mut self.wave_station_search,
+            ActiveField::AiPlaylistPrompt => &mut self.ai_pl_prompt,
+            ActiveField::AiPlaylistTitle => &mut self.ai_pl_title_input,
             ActiveField::NewPlaylist => &mut self.new_playlist_name,
             ActiveField::RenamePlaylist => &mut self.playlist_rename_input,
             ActiveField::AuthToken => &mut self.token_input,

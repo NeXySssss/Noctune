@@ -8,6 +8,7 @@ use ym_api::{Album, Playlist, Track};
 pub enum Page {
     Home,
     Wave,
+    AiPlaylist,
     Search,
     Collection(CollectionTab),
     Artist(String),
@@ -242,6 +243,8 @@ pub(super) enum ActiveField {
     Search,
     LikesFilter,
     WaveStationSearch,
+    AiPlaylistPrompt,
+    AiPlaylistTitle,
     NewPlaylist,
     RenamePlaylist,
     AuthToken,

@@ -651,6 +651,37 @@ impl YmClient {
         Ok(())
     }
 
+    /// Fetch cross-device listening history from Yandex Music (`GET /music-history`).
+    pub async fn get_music_history(&self, full_models_count: usize) -> Result<Vec<Track>> {
+        let resp: MusicHistoryResponse = self
+            .send_json(
+                self.request(Method::GET, "music-history")
+                    .query(&[("fullModelsCount", full_models_count.to_string())]),
+            )
+            .await?;
+        let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for tab in resp.history_tabs {
+            for item in tab.items {
+                for entry in item.tracks {
+                    if let Some(track) = entry.data.and_then(|d| d.full_model) {
+                        if !track.id.is_empty() && seen.insert(track.id.clone()) {
+                            out.push(track);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Fetch tracks similar to a given track (`GET /tracks/{id}/similar`).
+    pub async fn get_similar_tracks(&self, track_id: &str) -> Result<Vec<Track>> {
+        let path = format!("tracks/{track_id}/similar");
+        let resp: SimilarTracksResponse = self.send_json(self.request(Method::GET, &path)).await?;
+        Ok(resp.similar_tracks)
+    }
+
     /// Report playback progress / completion to Yandex Music so recommendations & history stay in sync.
     pub async fn send_play_audio(
         &self,

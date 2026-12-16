@@ -152,7 +152,15 @@ impl YmApp {
                                 theme::text_dark(),
                             )),
                     ),
-            );
+            )
+            .child(nav_item(
+                "nav_ai_playlist",
+                Icon::Sliders,
+                "AI-плейлист",
+                Page::AiPlaylist,
+                self.page == Page::AiPlaylist,
+                cx,
+            ));
 
         // Library island (Spotify style: pinned Liked Songs + real 48x48 covers!)
         let filter_pill = |id: &'static str, label: &'static str, f: SidebarFilter, cx: &mut Context<Self>| {

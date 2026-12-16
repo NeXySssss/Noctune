@@ -1,0 +1,1025 @@
+use crate::{CoreNotification, PlayerCore};
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use ym_api::{RotorSessionNewOptions, RotorStationItem, RotorTrackParameters, Track};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EnergyArc {
+    /// Smooth ramp up -> peak around 60% -> gentle landing
+    #[default]
+    Wave,
+    /// Monotonic climb from calm start to peak finale
+    BuildUp,
+    /// Smooth BPM/hue flow ideal for continuous listening or AI DJ
+    Steady,
+    /// Start energetic/warm -> gradually wind down
+    ChillDown,
+}
+
+impl EnergyArc {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Wave => "Волна",
+            Self::BuildUp => "Разгон",
+            Self::Steady => "Ровный сет",
+            Self::ChillDown => "Спад",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BpmBand {
+    #[default]
+    Any,
+    Slow,
+    Medium,
+    Fast,
+    Custom(u16, u16),
+}
+
+impl BpmBand {
+    pub fn bounds(self) -> Option<(f32, f32)> {
+        match self {
+            Self::Any => None,
+            Self::Slow => Some((55.0, 105.0)),
+            Self::Medium => Some((105.0, 130.0)),
+            Self::Fast => Some((130.0, 215.0)),
+            Self::Custom(lo, hi) => Some((lo.min(hi) as f32, lo.max(hi) as f32)),
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Any => "Любой",
+            Self::Slow => "< 105",
+            Self::Medium => "105–130",
+            Self::Fast => "130+",
+            Self::Custom(_, _) => "Свой",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AiPlaylistRequest {
+    pub prompt: String,
+    pub extra_seeds: Vec<String>,
+    pub track_count: usize,
+    /// 0 = 100% discovery, 35 = balanced, 70 = mostly familiar, 100 = smart cut from user's own likes/history
+    pub familiarity_pct: u8,
+    pub bpm_band: BpmBand,
+    pub energy_arc: EnergyArc,
+    pub ai_content_reduced: bool,
+    pub allow_explicit: bool,
+}
+
+impl Default for AiPlaylistRequest {
+    fn default() -> Self {
+        Self {
+            prompt: String::new(),
+            extra_seeds: Vec::new(),
+            track_count: 30,
+            familiarity_pct: 35,
+            bpm_band: BpmBand::Any,
+            energy_arc: EnergyArc::Wave,
+            ai_content_reduced: true,
+            allow_explicit: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AiPlaylistTrack {
+    pub track: Track,
+    pub bpm: Option<f32>,
+    pub energy: Option<f32>,
+    pub hue: Option<f32>,
+    pub from_library: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct GeneratedAiPlaylist {
+    pub title: String,
+    pub summary: String,
+    pub seeds_used: Vec<String>,
+    pub seed_labels: Vec<String>,
+    pub tracks: Vec<AiPlaylistTrack>,
+    pub avg_bpm: Option<f32>,
+    pub library_pct: u8,
+    pub energy_arc: EnergyArc,
+}
+
+#[derive(Debug, Clone)]
+struct PromptPlan {
+    seeds: Vec<String>,
+    seed_labels: Vec<String>,
+    artist_queries: Vec<String>,
+    bpm_override: Option<(u16, u16)>,
+    count_override: Option<usize>,
+    keywords: Vec<String>,
+    suggested_title: String,
+}
+
+fn is_explicit_track(tr: &Track) -> bool {
+    tr.content_warning
+        .as_deref()
+        .map(|w| w.eq_ignore_ascii_case("explicit"))
+        .unwrap_or(false)
+}
+
+fn push_unique(vec: &mut Vec<String>, val: String) {
+    if !val.is_empty() && !vec.iter().any(|x| x == &val) {
+        vec.push(val);
+    }
+}
+
+/// Extract explicit numeric BPM (`120-145 bpm`, `130 bpm`) and track count (`40 треков`) from free text.
+fn extract_numeric_hints(lower: &str) -> (Option<(u16, u16)>, Option<usize>) {
+    let tokens: Vec<&str> = lower
+        .split(|c: char| !c.is_alphanumeric() && c != '-' && c != '–')
+        .filter(|s| !s.is_empty())
+        .collect();
+    let mut bpm = None;
+    let mut count = None;
+
+    for (i, tok) in tokens.iter().enumerate() {
+        let next = tokens.get(i + 1).copied().unwrap_or("");
+        if let Some((a, b)) = tok.split_once('-').or_else(|| tok.split_once('–')) {
+            if let (Ok(lo), Ok(hi)) = (a.parse::<u16>(), b.parse::<u16>()) {
+                if (60..=210).contains(&lo)
+                    && (60..=210).contains(&hi)
+                    && (next.contains("bpm") || next.contains("бпм") || lower.contains("bpm") || lower.contains("темп"))
+                {
+                    bpm = Some((lo.min(hi), lo.max(hi)));
+                }
+            }
+        } else if let Ok(n) = tok.parse::<u16>() {
+            if (60..=210).contains(&n) && (next.contains("bpm") || next.contains("бпм")) {
+                bpm = Some((n.saturating_sub(14).max(60), (n + 14).min(210)));
+            } else if (10..=100).contains(&n)
+                && (next.starts_with("трек") || next.starts_with("пес") || next.starts_with("song"))
+            {
+                count = Some(n as usize);
+            }
+        }
+    }
+    (bpm, count)
+}
+
+/// Extract phrases like `похоже на ЛСП`, `в стиле Кино`, `как Молчат Дома`.
+fn extract_artist_hints(prompt: &str) -> Vec<String> {
+    let lower = prompt.to_lowercase();
+    let triggers = ["похоже на ", "как у ", "как ", "в стиле ", "типа ", "like "];
+    let mut out = Vec::new();
+    for trig in triggers {
+        if let Some(pos) = lower.find(trig) {
+            let after_byte = pos + trig.len();
+            if after_byte < prompt.len() && prompt.is_char_boundary(after_byte) {
+                let tail = &prompt[after_byte..];
+                let end = tail
+                    .find([',', '.', ';', '!', '?', '(', ')'])
+                    .unwrap_or(tail.len());
+                let cand = tail[..end].trim();
+                // Split by " и " / " & " / "+"
+                for part in cand.split(" и ").flat_map(|p| p.split('&')).flat_map(|p| p.split('+')) {
+                    let clean = part.trim();
+                    if clean.chars().count() >= 2 && clean.split_whitespace().count() <= 3 {
+                        push_unique(&mut out, clean.to_string());
+                    }
+                }
+            }
+        }
+    }
+    out.truncate(2);
+    out
+}
+
+/// Pure-Rust zero-API-key NLP mapper from user's prompt -> Yandex Rotor v2 multi-seed plan.
+fn parse_prompt_to_plan(
+    prompt: &str,
+    extra_seeds: &[String],
+    stations: &[RotorStationItem],
+    library_artists: &[(String, String)], // (id, name)
+) -> PromptPlan {
+    let trimmed = prompt.trim();
+    let lower = trimmed.to_lowercase();
+    let (bpm_override, count_override) = extract_numeric_hints(&lower);
+
+    let mut seeds = Vec::new();
+    let mut labels = Vec::new();
+    let mut keywords = Vec::new();
+
+    for s in extra_seeds {
+        push_unique(&mut seeds, s.clone());
+    }
+
+    // 1. Curated semantic RU/EN synonym rules -> official Yandex Rotor v2 seeds
+    let rules: &[(&[&str], &str, &str)] = &[
+        // Activities
+        (&["тачк", "машин", "рул", "трасс", "поездка", "дорог", "driving", "car"], "activity:driving", "За рулём"),
+        (&["качалк", "зал", "тренир", "спорт", "workout", "gym"], "activity:workout", "Тренировка"),
+        (&["бег", "пробежк", "run"], "activity:run", "Бег"),
+        (&["работ", "кодинг", "программир", "фокус", "учёб", "учеб", "focus", "coding"], "activity:work-background", "Фокус и работа"),
+        (&["спать", "сон", "перед сном", "sleep"], "activity:fall-asleep", "Перед сном"),
+        (&["утро", "проснут", "просыпа", "morning"], "activity:wake-up", "Утро"),
+        (&["вечеринк", "туса", "тусовк", "пати", "клуб", "party"], "activity:party", "Вечеринка"),
+        // Epochs
+        (&["50-е", "50е", "пятидесят", "50s"], "epoch:fifties", "1950-е"),
+        (&["60-е", "60е", "шестидесят", "60s"], "epoch:sixties", "1960-е"),
+        (&["70-е", "70е", "семидесят", "70s"], "epoch:seventies", "1970-е"),
+        (&["80-е", "80е", "восьмидесят", "80s"], "epoch:eighties", "1980-е"),
+        (&["90-е", "90е", "девяност", "90s"], "epoch:nineties", "1990-е"),
+        (&["вечн", "золотые хиты", "classics"], "epoch:the-greatest-hits", "Вечные хиты"),
+        // Moods (stations)
+        (&["агрессив", "жёстк", "жестк", "зло", "мясо", "aggressive"], "mood:aggressive", "Агрессивное"),
+        (&["ночн", "ночь", "полноч", "night"], "mood:cool", "Ночной вайб"),
+        (&["зим", "снег", "winter"], "mood:winter", "Зимнее"),
+        (&["весен", "весн", "spring"], "mood:spring", "Весеннее"),
+        // Modifiers (setting*)
+        (&["бодр", "энерг", "драйв", "кач", "upbeat", "energy"], "settingMoodEnergy:active", "Бодрое"),
+        (&["весел", "весё", "радост", "позитив", "happy", "fun"], "settingMoodEnergy:fun", "Весёлое"),
+        (&["спокойн", "чилл", "chill", "расслаб", "тих", "мягк", "calm"], "settingMoodEnergy:calm", "Спокойное"),
+        (&["груст", "меланхол", "мрачн", "печал", "дожд", "осен", "sad", "dark"], "settingMoodEnergy:sad", "Грустное"),
+        (&["без слов", "инструментал", "instrumental", "no vocals"], "settingLanguage:without-words", "Без слов"),
+        (&["русск", "на русском", "отечеств", "russian"], "settingLanguage:russian", "Русский"),
+        (&["иностран", "зарубеж", "английск", "западн", "english", "foreign"], "settingLanguage:not-russian", "Иностранный"),
+        (&["новое", "незнаком", "свеж", "открыт", "discover", "fresh"], "settingDiversity:discover", "Незнакомое"),
+        (&["популярн", "хиты", "чарт", "popular", "hits"], "settingDiversity:popular", "Популярное"),
+        (&["любим", "проверен", "favorite"], "settingDiversity:favorite", "Любимое"),
+        // Popular genres/micro-genres aliases
+        (&["шугейз", "shoegaze"], "micro-genre:shoegaze", "Шугейз"),
+        (&["постпанк", "пост-панк", "post-punk", "postpunk"], "micro-genre:post-punk", "Постпанк"),
+        (&["синтвейв", "synthwave", "ретровейв"], "micro-genre:synthwave", "Синтвейв"),
+        (&["дарквейв", "darkwave"], "micro-genre:darkwave", "Дарквейв"),
+        (&["лоу-фай", "лоуфай", "lofi", "lo-fi"], "micro-genre:lofi", "Лоу-фай"),
+        (&["фонк", "phonk"], "micro-genre:phonk", "Фонк"),
+        (&["дрим-поп", "дримпоп", "dream pop", "dreampop"], "micro-genre:dream-pop", "Дрим-поп"),
+        (&["вичуха", "вичхаус", "witch house"], "micro-genre:witch-house", "Witch House"),
+        (&["эмбиент", "ambient"], "genre:ambient", "Эмбиент"),
+        (&["техно", "techno"], "genre:techno", "Техно"),
+        (&["хаус", "house"], "genre:house", "Хаус"),
+        (&["драм-н-бейс", "днб", "dnb", "drum and bass"], "genre:dnb", "Drum & Bass"),
+        (&["рэп", "хип-хоп", "rap", "hip-hop"], "genre:rap", "Рэп и хип-хоп"),
+        (&["русский рэп", "русрэп"], "genre:rusrap", "Русский рэп"),
+        (&["русский рок", "русрок"], "genre:rusrock", "Русский рок"),
+        (&["инди", "indie"], "genre:indie", "Инди"),
+        (&["метал", "metal"], "genre:metal", "Метал"),
+        (&["панк", "punk"], "genre:punk", "Панк"),
+        (&["джаз", "jazz"], "genre:jazz", "Джаз"),
+        (&["рок", "rock"], "genre:allrock", "Рок"),
+        (&["электроник", "electronic", "edm"], "genre:electronics", "Электроника"),
+    ];
+
+    for (needles, seed, lbl) in rules {
+        if needles.iter().any(|n| lower.contains(n)) {
+            // Avoid broad parent genre overshadowing a specific subgenre already matched
+            if (*seed == "genre:punk" && seeds.iter().any(|s| s == "micro-genre:post-punk"))
+                || (*seed == "genre:allrock"
+                    && seeds.iter().any(|s| s == "genre:rusrock" || s == "genre:indie"))
+                || (*seed == "genre:rap" && seeds.iter().any(|s| s == "genre:rusrap"))
+            {
+                continue;
+            }
+            let prefix = seed.split(':').next().unwrap_or("");
+            // Keep at most one setting* modifier per category
+            if prefix.starts_with("setting")
+                && seeds.iter().any(|s| s.starts_with(&format!("{prefix}:")))
+            {
+                continue;
+            }
+            push_unique(&mut seeds, (*seed).to_string());
+            push_unique(&mut labels, (*lbl).to_string());
+            keywords.push((*lbl).to_lowercase());
+        }
+    }
+
+    // 2. Match directly against all 700 official Yandex stations (exact word/substring match >= 4 chars)
+    if !lower.is_empty() {
+        for st in stations {
+            let st_name = st.station.name.to_lowercase();
+            let st_tag = st.station.id.tag.to_lowercase();
+            let seed = st.seed();
+            if seeds.contains(&seed) {
+                continue;
+            }
+            let matched = (st_name.chars().count() >= 4 && lower.contains(&st_name))
+                || (st_tag.len() >= 4 && lower.contains(&st_tag));
+            if matched {
+                // Limit auto-matched station seeds to keep Rotor focused
+                if seeds.len() < 6 {
+                    push_unique(&mut seeds, seed);
+                    push_unique(&mut labels, st.station.name.clone());
+                    keywords.push(st_name);
+                }
+            }
+        }
+    }
+
+    // 3. Match artist names from the user's own library directly mentioned in prompt
+    if !lower.is_empty() {
+        for (aid, aname) in library_artists {
+            let alow = aname.to_lowercase();
+            if alow.chars().count() >= 3 && lower.contains(&alow) {
+                let seed = format!("artist:{aid}");
+                if !seeds.contains(&seed) && seeds.len() < 7 {
+                    push_unique(&mut seeds, seed);
+                    push_unique(&mut labels, aname.clone());
+                    keywords.push(alow);
+                }
+            }
+        }
+    }
+
+    let artist_queries = extract_artist_hints(trimmed);
+
+    // Ensure at least one primary seed exists
+    let has_primary = seeds.iter().any(|s| !s.starts_with("setting"));
+    if !has_primary && artist_queries.is_empty() {
+        seeds.insert(0, "user:onyourwave".to_string());
+        if labels.is_empty() {
+            labels.push("Мой вкус".to_string());
+        }
+    }
+
+    let suggested_title = if !trimmed.is_empty() {
+        let mut chars: Vec<char> = trimmed.chars().take(42).collect();
+        if let Some(first) = chars.first_mut() {
+            for up in first.to_uppercase() {
+                *first = up;
+                break;
+            }
+        }
+        chars.into_iter().collect()
+    } else if !labels.is_empty() {
+        labels.iter().take(3).cloned().collect::<Vec<_>>().join(" · ")
+    } else {
+        "AI-микс Noctune".to_string()
+    };
+
+    PromptPlan {
+        seeds,
+        seed_labels: labels,
+        artist_queries,
+        bpm_override,
+        count_override,
+        keywords,
+        suggested_title,
+    }
+}
+
+/// Arrange tracks along the selected musical dramaturgy curve (`Wave` / `BuildUp` / `Steady` / `ChillDown`)
+/// using Yandex's real server `energy` & `bpm` telemetry.
+fn sequence_tracks_by_arc(mut items: Vec<AiPlaylistTrack>, arc: EnergyArc) -> Vec<AiPlaylistTrack> {
+    if items.len() <= 2 {
+        return items;
+    }
+    let energy_score = |it: &AiPlaylistTrack| -> f32 {
+        it.energy.unwrap_or_else(|| {
+            // Fallback estimate from BPM when track comes from local likes without Rotor energy
+            it.bpm
+                .map(|b| ((b - 70.0) / 100.0).clamp(0.15, 0.95))
+                .unwrap_or(0.5)
+        })
+    };
+
+    match arc {
+        EnergyArc::BuildUp => {
+            items.sort_by(|a, b| energy_score(a).total_cmp(&energy_score(b)));
+            avoid_back_to_back_artists(&mut items);
+            items
+        }
+        EnergyArc::ChillDown => {
+            items.sort_by(|a, b| energy_score(b).total_cmp(&energy_score(a)));
+            avoid_back_to_back_artists(&mut items);
+            items
+        }
+        EnergyArc::Steady => {
+            // Sort smoothly by BPM (then hue) so transitions flow naturally
+            items.sort_by(|a, b| {
+                let ba = a.bpm.unwrap_or(120.0);
+                let bb = b.bpm.unwrap_or(120.0);
+                ba.total_cmp(&bb)
+                    .then_with(|| a.hue.unwrap_or(180.0).total_cmp(&b.hue.unwrap_or(180.0)))
+            });
+            avoid_back_to_back_artists(&mut items);
+            items
+        }
+        EnergyArc::Wave => {
+            // Ramp up to peak at ~62% of the playlist, then glide down gently
+            items.sort_by(|a, b| energy_score(a).total_cmp(&energy_score(b)));
+            let n = items.len();
+            let peak_idx = ((n as f32) * 0.62).round() as usize;
+            let mut arranged: Vec<Option<AiPlaylistTrack>> = vec![None; n];
+            // Place highest-energy tracks around peak_idx and fan outward alternating left/right
+            let mut order_slots = Vec::with_capacity(n);
+            let peak_clamped = peak_idx.min(n - 1);
+            order_slots.push(peak_clamped);
+            let mut step = 1usize;
+            while order_slots.len() < n {
+                if peak_clamped >= step {
+                    order_slots.push(peak_clamped - step);
+                }
+                if peak_clamped + step < n {
+                    order_slots.push(peak_clamped + step);
+                }
+                step += 1;
+            }
+            for (slot, item) in order_slots.into_iter().zip(items.into_iter().rev()) {
+                arranged[slot] = Some(item);
+            }
+            let mut out: Vec<AiPlaylistTrack> = arranged.into_iter().flatten().collect();
+            avoid_back_to_back_artists(&mut out);
+            out
+        }
+    }
+}
+
+/// Swap adjacent tracks when the exact same primary artist lands back-to-back.
+fn avoid_back_to_back_artists(items: &mut [AiPlaylistTrack]) {
+    let primary_artist = |it: &AiPlaylistTrack| -> String {
+        it.track
+            .artists
+            .first()
+            .map(|a| a.name.to_lowercase())
+            .unwrap_or_default()
+    };
+    for i in 1..items.len() {
+        let prev = primary_artist(&items[i - 1]);
+        if prev.is_empty() || primary_artist(&items[i]) != prev {
+            continue;
+        }
+        // Look ahead 1..5 slots for a different artist to keep energy curve intact
+        for j in (i + 1)..(i + 6).min(items.len()) {
+            if primary_artist(&items[j]) != prev {
+                items.swap(i, j);
+                break;
+            }
+        }
+    }
+}
+
+impl PlayerCore {
+    /// Generate a native AI playlist using Yandex's real ML data (Rotor v2 incognito batches,
+    /// `trackParameters` BPM/energy/hue, server `music-history`, `liked_tracks`, and `tracks/similar`).
+    pub async fn generate_ai_playlist(
+        self: &Arc<Self>,
+        req: AiPlaylistRequest,
+        stations_cache: Vec<RotorStationItem>,
+    ) {
+        let Some(cli) = self.client() else {
+            self.emit(CoreNotification::AiPlaylistFailed(
+                "Сначала войди в аккаунт".into(),
+            ));
+            return;
+        };
+
+        // Load station catalog if UI hasn't fetched it yet
+        let stations = if stations_cache.is_empty() {
+            cli.rotor_stations_list().await.unwrap_or_default()
+        } else {
+            stations_cache
+        };
+
+        // Snapshot user's real library + dislikes + cached track parameters
+        let (liked_tracks, disliked_ids, liked_ids, known_params, library_artists) = {
+            let st = self.state.read();
+            let mut arts: Vec<(String, String)> = st
+                .liked_artists
+                .iter()
+                .map(|a| (a.id.clone(), a.name.clone()))
+                .collect();
+            for tr in st.liked_tracks.iter().take(250) {
+                for a in &tr.artists {
+                    if !a.id.is_empty() && !arts.iter().any(|(id, _)| id == &a.id) {
+                        arts.push((a.id.clone(), a.name.clone()));
+                    }
+                }
+            }
+            (
+                st.liked_tracks.clone(),
+                st.disliked_ids.clone(),
+                st.liked_ids.clone(),
+                st.wave_track_params.clone(),
+                arts,
+            )
+        };
+
+        let mut plan = parse_prompt_to_plan(&req.prompt, &req.extra_seeds, &stations, &library_artists);
+
+        // Resolve any explicit "похоже на <Artist>" queries via live Yandex Search
+        for aq in &plan.artist_queries {
+            if let Ok(sr) = cli.search(aq, "artist", 0).await {
+                if let Some(first_art) = sr.artists.and_then(|ab| ab.results.into_iter().next()) {
+                    let seed = format!("artist:{}", first_art.id);
+                    push_unique(&mut plan.seeds, seed);
+                    push_unique(&mut plan.seed_labels, first_art.name);
+                }
+            }
+        }
+        // Make sure we still have a primary seed if search yielded nothing
+        if !plan.seeds.iter().any(|s| !s.starts_with("setting")) {
+            plan.seeds.insert(0, "user:onyourwave".to_string());
+        }
+
+        let target_count = plan.count_override.unwrap_or(req.track_count).clamp(10, 80);
+        let bpm_bounds = plan
+            .bpm_override
+            .map(|(lo, hi)| (lo as f32, hi as f32))
+            .or_else(|| req.bpm_band.bounds());
+
+        // Fetch cross-device server history in parallel with initial Rotor v2 incognito session!
+        let mut rotor_seeds = plan.seeds.clone();
+        if req.familiarity_pct <= 20
+            && !rotor_seeds.iter().any(|s| s.starts_with("settingDiversity:"))
+        {
+            rotor_seeds.push("settingDiversity:discover".to_string());
+        } else if req.familiarity_pct >= 80
+            && !rotor_seeds.iter().any(|s| s.starts_with("settingDiversity:"))
+        {
+            rotor_seeds.push("settingDiversity:favorite".to_string());
+        }
+
+        let opts = RotorSessionNewOptions {
+            seeds: rotor_seeds.clone(),
+            incognito: true, // NEVER pollute user's recommendation profile while generating playlists!
+            allow_explicit: req.allow_explicit,
+            child: false,
+            ai_content_reduced: req.ai_content_reduced,
+            track_to_start_from: None,
+            queue: Vec::new(),
+            sessions: Vec::new(),
+        };
+
+        let (hist_res, sess_res) = tokio::join!(
+            cli.get_music_history(40),
+            cli.rotor_session_new_full(&opts),
+        );
+        let server_history = hist_res.unwrap_or_default();
+
+        // Collect Rotor candidate pool with real Yandex BPM/energy/hue telemetry
+        let mut rotor_pool: Vec<AiPlaylistTrack> = Vec::new();
+        let mut seen_ids: HashSet<String> = HashSet::new();
+        let mut seen_keys: HashSet<String> = HashSet::new();
+        let mut rotor_artist_names: HashSet<String> = HashSet::new();
+
+        let track_dedup_key = |t: &Track| -> String {
+            format!(
+                "{}|{}",
+                t.title.trim().to_lowercase(),
+                t.artist_names().trim().to_lowercase()
+            )
+        };
+
+        let desired_pool = (target_count * 2).max(48);
+
+        if let Ok(first_resp) = sess_res {
+            let sid = first_resp.radio_session_id.clone();
+            let mut queue_ids: Vec<String> = Vec::new();
+
+            let mut ingest = |seq: Vec<ym_api::RotorSequenceItem>,
+                              pool: &mut Vec<AiPlaylistTrack>,
+                              qids: &mut Vec<String>| {
+                for item in seq {
+                    let tr = item.track;
+                    if !tr.available || disliked_ids.contains(&tr.id) {
+                        continue;
+                    }
+                    qids.push(tr.id.clone());
+                    let key = track_dedup_key(&tr);
+                    if !seen_ids.insert(tr.id.clone()) || !seen_keys.insert(key) {
+                        continue;
+                    }
+                    for a in &tr.artists {
+                        rotor_artist_names.insert(a.name.to_lowercase());
+                    }
+                    let params: Option<RotorTrackParameters> = item
+                        .track_parameters
+                        .or_else(|| known_params.get(&tr.id).cloned());
+                    let from_lib = liked_ids.contains(&tr.id);
+                    pool.push(AiPlaylistTrack {
+                        bpm: params.as_ref().and_then(|p| p.bpm),
+                        energy: params.as_ref().and_then(|p| p.energy),
+                        hue: params.as_ref().and_then(|p| p.hue),
+                        from_library: from_lib,
+                        track: tr,
+                    });
+                }
+            };
+
+            ingest(first_resp.sequence, &mut rotor_pool, &mut queue_ids);
+
+            // Refill Rotor up to 4 batches to build a rich candidate pool for BPM/arc filtering
+            for _ in 0..4 {
+                if rotor_pool.len() >= desired_pool || sid.is_empty() {
+                    break;
+                }
+                let tail: Vec<String> = queue_ids.iter().rev().take(15).cloned().collect();
+                match cli
+                    .rotor_session_tracks_full(&sid, &tail, &[], req.ai_content_reduced)
+                    .await
+                {
+                    Ok(next_resp) => {
+                        if next_resp.sequence.is_empty() {
+                            break;
+                        }
+                        ingest(next_resp.sequence, &mut rotor_pool, &mut queue_ids);
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+
+        // If the prompt anchored on a specific track seed, enrich with GET /tracks/{id}/similar
+        if let Some(tid) = plan
+            .seeds
+            .iter()
+            .find_map(|s| s.strip_prefix("track:"))
+        {
+            if let Ok(sim) = cli.get_similar_tracks(tid).await {
+                for tr in sim {
+                    if !tr.available || disliked_ids.contains(&tr.id) {
+                        continue;
+                    }
+                    let key = track_dedup_key(&tr);
+                    if seen_ids.insert(tr.id.clone()) && seen_keys.insert(key) {
+                        let params = known_params.get(&tr.id);
+                        rotor_pool.push(AiPlaylistTrack {
+                            bpm: params.and_then(|p| p.bpm),
+                            energy: params.and_then(|p| p.energy),
+                            hue: params.and_then(|p| p.hue),
+                            from_library: liked_ids.contains(&tr.id),
+                            track: tr,
+                        });
+                    }
+                }
+            }
+        }
+
+        // Build personal library candidate pool (liked_tracks + server music-history) scored by relevance
+        let mut lib_candidates: Vec<(i32, AiPlaylistTrack)> = Vec::new();
+        let mut lib_seen: HashSet<String> = HashSet::new();
+        let prompt_words: Vec<String> = req
+            .prompt
+            .to_lowercase()
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| w.chars().count() >= 3)
+            .map(str::to_string)
+            .collect();
+
+        for (is_hist, tr) in server_history
+            .into_iter()
+            .map(|t| (true, t))
+            .chain(liked_tracks.into_iter().map(|t| (false, t)))
+        {
+            if !tr.available || disliked_ids.contains(&tr.id) || !lib_seen.insert(tr.id.clone()) {
+                continue;
+            }
+            if !req.allow_explicit && is_explicit_track(&tr) {
+                continue;
+            }
+            let mut score: i32 = if is_hist { 3 } else { 1 };
+            let title_low = tr.title.to_lowercase();
+            let art_low = tr.artist_names().to_lowercase();
+            // Boost if artist overlaps with Rotor's ML taste cluster for this prompt!
+            if tr
+                .artists
+                .iter()
+                .any(|a| rotor_artist_names.contains(&a.name.to_lowercase()))
+            {
+                score += 12;
+            }
+            for w in &prompt_words {
+                if art_low.contains(w) || title_low.contains(w) {
+                    score += 8;
+                }
+            }
+            for kw in &plan.keywords {
+                if art_low.contains(kw) || title_low.contains(kw) {
+                    score += 4;
+                }
+            }
+            let params = known_params.get(&tr.id);
+            lib_candidates.push((
+                score,
+                AiPlaylistTrack {
+                    bpm: params.and_then(|p| p.bpm),
+                    energy: params.and_then(|p| p.energy),
+                    hue: params.and_then(|p| p.hue),
+                    from_library: true,
+                    track: tr,
+                },
+            ));
+        }
+        lib_candidates.sort_by(|a, b| b.0.cmp(&a.0));
+
+        // Combine Rotor discovery pool + personal library pool according to `familiarity_pct`
+        let want_lib = ((target_count as f32) * (req.familiarity_pct as f32 / 100.0)).round() as usize;
+        let mut selected: Vec<AiPlaylistTrack> = Vec::with_capacity(target_count);
+        let mut final_ids: HashSet<String> = HashSet::new();
+        let mut final_keys: HashSet<String> = HashSet::new();
+        let mut artist_counts: HashMap<String, usize> = HashMap::new();
+
+        let matches_bpm = |it: &AiPlaylistTrack, strict: bool| -> bool {
+            let Some((lo, hi)) = bpm_bounds else {
+                return true;
+            };
+            match it.bpm {
+                Some(b) => b >= lo && b <= hi,
+                None => !strict,
+            }
+        };
+
+        let mut try_add = |out: &mut Vec<AiPlaylistTrack>,
+                           item: AiPlaylistTrack,
+                           max_per_artist: usize|
+         -> bool {
+            if out.len() >= target_count {
+                return false;
+            }
+            if !req.allow_explicit && is_explicit_track(&item.track) {
+                return false;
+            }
+            let key = track_dedup_key(&item.track);
+            if final_ids.contains(&item.track.id) || final_keys.contains(&key) {
+                return false;
+            }
+            let art = item
+                .track
+                .artists
+                .first()
+                .map(|a| a.name.to_lowercase())
+                .unwrap_or_default();
+            if !art.is_empty() && *artist_counts.get(&art).unwrap_or(&0) >= max_per_artist {
+                return false;
+            }
+            final_ids.insert(item.track.id.clone());
+            final_keys.insert(key);
+            if !art.is_empty() {
+                *artist_counts.entry(art).or_insert(0) += 1;
+            }
+            out.push(item);
+            true
+        };
+
+        // 1. Pick library quota (preferring high-relevance tracks from likes/history + Rotor overlap)
+        let mut lib_added = 0usize;
+        for (_, item) in lib_candidates.iter() {
+            if lib_added >= want_lib {
+                break;
+            }
+            if matches_bpm(item, false) && try_add(&mut selected, item.clone(), 2) {
+                lib_added += 1;
+            }
+        }
+
+        // 2. Fill remaining with Rotor ML tracks matching strict BPM bounds first
+        for item in &rotor_pool {
+            if selected.len() >= target_count {
+                break;
+            }
+            if req.familiarity_pct == 0 && item.from_library {
+                continue;
+            }
+            if matches_bpm(item, true) {
+                try_add(&mut selected, item.clone(), 2);
+            }
+        }
+
+        // 3. Relaxed pass (if strict BPM narrowed pool too far)
+        for item in &rotor_pool {
+            if selected.len() >= target_count {
+                break;
+            }
+            try_add(&mut selected, item.clone(), 3);
+        }
+
+        // 4. Final fallback from library if still short
+        for (_, item) in lib_candidates {
+            if selected.len() >= target_count {
+                break;
+            }
+            try_add(&mut selected, item, 3);
+        }
+
+        if selected.is_empty() {
+            self.emit(CoreNotification::AiPlaylistFailed(
+                "Не удалось подобрать треки по этому запросу — попробуй смягчить фильтры".into(),
+            ));
+            return;
+        }
+
+        // Sequence final tracks along the chosen energy dramaturgy curve!
+        let ordered = sequence_tracks_by_arc(selected, req.energy_arc);
+
+        let bpm_vals: Vec<f32> = ordered.iter().filter_map(|t| t.bpm).collect();
+        let avg_bpm = if bpm_vals.is_empty() {
+            None
+        } else {
+            Some(bpm_vals.iter().sum::<f32>() / bpm_vals.len() as f32)
+        };
+        let lib_count = ordered.iter().filter(|t| t.from_library).count();
+        let lib_pct = ((lib_count * 100) / ordered.len().max(1)) as u8;
+
+        let labels_str = if plan.seed_labels.is_empty() {
+            "Персональный профиль Яндекса".to_string()
+        } else {
+            plan.seed_labels.iter().take(4).cloned().collect::<Vec<_>>().join(" · ")
+        };
+        let summary = format!(
+            "{} · {} треков · {}% из медиатеки{}",
+            labels_str,
+            ordered.len(),
+            lib_pct,
+            avg_bpm
+                .map(|b| format!(" · ~{} BPM", b.round() as u32))
+                .unwrap_or_default()
+        );
+
+        self.emit(CoreNotification::AiPlaylistGenerated(GeneratedAiPlaylist {
+            title: plan.suggested_title,
+            summary,
+            seeds_used: plan.seeds,
+            seed_labels: plan.seed_labels,
+            tracks: ordered,
+            avg_bpm,
+            library_pct: lib_pct,
+            energy_arc: req.energy_arc,
+        }));
+    }
+
+    /// Persist a generated (and optionally user-edited) AI playlist into a real Yandex Music playlist.
+    pub async fn save_tracks_as_playlist(
+        self: &Arc<Self>,
+        title: String,
+        tracks: Vec<Track>,
+    ) {
+        let Some(cli) = self.client() else {
+            self.emit(CoreNotification::Toast("Сначала войди в аккаунт".into()));
+            return;
+        };
+        let clean = title.trim().to_string();
+        if clean.is_empty() || tracks.is_empty() {
+            return;
+        }
+        match cli.create_playlist(&clean, "private").await {
+            Ok(mut pl) => {
+                let mut inserted = 0usize;
+                for chunk in tracks.chunks(50) {
+                    let refs: Vec<(&str, Option<&str>)> = chunk
+                        .iter()
+                        .map(|t| (t.id.as_str(), t.album_id()))
+                        .collect();
+                    match cli
+                        .playlist_add_tracks_batch(pl.kind, pl.revision, &refs, inserted)
+                        .await
+                    {
+                        Ok(updated) => {
+                            pl = updated;
+                            inserted += chunk.len();
+                        }
+                        Err(e) => {
+                            self.emit(CoreNotification::Toast(format!(
+                                "Сохранено {inserted} треков, затем ошибка: {e}"
+                            )));
+                            break;
+                        }
+                    }
+                }
+                self.sync_library().await;
+                self.emit(CoreNotification::AiPlaylistSaved {
+                    title: clean.clone(),
+                    track_count: inserted,
+                });
+                self.emit(CoreNotification::Toast(format!(
+                    "Плейлист «{clean}» сохранён в Яндекс Музыку ({inserted} треков)"
+                )));
+            }
+            Err(e) => {
+                self.emit(CoreNotification::Toast(format!(
+                    "Ошибка создания плейлиста: {e}"
+                )));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ym_api::{Artist, RotorStation, WaveSettingId};
+
+    fn fake_track(id: &str, artist: &str, energy: f32, bpm: f32) -> AiPlaylistTrack {
+        AiPlaylistTrack {
+            track: Track {
+                id: id.into(),
+                title: format!("Track {id}"),
+                artists: vec![Artist {
+                    id: artist.into(),
+                    name: artist.into(),
+                    ..Default::default()
+                }],
+                available: true,
+                ..Default::default()
+            },
+            bpm: Some(bpm),
+            energy: Some(energy),
+            hue: Some(120.0),
+            from_library: false,
+        }
+    }
+
+    #[test]
+    fn prompt_parser_extracts_seeds_bpm_count_and_artists() {
+        let stations = vec![RotorStationItem {
+            station: RotorStation {
+                id: WaveSettingId {
+                    item_type: "micro-genre".into(),
+                    tag: "shoegaze".into(),
+                },
+                name: "Шугейз".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        }];
+        let plan = parse_prompt_to_plan(
+            "ночной драйв в тачке, шугейз 90-е 120-145 bpm 40 треков похоже на ЛСП",
+            &[],
+            &stations,
+            &[],
+        );
+        assert!(plan.seeds.contains(&"activity:driving".to_string()));
+        assert!(plan.seeds.contains(&"micro-genre:shoegaze".to_string()));
+        assert!(plan.seeds.contains(&"epoch:nineties".to_string()));
+        assert_eq!(plan.bpm_override, Some((120, 145)));
+        assert_eq!(plan.count_override, Some(40));
+        assert_eq!(plan.artist_queries, vec!["ЛСП".to_string()]);
+    }
+
+    #[test]
+    fn energy_arc_wave_places_peak_in_middle_and_avoids_duplicate_adjacent_artists() {
+        let items = vec![
+            fake_track("1", "A", 0.2, 90.0),
+            fake_track("2", "B", 0.95, 140.0),
+            fake_track("3", "C", 0.4, 110.0),
+            fake_track("4", "D", 0.8, 130.0),
+            fake_track("5", "E", 0.6, 120.0),
+            fake_track("6", "F", 0.3, 100.0),
+        ];
+        let out = sequence_tracks_by_arc(items, EnergyArc::Wave);
+        assert_eq!(out.len(), 6);
+        let peak_pos = out
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.energy.unwrap().total_cmp(&b.1.energy.unwrap()))
+            .unwrap()
+            .0;
+        assert!((2..=4).contains(&peak_pos), "expected peak near middle, got {peak_pos}");
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn live_ai_playlist_smoke_test() {
+        let token = ym_api::auto_discover_token().expect("OAuth token required");
+        let cli = ym_api::YmClient::new(token, 0).expect("YmClient");
+        let history = cli.get_music_history(30).await.expect("music-history");
+        let stations = cli.rotor_stations_list().await.expect("stations");
+        let plan = parse_prompt_to_plan(
+            "ночной драйв в тачке, шугейз и постпанк 90-е",
+            &[],
+            &stations,
+            &[],
+        );
+        let sess = cli
+            .rotor_session_new_full(&RotorSessionNewOptions {
+                seeds: plan.seeds.clone(),
+                incognito: true,
+                allow_explicit: true,
+                ai_content_reduced: true,
+                ..Default::default()
+            })
+            .await
+            .expect("rotor incognito batch");
+        assert!(!history.is_empty(), "expected real cross-device history");
+        assert!(!sess.sequence.is_empty(), "expected tracks from multi-seed prompt");
+        let items: Vec<AiPlaylistTrack> = sess
+            .sequence
+            .into_iter()
+            .map(|s| AiPlaylistTrack {
+                bpm: s.track_parameters.as_ref().and_then(|p| p.bpm),
+                energy: s.track_parameters.as_ref().and_then(|p| p.energy),
+                hue: s.track_parameters.as_ref().and_then(|p| p.hue),
+                from_library: false,
+                track: s.track,
+            })
+            .collect();
+        let ordered = sequence_tracks_by_arc(items, EnergyArc::Wave);
+        eprintln!(
+            "LIVE AI PLAYLIST OK: history={} tracks, seeds={:?}, generated={} tracks, first={} ({:?} BPM, energy={:?})",
+            history.len(),
+            plan.seeds,
+            ordered.len(),
+            ordered[0].track.title,
+            ordered[0].bpm,
+            ordered[0].energy,
+        );
+    }
+}

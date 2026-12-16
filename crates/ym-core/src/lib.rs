@@ -1,3 +1,4 @@
+mod ai_playlist;
 mod dj;
 mod library;
 mod media_sync;
@@ -8,6 +9,9 @@ mod types;
 pub mod updater;
 mod wave;
 
+pub use ai_playlist::{
+    AiPlaylistRequest, AiPlaylistTrack, BpmBand, EnergyArc, GeneratedAiPlaylist,
+};
 pub use types::{CoreNotification, PlayerUiState};
 
 use anyhow::Result;
