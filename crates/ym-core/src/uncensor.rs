@@ -1,5 +1,5 @@
 use parking_lot::RwLock;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::Duration;
 use ym_api::{Track, YmClient};
@@ -7,13 +7,88 @@ use ym_api::{Track, YmClient};
 const MAX_DURATION_DIFF_MS: u64 = 12_000;
 const MAX_CACHE_ENTRIES: usize = 1000;
 
-/// Parsed replacement manifest following the open `list_v2.json` schema (`sources[].tracksStorages[]`
-/// and `sources[].tracks[id].__fckCensor.audioSourceId`).
+/// Verified community replacement manifest preset (`list_v2.json` or v1 `list.json`).
+#[derive(Debug, Clone, Copy)]
+pub struct KnownUncensorManifest {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub hint: &'static str,
+    pub url: &'static str,
+}
+
+pub const KNOWN_UNCENSOR_MANIFESTS: &[KnownUncensorManifest] = &[
+    KnownUncensorManifest {
+        id: "fkcensor",
+        name: "FkCensorData",
+        hint: "~3 300 треков · база F_ckCensor",
+        url: "https://raw.githubusercontent.com/fcensor-data/FkCensorData/main/list_v2.json",
+    },
+    KnownUncensorManifest {
+        id: "ymcensure",
+        name: "YMcensure Merged",
+        hint: "~3 300 треков · объединённый индекс",
+        url: "https://raw.githubusercontent.com/colm2dy/YMcensure/main/merged_list_v2.json",
+    },
+    KnownUncensorManifest {
+        id: "volna",
+        name: "Volna Uncensored",
+        hint: "~2 700 треков · доп. база и зеркала",
+        url: "https://raw.githubusercontent.com/Kamilhik/Volna-Uncensored-Data/main/list_v2.json",
+    },
+    KnownUncensorManifest {
+        id: "fckcensor",
+        name: "FckCensorData",
+        hint: "~1 500 треков · база Hazzz895/FckCensor",
+        url: "https://raw.githubusercontent.com/Hazzz895/FckCensorData/main/list_v2.json",
+    },
+    KnownUncensorManifest {
+        id: "ymliberty",
+        name: "YM Liberty DB",
+        hint: "~1 500 треков · зеркало HuggingFace (v1)",
+        url: "https://raw.githubusercontent.com/gagayhhad-tech/ym-liberty-db/main/list.json",
+    },
+    KnownUncensorManifest {
+        id: "fckcensor_add",
+        name: "FckCensor Additional",
+        hint: "доп. комьюнити-подборка",
+        url: "https://raw.githubusercontent.com/seuyh/FckCensorDataAdditional/main/list_v2.json",
+    },
+];
+
+/// Status of an individual loaded manifest source.
+#[derive(Debug, Clone)]
+pub struct ManifestSourceStatus {
+    pub url: String,
+    pub track_count: usize,
+    pub error: Option<String>,
+}
+
+/// Parsed replacement manifest following `list_v2.json` (`sources[].tracksStorages[]` and
+/// `sources[].tracks[id].__fckCensor.audioSourceId`) or v1 `list.json` (`tracks` map).
 #[derive(Debug, Clone, Default)]
 pub struct ReplacementManifest {
     pub source_url: String,
     pub audio_urls: HashMap<String, Vec<String>>,
     pub audio_source_ids: HashMap<String, String>,
+}
+
+impl ReplacementManifest {
+    pub fn unique_track_count(&self) -> usize {
+        let mut keys: HashSet<&str> = self.audio_urls.keys().map(String::as_str).collect();
+        keys.extend(self.audio_source_ids.keys().map(String::as_str));
+        keys.len()
+    }
+
+    pub fn merge_from(&mut self, other: ReplacementManifest) {
+        for (tid, urls) in other.audio_urls {
+            for u in urls {
+                push_unique_url(&mut self.audio_urls, tid.clone(), u);
+            }
+        }
+        for (tid, alt_id) in other.audio_source_ids {
+            self.audio_source_ids.entry(tid).or_insert(alt_id);
+        }
+    }
 }
 
 fn push_unique_url(map: &mut HashMap<String, Vec<String>>, id: String, url: String) {
@@ -40,77 +115,90 @@ fn json_id_string(v: &serde_json::Value) -> Option<String> {
     }
 }
 
-/// Parse a `list_v2.json` replacement manifest into track audio URLs and catalog `audioSourceId` mappings.
+/// Parse a `list_v2.json` (`sources[]`) or v1 `list.json` (`tracks` map) replacement manifest.
 pub fn parse_list_v2_manifest(json_str: &str, source_url: String) -> anyhow::Result<ReplacementManifest> {
     let root: serde_json::Value = serde_json::from_str(json_str)
         .map_err(|e| anyhow::anyhow!("Некорректный JSON манифеста: {e}"))?;
-    let sources = root
-        .get("sources")
-        .and_then(|v| v.as_array())
-        .ok_or_else(|| anyhow::anyhow!("В манифесте отсутствует массив sources"))?;
 
     let mut manifest = ReplacementManifest {
         source_url,
         ..Default::default()
     };
 
-    for src in sources {
-        if let Some(tracks_obj) = src.get("tracks").and_then(|v| v.as_object()) {
-            for (tid, val) in tracks_obj {
-                if let Some(alt_id) = val
-                    .get("__fckCensor")
-                    .and_then(|fc| fc.get("audioSourceId"))
-                    .and_then(json_id_string)
-                {
-                    manifest
-                        .audio_source_ids
-                        .entry(tid.clone())
-                        .or_insert(alt_id);
-                }
-            }
-        }
-
-        if let Some(storages) = src.get("tracksStorages").and_then(|v| v.as_array()) {
-            for storage in storages {
-                let url_template = storage.get("urlTemplate").and_then(|v| v.as_str());
-
-                if let (Some(tmpl), Some(track_ids)) = (
-                    url_template,
-                    storage.get("trackIds").and_then(|v| v.as_array()),
-                ) {
-                    for item in track_ids {
-                        let tid = json_id_string(item)
-                            .or_else(|| item.get("id").and_then(json_id_string));
-                        if let Some(id) = tid {
-                            let url = normalize_manifest_url(&tmpl.replace("%%", &id));
-                            push_unique_url(&mut manifest.audio_urls, id, url);
-                        }
+    if let Some(sources) = root.get("sources").and_then(|v| v.as_array()) {
+        for src in sources {
+            if let Some(tracks_obj) = src.get("tracks").and_then(|v| v.as_object()) {
+                for (tid, val) in tracks_obj {
+                    if let Some(alt_id) = val
+                        .get("__fckCensor")
+                        .and_then(|fc| fc.get("audioSourceId"))
+                        .and_then(json_id_string)
+                    {
+                        manifest
+                            .audio_source_ids
+                            .entry(tid.clone())
+                            .or_insert(alt_id);
                     }
                 }
+            }
 
-                if let Some(repl_obj) = storage.get("tracks").and_then(|v| v.as_object()) {
-                    for (tid, repl) in repl_obj {
-                        let raw_val = json_id_string(repl)
-                            .or_else(|| repl.get("url").and_then(json_id_string));
-                        if let Some(raw) = raw_val {
-                            let resolved = if !raw.contains("://") {
-                                if let Some(tmpl) = url_template {
-                                    normalize_manifest_url(&tmpl.replace("%%", &raw))
+            if let Some(storages) = src.get("tracksStorages").and_then(|v| v.as_array()) {
+                for storage in storages {
+                    let url_template = storage.get("urlTemplate").and_then(|v| v.as_str());
+
+                    if let (Some(tmpl), Some(track_ids)) = (
+                        url_template,
+                        storage.get("trackIds").and_then(|v| v.as_array()),
+                    ) {
+                        for item in track_ids {
+                            let tid = json_id_string(item)
+                                .or_else(|| item.get("id").and_then(json_id_string));
+                            if let Some(id) = tid {
+                                let url = normalize_manifest_url(&tmpl.replace("%%", &id));
+                                push_unique_url(&mut manifest.audio_urls, id, url);
+                            }
+                        }
+                    }
+
+                    if let Some(repl_obj) = storage.get("tracks").and_then(|v| v.as_object()) {
+                        for (tid, repl) in repl_obj {
+                            let raw_val = json_id_string(repl)
+                                .or_else(|| repl.get("url").and_then(json_id_string));
+                            if let Some(raw) = raw_val {
+                                let resolved = if !raw.contains("://") {
+                                    if let Some(tmpl) = url_template {
+                                        normalize_manifest_url(&tmpl.replace("%%", &raw))
+                                    } else {
+                                        normalize_manifest_url(&raw)
+                                    }
                                 } else {
                                     normalize_manifest_url(&raw)
-                                }
-                            } else {
-                                normalize_manifest_url(&raw)
-                            };
-                            push_unique_url(&mut manifest.audio_urls, tid.clone(), resolved);
+                                };
+                                push_unique_url(&mut manifest.audio_urls, tid.clone(), resolved);
+                            }
                         }
                     }
                 }
             }
         }
+        return Ok(manifest);
     }
 
-    Ok(manifest)
+    if let Some(tracks_obj) = root.get("tracks").and_then(|v| v.as_object()) {
+        for (tid, val) in tracks_obj {
+            let raw_val =
+                json_id_string(val).or_else(|| val.get("url").and_then(json_id_string));
+            if let Some(raw) = raw_val {
+                let resolved = normalize_manifest_url(&raw);
+                push_unique_url(&mut manifest.audio_urls, tid.clone(), resolved);
+            }
+        }
+        return Ok(manifest);
+    }
+
+    Err(anyhow::anyhow!(
+        "Неизвестный формат манифеста (ожидается list_v2.json или list.json)"
+    ))
 }
 
 /// Load a `list_v2.json` replacement manifest from an HTTP(S) URL or local JSON file path.
@@ -138,6 +226,62 @@ pub async fn load_manifest(http: &reqwest::Client, url_or_path: &str) -> anyhow:
         tokio::fs::read_to_string(&path).await?
     };
     parse_list_v2_manifest(&raw, src.to_string())
+}
+
+/// Load multiple manifests concurrently and merge them preserving priority order of `urls`.
+pub async fn load_manifests(
+    http: &reqwest::Client,
+    urls: &[String],
+) -> (ReplacementManifest, Vec<ManifestSourceStatus>) {
+    let mut join_set = tokio::task::JoinSet::new();
+    for (idx, raw_url) in urls.iter().enumerate() {
+        let cli = http.clone();
+        let u = raw_url.trim().to_string();
+        join_set.spawn(async move {
+            let res = load_manifest(&cli, &u).await;
+            (idx, u, res)
+        });
+    }
+
+    let mut ordered: Vec<(String, anyhow::Result<ReplacementManifest>)> = urls
+        .iter()
+        .map(|u| (u.trim().to_string(), Err(anyhow::anyhow!("Отменено"))))
+        .collect();
+    while let Some(joined) = join_set.join_next().await {
+        if let Ok((idx, u, res)) = joined {
+            if let Some(slot) = ordered.get_mut(idx) {
+                *slot = (u, res);
+            }
+        }
+    }
+
+    let mut merged = ReplacementManifest::default();
+    let mut statuses = Vec::with_capacity(ordered.len());
+    for (u, res) in ordered {
+        match res {
+            Ok(m) => {
+                let cnt = m.unique_track_count();
+                if merged.source_url.is_empty() {
+                    merged.source_url = u.clone();
+                }
+                merged.merge_from(m);
+                statuses.push(ManifestSourceStatus {
+                    url: u,
+                    track_count: cnt,
+                    error: None,
+                });
+            }
+            Err(e) => {
+                let msg: String = e.to_string().chars().take(100).collect();
+                statuses.push(ManifestSourceStatus {
+                    url: u,
+                    track_count: 0,
+                    error: Some(msg),
+                });
+            }
+        }
+    }
+    (merged, statuses)
 }
 
 const SUFFIX_MARKERS: &[&str] = &[
@@ -591,5 +735,45 @@ mod tests {
             m.audio_urls.get("666").map(Vec::as_slice),
             Some(&["https://cdn.example.com/666.flac".to_string()][..])
         );
+    }
+
+    #[test]
+    fn parse_v1_list_json_and_merge_manifests_preserves_priority() {
+        let v1_json = r#"{
+            "tracks": {
+                "31192330": "https://hf.example/31192330.mp3",
+                "777": { "url": "cdn.example/777.flac" }
+            }
+        }"#;
+        let v1 = parse_list_v2_manifest(v1_json, "https://hf.example/list.json".into()).unwrap();
+        assert_eq!(v1.unique_track_count(), 2);
+        assert_eq!(
+            v1.audio_urls.get("777").map(Vec::as_slice),
+            Some(&["https://cdn.example/777.flac".to_string()][..])
+        );
+
+        let v2_json = r#"{
+            "sources": [{
+                "tracks": { "111": { "__fckCensor": { "audioSourceId": "999" } } },
+                "tracksStorages": [{
+                    "urlTemplate": "mirror2.example/%%.mp3",
+                    "trackIds": [31192330, 888]
+                }]
+            }]
+        }"#;
+        let v2 = parse_list_v2_manifest(v2_json, "https://mirror2.example/list_v2.json".into()).unwrap();
+        let mut merged = v1;
+        merged.merge_from(v2);
+        assert_eq!(merged.unique_track_count(), 4);
+        assert_eq!(
+            merged.audio_urls.get("31192330").map(Vec::as_slice),
+            Some(
+                &[
+                    "https://hf.example/31192330.mp3".to_string(),
+                    "https://mirror2.example/31192330.mp3".to_string(),
+                ][..]
+            )
+        );
+        assert_eq!(merged.audio_source_ids.get("111").map(String::as_str), Some("999"));
     }
 }

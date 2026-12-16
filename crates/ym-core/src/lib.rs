@@ -63,6 +63,7 @@ pub struct PlayerCore {
     play_session_id: Arc<RwLock<String>>,
     preloaded_track_id: Arc<RwLock<Option<String>>>,
     preloaded_track_meta: Arc<RwLock<Option<Track>>>,
+    preloaded_track_badges: Arc<RwLock<Option<(String, String, Option<String>)>>>,
     last_finished_counter: Arc<RwLock<u64>>,
     play_generation: Arc<std::sync::atomic::AtomicU64>,
     loading_inflight: Arc<std::sync::atomic::AtomicUsize>,
@@ -227,6 +228,7 @@ impl PlayerCore {
             play_session_id: Arc::new(RwLock::new(Uuid::new_v4().to_string())),
             preloaded_track_id: Arc::new(RwLock::new(None)),
             preloaded_track_meta: Arc::new(RwLock::new(None)),
+            preloaded_track_badges: Arc::new(RwLock::new(None)),
             last_finished_counter: Arc::new(RwLock::new(0)),
             play_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             loading_inflight: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
@@ -246,20 +248,19 @@ impl PlayerCore {
             sleep_fade_orig_vol: Arc::new(RwLock::new(None)),
         });
 
-        // Background task 0b: Preload user-configured replacement manifest if enabled
+        // Background task 0b: Preload user-configured replacement manifests if enabled
         if core.state.read().settings.modules.prefer_original_tracks
             && !core
                 .state
                 .read()
                 .settings
                 .modules
-                .uncensor_manifest_url
-                .trim()
+                .effective_uncensor_manifest_urls()
                 .is_empty()
         {
             let core_man = core.clone();
             tokio::spawn(async move {
-                core_man.reload_uncensor_manifest(false).await;
+                core_man.reload_uncensor_manifests(false).await;
             });
         }
 

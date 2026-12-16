@@ -442,11 +442,6 @@ impl YmApp {
                 if self.module_jam_url_input.is_empty() && !m.jam_last_url.is_empty() {
                     self.module_jam_url_input = m.jam_last_url.clone();
                 }
-                if self.module_uncensor_manifest_input.is_empty()
-                    && !m.uncensor_manifest_url.is_empty()
-                {
-                    self.module_uncensor_manifest_input = m.uncensor_manifest_url.clone();
-                }
             }
             _ => {}
         }

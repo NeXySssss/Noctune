@@ -85,6 +85,7 @@ pub enum AudioCommand {
 #[derive(Debug, Clone)]
 pub struct AudioTelemetry {
     pub track_id: Option<String>,
+    pub stream_quality: Option<String>,
     pub position_secs: f64,
     pub duration_secs: f64,
     pub is_playing: bool,
@@ -108,6 +109,7 @@ impl Default for AudioTelemetry {
     fn default() -> Self {
         Self {
             track_id: None,
+            stream_quality: None,
             position_secs: 0.0,
             duration_secs: 0.0,
             is_playing: false,
@@ -382,8 +384,85 @@ impl AudioEngine {
     }
 }
 
+fn format_stream_quality(
+    cp: &symphonia::core::codecs::CodecParameters,
+    byte_len: Option<u64>,
+    req_duration_ms: u64,
+) -> Option<String> {
+    use symphonia::core::codecs::{
+        CODEC_TYPE_AAC, CODEC_TYPE_ALAC, CODEC_TYPE_FLAC, CODEC_TYPE_MP3, CODEC_TYPE_OPUS,
+        CODEC_TYPE_PCM_F32LE, CODEC_TYPE_PCM_F64LE, CODEC_TYPE_PCM_S16BE, CODEC_TYPE_PCM_S16LE,
+        CODEC_TYPE_PCM_S24BE, CODEC_TYPE_PCM_S24LE, CODEC_TYPE_PCM_S32BE, CODEC_TYPE_PCM_S32LE,
+        CODEC_TYPE_PCM_S8, CODEC_TYPE_PCM_U16LE, CODEC_TYPE_PCM_U24LE, CODEC_TYPE_PCM_U32LE,
+        CODEC_TYPE_PCM_U8, CODEC_TYPE_VORBIS,
+    };
+
+    let (codec_label, is_lossless) = match cp.codec {
+        CODEC_TYPE_FLAC => ("FLAC", true),
+        CODEC_TYPE_ALAC => ("ALAC", true),
+        CODEC_TYPE_PCM_S16LE
+        | CODEC_TYPE_PCM_S24LE
+        | CODEC_TYPE_PCM_S32LE
+        | CODEC_TYPE_PCM_F32LE
+        | CODEC_TYPE_PCM_F64LE
+        | CODEC_TYPE_PCM_U8
+        | CODEC_TYPE_PCM_S16BE
+        | CODEC_TYPE_PCM_S24BE
+        | CODEC_TYPE_PCM_S32BE
+        | CODEC_TYPE_PCM_S8
+        | CODEC_TYPE_PCM_U16LE
+        | CODEC_TYPE_PCM_U24LE
+        | CODEC_TYPE_PCM_U32LE => ("PCM", true),
+        CODEC_TYPE_MP3 => ("MP3", false),
+        CODEC_TYPE_AAC => ("AAC", false),
+        CODEC_TYPE_VORBIS => ("OGG", false),
+        CODEC_TYPE_OPUS => ("OPUS", false),
+        _ => return None,
+    };
+
+    if is_lossless {
+        let bits = cp.bits_per_sample.or(cp.bits_per_coded_sample);
+        let sr = cp.sample_rate.map(|hz| {
+            if hz % 1000 == 0 {
+                format!("{}k", hz / 1000)
+            } else {
+                format!("{:.1}k", hz as f64 / 1000.0)
+            }
+        });
+        return Some(match (bits, sr) {
+            (Some(b), Some(s)) => format!("{codec_label} {b}/{s}"),
+            (None, Some(s)) => format!("{codec_label} {s}"),
+            _ => codec_label.to_string(),
+        });
+    }
+
+    let dur_secs = match (cp.n_frames, cp.sample_rate) {
+        (Some(frames), Some(rate)) if frames > 0 && rate > 0 => frames as f64 / rate as f64,
+        _ => req_duration_ms as f64 / 1000.0,
+    };
+    if let Some(bytes) = byte_len.filter(|&b| b > 0) {
+        if dur_secs > 1.0 {
+            let raw_kbps = (bytes as f64 * 8.0) / (dur_secs * 1000.0);
+            const TIERS: &[u32] = &[64, 96, 128, 160, 192, 224, 256, 320];
+            let snapped = TIERS
+                .iter()
+                .copied()
+                .min_by(|a, b| {
+                    (raw_kbps - *a as f64)
+                        .abs()
+                        .total_cmp(&(raw_kbps - *b as f64).abs())
+                })
+                .filter(|t| (raw_kbps - *t as f64).abs() <= 12.0)
+                .unwrap_or_else(|| (raw_kbps.round() as u32).clamp(32, 1500));
+            return Some(format!("{codec_label} {snapped}"));
+        }
+    }
+    Some(codec_label.to_string())
+}
+
 struct ActiveDecoder {
     req: PlayTrackRequest,
+    stream_quality: Option<String>,
     format: Box<dyn FormatReader>,
     decoder: Box<dyn symphonia::core::codecs::Decoder>,
     track_id_num: u32,
@@ -399,6 +478,7 @@ struct ActiveDecoder {
 impl ActiveDecoder {
     fn open(req: PlayTrackRequest) -> Result<Self> {
         let media_src = open_media_source(&req.media)?;
+        let byte_len = media_src.byte_len();
         let mss = MediaSourceStream::new(media_src, Default::default());
         let mut hint = Hint::new();
         if let Some(ext) = req.media.extension_hint() {
@@ -421,6 +501,7 @@ impl ActiveDecoder {
             .ok_or_else(|| anyhow::anyhow!("No audio track found in stream"))?;
         let track_id_num = track.id;
         let src_rate = track.codec_params.sample_rate.unwrap_or(44_100);
+        let stream_quality = format_stream_quality(&track.codec_params, byte_len, req.duration_ms);
 
         let decoder =
             symphonia::default::get_codecs().make(&track.codec_params, &DecoderOptions::default())?;
@@ -438,6 +519,7 @@ impl ActiveDecoder {
 
         Ok(Self {
             req,
+            stream_quality,
             format,
             decoder,
             track_id_num,
@@ -661,6 +743,7 @@ fn decoder_loop(
                     {
                         let mut t = telemetry.lock();
                         t.track_id = Some(req.track_id.clone());
+                        t.stream_quality = None;
                         t.duration_secs = req.duration_ms as f64 / 1000.0;
                         t.is_buffering = true;
                         t.last_error = None;
@@ -716,10 +799,12 @@ fn decoder_loop(
                                 .as_ref()
                                 .map(|a| a.camelot.clone())
                                 .filter(|s| !s.is_empty());
+                            let stream_quality = dec.stream_quality.clone();
                             active = Some(dec);
                             flush_ring = true;
                             {
                                 let mut t = telemetry.lock();
+                                t.stream_quality = stream_quality;
                                 t.is_buffering = false;
                                 t.is_playing = req.start_playing;
                                 t.current_bpm = cur_bpm;
@@ -733,6 +818,7 @@ fn decoder_loop(
                             tracing::error!("Failed to open audio stream for {}: {e:#}", req.track_id);
                             active = None;
                             let mut t = telemetry.lock();
+                            t.stream_quality = None;
                             t.is_buffering = false;
                             t.is_playing = false;
                             t.last_error = Some(format!("Ошибка декодирования: {e}"));
@@ -874,6 +960,7 @@ fn decoder_loop(
                     base_pos_frames.store(0, Ordering::Relaxed);
                     shared.played_frames.store(0, Ordering::Relaxed);
                     let mut t = telemetry.lock();
+                    t.stream_quality = None;
                     t.is_playing = false;
                     t.is_buffering = false;
                     t.dj_mixing = false;
@@ -1265,10 +1352,12 @@ fn decoder_loop(
 
                 base_pos_frames.store(cur_deck_b_pos, Ordering::Relaxed);
                 shared.played_frames.store(0, Ordering::Relaxed);
+                let next_q = next_dec.stream_quality.clone();
                 active = Some(next_dec);
 
                 let mut t = telemetry.lock();
                 t.track_id = Some(next_id.clone());
+                t.stream_quality = next_q;
                 t.duration_secs = next_dur;
                 t.gapless_switched_track_id = Some(next_id);
                 t.finished_counter = t.finished_counter.wrapping_add(1);
@@ -1374,10 +1463,12 @@ fn decoder_loop(
 
                     base_pos_frames.store(cur_deck_b_pos, Ordering::Relaxed);
                     shared.played_frames.store(0, Ordering::Relaxed);
+                    let next_q = next_dec.stream_quality.clone();
                     active = Some(next_dec);
 
                     let mut t = telemetry.lock();
                     t.track_id = Some(next_id.clone());
+                    t.stream_quality = next_q;
                     t.duration_secs = next_dur;
                     t.gapless_switched_track_id = Some(next_id);
                     t.finished_counter = t.finished_counter.wrapping_add(1);
@@ -1442,9 +1533,11 @@ fn decoder_loop(
                         .filter(|s| !s.is_empty());
                     base_pos_frames.store(0, Ordering::Relaxed);
                     shared.played_frames.store(0, Ordering::Relaxed);
+                    let next_q = next_dec.stream_quality.clone();
                     active = Some(next_dec);
                     let mut t = telemetry.lock();
                     t.track_id = Some(next_id.clone());
+                    t.stream_quality = next_q;
                     t.duration_secs = next_dur;
                     t.gapless_switched_track_id = Some(next_id);
                     t.finished_counter = t.finished_counter.wrapping_add(1);
@@ -1466,6 +1559,7 @@ fn decoder_loop(
                     active = None;
                     shared.playing.store(false, Ordering::Release);
                     let mut t = telemetry.lock();
+                    t.stream_quality = None;
                     t.is_playing = false;
                     t.finished_counter = t.finished_counter.wrapping_add(1);
                 }
@@ -1561,7 +1655,7 @@ fn push_scaled(
 
 #[cfg(test)]
 mod tests {
-    use super::{AudioTelemetry, SpeedPitchProcessor};
+    use super::{format_stream_quality, AudioTelemetry, SpeedPitchProcessor};
     use crate::dsp::OUTPUT_SAMPLE_RATE;
     use std::f32::consts::PI;
 
@@ -1641,5 +1735,59 @@ mod tests {
         assert_eq!(proc.speed(), 1.0);
         assert_eq!(proc.pitch_semitones(), 0.0);
         assert!(proc.is_bypass());
+    }
+
+    #[test]
+    fn test_format_stream_quality_variants() {
+        use symphonia::core::codecs::{
+            CodecParameters, CODEC_TYPE_AAC, CODEC_TYPE_FLAC, CODEC_TYPE_MP3, CODEC_TYPE_OPUS,
+        };
+
+        let mut cp_flac24 = CodecParameters::new();
+        cp_flac24
+            .for_codec(CODEC_TYPE_FLAC)
+            .with_sample_rate(96_000)
+            .with_bits_per_sample(24);
+        assert_eq!(
+            format_stream_quality(&cp_flac24, None, 180_000).as_deref(),
+            Some("FLAC 24/96k")
+        );
+
+        let mut cp_flac16 = CodecParameters::new();
+        cp_flac16
+            .for_codec(CODEC_TYPE_FLAC)
+            .with_sample_rate(44_100)
+            .with_bits_per_sample(16);
+        assert_eq!(
+            format_stream_quality(&cp_flac16, None, 180_000).as_deref(),
+            Some("FLAC 16/44.1k")
+        );
+
+        // MP3 320 kbps with ~220 KiB ID3v2 cover art tag
+        let mut cp_mp3 = CodecParameters::new();
+        cp_mp3
+            .for_codec(CODEC_TYPE_MP3)
+            .with_sample_rate(44_100)
+            .with_n_frames(225 * 44_100);
+        let bytes_mp3_with_art = (225 * 320 * 1000 / 8) + 220_000;
+        assert_eq!(
+            format_stream_quality(&cp_mp3, Some(bytes_mp3_with_art as u64), 225_000).as_deref(),
+            Some("MP3 320")
+        );
+
+        let mut cp_aac = CodecParameters::new();
+        cp_aac.for_codec(CODEC_TYPE_AAC).with_sample_rate(44_100);
+        let bytes_aac = 180 * 256 * 1000 / 8;
+        assert_eq!(
+            format_stream_quality(&cp_aac, Some(bytes_aac as u64), 180_000).as_deref(),
+            Some("AAC 256")
+        );
+
+        let mut cp_opus = CodecParameters::new();
+        cp_opus.for_codec(CODEC_TYPE_OPUS).with_sample_rate(48_000);
+        assert_eq!(
+            format_stream_quality(&cp_opus, None, 180_000).as_deref(),
+            Some("OPUS")
+        );
     }
 }

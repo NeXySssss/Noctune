@@ -469,11 +469,12 @@ impl PlayerCore {
         let expected_id = next.id.clone();
         let me = self.clone();
         self.rt_handle.spawn(async move {
-            if let Ok((req, _, _)) = me.resolve_track_request(&next, true).await {
+            if let Ok((req, badge, uncensor_badge)) = me.resolve_track_request(&next, true).await {
                 // Drop stale async preload if repeat mode or queue changed while resolving!
                 if me.preloaded_track_id.read().as_deref() != Some(expected_id.as_str()) {
                     return;
                 }
+                *me.preloaded_track_badges.write() = Some((expected_id, badge, uncensor_badge));
                 *me.next_track_req.write() = Some(req.clone());
                 *me.neural_ready_pair.write() = None;
                 me.spawn_dj_analyze(&req);

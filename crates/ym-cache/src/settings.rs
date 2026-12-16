@@ -183,7 +183,28 @@ pub struct ModulesConfig {
     pub bookmarks: Vec<TrackBookmark>,
     pub prefer_original_tracks: bool,
     pub uncensor_manifest_url: String,
+    pub uncensor_manifest_urls: Vec<String>,
+    pub uncensor_external_warn_acked: bool,
     pub local_audio_overrides: HashMap<String, String>,
+}
+
+impl ModulesConfig {
+    /// Combined deduplicated list of external uncensor manifests (`uncensor_manifest_urls`
+    /// plus legacy `uncensor_manifest_url` if set and not already present).
+    pub fn effective_uncensor_manifest_urls(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for u in &self.uncensor_manifest_urls {
+            let t = u.trim();
+            if !t.is_empty() && !out.iter().any(|x: &String| x == t) {
+                out.push(t.to_string());
+            }
+        }
+        let legacy = self.uncensor_manifest_url.trim();
+        if !legacy.is_empty() && !out.iter().any(|x| x == legacy) {
+            out.push(legacy.to_string());
+        }
+        out
+    }
 }
 
 impl Default for ModulesConfig {
@@ -219,6 +240,8 @@ impl Default for ModulesConfig {
             bookmarks: Vec::new(),
             prefer_original_tracks: true,
             uncensor_manifest_url: String::new(),
+            uncensor_manifest_urls: Vec::new(),
+            uncensor_external_warn_acked: false,
             local_audio_overrides: HashMap::new(),
         }
     }
@@ -759,5 +782,37 @@ mod tests {
         assert_eq!(restored.settings.modules, backup.settings.modules);
         assert_eq!(restored.track_tags, backup.track_tags);
         assert_eq!(restored.track_ratings, backup.track_ratings);
+    }
+
+    #[test]
+    fn effective_uncensor_manifest_urls_dedupes_and_migrates_legacy() {
+        let mut m = ModulesConfig::default();
+        assert!(m.effective_uncensor_manifest_urls().is_empty());
+
+        m.uncensor_manifest_urls = vec![
+            " https://a.example/list_v2.json ".to_string(),
+            String::new(),
+            "https://b.example/list.json".to_string(),
+            "https://a.example/list_v2.json".to_string(),
+        ];
+        m.uncensor_manifest_url = "https://legacy.example/list_v2.json".to_string();
+        assert_eq!(
+            m.effective_uncensor_manifest_urls(),
+            vec![
+                "https://a.example/list_v2.json",
+                "https://b.example/list.json",
+                "https://legacy.example/list_v2.json",
+            ]
+        );
+
+        // If legacy is already present in list, don't duplicate it
+        m.uncensor_manifest_url = "https://b.example/list.json".to_string();
+        assert_eq!(
+            m.effective_uncensor_manifest_urls(),
+            vec![
+                "https://a.example/list_v2.json",
+                "https://b.example/list.json",
+            ]
+        );
     }
 }

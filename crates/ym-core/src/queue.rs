@@ -72,6 +72,7 @@ impl PlayerCore {
     pub(super) fn clear_preload_sync(&self) {
         *self.preloaded_track_id.write() = None;
         *self.preloaded_track_meta.write() = None;
+        *self.preloaded_track_badges.write() = None;
         *self.next_track_req.write() = None;
         *self.neural_ready_pair.write() = None;
         *self.neural_inflight.write() = None;

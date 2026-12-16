@@ -98,6 +98,20 @@ impl PlayerCore {
             if let Some(err) = snap.last_error {
                 st.last_error = Some(err);
             }
+            if !load_busy {
+                if let (Some(cur_id), Some(ref sq)) = (
+                    st.current_track.as_ref().map(|t| t.id.as_str()),
+                    snap.stream_quality.as_ref(),
+                ) {
+                    if snap.track_id.as_deref() == Some(cur_id) {
+                        if let Some(enriched) = enrich_quality_badge(&st.quality_badge, sq) {
+                            if enriched != st.quality_badge {
+                                st.quality_badge = enriched;
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         // A–B Loop check
@@ -216,7 +230,25 @@ impl PlayerCore {
                     st.dj_next_track = None;
                     st.ab_loop_a = None;
                     st.ab_loop_b = None;
-                    st.current_track_uncensor_badge = None;
+                    if let Some((bid, mut badge, uncensor_badge)) =
+                        self.preloaded_track_badges.read().clone()
+                    {
+                        if bid == tr.id {
+                            if let Some(ref sq) = snap.stream_quality {
+                                if snap.track_id.as_deref() == Some(tr.id.as_str()) {
+                                    if let Some(enriched) = enrich_quality_badge(&badge, sq) {
+                                        badge = enriched;
+                                    }
+                                }
+                            }
+                            st.quality_badge = badge;
+                            st.current_track_uncensor_badge = uncensor_badge;
+                        } else {
+                            st.current_track_uncensor_badge = None;
+                        }
+                    } else {
+                        st.current_track_uncensor_badge = None;
+                    }
                     Some(tr)
                 } else {
                     None
@@ -682,5 +714,52 @@ impl PlayerCore {
         }
         self.sync_mobile_browse_tree();
         self.push_mpris_now().await;
+    }
+}
+
+fn enrich_quality_badge(current: &str, stream_q: &str) -> Option<String> {
+    if stream_q.is_empty() {
+        return None;
+    }
+    if current == "MANIFEST" || current.starts_with("MANIFEST · ") {
+        Some(format!("MANIFEST · {stream_q}"))
+    } else if current == "LOCAL" || current.starts_with("LOCAL · ") {
+        Some(format!("LOCAL · {stream_q}"))
+    } else if current == "FLAC" && stream_q.starts_with("FLAC ") {
+        Some(stream_q.to_string())
+    } else if current.is_empty() {
+        Some(stream_q.to_string())
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::enrich_quality_badge;
+
+    #[test]
+    fn enrich_quality_badge_preserves_prefix_and_updates_detail() {
+        assert_eq!(
+            enrich_quality_badge("MANIFEST", "MP3 320").as_deref(),
+            Some("MANIFEST · MP3 320")
+        );
+        assert_eq!(
+            enrich_quality_badge("MANIFEST · MP3 192", "MP3 320").as_deref(),
+            Some("MANIFEST · MP3 320")
+        );
+        assert_eq!(
+            enrich_quality_badge("LOCAL", "FLAC 24/96k").as_deref(),
+            Some("LOCAL · FLAC 24/96k")
+        );
+        assert_eq!(
+            enrich_quality_badge("FLAC", "FLAC 16/44.1k").as_deref(),
+            Some("FLAC 16/44.1k")
+        );
+        assert_eq!(enrich_quality_badge("AAC 256", "AAC 256"), None);
+        assert_eq!(
+            enrich_quality_badge("", "OPUS").as_deref(),
+            Some("OPUS")
+        );
     }
 }

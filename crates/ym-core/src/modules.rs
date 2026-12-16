@@ -456,63 +456,122 @@ impl PlayerCore {
         }
     }
 
-    pub fn set_uncensor_manifest_url(self: &Arc<Self>, url: String) {
+    pub fn add_uncensor_manifest_url(self: &Arc<Self>, url: String) {
         let trimmed = url.trim().to_string();
+        if trimmed.is_empty() {
+            return;
+        }
         {
             let mut st = self.state.write();
-            st.settings.modules.uncensor_manifest_url = trimmed.clone();
-            if trimmed.is_empty() {
-                st.uncensor_manifest_count = 0;
+            let mut list = st.settings.modules.effective_uncensor_manifest_urls();
+            if !list.iter().any(|u| u == &trimmed) {
+                list.push(trimmed);
             }
+            st.settings.modules.uncensor_manifest_urls = list;
+            st.settings.modules.uncensor_manifest_url.clear();
             let _ = st.settings.save();
         }
-        if trimmed.is_empty() {
+        let me = self.clone();
+        self.rt_handle.spawn(async move {
+            me.reload_uncensor_manifests(true).await;
+        });
+    }
+
+    pub fn remove_uncensor_manifest_url(self: &Arc<Self>, url: &str) {
+        let target = url.trim().to_string();
+        let is_empty = {
+            let mut st = self.state.write();
+            let mut list = st.settings.modules.effective_uncensor_manifest_urls();
+            list.retain(|u| u != &target);
+            let empty = list.is_empty();
+            st.settings.modules.uncensor_manifest_urls = list;
+            st.settings.modules.uncensor_manifest_url.clear();
+            if empty {
+                st.uncensor_manifest_count = 0;
+                st.uncensor_manifest_statuses.clear();
+            }
+            let _ = st.settings.save();
+            empty
+        };
+        if is_empty {
             *self.uncensor_manifest.write() = None;
             self.emit(CoreNotification::LibraryUpdated);
-            self.emit(CoreNotification::Toast("Манифест подмен очищен".into()));
+            self.emit(CoreNotification::Toast("Листы подмен отключены".into()));
             return;
         }
         let me = self.clone();
         self.rt_handle.spawn(async move {
-            me.reload_uncensor_manifest(true).await;
+            me.reload_uncensor_manifests(true).await;
         });
     }
 
-    pub async fn reload_uncensor_manifest(&self, notify_toast: bool) {
-        let url = self
+    pub fn toggle_uncensor_manifest_url(self: &Arc<Self>, url: &str) {
+        let target = url.trim();
+        let already = self
             .state
             .read()
             .settings
             .modules
-            .uncensor_manifest_url
-            .trim()
-            .to_string();
-        if url.is_empty() {
+            .effective_uncensor_manifest_urls()
+            .iter()
+            .any(|u| u == target);
+        if already {
+            self.remove_uncensor_manifest_url(target);
+        } else {
+            self.add_uncensor_manifest_url(target.to_string());
+        }
+    }
+
+    pub fn set_uncensor_external_warn_acked(&self, acked: bool) {
+        let mut st = self.state.write();
+        st.settings.modules.uncensor_external_warn_acked = acked;
+        let _ = st.settings.save();
+    }
+
+    pub async fn reload_uncensor_manifests(&self, notify_toast: bool) {
+        let urls = self
+            .state
+            .read()
+            .settings
+            .modules
+            .effective_uncensor_manifest_urls();
+        if urls.is_empty() {
             *self.uncensor_manifest.write() = None;
-            self.state.write().uncensor_manifest_count = 0;
+            {
+                let mut st = self.state.write();
+                st.uncensor_manifest_count = 0;
+                st.uncensor_manifest_statuses.clear();
+            }
             self.emit(CoreNotification::LibraryUpdated);
+            if notify_toast {
+                self.emit(CoreNotification::Toast("Листы подмен очищены".into()));
+            }
             return;
         }
-        match crate::uncensor::load_manifest(&self.http, &url).await {
-            Ok(manifest) => {
-                let count = manifest.audio_urls.len() + manifest.audio_source_ids.len();
-                *self.uncensor_manifest.write() = Some(manifest);
-                self.state.write().uncensor_manifest_count = count;
-                self.emit(CoreNotification::LibraryUpdated);
-                if notify_toast {
-                    self.emit(CoreNotification::Toast(format!(
-                        "Манифест подмен загружен: {count} треков"
-                    )));
-                }
-            }
-            Err(e) => {
-                tracing::warn!("Uncensor manifest load failed ({url}): {e:#}");
-                if notify_toast {
-                    self.emit(CoreNotification::Toast(format!(
-                        "Не удалось загрузить манифест: {e}"
-                    )));
-                }
-            }
+        let (merged, statuses) = crate::uncensor::load_manifests(&self.http, &urls).await;
+        let total = merged.unique_track_count();
+        let ok_count = statuses.iter().filter(|s| s.error.is_none()).count();
+        let err_count = statuses.len().saturating_sub(ok_count);
+        let ui_statuses: Vec<(String, usize, Option<String>)> = statuses
+            .into_iter()
+            .map(|s| (s.url, s.track_count, s.error))
+            .collect();
+        *self.uncensor_manifest.write() = (total > 0).then_some(merged);
+        {
+            let mut st = self.state.write();
+            st.uncensor_manifest_count = total;
+            st.uncensor_manifest_statuses = ui_statuses;
+        }
+        self.emit(CoreNotification::LibraryUpdated);
+        if notify_toast {
+            let msg = if err_count > 0 && ok_count == 0 {
+                format!("Не удалось загрузить листы подмен ({err_count} с ошибкой)")
+            } else if err_count > 0 {
+                format!("Загружено {total} треков из {ok_count} листов (ошибок: {err_count})")
+            } else {
+                format!("Загружено {total} уник. треков из {ok_count} листов")
+            };
+            self.emit(CoreNotification::Toast(msg));
         }
     }
 

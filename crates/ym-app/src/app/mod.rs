@@ -219,6 +219,7 @@ pub struct YmApp {
     combine_title_input: String,
     modules_tab: ModulesTab,
     expanded_module: Option<&'static str>,
+    pending_uncensor_manifest: Option<(String, String)>,
     np_speed_expanded: bool,
 }
 
@@ -261,7 +262,6 @@ impl YmApp {
         let init_ha_token = ui.settings.modules.ha_token.clone();
         let init_ha_entity = ui.settings.modules.ha_entity.clone();
         let init_jam_url = ui.settings.modules.jam_last_url.clone();
-        let init_manifest_url = ui.settings.modules.uncensor_manifest_url.clone();
         let cover_cache = image_cache::LruImageCache::new(cx);
         let mut app = Self {
             core: core.clone(),
@@ -415,13 +415,14 @@ impl YmApp {
             module_ha_entity_input: init_ha_entity,
             module_jam_url_input: init_jam_url,
             module_backup_path_input: String::new(),
-            module_uncensor_manifest_input: init_manifest_url,
+            module_uncensor_manifest_input: String::new(),
             combine_pl_a: None,
             combine_pl_b: None,
             combine_mode: CombineMode::Union,
             combine_title_input: String::new(),
             modules_tab: ModulesTab::All,
             expanded_module: None,
+            pending_uncensor_manifest: None,
             np_speed_expanded: false,
         };
 
@@ -559,6 +560,7 @@ impl YmApp {
                         || snap.jam != this.ui.jam
                         || snap.current_track_uncensor_badge != this.ui.current_track_uncensor_badge
                         || snap.uncensor_manifest_count != this.ui.uncensor_manifest_count
+                        || snap.uncensor_manifest_statuses != this.ui.uncensor_manifest_statuses
                         || (snap.position_secs - this.ui.position_secs).abs() > 0.35
                     {
                         this.ui.is_playing = snap.is_playing;
@@ -627,6 +629,10 @@ impl YmApp {
                                 snap.current_track_uncensor_badge.clone();
                         }
                         this.ui.uncensor_manifest_count = snap.uncensor_manifest_count;
+                        if snap.uncensor_manifest_statuses != this.ui.uncensor_manifest_statuses {
+                            this.ui.uncensor_manifest_statuses =
+                                snap.uncensor_manifest_statuses.clone();
+                        }
                         if track_changed {
                             this.ui.current_track = snap.current_track.clone();
                         }

@@ -215,10 +215,15 @@ impl YmApp {
                 self.module_ha_token_input = m.ha_token.clone();
                 self.module_ha_entity_input = m.ha_entity.clone();
                 self.module_jam_url_input = m.jam_last_url.clone();
-                self.module_uncensor_manifest_input = m.uncensor_manifest_url.clone();
+                self.module_uncensor_manifest_input.clear();
+                let has_man = !m.effective_uncensor_manifest_urls().is_empty();
                 self.ui.settings = st.settings.clone();
                 self.ui.track_tags = st.track_tags.clone();
                 self.ui.track_ratings = st.track_ratings.clone();
+                if has_man {
+                    let c = self.core.clone();
+                    self.rt.spawn(async move { c.reload_uncensor_manifests(false).await });
+                }
             }
             Err(e) => self.show_toast(format!("Ошибка импорта: {e}")),
         }
@@ -296,10 +301,21 @@ impl YmApp {
             },
             "sleep_timer" if self.ui.sleep_after_current => "После трека".into(),
             "sleep_timer" => self.ui.sleep_timer_end_ts.map(|e| fmt_cd((e - chrono::Utc::now().timestamp()).max(0))).unwrap_or_default(),
-            "uncensor" => self.ui.current_track_uncensor_badge.clone()
-                .or_else(|| (self.ui.uncensor_manifest_count > 0).then(|| format!("Манифест: {}", self.ui.uncensor_manifest_count)))
-                .or_else(|| (!m.local_audio_overrides.is_empty()).then(|| format!("{} подмен", m.local_audio_overrides.len())))
-                .unwrap_or_default(),
+            "uncensor" => {
+                let man_n = m.effective_uncensor_manifest_urls().len();
+                self.ui.current_track_uncensor_badge.clone()
+                    .or_else(|| {
+                        (man_n > 0).then(|| {
+                            if self.ui.uncensor_manifest_count > 0 {
+                                format!("Листов: {man_n} · {} тр.", self.ui.uncensor_manifest_count)
+                            } else {
+                                format!("Листов: {man_n}")
+                            }
+                        })
+                    })
+                    .or_else(|| (!m.local_audio_overrides.is_empty()).then(|| format!("{} подмен", m.local_audio_overrides.len())))
+                    .unwrap_or_default()
+            }
             "power_bar" if m.power_bar => "Ctrl+K".into(),
             "visualizer" if m.visualizer => match m.visualizer_style.as_str() {
                 "wave" => "Волна", "radial" => "Радиальный", _ => "Столбцы",
@@ -501,25 +517,12 @@ impl YmApp {
 
     fn drawer_uncensor(&self, cx: &mut Context<Self>) -> gpui::Div {
         let m = &self.ui.settings.modules;
+        let active_urls = m.effective_uncensor_manifest_urls();
+        let warn_acked = m.uncensor_external_warn_acked;
         let mut ov: Vec<_> = m.local_audio_overrides.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
         ov.sort_by(|a, b| a.0.cmp(&b.0));
         let cur = self.ui.current_track.clone();
         let cur_val = cur.as_ref().and_then(|t| m.local_audio_overrides.get(&t.id).cloned()).unwrap_or_default();
-
-        let mut list = col(6.).w_full();
-        if ov.is_empty() {
-            list = list.child(mut_t("Локальные подмены не настроены."));
-        }
-        for (i, (tid, path)) in ov.into_iter().enumerate() {
-            let s = format!("{}  ·  #{tid} ({path})", self.track_lbl(&tid));
-            let del_cb = cx.listener(move |t, _, _, cx| {
-                t.core.clear_local_audio_override(&tid);
-                t.ui.settings.modules.local_audio_overrides.remove(&tid);
-                cx.notify();
-            });
-            let del = dng(SharedString::from(format!("mod_ov_del_{i}")), "Удалить", Icon::Close, del_cb);
-            list = list.child(card_row(SharedString::from(format!("mod_ov_r_{i}")), trunc_w(s), del));
-        }
 
         let add_cb = cx.listener(move |t, _, w, cx| {
             if let Some(ref tr) = cur {
@@ -538,33 +541,262 @@ impl YmApp {
         let badge_txt = self.ui.current_track_uncensor_badge.as_deref()
             .map(|b| format!(" · Сейчас: {b}"))
             .unwrap_or_default();
-        let man_count = self.ui.uncensor_manifest_count;
-        let man_status = if man_count > 0 {
-            format!("Манифест: {man_count} треков")
-        } else {
-            "Манифест подмен list_v2.json (опционально)".into()
-        };
-        let man_in = self.inp(
-            "mod_unc_man_in", "", ActiveField::ModuleUncensorManifest, &self.module_uncensor_manifest_input,
-            "URL или путь к list_v2.json (формат FckCensorData / свой манифест)", false,
-            |t| t.module_uncensor_manifest_input.clear(), cx,
+        let desc = format!(
+            "Проверяет track.substituted, официальных Explicit-двойников, подключённые листы и локальные FLAC/MP3.{badge_txt}"
         );
-        let man_load = cx.listener(|t, _, _, cx| {
-            let u = t.module_uncensor_manifest_input.trim().to_string();
-            t.ui.settings.modules.uncensor_manifest_url = u.clone();
-            t.core.set_uncensor_manifest_url(u);
+
+        let warn_banner = div()
+            .w_full()
+            .px_3()
+            .py_2()
+            .rounded(px(7.))
+            .bg(rgba(0xf59e0b18))
+            .border_1()
+            .border_color(rgba(0xf59e0b44))
+            .text_xs()
+            .text_color(rgba(0xfde68aff))
+            .child(
+                "Внимание: внешние базы поддерживаются сторонними людьми, а не Noctune. \
+                 Аудиофайлы по этим ссылкам не проверяются — внутри может быть мат/uncensored-версии, \
+                 перезаливы, шум или левое аудио, а зеркала могут отвалиться в любой момент. Подключайте на свой риск.",
+            );
+
+        let mut presets_row = row(6.).w_full().flex_wrap();
+        for preset in ym_core::uncensor::KNOWN_UNCENSOR_MANIFESTS {
+            let p_url = preset.url.to_string();
+            let p_name = preset.name.to_string();
+            let is_on = active_urls.iter().any(|u| u == preset.url);
+            let st_suffix = self
+                .ui
+                .uncensor_manifest_statuses
+                .iter()
+                .find(|(u, _, _)| u == preset.url)
+                .map(|(_, cnt, err)| {
+                    if err.is_some() {
+                        " · ошибка".to_string()
+                    } else {
+                        format!(" · {cnt}")
+                    }
+                })
+                .unwrap_or_default();
+            let chip_label = if is_on {
+                format!("✓ {}{}", preset.name, st_suffix)
+            } else {
+                format!("+ {}", preset.name)
+            };
+            let bg = if is_on {
+                theme::with_alpha(theme::accent_gold(), 0.22)
+            } else {
+                theme::bg_chip()
+            };
+            let hv = if is_on {
+                theme::with_alpha(theme::accent_gold(), 0.32)
+            } else {
+                theme::bg_chip_hover()
+            };
+            let bc = is_on.then(|| theme::with_alpha(theme::accent_gold(), 0.55));
+            let cb = cx.listener(move |t, _, _, cx| {
+                let urls = t.ui.settings.modules.effective_uncensor_manifest_urls();
+                if urls.iter().any(|u| u == &p_url) {
+                    let mut next = urls;
+                    next.retain(|u| u != &p_url);
+                    t.ui.settings.modules.uncensor_manifest_urls = next;
+                    t.ui.settings.modules.uncensor_manifest_url.clear();
+                    t.core.remove_uncensor_manifest_url(&p_url);
+                    if t.pending_uncensor_manifest.as_ref().is_some_and(|(_, u)| u == &p_url) {
+                        t.pending_uncensor_manifest = None;
+                    }
+                } else if !t.ui.settings.modules.uncensor_external_warn_acked {
+                    t.pending_uncensor_manifest = Some((p_name.clone(), p_url.clone()));
+                } else {
+                    let mut next = urls;
+                    if !next.iter().any(|u| u == &p_url) {
+                        next.push(p_url.clone());
+                    }
+                    t.ui.settings.modules.uncensor_manifest_urls = next;
+                    t.ui.settings.modules.uncensor_manifest_url.clear();
+                    t.core.add_uncensor_manifest_url(p_url.clone());
+                    t.show_toast(format!("Подключаю «{p_name}» (сторонний источник)…"));
+                }
+                cx.notify();
+            });
+            presets_row = presets_row.child(btn_b(
+                SharedString::from(format!("mod_unc_pre_{}", preset.id)),
+                SharedString::from(chip_label),
+                None,
+                bg,
+                hv,
+                theme::white(),
+                bc,
+                28.,
+                cb,
+            ));
+        }
+
+        let preset_hints = mut_t(
+            ym_core::uncensor::KNOWN_UNCENSOR_MANIFESTS
+                .iter()
+                .map(|p| format!("{} ({})", p.name, p.hint))
+                .collect::<Vec<_>>()
+                .join("  ·  "),
+        );
+
+        let confirm_box = self.pending_uncensor_manifest.as_ref().map(|(name, url)| {
+            let u_ok = url.clone();
+            let n_ok = name.clone();
+            let ok_cb = cx.listener(move |t, _, _, cx| {
+                t.ui.settings.modules.uncensor_external_warn_acked = true;
+                t.core.set_uncensor_external_warn_acked(true);
+                let mut next = t.ui.settings.modules.effective_uncensor_manifest_urls();
+                if !next.iter().any(|u| u == &u_ok) {
+                    next.push(u_ok.clone());
+                }
+                t.ui.settings.modules.uncensor_manifest_urls = next;
+                t.ui.settings.modules.uncensor_manifest_url.clear();
+                t.core.add_uncensor_manifest_url(u_ok.clone());
+                t.pending_uncensor_manifest = None;
+                t.show_toast(format!("Подключаю сторонний лист «{n_ok}»…"));
+                cx.notify();
+            });
+            let cancel_cb = cx.listener(|t, _, _, cx| {
+                t.pending_uncensor_manifest = None;
+                cx.notify();
+            });
+            div()
+                .w_full()
+                .px_3()
+                .py_2()
+                .rounded(px(7.))
+                .bg(rgba(0xf59e0b24))
+                .border_1()
+                .border_color(rgba(0xf59e0b77))
+                .child(btw()
+                    .child(div().flex_1().min_w(px(220.)).text_xs().text_color(theme::white()).child(format!(
+                        "Подключить сторонний лист «{name}»? Аудиофайл берётся не с серверов Яндекса и может содержать что угодно.",
+                    )))
+                    .child(row(6.)
+                        .child(pri("mod_unc_confirm_ok", "Понял, подключить", Some(Icon::Check), ok_cb))
+                        .child(chip("mod_unc_confirm_cancel", "Отмена", None, cancel_cb))))
+        });
+
+        let mut active_list = col(6.).w_full();
+        if active_urls.is_empty() {
+            active_list = active_list.child(mut_t("Листы подмен не подключены — выбери базу выше или добавь свою ссылку."));
+        } else {
+            for (i, url) in active_urls.iter().enumerate() {
+                let u_del = url.clone();
+                let friendly = ym_core::uncensor::KNOWN_UNCENSOR_MANIFESTS
+                    .iter()
+                    .find(|p| p.url == url)
+                    .map(|p| p.name.to_string())
+                    .unwrap_or_else(|| truncate(url, 48));
+                let status_str = match self
+                    .ui
+                    .uncensor_manifest_statuses
+                    .iter()
+                    .find(|(u, _, _)| u == url)
+                {
+                    Some((_, _, Some(err))) => format!("ошибка: {}", truncate(err, 42)),
+                    Some((_, cnt, None)) => format!("{cnt} тр."),
+                    None => "загрузка…".to_string(),
+                };
+                let is_err = self
+                    .ui
+                    .uncensor_manifest_statuses
+                    .iter()
+                    .find(|(u, _, _)| u == url)
+                    .is_some_and(|(_, _, e)| e.is_some());
+                let del_cb = cx.listener(move |t, _, _, cx| {
+                    let mut next = t.ui.settings.modules.effective_uncensor_manifest_urls();
+                    next.retain(|u| u != &u_del);
+                    t.ui.settings.modules.uncensor_manifest_urls = next;
+                    t.ui.settings.modules.uncensor_manifest_url.clear();
+                    t.core.remove_uncensor_manifest_url(&u_del);
+                    cx.notify();
+                });
+                let left = row(8.)
+                    .flex_1()
+                    .min_w_0()
+                    .child(trunc_w(friendly))
+                    .child(lbl(
+                        status_str,
+                        if is_err { theme::danger_red() } else { theme::text_muted() },
+                        FontWeight::MEDIUM,
+                    ));
+                let del = dng(SharedString::from(format!("mod_unc_del_{i}")), "Убрать", Icon::Close, del_cb);
+                active_list = active_list.child(card_row(SharedString::from(format!("mod_unc_act_{i}")), left, del));
+            }
+        }
+
+        let man_count = self.ui.uncensor_manifest_count;
+        let reload_cb = cx.listener(|t, _, _, cx| {
+            let c = t.core.clone();
+            t.rt.spawn(async move { c.reload_uncensor_manifests(true).await });
             cx.notify();
         });
-        let desc = format!(
-            "Проверяет track.substituted, официальных Explicit-двойников, внешний манифест list_v2.json и локальные FLAC/MP3.{badge_txt}"
+        let man_hdr = btw()
+            .child(sec_t(format!(
+                "Подключённые листы ({}) · всего уникальных треков: {man_count}",
+                active_urls.len()
+            )))
+            .when(!active_urls.is_empty(), |d| {
+                d.child(chip("mod_unc_reload_all", "Обновить все", Some(Icon::Repeat), reload_cb))
+            });
+
+        let man_in = self.inp(
+            "mod_unc_man_in", "", ActiveField::ModuleUncensorManifest, &self.module_uncensor_manifest_input,
+            "Свой URL или путь к list_v2.json / list.json", false,
+            |t| t.module_uncensor_manifest_input.clear(), cx,
         );
+        let man_add = cx.listener(move |t, _, _, cx| {
+            let u = t.module_uncensor_manifest_input.trim().to_string();
+            if u.is_empty() {
+                t.show_toast("Вставь URL или путь к JSON-файлу");
+                return cx.notify();
+            }
+            let is_remote = u.starts_with("http://") || u.starts_with("https://");
+            if is_remote && !warn_acked && !t.ui.settings.modules.uncensor_external_warn_acked {
+                t.pending_uncensor_manifest = Some((truncate(&u, 32), u));
+                return cx.notify();
+            }
+            let mut next = t.ui.settings.modules.effective_uncensor_manifest_urls();
+            if !next.iter().any(|x| x == &u) {
+                next.push(u.clone());
+            }
+            t.ui.settings.modules.uncensor_manifest_urls = next;
+            t.ui.settings.modules.uncensor_manifest_url.clear();
+            t.core.add_uncensor_manifest_url(u);
+            t.module_uncensor_manifest_input.clear();
+            cx.notify();
+        });
+
+        let mut list = col(6.).w_full();
+        if ov.is_empty() {
+            list = list.child(mut_t("Локальные подмены не настроены."));
+        }
+        for (i, (tid, path)) in ov.into_iter().enumerate() {
+            let s = format!("{}  ·  #{tid} ({path})", self.track_lbl(&tid));
+            let del_cb = cx.listener(move |t, _, _, cx| {
+                t.core.clear_local_audio_override(&tid);
+                t.ui.settings.modules.local_audio_overrides.remove(&tid);
+                cx.notify();
+            });
+            let del = dng(SharedString::from(format!("mod_ov_del_{i}")), "Удалить", Icon::Close, del_cb);
+            list = list.child(card_row(SharedString::from(format!("mod_ov_r_{i}")), trunc_w(s), del));
+        }
+
         drawer()
             .child(btw().child(div().flex_1().min_w(px(220.)).child(sec_t(desc))).child(btn))
-            .child(
-                col(6.).w_full()
-                    .child(mut_t(man_status))
-                    .child(row(8.).w_full().child(man_in).child(pri("mod_unc_man_load", "Загрузить", None, man_load))),
-            )
+            .child(warn_banner)
+            .when_some(confirm_box, |d, box_el| d.child(box_el))
+            .child(col(6.).w_full()
+                .child(sec_t("Быстрое подключение баз комьюнити"))
+                .child(presets_row)
+                .child(preset_hints))
+            .child(col(6.).w_full()
+                .child(man_hdr)
+                .child(active_list)
+                .child(row(8.).w_full().child(man_in).child(pri("mod_unc_man_add", "Добавить", None, man_add))))
             .child(list)
     }
 
