@@ -6,11 +6,14 @@ mod fullscreen;
 mod home;
 mod library;
 mod lyrics;
+mod modules;
 mod overlays;
 mod player_bar;
+mod power_bar;
 mod right_panel;
 mod settings;
 mod sidebar;
+mod stats;
 mod tracks;
 mod types;
 mod wave;
@@ -35,10 +38,11 @@ use tokio::sync::mpsc;
 use ym_api::{
     auto_discover_token, load_saved_auth, oauth_authorize_url, AccountStatus, AlbumWithTracks,
     ArtistBriefInfo, Playlist, PlusInfo, RotorLastWave, RotorStationItem, SearchResponse, Track,
-    TrackLyrics, UserAccount, WaveSettingsResponse,
+    TrackCreditItem, TrackLyrics, UserAccount, WaveSettingsResponse,
 };
 use ym_core::{
-    updater, BpmBand, CoreNotification, EnergyArc, GeneratedAiPlaylist, PlayerCore, PlayerUiState,
+    updater, BpmBand, CombineMode, CoreNotification, EnergyArc, GeneratedAiPlaylist,
+    ListeningStatsReport, PlayerCore, PlayerUiState,
 };
 
 pub struct YmApp {
@@ -182,6 +186,34 @@ pub struct YmApp {
     update_checking: bool,
     update_progress: Option<f32>,
     update_status_msg: Option<String>,
+
+    // Spicetify-inspired Noctune Modules Pack (19 modules)
+    power_bar_open: bool,
+    power_bar_query: String,
+    power_bar_selected: usize,
+    stats_days: Option<i64>,
+    stats_report: Option<ListeningStatsReport>,
+    stats_loading: bool,
+    track_credits_id: Option<String>,
+    track_credits: Vec<TrackCreditItem>,
+    lyrics_translate_enabled: bool,
+    lyrics_translations_track_id: Option<String>,
+    lyrics_translations: Vec<String>,
+    lyrics_translating: bool,
+    pip_snapshot: Arc<std::sync::RwLock<crate::lyrics_pip::PipLyricsSnapshot>>,
+    pip_window: Option<gpui::WindowHandle<crate::lyrics_pip::PipLyricsView>>,
+    track_sort: TrackSortMode,
+    track_tag_filter: Option<String>,
+    module_wled_input: String,
+    module_ha_url_input: String,
+    module_ha_token_input: String,
+    module_ha_entity_input: String,
+    module_jam_url_input: String,
+    module_backup_path_input: String,
+    combine_pl_a: Option<(u64, u64)>,
+    combine_pl_b: Option<(u64, u64)>,
+    combine_mode: CombineMode,
+    combine_title_input: String,
 }
 
 
@@ -218,6 +250,11 @@ impl YmApp {
         let restored_wave_title = ui.wave_title.clone();
 
         let lights_visible = ui.settings.show_holiday_lights(chrono::Local::now().date_naive());
+        let init_wled = ui.settings.modules.wled_url.clone();
+        let init_ha_url = ui.settings.modules.ha_url.clone();
+        let init_ha_token = ui.settings.modules.ha_token.clone();
+        let init_ha_entity = ui.settings.modules.ha_entity.clone();
+        let init_jam_url = ui.settings.modules.jam_last_url.clone();
         let mut app = Self {
             core: core.clone(),
             rt: rt.clone(),
@@ -345,6 +382,34 @@ impl YmApp {
             update_checking: false,
             update_progress: None,
             update_status_msg: None,
+            power_bar_open: false,
+            power_bar_query: String::new(),
+            power_bar_selected: 0,
+            stats_days: Some(30),
+            stats_report: None,
+            stats_loading: false,
+            track_credits_id: None,
+            track_credits: Vec::new(),
+            lyrics_translate_enabled: false,
+            lyrics_translations_track_id: None,
+            lyrics_translations: Vec::new(),
+            lyrics_translating: false,
+            pip_snapshot: Arc::new(std::sync::RwLock::new(
+                crate::lyrics_pip::PipLyricsSnapshot::default(),
+            )),
+            pip_window: None,
+            track_sort: TrackSortMode::Default,
+            track_tag_filter: None,
+            module_wled_input: init_wled,
+            module_ha_url_input: init_ha_url,
+            module_ha_token_input: init_ha_token,
+            module_ha_entity_input: init_ha_entity,
+            module_jam_url_input: init_jam_url,
+            module_backup_path_input: String::new(),
+            combine_pl_a: None,
+            combine_pl_b: None,
+            combine_mode: CombineMode::Union,
+            combine_title_input: String::new(),
         };
 
         // Covers are fetched lazily on demand by `cover_img()` for only what is actually visible.
@@ -472,6 +537,14 @@ impl YmApp {
                         || snap.wave_title != this.ui.wave_title
                         || snap.wave_session_id != this.ui.wave_session_id
                         || snap.quality_badge != this.ui.quality_badge
+                        || (snap.playback_speed - this.ui.playback_speed).abs() > 0.005
+                        || (snap.pitch_semitones - this.ui.pitch_semitones).abs() > 0.05
+                        || snap.ab_loop_a != this.ui.ab_loop_a
+                        || snap.ab_loop_b != this.ui.ab_loop_b
+                        || snap.sleep_timer_end_ts != this.ui.sleep_timer_end_ts
+                        || snap.sleep_after_current != this.ui.sleep_after_current
+                        || snap.jam != this.ui.jam
+                        || snap.current_track_uncensor_badge != this.ui.current_track_uncensor_badge
                         || (snap.position_secs - this.ui.position_secs).abs() > 0.35
                     {
                         this.ui.is_playing = snap.is_playing;
@@ -526,6 +599,19 @@ impl YmApp {
                         if snap.quality_badge != this.ui.quality_badge {
                             this.ui.quality_badge = snap.quality_badge.clone();
                         }
+                        this.ui.playback_speed = snap.playback_speed;
+                        this.ui.pitch_semitones = snap.pitch_semitones;
+                        this.ui.ab_loop_a = snap.ab_loop_a;
+                        this.ui.ab_loop_b = snap.ab_loop_b;
+                        this.ui.sleep_timer_end_ts = snap.sleep_timer_end_ts;
+                        this.ui.sleep_after_current = snap.sleep_after_current;
+                        if snap.jam != this.ui.jam {
+                            this.ui.jam = snap.jam.clone();
+                        }
+                        if snap.current_track_uncensor_badge != this.ui.current_track_uncensor_badge {
+                            this.ui.current_track_uncensor_badge =
+                                snap.current_track_uncensor_badge.clone();
+                        }
                         if track_changed {
                             this.ui.current_track = snap.current_track.clone();
                         }
@@ -546,6 +632,11 @@ impl YmApp {
                         this.lyrics_user_cooldown = 0.0;
                         this.lyrics_scroll.reset();
                         this.fs_lyrics_scroll.reset();
+                        this.lyrics_translations.clear();
+                        this.lyrics_translations_track_id = None;
+                        this.lyrics_translating = false;
+                        this.track_credits.clear();
+                        this.track_credits_id = None;
                     }
 
                     // Passive playback & snowfall cadence when high-FPS VSync is not needed:
@@ -573,9 +664,18 @@ impl YmApp {
                                 this.request_cover(cur.cover_url(200));
                             }
                         }
-                        if (this.right_open && this.right_tab == RightTab::Lyrics) || this.fullscreen {
+                        if (this.right_open && this.right_tab == RightTab::Lyrics)
+                            || this.fullscreen
+                            || this.pip_window.is_some()
+                        {
                             this.ensure_lyrics_for_current();
                         }
+                        if this.right_open && this.right_tab == RightTab::NowPlaying {
+                            this.ensure_credits_for_current();
+                        }
+                    }
+                    if this.pip_window.is_some() {
+                        this.sync_pip_snapshot();
                     }
 
                     if dirty {
@@ -1233,6 +1333,12 @@ impl YmApp {
 
         // Request next compositor VSync frame ONLY while something is actively moving!
         animating |= self.fireworks.elapsed().is_some();
+        animating |= self.ui.is_playing
+            && !self.ui.is_buffering
+            && (self.ui.settings.modules.visualizer || self.ui.settings.modules.cat_jam);
+        if self.pip_window.is_some() {
+            self.sync_pip_snapshot();
+        }
         self.frame_pending = animating && window.is_visible();
         if self.frame_pending {
             window.request_animation_frame();
@@ -1352,6 +1458,8 @@ impl Render for YmApp {
                 Page::Artist(_) => self.render_artist_detail(cx).into_any_element(),
                 Page::Album(_) => self.render_album_detail(cx).into_any_element(),
                 Page::Playlist { .. } => self.render_playlist_detail(cx).into_any_element(),
+                Page::Modules => self.render_modules_page(cx).into_any_element(),
+                Page::Stats => self.render_stats_page(cx).into_any_element(),
                 Page::Eq => self.render_eq_studio(cx).into_any_element(),
                 Page::Settings => self.render_settings(cx).into_any_element(),
             };
@@ -1575,6 +1683,9 @@ impl Render for YmApp {
                         .opacity(overlay_fade)
                         .child(self.render_input_modal(&modal, cx)),
                 )
+            })
+            .when(self.power_bar_open, |d| {
+                d.child(self.render_power_bar(cx))
             });
 
         // Kick off fetching for any newly rendered uncached covers immediately!

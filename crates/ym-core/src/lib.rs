@@ -1,18 +1,25 @@
 mod ai_playlist;
 mod dj;
+pub mod jam;
 mod library;
+pub mod lights;
 mod media_sync;
+mod modules;
 mod playback;
 mod queue;
 mod settings;
+pub mod stats;
 mod types;
+pub mod uncensor;
 pub mod updater;
 mod wave;
 
 pub use ai_playlist::{
     AiPlaylistRequest, AiPlaylistTrack, BpmBand, EnergyArc, GeneratedAiPlaylist,
 };
-pub use types::{CoreNotification, PlayerUiState};
+pub use jam::{JamIncomingEvent, JamRole, JamSnapshot, JamWireMessage};
+pub use stats::{ListeningStatsReport, TopArtistStat, TopTrackStat};
+pub use types::{CombineMode, CoreNotification, PlayerUiState};
 
 use anyhow::Result;
 use parking_lot::RwLock;
@@ -67,6 +74,11 @@ pub struct PlayerCore {
     neural_inflight: Arc<RwLock<Option<(String, String)>>>,
     neural_ready_pair: Arc<RwLock<Option<(String, String)>>>,
     last_saved_session_pos: Arc<RwLock<(Option<String>, f64)>>,
+    http: reqwest::Client,
+    jam: Arc<jam::JamController>,
+    jam_event_tx: mpsc::UnboundedSender<jam::JamIncomingEvent>,
+    uncensor_cache: Arc<RwLock<HashMap<String, Option<Track>>>>,
+    sleep_fade_orig_vol: Arc<RwLock<Option<f32>>>,
 }
 
 
@@ -110,6 +122,13 @@ impl PlayerCore {
             .into_iter()
             .map(|(t, e)| (t, e.size_bytes))
             .collect();
+        let track_tags = cache.load_all_tags();
+        let track_ratings = cache.load_all_ratings();
+        let (jam_event_tx, mut jam_event_rx) = mpsc::unbounded_channel();
+        let http = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(5))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
 
         let restored_session = PlaybackSession::load();
         let (
@@ -185,6 +204,10 @@ impl PlayerCore {
             history_tracks: cached_history,
             offline_ids,
             offline_tracks,
+            track_tags,
+            track_ratings,
+            playback_speed: 1.0,
+            pitch_semitones: 0.0,
             settings,
             ..Default::default()
         };
@@ -214,6 +237,19 @@ impl PlayerCore {
             neural_inflight: Arc::new(RwLock::new(None)),
             neural_ready_pair: Arc::new(RwLock::new(None)),
             last_saved_session_pos: Arc::new(RwLock::new((None, -100.0))),
+            http,
+            jam: Arc::new(jam::JamController::new()),
+            jam_event_tx,
+            uncensor_cache: Arc::new(RwLock::new(HashMap::new())),
+            sleep_fade_orig_vol: Arc::new(RwLock::new(None)),
+        });
+
+        // Background task 0: Handle incoming Noctune Jam WebSocket events
+        let core_jam = core.clone();
+        tokio::spawn(async move {
+            while let Some(ev) = jam_event_rx.recv().await {
+                core_jam.handle_jam_event(ev).await;
+            }
         });
 
         // Background task 1: Handle incoming MPRIS / tray events
@@ -308,13 +344,17 @@ impl PlayerCore {
         if let Some(cover_url) = track.cover_url(600) {
             self.request_cover(cover_url);
         }
-        if let Ok((mut req, badge)) = self.resolve_track_request(&track, false).await {
+        if let Ok((mut req, badge, uncensor_badge)) = self.resolve_track_request(&track, false).await {
             // Double-check user didn't start a different track while we were resolving
             if self.audio.snapshot().track_id.is_some() {
                 return;
             }
             req.start_position_secs = pos;
-            self.state.write().quality_badge = badge;
+            {
+                let mut st = self.state.write();
+                st.quality_badge = badge;
+                st.current_track_uncensor_badge = uncensor_badge;
+            }
             *self.active_track_req.write() = Some(req.clone());
             self.spawn_dj_analyze(&req);
             self.audio.send(AudioCommand::LoadTrack(req));

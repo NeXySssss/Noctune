@@ -139,6 +139,101 @@ impl RepeatMode {
     }
 }
 
+/// Saved timestamp bookmark inside a track with an optional note.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TrackBookmark {
+    pub id: String,
+    pub track: Track,
+    pub position_secs: f64,
+    pub note: String,
+    pub created_at: i64,
+}
+
+/// Configuration and toggles for all Spicetify-inspired Noctune modules.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct ModulesConfig {
+    pub power_bar: bool,
+    pub visualizer: bool,
+    pub visualizer_style: String,
+    pub listening_stats: bool,
+    pub speed_pitch: bool,
+    pub ab_loop: bool,
+    pub sleep_timer: bool,
+    pub playlist_tools: bool,
+    pub tagify: bool,
+    pub queue_time: bool,
+    pub trashbin: bool,
+    pub pip_lyrics: bool,
+    pub lyrics_plus: bool,
+    pub lyrics_translate_lang: String,
+    pub dj_info_credits: bool,
+    pub cat_jam: bool,
+    pub bookmarks_enabled: bool,
+    pub dynamic_lights: bool,
+    pub wled_url: String,
+    pub ha_url: String,
+    pub ha_token: String,
+    pub ha_entity: String,
+    pub jam_enabled: bool,
+    pub jam_port: u16,
+    pub jam_last_url: String,
+    pub blocked_artists: Vec<String>,
+    pub blocked_tracks: Vec<String>,
+    pub bookmarks: Vec<TrackBookmark>,
+    pub prefer_original_tracks: bool,
+    pub local_audio_overrides: HashMap<String, String>,
+}
+
+impl Default for ModulesConfig {
+    fn default() -> Self {
+        Self {
+            power_bar: true,
+            visualizer: true,
+            visualizer_style: "bars".to_string(),
+            listening_stats: true,
+            speed_pitch: true,
+            ab_loop: true,
+            sleep_timer: true,
+            playlist_tools: true,
+            tagify: true,
+            queue_time: true,
+            trashbin: true,
+            pip_lyrics: true,
+            lyrics_plus: true,
+            lyrics_translate_lang: "ru".to_string(),
+            dj_info_credits: true,
+            cat_jam: false,
+            bookmarks_enabled: true,
+            dynamic_lights: false,
+            wled_url: String::new(),
+            ha_url: String::new(),
+            ha_token: String::new(),
+            ha_entity: String::new(),
+            jam_enabled: true,
+            jam_port: 47470,
+            jam_last_url: String::new(),
+            blocked_artists: Vec::new(),
+            blocked_tracks: Vec::new(),
+            bookmarks: Vec::new(),
+            prefer_original_tracks: true,
+            local_audio_overrides: HashMap::new(),
+        }
+    }
+}
+
+/// Portable full backup of Noctune settings, track tags, and track ratings.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NoctuneBackup {
+    pub version: u32,
+    pub exported_at: i64,
+    pub settings: AppSettings,
+    #[serde(default)]
+    pub track_tags: HashMap<String, Vec<String>>,
+    #[serde(default)]
+    pub track_ratings: HashMap<String, u8>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
@@ -183,6 +278,7 @@ pub struct AppSettings {
     pub wave_child_safe: bool,
     pub wave_mood_level: u8,
     pub wave_energy_level: u8,
+    pub modules: ModulesConfig,
 }
 
 impl Default for AppSettings {
@@ -229,6 +325,7 @@ impl Default for AppSettings {
             wave_child_safe: false,
             wave_mood_level: 2,
             wave_energy_level: 2,
+            modules: ModulesConfig::default(),
         }
     }
 }
@@ -500,8 +597,10 @@ impl AppSettings {
 
 #[cfg(test)]
 mod tests {
-    use super::AppSettings;
+    use super::{AppSettings, ModulesConfig, NoctuneBackup, TrackBookmark};
     use chrono::NaiveDate;
+    use std::collections::HashMap;
+    use ym_api::Track;
 
     #[test]
     fn holiday_lights_follow_local_calendar_and_saved_preference() {
@@ -559,5 +658,104 @@ mod tests {
         assert_eq!(p2.session_id.as_deref(), Some("sess-xyz"));
         assert!(p1.incognito);
         assert!(p2.ai_content_reduced);
+    }
+
+    #[test]
+    fn modules_config_defaults_and_backwards_compat() {
+        // Legacy settings JSON without `modules` field must deserialize with defaults
+        let legacy_json = r#"{"volume": 0.42, "theme_accent": "cyan"}"#;
+        let settings: AppSettings = serde_json::from_str(legacy_json).unwrap();
+        assert!((settings.volume - 0.42).abs() < 1e-6);
+        assert_eq!(settings.theme_accent, "cyan");
+
+        let m = &settings.modules;
+        assert!(m.power_bar);
+        assert!(m.visualizer);
+        assert_eq!(m.visualizer_style, "bars");
+        assert!(m.listening_stats);
+        assert!(m.speed_pitch);
+        assert!(m.ab_loop);
+        assert!(m.sleep_timer);
+        assert!(m.playlist_tools);
+        assert!(m.tagify);
+        assert!(m.queue_time);
+        assert!(m.trashbin);
+        assert!(m.pip_lyrics);
+        assert!(m.lyrics_plus);
+        assert_eq!(m.lyrics_translate_lang, "ru");
+        assert!(m.dj_info_credits);
+        assert!(!m.cat_jam);
+        assert!(m.bookmarks_enabled);
+        assert!(!m.dynamic_lights);
+        assert!(m.wled_url.is_empty());
+        assert!(m.ha_url.is_empty());
+        assert!(m.ha_token.is_empty());
+        assert!(m.ha_entity.is_empty());
+        assert!(m.jam_enabled);
+        assert_eq!(m.jam_port, 47470);
+        assert!(m.jam_last_url.is_empty());
+        assert!(m.blocked_artists.is_empty());
+        assert!(m.blocked_tracks.is_empty());
+        assert!(m.bookmarks.is_empty());
+        assert!(m.prefer_original_tracks);
+        assert!(m.local_audio_overrides.is_empty());
+
+        // Partial `modules` object fills missing keys from defaults
+        let partial_json = r#"{"modules": {"cat_jam": true, "jam_port": 55555}}"#;
+        let partial: AppSettings = serde_json::from_str(partial_json).unwrap();
+        assert!(partial.modules.cat_jam);
+        assert_eq!(partial.modules.jam_port, 55555);
+        assert!(partial.modules.power_bar);
+        assert_eq!(partial.modules.visualizer_style, "bars");
+        assert_eq!(partial.modules.lyrics_translate_lang, "ru");
+        assert_eq!(ModulesConfig::default().jam_port, 47470);
+    }
+
+    #[test]
+    fn noctune_backup_roundtrip() {
+        let mut settings = AppSettings::default();
+        settings.modules.cat_jam = true;
+        settings.modules.dynamic_lights = true;
+        settings.modules.wled_url = "http://192.168.1.50".to_string();
+        settings.modules.blocked_artists = vec!["spam artist".to_string()];
+        settings.modules.blocked_tracks = vec!["999".to_string()];
+        settings.modules.prefer_original_tracks = false;
+        settings
+            .modules
+            .local_audio_overrides
+            .insert("42".to_string(), "/music/42.flac".to_string());
+        settings.modules.bookmarks.push(TrackBookmark {
+            id: "bm-1".to_string(),
+            track: Track {
+                id: "42".to_string(),
+                title: "Test Track".to_string(),
+                duration_ms: 180_000,
+                ..Default::default()
+            },
+            position_secs: 63.5,
+            note: "Great drop".to_string(),
+            created_at: 1_700_000_000,
+        });
+
+        let mut track_tags = HashMap::new();
+        track_tags.insert("42".to_string(), vec!["chill".to_string(), "night".to_string()]);
+        let mut track_ratings = HashMap::new();
+        track_ratings.insert("42".to_string(), 5);
+
+        let backup = NoctuneBackup {
+            version: 1,
+            exported_at: 1_700_000_123,
+            settings,
+            track_tags,
+            track_ratings,
+        };
+
+        let json = serde_json::to_string_pretty(&backup).unwrap();
+        let restored: NoctuneBackup = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.version, 1);
+        assert_eq!(restored.exported_at, 1_700_000_123);
+        assert_eq!(restored.settings.modules, backup.settings.modules);
+        assert_eq!(restored.track_tags, backup.track_tags);
+        assert_eq!(restored.track_ratings, backup.track_ratings);
     }
 }

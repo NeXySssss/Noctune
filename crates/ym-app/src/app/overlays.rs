@@ -19,14 +19,51 @@ impl YmApp {
         let idx = menu.index;
         let removable_playlist_kind = menu.removable_playlist_kind;
         let offline = self.ui.offline_ids.contains(&track.id);
+        let mods = &self.ui.settings.modules;
+        let is_current_track = self
+            .ui
+            .current_track
+            .as_ref()
+            .map(|t| t.id == track.id)
+            .unwrap_or(false);
         let first_artist_id = track
             .artists
             .first()
             .map(|a| a.id.clone())
             .filter(|s| !s.is_empty());
+        let first_artist_name = track
+            .artists
+            .first()
+            .map(|a| a.name.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let cur_rating = self.ui.track_ratings.get(&track.id).copied().unwrap_or(0);
+        let existing_override = mods
+            .local_audio_overrides
+            .get(&track.id)
+            .cloned()
+            .unwrap_or_default();
+        let has_override = !existing_override.is_empty();
 
-        let menu_w = self.s(236.0);
-        let est_h = self.s(if first_artist_id.is_some() { 292.0 } else { 256.0 });
+        let menu_w = self.s(264.0);
+        let mut base_h = 266.0;
+        if first_artist_id.is_some() {
+            base_h += 36.0;
+        }
+        if mods.tagify {
+            base_h += 76.0;
+        }
+        if mods.bookmarks_enabled && is_current_track {
+            base_h += 36.0;
+        }
+        // Local audio override (Uncensor / Module #19) + divider
+        base_h += 46.0;
+        if mods.trashbin {
+            base_h += 36.0;
+            if first_artist_name.is_some() {
+                base_h += 36.0;
+            }
+        }
+        let est_h = self.s(base_h);
         let left_x = menu
             .x
             .min((self.viewport_w - menu_w - 12.0).max(8.0))
@@ -202,6 +239,178 @@ impl YmApp {
         }
 
         card = card.child(div().my_1().h(px(1.)).bg(theme::hairline()));
+
+        if mods.tagify {
+            let tag_tid = track.id.clone();
+            let tag_title = track.display_title();
+            card = card.child(item_row(
+                "ctx_tagify_add",
+                Icon::Edit,
+                "Тег / рейтинг…",
+                false,
+                Box::new(cx.listener(move |this, _, window, cx| {
+                    this.open_input_modal(
+                        InputModal::AddTrackTag {
+                            track_id: tag_tid.clone(),
+                            track_title: tag_title.clone(),
+                        },
+                        String::new(),
+                        window,
+                        cx,
+                    );
+                })),
+            ));
+
+            let mut stars = div().flex().items_center().gap_1();
+            for star in 1u8..=5u8 {
+                let filled = star <= cur_rating;
+                let rate_tid = track.id.clone();
+                stars = stars.child(
+                    div()
+                        .id(SharedString::from(format!("ctx_star_{star}")))
+                        .p_1()
+                        .rounded(px(5.))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgba(0xffffff1a)))
+                        .active(|s| s.opacity(0.75))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let next_r = if cur_rating == star { 0 } else { star };
+                            this.core.set_track_rating(&rate_tid, next_r);
+                            if next_r == 0 {
+                                this.ui.track_ratings.remove(&rate_tid);
+                                this.show_toast("Оценка снята");
+                            } else {
+                                this.ui.track_ratings.insert(rate_tid.clone(), next_r);
+                                this.show_toast(format!("Оценка: ★{next_r}"));
+                            }
+                            this.context_menu = None;
+                            cx.notify();
+                        }))
+                        .child(icon(
+                            if filled { Icon::StarFilled } else { Icon::Star },
+                            self.s(13.0),
+                            if filled {
+                                theme::accent_gold()
+                            } else {
+                                theme::text_muted()
+                            },
+                        )),
+                );
+            }
+            card = card.child(
+                div()
+                    .px_3()
+                    .py_1p5()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme::text_muted())
+                            .whitespace_nowrap()
+                            .child("Оценка"),
+                    )
+                    .child(stars),
+            );
+        }
+
+        if mods.bookmarks_enabled && is_current_track {
+            card = card.child(item_row(
+                "ctx_bookmark",
+                Icon::Pin,
+                "Закладка на текущий момент",
+                false,
+                Box::new(cx.listener(|this, _, window, cx| {
+                    this.open_input_modal(InputModal::AddBookmark, String::new(), window, cx);
+                })),
+            ));
+        }
+
+        {
+            let ov_tid = track.id.clone();
+            let ov_title = track.display_title();
+            let ov_init = existing_override.clone();
+            card = card.child(
+                div()
+                    .id("ctx_local_override")
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .px_3()
+                    .py_2()
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgba(0xffffff16)))
+                    .active(|s| s.opacity(0.75))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_input_modal(
+                            InputModal::SetLocalAudioOverride {
+                                track_id: ov_tid.clone(),
+                                track_title: ov_title.clone(),
+                            },
+                            ov_init.clone(),
+                            window,
+                            cx,
+                        );
+                    }))
+                    .child(icon(
+                        Icon::Note,
+                        self.s(15.0),
+                        if has_override {
+                            theme::accent_gold()
+                        } else {
+                            theme::text_secondary()
+                        },
+                    ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if has_override {
+                                theme::accent_gold()
+                            } else {
+                                theme::white()
+                            })
+                            .child("Подменить локальным аудио…"),
+                    ),
+            );
+        }
+
+        card = card.child(div().my_1().h(px(1.)).bg(theme::hairline()));
+
+        if mods.trashbin {
+            let blk_tid = track.id.clone();
+            card = card.child(item_row(
+                "ctx_block_track",
+                Icon::Trash,
+                "Скрыть трек (Trashbin)",
+                true,
+                Box::new(cx.listener(move |this, _, _, cx| {
+                    this.context_menu = None;
+                    this.core.block_track(blk_tid.clone());
+                    cx.notify();
+                })),
+            ));
+            if let Some(artist_name) = first_artist_name {
+                card = card.child(item_row(
+                    "ctx_block_artist",
+                    Icon::Dislike,
+                    "Скрыть артиста",
+                    true,
+                    Box::new(cx.listener(move |this, _, _, cx| {
+                        this.context_menu = None;
+                        this.core.block_artist(artist_name.clone());
+                        cx.notify();
+                    })),
+                ));
+            }
+        }
 
         if let Some(kind) = removable_playlist_kind {
             card = card.child(item_row(
@@ -1084,30 +1293,71 @@ impl YmApp {
     }
 
     pub(super) fn render_input_modal(&self, modal: &InputModal, cx: &mut Context<Self>) -> impl IntoElement {
-        let (title, placeholder, action_label) = match modal {
+        let (title, subtitle, placeholder, action_label): (
+            &'static str,
+            Option<String>,
+            &'static str,
+            &'static str,
+        ) = match modal {
             InputModal::RenameLibraryItem { .. } => (
                 "Переименовать",
+                None,
                 "Новое название (пустое — сброс)...",
                 "Сохранить",
             ),
-            InputModal::CreateFolder { .. } => {
-                ("Новая папка", "Например: Качалка, Ночное, 2026...", "Создать")
-            }
-            InputModal::RenameFolder { .. } => {
-                ("Переименовать папку", "Название папки...", "Сохранить")
-            }
+            InputModal::CreateFolder { .. } => (
+                "Новая папка",
+                None,
+                "Например: Качалка, Ночное, 2026...",
+                "Создать",
+            ),
+            InputModal::RenameFolder { .. } => (
+                "Переименовать папку",
+                None,
+                "Название папки...",
+                "Сохранить",
+            ),
             InputModal::SaveWavePreset { .. } => (
                 "Сохранить пресет волны",
+                None,
                 "Название пресета...",
                 "Сохранить",
             ),
-            InputModal::RenameWavePreset { .. } => {
-                ("Переименовать пресет", "Название пресета...", "Сохранить")
-            }
+            InputModal::RenameWavePreset { .. } => (
+                "Переименовать пресет",
+                None,
+                "Название пресета...",
+                "Сохранить",
+            ),
             InputModal::SaveQueueAsPlaylist => (
                 "Сохранить очередь в плейлист",
+                None,
                 "Название нового плейлиста...",
                 "Создать плейлист",
+            ),
+            InputModal::AddTrackTag { track_title, .. } => (
+                "Добавить тег к треку",
+                Some(track_title.clone()),
+                "Например: gym, ночной, дрифт",
+                "Добавить",
+            ),
+            InputModal::SetLocalAudioOverride { track_title, .. } => (
+                "Локальная подмена аудио (Uncensor)",
+                Some(track_title.clone()),
+                "/путь/к/оригиналу.flac или .mp3 (пусто — сбросить)",
+                "Сохранить",
+            ),
+            InputModal::AddBookmark => (
+                "Закладка на таймкод",
+                self.ui.current_track.as_ref().map(|t| {
+                    format!(
+                        "{} · {}",
+                        t.display_title(),
+                        theme::format_mmss(self.live_pos_secs)
+                    )
+                }),
+                "Заметка (например: крутой дроп)",
+                "Сохранить",
             ),
         };
 
@@ -1131,7 +1381,7 @@ impl YmApp {
             )
             .child(
                 div()
-                    .w(self.spx(400.))
+                    .w(self.spx(420.))
                     .p_5()
                     .rounded(px(14.))
                     .bg(rgb(0x242424))
@@ -1145,14 +1395,32 @@ impl YmApp {
                     .child(
                         div()
                             .flex()
-                            .items_center()
+                            .items_start()
                             .justify_between()
+                            .gap_3()
                             .child(
                                 div()
-                                    .text_base()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(theme::white())
-                                    .child(title),
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .text_base()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(theme::white())
+                                            .child(title),
+                                    )
+                                    .when_some(subtitle, |d, sub| {
+                                        d.child(
+                                            div()
+                                                .truncate()
+                                                .text_xs()
+                                                .text_color(theme::text_secondary())
+                                                .child(sub),
+                                        )
+                                    }),
                             )
                             .child(
                                 div()
@@ -1194,6 +1462,7 @@ impl YmApp {
                                     .text_xs()
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(theme::white())
+                                    .whitespace_nowrap()
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.input_modal = None;
                                         this.active_field = ActiveField::None;
@@ -1213,8 +1482,59 @@ impl YmApp {
                                     .text_xs()
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(theme::text_dark())
+                                    .whitespace_nowrap()
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.submit_input_modal(cx);
+                                        match this.input_modal.as_ref() {
+                                            Some(InputModal::AddTrackTag { .. })
+                                            | Some(InputModal::SetLocalAudioOverride { .. })
+                                            | Some(InputModal::AddBookmark) => {
+                                                let taken = this.input_modal.take();
+                                                let val = this.modal_input.trim().to_string();
+                                                this.modal_input.clear();
+                                                this.active_field = ActiveField::None;
+                                                match taken {
+                                                    Some(InputModal::AddTrackTag {
+                                                        track_id,
+                                                        ..
+                                                    }) => {
+                                                        if !val.is_empty() {
+                                                            for tag in val
+                                                                .split(',')
+                                                                .map(|s| s.trim())
+                                                                .filter(|s| !s.is_empty())
+                                                            {
+                                                                this.core
+                                                                    .add_track_tag(&track_id, tag);
+                                                            }
+                                                            this.show_toast(format!(
+                                                                "Тег добавлен: {val}"
+                                                            ));
+                                                        }
+                                                    }
+                                                    Some(InputModal::SetLocalAudioOverride {
+                                                        track_id,
+                                                        ..
+                                                    }) => {
+                                                        if val.is_empty() {
+                                                            this.core
+                                                                .clear_local_audio_override(
+                                                                    &track_id,
+                                                                );
+                                                        } else {
+                                                            this.core.set_local_audio_override(
+                                                                track_id, val,
+                                                            );
+                                                        }
+                                                    }
+                                                    Some(InputModal::AddBookmark) => {
+                                                        this.core.add_current_bookmark(val);
+                                                    }
+                                                    _ => {}
+                                                }
+                                                cx.notify();
+                                            }
+                                            _ => this.submit_input_modal(cx),
+                                        }
                                     }))
                                     .child(action_label),
                             ),

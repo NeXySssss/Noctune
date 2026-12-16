@@ -1,14 +1,23 @@
 use crate::ai_playlist::GeneratedAiPlaylist;
+use crate::jam::JamSnapshot;
+use crate::stats::ListeningStatsReport;
 use crate::updater;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use ym_api::{
     AccountStatus, Album, AlbumWithTracks, Artist, ArtistBriefInfo, LandingResponse, Playlist,
-    RotorLastWave, RotorStationItem, RotorTrackParameters, SearchResponse, Track, TrackLyrics,
-    WaveSettingsResponse, YnisonSnapshot,
+    RotorLastWave, RotorStationItem, RotorTrackParameters, SearchResponse, Track, TrackCreditItem,
+    TrackLyrics, WaveSettingsResponse, YnisonSnapshot,
 };
 use ym_audio::{DjSetMode, DjTransitionStyle, TrackDjAnalysis};
 use ym_cache::{AppSettings, RepeatMode};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CombineMode {
+    Union,
+    Intersect,
+    Difference,
+}
 
 #[derive(Debug, Clone)]
 pub enum CoreNotification {
@@ -34,6 +43,16 @@ pub enum CoreNotification {
     PlaylistLoaded(Playlist),
     LyricsLoaded(TrackLyrics),
     LyricsFailed(String),
+    TrackCreditsLoaded {
+        track_id: String,
+        credits: Vec<TrackCreditItem>,
+    },
+    LyricsTranslated {
+        track_id: String,
+        translations: Vec<String>,
+    },
+    ListeningStatsLoaded(ListeningStatsReport),
+    JamUpdated(JamSnapshot),
     CoverReady { url: String, path: PathBuf },
     DownloadProgress { track_id: String, done: bool, error: Option<String> },
     YnisonUpdated(YnisonSnapshot),
@@ -100,5 +119,15 @@ pub struct PlayerUiState {
     pub account: Option<AccountStatus>,
     pub ynison: Option<YnisonSnapshot>,
     pub last_error: Option<String>,
+    pub playback_speed: f32,
+    pub pitch_semitones: f32,
+    pub ab_loop_a: Option<f64>,
+    pub ab_loop_b: Option<f64>,
+    pub sleep_timer_end_ts: Option<i64>,
+    pub sleep_after_current: bool,
+    pub jam: JamSnapshot,
+    pub track_tags: HashMap<String, Vec<String>>,
+    pub track_ratings: HashMap<String, u8>,
+    pub current_track_uncensor_badge: Option<String>,
 }
 

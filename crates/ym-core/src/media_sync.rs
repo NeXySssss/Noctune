@@ -1,6 +1,7 @@
 use crate::{CoreNotification, PlayerCore};
 use std::sync::Arc;
 use ym_api::Track;
+use ym_audio::AudioCommand;
 use ym_cache::RepeatMode;
 use ym_os_media::{
     mobile_bridge, DiscordPresence, MediaEvent, MediaStateSnapshot,
@@ -55,6 +56,10 @@ impl PlayerCore {
             if snap.track_id.is_some() && !load_busy {
                 st.position_secs = snap.position_secs;
             }
+            if snap.track_id.is_some() {
+                st.playback_speed = snap.speed;
+                st.pitch_semitones = snap.pitch_semitones;
+            }
             if snap.duration_secs > 0.0 && !load_busy {
                 st.duration_secs = snap.duration_secs;
             }
@@ -95,11 +100,77 @@ impl PlayerCore {
             }
         }
 
+        // A–B Loop check
+        if gapless_next.is_none() && !finished_now {
+            let (ab_a, ab_b) = {
+                let st = self.state.read();
+                (st.ab_loop_a, st.ab_loop_b)
+            };
+            if let (Some(a), Some(b)) = (ab_a, ab_b) {
+                if snap.is_playing && snap.position_secs >= b && b > a + 0.3 {
+                    self.seek_secs(a).await;
+                }
+            }
+        }
+
+        // Sleep Timer countdown + smooth 10-second fade-out
+        let sleep_end = self.state.read().sleep_timer_end_ts;
+        if let Some(end_ts) = sleep_end {
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            let remaining_secs = (end_ts * 1000 - now_ms) as f64 / 1000.0;
+            if remaining_secs <= 0.0 {
+                let restore_vol = self
+                    .sleep_fade_orig_vol
+                    .write()
+                    .take()
+                    .unwrap_or_else(|| self.state.read().volume);
+                self.state.write().sleep_timer_end_ts = None;
+                self.pause();
+                self.audio.send(AudioCommand::SetVolume(restore_vol));
+                self.emit(CoreNotification::Toast(
+                    "Таймер сна: воспроизведение остановлено".into(),
+                ));
+            } else if remaining_secs <= 10.0 {
+                let base_vol = {
+                    let mut orig = self.sleep_fade_orig_vol.write();
+                    if let Some(v) = *orig {
+                        v
+                    } else {
+                        let cur_v = self.state.read().volume;
+                        *orig = Some(cur_v);
+                        cur_v
+                    }
+                };
+                let factor = (remaining_secs / 10.0).clamp(0.0, 1.0) as f32;
+                self.audio
+                    .send(AudioCommand::SetVolume((base_vol * factor).clamp(0.0, 1.0)));
+            }
+        }
+
         if let Some(next_id) = gapless_next {
             // Audio engine already switched seamlessly to the preloaded next track!
             self.play_generation
                 .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
             self.report_previous_play(true).await;
+
+            let sleep_after = {
+                let mut st = self.state.write();
+                let v = st.sleep_after_current;
+                if v {
+                    st.sleep_after_current = false;
+                }
+                v
+            };
+            if sleep_after {
+                self.pause();
+                self.clear_preload_sync();
+                self.emit(CoreNotification::Toast(
+                    "Таймер сна: пауза после трека".into(),
+                ));
+                self.push_mpris_now().await;
+                return;
+            }
+
             let preloaded_fallback = self.preloaded_track_meta.read().clone();
             let switched_track = {
                 let mut st = self.state.write();
@@ -143,6 +214,9 @@ impl PlayerCore {
                     st.duration_secs = tr.duration_secs();
                     st.position_secs = snap.position_secs;
                     st.dj_next_track = None;
+                    st.ab_loop_a = None;
+                    st.ab_loop_b = None;
+                    st.current_track_uncensor_badge = None;
                     Some(tr)
                 } else {
                     None
@@ -154,6 +228,8 @@ impl PlayerCore {
                 }
                 let _ = self.cache.record_history(&tr);
                 self.send_rotor_feedback("trackStarted", &tr.id, None);
+                self.trigger_dynamic_lights_for_track(&tr);
+                self.broadcast_jam_state_if_host();
             }
             let promoted = self.next_track_req.write().take();
             if promoted.as_ref().map(|r| r.track_id.as_str()) == Some(next_id.as_str()) {
@@ -171,10 +247,26 @@ impl PlayerCore {
         } else if finished_now {
             // Track finished without gapless preload — advance automatically!
             self.report_previous_play(true).await;
+            let sleep_after = {
+                let mut st = self.state.write();
+                let v = st.sleep_after_current;
+                if v {
+                    st.sleep_after_current = false;
+                }
+                v
+            };
+            if sleep_after {
+                self.pause();
+                self.emit(CoreNotification::Toast(
+                    "Таймер сна: пауза после трека".into(),
+                ));
+                self.push_mpris_now().await;
+                return;
+            }
             let repeat = self.state.read().repeat;
             if repeat == RepeatMode::Track {
                 self.play_current_index(true).await;
-        self.sync_mobile_browse_tree();
+                self.sync_mobile_browse_tree();
             } else {
                 self.next_track().await;
             }

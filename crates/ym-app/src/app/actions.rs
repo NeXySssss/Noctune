@@ -243,13 +243,53 @@ impl YmApp {
             CoreNotification::LyricsLoaded(lyr) => {
                 if self.lyrics_track_id.as_deref() == Some(lyr.track_id.as_str()) {
                     self.lyrics_layouts = Default::default();
+                    let should_auto_translate = self.lyrics_translate_enabled
+                        && self.ui.settings.modules.lyrics_plus
+                        && self.lyrics_translations_track_id.as_deref()
+                            != Some(lyr.track_id.as_str());
+                    let tid = lyr.track_id.clone();
+                    let lines: Vec<String> = if should_auto_translate {
+                        lyr.lines.iter().map(|l| l.text.clone()).collect()
+                    } else {
+                        Vec::new()
+                    };
                     self.lyrics = Some(lyr);
                     self.lyrics_error = None;
+                    if should_auto_translate && !lines.is_empty() {
+                        self.lyrics_translating = true;
+                        let c = self.core.clone();
+                        self.rt.spawn(async move {
+                            c.translate_lyrics(tid, lines).await;
+                        });
+                    }
                 }
             }
             CoreNotification::LyricsFailed(e) => {
                 self.lyrics = None;
                 self.lyrics_error = Some(e);
+            }
+            CoreNotification::TrackCreditsLoaded { track_id, credits } => {
+                if self.ui.current_track.as_ref().map(|t| t.id.as_str()) == Some(track_id.as_str()) {
+                    self.track_credits_id = Some(track_id);
+                    self.track_credits = credits;
+                }
+            }
+            CoreNotification::LyricsTranslated {
+                track_id,
+                translations,
+            } => {
+                if self.lyrics_track_id.as_deref() == Some(track_id.as_str()) {
+                    self.lyrics_translations_track_id = Some(track_id);
+                    self.lyrics_translations = translations;
+                }
+                self.lyrics_translating = false;
+            }
+            CoreNotification::ListeningStatsLoaded(report) => {
+                self.stats_loading = false;
+                self.stats_report = Some(report);
+            }
+            CoreNotification::JamUpdated(snap) => {
+                self.ui.jam = snap;
             }
             CoreNotification::CoverReady { url, path } => {
                 if self.cover_paths.get(&url) == Some(&path) {
@@ -375,6 +415,28 @@ impl YmApp {
             Page::Collection(CollectionTab::History) => {
                 let hist = self.ui.history_tracks.clone();
                 self.prefetch_tracks(&hist, 24);
+            }
+            Page::Stats => {
+                self.stats_loading = true;
+                self.core.load_listening_stats(self.stats_days);
+            }
+            Page::Modules => {
+                let m = &self.ui.settings.modules;
+                if self.module_wled_input.is_empty() && !m.wled_url.is_empty() {
+                    self.module_wled_input = m.wled_url.clone();
+                }
+                if self.module_ha_url_input.is_empty() && !m.ha_url.is_empty() {
+                    self.module_ha_url_input = m.ha_url.clone();
+                }
+                if self.module_ha_token_input.is_empty() && !m.ha_token.is_empty() {
+                    self.module_ha_token_input = m.ha_token.clone();
+                }
+                if self.module_ha_entity_input.is_empty() && !m.ha_entity.is_empty() {
+                    self.module_ha_entity_input = m.ha_entity.clone();
+                }
+                if self.module_jam_url_input.is_empty() && !m.jam_last_url.is_empty() {
+                    self.module_jam_url_input = m.jam_last_url.clone();
+                }
             }
             _ => {}
         }
@@ -555,7 +617,173 @@ impl YmApp {
                 self.rt
                     .spawn(async move { c.save_queue_to_playlist(name).await });
             }
+            InputModal::AddTrackTag { track_id, .. } => {
+                if !value.is_empty() {
+                    self.core.add_track_tag(&track_id, &value);
+                    self.show_toast(format!("Тег «{value}» добавлен"));
+                }
+            }
+            InputModal::SetLocalAudioOverride { track_id, .. } => {
+                if value.is_empty() {
+                    self.core.clear_local_audio_override(&track_id);
+                } else {
+                    let expanded = if let Some(rest) = value.strip_prefix("~/") {
+                        std::env::var_os("HOME")
+                            .map(|h| std::path::PathBuf::from(h).join(rest).to_string_lossy().to_string())
+                            .unwrap_or_else(|| value.clone())
+                    } else {
+                        value
+                    };
+                    self.core.set_local_audio_override(track_id, expanded);
+                }
+            }
+            InputModal::AddBookmark => {
+                self.core.add_current_bookmark(value);
+            }
         }
+        cx.notify();
+    }
+
+    pub(super) fn toggle_pip_lyrics(&mut self, cx: &mut Context<Self>) {
+        if let Some(handle) = self.pip_window.take() {
+            let was_open = handle
+                .update(cx, |_, window, _| {
+                    window.remove_window();
+                })
+                .is_ok();
+            if was_open {
+                cx.notify();
+                return;
+            }
+        }
+        self.ensure_lyrics_for_current();
+        self.sync_pip_snapshot();
+        let task = crate::lyrics_pip::open_pip_lyrics_window(
+            self.core.clone(),
+            self.rt.clone(),
+            self.pip_snapshot.clone(),
+            cx,
+        );
+        cx.spawn(async move |this, cx| {
+            if let Ok(handle) = task.await {
+                let _ = this.update(cx, |this, cx| {
+                    this.pip_window = Some(handle);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(super) fn sync_pip_snapshot(&self) {
+        let mut snap = self
+            .pip_snapshot
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(ref tr) = self.ui.current_track {
+            snap.track_title = tr.display_title();
+            snap.track_artist = tr.artist_names();
+        } else {
+            snap.track_title.clear();
+            snap.track_artist.clear();
+        }
+        snap.is_playing = self.ui.is_playing;
+        snap.progress = if self.ui.duration_secs > 0.5 {
+            (self.live_pos_secs / self.ui.duration_secs).clamp(0.0, 1.0) as f32
+        } else {
+            0.0
+        };
+        if let Some(ref lyr) = self.lyrics {
+            let focus = crate::karaoke::Focus::at(lyr, self.live_pos_secs);
+            if let Some(idx) = focus.index {
+                snap.current_line = lyr
+                    .lines
+                    .get(idx)
+                    .map(|l| l.text.clone())
+                    .unwrap_or_default();
+                snap.translated_line = if self.lyrics_translate_enabled
+                    && self.lyrics_translations_track_id.as_deref()
+                        == self.lyrics_track_id.as_deref()
+                {
+                    self.lyrics_translations
+                        .get(idx)
+                        .filter(|t| !t.trim().is_empty() && *t != &snap.current_line)
+                        .cloned()
+                } else {
+                    None
+                };
+                snap.next_line = lyr
+                    .lines
+                    .get(idx + 1..)
+                    .and_then(|rest| rest.iter().find(|l| !l.text.trim().is_empty()))
+                    .map(|l| l.text.clone())
+                    .unwrap_or_default();
+            } else {
+                snap.current_line = lyr
+                    .lines
+                    .iter()
+                    .find(|l| !l.text.trim().is_empty())
+                    .map(|l| l.text.clone())
+                    .unwrap_or_default();
+                snap.translated_line = None;
+                snap.next_line.clear();
+            }
+        } else {
+            snap.current_line.clear();
+            snap.translated_line = None;
+            snap.next_line.clear();
+        }
+    }
+
+    pub(super) fn ensure_credits_for_current(&mut self) {
+        if !self.ui.settings.modules.dj_info_credits {
+            return;
+        }
+        let Some(tid) = self.ui.current_track.as_ref().map(|t| t.id.clone()) else {
+            return;
+        };
+        if tid.starts_with("generative:") {
+            return;
+        }
+        if self.track_credits_id.as_deref() == Some(tid.as_str()) {
+            return;
+        }
+        self.track_credits_id = Some(tid.clone());
+        self.track_credits.clear();
+        let c = self.core.clone();
+        self.rt.spawn(async move {
+            c.load_track_credits(tid).await;
+        });
+    }
+
+    pub(super) fn request_lyrics_translation(&mut self, cx: &mut Context<Self>) {
+        if self.lyrics_translate_enabled {
+            self.lyrics_translate_enabled = false;
+            self.sync_pip_snapshot();
+            cx.notify();
+            return;
+        }
+        self.lyrics_translate_enabled = true;
+        let Some(ref lyr) = self.lyrics else {
+            self.ensure_lyrics_for_current();
+            cx.notify();
+            return;
+        };
+        if self.lyrics_translations_track_id.as_deref() == Some(lyr.track_id.as_str())
+            && self.lyrics_translations.len() == lyr.lines.len()
+        {
+            self.sync_pip_snapshot();
+            cx.notify();
+            return;
+        }
+        let tid = lyr.track_id.clone();
+        let lines: Vec<String> = lyr.lines.iter().map(|l| l.text.clone()).collect();
+        self.lyrics_translating = true;
+        let c = self.core.clone();
+        self.rt.spawn(async move {
+            c.translate_lyrics(tid, lines).await;
+        });
         cx.notify();
     }
 
@@ -871,8 +1099,27 @@ impl YmApp {
             }
         }
 
+        // Ctrl+K / Cmd+K -> Power Bar Spotlight Command Palette
+        if (ks.modifiers.control || ks.modifiers.platform)
+            && (key == "k" || key == "л")
+            && self.ui.settings.modules.power_bar
+            && !self.auth_required
+        {
+            self.power_bar_open = !self.power_bar_open;
+            if self.power_bar_open {
+                self.power_bar_query.clear();
+                self.power_bar_selected = 0;
+                self.close_all_popovers();
+                self.active_field = ActiveField::PowerBar;
+            } else if self.active_field == ActiveField::PowerBar {
+                self.active_field = ActiveField::None;
+            }
+            cx.notify();
+            return;
+        }
         // Ctrl+F -> focus search bar
         if (ks.modifiers.control || ks.modifiers.platform) && (key == "f" || key == "а") {
+            self.power_bar_open = false;
             self.active_field = ActiveField::Search;
             self.fullscreen = false;
             cx.notify();
@@ -906,6 +1153,9 @@ impl YmApp {
             return;
         }
         if key == "escape" {
+            self.power_bar_open = false;
+            self.power_bar_query.clear();
+            self.power_bar_selected = 0;
             self.fullscreen = false;
             self.playlist_picker_track = None;
             self.close_all_popovers();
@@ -935,8 +1185,17 @@ impl YmApp {
                 return;
             }
             match key {
+                "up" if self.active_field == ActiveField::PowerBar => {
+                    self.power_bar_move_selection(-1, cx);
+                }
+                "down" if self.active_field == ActiveField::PowerBar => {
+                    self.power_bar_move_selection(1, cx);
+                }
                 "backspace" => {
                     self.active_text_mut().pop();
+                    if self.active_field == ActiveField::PowerBar {
+                        self.power_bar_selected = 0;
+                    }
                     if self.active_field == ActiveField::LikesFilter
                         || self.active_field == ActiveField::WaveStationSearch
                     {
@@ -945,6 +1204,7 @@ impl YmApp {
                     cx.notify();
                 }
                 "enter" => match self.active_field {
+                    ActiveField::PowerBar => self.power_bar_confirm(cx),
                     ActiveField::Search => self.submit_search(cx),
                     ActiveField::AuthToken => self.submit_token(cx),
                     ActiveField::NewPlaylist => {
@@ -990,6 +1250,9 @@ impl YmApp {
                         if let Some(ref ch) = ks.key_char {
                             if !ch.chars().any(|c| c.is_control()) {
                                 self.active_text_mut().push_str(ch);
+                                if self.active_field == ActiveField::PowerBar {
+                                    self.power_bar_selected = 0;
+                                }
                                 if self.active_field == ActiveField::LikesFilter
                                     || self.active_field == ActiveField::WaveStationSearch
                                 {
@@ -1057,6 +1320,14 @@ impl YmApp {
             ActiveField::RenamePlaylist => &mut self.playlist_rename_input,
             ActiveField::AuthToken => &mut self.token_input,
             ActiveField::ModalInput => &mut self.modal_input,
+            ActiveField::PowerBar => &mut self.power_bar_query,
+            ActiveField::ModuleWledUrl => &mut self.module_wled_input,
+            ActiveField::ModuleHaUrl => &mut self.module_ha_url_input,
+            ActiveField::ModuleHaToken => &mut self.module_ha_token_input,
+            ActiveField::ModuleHaEntity => &mut self.module_ha_entity_input,
+            ActiveField::ModuleJamUrl => &mut self.module_jam_url_input,
+            ActiveField::ModuleBackupPath => &mut self.module_backup_path_input,
+            ActiveField::ModuleCombineTitle => &mut self.combine_title_input,
             ActiveField::None => &mut self.search_query,
         }
     }

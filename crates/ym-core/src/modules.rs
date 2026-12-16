@@ -1,0 +1,986 @@
+use crate::{
+    jam, lights, stats, CombineMode, CoreNotification, JamRole, JamWireMessage, PlayerCore,
+    PlayerUiState,
+};
+use anyhow::{Context, Result};
+use chrono::{Local, Utc};
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::sync::Arc;
+use uuid::Uuid;
+use ym_api::Track;
+use ym_audio::{AudioCommand, DjConfig, DjSetMode, DjTransitionStyle};
+use ym_cache::{ModulesConfig, NoctuneBackup, TrackBookmark};
+
+impl PlayerCore {
+    /// 32-band real-time FFT spectrum from the audio engine (`0.0..=1.0`).
+    pub fn spectrum(&self) -> [f32; 32] {
+        self.audio.spectrum()
+    }
+
+    /// Mutate and persist `settings.modules` atomically, notifying listeners.
+    pub fn mutate_modules(&self, f: impl FnOnce(&mut ModulesConfig)) {
+        {
+            let mut st = self.state.write();
+            f(&mut st.settings.modules);
+            let _ = st.settings.save();
+        }
+        self.emit(CoreNotification::LibraryUpdated);
+    }
+
+    /// Adjust real-time playback speed (`0.5..=2.0`) and pitch shift (`-6.0..=6.0` semitones).
+    pub fn set_speed_pitch(&self, speed: f32, pitch_semitones: f32) {
+        let speed = if speed.is_finite() {
+            speed.clamp(0.5, 2.0)
+        } else {
+            1.0
+        };
+        let pitch_semitones = if pitch_semitones.is_finite() {
+            pitch_semitones.clamp(-6.0, 6.0)
+        } else {
+            0.0
+        };
+        self.audio.send(AudioCommand::SetSpeedPitch {
+            speed,
+            pitch_semitones,
+        });
+        {
+            let mut st = self.state.write();
+            st.playback_speed = speed;
+            st.pitch_semitones = pitch_semitones;
+        }
+    }
+
+    /// Cycle A–B loop points: Off -> set A -> set B (if live_pos > A + 0.5s, else clear A) -> Off.
+    pub fn cycle_ab_loop(&self) {
+        let live_pos = self.live_position_secs();
+        let mut st = self.state.write();
+        match (st.ab_loop_a, st.ab_loop_b) {
+            (None, _) => {
+                st.ab_loop_a = Some(live_pos);
+                st.ab_loop_b = None;
+            }
+            (Some(a), None) => {
+                if live_pos > a + 0.5 {
+                    st.ab_loop_b = Some(live_pos);
+                } else {
+                    st.ab_loop_a = None;
+                }
+            }
+            (Some(_), Some(_)) => {
+                st.ab_loop_a = None;
+                st.ab_loop_b = None;
+            }
+        }
+    }
+
+    /// Clear any active A–B loop markers.
+    pub fn clear_ab_loop(&self) {
+        let mut st = self.state.write();
+        st.ab_loop_a = None;
+        st.ab_loop_b = None;
+    }
+
+    /// Arm or cancel the countdown sleep timer (in minutes), restoring any fade-out volume.
+    pub fn set_sleep_timer_mins(&self, mins: Option<u64>) {
+        let end_ts = mins.map(|m| Utc::now().timestamp() + (m * 60) as i64);
+        {
+            let mut st = self.state.write();
+            st.sleep_timer_end_ts = end_ts;
+            st.sleep_after_current = false;
+        }
+        if let Some(orig_vol) = self.sleep_fade_orig_vol.write().take() {
+            self.audio.send(AudioCommand::SetVolume(orig_vol));
+        }
+    }
+
+    /// Toggle "pause after current track finishes" sleep mode.
+    pub fn set_sleep_after_current(&self, enabled: bool) {
+        {
+            let mut st = self.state.write();
+            st.sleep_after_current = enabled;
+            if enabled {
+                st.sleep_timer_end_ts = None;
+            }
+        }
+        if enabled {
+            if let Some(orig_vol) = self.sleep_fade_orig_vol.write().take() {
+                self.audio.send(AudioCommand::SetVolume(orig_vol));
+            }
+            // Drop any preloaded next track so AudioEngine stops cleanly after the current track.
+            self.clear_preload_sync();
+        }
+    }
+
+    pub(crate) fn is_track_blocked_in_state(st: &PlayerUiState, track: &Track) -> bool {
+        let mods = &st.settings.modules;
+        if !mods.trashbin {
+            return false;
+        }
+        if mods.blocked_tracks.iter().any(|id| id == &track.id) {
+            return true;
+        }
+        if mods.blocked_artists.is_empty() {
+            return false;
+        }
+        for artist in &track.artists {
+            let name = artist.name.trim();
+            if name.is_empty() {
+                continue;
+            }
+            let name_lower = name.to_lowercase();
+            if mods
+                .blocked_artists
+                .iter()
+                .any(|blocked| blocked.trim().to_lowercase() == name_lower)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Returns `true` if Trashbin is active and the track or one of its artists is blacklisted.
+    pub fn is_track_blocked(&self, track: &Track) -> bool {
+        let st = self.state.read();
+        Self::is_track_blocked_in_state(&st, track)
+    }
+
+    pub fn block_artist(&self, artist: String) {
+        let trimmed = artist.trim().to_string();
+        if trimmed.is_empty() {
+            return;
+        }
+        let lower = trimmed.to_lowercase();
+        let added = {
+            let mut st = self.state.write();
+            let exists = st
+                .settings
+                .modules
+                .blocked_artists
+                .iter()
+                .any(|a| a.trim().to_lowercase() == lower);
+            if !exists {
+                st.settings.modules.blocked_artists.push(trimmed.clone());
+                let _ = st.settings.save();
+                true
+            } else {
+                false
+            }
+        };
+        if added {
+            self.emit(CoreNotification::LibraryUpdated);
+            self.emit(CoreNotification::Toast(format!(
+                "Артист «{trimmed}» добавлен в чёрный список"
+            )));
+        }
+    }
+
+    pub fn unblock_artist(&self, artist: &str) {
+        let lower = artist.trim().to_lowercase();
+        if lower.is_empty() {
+            return;
+        }
+        {
+            let mut st = self.state.write();
+            st.settings
+                .modules
+                .blocked_artists
+                .retain(|a| a.trim().to_lowercase() != lower);
+            let _ = st.settings.save();
+        }
+        self.emit(CoreNotification::LibraryUpdated);
+    }
+
+    pub fn block_track(&self, track_id: String) {
+        let trimmed = track_id.trim().to_string();
+        if trimmed.is_empty() {
+            return;
+        }
+        let added = {
+            let mut st = self.state.write();
+            if !st
+                .settings
+                .modules
+                .blocked_tracks
+                .iter()
+                .any(|id| id == &trimmed)
+            {
+                st.settings.modules.blocked_tracks.push(trimmed);
+                let _ = st.settings.save();
+                true
+            } else {
+                false
+            }
+        };
+        if added {
+            self.emit(CoreNotification::LibraryUpdated);
+            self.emit(CoreNotification::Toast(
+                "Трек добавлен в чёрный список".into(),
+            ));
+        }
+    }
+
+    pub fn unblock_track(&self, track_id: &str) {
+        let trimmed = track_id.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        {
+            let mut st = self.state.write();
+            st.settings
+                .modules
+                .blocked_tracks
+                .retain(|id| id != trimmed);
+            let _ = st.settings.save();
+        }
+        self.emit(CoreNotification::LibraryUpdated);
+    }
+
+    pub fn add_track_tag(&self, track_id: &str, tag: &str) {
+        let trimmed = tag.trim();
+        if track_id.is_empty() || trimmed.is_empty() {
+            return;
+        }
+        let _ = self.cache.add_track_tag(track_id, trimmed);
+        {
+            let mut st = self.state.write();
+            let entry = st.track_tags.entry(track_id.to_string()).or_default();
+            if !entry.iter().any(|t| t == trimmed) {
+                entry.push(trimmed.to_string());
+                entry.sort();
+            }
+        }
+        self.emit(CoreNotification::LibraryUpdated);
+    }
+
+    pub fn remove_track_tag(&self, track_id: &str, tag: &str) {
+        let trimmed = tag.trim();
+        if track_id.is_empty() || trimmed.is_empty() {
+            return;
+        }
+        let _ = self.cache.remove_track_tag(track_id, trimmed);
+        {
+            let mut st = self.state.write();
+            if let Some(entry) = st.track_tags.get_mut(track_id) {
+                entry.retain(|t| t != trimmed);
+                if entry.is_empty() {
+                    st.track_tags.remove(track_id);
+                }
+            }
+        }
+        self.emit(CoreNotification::LibraryUpdated);
+    }
+
+    pub fn set_track_rating(&self, track_id: &str, rating: u8) {
+        if track_id.is_empty() {
+            return;
+        }
+        let _ = self.cache.set_track_rating(track_id, rating);
+        {
+            let mut st = self.state.write();
+            if rating == 0 {
+                st.track_ratings.remove(track_id);
+            } else {
+                st.track_ratings.insert(track_id.to_string(), rating.min(5));
+            }
+        }
+        self.emit(CoreNotification::LibraryUpdated);
+    }
+
+    pub fn add_current_bookmark(&self, note: String) {
+        let pos = self.live_position_secs();
+        let saved_title = {
+            let mut st = self.state.write();
+            let Some(track) = st.current_track.clone() else {
+                drop(st);
+                self.emit(CoreNotification::Toast(
+                    "Нет активного трека для закладки".into(),
+                ));
+                return;
+            };
+            let title = track.display_title();
+            st.settings.modules.bookmarks.push(TrackBookmark {
+                id: Uuid::new_v4().to_string(),
+                track,
+                position_secs: pos.max(0.0),
+                note: note.trim().to_string(),
+                created_at: Utc::now().timestamp(),
+            });
+            let _ = st.settings.save();
+            title
+        };
+        self.emit(CoreNotification::LibraryUpdated);
+        self.emit(CoreNotification::Toast(format!(
+            "Закладка сохранена: {saved_title}"
+        )));
+    }
+
+    pub fn remove_bookmark(&self, id: &str) {
+        {
+            let mut st = self.state.write();
+            st.settings.modules.bookmarks.retain(|b| b.id != id);
+            let _ = st.settings.save();
+        }
+        self.emit(CoreNotification::LibraryUpdated);
+    }
+
+    pub async fn jump_to_bookmark(self: &Arc<Self>, bm: TrackBookmark) {
+        let (is_cur_loaded, queue_match) = {
+            let st = self.state.read();
+            let cur_matches = st
+                .current_track
+                .as_ref()
+                .map(|t| t.id == bm.track.id)
+                .unwrap_or(false);
+            let audio_matches = self.audio.snapshot().track_id.as_deref() == Some(bm.track.id.as_str());
+            let q_idx = st.queue.iter().position(|t| t.id == bm.track.id);
+            (cur_matches && audio_matches, q_idx)
+        };
+
+        if is_cur_loaded {
+            self.seek_secs(bm.position_secs).await;
+            if !self.state.read().is_playing {
+                self.play();
+            }
+            return;
+        }
+
+        if let Some(idx) = queue_match {
+            self.jump_to_queue_index(idx).await;
+        } else {
+            self.play_queue(vec![bm.track], 0, false).await;
+        }
+        self.seek_secs(bm.position_secs).await;
+    }
+
+    pub async fn load_track_credits(&self, track_id: String) {
+        let Some(cli) = self.client() else {
+            self.emit(CoreNotification::TrackCreditsLoaded {
+                track_id,
+                credits: Vec::new(),
+            });
+            return;
+        };
+        match cli.get_track_credits(&track_id).await {
+            Ok(credits) => {
+                self.emit(CoreNotification::TrackCreditsLoaded { track_id, credits });
+            }
+            Err(e) => {
+                tracing::warn!("Failed to load track credits for {track_id}: {e:#}");
+                self.emit(CoreNotification::TrackCreditsLoaded {
+                    track_id,
+                    credits: Vec::new(),
+                });
+            }
+        }
+    }
+
+    pub async fn translate_lyrics(&self, track_id: String, lines: Vec<String>) {
+        let Some(cli) = self.client() else {
+            self.emit(CoreNotification::Toast("Сначала войди в аккаунт".into()));
+            return;
+        };
+        let lang = {
+            let st = self.state.read();
+            let raw = st.settings.modules.lyrics_translate_lang.trim();
+            if raw.is_empty() {
+                "ru".to_string()
+            } else {
+                raw.to_string()
+            }
+        };
+        match cli.translate_lyrics_lines(&lines, &lang).await {
+            Ok(translations) => {
+                self.emit(CoreNotification::LyricsTranslated {
+                    track_id,
+                    translations,
+                });
+            }
+            Err(e) => {
+                self.emit(CoreNotification::Toast(format!(
+                    "Ошибка перевода текста: {e}"
+                )));
+            }
+        }
+    }
+
+    pub fn load_listening_stats(&self, days: Option<i64>) {
+        let since_ts = days
+            .map(|d| Utc::now().timestamp() - d.max(0) * 86_400)
+            .unwrap_or(0);
+        let events = self.cache.load_play_events(since_ts, 100_000);
+        let report = stats::build_stats_report(&events);
+        self.emit(CoreNotification::ListeningStatsLoaded(report));
+    }
+
+    pub fn set_local_audio_override(&self, track_id: String, path: String) {
+        let tid = track_id.trim().to_string();
+        let clean_path = path.trim().to_string();
+        if tid.is_empty() || clean_path.is_empty() {
+            return;
+        }
+        {
+            let mut st = self.state.write();
+            st.settings
+                .modules
+                .local_audio_overrides
+                .insert(tid, clean_path.clone());
+            let _ = st.settings.save();
+        }
+        self.emit(CoreNotification::LibraryUpdated);
+        self.emit(CoreNotification::Toast(format!(
+            "Локальный аудиофайл привязан: {clean_path}"
+        )));
+    }
+
+    pub fn clear_local_audio_override(&self, track_id: &str) {
+        let removed = {
+            let mut st = self.state.write();
+            let existed = st
+                .settings
+                .modules
+                .local_audio_overrides
+                .remove(track_id)
+                .is_some();
+            if existed {
+                let _ = st.settings.save();
+            }
+            existed
+        };
+        if removed {
+            self.emit(CoreNotification::LibraryUpdated);
+            self.emit(CoreNotification::Toast(
+                "Локальная подмена аудио удалена".into(),
+            ));
+        }
+    }
+
+    pub async fn test_dynamic_lights(&self) {
+        let (rgb, wled_url, ha_url, ha_token, ha_entity) = {
+            let st = self.state.read();
+            let rgb = st
+                .current_track
+                .as_ref()
+                .map(lights::extract_track_rgb)
+                .unwrap_or([255, 204, 0]);
+            let m = &st.settings.modules;
+            (
+                rgb,
+                m.wled_url.clone(),
+                m.ha_url.clone(),
+                m.ha_token.clone(),
+                m.ha_entity.clone(),
+            )
+        };
+        match lights::push_dynamic_lights(&self.http, &wled_url, &ha_url, &ha_token, &ha_entity, rgb)
+            .await
+        {
+            Ok(count) => {
+                self.emit(CoreNotification::Toast(format!(
+                    "Подсветка обновлена (#{:02X}{:02X}{:02X}, устройств: {count})",
+                    rgb[0], rgb[1], rgb[2]
+                )));
+            }
+            Err(e) => {
+                self.emit(CoreNotification::Toast(format!("Ошибка подсветки: {e}")));
+            }
+        }
+    }
+
+    pub(crate) fn trigger_dynamic_lights_for_track(&self, track: &Track) {
+        let (enabled, wled_url, ha_url, ha_token, ha_entity) = {
+            let st = self.state.read();
+            let m = &st.settings.modules;
+            (
+                m.dynamic_lights,
+                m.wled_url.clone(),
+                m.ha_url.clone(),
+                m.ha_token.clone(),
+                m.ha_entity.clone(),
+            )
+        };
+        if !enabled {
+            return;
+        }
+        let has_wled = !wled_url.trim().is_empty();
+        let has_ha = !ha_url.trim().is_empty()
+            && !ha_token.trim().is_empty()
+            && !ha_entity.trim().is_empty();
+        if !has_wled && !has_ha {
+            return;
+        }
+        let rgb = lights::extract_track_rgb(track);
+        let http = self.http.clone();
+        self.rt_handle.spawn(async move {
+            let _ =
+                lights::push_dynamic_lights(&http, &wled_url, &ha_url, &ha_token, &ha_entity, rgb)
+                    .await;
+        });
+    }
+
+    pub(crate) fn build_jam_sync_msg(&self) -> JamWireMessage {
+        let position_secs = self.live_position_secs();
+        let st = self.state.read();
+        JamWireMessage::SyncState {
+            track: st.current_track.clone(),
+            position_secs,
+            is_playing: st.is_playing,
+            queue: st.queue.clone(),
+            queue_index: st.queue_index,
+        }
+    }
+
+    pub fn start_jam_host(self: &Arc<Self>) {
+        let port = self.state.read().settings.modules.jam_port;
+        let initial = self.build_jam_sync_msg();
+        match self
+            .jam
+            .start_host(&self.rt_handle, port, initial, self.jam_event_tx.clone())
+        {
+            Ok(snap) => {
+                self.state.write().jam = snap.clone();
+                self.emit(CoreNotification::JamUpdated(snap.clone()));
+                self.emit(CoreNotification::Toast(format!(
+                    "Jam-комната запущена: {}",
+                    snap.room_url
+                )));
+            }
+            Err(e) => {
+                self.emit(CoreNotification::Toast(format!(
+                    "Не удалось запустить Jam: {e}"
+                )));
+            }
+        }
+    }
+
+    pub fn join_jam_room(self: &Arc<Self>, url: String) {
+        let trimmed = url.trim().to_string();
+        if trimmed.is_empty() {
+            self.emit(CoreNotification::Toast("Укажи адрес Jam-комнаты".into()));
+            return;
+        }
+        {
+            let mut st = self.state.write();
+            st.settings.modules.jam_last_url = trimmed.clone();
+            let _ = st.settings.save();
+        }
+        self.jam
+            .join_guest(&self.rt_handle, trimmed, self.jam_event_tx.clone());
+        let snap = self.jam.snapshot();
+        self.state.write().jam = snap.clone();
+        self.emit(CoreNotification::JamUpdated(snap));
+    }
+
+    pub fn stop_jam(&self) {
+        self.jam.stop();
+        let snap = self.jam.snapshot();
+        self.state.write().jam = snap.clone();
+        self.emit(CoreNotification::JamUpdated(snap));
+    }
+
+    pub fn jam_guest_add_track(&self, track: Track) {
+        self.jam.send_guest_add_track(track);
+    }
+
+    pub(crate) fn broadcast_jam_state_if_host(&self) {
+        if self.jam.snapshot().role == JamRole::Host {
+            self.jam.broadcast_host_state(self.build_jam_sync_msg());
+        }
+    }
+
+    pub(crate) async fn handle_jam_event(self: &Arc<Self>, ev: jam::JamIncomingEvent) {
+        match ev {
+            jam::JamIncomingEvent::SnapshotChanged(snap) => {
+                self.state.write().jam = snap.clone();
+                self.emit(CoreNotification::JamUpdated(snap));
+            }
+            jam::JamIncomingEvent::GuestAddedTrack(track) => {
+                let title = track.display_title();
+                self.state.write().queue.push(track);
+                self.emit(CoreNotification::Toast(format!(
+                    "Jam: гость добавил «{title}»"
+                )));
+                self.broadcast_jam_state_if_host();
+            }
+            jam::JamIncomingEvent::StateSynced {
+                track,
+                position_secs,
+                is_playing,
+                queue,
+                queue_index,
+            } => {
+                let cur_pos = self.live_position_secs();
+                let (cur_track_id, cur_playing) = {
+                    let st = self.state.read();
+                    (
+                        st.current_track.as_ref().map(|t| t.id.clone()),
+                        st.is_playing,
+                    )
+                };
+                let target_track_id = track.as_ref().map(|t| t.id.clone());
+
+                if target_track_id != cur_track_id {
+                    if let Some(t) = track {
+                        let (new_queue, new_idx) = if !queue.is_empty() {
+                            let clamped = queue_index.min(queue.len() - 1);
+                            if queue[clamped].id == t.id {
+                                (queue, clamped)
+                            } else if let Some(found) = queue.iter().position(|q| q.id == t.id) {
+                                (queue, found)
+                            } else {
+                                (vec![t], 0)
+                            }
+                        } else {
+                            (vec![t], 0)
+                        };
+                        *self.rotor.write() = None;
+                        {
+                            let mut st = self.state.write();
+                            st.wave_active = false;
+                            st.wave_generative_active = false;
+                            st.queue = new_queue;
+                            st.queue_index = new_idx;
+                        }
+                        self.play_current_index(is_playing).await;
+                        if position_secs > 1.5 {
+                            self.seek_secs(position_secs).await;
+                        }
+                    } else {
+                        self.stop();
+                    }
+                } else {
+                    if !queue.is_empty() {
+                        let mut st = self.state.write();
+                        st.queue = queue;
+                        st.queue_index = queue_index.min(st.queue.len().saturating_sub(1));
+                    }
+                    if is_playing && !cur_playing {
+                        self.play();
+                    } else if !is_playing && cur_playing {
+                        self.pause();
+                    }
+                    if (cur_pos - position_secs).abs() >= 2.0 {
+                        self.seek_secs(position_secs).await;
+                    }
+                }
+            }
+            jam::JamIncomingEvent::Error(msg) => {
+                self.emit(CoreNotification::Toast(format!("Jam: {msg}")));
+            }
+        }
+    }
+
+    pub async fn combine_playlists(
+        self: &Arc<Self>,
+        owner_a: u64,
+        kind_a: u64,
+        owner_b: u64,
+        kind_b: u64,
+        mode: CombineMode,
+        save_title: Option<String>,
+    ) {
+        let Some(cli) = self.client() else {
+            self.emit(CoreNotification::Toast("Сначала войди в аккаунт".into()));
+            return;
+        };
+
+        let (res_a, res_b) = tokio::join!(
+            cli.get_playlist(owner_a, kind_a),
+            cli.get_playlist(owner_b, kind_b),
+        );
+        let pl_a = match res_a {
+            Ok(p) => p,
+            Err(e) => {
+                self.emit(CoreNotification::Toast(format!(
+                    "Не удалось загрузить плейлист A: {e}"
+                )));
+                return;
+            }
+        };
+        let pl_b = match res_b {
+            Ok(p) => p,
+            Err(e) => {
+                self.emit(CoreNotification::Toast(format!(
+                    "Не удалось загрузить плейлист B: {e}"
+                )));
+                return;
+            }
+        };
+
+        let tracks_a: Vec<Track> = pl_a.tracks.into_iter().filter_map(|i| i.track).collect();
+        let tracks_b: Vec<Track> = pl_b.tracks.into_iter().filter_map(|i| i.track).collect();
+        let combined = compute_combined_tracks(tracks_a, tracks_b, mode);
+
+        if combined.is_empty() {
+            self.emit(CoreNotification::Toast(
+                "Результат объединения плейлистов пуст".into(),
+            ));
+            return;
+        }
+
+        let count = combined.len();
+        self.play_queue(combined.clone(), 0, false).await;
+
+        if let Some(title) = save_title {
+            let clean = title.trim().to_string();
+            if !clean.is_empty() {
+                match cli.create_playlist(&clean, "private").await {
+                    Ok(mut pl) => {
+                        let mut inserted = 0usize;
+                        for chunk in combined.chunks(50) {
+                            let refs: Vec<(&str, Option<&str>)> = chunk
+                                .iter()
+                                .map(|t| (t.id.as_str(), t.album_id()))
+                                .collect();
+                            match cli
+                                .playlist_add_tracks_batch(pl.kind, pl.revision, &refs, inserted)
+                                .await
+                            {
+                                Ok(updated) => {
+                                    pl = updated;
+                                    inserted += chunk.len();
+                                }
+                                Err(e) => {
+                                    self.emit(CoreNotification::Toast(format!(
+                                        "Сохранено {inserted} треков, затем ошибка: {e}"
+                                    )));
+                                    break;
+                                }
+                            }
+                        }
+                        self.sync_library().await;
+                        self.emit(CoreNotification::Toast(format!(
+                            "Плейлист «{clean}» сохранён ({inserted} треков)"
+                        )));
+                        return;
+                    }
+                    Err(e) => {
+                        self.emit(CoreNotification::Toast(format!(
+                            "Очередь запущена ({count} треков), но не удалось создать плейлист: {e}"
+                        )));
+                        return;
+                    }
+                }
+            }
+        }
+
+        self.emit(CoreNotification::Toast(format!(
+            "Объединено треков: {count}"
+        )));
+    }
+
+    pub fn export_backup_to_downloads(&self) -> Result<PathBuf> {
+        let (settings, track_tags, track_ratings) = {
+            let st = self.state.read();
+            (
+                st.settings.clone(),
+                st.track_tags.clone(),
+                st.track_ratings.clone(),
+            )
+        };
+        let backup = NoctuneBackup {
+            version: 1,
+            exported_at: Utc::now().timestamp(),
+            settings,
+            track_tags,
+            track_ratings,
+        };
+        let dir = dirs::download_dir()
+            .or_else(dirs::home_dir)
+            .unwrap_or_else(ym_cache::data_dir);
+        std::fs::create_dir_all(&dir)
+            .with_context(|| format!("Failed to create backup directory {}", dir.display()))?;
+        let filename = format!(
+            "noctune-backup-{}.json",
+            Local::now().format("%Y%m%d-%H%M%S")
+        );
+        let path = dir.join(filename);
+        let json = serde_json::to_string_pretty(&backup)?;
+        std::fs::write(&path, json)
+            .with_context(|| format!("Failed to write backup file {}", path.display()))?;
+        self.emit(CoreNotification::Toast(format!(
+            "Бэкап сохранён: {}",
+            path.display()
+        )));
+        Ok(path)
+    }
+
+    pub fn import_backup_from_path(&self, path: PathBuf) -> Result<()> {
+        let raw = std::fs::read_to_string(&path)
+            .with_context(|| format!("Failed to read backup file {}", path.display()))?;
+        let backup: NoctuneBackup =
+            serde_json::from_str(&raw).context("Invalid Noctune backup JSON")?;
+
+        self.cache
+            .import_tags_and_ratings(&backup.track_tags, &backup.track_ratings)?;
+        backup.settings.save()?;
+
+        let reloaded_tags = self.cache.load_all_tags();
+        let reloaded_ratings = self.cache.load_all_ratings();
+
+        let dj_style = DjTransitionStyle::from_str_id(&backup.settings.dj_style);
+        let dj_set_mode = DjSetMode::from_str_id(&backup.settings.dj_set_mode);
+        let dj_transition_secs = backup.settings.dj_transition_secs.clamp(4.0, 16.0);
+        let dj_cfg = DjConfig {
+            enabled: backup.settings.dj_enabled,
+            style: dj_style,
+            set_mode: dj_set_mode,
+            transition_secs: dj_transition_secs,
+            beatmatch: backup.settings.dj_beatmatch,
+        };
+
+        let vol = backup.settings.volume.clamp(0.0, 1.0);
+        let muted = backup.settings.muted;
+        let eq = backup.settings.eq.clone();
+        let norm = backup.settings.normalization;
+        let crossfade = backup.settings.crossfade_secs.clamp(0.0, 10.0);
+        let discord_enabled = backup.settings.discord_rpc_enabled;
+        let macos_widget = backup.settings.macos_menubar_widget;
+
+        {
+            let mut st = self.state.write();
+            st.volume = vol;
+            st.muted = muted;
+            st.shuffle = backup.settings.shuffle;
+            st.smart_shuffle = backup.settings.smart_shuffle;
+            st.repeat = backup.settings.repeat;
+            st.dj_enabled = backup.settings.dj_enabled;
+            st.dj_style = dj_style;
+            st.dj_set_mode = dj_set_mode;
+            st.dj_transition_secs = dj_transition_secs;
+            st.dj_beatmatch = backup.settings.dj_beatmatch;
+            st.wave_incognito = backup.settings.wave_incognito;
+            st.wave_ai_reduced = backup.settings.wave_ai_reduced;
+            st.track_tags = reloaded_tags;
+            st.track_ratings = reloaded_ratings;
+            st.settings = backup.settings;
+        }
+
+        self.audio.send(AudioCommand::SetVolume(vol));
+        self.audio.send(AudioCommand::SetMuted(muted));
+        self.audio.send(AudioCommand::SetEq(eq));
+        self.audio.send(AudioCommand::SetNormalization(norm));
+        self.audio.send(AudioCommand::SetCrossfadeSecs(crossfade));
+        self.audio.send(AudioCommand::SetDjConfig(dj_cfg));
+        self.os_media.set_menubar_widget_enabled(macos_widget);
+        self.discord.set_enabled(discord_enabled);
+
+        self.sync_mobile_browse_tree();
+        self.emit(CoreNotification::LibraryUpdated);
+        self.emit(CoreNotification::Toast(
+            "Бэкап Noctune успешно восстановлен".into(),
+        ));
+        Ok(())
+    }
+}
+
+pub(crate) fn compute_combined_tracks(
+    tracks_a: Vec<Track>,
+    tracks_b: Vec<Track>,
+    mode: CombineMode,
+) -> Vec<Track> {
+    match mode {
+        CombineMode::Union => {
+            let mut seen = HashSet::new();
+            let mut out = Vec::with_capacity(tracks_a.len() + tracks_b.len());
+            for tr in tracks_a.into_iter().chain(tracks_b) {
+                if !tr.id.is_empty() && seen.insert(tr.id.clone()) {
+                    out.push(tr);
+                }
+            }
+            out
+        }
+        CombineMode::Intersect => {
+            let b_ids: HashSet<String> = tracks_b.into_iter().map(|t| t.id).collect();
+            let mut seen = HashSet::new();
+            let mut out = Vec::new();
+            for tr in tracks_a {
+                if !tr.id.is_empty() && b_ids.contains(&tr.id) && seen.insert(tr.id.clone()) {
+                    out.push(tr);
+                }
+            }
+            out
+        }
+        CombineMode::Difference => {
+            let b_ids: HashSet<String> = tracks_b.into_iter().map(|t| t.id).collect();
+            let mut seen = HashSet::new();
+            let mut out = Vec::new();
+            for tr in tracks_a {
+                if !tr.id.is_empty() && !b_ids.contains(&tr.id) && seen.insert(tr.id.clone()) {
+                    out.push(tr);
+                }
+            }
+            out
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ym_api::Artist;
+
+    fn make_track(id: &str, artist: &str) -> Track {
+        Track {
+            id: id.to_string(),
+            title: format!("Track {id}"),
+            artists: vec![Artist {
+                id: format!("a-{artist}"),
+                name: artist.to_string(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn combine_tracks_union_intersect_difference_dedupes_preserving_order() {
+        let a = vec![
+            make_track("1", "A"),
+            make_track("2", "B"),
+            make_track("2", "B"),
+            make_track("3", "C"),
+        ];
+        let b = vec![
+            make_track("2", "B"),
+            make_track("4", "D"),
+            make_track("3", "C"),
+        ];
+
+        let union_ids: Vec<String> = compute_combined_tracks(a.clone(), b.clone(), CombineMode::Union)
+            .into_iter()
+            .map(|t| t.id)
+            .collect();
+        assert_eq!(union_ids, vec!["1", "2", "3", "4"]);
+
+        let inter_ids: Vec<String> =
+            compute_combined_tracks(a.clone(), b.clone(), CombineMode::Intersect)
+                .into_iter()
+                .map(|t| t.id)
+                .collect();
+        assert_eq!(inter_ids, vec!["2", "3"]);
+
+        let diff_ids: Vec<String> = compute_combined_tracks(a, b, CombineMode::Difference)
+            .into_iter()
+            .map(|t| t.id)
+            .collect();
+        assert_eq!(diff_ids, vec!["1"]);
+    }
+
+    #[test]
+    fn trashbin_blocking_respects_toggle_track_ids_and_unicode_artist_case() {
+        let mut st = PlayerUiState::default();
+        st.settings.modules.trashbin = true;
+        st.settings.modules.blocked_tracks = vec!["99".to_string()];
+        st.settings.modules.blocked_artists = vec!["Кино".to_string(), "Spam Band".to_string()];
+
+        assert!(PlayerCore::is_track_blocked_in_state(&st, &make_track("99", "Anyone")));
+        assert!(PlayerCore::is_track_blocked_in_state(&st, &make_track("1", "кино")));
+        assert!(PlayerCore::is_track_blocked_in_state(&st, &make_track("2", "SPAM BAND")));
+        assert!(!PlayerCore::is_track_blocked_in_state(&st, &make_track("3", "M83")));
+
+        st.settings.modules.trashbin = false;
+        assert!(!PlayerCore::is_track_blocked_in_state(&st, &make_track("99", "Кино")));
+    }
+}

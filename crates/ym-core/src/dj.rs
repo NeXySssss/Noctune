@@ -280,7 +280,7 @@ impl PlayerCore {
                     .map(|r| r.track_id != tr.id)
                     .unwrap_or(true);
                 if need_active || !self.state.read().dj_analyses.contains_key(&tr.id) {
-                    if let Ok((req, _)) = self.resolve_track_request(&tr, true).await {
+                    if let Ok((req, _, _)) = self.resolve_track_request(&tr, true).await {
                         *self.active_track_req.write() = Some(req.clone());
                         self.spawn_dj_analyze(&req);
                     }
@@ -322,7 +322,7 @@ impl PlayerCore {
                 .map(|r| r.track_id != cur.id)
                 .unwrap_or(true);
             if need_a {
-                if let Ok((req, _)) = self.resolve_track_request(cur, true).await {
+                if let Ok((req, _, _)) = self.resolve_track_request(cur, true).await {
                     *self.active_track_req.write() = Some(req.clone());
                     self.spawn_dj_analyze(&req);
                 }
@@ -336,7 +336,7 @@ impl PlayerCore {
             if let Some(u) = next.cover_url(200) {
                 self.request_cover(u);
             }
-            if let Ok((req, _)) = self.resolve_track_request(&next, true).await {
+            if let Ok((req, _, _)) = self.resolve_track_request(&next, true).await {
                 *self.next_track_req.write() = Some(req.clone());
                 self.spawn_dj_analyze(&req);
                 self.audio.send(AudioCommand::PreloadNext(req));
@@ -395,7 +395,7 @@ impl PlayerCore {
             if self.state.read().dj_analyses.contains_key(&tr.id) {
                 continue;
             }
-            if let Ok((req, _)) = self.resolve_track_request(&tr, false).await {
+            if let Ok((req, _, _)) = self.resolve_track_request(&tr, false).await {
                 let media = req.media;
                 let dur_ms = req.duration_ms;
                 if let Ok(Ok(analysis)) =

@@ -10,9 +10,47 @@ use ym_audio::{
 use ym_cache::RepeatMode;
 
 impl PlayerCore {
-    pub(super) async fn resolve_track_request(&self, track: &Track, start_playing: bool) -> Result<(PlayTrackRequest, String)> {
-        let cached_dj = self.state.read().dj_analyses.get(&track.id).cloned();
-        // 1. Offline local file takes priority — zero network, instant play!
+    pub(super) async fn resolve_track_request(
+        &self,
+        track: &Track,
+        start_playing: bool,
+    ) -> Result<(PlayTrackRequest, String, Option<String>)> {
+        let (cached_dj, local_override, prefer_original, quality) = {
+            let st = self.state.read();
+            (
+                st.dj_analyses.get(&track.id).cloned(),
+                st.settings.modules.local_audio_overrides.get(&track.id).cloned(),
+                st.settings.modules.prefer_original_tracks,
+                st.settings.quality,
+            )
+        };
+
+        // 1. Local audio override takes highest priority
+        if let Some(path_str) = local_override {
+            let path = std::path::PathBuf::from(path_str.trim());
+            if path.exists() {
+                let codec_hint = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|s| s.to_lowercase());
+                return Ok((
+                    PlayTrackRequest {
+                        track_id: track.id.clone(),
+                        media: TrackMediaInput::LocalFile { path, codec_hint },
+                        duration_ms: track.duration_ms,
+                        r128_lufs: track.r128.as_ref().map(|r| r.i),
+                        r128_peak: track.r128.as_ref().map(|r| r.tp),
+                        start_playing,
+                        start_position_secs: 0.0,
+                        dj_analysis: cached_dj,
+                    },
+                    "LOCAL".to_string(),
+                    Some("LOCAL".to_string()),
+                ));
+            }
+        }
+
+        // 2. Offline local file takes priority — zero network, instant play!
         if let Some(off) = self.cache.get_offline_track(&track.id) {
             let badge = format!("OFFLINE {}", off.codec.to_uppercase());
             return Ok((
@@ -30,14 +68,22 @@ impl PlayerCore {
                     dj_analysis: cached_dj,
                 },
                 badge,
+                None,
             ));
         }
 
+        // 3. Network stream (with optional Uncensor / Original twin resolution)
         let cli = self
             .client()
             .ok_or_else(|| anyhow::anyhow!("Не авторизован"))?;
-        let quality = self.state.read().settings.quality;
-        let info = cli.get_file_info(&track.id, quality).await?;
+        let (stream_track_id, uncensor_badge) = if prefer_original {
+            let (resolved, tag) =
+                crate::uncensor::resolve_original_track(&cli, track, &self.uncensor_cache).await;
+            (resolved.id, tag.map(|s| s.to_uppercase()))
+        } else {
+            (track.id.clone(), None)
+        };
+        let info = cli.get_file_info(&stream_track_id, quality).await?;
         let url = info
             .best_url()
             .ok_or_else(|| anyhow::anyhow!("Пустой URL аудиопотока"))?
@@ -64,6 +110,7 @@ impl PlayerCore {
                 dj_analysis: cached_dj,
             },
             badge,
+            uncensor_badge,
         ))
     }
 
@@ -74,10 +121,46 @@ impl PlayerCore {
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
             + 1;
         let (target_idx, track) = {
-            let st = self.state.read();
-            (st.queue_index, st.queue.get(st.queue_index).cloned())
+            let mut st = self.state.write();
+            let len = st.queue.len();
+            if len == 0 {
+                return;
+            }
+            let start_idx = st.queue_index.min(len - 1);
+            if !Self::is_track_blocked_in_state(&st, &st.queue[start_idx]) {
+                (start_idx, st.queue[start_idx].clone())
+            } else {
+                let mut found = None;
+                for idx in (start_idx + 1)..len {
+                    if !Self::is_track_blocked_in_state(&st, &st.queue[idx]) {
+                        found = Some((idx, st.queue[idx].clone()));
+                        break;
+                    }
+                }
+                if found.is_none() && st.repeat == RepeatMode::Playlist {
+                    for idx in 0..start_idx {
+                        if !Self::is_track_blocked_in_state(&st, &st.queue[idx]) {
+                            found = Some((idx, st.queue[idx].clone()));
+                            break;
+                        }
+                    }
+                }
+                match found {
+                    Some((idx, tr)) => {
+                        st.queue_index = idx;
+                        (idx, tr)
+                    }
+                    None => {
+                        drop(st);
+                        self.pause();
+                        self.emit(CoreNotification::Toast(
+                            "Все треки в очереди в чёрном списке".into(),
+                        ));
+                        return;
+                    }
+                }
+            }
         };
-        let Some(track) = track else { return };
 
         // Mark an async track load in-flight so tick()'s safety-net NEVER rewinds queue_index
         // back to the previous track while resolve_track_request() is awaiting network!
@@ -108,6 +191,9 @@ impl PlayerCore {
             st.position_secs = 0.0;
             st.duration_secs = track.duration_secs();
             st.last_error = None;
+            st.ab_loop_a = None;
+            st.ab_loop_b = None;
+            st.current_track_uncensor_badge = None;
             st.current_cover_path = track
                 .cover_url(600)
                 .and_then(|u| self.cover_map.read().get(&u).cloned());
@@ -123,7 +209,7 @@ impl PlayerCore {
         self.state.write().history_tracks = self.cache.load_history(100);
 
         match self.resolve_track_request(&track, start_playing).await {
-            Ok((req, badge)) => {
+            Ok((req, badge, uncensor_badge)) => {
                 // Drop stale async load if the user already skipped to another track!
                 if self.play_generation.load(std::sync::atomic::Ordering::Acquire) != my_gen {
                     return;
@@ -133,6 +219,8 @@ impl PlayerCore {
                     st.queue_index = target_idx.min(st.queue.len().saturating_sub(1));
                     st.current_track = Some(track.clone());
                     st.quality_badge = badge;
+                    st.current_track_uncensor_badge = uncensor_badge;
+                    st.is_playing = start_playing;
                     st.dj_neural_status.clear();
                 }
                 *self.active_track_req.write() = Some(req.clone());
@@ -142,6 +230,8 @@ impl PlayerCore {
                 self.spawn_dj_analyze(&req);
                 self.audio.send(AudioCommand::LoadTrack(req));
                 self.save_session_now();
+                self.trigger_dynamic_lights_for_track(&track);
+                self.broadcast_jam_state_if_host();
                 self.send_rotor_feedback("trackStarted", &track.id, None);
                 self.push_mpris_now().await;
                 self.maybe_refill_rotor().await;
@@ -167,21 +257,40 @@ impl PlayerCore {
     pub(super) async fn maybe_preload_next(self: &Arc<Self>) {
         let next_track = {
             let st = self.state.read();
-            let cur_id = st.current_track.as_ref().map(|t| t.id.as_str());
-            if st.repeat == RepeatMode::Track {
-                st.queue.get(st.queue_index).cloned()
-            } else if st.queue_index + 1 < st.queue.len() {
-                st.queue
-                    .get(st.queue_index + 1)
-                    .filter(|t| cur_id != Some(t.id.as_str()))
-                    .cloned()
-            } else if st.repeat == RepeatMode::Playlist && !st.queue.is_empty() {
-                st.queue
-                    .first()
-                    .filter(|t| st.queue.len() == 1 || cur_id != Some(t.id.as_str()))
-                    .cloned()
-            } else {
+            if st.sleep_after_current {
                 None
+            } else {
+                let cur_id = st.current_track.as_ref().map(|t| t.id.as_str());
+                if st.repeat == RepeatMode::Track {
+                    st.queue
+                        .get(st.queue_index)
+                        .filter(|t| !Self::is_track_blocked_in_state(&st, t))
+                        .cloned()
+                } else {
+                    let mut found = None;
+                    if st.queue_index + 1 < st.queue.len() {
+                        for tr in &st.queue[(st.queue_index + 1)..] {
+                            if !Self::is_track_blocked_in_state(&st, tr)
+                                && cur_id != Some(tr.id.as_str())
+                            {
+                                found = Some(tr.clone());
+                                break;
+                            }
+                        }
+                    }
+                    if found.is_none() && st.repeat == RepeatMode::Playlist && !st.queue.is_empty()
+                    {
+                        for tr in st.queue.iter().take(st.queue_index + 1) {
+                            if !Self::is_track_blocked_in_state(&st, tr)
+                                && (st.queue.len() == 1 || cur_id != Some(tr.id.as_str()))
+                            {
+                                found = Some(tr.clone());
+                                break;
+                            }
+                        }
+                    }
+                    found
+                }
             }
         };
         let Some(next) = next_track else {
@@ -204,7 +313,7 @@ impl PlayerCore {
         let expected_id = next.id.clone();
         let me = self.clone();
         self.rt_handle.spawn(async move {
-            if let Ok((req, _)) = me.resolve_track_request(&next, true).await {
+            if let Ok((req, _, _)) = me.resolve_track_request(&next, true).await {
                 // Drop stale async preload if repeat mode or queue changed while resolving!
                 if me.preloaded_track_id.read().as_deref() != Some(expected_id.as_str()) {
                     return;
@@ -220,15 +329,50 @@ impl PlayerCore {
 
 
     pub(super) async fn report_previous_play(&self, finished: bool) {
-        let Some(cli) = self.client() else { return };
-        let (track, pos, wave) = {
+        let (track, pos, dur, wave, stats_enabled, bpm) = {
             let st = self.state.read();
-            (st.current_track.clone(), st.position_secs, st.wave_active)
+            let tr = st.current_track.clone();
+            let bpm = tr
+                .as_ref()
+                .and_then(|t| st.dj_analyses.get(&t.id).map(|a| a.bpm))
+                .or_else(|| {
+                    tr.as_ref()
+                        .and_then(|t| st.wave_track_params.get(&t.id).and_then(|p| p.bpm))
+                });
+            (
+                tr,
+                st.position_secs,
+                st.duration_secs,
+                st.wave_active,
+                st.settings.modules.listening_stats,
+                bpm,
+            )
         };
         let Some(track) = track else { return };
         if track.id.starts_with("generative:") {
             return;
         }
+        if stats_enabled && (finished || pos >= 5.0) {
+            let effective_dur = if dur > 0.0 { dur } else { track.duration_secs() };
+            let played_secs = if finished && effective_dur > 0.0 && pos < effective_dur * 0.5 {
+                effective_dur
+            } else {
+                pos.max(0.0)
+            };
+            let skipped = !finished && played_secs < (effective_dur * 0.7).max(20.0);
+            let ev = ym_cache::PlayEventRecord {
+                track_id: track.id.clone(),
+                title: track.display_title(),
+                artist: track.artist_names(),
+                duration_secs: effective_dur,
+                played_secs,
+                skipped,
+                bpm,
+                played_at: chrono::Utc::now().timestamp(),
+            };
+            let _ = self.cache.record_play_event(&ev);
+        }
+        let Some(cli) = self.client() else { return };
         let pid = self.play_session_id.read().clone();
         let from = if wave { "desktop_win-radio" } else { "desktop_win-own_playlists" };
         if wave && (finished || pos >= 0.4) {
@@ -256,12 +400,21 @@ impl PlayerCore {
                     (st.current_track.clone(), st.position_secs)
                 };
                 if let Some(tr) = track {
-                    if let Ok((mut req, badge)) = me.resolve_track_request(&tr, true).await {
+                    if let Ok((mut req, badge, uncensor_badge)) =
+                        me.resolve_track_request(&tr, true).await
+                    {
                         req.start_position_secs = pos;
-                        me.state.write().quality_badge = badge;
+                        {
+                            let mut st = me.state.write();
+                            st.quality_badge = badge;
+                            st.current_track_uncensor_badge = uncensor_badge;
+                            st.is_playing = true;
+                        }
                         *me.active_track_req.write() = Some(req.clone());
                         me.spawn_dj_analyze(&req);
                         me.audio.send(AudioCommand::LoadTrack(req));
+                        me.trigger_dynamic_lights_for_track(&tr);
+                        me.broadcast_jam_state_if_host();
                         me.maybe_preload_next().await;
                     }
                 }
@@ -270,12 +423,14 @@ impl PlayerCore {
         }
         self.audio.send(AudioCommand::SetPlaying(true));
         self.state.write().is_playing = true;
+        self.broadcast_jam_state_if_host();
     }
 
     pub fn pause(&self) {
         self.audio.send(AudioCommand::SetPlaying(false));
         self.state.write().is_playing = false;
         self.save_session_now();
+        self.broadcast_jam_state_if_host();
     }
 
     pub fn toggle_play_pause(self: &Arc<Self>) {
@@ -305,6 +460,7 @@ impl PlayerCore {
         self.audio.send(AudioCommand::SeekSecs(clamped));
         self.state.write().position_secs = clamped;
         self.save_session_now();
+        self.broadcast_jam_state_if_host();
         self.os_media
             .emit_seeked((clamped * 1_000_000.0) as i64)
             .await;

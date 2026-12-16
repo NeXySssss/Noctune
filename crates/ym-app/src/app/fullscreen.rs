@@ -15,10 +15,21 @@ impl YmApp {
         let ease = theme::smoothstep(self.fs_anim);
         let inset_pad = (1.0 - ease) * 16.0;
 
-        // Living breathing ambient backdrop derived from track artwork
+        // Living breathing ambient backdrop derived from track artwork + dynamic mesh layer
         let top_col = theme::breathe_color(self.cur_fs_ambient, self.anim_clock * 0.55, 0.14);
         let mid_col = theme::lerp_hsla(top_col, rgb(0x0b0b0e).into(), 0.52);
         let angle = 175.0 + (self.anim_clock * 0.35).sin() * 14.0;
+
+        // Secondary drifting editorial mesh accent layer (soft counter-angled depth, zero garish neon)
+        let mesh_mix = 0.28 + 0.12 * (self.anim_clock * 0.27).sin();
+        let mesh_base = theme::lerp_hsla(self.cur_fs_ambient, theme::accent_secondary(), mesh_mix);
+        let mesh_alpha = 0.15 + 0.045 * (self.anim_clock * 0.42).cos();
+        let mesh_col = theme::with_alpha(mesh_base, mesh_alpha);
+        let mesh_tail = theme::with_alpha(
+            theme::lerp_hsla(theme::accent_secondary(), rgb(0x08080b).into(), 0.72),
+            0.05 + 0.02 * (self.anim_clock * 0.31).sin(),
+        );
+        let mesh_angle = 312.0 + (self.anim_clock * 0.21).cos() * 26.0;
 
         // Animated Apple Music-style cover size (grows smoothly on Play, settles down on Pause)
         let cover_scale = theme::smoothstep(self.cover_play_scale);
@@ -34,6 +45,7 @@ impl YmApp {
                 .cursor_pointer()
                 .text_xs()
                 .font_weight(FontWeight::BOLD)
+                .whitespace_nowrap()
                 .bg(if active {
                     theme::white()
                 } else {
@@ -113,7 +125,7 @@ impl YmApp {
                 div()
                     .flex()
                     .items_center()
-                    .gap_3()
+                    .gap_2p5()
                     .child(
                         div()
                             .flex()
@@ -124,6 +136,91 @@ impl YmApp {
                             .child(mode_pill("fs_mode_split", "Разделённый", false, cx))
                             .child(mode_pill("fs_mode_karaoke", "Караоке (K)", true, cx)),
                     )
+                    .when(self.ui.settings.modules.lyrics_plus, |d| {
+                        let active = self.lyrics_translate_enabled;
+                        let busy = self.lyrics_translating;
+                        d.child(
+                            div()
+                                .id("fs_translate_btn")
+                                .px_3()
+                                .py_1p5()
+                                .rounded_full()
+                                .cursor_pointer()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .whitespace_nowrap()
+                                .border_1()
+                                .border_color(if active {
+                                    theme::with_alpha(theme::accent_gold(), 0.55)
+                                } else {
+                                    rgba(0xffffff16).into()
+                                })
+                                .bg(if active {
+                                    theme::with_alpha(theme::accent_gold(), 0.16)
+                                } else {
+                                    rgba(0x00000055).into()
+                                })
+                                .text_color(if active {
+                                    theme::accent_gold()
+                                } else {
+                                    theme::text_secondary()
+                                })
+                                .hover(|s| {
+                                    if active {
+                                        s.bg(theme::with_alpha(theme::accent_gold(), 0.24))
+                                    } else {
+                                        s.bg(rgba(0xffffff1a)).text_color(theme::white())
+                                    }
+                                })
+                                .active(|s| s.opacity(0.75))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.request_lyrics_translation(cx);
+                                }))
+                                .child(if busy { "Перевод…" } else { "Перевод" }),
+                        )
+                    })
+                    .when(self.ui.settings.modules.pip_lyrics, |d| {
+                        let active = self.pip_window.is_some();
+                        d.child(
+                            div()
+                                .id("fs_pip_btn")
+                                .px_3()
+                                .py_1p5()
+                                .rounded_full()
+                                .cursor_pointer()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .whitespace_nowrap()
+                                .border_1()
+                                .border_color(if active {
+                                    theme::with_alpha(theme::accent_gold(), 0.55)
+                                } else {
+                                    rgba(0xffffff16).into()
+                                })
+                                .bg(if active {
+                                    theme::with_alpha(theme::accent_gold(), 0.16)
+                                } else {
+                                    rgba(0x00000055).into()
+                                })
+                                .text_color(if active {
+                                    theme::accent_gold()
+                                } else {
+                                    theme::text_secondary()
+                                })
+                                .hover(|s| {
+                                    if active {
+                                        s.bg(theme::with_alpha(theme::accent_gold(), 0.24))
+                                    } else {
+                                        s.bg(rgba(0xffffff1a)).text_color(theme::white())
+                                    }
+                                })
+                                .active(|s| s.opacity(0.75))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.toggle_pip_lyrics(cx);
+                                }))
+                                .child("PiP"),
+                        )
+                    })
                     .child(self.action_chip(
                         "fs_close",
                         "Свернуть (Esc)",
@@ -491,6 +588,7 @@ impl YmApp {
             .bg(theme::bg_outer())
             .child(
                 div()
+                    .relative()
                     .size_full()
                     .rounded(px(inset_pad * 0.8))
                     .overflow_hidden()
@@ -501,8 +599,33 @@ impl YmApp {
                         linear_color_stop(top_col, 0.0),
                         linear_color_stop(mid_col, 0.45),
                     ))
+                    .child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .bg(linear_gradient(
+                                mesh_angle,
+                                linear_color_stop(mesh_col, 0.0),
+                                linear_color_stop(mesh_tail, 0.65),
+                            )),
+                    )
                     .child(topbar)
                     .child(main_stage)
+                    .when(self.ui.settings.modules.visualizer, |d| {
+                        d.child(
+                            div()
+                                .w_full()
+                                .flex_shrink_0()
+                                .px_8()
+                                .pb_1()
+                                .child(crate::visualizer::render_visualizer(
+                                    self.core.spectrum(),
+                                    &self.ui.settings.modules.visualizer_style,
+                                    theme::accent_gold(),
+                                    52.0,
+                                )),
+                        )
+                    })
                     .child(self.render_player_bar("fs", true, cx)),
             )
     }

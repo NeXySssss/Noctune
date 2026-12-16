@@ -467,6 +467,15 @@ impl YmApp {
             return div().px_6().text_sm().text_color(theme::text_muted()).child("Плейлист не найден");
         };
         let track_refs: Vec<&Track> = pl.tracks.iter().filter_map(|e| e.track.as_ref()).collect();
+        let show_toolbar =
+            self.ui.settings.modules.playlist_tools || self.ui.settings.modules.tagify;
+        let display_items = self.apply_track_sort_and_tag_filter_refs(&track_refs);
+        let use_transformed = self.has_active_track_view_transform();
+        let count_label = if display_items.len() != track_refs.len() {
+            format!("{} из {} треков", display_items.len(), track_refs.len())
+        } else {
+            format!("{} треков", track_refs.len())
+        };
         let is_mine = self
             .ui
             .account
@@ -514,7 +523,7 @@ impl YmApp {
                         div()
                             .text_sm()
                             .text_color(theme::text_secondary())
-                            .child(format!("{} треков", track_refs.len())),
+                            .child(count_label),
                     ),
             );
 
@@ -538,7 +547,7 @@ impl YmApp {
                     .items_center()
                     .justify_center()
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.play_source(TrackSource::Playlist, 0, false, cx);
+                        this.play_transformed_source(TrackSource::Playlist, 0, false, cx);
                     }))
                     .child(icon(Icon::Play, self.s(22.0), theme::text_dark())),
             )
@@ -550,7 +559,7 @@ impl YmApp {
                     .hover(|s| s.bg(theme::bg_row_hover()))
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.play_source(TrackSource::Playlist, 0, true, cx);
+                        this.play_transformed_source(TrackSource::Playlist, 0, true, cx);
                     }))
                     .child(icon(Icon::Shuffle, self.s(20.0), theme::text_secondary())),
             )
@@ -630,6 +639,32 @@ impl YmApp {
                     .child(icon(Icon::Wave, self.s(14.0), theme::white()))
                     .child("Волна"),
             )
+            .when(self.ui.settings.modules.playlist_tools, |d| {
+                d.child(
+                    div()
+                        .id("pl_combine_btn")
+                        .px_3p5()
+                        .h(self.spx(36.))
+                        .rounded_full()
+                        .bg(theme::bg_chip())
+                        .hover(|s| s.bg(theme::bg_chip_hover()))
+                        .active(|s| s.opacity(0.75))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme::white())
+                        .whitespace_nowrap()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.combine_pl_a = Some((owner_uid, kind));
+                            this.navigate(Page::Modules, cx);
+                        }))
+                        .child(icon(Icon::Plus, self.s(13.0), theme::accent_gold()))
+                        .child("Комбинировать…"),
+                )
+            })
             .child(
                 div()
                     .id("pl_pin_btn")
@@ -766,11 +801,12 @@ impl YmApp {
         }
 
         let rem_kind = if is_mine && kind != 3 { Some(kind) } else { None };
-        let list = self.render_virtual_tracks(
-            &track_refs,
+        let list = self.render_virtual_tracks_transformed(
+            &display_items,
             TrackSource::Playlist,
+            use_transformed,
             rem_kind,
-            310.0,
+            if show_toolbar { 366.0 } else { 310.0 },
             cx,
         );
 
@@ -779,6 +815,9 @@ impl YmApp {
             .flex_col()
             .child(header)
             .child(actions)
+            .when(show_toolbar, |d| {
+                d.child(self.render_sort_tag_toolbar("pl", &track_refs, cx))
+            })
             .child(list)
     }
 

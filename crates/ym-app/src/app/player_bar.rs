@@ -7,7 +7,7 @@ use crate::widgets::{
 };
 use gpui::{
     div, linear_color_stop, linear_gradient, prelude::*, px, relative, rgb, rgba,
-    Context, FontWeight, SharedString,
+    Context, FontWeight, MouseButton, SharedString,
 };
 use ym_cache::RepeatMode;
 
@@ -253,20 +253,57 @@ impl YmApp {
                         .flex_col()
                         .child(
                             div()
-                                .id(eid("pb_title"))
-                                .truncate()
-                                .text_sm()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme::white())
-                                .when_some(first_alb, |d, aid| {
-                                    d.cursor_pointer()
-                                        .hover(|s| s.underline())
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.fullscreen = false;
-                                            this.navigate(Page::Album(aid.clone()), cx);
-                                        }))
-                                })
-                                .child(tr.display_title()),
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .id(eid("pb_title"))
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_sm()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme::white())
+                                        .when_some(first_alb, |d, aid| {
+                                            d.cursor_pointer()
+                                                .hover(|s| s.underline())
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.fullscreen = false;
+                                                    this.navigate(Page::Album(aid.clone()), cx);
+                                                }))
+                                        })
+                                        .child(tr.display_title()),
+                                )
+                                .when_some(
+                                    self.ui
+                                        .current_track_uncensor_badge
+                                        .clone()
+                                        .filter(|b| !b.is_empty()),
+                                    |d, badge| {
+                                        let is_local = badge.eq_ignore_ascii_case("LOCAL");
+                                        let pill_col = if is_local {
+                                            theme::badge_green()
+                                        } else {
+                                            theme::accent_gold()
+                                        };
+                                        d.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .whitespace_nowrap()
+                                                .px_1p5()
+                                                .py(px(1.))
+                                                .rounded(px(4.))
+                                                .bg(theme::with_alpha(pill_col, 0.16))
+                                                .border_1()
+                                                .border_color(theme::with_alpha(pill_col, 0.34))
+                                                .text_size(px(9.0))
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(pill_col)
+                                                .child(badge),
+                                        )
+                                    },
+                                ),
                         )
                         .child(
                             div()
@@ -403,6 +440,37 @@ impl YmApp {
                 )
         };
 
+        let cat_jam_bpm = cur.and_then(|tr| {
+            if self.ui.settings.modules.cat_jam {
+                Some(
+                    self.ui
+                        .dj_analyses
+                        .get(&tr.id)
+                        .map(|a| a.bpm)
+                        .filter(|b| *b > 0.0)
+                        .unwrap_or(120.0),
+                )
+            } else {
+                None
+            }
+        });
+
+        let left_slot = div()
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(left)
+            .when_some(cat_jam_bpm, |d, bpm| {
+                d.child(crate::cat_jam::render_cat_jam(
+                    self.anim_clock,
+                    bpm,
+                    self.ui.is_playing,
+                    theme::accent_gold(),
+                    28.0,
+                ))
+            });
+
         let repeat_ic = match self.ui.repeat {
             RepeatMode::Track => Icon::RepeatOne,
             _ => Icon::Repeat,
@@ -410,6 +478,12 @@ impl YmApp {
         let dur = self.ui.duration_secs.max(0.001);
         let prog = (self.live_pos_secs / dur) as f32;
         let has_track = cur.is_some();
+        let ab_enabled = self.ui.settings.modules.ab_loop;
+        let (ab_label, ab_active, ab_pending) = match (self.ui.ab_loop_a, self.ui.ab_loop_b) {
+            (Some(_), Some(_)) => ("A↔B", true, false),
+            (Some(_), None) => ("A…", false, true),
+            _ => ("A–B", false, false),
+        };
 
         let center = div()
             .flex_1()
@@ -537,7 +611,62 @@ impl YmApp {
                                     theme::text_secondary()
                                 },
                             )),
-                    ),
+                    )
+                    .when(ab_enabled, |d| {
+                        d.child(
+                            div()
+                                .id(eid("pb_ab_loop"))
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded(px(5.))
+                                .bg(if ab_active {
+                                    theme::with_alpha(theme::accent_gold(), 0.22)
+                                } else if ab_pending {
+                                    theme::with_alpha(theme::accent_gold(), 0.12)
+                                } else {
+                                    rgba(0x00000000).into()
+                                })
+                                .border_1()
+                                .border_color(if ab_active {
+                                    theme::accent_gold()
+                                } else if ab_pending {
+                                    theme::with_alpha(theme::accent_gold(), 0.55)
+                                } else {
+                                    rgba(0xffffff1a).into()
+                                })
+                                .hover(|s| s.bg(theme::bg_row_hover()))
+                                .active(|s| s.opacity(0.75))
+                                .cursor_pointer()
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(if ab_active || ab_pending {
+                                    theme::accent_gold()
+                                } else {
+                                    theme::text_secondary()
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.core.cycle_ab_loop();
+                                    let snap = this.core.state.read();
+                                    this.ui.ab_loop_a = snap.ab_loop_a;
+                                    this.ui.ab_loop_b = snap.ab_loop_b;
+                                    drop(snap);
+                                    cx.notify();
+                                }))
+                                .on_mouse_down(
+                                    MouseButton::Right,
+                                    cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.core.clear_ab_loop();
+                                        this.ui.ab_loop_a = None;
+                                        this.ui.ab_loop_b = None;
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(ab_label),
+                        )
+                    }),
             )
             .child(if self.ui.dj_mixing {
                 let p = self.dj_mix_visual_prog.clamp(0.0, 1.0);
@@ -625,23 +754,92 @@ impl YmApp {
                             .text_color(theme::text_muted())
                             .child(format_mmss(self.live_pos_secs)),
                     )
-                    .child(bar_slider(
-                        eid("seek_bar"),
-                        prog,
-                        16.0,
-                        theme::white(),
-                        rgba(0xffffff28).into(),
-                        None,
-                        cx.listener(move |this, &ratio: &f32, _, cx| {
-                            let target = ratio as f64 * this.ui.duration_secs;
-                            this.ui.position_secs = target;
-                            this.live_pos_secs = target;
-                            this.lyrics_user_cooldown = 0.0;
-                            let c = this.core.clone();
-                            this.rt.spawn(async move { c.seek_secs(target).await });
-                            cx.notify();
-                        }),
-                    ))
+                    .child(
+                        div()
+                            .relative()
+                            .flex_1()
+                            .min_w(px(40.))
+                            .flex()
+                            .items_center()
+                            .child(bar_slider(
+                                eid("seek_bar"),
+                                prog,
+                                16.0,
+                                theme::white(),
+                                rgba(0xffffff28).into(),
+                                None,
+                                cx.listener(move |this, &ratio: &f32, _, cx| {
+                                    let target = ratio as f64 * this.ui.duration_secs;
+                                    this.ui.position_secs = target;
+                                    this.live_pos_secs = target;
+                                    this.lyrics_user_cooldown = 0.0;
+                                    let c = this.core.clone();
+                                    this.rt.spawn(async move { c.seek_secs(target).await });
+                                    cx.notify();
+                                }),
+                            ))
+                            .when(
+                                ab_enabled && self.ui.duration_secs > 0.0 && self.ui.ab_loop_a.is_some(),
+                                |wrap| {
+                                    let a = self.ui.ab_loop_a.unwrap_or(0.0);
+                                    let a_frac = (a / self.ui.duration_secs).clamp(0.0, 1.0) as f32;
+                                    if let Some(b) = self.ui.ab_loop_b {
+                                        let b_frac = (b / self.ui.duration_secs).clamp(0.0, 1.0) as f32;
+                                        let lo = a_frac.min(b_frac);
+                                        let hi = a_frac.max(b_frac);
+                                        let span = (hi - lo).max(0.008);
+                                        wrap.child(
+                                            div()
+                                                .absolute()
+                                                .top(px(5.))
+                                                .left(relative(lo))
+                                                .w(relative(span))
+                                                .h(px(6.))
+                                                .rounded_full()
+                                                .bg(theme::with_alpha(theme::accent_gold(), 0.34))
+                                                .border_1()
+                                                .border_color(theme::with_alpha(
+                                                    theme::accent_gold(),
+                                                    0.72,
+                                                )),
+                                        )
+                                        .child(
+                                            div()
+                                                .absolute()
+                                                .top(px(3.))
+                                                .left(relative(lo))
+                                                .w(px(2.))
+                                                .h(px(10.))
+                                                .rounded_full()
+                                                .bg(theme::accent_gold()),
+                                        )
+                                        .child(
+                                            div()
+                                                .absolute()
+                                                .top(px(3.))
+                                                .left(relative(hi))
+                                                .ml(px(-2.))
+                                                .w(px(2.))
+                                                .h(px(10.))
+                                                .rounded_full()
+                                                .bg(theme::accent_gold()),
+                                        )
+                                    } else {
+                                        wrap.child(
+                                            div()
+                                                .absolute()
+                                                .top(px(2.))
+                                                .left(relative(a_frac))
+                                                .ml(px(-1.))
+                                                .w(px(2.))
+                                                .h(px(12.))
+                                                .rounded_full()
+                                                .bg(theme::accent_gold()),
+                                        )
+                                    }
+                                },
+                            ),
+                    )
                     .child(
                         div()
                             .w(self.spx(38.))
@@ -689,17 +887,91 @@ impl YmApp {
             cx.notify();
         };
 
+        let sleep_label: Option<String> = if self.ui.settings.modules.sleep_timer {
+            if let Some(end_ts) = self.ui.sleep_timer_end_ts {
+                let rem = (end_ts - chrono::Utc::now().timestamp()).max(0) as f64;
+                Some(format!("☾ {}", format_mmss(rem)))
+            } else if self.ui.sleep_after_current {
+                Some("☾ После трека".to_string())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let show_visualizer =
+            self.ui.settings.modules.visualizer && !compact && self.ui.is_playing;
+        let show_bookmark = self.ui.settings.modules.bookmarks_enabled && has_track;
+        let show_pip = self.ui.settings.modules.pip_lyrics;
+        let pip_active = self.pip_window.is_some();
+
         let right = div()
             .flex_shrink_0()
             .flex()
             .items_center()
             .justify_end()
             .gap(px(if compact { 4.0 } else { 8.0 }))
-            .when(self.ui.is_playing && !compact, |d| {
+            .when(show_visualizer, |d| {
+                d.child(
+                    div()
+                        .w(px(76.))
+                        .h(px(24.))
+                        .flex_shrink_0()
+                        .rounded(px(5.))
+                        .bg(rgba(0xffffff08))
+                        .border_1()
+                        .border_color(rgba(0xffffff12))
+                        .overflow_hidden()
+                        .flex()
+                        .items_center()
+                        .child(crate::visualizer::render_visualizer(
+                            self.core.spectrum(),
+                            &self.ui.settings.modules.visualizer_style,
+                            theme::accent_gold(),
+                            22.0,
+                        )),
+                )
+            })
+            .when(self.ui.is_playing && !compact && !show_visualizer, |d| {
                 d.child(
                     div()
                         .pr_0p5()
                         .child(eq_bars(self.anim_clock, true, theme::accent_gold(), 13.0)),
+                )
+            })
+            .when_some(sleep_label, |d, label| {
+                d.child(
+                    div()
+                        .id(eid("pb_sleep"))
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
+                        .px_2()
+                        .py_0p5()
+                        .rounded_full()
+                        .bg(theme::with_alpha(theme::accent_gold(), 0.16))
+                        .border_1()
+                        .border_color(theme::with_alpha(theme::accent_gold(), 0.40))
+                        .hover(|s| s.bg(theme::with_alpha(theme::accent_gold(), 0.28)))
+                        .active(|s| s.opacity(0.75))
+                        .cursor_pointer()
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::accent_gold())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.navigate(Page::Modules, cx);
+                        }))
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.core.set_sleep_timer_mins(None);
+                                this.ui.sleep_timer_end_ts = None;
+                                this.ui.sleep_after_current = false;
+                                this.show_toast("Таймер сна отменён");
+                                cx.notify();
+                            }),
+                        )
+                        .child(label),
                 )
             })
             .when(!compact, |d| {
@@ -818,6 +1090,63 @@ impl YmApp {
                         .font_weight(FontWeight::BOLD)
                         .text_color(theme::accent_gold())
                         .child(self.ui.quality_badge.clone()),
+                )
+            })
+            .when(show_bookmark, |d| {
+                d.child(
+                    div()
+                        .id(eid("pb_bookmark"))
+                        .flex_shrink_0()
+                        .p_1p5()
+                        .rounded_full()
+                        .hover(|s| s.bg(theme::bg_row_hover()))
+                        .active(|s| s.opacity(0.7))
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.open_input_modal(
+                                InputModal::AddBookmark,
+                                String::new(),
+                                window,
+                                cx,
+                            );
+                        }))
+                        .child(icon(Icon::Pin, 15.0, theme::text_secondary())),
+                )
+            })
+            .when(show_pip, |d| {
+                d.child(
+                    div()
+                        .id(eid("pb_pip"))
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
+                        .px_1p5()
+                        .py_0p5()
+                        .rounded(px(5.))
+                        .bg(if pip_active {
+                            theme::with_alpha(theme::accent_gold(), 0.22)
+                        } else {
+                            theme::bg_chip()
+                        })
+                        .border_1()
+                        .border_color(if pip_active {
+                            theme::accent_gold()
+                        } else {
+                            rgba(0x00000000).into()
+                        })
+                        .hover(|s| s.bg(theme::bg_chip_hover()))
+                        .active(|s| s.opacity(0.75))
+                        .cursor_pointer()
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(if pip_active {
+                            theme::accent_gold()
+                        } else {
+                            theme::text_secondary()
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.toggle_pip_lyrics(cx);
+                        }))
+                        .child("PiP"),
                 )
             })
             .child(
@@ -986,7 +1315,7 @@ impl YmApp {
             .when(self.ui.settings.snow_effect, |d| {
                 d.child(crate::snow::render_snow_cap(23, 10.5, 12.0))
             })
-            .child(left)
+            .child(left_slot)
             .child(center)
             .child(right)
     }

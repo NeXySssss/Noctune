@@ -4,14 +4,17 @@
 )]
 
 mod app;
+mod cat_jam;
 #[cfg(windows)]
 mod desktop;
 mod fireworks;
 mod garland;
 mod icons;
 mod karaoke;
+mod lyrics_pip;
 mod snow;
 mod theme;
+mod visualizer;
 mod widgets;
 
 use app::YmApp;

@@ -82,6 +82,269 @@ impl YmApp {
 
         let content: gpui::Div = match self.right_tab {
             RightTab::NowPlaying => {
+                let speed_pitch_card = if self.ui.settings.modules.speed_pitch {
+                    let cur_speed = if self.ui.playback_speed > 0.0 {
+                        self.ui.playback_speed
+                    } else {
+                        1.0
+                    };
+                    let cur_pitch = self.ui.pitch_semitones;
+                    let modified = (cur_speed - 1.0).abs() > 0.01 || cur_pitch.abs() > 0.05;
+
+                    let presets: [(&'static str, f32, f32); 3] = [
+                        ("Slowed 0.85×", 0.85, 0.0),
+                        ("Норма 1.0×", 1.0, 0.0),
+                        ("Nightcore 1.2× +2st", 1.2, 2.0),
+                    ];
+                    let mut preset_row = div().flex().flex_wrap().items_center().gap_1p5();
+                    for (pi, (label, p_spd, p_pitch)) in presets.into_iter().enumerate() {
+                        let sel =
+                            (cur_speed - p_spd).abs() < 0.01 && (cur_pitch - p_pitch).abs() < 0.1;
+                        preset_row = preset_row.child(
+                            div()
+                                .id(SharedString::from(format!("np_sp_pre_{pi}")))
+                                .px_2()
+                                .py_0p5()
+                                .rounded_full()
+                                .whitespace_nowrap()
+                                .bg(if sel {
+                                    theme::with_alpha(theme::accent_gold(), 0.22)
+                                } else {
+                                    theme::bg_chip()
+                                })
+                                .border_1()
+                                .border_color(if sel {
+                                    theme::accent_gold()
+                                } else {
+                                    rgba(0x00000000).into()
+                                })
+                                .hover(|s| s.bg(theme::bg_chip_hover()))
+                                .active(|s| s.opacity(0.75))
+                                .cursor_pointer()
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(if sel {
+                                    theme::accent_gold()
+                                } else {
+                                    theme::text_secondary()
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.core.set_speed_pitch(p_spd, p_pitch);
+                                    this.ui.playback_speed = p_spd;
+                                    this.ui.pitch_semitones = p_pitch;
+                                    cx.notify();
+                                }))
+                                .child(label),
+                        );
+                    }
+
+                    fn sp_step_btn(
+                        id: &'static str,
+                        text: &'static str,
+                        on_click: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+                    ) -> impl IntoElement {
+                        div()
+                            .id(id)
+                            .w(px(24.))
+                            .h(px(22.))
+                            .rounded(px(6.))
+                            .bg(theme::bg_chip())
+                            .hover(|s| s.bg(theme::bg_chip_hover()))
+                            .active(|s| s.opacity(0.75))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_xs()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(theme::white())
+                            .on_click(on_click)
+                            .child(text)
+                    }
+
+                    Some(
+                        div()
+                            .p_3()
+                            .rounded(px(10.))
+                            .bg(theme::bg_card())
+                            .border_1()
+                            .border_color(if modified {
+                                theme::with_alpha(theme::accent_gold(), 0.32)
+                            } else {
+                                rgba(0xffffff12).into()
+                            })
+                            .flex()
+                            .flex_col()
+                            .gap_2p5()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(theme::white())
+                                            .child("Скорость и тон"),
+                                    )
+                                    .child(
+                                        div()
+                                            .whitespace_nowrap()
+                                            .text_size(px(11.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(if modified {
+                                                theme::accent_gold()
+                                            } else {
+                                                theme::text_secondary()
+                                            })
+                                            .child(format!(
+                                                "{:.2}× · {:+.0} st",
+                                                cur_speed, cur_pitch
+                                            )),
+                                    ),
+                            )
+                            .child(preset_row)
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1p5()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.0))
+                                                    .text_color(theme::text_secondary())
+                                                    .whitespace_nowrap()
+                                                    .child("Скорость"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_1p5()
+                                                    .child(sp_step_btn(
+                                                        "np_spd_dec",
+                                                        "−",
+                                                        cx.listener(|this, _, _, cx| {
+                                                            let cur = if this.ui.playback_speed > 0.0 {
+                                                                this.ui.playback_speed
+                                                            } else {
+                                                                1.0
+                                                            };
+                                                            let next = (((cur - 0.05) * 20.0).round() / 20.0)
+                                                                .clamp(0.5, 2.0);
+                                                            let pitch = this.ui.pitch_semitones;
+                                                            this.core.set_speed_pitch(next, pitch);
+                                                            this.ui.playback_speed = next;
+                                                            cx.notify();
+                                                        }),
+                                                    ))
+                                                    .child(
+                                                        div()
+                                                            .min_w(px(42.))
+                                                            .text_center()
+                                                            .whitespace_nowrap()
+                                                            .text_xs()
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(theme::white())
+                                                            .child(format!("{:.2}×", cur_speed)),
+                                                    )
+                                                    .child(sp_step_btn(
+                                                        "np_spd_inc",
+                                                        "+",
+                                                        cx.listener(|this, _, _, cx| {
+                                                            let cur = if this.ui.playback_speed > 0.0 {
+                                                                this.ui.playback_speed
+                                                            } else {
+                                                                1.0
+                                                            };
+                                                            let next = (((cur + 0.05) * 20.0).round() / 20.0)
+                                                                .clamp(0.5, 2.0);
+                                                            let pitch = this.ui.pitch_semitones;
+                                                            this.core.set_speed_pitch(next, pitch);
+                                                            this.ui.playback_speed = next;
+                                                            cx.notify();
+                                                        }),
+                                                    )),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.0))
+                                                    .text_color(theme::text_secondary())
+                                                    .whitespace_nowrap()
+                                                    .child("Тон"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_1p5()
+                                                    .child(sp_step_btn(
+                                                        "np_pit_dec",
+                                                        "−",
+                                                        cx.listener(|this, _, _, cx| {
+                                                            let spd = if this.ui.playback_speed > 0.0 {
+                                                                this.ui.playback_speed
+                                                            } else {
+                                                                1.0
+                                                            };
+                                                            let next = (this.ui.pitch_semitones - 1.0)
+                                                                .round()
+                                                                .clamp(-6.0, 6.0);
+                                                            this.core.set_speed_pitch(spd, next);
+                                                            this.ui.pitch_semitones = next;
+                                                            cx.notify();
+                                                        }),
+                                                    ))
+                                                    .child(
+                                                        div()
+                                                            .min_w(px(42.))
+                                                            .text_center()
+                                                            .whitespace_nowrap()
+                                                            .text_xs()
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(theme::white())
+                                                            .child(format!("{:+.0} st", cur_pitch)),
+                                                    )
+                                                    .child(sp_step_btn(
+                                                        "np_pit_inc",
+                                                        "+",
+                                                        cx.listener(|this, _, _, cx| {
+                                                            let spd = if this.ui.playback_speed > 0.0 {
+                                                                this.ui.playback_speed
+                                                            } else {
+                                                                1.0
+                                                            };
+                                                            let next = (this.ui.pitch_semitones + 1.0)
+                                                                .round()
+                                                                .clamp(-6.0, 6.0);
+                                                            this.core.set_speed_pitch(spd, next);
+                                                            this.ui.pitch_semitones = next;
+                                                            cx.notify();
+                                                        }),
+                                                    )),
+                                            ),
+                                    ),
+                            ),
+                    )
+                } else {
+                    None
+                };
+
                 let mut col = div().flex().flex_col().gap_4().px_4().pb_4();
                 if let Some(ref cur) = self.ui.current_track {
                     let liked = self.ui.liked_ids.contains(&cur.id);
@@ -348,6 +611,299 @@ impl YmApp {
                         );
                     }
 
+                    // Tagify inline Stars & Tags card
+                    if self.ui.settings.modules.tagify {
+                        let cur_id = cur.id.clone();
+                        let cur_title = cur.display_title();
+                        let rating = self.ui.track_ratings.get(&cur.id).copied().unwrap_or(0);
+                        let tags = self
+                            .ui
+                            .track_tags
+                            .get(&cur.id)
+                            .cloned()
+                            .unwrap_or_default();
+
+                        let mut stars_row = div().flex().items_center().gap_0p5();
+                        for star in 1u8..=5 {
+                            let filled = star <= rating;
+                            let tid = cur_id.clone();
+                            stars_row = stars_row.child(
+                                div()
+                                    .id(SharedString::from(format!("np_star_{star}")))
+                                    .p_0p5()
+                                    .rounded(px(4.))
+                                    .hover(|s| s.bg(theme::bg_row_hover()))
+                                    .active(|s| s.opacity(0.7))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let cur_r =
+                                            this.ui.track_ratings.get(&tid).copied().unwrap_or(0);
+                                        let next_r = if cur_r == star { 0 } else { star };
+                                        this.core.set_track_rating(&tid, next_r);
+                                        if next_r == 0 {
+                                            this.ui.track_ratings.remove(&tid);
+                                        } else {
+                                            this.ui.track_ratings.insert(tid.clone(), next_r);
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child(icon(
+                                        if filled { Icon::StarFilled } else { Icon::Star },
+                                        15.0,
+                                        if filled {
+                                            theme::accent_gold()
+                                        } else {
+                                            theme::text_muted()
+                                        },
+                                    )),
+                            );
+                        }
+
+                        let mut tags_wrap = div().flex().flex_wrap().items_center().gap_1p5();
+                        for (ti, tag) in tags.iter().enumerate() {
+                            let tid = cur_id.clone();
+                            let t_val = tag.clone();
+                            tags_wrap = tags_wrap.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded_full()
+                                    .bg(theme::bg_chip())
+                                    .border_1()
+                                    .border_color(rgba(0xffffff14))
+                                    .text_size(px(11.0))
+                                    .text_color(theme::white())
+                                    .child(div().whitespace_nowrap().child(format!("#{tag}")))
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!("np_tag_rm_{ti}")))
+                                            .px_0p5()
+                                            .rounded_full()
+                                            .hover(|s| {
+                                                s.bg(rgba(0xffffff1a)).text_color(theme::white())
+                                            })
+                                            .cursor_pointer()
+                                            .text_color(theme::text_muted())
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.core.remove_track_tag(&tid, &t_val);
+                                                if let Some(list) =
+                                                    this.ui.track_tags.get_mut(&tid)
+                                                {
+                                                    list.retain(|x| x != &t_val);
+                                                    if list.is_empty() {
+                                                        this.ui.track_tags.remove(&tid);
+                                                    }
+                                                }
+                                                cx.notify();
+                                            }))
+                                            .child("×"),
+                                    ),
+                            );
+                        }
+                        let tid_add = cur_id.clone();
+                        let ttitle_add = cur_title.clone();
+                        tags_wrap = tags_wrap.child(
+                            div()
+                                .id("np_add_tag_btn")
+                                .px_2()
+                                .py_0p5()
+                                .rounded_full()
+                                .bg(theme::with_alpha(theme::accent_gold(), 0.14))
+                                .border_1()
+                                .border_color(theme::with_alpha(theme::accent_gold(), 0.35))
+                                .hover(|s| s.bg(theme::with_alpha(theme::accent_gold(), 0.24)))
+                                .active(|s| s.opacity(0.75))
+                                .cursor_pointer()
+                                .whitespace_nowrap()
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme::accent_gold())
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.open_input_modal(
+                                        InputModal::AddTrackTag {
+                                            track_id: tid_add.clone(),
+                                            track_title: ttitle_add.clone(),
+                                        },
+                                        String::new(),
+                                        window,
+                                        cx,
+                                    );
+                                }))
+                                .child("+ Тег"),
+                        );
+
+                        col = col.child(
+                            div()
+                                .p_3()
+                                .rounded(px(10.))
+                                .bg(theme::bg_card())
+                                .border_1()
+                                .border_color(rgba(0xffffff12))
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(theme::white())
+                                                .child("Оценка и теги"),
+                                        )
+                                        .child(stars_row),
+                                )
+                                .child(tags_wrap),
+                        );
+                    }
+
+                    // Speed & Pitch quick card
+                    if let Some(sp_card) = speed_pitch_card {
+                        col = col.child(sp_card);
+                    }
+
+                    // DJ Info & Track Credits card
+                    if self.ui.settings.modules.dj_info_credits {
+                        let dj_info = self
+                            .ui
+                            .dj_analyses
+                            .get(&cur.id)
+                            .filter(|a| a.bpm > 0.0);
+                        let credits_loaded =
+                            self.track_credits_id.as_deref() == Some(cur.id.as_str());
+
+                        let mut credits_card = div()
+                            .p_3()
+                            .rounded(px(10.))
+                            .bg(theme::bg_card())
+                            .border_1()
+                            .border_color(rgba(0xffffff12))
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(theme::white())
+                                            .child("Инфо и авторы"),
+                                    )
+                                    .when_some(dj_info, |d, a| {
+                                        d.child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap_1()
+                                                .child(
+                                                    div()
+                                                        .whitespace_nowrap()
+                                                        .px_1p5()
+                                                        .py(px(1.))
+                                                        .rounded(px(5.))
+                                                        .bg(theme::with_alpha(
+                                                            theme::accent_gold(),
+                                                            0.16,
+                                                        ))
+                                                        .text_size(px(10.0))
+                                                        .font_weight(FontWeight::BOLD)
+                                                        .text_color(theme::accent_gold())
+                                                        .child(format!("{:.0} BPM", a.bpm)),
+                                                )
+                                                .when(!a.camelot.is_empty(), |row| {
+                                                    row.child(
+                                                        div()
+                                                            .whitespace_nowrap()
+                                                            .px_1p5()
+                                                            .py(px(1.))
+                                                            .rounded(px(5.))
+                                                            .bg(theme::bg_chip())
+                                                            .text_size(px(10.0))
+                                                            .font_weight(FontWeight::BOLD)
+                                                            .text_color(theme::white())
+                                                            .child(a.camelot.clone()),
+                                                    )
+                                                }),
+                                        )
+                                    }),
+                            );
+
+                        if credits_loaded {
+                            if self.track_credits.is_empty() {
+                                credits_card = credits_card.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme::text_muted())
+                                        .child("Сведения об авторах отсутствуют"),
+                                );
+                            } else {
+                                let mut list = div().flex().flex_col().gap_1p5();
+                                for item in &self.track_credits {
+                                    if item.title.is_empty() && item.value.is_empty() {
+                                        continue;
+                                    }
+                                    list = list.child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(1.))
+                                            .child(
+                                                div()
+                                                    .text_size(px(10.5))
+                                                    .text_color(theme::text_muted())
+                                                    .child(item.title.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(theme::white())
+                                                    .child(item.value.clone()),
+                                            ),
+                                    );
+                                }
+                                credits_card = credits_card.child(list);
+                            }
+                        } else {
+                            credits_card = credits_card.child(
+                                div()
+                                    .id("np_load_credits_btn")
+                                    .w_full()
+                                    .py_1()
+                                    .px_2p5()
+                                    .rounded(px(7.))
+                                    .bg(theme::bg_chip())
+                                    .hover(|s| s.bg(theme::bg_chip_hover()))
+                                    .active(|s| s.opacity(0.75))
+                                    .cursor_pointer()
+                                    .whitespace_nowrap()
+                                    .text_center()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme::text_secondary())
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.ensure_credits_for_current();
+                                        cx.notify();
+                                    }))
+                                    .child("Загрузить авторов"),
+                            );
+                        }
+
+                        col = col.child(credits_card);
+                    }
+
                     // "Далее в очереди" card (just like Spotify right sidebar!)
                     if let Some(next_tr) = self.ui.queue.get(self.ui.queue_index + 1) {
                         let next_idx = self.ui.queue_index + 1;
@@ -445,6 +1001,9 @@ impl YmApp {
                                 cx.listener(|this, _, _, cx| this.start_default_wave(cx)),
                             )),
                     );
+                    if let Some(sp_card) = speed_pitch_card {
+                        col = col.child(sp_card);
+                    }
                 }
                 col
             }
@@ -858,12 +1417,98 @@ impl YmApp {
                         );
                 }
 
+                let queue_time_banner =
+                    if self.ui.settings.modules.queue_time && !self.ui.queue.is_empty() {
+                        let cur_rem = (self.ui.duration_secs - self.live_pos_secs).max(0.0);
+                        let upcoming = self
+                            .ui
+                            .queue
+                            .get(self.ui.queue_index.saturating_add(1)..)
+                            .unwrap_or(&[]);
+                        let upcoming_secs: f64 = upcoming.iter().map(|t| t.duration_secs()).sum();
+                        let speed = (self.ui.playback_speed as f64).max(0.5);
+                        let rem_secs = ((cur_rem + upcoming_secs) / speed).max(0.0);
+                        let total_secs = rem_secs.round() as u64;
+                        let hours = total_secs / 3600;
+                        let mins = (total_secs % 3600) / 60;
+                        let secs = total_secs % 60;
+                        let dur_text = if hours > 0 {
+                            format!("{hours} ч {mins:02} мин")
+                        } else if mins > 0 {
+                            format!("{mins} мин {secs:02} с")
+                        } else {
+                            format!("{secs} с")
+                        };
+                        let finish_at =
+                            (chrono::Local::now() + chrono::Duration::seconds(total_secs as i64))
+                                .format("%H:%M")
+                                .to_string();
+                        let rem_tracks = upcoming.len()
+                            + if self.ui.queue_index < self.ui.queue.len() {
+                                1
+                            } else {
+                                0
+                            };
+                        Some((dur_text, finish_at, rem_tracks))
+                    } else {
+                        None
+                    };
+                let has_queue_time = queue_time_banner.is_some();
+
                 let mut col = div()
                     .flex()
                     .flex_col()
                     .gap_1()
                     .px_3()
                     .pb_4()
+                    .when_some(queue_time_banner, |d, (dur_text, finish_at, rem_tracks)| {
+                        d.child(
+                            div()
+                                .mb_1p5()
+                                .px_3()
+                                .py_2()
+                                .rounded(px(9.))
+                                .bg(theme::bg_card())
+                                .border_1()
+                                .border_color(rgba(0xffffff12))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .child(icon(Icon::History, 13.0, theme::accent_gold()))
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme::white())
+                                                .child(format!(
+                                                    "Осталось {dur_text} · до {finish_at}"
+                                                )),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .whitespace_nowrap()
+                                        .px_1p5()
+                                        .py(px(1.))
+                                        .rounded(px(5.))
+                                        .bg(theme::bg_chip())
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme::text_secondary())
+                                        .child(format!("{rem_tracks} тр.")),
+                                ),
+                        )
+                    })
                     .child(dj_card)
                     .child(
                         div()
@@ -928,7 +1573,8 @@ impl YmApp {
                 // (prevents decoding hundreds of off-screen cover textures into RAM!)
                 let q_total = self.ui.queue.len();
                 let q_row_h: f32 = 50.0;
-                let header_est: f32 = if dj_on { 330.0 } else { 145.0 };
+                let header_est: f32 = if dj_on { 330.0 } else { 145.0 }
+                    + if has_queue_time { 44.0 } else { 0.0 };
                 let scroll_y = (-f32::from(self.right_scroll.offset().y)).max(0.0);
                 let vp_h = f32::from(self.right_scroll.bounds().size.height).max(700.0);
                 let list_scroll = (scroll_y - header_est).max(0.0);
@@ -1362,14 +2008,115 @@ impl YmApp {
         let (_, _, width) = self.effective_pane_widths();
 
         let body: gpui::AnyElement = if self.right_tab == RightTab::Lyrics {
-            self.render_lyrics_scroll(
+            let show_translate = self.ui.settings.modules.lyrics_plus;
+            let show_pip = self.ui.settings.modules.pip_lyrics;
+            let translate_active = self.lyrics_translate_enabled || self.lyrics_translating;
+            let translate_label = if self.lyrics_translating {
+                "Перевожу…"
+            } else {
+                "Перевод"
+            };
+            let pip_active = self.pip_window.is_some();
+
+            let lyrics_view = self.render_lyrics_scroll(
                 "right_lyrics_scroll",
                 &self.lyrics_scroll,
                 false,
                 false,
                 cx,
-            )
-            .into_any_element()
+            );
+
+            if show_translate || show_pip {
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .px_4()
+                            .pb_2()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .when(show_translate, |d| {
+                                d.child(
+                                    div()
+                                        .id("lyr_translate_btn")
+                                        .whitespace_nowrap()
+                                        .px_2p5()
+                                        .py_1()
+                                        .rounded_full()
+                                        .bg(if translate_active {
+                                            theme::with_alpha(theme::accent_gold(), 0.22)
+                                        } else {
+                                            theme::bg_chip()
+                                        })
+                                        .border_1()
+                                        .border_color(if translate_active {
+                                            theme::accent_gold()
+                                        } else {
+                                            rgba(0x00000000).into()
+                                        })
+                                        .hover(|s| s.bg(theme::bg_chip_hover()))
+                                        .active(|s| s.opacity(0.75))
+                                        .cursor_pointer()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(if translate_active {
+                                            theme::accent_gold()
+                                        } else {
+                                            theme::text_secondary()
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.request_lyrics_translation(cx);
+                                        }))
+                                        .child(translate_label),
+                                )
+                            })
+                            .when(show_pip, |d| {
+                                d.child(
+                                    div()
+                                        .id("lyr_pip_btn")
+                                        .whitespace_nowrap()
+                                        .px_2p5()
+                                        .py_1()
+                                        .rounded_full()
+                                        .bg(if pip_active {
+                                            theme::with_alpha(theme::accent_gold(), 0.22)
+                                        } else {
+                                            theme::bg_chip()
+                                        })
+                                        .border_1()
+                                        .border_color(if pip_active {
+                                            theme::accent_gold()
+                                        } else {
+                                            rgba(0x00000000).into()
+                                        })
+                                        .hover(|s| s.bg(theme::bg_chip_hover()))
+                                        .active(|s| s.opacity(0.75))
+                                        .cursor_pointer()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(if pip_active {
+                                            theme::accent_gold()
+                                        } else {
+                                            theme::text_secondary()
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.toggle_pip_lyrics(cx);
+                                        }))
+                                        .child("PiP окно"),
+                                )
+                            }),
+                    )
+                    .child(lyrics_view)
+                    .into_any_element()
+            } else {
+                lyrics_view.into_any_element()
+            }
         } else {
             div()
                 .id("right_panel_scroll")

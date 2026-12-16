@@ -75,10 +75,14 @@ pub enum AudioCommand {
     SetEq(EqSettings),
     SetNormalization(bool),
     SetCrossfadeSecs(f32),
+    SetSpeedPitch {
+        speed: f32,
+        pitch_semitones: f32,
+    },
     Shutdown,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct AudioTelemetry {
     pub track_id: Option<String>,
     pub position_secs: f64,
@@ -96,6 +100,170 @@ pub struct AudioTelemetry {
     pub current_camelot: Option<String>,
     pub next_bpm: Option<f32>,
     pub next_camelot: Option<String>,
+    pub speed: f32,
+    pub pitch_semitones: f32,
+}
+
+impl Default for AudioTelemetry {
+    fn default() -> Self {
+        Self {
+            track_id: None,
+            position_secs: 0.0,
+            duration_secs: 0.0,
+            is_playing: false,
+            is_buffering: false,
+            finished_counter: 0,
+            gapless_switched_track_id: None,
+            last_error: None,
+            dj_mixing: false,
+            dj_mix_progress: 0.0,
+            dj_active_fx: String::new(),
+            dj_next_track_id: None,
+            current_bpm: None,
+            current_camelot: None,
+            next_bpm: None,
+            next_camelot: None,
+            speed: 1.0,
+            pitch_semitones: 0.0,
+        }
+    }
+}
+
+pub const MIN_PLAYBACK_SPEED: f32 = 0.5;
+pub const MAX_PLAYBACK_SPEED: f32 = 2.0;
+pub const MIN_PITCH_SEMITONES: f32 = -6.0;
+pub const MAX_PITCH_SEMITONES: f32 = 6.0;
+
+#[inline]
+fn clamp_speed(speed: f32) -> f32 {
+    if speed.is_finite() {
+        speed.clamp(MIN_PLAYBACK_SPEED, MAX_PLAYBACK_SPEED)
+    } else {
+        1.0
+    }
+}
+
+#[inline]
+fn clamp_pitch(pitch_semitones: f32) -> f32 {
+    if pitch_semitones.is_finite() {
+        pitch_semitones.clamp(MIN_PITCH_SEMITONES, MAX_PITCH_SEMITONES)
+    } else {
+        0.0
+    }
+}
+
+/// Real-time stereo 48 kHz speed & pitch processor backed by lazily-initialized
+/// `signalsmith_stretch::Stretch`, with 100% zero-overhead bypass at normal speed/pitch.
+pub struct SpeedPitchProcessor {
+    speed: f32,
+    pitch_semitones: f32,
+    applied_pitch: Option<f32>,
+    stretch: Option<signalsmith_stretch::Stretch>,
+    out_buf: Vec<f32>,
+    out_offset: usize,
+}
+
+impl Default for SpeedPitchProcessor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SpeedPitchProcessor {
+    pub fn new() -> Self {
+        Self {
+            speed: 1.0,
+            pitch_semitones: 0.0,
+            applied_pitch: None,
+            stretch: None,
+            out_buf: Vec::new(),
+            out_offset: 0,
+        }
+    }
+
+    pub fn set_params(&mut self, speed: f32, pitch_semitones: f32) {
+        let was_active = !self.is_bypass();
+        self.speed = clamp_speed(speed);
+        self.pitch_semitones = clamp_pitch(pitch_semitones);
+        if was_active && self.is_bypass() {
+            if let Some(ref mut s) = self.stretch {
+                s.reset();
+            }
+            self.applied_pitch = None;
+        }
+    }
+
+    #[inline]
+    pub fn speed(&self) -> f32 {
+        self.speed
+    }
+
+    #[inline]
+    pub fn pitch_semitones(&self) -> f32 {
+        self.pitch_semitones
+    }
+
+    #[inline]
+    pub fn is_bypass(&self) -> bool {
+        (self.speed - 1.0).abs() < 0.005 && self.pitch_semitones.abs() < 0.02
+    }
+
+    pub fn reset(&mut self) {
+        if let Some(ref mut s) = self.stretch {
+            s.reset();
+        }
+        self.applied_pitch = None;
+        self.out_buf.clear();
+        self.out_offset = 0;
+    }
+
+    #[inline]
+    pub fn has_pending(&self) -> bool {
+        self.out_offset < self.out_buf.len()
+    }
+
+    pub fn drain_to_ringbuf(&mut self, prod: &mut ringbuf::HeapProd<f32>) -> usize {
+        if self.out_offset >= self.out_buf.len() {
+            return 0;
+        }
+        let pushed = prod.push_slice(&self.out_buf[self.out_offset..]);
+        self.out_offset += pushed;
+        if self.out_offset >= self.out_buf.len() {
+            self.out_buf.clear();
+            self.out_offset = 0;
+        }
+        pushed
+    }
+
+    /// Process an interleaved stereo 48 kHz f32 block.
+    /// Returns a slice of interleaved stereo output samples.
+    /// When bypassed, returns the input slice directly without touching or allocating `Stretch`.
+    pub fn process_interleaved<'a>(&'a mut self, input_interleaved: &'a [f32]) -> &'a [f32] {
+        let in_frames = input_interleaved.len() / 2;
+        if in_frames == 0 {
+            self.out_buf.clear();
+            self.out_offset = 0;
+            return &[];
+        }
+        let aligned_in = &input_interleaved[..in_frames * 2];
+        if self.is_bypass() {
+            return aligned_in;
+        }
+
+        let stretch = self.stretch.get_or_insert_with(|| {
+            signalsmith_stretch::Stretch::preset_default(2, OUTPUT_SAMPLE_RATE)
+        });
+        if self.applied_pitch != Some(self.pitch_semitones) {
+            stretch.set_transpose_factor_semitones(self.pitch_semitones, None);
+            self.applied_pitch = Some(self.pitch_semitones);
+        }
+
+        let out_frames = ((in_frames as f32) / self.speed).round().max(1.0) as usize;
+        self.out_buf.resize(out_frames * 2, 0.0);
+        stretch.process(aligned_in, &mut self.out_buf);
+        self.out_offset = 0;
+        &self.out_buf
+    }
 }
 
 pub struct AudioEngine {
@@ -163,6 +331,16 @@ impl AudioEngine {
             AudioCommand::SetEq(eq) => {
                 *self.shared.eq_dirty.lock() = Some(eq.clone());
             }
+            AudioCommand::SetSpeedPitch {
+                speed,
+                pitch_semitones,
+            } => {
+                let s = clamp_speed(*speed);
+                let p = clamp_pitch(*pitch_semitones);
+                let mut t = self.telemetry.lock();
+                t.speed = s;
+                t.pitch_semitones = p;
+            }
             _ => {}
         }
         let _ = self.cmd_tx.send(cmd);
@@ -171,6 +349,11 @@ impl AudioEngine {
     /// Approximate RMS of the latest output block before volume scaling.
     pub fn signal_level(&self) -> f32 {
         f32::from_bits(self.shared.level_bits.load(Ordering::Relaxed))
+    }
+
+    /// Lock-free 32-band logarithmic real-time audio spectrum (`0.0..=1.0`, ~45 Hz .. ~15.5 kHz).
+    pub fn spectrum(&self) -> [f32; 32] {
+        self.shared.spectrum()
     }
 
     pub fn snapshot(&self) -> AudioTelemetry {
@@ -424,6 +607,7 @@ fn decoder_loop(
     let mut mix_counter = 0u64;
     let mut mix_out_buf: Vec<f32> = Vec::with_capacity(8192);
     let mut scaled_buf: Vec<f32> = Vec::with_capacity(8192);
+    let mut speed_pitch = SpeedPitchProcessor::new();
     let mut flush_ring = false;
 
     loop {
@@ -473,6 +657,7 @@ fn decoder_loop(
                     active_neural = None;
                     pending_neural = None;
                     manual_mix_now = false;
+                    speed_pitch.reset();
                     {
                         let mut t = telemetry.lock();
                         t.track_id = Some(req.track_id.clone());
@@ -658,6 +843,7 @@ fn decoder_loop(
                 Ok(AudioCommand::SeekSecs(secs)) => {
                     dj_proc = None;
                     active_neural = None;
+                    speed_pitch.reset();
                     if let Some(ref mut dec) = active {
                         match dec.seek(secs) {
                             Ok(frame_pos) => {
@@ -684,6 +870,7 @@ fn decoder_loop(
                     pending_neural = None;
                     active = None;
                     preloaded = None;
+                    speed_pitch.reset();
                     base_pos_frames.store(0, Ordering::Relaxed);
                     shared.played_frames.store(0, Ordering::Relaxed);
                     let mut t = telemetry.lock();
@@ -698,6 +885,18 @@ fn decoder_loop(
                 }
                 Ok(AudioCommand::SetCrossfadeSecs(s)) => {
                     crossfade_secs = s.clamp(0.0, 14.0);
+                }
+                Ok(AudioCommand::SetSpeedPitch {
+                    speed,
+                    pitch_semitones,
+                }) => {
+                    speed_pitch.set_params(speed, pitch_semitones);
+                    shared
+                        .speed_bits
+                        .store(speed_pitch.speed().to_bits(), Ordering::Relaxed);
+                    let mut t = telemetry.lock();
+                    t.speed = speed_pitch.speed();
+                    t.pitch_semitones = speed_pitch.pitch_semitones();
                 }
                 Ok(AudioCommand::SetPlaying(_))
                 | Ok(AudioCommand::SetVolume(_))
@@ -938,9 +1137,23 @@ fn decoder_loop(
             let exit_blend_samples = (np.exit_blend_frames * 2).min(total);
             let main_end = total.saturating_sub(exit_blend_samples);
 
+            if speed_pitch.has_pending() {
+                speed_pitch.drain_to_ringbuf(&mut prod);
+                if speed_pitch.has_pending() {
+                    std::thread::sleep(Duration::from_millis(3));
+                    continue;
+                }
+            }
+
             if np.offset < main_end {
                 let chunk_end = (np.offset + 2048).min(main_end);
-                let pushed = prod.push_slice(&np.transition.pcm_48k[np.offset..chunk_end]);
+                let pushed = push_pcm_chunk(
+                    &mut prod,
+                    &np.transition.pcm_48k[np.offset..chunk_end],
+                    1.0,
+                    &mut scaled_buf,
+                    &mut speed_pitch,
+                );
                 np.offset += pushed;
                 telemetry.lock().dj_mix_progress =
                     (np.offset as f32 / total.max(1) as f32).clamp(0.0, 1.0);
@@ -1015,14 +1228,7 @@ fn decoder_loop(
                     mix_out_buf.push(tail_slice[idx_t] * w_a + bl * w_b);
                     mix_out_buf.push(tail_slice[idx_t + 1] * w_a + br * w_b);
                 }
-                let mut off = 0;
-                while off < mix_out_buf.len() {
-                    let pushed = prod.push_slice(&mix_out_buf[off..]);
-                    off += pushed;
-                    if off < mix_out_buf.len() {
-                        std::thread::sleep(Duration::from_millis(2));
-                    }
-                }
+                push_all_pcm(&mut prod, &mix_out_buf, &mut scaled_buf, &mut speed_pitch);
 
                 // Put the EXACT unscaled remaining frames of `raw_b_window` right after `matched_lag + tail_frames`
                 // back at the front of `next_dec.pending_out` so Deck B continues without missing ONE sample!
@@ -1038,7 +1244,8 @@ fn decoder_loop(
 
                 let next_id = next_dec.req.track_id.clone();
                 let next_dur = next_dec.req.duration_ms as f64 / 1000.0;
-                let buffered_frames = (prod.occupied_len() / 2) as u64;
+                let buffered_frames =
+                    ((prod.occupied_len() / 2) as f64 * speed_pitch.speed() as f64) as u64;
                 let cur_deck_b_pos = next_dec
                     .decoded_frames
                     .saturating_sub(((next_dec.pending_out.len() - next_dec.pending_offset) / 2) as u64)
@@ -1113,14 +1320,7 @@ fn decoder_loop(
                     let consumed_frames =
                         proc.mix_frames(&dec.pending_out[dec.pending_offset..], &mut mix_out_buf);
                     dec.pending_offset += consumed_frames * 2;
-                    let mut off = 0;
-                    while off < mix_out_buf.len() {
-                        let pushed = prod.push_slice(&mix_out_buf[off..]);
-                        off += pushed;
-                        if off < mix_out_buf.len() {
-                            std::thread::sleep(Duration::from_millis(2));
-                        }
-                    }
+                    push_all_pcm(&mut prod, &mix_out_buf, &mut scaled_buf, &mut speed_pitch);
                     telemetry.lock().dj_mix_progress = proc.progress();
                 } else {
                     promote_next = true;
@@ -1153,7 +1353,8 @@ fn decoder_loop(
                     }
                     let next_id = next_dec.req.track_id.clone();
                     let next_dur = next_dec.req.duration_ms as f64 / 1000.0;
-                    let buffered_frames = (prod.occupied_len() / 2) as u64;
+                    let buffered_frames =
+                        ((prod.occupied_len() / 2) as f64 * speed_pitch.speed() as f64) as u64;
                     let cur_deck_b_pos = next_dec
                         .decoded_frames
                         .saturating_sub((next_dec.pending_out.len() / 2) as u64)
@@ -1194,13 +1395,22 @@ fn decoder_loop(
         }
 
         // Push pending samples first (single-deck normal path — per-sample R128 loudness applied!)
+        if speed_pitch.has_pending() {
+            speed_pitch.drain_to_ringbuf(&mut prod);
+            if speed_pitch.has_pending() {
+                std::thread::sleep(Duration::from_millis(3));
+                continue;
+            }
+        }
         let gain_a = track_norm_gain(&dec.req, norm_enabled);
         if dec.pending_offset < dec.pending_out.len() {
             let slice = &dec.pending_out[dec.pending_offset..];
-            let pushed = push_scaled(&mut prod, slice, gain_a, &mut scaled_buf);
+            let pushed = push_pcm_chunk(&mut prod, slice, gain_a, &mut scaled_buf, &mut speed_pitch);
             dec.pending_offset += pushed;
             if dec.pending_offset < dec.pending_out.len() {
-                std::thread::sleep(Duration::from_millis(3));
+                if pushed == 0 || speed_pitch.has_pending() {
+                    std::thread::sleep(Duration::from_millis(3));
+                }
                 continue;
             }
         }
@@ -1208,7 +1418,8 @@ fn decoder_loop(
         match dec.decode_next_packet() {
             Ok(true) => {
                 let slice = &dec.pending_out[dec.pending_offset..];
-                let pushed = push_scaled(&mut prod, slice, gain_a, &mut scaled_buf);
+                let pushed =
+                    push_pcm_chunk(&mut prod, slice, gain_a, &mut scaled_buf, &mut speed_pitch);
                 dec.pending_offset += pushed;
             }
             Ok(false) => {
@@ -1242,6 +1453,11 @@ fn decoder_loop(
                     t.next_bpm = None;
                     t.next_camelot = None;
                 } else {
+                    if speed_pitch.has_pending() {
+                        speed_pitch.drain_to_ringbuf(&mut prod);
+                        std::thread::sleep(Duration::from_millis(3));
+                        continue;
+                    }
                     // Wait for ringbuf to finish playing out remaining buffered samples
                     if prod.occupied_len() > 256 && shared.playing.load(Ordering::Acquire) {
                         std::thread::sleep(Duration::from_millis(10));
@@ -1267,6 +1483,59 @@ fn decoder_loop(
     }
 }
 
+fn push_pcm_chunk(
+    prod: &mut ringbuf::HeapProd<f32>,
+    slice: &[f32],
+    gain: f32,
+    scaled_buf: &mut Vec<f32>,
+    speed_pitch: &mut SpeedPitchProcessor,
+) -> usize {
+    if speed_pitch.has_pending() {
+        speed_pitch.drain_to_ringbuf(prod);
+        if speed_pitch.has_pending() {
+            return 0;
+        }
+    }
+    if speed_pitch.is_bypass() {
+        return push_scaled(prod, slice, gain, scaled_buf);
+    }
+    // Cap each stretch block to 1024 stereo frames (2048 samples) for low latency & bounded memory
+    let n = slice.len().min(2048) & !1;
+    if n == 0 {
+        return 0;
+    }
+    if (gain - 1.0).abs() < 1e-4 {
+        speed_pitch.process_interleaved(&slice[..n]);
+    } else {
+        scaled_buf.clear();
+        scaled_buf.reserve(n);
+        for &s in &slice[..n] {
+            scaled_buf.push(s * gain);
+        }
+        speed_pitch.process_interleaved(scaled_buf);
+    }
+    speed_pitch.drain_to_ringbuf(prod);
+    n
+}
+
+fn push_all_pcm(
+    prod: &mut ringbuf::HeapProd<f32>,
+    slice: &[f32],
+    scaled_buf: &mut Vec<f32>,
+    speed_pitch: &mut SpeedPitchProcessor,
+) {
+    let mut off = 0;
+    while off < slice.len() || speed_pitch.has_pending() {
+        let consumed = push_pcm_chunk(prod, &slice[off..], 1.0, scaled_buf, speed_pitch);
+        off += consumed;
+        if (off < slice.len() || speed_pitch.has_pending())
+            && (consumed == 0 || speed_pitch.has_pending())
+        {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+}
+
 fn push_scaled(
     prod: &mut ringbuf::HeapProd<f32>,
     slice: &[f32],
@@ -1288,4 +1557,89 @@ fn push_scaled(
         scratch.push(s * gain);
     }
     prod.push_slice(scratch)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AudioTelemetry, SpeedPitchProcessor};
+    use crate::dsp::OUTPUT_SAMPLE_RATE;
+    use std::f32::consts::PI;
+
+    #[test]
+    fn test_speed_pitch_processor_slowed_and_nightcore_no_nan() {
+        // Default telemetry exposes speed = 1.0, pitch_semitones = 0.0
+        let telemetry = AudioTelemetry::default();
+        assert_eq!(telemetry.speed, 1.0);
+        assert_eq!(telemetry.pitch_semitones, 0.0);
+
+        // Generate 48 kHz interleaved stereo 440 Hz / 554.37 Hz test signal
+        let block_frames = 1024usize;
+        let make_block = |phase_start: usize| -> Vec<f32> {
+            let mut buf = Vec::with_capacity(block_frames * 2);
+            for i in 0..block_frames {
+                let t = (phase_start + i) as f32 / OUTPUT_SAMPLE_RATE as f32;
+                buf.push(0.4 * (2.0 * PI * 440.0 * t).sin());
+                buf.push(0.4 * (2.0 * PI * 554.37 * t).sin());
+            }
+            buf
+        };
+
+        // 1. Zero-overhead bypass at default (1.0x, 0.0 st)
+        let mut proc = SpeedPitchProcessor::new();
+        assert!(proc.is_bypass());
+        let b0 = make_block(0);
+        assert_eq!(proc.process_interleaved(&b0), b0.as_slice());
+        assert!(proc.stretch.is_none(), "bypass must not instantiate Stretch");
+
+        // 2. Slowed preset: 0.85x speed, -2.0 semitones
+        proc.set_params(0.85, -2.0);
+        assert!(!proc.is_bypass());
+        let expected_slowed_frames = ((block_frames as f32) / 0.85).round().max(1.0) as usize;
+        let mut slowed_peak = 0.0f32;
+        for blk in 0..8 {
+            let input = make_block(blk * block_frames);
+            let out = proc.process_interleaved(&input);
+            assert_eq!(out.len(), expected_slowed_frames * 2);
+            for &s in out {
+                assert!(s.is_finite(), "Slowed output contained NaN/Inf: {s}");
+                slowed_peak = slowed_peak.max(s.abs());
+            }
+        }
+        assert!(
+            slowed_peak > 0.05,
+            "Slowed output should contain audible signal energy, got peak={slowed_peak}"
+        );
+
+        // 3. Reset cleanly and test Nightcore preset: 1.22x speed, +3.0 semitones
+        proc.reset();
+        proc.set_params(1.22, 3.0);
+        assert!(!proc.is_bypass());
+        let expected_nc_frames = ((block_frames as f32) / 1.22).round().max(1.0) as usize;
+        let mut nc_peak = 0.0f32;
+        for blk in 0..8 {
+            let input = make_block(blk * block_frames);
+            let out = proc.process_interleaved(&input);
+            assert_eq!(out.len(), expected_nc_frames * 2);
+            for &s in out {
+                assert!(s.is_finite(), "Nightcore output contained NaN/Inf: {s}");
+                nc_peak = nc_peak.max(s.abs());
+            }
+        }
+        assert!(
+            nc_peak > 0.05,
+            "Nightcore output should contain audible signal energy, got peak={nc_peak}"
+        );
+
+        // 4. Parameter clamping & NaN safety
+        proc.set_params(0.1, -12.0);
+        assert_eq!(proc.speed(), 0.5);
+        assert_eq!(proc.pitch_semitones(), -6.0);
+        proc.set_params(5.0, 12.0);
+        assert_eq!(proc.speed(), 2.0);
+        assert_eq!(proc.pitch_semitones(), 6.0);
+        proc.set_params(f32::NAN, f32::INFINITY);
+        assert_eq!(proc.speed(), 1.0);
+        assert_eq!(proc.pitch_semitones(), 0.0);
+        assert!(proc.is_bypass());
+    }
 }

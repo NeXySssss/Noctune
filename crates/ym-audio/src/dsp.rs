@@ -340,6 +340,8 @@ pub struct DspProcessor {
     play_env: f32,
     play_target: f32,
     norm_gain: f32,
+    /// Fractional accumulator for source-frame position tracking under non-1.0 playback speed.
+    source_frame_accum: f64,
 }
 
 impl DspProcessor {
@@ -355,6 +357,7 @@ impl DspProcessor {
             play_env: 0.0,
             play_target: 0.0,
             norm_gain: 1.0,
+            source_frame_accum: 0.0,
         }
     }
 
@@ -392,6 +395,19 @@ impl DspProcessor {
 
     pub fn is_effectively_silent(&self) -> bool {
         self.play_target == 0.0 && self.play_env < 0.0002
+    }
+
+    /// Convert consumed output frames into whole source track frames at `speed`,
+    /// preserving fractional remainder across audio callbacks with zero drift.
+    pub fn advance_source_frames(&mut self, out_frames: f64, speed: f64) -> u64 {
+        self.source_frame_accum += out_frames * speed;
+        let whole = self.source_frame_accum.floor() as u64;
+        self.source_frame_accum -= whole as f64;
+        whole
+    }
+
+    pub fn reset_source_frame_accum(&mut self) {
+        self.source_frame_accum = 0.0;
     }
 
     /// Process interleaved stereo f32 frames in-place with smooth ramps, 32-band EQ, normalization, and soft-clip safety.

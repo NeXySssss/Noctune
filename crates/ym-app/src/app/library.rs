@@ -255,6 +255,20 @@ impl YmApp {
                         .collect()
                 };
 
+                let show_toolbar =
+                    self.ui.settings.modules.playlist_tools || self.ui.settings.modules.tagify;
+                let display_items = self.apply_track_sort_and_tag_filter_refs(&filtered_refs);
+                let use_transformed = self.has_active_track_view_transform();
+                let count_label = if display_items.len() != self.ui.liked_tracks.len() {
+                    format!(
+                        "{} из {} треков",
+                        display_items.len(),
+                        self.ui.liked_tracks.len()
+                    )
+                } else {
+                    format!("{} треков", self.ui.liked_tracks.len())
+                };
+
                 // Spotify-style Big Gradient Hero Header for Liked Songs!
                 let header = div()
                     .flex()
@@ -291,7 +305,7 @@ impl YmApp {
                                 div()
                                     .text_sm()
                                     .text_color(theme::text_secondary())
-                                    .child(format!("{} треков", self.ui.liked_tracks.len())),
+                                    .child(count_label),
                             ),
                     );
 
@@ -319,7 +333,12 @@ impl YmApp {
                                     .items_center()
                                     .justify_center()
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.play_source(TrackSource::LikedFiltered, 0, false, cx);
+                                        this.play_transformed_source(
+                                            TrackSource::LikedFiltered,
+                                            0,
+                                            false,
+                                            cx,
+                                        );
                                     }))
                                     .child(icon(Icon::Play, self.s(22.0), theme::text_dark())),
                             )
@@ -332,7 +351,12 @@ impl YmApp {
                                     .active(|s| s.opacity(0.75))
                                     .cursor_pointer()
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.play_source(TrackSource::LikedFiltered, 0, true, cx);
+                                        this.play_transformed_source(
+                                            TrackSource::LikedFiltered,
+                                            0,
+                                            true,
+                                            cx,
+                                        );
                                     }))
                                     .child(icon(Icon::Shuffle, self.s(20.0), theme::text_secondary())),
                             )
@@ -395,11 +419,12 @@ impl YmApp {
                         cx,
                     )));
 
-                let list = self.render_virtual_tracks(
-                    &filtered_refs,
+                let list = self.render_virtual_tracks_transformed(
+                    &display_items,
                     TrackSource::LikedFiltered,
+                    use_transformed,
                     None,
-                    310.0,
+                    if show_toolbar { 366.0 } else { 310.0 },
                     cx,
                 );
 
@@ -408,6 +433,9 @@ impl YmApp {
                     .flex_col()
                     .child(header)
                     .child(action_bar)
+                    .when(show_toolbar, |d| {
+                        d.child(self.render_sort_tag_toolbar("likes", &filtered_refs, cx))
+                    })
                     .child(list)
             }
             CollectionTab::Artists => {

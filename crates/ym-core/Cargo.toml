@@ -12,8 +12,10 @@ tracing.workspace = true
 parking_lot.workspace = true
 chrono.workspace = true
 uuid.workspace = true
+dirs.workspace = true
 reqwest.workspace = true
 futures-util.workspace = true
+tokio-tungstenite.workspace = true
 ym-api = { path = "../ym-api" }
 ym-audio = { path = "../ym-audio" }
 ym-cache = { path = "../ym-cache" }

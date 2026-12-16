@@ -19,7 +19,7 @@ impl YmApp {
         large: bool,
         centered: bool,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    ) -> impl IntoElement + use<> {
         let is_fs_lyrics = id != "right_lyrics_scroll";
         let mut scroller = div()
             .id(id)
@@ -84,6 +84,10 @@ impl YmApp {
 
         let pos = self.live_pos_secs;
         let focus = crate::karaoke::Focus::at(lyr, pos);
+        let show_translations = self.ui.settings.modules.lyrics_plus
+            && self.lyrics_translate_enabled
+            && self.lyrics_translations_track_id.is_some()
+            && self.lyrics_translations_track_id.as_deref() == self.lyrics_track_id.as_deref();
 
         // Child 0: top breathing room + live instrumental intro dots before first line
         let first_ts = lyr.lines.iter().find(|l| !l.text.is_empty()).map(|l| l.time_secs);
@@ -167,6 +171,15 @@ impl YmApp {
             let idle = theme::with_alpha(theme::white(), focus.opacity(i));
             let text = crate::karaoke::line_text(&line.text, progress, idle, strength);
             let inset = if centered { 20.0 } else { 14.0 };
+            let translation = if show_translations {
+                self.lyrics_translations
+                    .get(i)
+                    .map(|s| s.trim())
+                    .filter(|t| !t.is_empty() && *t != line.text.trim())
+                    .map(|s| s.to_string())
+            } else {
+                None
+            };
 
             // All rows retain the same metrics through the handoff, even for wrapped lines.
             let row = div()
@@ -196,6 +209,19 @@ impl YmApp {
                         }))
                 })
                 .child(text)
+                .when_some(translation, |d, tr_line| {
+                    let sub_col = theme::with_alpha(
+                        theme::accent_gold(),
+                        (0.55 + 0.35 * strength).clamp(0.0, 1.0),
+                    );
+                    let mut sub = div()
+                        .mt_1()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(sub_col)
+                        .when(centered, |s| s.text_center());
+                    sub = if large { sub.text_sm() } else { sub.text_xs() };
+                    d.child(sub.child(tr_line))
+                })
                 .when(strength > 0.0, |d| {
                     let bar = div()
                         .absolute()

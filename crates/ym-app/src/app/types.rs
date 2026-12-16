@@ -14,8 +14,34 @@ pub enum Page {
     Artist(String),
     Album(String),
     Playlist { owner_uid: u64, kind: u64 },
+    Modules,
+    Stats,
     Eq,
     Settings,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum TrackSortMode {
+    #[default]
+    Default,
+    Title,
+    Artist,
+    Duration,
+    Bpm,
+    Rating,
+}
+
+impl TrackSortMode {
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::Default => "По порядку",
+            Self::Title => "Название",
+            Self::Artist => "Артист",
+            Self::Duration => "Длительность",
+            Self::Bpm => "BPM",
+            Self::Rating => "Рейтинг ★",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -215,6 +241,15 @@ pub(super) enum InputModal {
         preset_id: String,
     },
     SaveQueueAsPlaylist,
+    AddTrackTag {
+        track_id: String,
+        track_title: String,
+    },
+    SetLocalAudioOverride {
+        track_id: String,
+        track_title: String,
+    },
+    AddBookmark,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -250,6 +285,14 @@ pub(super) enum ActiveField {
     RenamePlaylist,
     AuthToken,
     ModalInput,
+    PowerBar,
+    ModuleWledUrl,
+    ModuleHaUrl,
+    ModuleHaToken,
+    ModuleHaEntity,
+    ModuleJamUrl,
+    ModuleBackupPath,
+    ModuleCombineTitle,
 }
 
 /// Inertial 120 FPS smooth vertical scroll wrapper around GPUI's `ScrollHandle`.

@@ -16,10 +16,13 @@ pub use dsp::{
 };
 pub use engine::{
     AudioCommand, AudioEngine, AudioTelemetry, PlayTrackRequest, PreRenderedTransition,
+    SpeedPitchProcessor, MAX_PITCH_SEMITONES, MAX_PLAYBACK_SPEED, MIN_PITCH_SEMITONES,
+    MIN_PLAYBACK_SPEED,
 };
 pub use neural_dj::{
     ensure_neural_model_ready, find_sample_accurate_splice_lag, is_neural_model_ready,
     read_transition_file, render_neural_transition, run_neural_worker_cli, trim_process_heap,
     write_transition_file, NeuralTransitionInput, NeuralWorkerJob,
 };
+pub use sink::{SpectrumAnalyzer, SPECTRUM_BANDS};
 pub use source::TrackMediaInput;

@@ -160,7 +160,25 @@ impl YmApp {
                 Page::AiPlaylist,
                 self.page == Page::AiPlaylist,
                 cx,
-            ));
+            ))
+            .child(nav_item(
+                "nav_modules",
+                Icon::Star,
+                "Модули",
+                Page::Modules,
+                self.page == Page::Modules,
+                cx,
+            ))
+            .when(self.ui.settings.modules.listening_stats, |d| {
+                d.child(nav_item(
+                    "nav_stats",
+                    Icon::Eq,
+                    "Статистика",
+                    Page::Stats,
+                    self.page == Page::Stats,
+                    cx,
+                ))
+            });
 
         // Library island (Spotify style: pinned Liked Songs + real 48x48 covers!)
         let filter_pill = |id: &'static str, label: &'static str, f: SidebarFilter, cx: &mut Context<Self>| {

@@ -3,8 +3,144 @@ use anyhow::Result;
 use parking_lot::Mutex;
 use ringbuf::traits::Consumer;
 use ringbuf::HeapCons;
+use std::f32::consts::PI;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
+
+pub const SPECTRUM_BANDS: usize = 32;
+const SPECTRUM_WINDOW: usize = 256;
+const SPECTRUM_MIN_HZ: f32 = 45.0;
+const SPECTRUM_MAX_HZ: f32 = 15_500.0;
+const SPECTRUM_MIN_DB: f32 = -56.0;
+const SPECTRUM_MAX_DB: f32 = -4.0;
+const SPECTRUM_ATTACK: f32 = 0.55;
+const SPECTRUM_RELEASE: f32 = 0.18;
+
+/// Zero-allocation real-time 32-band logarithmic Goertzel spectrum analyzer (~45 Hz .. ~15.5 kHz).
+pub struct SpectrumAnalyzer {
+    hann: [f32; SPECTRUM_WINDOW],
+    coeff: [f32; SPECTRUM_BANDS],
+    cos_w: [f32; SPECTRUM_BANDS],
+    sin_w: [f32; SPECTRUM_BANDS],
+    buf: [f32; SPECTRUM_WINDOW],
+    fill: usize,
+    smoothed: [f32; SPECTRUM_BANDS],
+}
+
+impl SpectrumAnalyzer {
+    pub fn new(sample_rate: u32) -> Self {
+        let sr = sample_rate.max(1) as f32;
+        let hann = std::array::from_fn(|n| {
+            0.5 * (1.0 - (2.0 * PI * n as f32 / SPECTRUM_WINDOW as f32).cos())
+        });
+        let freqs = Self::band_frequencies_hz();
+        let mut coeff = [0.0f32; SPECTRUM_BANDS];
+        let mut cos_w = [0.0f32; SPECTRUM_BANDS];
+        let mut sin_w = [0.0f32; SPECTRUM_BANDS];
+        for b in 0..SPECTRUM_BANDS {
+            let omega = 2.0 * PI * freqs[b] / sr;
+            let c = omega.cos();
+            let s = omega.sin();
+            cos_w[b] = c;
+            sin_w[b] = s;
+            coeff[b] = 2.0 * c;
+        }
+        Self {
+            hann,
+            coeff,
+            cos_w,
+            sin_w,
+            buf: [0.0; SPECTRUM_WINDOW],
+            fill: 0,
+            smoothed: [0.0; SPECTRUM_BANDS],
+        }
+    }
+
+    /// Logarithmic center frequencies (Hz) for the 32 bands from ~45 Hz to ~15,500 Hz.
+    pub fn band_frequencies_hz() -> [f32; SPECTRUM_BANDS] {
+        let ratio = SPECTRUM_MAX_HZ / SPECTRUM_MIN_HZ;
+        let denom = (SPECTRUM_BANDS - 1) as f32;
+        std::array::from_fn(|b| SPECTRUM_MIN_HZ * ratio.powf(b as f32 / denom))
+    }
+
+    /// Accumulate interleaved stereo f32 samples and update `out` atomics every 256 mono samples.
+    /// Performs zero heap allocations.
+    pub fn process_interleaved(
+        &mut self,
+        interleaved: &[f32],
+        out: &[AtomicU32; SPECTRUM_BANDS],
+    ) {
+        for frame in interleaved.chunks_exact(2) {
+            self.buf[self.fill] = 0.5 * (frame[0] + frame[1]);
+            self.fill += 1;
+            if self.fill == SPECTRUM_WINDOW {
+                self.compute_and_store(out);
+                self.fill = 0;
+            }
+        }
+    }
+
+    /// Smoothly decay all 32 bands toward 0.0 (used when paused or silent).
+    pub fn decay_silence(&mut self, out: &[AtomicU32; SPECTRUM_BANDS]) {
+        self.fill = 0;
+        let retain = 1.0 - SPECTRUM_RELEASE;
+        for b in 0..SPECTRUM_BANDS {
+            let mut next = self.smoothed[b] * retain;
+            if next < 1e-4 {
+                next = 0.0;
+            }
+            self.smoothed[b] = next;
+            out[b].store(next.to_bits(), Ordering::Relaxed);
+        }
+    }
+
+    pub fn bands(&self) -> [f32; SPECTRUM_BANDS] {
+        self.smoothed
+    }
+
+    fn compute_and_store(&mut self, out: &[AtomicU32; SPECTRUM_BANDS]) {
+        let mut windowed = [0.0f32; SPECTRUM_WINDOW];
+        for i in 0..SPECTRUM_WINDOW {
+            windowed[i] = self.buf[i] * self.hann[i];
+        }
+
+        // Coherent gain of periodic Hann window for a full-scale sine is N / 4.
+        let inv_norm = 4.0 / SPECTRUM_WINDOW as f32;
+        let db_span = SPECTRUM_MAX_DB - SPECTRUM_MIN_DB;
+
+        for b in 0..SPECTRUM_BANDS {
+            let c = self.coeff[b];
+            let mut s1 = 0.0f32;
+            let mut s2 = 0.0f32;
+            for &x in &windowed {
+                let s0 = x + c * s1 - s2;
+                s2 = s1;
+                s1 = s0;
+            }
+            let re = s1 - s2 * self.cos_w[b];
+            let im = s2 * self.sin_w[b];
+            let mag = (re * re + im * im).sqrt() * inv_norm;
+            let db = if mag > 1e-7 {
+                20.0 * mag.log10()
+            } else {
+                SPECTRUM_MIN_DB
+            };
+            let target = ((db - SPECTRUM_MIN_DB) / db_span).clamp(0.0, 1.0);
+            let prev = self.smoothed[b];
+            let alpha = if target > prev {
+                SPECTRUM_ATTACK
+            } else {
+                SPECTRUM_RELEASE
+            };
+            let mut next = prev + alpha * (target - prev);
+            if next < 1e-4 {
+                next = 0.0;
+            }
+            self.smoothed[b] = next;
+            out[b].store(next.to_bits(), Ordering::Relaxed);
+        }
+    }
+}
 
 pub struct OutputShared {
     pub dsp: Mutex<DspProcessor>,
@@ -12,7 +148,10 @@ pub struct OutputShared {
     pub flush_requested: AtomicBool,
     pub played_frames: AtomicU64,
     pub(crate) level_bits: AtomicU32,
+    pub(crate) speed_bits: AtomicU32,
     pub eq_dirty: Mutex<Option<EqSettings>>,
+    pub spectrum: [AtomicU32; SPECTRUM_BANDS],
+    spectrum_analyzer: Mutex<SpectrumAnalyzer>,
 }
 
 impl OutputShared {
@@ -23,7 +162,29 @@ impl OutputShared {
             flush_requested: AtomicBool::new(false),
             played_frames: AtomicU64::new(0),
             level_bits: AtomicU32::new(0),
+            speed_bits: AtomicU32::new(1.0f32.to_bits()),
             eq_dirty: Mutex::new(None),
+            spectrum: std::array::from_fn(|_| AtomicU32::new(0)),
+            spectrum_analyzer: Mutex::new(SpectrumAnalyzer::new(OUTPUT_SAMPLE_RATE)),
+        }
+    }
+
+    /// Lock-free snapshot of the 32 logarithmic real-time spectrum bands (`0.0..=1.0`).
+    pub fn spectrum(&self) -> [f32; SPECTRUM_BANDS] {
+        std::array::from_fn(|i| f32::from_bits(self.spectrum[i].load(Ordering::Relaxed)))
+    }
+
+    /// Non-blocking update from interleaved 48 kHz stereo PCM (never blocks RT callback).
+    pub fn update_spectrum(&self, interleaved: &[f32]) {
+        if let Some(mut analyzer) = self.spectrum_analyzer.try_lock() {
+            analyzer.process_interleaved(interleaved, &self.spectrum);
+        }
+    }
+
+    /// Non-blocking smooth decay toward 0.0 when paused/silent (never blocks RT callback).
+    pub fn decay_spectrum(&self) {
+        if let Some(mut analyzer) = self.spectrum_analyzer.try_lock() {
+            analyzer.decay_silence(&self.spectrum);
         }
     }
 }
@@ -34,11 +195,15 @@ pub fn render_audio_block(
     shared: &OutputShared,
     out: &mut [f32],
 ) {
-    if shared.flush_requested.swap(false, Ordering::AcqRel) {
+    let flushed = shared.flush_requested.swap(false, Ordering::AcqRel);
+    if flushed {
         let _ = cons.skip(usize::MAX);
     }
     let is_playing = shared.playing.load(Ordering::Acquire);
     let mut dsp = shared.dsp.lock();
+    if flushed {
+        dsp.reset_source_frame_accum();
+    }
     if let Some(eq) = shared.eq_dirty.lock().take() {
         dsp.apply_eq(&eq);
     }
@@ -47,6 +212,7 @@ pub fn render_audio_block(
     if !is_playing && dsp.is_effectively_silent() {
         out.fill(0.0);
         shared.level_bits.store(0, Ordering::Relaxed);
+        shared.decay_spectrum();
         return;
     }
 
@@ -55,12 +221,19 @@ pub fn render_audio_block(
         out[popped..].fill(0.0);
     }
     if popped > 0 {
-        // Count stereo frames actually consumed from decoded track
+        // Count source track stereo frames represented by the consumed output frames
+        let speed = f32::from_bits(shared.speed_bits.load(Ordering::Relaxed)) as f64;
+        let source_frames = dsp.advance_source_frames((popped / 2) as f64, speed);
         shared
             .played_frames
-            .fetch_add((popped / 2) as u64, Ordering::Relaxed);
+            .fetch_add(source_frames, Ordering::Relaxed);
     }
     shared.level_bits.store(signal_level(out).to_bits(), Ordering::Relaxed);
+    if is_playing {
+        shared.update_spectrum(out);
+    } else {
+        shared.decay_spectrum();
+    }
     dsp.process_interleaved(out);
 }
 
@@ -419,7 +592,9 @@ fn start_cpal_sink(
 
 #[cfg(test)]
 mod tests {
-    use super::signal_level;
+    use super::{signal_level, OutputShared, SpectrumAnalyzer, SPECTRUM_BANDS};
+    use crate::dsp::OUTPUT_SAMPLE_RATE;
+    use std::f32::consts::PI;
 
     #[test]
     fn stereo_level_tracks_power_and_silence() {
@@ -427,5 +602,71 @@ mod tests {
         assert_eq!(signal_level(&[0.0; 512]), 0.0);
         assert_eq!(signal_level(&[0.25, -0.25].repeat(256)), 0.25);
         assert!((signal_level(&[0.0, 1.0].repeat(256)) - 0.5_f32.sqrt()).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_spectrum_detects_tone_and_decays_on_silence() {
+        let shared = OutputShared::new();
+        assert_eq!(shared.spectrum(), [0.0; SPECTRUM_BANDS]);
+
+        // Generate 4096 frames (~85 ms, 16 windows) of a 440 Hz stereo sine wave at -6 dBFS
+        let frames = 4096usize;
+        let mut tone = Vec::with_capacity(frames * 2);
+        for n in 0..frames {
+            let s = 0.5 * (2.0 * PI * 440.0 * n as f32 / OUTPUT_SAMPLE_RATE as f32).sin();
+            tone.push(s);
+            tone.push(s);
+        }
+        shared.update_spectrum(&tone);
+
+        let spec = shared.spectrum();
+        for &v in &spec {
+            assert!(v.is_finite() && (0.0..=1.0).contains(&v));
+        }
+
+        // Find the band closest to 440 Hz (mid-low band ~432 Hz, index 12)
+        let freqs = SpectrumAnalyzer::band_frequencies_hz();
+        let target_band = freqs
+            .iter()
+            .enumerate()
+            .min_by(|(_, a), (_, b)| (*a - 440.0).abs().total_cmp(&(*b - 440.0).abs()))
+            .map(|(i, _)| i)
+            .unwrap();
+        let peak_val = spec[target_band];
+        let far_high_val = spec[SPECTRUM_BANDS - 1];
+
+        assert!(
+            peak_val > 0.3,
+            "expected mid-low band {target_band} ({:.1} Hz) > 0.3, got {peak_val}",
+            freqs[target_band]
+        );
+        assert!(
+            far_high_val < 0.05,
+            "expected far-high band ({:.1} Hz) near 0, got {far_high_val}",
+            freqs[SPECTRUM_BANDS - 1]
+        );
+
+        // Feed silence blocks and verify smooth monotonic decay toward 0.0
+        let silence_block = vec![0.0f32; 256 * 2];
+        let mut prev = peak_val;
+        for _ in 0..8 {
+            shared.update_spectrum(&silence_block);
+            let cur = shared.spectrum()[target_band];
+            assert!(
+                cur < prev && cur >= 0.0,
+                "expected smooth decay on silence: prev={prev}, cur={cur}"
+            );
+            prev = cur;
+        }
+        // Further pause/silence decay eventually reaches exact 0.0
+        for _ in 0..64 {
+            shared.decay_spectrum();
+        }
+        let final_spec = shared.spectrum();
+        assert!(
+            final_spec.iter().all(|&v| v == 0.0),
+            "expected full decay to 0.0, got max={}",
+            final_spec.iter().copied().fold(0.0f32, f32::max)
+        );
     }
 }

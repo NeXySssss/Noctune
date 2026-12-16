@@ -3,8 +3,9 @@ use anyhow::Result;
 use chrono::Utc;
 use parking_lot::Mutex;
 use rusqlite::{params, Connection};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use ym_api::{Playlist, Track};
 
@@ -16,6 +17,18 @@ pub struct OfflineEntry {
     pub size_bytes: u64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PlayEventRecord {
+    pub track_id: String,
+    pub title: String,
+    pub artist: String,
+    pub duration_secs: f64,
+    pub played_secs: f64,
+    pub skipped: bool,
+    pub bpm: Option<f32>,
+    pub played_at: i64,
+}
+
 pub struct CacheStore {
     conn: Mutex<Connection>,
     covers_dir: PathBuf,
@@ -24,16 +37,7 @@ pub struct CacheStore {
 }
 
 impl CacheStore {
-    pub fn open() -> Result<Self> {
-        let ddir = data_dir();
-        let cdir = cache_dir().join("covers");
-        let odir = ddir.join("offline");
-        std::fs::create_dir_all(&ddir)?;
-        std::fs::create_dir_all(&cdir)?;
-        std::fs::create_dir_all(&odir)?;
-
-        let db_path = ddir.join("library.db");
-        let conn = Connection::open(db_path)?;
+    fn init_schema(conn: &Connection) -> Result<()> {
         conn.execute_batch(
             "PRAGMA journal_mode=WAL;
              PRAGMA synchronous=NORMAL;
@@ -68,8 +72,44 @@ impl CacheStore {
                  codec TEXT NOT NULL,
                  size_bytes INTEGER NOT NULL,
                  downloaded_at INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS play_events (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 track_id TEXT NOT NULL,
+                 title TEXT NOT NULL,
+                 artist TEXT NOT NULL,
+                 duration_secs REAL NOT NULL,
+                 played_secs REAL NOT NULL,
+                 skipped INTEGER NOT NULL,
+                 bpm REAL,
+                 played_at INTEGER NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_play_events_played_at
+                 ON play_events (played_at DESC);
+             CREATE TABLE IF NOT EXISTS track_tags (
+                 track_id TEXT NOT NULL,
+                 tag TEXT NOT NULL,
+                 PRIMARY KEY (track_id, tag)
+             );
+             CREATE TABLE IF NOT EXISTS track_ratings (
+                 track_id TEXT PRIMARY KEY,
+                 rating INTEGER NOT NULL
              );",
         )?;
+        Ok(())
+    }
+
+    pub fn open() -> Result<Self> {
+        let ddir = data_dir();
+        let cdir = cache_dir().join("covers");
+        let odir = ddir.join("offline");
+        std::fs::create_dir_all(&ddir)?;
+        std::fs::create_dir_all(&cdir)?;
+        std::fs::create_dir_all(&odir)?;
+
+        let db_path = ddir.join("library.db");
+        let conn = Connection::open(db_path)?;
+        Self::init_schema(&conn)?;
 
         let http = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(12))
@@ -79,6 +119,22 @@ impl CacheStore {
             conn: Mutex::new(conn),
             covers_dir: cdir,
             offline_dir: odir,
+            http,
+        })
+    }
+
+    pub fn open_in_memory() -> Result<Self> {
+        let conn = Connection::open_in_memory()?;
+        Self::init_schema(&conn)?;
+
+        let http = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(12))
+            .build()?;
+
+        Ok(Self {
+            conn: Mutex::new(conn),
+            covers_dir: PathBuf::new(),
+            offline_dir: PathBuf::new(),
             http,
         })
     }
@@ -359,6 +415,163 @@ impl CacheStore {
         }
         Ok(())
     }
+
+    pub fn record_play_event(&self, ev: &PlayEventRecord) -> Result<()> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT INTO play_events (track_id, title, artist, duration_secs, played_secs, skipped, bpm, played_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                ev.track_id,
+                ev.title,
+                ev.artist,
+                ev.duration_secs,
+                ev.played_secs,
+                if ev.skipped { 1i64 } else { 0i64 },
+                ev.bpm.map(|v| v as f64),
+                ev.played_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_play_events(&self, since_ts: i64, limit: usize) -> Vec<PlayEventRecord> {
+        let conn = self.conn.lock();
+        let mut out = Vec::new();
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT track_id, title, artist, duration_secs, played_secs, skipped, bpm, played_at
+             FROM play_events
+             WHERE played_at >= ?1
+             ORDER BY played_at DESC, id DESC
+             LIMIT ?2",
+        ) {
+            if let Ok(rows) = stmt.query_map(params![since_ts, limit as i64], |r| {
+                Ok(PlayEventRecord {
+                    track_id: r.get(0)?,
+                    title: r.get(1)?,
+                    artist: r.get(2)?,
+                    duration_secs: r.get(3)?,
+                    played_secs: r.get(4)?,
+                    skipped: r.get::<_, i64>(5)? != 0,
+                    bpm: r.get::<_, Option<f64>>(6)?.map(|v| v as f32),
+                    played_at: r.get(7)?,
+                })
+            }) {
+                for ev in rows.flatten() {
+                    out.push(ev);
+                }
+            }
+        }
+        out
+    }
+
+    pub fn add_track_tag(&self, track_id: &str, tag: &str) -> Result<()> {
+        let trimmed = tag.trim();
+        if trimmed.is_empty() {
+            return Ok(());
+        }
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT OR IGNORE INTO track_tags (track_id, tag) VALUES (?1, ?2)",
+            params![track_id, trimmed],
+        )?;
+        Ok(())
+    }
+
+    pub fn remove_track_tag(&self, track_id: &str, tag: &str) -> Result<()> {
+        let trimmed = tag.trim();
+        let conn = self.conn.lock();
+        conn.execute(
+            "DELETE FROM track_tags WHERE track_id = ?1 AND tag = ?2",
+            params![track_id, trimmed],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_all_tags(&self) -> HashMap<String, Vec<String>> {
+        let conn = self.conn.lock();
+        let mut out: HashMap<String, Vec<String>> = HashMap::new();
+        if let Ok(mut stmt) =
+            conn.prepare("SELECT track_id, tag FROM track_tags ORDER BY track_id ASC, tag ASC")
+        {
+            if let Ok(rows) = stmt.query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            }) {
+                for (tid, tag) in rows.flatten() {
+                    out.entry(tid).or_default().push(tag);
+                }
+            }
+        }
+        out
+    }
+
+    pub fn set_track_rating(&self, track_id: &str, rating: u8) -> Result<()> {
+        let conn = self.conn.lock();
+        if rating == 0 {
+            conn.execute("DELETE FROM track_ratings WHERE track_id = ?1", [track_id])?;
+        } else {
+            let clamped = rating.min(5) as i64;
+            conn.execute(
+                "INSERT OR REPLACE INTO track_ratings (track_id, rating) VALUES (?1, ?2)",
+                params![track_id, clamped],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn load_all_ratings(&self) -> HashMap<String, u8> {
+        let conn = self.conn.lock();
+        let mut out: HashMap<String, u8> = HashMap::new();
+        if let Ok(mut stmt) = conn.prepare("SELECT track_id, rating FROM track_ratings") {
+            if let Ok(rows) = stmt.query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+            }) {
+                for (tid, rating) in rows.flatten() {
+                    if (1..=5).contains(&rating) {
+                        out.insert(tid, rating as u8);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    pub fn import_tags_and_ratings(
+        &self,
+        tags: &HashMap<String, Vec<String>>,
+        ratings: &HashMap<String, u8>,
+    ) -> Result<()> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        {
+            let mut tag_stmt = tx.prepare(
+                "INSERT OR IGNORE INTO track_tags (track_id, tag) VALUES (?1, ?2)",
+            )?;
+            for (tid, list) in tags {
+                for tag in list {
+                    let trimmed = tag.trim();
+                    if !trimmed.is_empty() {
+                        tag_stmt.execute(params![tid, trimmed])?;
+                    }
+                }
+            }
+        }
+        {
+            let mut del_stmt = tx.prepare("DELETE FROM track_ratings WHERE track_id = ?1")?;
+            let mut up_stmt = tx.prepare(
+                "INSERT OR REPLACE INTO track_ratings (track_id, rating) VALUES (?1, ?2)",
+            )?;
+            for (tid, &rating) in ratings {
+                if rating == 0 {
+                    del_stmt.execute([tid])?;
+                } else {
+                    up_stmt.execute(params![tid, rating.min(5) as i64])?;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
 }
 
 fn is_valid_image_bytes(b: &[u8]) -> bool {
@@ -381,4 +594,115 @@ fn dir_size(path: &PathBuf) -> u64 {
         }
     }
     sum
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CacheStore, PlayEventRecord};
+    use std::collections::HashMap;
+
+    #[test]
+    fn play_events_record_filter_and_limit() {
+        let store = CacheStore::open_in_memory().unwrap();
+        let ev1 = PlayEventRecord {
+            track_id: "t1".into(),
+            title: "Song One".into(),
+            artist: "Artist A".into(),
+            duration_secs: 200.0,
+            played_secs: 195.0,
+            skipped: false,
+            bpm: Some(124.5),
+            played_at: 1000,
+        };
+        let ev2 = PlayEventRecord {
+            track_id: "t2".into(),
+            title: "Song Two".into(),
+            artist: "Artist B".into(),
+            duration_secs: 180.0,
+            played_secs: 12.0,
+            skipped: true,
+            bpm: None,
+            played_at: 2000,
+        };
+        let ev3 = PlayEventRecord {
+            track_id: "t3".into(),
+            title: "Song Three".into(),
+            artist: "Artist A".into(),
+            duration_secs: 240.0,
+            played_secs: 240.0,
+            skipped: false,
+            bpm: Some(98.0),
+            played_at: 3000,
+        };
+        store.record_play_event(&ev1).unwrap();
+        store.record_play_event(&ev2).unwrap();
+        store.record_play_event(&ev3).unwrap();
+
+        let all = store.load_play_events(0, 10);
+        assert_eq!(all.len(), 3);
+        assert_eq!(all[0], ev3);
+        assert_eq!(all[1], ev2);
+        assert_eq!(all[2], ev1);
+
+        let since = store.load_play_events(2000, 10);
+        assert_eq!(since.len(), 2);
+        assert_eq!(since[0].track_id, "t3");
+        assert_eq!(since[1].track_id, "t2");
+
+        let limited = store.load_play_events(0, 1);
+        assert_eq!(limited.len(), 1);
+        assert_eq!(limited[0].track_id, "t3");
+    }
+
+    #[test]
+    fn track_tags_crud_and_dedupe() {
+        let store = CacheStore::open_in_memory().unwrap();
+        store.add_track_tag("t1", "gym").unwrap();
+        store.add_track_tag("t1", "ambient").unwrap();
+        store.add_track_tag("t1", "gym").unwrap(); // duplicate ignored
+        store.add_track_tag("t1", "   ").unwrap(); // blank ignored
+        store.add_track_tag("t2", "focus").unwrap();
+
+        let tags = store.load_all_tags();
+        assert_eq!(tags.get("t1").unwrap(), &vec!["ambient".to_string(), "gym".to_string()]);
+        assert_eq!(tags.get("t2").unwrap(), &vec!["focus".to_string()]);
+
+        store.remove_track_tag("t1", "gym").unwrap();
+        let after = store.load_all_tags();
+        assert_eq!(after.get("t1").unwrap(), &vec!["ambient".to_string()]);
+    }
+
+    #[test]
+    fn track_ratings_upsert_delete_and_import() {
+        let store = CacheStore::open_in_memory().unwrap();
+        store.set_track_rating("t1", 4).unwrap();
+        store.set_track_rating("t2", 5).unwrap();
+        assert_eq!(store.load_all_ratings().get("t1"), Some(&4));
+        assert_eq!(store.load_all_ratings().get("t2"), Some(&5));
+
+        // Upsert updates existing rating
+        store.set_track_rating("t1", 2).unwrap();
+        assert_eq!(store.load_all_ratings().get("t1"), Some(&2));
+
+        // Rating 0 deletes row
+        store.set_track_rating("t1", 0).unwrap();
+        assert!(!store.load_all_ratings().contains_key("t1"));
+
+        // Import batch of tags and ratings
+        let mut tags = HashMap::new();
+        tags.insert("t3".to_string(), vec!["rock".to_string(), "classic".to_string()]);
+        let mut ratings = HashMap::new();
+        ratings.insert("t3".to_string(), 5);
+        ratings.insert("t2".to_string(), 0); // clears t2 rating
+        store.import_tags_and_ratings(&tags, &ratings).unwrap();
+
+        let all_tags = store.load_all_tags();
+        assert_eq!(
+            all_tags.get("t3").unwrap(),
+            &vec!["classic".to_string(), "rock".to_string()]
+        );
+        let all_ratings = store.load_all_ratings();
+        assert_eq!(all_ratings.get("t3"), Some(&5));
+        assert!(!all_ratings.contains_key("t2"));
+    }
 }

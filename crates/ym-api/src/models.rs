@@ -110,7 +110,7 @@ pub struct PlusInfo {
     pub has_plus: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct Cover {
     #[serde(default)]
@@ -138,7 +138,7 @@ pub fn format_cover_url(uri: &str, size: u32) -> String {
     format!("https://{sized}")
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct R128Info {
     #[serde(default)]
@@ -147,7 +147,7 @@ pub struct R128Info {
     pub tp: f32,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct LyricsInfo {
     #[serde(default)]
@@ -156,7 +156,7 @@ pub struct LyricsInfo {
     pub has_available_text_lyrics: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct Artist {
     #[serde(default, deserialize_with = "de_string_or_int")]
@@ -181,7 +181,7 @@ impl Artist {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct Album {
     #[serde(default, deserialize_with = "de_string_or_int")]
@@ -221,7 +221,7 @@ impl Album {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct Track {
     #[serde(default, deserialize_with = "de_string_or_int")]
@@ -252,9 +252,11 @@ pub struct Track {
     pub content_warning: Option<String>,
     #[serde(default)]
     pub derived_colors: Option<DerivedColors>,
+    #[serde(default)]
+    pub substituted: Option<Box<Track>>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct DerivedColors {
     #[serde(default)]
@@ -338,6 +340,28 @@ impl Track {
         } else {
             self.id.clone()
         }
+    }
+
+    pub fn is_explicit(&self) -> bool {
+        self.content_warning
+            .as_deref()
+            .map(|s| s.eq_ignore_ascii_case("explicit"))
+            .unwrap_or(false)
+    }
+
+    pub fn is_clean_version(&self) -> bool {
+        self.content_warning
+            .as_deref()
+            .map(|s| s.eq_ignore_ascii_case("clean"))
+            .unwrap_or(false)
+            || self
+                .version
+                .as_deref()
+                .map(|v| {
+                    let l = v.to_lowercase();
+                    l.contains("clean") || l.contains("censored") || l.contains("radio edit")
+                })
+                .unwrap_or(false)
     }
 }
 
@@ -944,4 +968,56 @@ pub struct LikedPlaylistEntry {
     pub playlist: Playlist,
     #[serde(default)]
     pub timestamp: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TrackCreditItem {
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub value: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TrackCreditsResponse {
+    pub credits: Vec<TrackCreditItem>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Track;
+
+    #[test]
+    fn track_explicit_clean_and_substituted_helpers() {
+        let json = r#"{
+            "id": "100",
+            "title": "Demo",
+            "contentWarning": "clean",
+            "substituted": {
+                "id": "200",
+                "title": "Demo",
+                "contentWarning": "explicit"
+            }
+        }"#;
+        let t: Track = serde_json::from_str(json).unwrap();
+        assert!(t.is_clean_version());
+        assert!(!t.is_explicit());
+        let orig = t.substituted.as_deref().unwrap();
+        assert_eq!(orig.id, "200");
+        assert!(orig.is_explicit());
+        assert!(!orig.is_clean_version());
+
+        let radio = Track {
+            version: Some("Radio Edit".into()),
+            ..Default::default()
+        };
+        assert!(radio.is_clean_version());
+        let censored = Track {
+            version: Some("Censored Version".into()),
+            ..Default::default()
+        };
+        assert!(censored.is_clean_version());
+    }
 }

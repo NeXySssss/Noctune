@@ -682,6 +682,63 @@ impl YmClient {
         Ok(resp.similar_tracks)
     }
 
+    /// Fetch track credits (performers, authors, producers, etc.) via `GET tracks/{id}/credits`.
+    pub async fn get_track_credits(&self, track_id: &str) -> Result<Vec<TrackCreditItem>> {
+        let path = format!("tracks/{track_id}/credits");
+        let resp: TrackCreditsResponse = self.send_json(self.request(Method::GET, &path)).await?;
+        Ok(resp.credits)
+    }
+
+    /// Translate lyric lines via Google Translate `gtx` endpoint in batches of up to 20 lines
+    /// (keeping each chunk <= 1400 chars). Preserves empty lines and always aligns to `lines.len()`.
+    pub async fn translate_lyrics_lines(
+        &self,
+        lines: &[String],
+        target_lang: &str,
+    ) -> Result<Vec<String>> {
+        if lines.is_empty() {
+            return Ok(Vec::new());
+        }
+        let tl = target_lang.trim();
+        let tl = if tl.is_empty() { "ru" } else { tl };
+        let mut translated = vec![String::new(); lines.len()];
+        let batches = batch_non_empty_lines(lines);
+        for batch in batches {
+            let joined = batch
+                .iter()
+                .map(|(_, text)| *text)
+                .collect::<Vec<_>>()
+                .join("\n");
+            let resp = self
+                .http
+                .get("https://translate.googleapis.com/translate_a/single")
+                .query(&[
+                    ("client", "gtx"),
+                    ("sl", "auto"),
+                    ("tl", tl),
+                    ("dt", "t"),
+                    ("q", joined.as_str()),
+                ])
+                .send()
+                .await
+                .context("translate request failed")?;
+            let status = resp.status();
+            let text = resp.text().await.context("translate response read failed")?;
+            if !status.is_success() {
+                let snippet: String = text.chars().take(200).collect();
+                anyhow::bail!("Translate HTTP {}: {}", status.as_u16(), snippet);
+            }
+            let val: serde_json::Value =
+                serde_json::from_str(&text).context("Invalid JSON from translate endpoint")?;
+            let block = parse_gtx_response(&val);
+            let aligned = align_translated_batch(&block, batch.len());
+            for ((orig_idx, _), line) in batch.into_iter().zip(aligned) {
+                translated[orig_idx] = line;
+            }
+        }
+        Ok(translated)
+    }
+
     /// Report playback progress / completion to Yandex Music so recommendations & history stay in sync.
     pub async fn send_play_audio(
         &self,
@@ -740,4 +797,158 @@ pub fn parse_lrc(lrc: &str) -> Vec<LyricLine> {
             .unwrap_or(std::cmp::Ordering::Equal)
     });
     lines
+}
+
+fn batch_non_empty_lines(lines: &[String]) -> Vec<Vec<(usize, &str)>> {
+    const MAX_LINES: usize = 20;
+    const MAX_CHARS: usize = 1400;
+
+    let mut batches: Vec<Vec<(usize, &str)>> = Vec::new();
+    let mut current: Vec<(usize, &str)> = Vec::new();
+    let mut current_chars: usize = 0;
+
+    for (idx, line) in lines.iter().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let line_chars = trimmed.chars().count();
+        let added_chars = if current.is_empty() {
+            line_chars
+        } else {
+            1 + line_chars
+        };
+        if !current.is_empty()
+            && (current.len() >= MAX_LINES || current_chars + added_chars > MAX_CHARS)
+        {
+            batches.push(std::mem::take(&mut current));
+            current_chars = 0;
+        }
+        if !current.is_empty() {
+            current_chars += 1;
+        }
+        current_chars += line_chars;
+        current.push((idx, trimmed));
+    }
+    if !current.is_empty() {
+        batches.push(current);
+    }
+    batches
+}
+
+fn parse_gtx_response(val: &serde_json::Value) -> String {
+    let mut out = String::new();
+    if let Some(segments) = val.get(0).and_then(|v| v.as_array()) {
+        for seg in segments {
+            if let Some(piece) = seg
+                .as_array()
+                .and_then(|a| a.first())
+                .and_then(|v| v.as_str())
+            {
+                out.push_str(piece);
+            }
+        }
+    }
+    out
+}
+
+fn align_translated_batch(translated_block: &str, expected_len: usize) -> Vec<String> {
+    if expected_len == 0 {
+        return Vec::new();
+    }
+    let mut parts: Vec<String> = translated_block
+        .split('\n')
+        .map(|s| s.trim_end_matches('\r').to_string())
+        .collect();
+    if parts.len() == expected_len + 1 && parts.last().is_some_and(|s| s.is_empty()) {
+        parts.pop();
+    }
+    if parts.len() > expected_len {
+        let tail = parts.split_off(expected_len - 1);
+        let merged = tail
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        parts.push(merged);
+    }
+    while parts.len() < expected_len {
+        parts.push(String::new());
+    }
+    parts
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn track_credits_response_unwraps_live_envelope() {
+        let raw = r#"{"result": {"credits": [{"title": "Исполнитель", "value": "Кино"}, {"title": "Автор слов", "value": "Виктор Цой"}]}}"#;
+        // Must not prematurely match outer object with empty credits
+        assert!(serde_json::from_str::<TrackCreditsResponse>(raw).is_err());
+        let val: serde_json::Value = serde_json::from_str(raw).unwrap();
+        let parsed: TrackCreditsResponse =
+            serde_json::from_value(val.get("result").unwrap().clone()).unwrap();
+        assert_eq!(parsed.credits.len(), 2);
+        assert_eq!(parsed.credits[0].title, "Исполнитель");
+        assert_eq!(parsed.credits[0].value, "Кино");
+
+        let unwrapped = r#"{"credits": [{"title": "Лейбл", "value": "Maschina"}]}"#;
+        let direct: TrackCreditsResponse = serde_json::from_str(unwrapped).unwrap();
+        assert_eq!(direct.credits.len(), 1);
+        assert_eq!(direct.credits[0].value, "Maschina");
+    }
+
+    #[test]
+    fn gtx_batching_parsing_and_alignment() {
+        let lines: Vec<String> = vec![
+            "Hello".into(),
+            "".into(),
+            "World".into(),
+            "   ".into(),
+            "Bye".into(),
+        ];
+        let batches = batch_non_empty_lines(&lines);
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0], vec![(0, "Hello"), (2, "World"), (4, "Bye")]);
+
+        let resp = serde_json::json!([
+            [
+                ["Привет\n", "Hello\n", null, null, 10],
+                ["Мир\n", "World\n", null, null, 10],
+                ["Пока", "Bye", null, null, 10],
+                [null, null, "Privet"]
+            ],
+            null,
+            "en"
+        ]);
+        let block = parse_gtx_response(&resp);
+        let aligned = align_translated_batch(&block, 3);
+        assert_eq!(aligned, vec!["Привет", "Мир", "Пока"]);
+
+        // Under-split pads cleanly
+        assert_eq!(align_translated_batch("OnlyOne", 3), vec!["OnlyOne", "", ""]);
+        // Over-split merges cleanly without losing text
+        assert_eq!(align_translated_batch("A\nB\nC", 2), vec!["A", "B C"]);
+        // Trailing newline stripped
+        assert_eq!(align_translated_batch("A\nB\n", 2), vec!["A", "B"]);
+
+        // Batch respects 20-line and 1400-char caps
+        let many: Vec<String> = (0..45).map(|i| format!("Line number {i}")).collect();
+        let b_many = batch_non_empty_lines(&many);
+        assert_eq!(b_many.len(), 3);
+        assert_eq!(b_many[0].len(), 20);
+        assert_eq!(b_many[1].len(), 20);
+        assert_eq!(b_many[2].len(), 5);
+
+        let long_lines: Vec<String> = (0..5).map(|_| "x".repeat(500)).collect();
+        let b_long = batch_non_empty_lines(&long_lines);
+        assert!(b_long.len() >= 3);
+        for b in b_long {
+            let joined_len: usize = b.iter().map(|(_, s)| s.chars().count()).sum::<usize>()
+                + b.len().saturating_sub(1);
+            assert!(joined_len <= 1400);
+        }
+    }
 }
