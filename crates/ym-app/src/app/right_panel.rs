@@ -1216,18 +1216,27 @@ impl YmApp {
                 .into_any_element()
         };
 
+        let snow = self.ui.settings.snow_effect;
         div()
+            .relative()
             .w(px(width))
             .flex_shrink_0()
             .h_full()
-            .rounded(px(10.))
-            .bg(theme::bg_island())
             .opacity(slide)
-            .flex()
-            .flex_col()
-            .overflow_hidden()
-            .child(header)
-            .child(body)
+            .child(
+                div()
+                    .size_full()
+                    .rounded(px(10.))
+                    .bg(theme::bg_island())
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .child(header)
+                    .child(body),
+            )
+            .when(snow && slide > 0.15, |d| {
+                d.child(crate::snow::render_snow_cap(71, 8.5, 10.0))
+            })
     }
 
 }

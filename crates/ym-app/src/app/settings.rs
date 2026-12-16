@@ -193,6 +193,43 @@ impl YmApp {
                     )
                     .child(
                         div()
+                            .id("set_snow_effect")
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_4()
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let enabled = !this.ui.settings.snow_effect;
+                                this.ui.settings.snow_effect = enabled;
+                                this.core
+                                    .mutate_settings(|settings| settings.snow_effect = enabled);
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child("Снегопад и сугробы"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme::text_muted())
+                                            .child("Мягкий падающий снег по всему интерфейсу и волнистые снежные шапки на панелях и плеере."),
+                                    ),
+                            )
+                            .child(macos_toggle(s.snow_effect)),
+                    )
+                    .child(
+                        div()
                             .flex()
                             .items_center()
                             .justify_between()

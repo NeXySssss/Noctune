@@ -113,6 +113,7 @@ pub struct YmApp {
     // Native Monitor-Refresh-Rate VSync Animation & Karaoke Engine (ZERO FPS cap!)
     last_frame_at: Instant,
     anim_clock: f32,
+    snow_clock: f32,
     frame_pending: bool,
     cache_usage: Option<(u64, u64)>,
     cache_scan: Option<gpui::Task<()>>,
@@ -254,6 +255,7 @@ impl YmApp {
             dragging_resize: None,
             last_frame_at: Instant::now(),
             anim_clock: 0.0,
+            snow_clock: 0.0,
             frame_pending: false,
             cache_usage: None,
             cache_scan: None,
@@ -329,12 +331,14 @@ impl YmApp {
             let mut last_vol_pct = 0u32;
             let mut last_queue_len = 0usize;
             let mut passive_tick_count: u32 = 0;
+            let mut snow_active_cached = app.ui.settings.snow_effect;
             #[cfg(all(target_os = "linux", target_env = "gnu"))]
             let mut trim_accum = 0.0f32;
 
             loop {
+                let tick_ms = if snow_active_cached { 33 } else { 80 };
                 cx.background_executor()
-                    .timer(Duration::from_millis(80))
+                    .timer(Duration::from_millis(tick_ms))
                     .await;
 
                 let now = Instant::now();
@@ -476,12 +480,17 @@ impl YmApp {
                         this.fs_lyrics_scroll.reset();
                     }
 
-                    // Passive playback cadence when high-FPS VSync is not needed:
-                    // ~12.5 FPS (80ms) if holiday lights are visible, ~4 FPS (240ms) for seekbar/clock only.
-                    // Slashes passive playback CPU by 10x-30x on 120Hz+ monitors while keeping scrolling & karaoke at native VSync!
-                    if this.ui.is_playing && !this.frame_pending {
+                    // Passive playback & snowfall cadence when high-FPS VSync is not needed:
+                    // ~30 FPS (33ms) for smooth snowfall, ~12.5 FPS (80ms) for holiday lights, ~4 FPS for seekbar/clock.
+                    // Drops idle/playback CPU dramatically while keeping scrolling & karaoke at native monitor VSync!
+                    snow_active_cached = this.ui.settings.snow_effect;
+                    if !this.frame_pending {
                         passive_tick_count = passive_tick_count.wrapping_add(1);
-                        if this.lights_visible || passive_tick_count % 3 == 0 {
+                        if snow_active_cached {
+                            dirty = true;
+                        } else if this.ui.is_playing
+                            && (this.lights_visible || passive_tick_count % 3 == 0)
+                        {
                             dirty = true;
                         }
                     }
@@ -1005,13 +1014,16 @@ impl YmApp {
     /// (60 / 120 / 144 / 165 / 240 / 360 Hz — zero artificial FPS cap, 0% CPU when idle!).
     fn step_vsync_frame(&mut self, window: &mut Window) {
         let now = Instant::now();
-        // Advance smoothly both on native VSync frames and passive playback ticks.
-        let dt = if self.frame_pending || self.ui.is_playing {
+        // Advance smoothly both on native VSync frames and passive playback/snow ticks.
+        let dt = if self.frame_pending || self.ui.is_playing || self.ui.settings.snow_effect {
             (now - self.last_frame_at).as_secs_f32().clamp(0.0, 0.25)
         } else {
             0.0
         };
         self.last_frame_at = now;
+        if self.ui.settings.snow_effect {
+            self.snow_clock = (self.snow_clock + dt) % 3600.0;
+        }
 
         // Only engage full monitor VSync (120/144/240 Hz) when high-FPS motion is actually visible:
         // karaoke lyrics sweep, fullscreen player, DJ mix bar, buffering spinner, scrolling, or transitions.
@@ -1242,6 +1254,9 @@ impl Render for YmApp {
         if self.auth_required {
             let auth = root_div
                 .child(self.render_auth(cx))
+                .when(self.ui.settings.snow_effect, |d| {
+                    d.child(crate::snow::render_snowfall(self.snow_clock))
+                })
                 .when_some(self.fireworks.elapsed(), |d, t| d.child(crate::fireworks::render(t)));
             return self.with_titlebar(auth, window, cx);
         }
@@ -1277,33 +1292,41 @@ impl Render for YmApp {
             let page_ease = 0.5 + 0.5 * theme::smoothstep(self.page_anim);
 
             let center_island = div()
+                .relative()
                 .flex_1()
                 .min_w_0()
                 .h_full()
-                .rounded(px(10.))
-                .overflow_hidden()
-                .bg(linear_gradient(
-                    180.0,
-                    linear_color_stop(tint, 0.0),
-                    linear_color_stop(theme::bg_island(), 0.36),
-                ))
-                .flex()
-                .flex_col()
-                .child(self.render_center_topbar(cx))
                 .child(
                     div()
-                        .id("center_main_scroll")
-                        .track_scroll(&self.center_scroll)
-                        .on_scroll(cx.listener(|this, ev: &gpui::ScrollEvent, _, cx| {
-                            if this.center_scroll.on_wheel(ev) {
-                                cx.stop_propagation();
-                                cx.notify();
-                            }
-                        }))
-                        .flex_1()
-                        .overflow_y_scroll()
-                        .child(div().opacity(page_ease).child(center_body)),
-                );
+                        .size_full()
+                        .rounded(px(10.))
+                        .overflow_hidden()
+                        .bg(linear_gradient(
+                            180.0,
+                            linear_color_stop(tint, 0.0),
+                            linear_color_stop(theme::bg_island(), 0.36),
+                        ))
+                        .flex()
+                        .flex_col()
+                        .child(self.render_center_topbar(cx))
+                        .child(
+                            div()
+                                .id("center_main_scroll")
+                                .track_scroll(&self.center_scroll)
+                                .on_scroll(cx.listener(|this, ev: &gpui::ScrollEvent, _, cx| {
+                                    if this.center_scroll.on_wheel(ev) {
+                                        cx.stop_propagation();
+                                        cx.notify();
+                                    }
+                                }))
+                                .flex_1()
+                                .overflow_y_scroll()
+                                .child(div().opacity(page_ease).child(center_body)),
+                        ),
+                )
+                .when(self.ui.settings.snow_effect, |d| {
+                    d.child(crate::snow::render_snow_cap(11, 8.5, 10.0))
+                });
 
             let left_handle = div()
                 .id("resize_left_handle")
@@ -1407,6 +1430,9 @@ impl Render for YmApp {
         let elem = out
             .when(self.fullscreen || self.fs_anim > 0.01, |d| {
                 d.child(self.render_fullscreen(cx))
+            })
+            .when(self.ui.settings.snow_effect, |d| {
+                d.child(crate::snow::render_snowfall(self.snow_clock))
             })
             .when_some(self.fireworks.elapsed(), |d, t| d.child(crate::fireworks::render(t)))
             .when_some(self.toast_text.clone(), |d, msg| {

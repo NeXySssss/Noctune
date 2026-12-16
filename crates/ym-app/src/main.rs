@@ -10,6 +10,7 @@ mod fireworks;
 mod garland;
 mod icons;
 mod karaoke;
+mod snow;
 mod theme;
 mod widgets;
 

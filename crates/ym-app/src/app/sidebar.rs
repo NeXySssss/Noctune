@@ -848,6 +848,7 @@ impl YmApp {
 
         lib_island = lib_island.child(lib_list);
 
+        let snow = self.ui.settings.snow_effect;
         div()
             .w(px(sb_w))
             .flex_shrink_0()
@@ -855,8 +856,24 @@ impl YmApp {
             .flex()
             .flex_col()
             .gap_2()
-            .child(top_island)
-            .child(lib_island)
+            .child(
+                div()
+                    .relative()
+                    .w_full()
+                    .child(top_island)
+                    .when(snow, |d| d.child(crate::snow::render_snow_cap(37, 8.0, 10.0))),
+            )
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .child(lib_island)
+                    .when(snow, |d| d.child(crate::snow::render_snow_cap(53, 8.5, 10.0))),
+            )
     }
 
     // ─────────────────────────── Top Bar inside Center Island ───────────────────────────

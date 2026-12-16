@@ -929,6 +929,7 @@ impl YmApp {
             });
 
         div()
+            .relative()
             .h(self.spx(76.))
             .w_full()
             .flex_shrink_0()
@@ -943,6 +944,9 @@ impl YmApp {
             .items_center()
             .justify_between()
             .gap_4()
+            .when(self.ui.settings.snow_effect, |d| {
+                d.child(crate::snow::render_snow_cap(23, 10.5, 12.0))
+            })
             .child(left)
             .child(center)
             .child(right)
