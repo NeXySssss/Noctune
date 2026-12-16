@@ -158,82 +158,67 @@ impl YmApp {
         id_prefix: &'static str,
         tracks: &[&Track],
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    ) -> gpui::Div {
+        let accent = theme::accent_gold();
         let mut sort_row = div()
+            .w_full()
+            .border_b_1()
+            .border_color(theme::hairline())
             .flex()
-            .flex_wrap()
             .items_center()
-            .gap_1p5()
-            .child(
-                div()
-                    .mr_1()
-                    .text_xs()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(theme::text_muted())
-                    .whitespace_nowrap()
-                    .child("Сортировка:"),
-            );
-
-        for (si, mode) in [
-            TrackSortMode::Default,
-            TrackSortMode::Title,
-            TrackSortMode::Artist,
-            TrackSortMode::Duration,
-            TrackSortMode::Bpm,
-            TrackSortMode::Rating,
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let active = self.track_sort == mode;
-            sort_row = sort_row.child(
-                div()
-                    .id(SharedString::from(format!("{id_prefix}_sort_{si}")))
-                    .px_2p5()
-                    .py_1()
-                    .rounded_full()
-                    .cursor_pointer()
-                    .text_xs()
-                    .font_weight(if active {
-                        FontWeight::BOLD
-                    } else {
-                        FontWeight::MEDIUM
-                    })
-                    .whitespace_nowrap()
-                    .border_1()
-                    .border_color(if active {
-                        theme::with_alpha(theme::accent_gold(), 0.5)
-                    } else {
-                        rgba(0xffffff12).into()
-                    })
-                    .bg(if active {
-                        theme::with_alpha(theme::accent_gold(), 0.16)
-                    } else {
-                        theme::bg_chip()
-                    })
-                    .text_color(if active {
-                        theme::accent_gold()
-                    } else {
-                        theme::text_secondary()
-                    })
-                    .hover(|s| {
-                        if active {
-                            s.bg(theme::with_alpha(theme::accent_gold(), 0.24))
-                        } else {
-                            s.bg(theme::bg_chip_hover()).text_color(theme::white())
-                        }
-                    })
-                    .active(|s| s.opacity(0.75))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if this.track_sort != mode {
-                            this.track_sort = mode;
-                            this.center_scroll.reset();
-                            cx.notify();
-                        }
-                    }))
-                    .child(mode.label()),
-            );
-        }
+            .justify_between()
+            .gap_4()
+            .child({
+                let mut tabs = div().flex().items_center().gap_4();
+                for (si, mode) in [
+                    TrackSortMode::Default,
+                    TrackSortMode::Title,
+                    TrackSortMode::Artist,
+                    TrackSortMode::Duration,
+                    TrackSortMode::Bpm,
+                    TrackSortMode::Rating,
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let active = self.track_sort == mode;
+                    tabs = tabs.child(
+                        div()
+                            .id(SharedString::from(format!("{id_prefix}_sort_{si}")))
+                            .pt_1()
+                            .pb_2()
+                            .cursor_pointer()
+                            .border_b_2()
+                            .border_color(if active {
+                                accent
+                            } else {
+                                rgba(0x00000000).into()
+                            })
+                            .text_xs()
+                            .font_weight(if active {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::MEDIUM
+                            })
+                            .text_color(if active {
+                                theme::white()
+                            } else {
+                                theme::text_muted()
+                            })
+                            .hover(|s| s.text_color(theme::white()))
+                            .whitespace_nowrap()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if this.track_sort != mode {
+                                    this.track_sort = mode;
+                                    this.center_scroll.reset();
+                                    cx.notify();
+                                }
+                            }))
+                            .child(mode.label()),
+                    );
+                }
+                tabs
+            });
 
         let mut unique_tags = BTreeSet::new();
         if self.ui.settings.modules.tagify && !self.ui.track_tags.is_empty() {
@@ -253,108 +238,72 @@ impl YmApp {
         }
 
         let show_tags = self.ui.settings.modules.tagify && !unique_tags.is_empty();
-        let mut tag_row = div().flex().flex_wrap().items_center().gap_1p5();
         if show_tags {
+            let mut tag_strip = div().pb_1().flex().flex_wrap().items_center().gap_1p5();
             let all_active = self.track_tag_filter.is_none();
-            tag_row = tag_row
-                .child(
-                    div()
-                        .mr_1()
-                        .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme::text_muted())
-                        .whitespace_nowrap()
-                        .child("Теги:"),
-                )
-                .child(
-                    div()
-                        .id(SharedString::from(format!("{id_prefix}_tag_all")))
-                        .px_2p5()
-                        .py_1()
-                        .rounded_full()
-                        .cursor_pointer()
-                        .text_xs()
-                        .font_weight(if all_active {
-                            FontWeight::BOLD
-                        } else {
-                            FontWeight::MEDIUM
-                        })
-                        .whitespace_nowrap()
-                        .border_1()
-                        .border_color(if all_active {
-                            theme::with_alpha(theme::accent_gold(), 0.5)
-                        } else {
-                            rgba(0xffffff12).into()
-                        })
-                        .bg(if all_active {
-                            theme::with_alpha(theme::accent_gold(), 0.16)
-                        } else {
-                            theme::bg_chip()
-                        })
-                        .text_color(if all_active {
-                            theme::accent_gold()
-                        } else {
-                            theme::text_secondary()
-                        })
-                        .hover(|s| {
-                            if all_active {
-                                s.bg(theme::with_alpha(theme::accent_gold(), 0.24))
-                            } else {
-                                s.bg(theme::bg_chip_hover()).text_color(theme::white())
-                            }
-                        })
-                        .active(|s| s.opacity(0.75))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            if this.track_tag_filter.is_some() {
-                                this.track_tag_filter = None;
-                                this.center_scroll.reset();
-                                cx.notify();
-                            }
-                        }))
-                        .child("Все"),
-                );
+            tag_strip = tag_strip.child(
+                div()
+                    .id(SharedString::from(format!("{id_prefix}_tag_all")))
+                    .px_2()
+                    .py_0p5()
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .text_xs()
+                    .font_weight(if all_active {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .whitespace_nowrap()
+                    .bg(if all_active {
+                        theme::with_alpha(accent, 0.16)
+                    } else {
+                        rgba(0xffffff0a).into()
+                    })
+                    .text_color(if all_active {
+                        accent
+                    } else {
+                        theme::text_muted()
+                    })
+                    .hover(|s| s.text_color(theme::white()))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if this.track_tag_filter.is_some() {
+                            this.track_tag_filter = None;
+                            this.center_scroll.reset();
+                            cx.notify();
+                        }
+                    }))
+                    .child("Все теги"),
+            );
 
-            for (ti, tag) in unique_tags.into_iter().enumerate() {
+            for (ti, tag) in unique_tags.into_iter().take(12).enumerate() {
                 let active = self.track_tag_filter.as_deref() == Some(tag.as_str());
                 let tag_click = tag.clone();
-                tag_row = tag_row.child(
+                tag_strip = tag_strip.child(
                     div()
                         .id(SharedString::from(format!("{id_prefix}_tag_{ti}")))
-                        .px_2p5()
-                        .py_1()
-                        .rounded_full()
+                        .px_2()
+                        .py_0p5()
+                        .rounded(px(6.))
                         .cursor_pointer()
                         .text_xs()
                         .font_weight(if active {
-                            FontWeight::BOLD
+                            FontWeight::SEMIBOLD
                         } else {
                             FontWeight::MEDIUM
                         })
                         .whitespace_nowrap()
-                        .border_1()
-                        .border_color(if active {
-                            theme::with_alpha(theme::accent_gold(), 0.5)
-                        } else {
-                            rgba(0xffffff12).into()
-                        })
                         .bg(if active {
-                            theme::with_alpha(theme::accent_gold(), 0.16)
+                            theme::with_alpha(accent, 0.16)
                         } else {
-                            theme::bg_chip()
+                            rgba(0xffffff0a).into()
                         })
                         .text_color(if active {
-                            theme::accent_gold()
+                            accent
                         } else {
                             theme::text_secondary()
                         })
-                        .hover(|s| {
-                            if active {
-                                s.bg(theme::with_alpha(theme::accent_gold(), 0.24))
-                            } else {
-                                s.bg(theme::bg_chip_hover()).text_color(theme::white())
-                            }
-                        })
-                        .active(|s| s.opacity(0.75))
+                        .hover(|s| s.text_color(theme::white()))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if this.track_tag_filter.as_deref() == Some(tag_click.as_str()) {
                                 this.track_tag_filter = None;
@@ -364,19 +313,13 @@ impl YmApp {
                             this.center_scroll.reset();
                             cx.notify();
                         }))
-                        .child(tag),
+                        .child(format!("#{tag}")),
                 );
             }
+            sort_row = sort_row.child(tag_strip);
         }
 
-        div()
-            .px_6()
-            .pb_3()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(sort_row)
-            .when(show_tags, |d| d.child(tag_row))
+        div().px_8().pb_3().child(sort_row)
     }
 
     // ─────────────────────────── Spotify Track Table Row ───────────────────────────
@@ -388,6 +331,11 @@ impl YmApp {
             self.s(200.0)
         } else {
             self.s(130.0)
+        };
+        let right_w = if self.ui.settings.modules.tagify {
+            self.spx(124.)
+        } else {
+            self.spx(96.)
         };
         div()
             .flex()
@@ -408,7 +356,7 @@ impl YmApp {
             })
             .child(
                 div()
-                    .w(self.spx(96.))
+                    .w(right_w)
                     .flex_shrink_0()
                     .flex()
                     .justify_end()
@@ -479,7 +427,13 @@ impl YmApp {
             None
         };
 
-        let rating_badge = if self.ui.settings.modules.tagify {
+        let show_tagify = self.ui.settings.modules.tagify;
+        let right_w = if show_tagify {
+            self.spx(124.)
+        } else {
+            self.spx(96.)
+        };
+        let rating_badge = if show_tagify {
             self.ui
                 .track_ratings
                 .get(&track.id)
@@ -549,22 +503,30 @@ impl YmApp {
             .gap_1p5()
             .overflow_hidden()
             .child(row_artists);
+        if let Some(dj_lbl) = dj_pill {
+            sub_row = sub_row.child(
+                div()
+                    .flex_shrink_0()
+                    .text_size(self.spx(11.0))
+                    .text_color(theme::text_muted())
+                    .whitespace_nowrap()
+                    .child(format!("· {dj_lbl}")),
+            );
+        }
         for tag in row_tags {
             sub_row = sub_row.child(
                 div()
                     .flex_shrink_0()
                     .px_1p5()
-                    .py_0p5()
-                    .rounded_full()
-                    .bg(rgba(0xffffff12))
-                    .border_1()
-                    .border_color(rgba(0xffffff18))
+                    .py(px(1.))
+                    .rounded(px(4.))
+                    .bg(rgba(0xffffff0c))
                     .text_size(self.spx(10.0))
                     .line_height(self.spx(12.0))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme::text_secondary())
                     .whitespace_nowrap()
-                    .child(tag),
+                    .child(format!("#{tag}")),
             );
         }
 
@@ -680,46 +642,29 @@ impl YmApp {
                         .child(track.album_title()),
                 )
             })
-            .when_some(rating_badge, |d, r_lbl| {
-                d.child(
-                    div()
-                        .flex_shrink_0()
-                        .px_1p5()
-                        .py_0p5()
-                        .rounded_full()
-                        .bg(theme::with_alpha(theme::accent_gold(), 0.14))
-                        .text_size(self.spx(10.5))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(theme::accent_gold())
-                        .whitespace_nowrap()
-                        .child(r_lbl),
-                )
-            })
-            .when_some(dj_pill, |d, dj_lbl| {
-                d.child(
-                    div()
-                        .flex_shrink_0()
-                        .px_2()
-                        .py_0p5()
-                        .rounded_full()
-                        .bg(rgba(0xffffff0f))
-                        .border_1()
-                        .border_color(rgba(0xffffff14))
-                        .text_size(self.spx(10.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme::text_secondary())
-                        .whitespace_nowrap()
-                        .child(dj_lbl),
-                )
-            })
-            .child(
-                div()
-                    .w(self.spx(96.))
+            .child({
+                let mut right_slot = div()
+                    .w(right_w)
                     .flex_shrink_0()
                     .flex()
                     .items_center()
                     .justify_end()
-                    .gap_2()
+                    .gap_2();
+                if show_tagify {
+                    right_slot = right_slot.child(
+                        div()
+                            .w(self.spx(24.))
+                            .flex_shrink_0()
+                            .flex()
+                            .justify_end()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::accent_gold())
+                            .whitespace_nowrap()
+                            .when_some(rating_badge, |d, r_lbl| d.child(r_lbl)),
+                    );
+                }
+                right_slot
                     .child(
                         div()
                             .id(SharedString::from(format!(
@@ -786,8 +731,8 @@ impl YmApp {
                                     theme::text_muted()
                                 },
                             )),
-                    ),
-            )
+                    )
+            })
     }
 
     /// True O(1) virtualized track list driven by `self.center_scroll`:

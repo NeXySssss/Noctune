@@ -49,3 +49,7 @@ lto = "thin"
 codegen-units = 1
 strip = true
 panic = "abort"
+
+[profile.release.package.ym-app]
+opt-level = "s"
+strip = true

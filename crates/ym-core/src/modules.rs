@@ -456,6 +456,66 @@ impl PlayerCore {
         }
     }
 
+    pub fn set_uncensor_manifest_url(self: &Arc<Self>, url: String) {
+        let trimmed = url.trim().to_string();
+        {
+            let mut st = self.state.write();
+            st.settings.modules.uncensor_manifest_url = trimmed.clone();
+            if trimmed.is_empty() {
+                st.uncensor_manifest_count = 0;
+            }
+            let _ = st.settings.save();
+        }
+        if trimmed.is_empty() {
+            *self.uncensor_manifest.write() = None;
+            self.emit(CoreNotification::LibraryUpdated);
+            self.emit(CoreNotification::Toast("Манифест подмен очищен".into()));
+            return;
+        }
+        let me = self.clone();
+        self.rt_handle.spawn(async move {
+            me.reload_uncensor_manifest(true).await;
+        });
+    }
+
+    pub async fn reload_uncensor_manifest(&self, notify_toast: bool) {
+        let url = self
+            .state
+            .read()
+            .settings
+            .modules
+            .uncensor_manifest_url
+            .trim()
+            .to_string();
+        if url.is_empty() {
+            *self.uncensor_manifest.write() = None;
+            self.state.write().uncensor_manifest_count = 0;
+            self.emit(CoreNotification::LibraryUpdated);
+            return;
+        }
+        match crate::uncensor::load_manifest(&self.http, &url).await {
+            Ok(manifest) => {
+                let count = manifest.audio_urls.len() + manifest.audio_source_ids.len();
+                *self.uncensor_manifest.write() = Some(manifest);
+                self.state.write().uncensor_manifest_count = count;
+                self.emit(CoreNotification::LibraryUpdated);
+                if notify_toast {
+                    self.emit(CoreNotification::Toast(format!(
+                        "Манифест подмен загружен: {count} треков"
+                    )));
+                }
+            }
+            Err(e) => {
+                tracing::warn!("Uncensor manifest load failed ({url}): {e:#}");
+                if notify_toast {
+                    self.emit(CoreNotification::Toast(format!(
+                        "Не удалось загрузить манифест: {e}"
+                    )));
+                }
+            }
+        }
+    }
+
     pub async fn test_dynamic_lights(&self) {
         let (rgb, wled_url, ha_url, ha_token, ha_entity) = {
             let st = self.state.read();

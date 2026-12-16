@@ -186,10 +186,10 @@ impl SpeedPitchProcessor {
         self.speed = clamp_speed(speed);
         self.pitch_semitones = clamp_pitch(pitch_semitones);
         if was_active && self.is_bypass() {
-            if let Some(ref mut s) = self.stretch {
-                s.reset();
-            }
+            self.stretch = None;
             self.applied_pitch = None;
+            self.out_buf = Vec::new();
+            self.out_offset = 0;
         }
     }
 

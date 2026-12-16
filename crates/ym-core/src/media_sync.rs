@@ -209,7 +209,7 @@ impl PlayerCore {
                     }
                     st.current_track = Some(tr.clone());
                     st.current_cover_path = tr
-                        .cover_url(600)
+                        .cover_url(300)
                         .and_then(|u| self.cover_map.read().get(&u).cloned());
                     st.duration_secs = tr.duration_secs();
                     st.position_secs = snap.position_secs;
@@ -223,7 +223,7 @@ impl PlayerCore {
                 }
             };
             if let Some(tr) = switched_track {
-                if let Some(u) = tr.cover_url(600) {
+                if let Some(u) = tr.cover_url(300) {
                     self.request_cover(u);
                 }
                 let _ = self.cache.record_history(&tr);
@@ -302,7 +302,7 @@ impl PlayerCore {
                             let tr = st.queue[idx].clone();
                             st.queue_index = idx;
                             st.current_cover_path = tr
-                                .cover_url(600)
+                                .cover_url(300)
                                 .and_then(|u| self.cover_map.read().get(&u).cloned());
                             st.duration_secs = tr.duration_secs();
                             st.current_track = Some(tr);
@@ -310,13 +310,13 @@ impl PlayerCore {
                             let tr = st.queue[idx].clone();
                             st.queue_index = idx;
                             st.current_cover_path = tr
-                                .cover_url(600)
+                                .cover_url(300)
                                 .and_then(|u| self.cover_map.read().get(&u).cloned());
                             st.duration_secs = tr.duration_secs();
                             st.current_track = Some(tr);
                         } else if let Some(tr) = meta_fb.filter(|m| m.id == *playing_id) {
                             st.current_cover_path = tr
-                                .cover_url(600)
+                                .cover_url(300)
                                 .and_then(|u| self.cover_map.read().get(&u).cloned());
                             st.duration_secs = tr.duration_secs();
                             st.current_track = Some(tr);
@@ -353,12 +353,12 @@ impl PlayerCore {
             let (track_id, title, artists, album, track_url, art_url, http_cover) =
                 match &st.current_track {
                     Some(t) => {
-                        let http_cov = t.cover_url(400).unwrap_or_default();
+                        let http_cov = t.cover_url(300).unwrap_or_default();
                         let art = st
                             .current_cover_path
                             .as_ref()
                             .map(|p| format!("file://{}", p.display()))
-                            .or_else(|| t.cover_url(600))
+                            .or_else(|| t.cover_url(300))
                             .unwrap_or_default();
                         (
                             t.id.clone(),

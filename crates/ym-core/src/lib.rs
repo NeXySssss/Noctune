@@ -78,6 +78,7 @@ pub struct PlayerCore {
     jam: Arc<jam::JamController>,
     jam_event_tx: mpsc::UnboundedSender<jam::JamIncomingEvent>,
     uncensor_cache: Arc<RwLock<HashMap<String, Option<Track>>>>,
+    uncensor_manifest: Arc<RwLock<Option<uncensor::ReplacementManifest>>>,
     sleep_fade_orig_vol: Arc<RwLock<Option<f32>>>,
 }
 
@@ -241,8 +242,26 @@ impl PlayerCore {
             jam: Arc::new(jam::JamController::new()),
             jam_event_tx,
             uncensor_cache: Arc::new(RwLock::new(HashMap::new())),
+            uncensor_manifest: Arc::new(RwLock::new(None)),
             sleep_fade_orig_vol: Arc::new(RwLock::new(None)),
         });
+
+        // Background task 0b: Preload user-configured replacement manifest if enabled
+        if core.state.read().settings.modules.prefer_original_tracks
+            && !core
+                .state
+                .read()
+                .settings
+                .modules
+                .uncensor_manifest_url
+                .trim()
+                .is_empty()
+        {
+            let core_man = core.clone();
+            tokio::spawn(async move {
+                core_man.reload_uncensor_manifest(false).await;
+            });
+        }
 
         // Background task 0: Handle incoming Noctune Jam WebSocket events
         let core_jam = core.clone();
@@ -341,7 +360,7 @@ impl PlayerCore {
             };
             (tr, st.position_secs)
         };
-        if let Some(cover_url) = track.cover_url(600) {
+        if let Some(cover_url) = track.cover_url(300) {
             self.request_cover(cover_url);
         }
         if let Ok((mut req, badge, uncensor_badge)) = self.resolve_track_request(&track, false).await {

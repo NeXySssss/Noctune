@@ -21,6 +21,16 @@ pub enum Page {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum ModulesTab {
+    #[default]
+    All,
+    Audio,
+    Visual,
+    Library,
+    Sync,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(super) enum TrackSortMode {
     #[default]
     Default,
@@ -293,6 +303,7 @@ pub(super) enum ActiveField {
     ModuleJamUrl,
     ModuleBackupPath,
     ModuleCombineTitle,
+    ModuleUncensorManifest,
 }
 
 /// Inertial 120 FPS smooth vertical scroll wrapper around GPUI's `ScrollHandle`.

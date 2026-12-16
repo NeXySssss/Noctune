@@ -39,9 +39,9 @@ fn tune_linux_allocator() {
         fn mallopt(param: std::ffi::c_int, value: std::ffi::c_int) -> std::ffi::c_int;
     }
     unsafe {
-        let _ = mallopt(M_ARENA_MAX, 2);
-        let _ = mallopt(M_MMAP_THRESHOLD, 128 * 1024);
-        let _ = mallopt(M_TRIM_THRESHOLD, 128 * 1024);
+        let _ = mallopt(M_ARENA_MAX, 1);
+        let _ = mallopt(M_MMAP_THRESHOLD, 64 * 1024);
+        let _ = mallopt(M_TRIM_THRESHOLD, 64 * 1024);
     }
 }
 

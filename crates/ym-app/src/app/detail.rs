@@ -37,7 +37,7 @@ impl YmApp {
             .child(
                 div()
                     .shadow(soft_card_shadow())
-                    .child(self.cover_img(info.artist.cover_url(400), 176.0, 88.0)),
+                    .child(self.cover_img(info.artist.cover_url(300), 176.0, 88.0)),
             )
             .child(
                 div()
@@ -132,7 +132,7 @@ impl YmApp {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.navigate(Page::Album(aid.clone()), cx);
                     }))
-                    .child(self.cover_img(alb.cover_url(300), 144.0, 6.0))
+                    .child(self.cover_img(alb.cover_url(200), 144.0, 6.0))
                     .child(
                         div()
                             .w_full()
@@ -213,7 +213,7 @@ impl YmApp {
             .child(
                 div()
                     .shadow(soft_card_shadow())
-                    .child(self.cover_img(alb.cover_url(400), 192.0, 8.0)),
+                    .child(self.cover_img(alb.cover_url(300), 192.0, 8.0)),
             )
             .child(
                 div()
@@ -504,7 +504,7 @@ impl YmApp {
             .child(
                 div()
                     .shadow(soft_card_shadow())
-                    .child(self.cover_img(pl.cover_url(400), 192.0, 8.0)),
+                    .child(self.cover_img(pl.cover_url(300), 192.0, 8.0)),
             )
             .child(
                 div()

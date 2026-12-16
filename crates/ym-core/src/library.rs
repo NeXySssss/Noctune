@@ -455,7 +455,9 @@ impl PlayerCore {
     pub(super) fn maybe_update_current_cover(&self, url: &str, path: &PathBuf) {
         let mut st = self.state.write();
         if let Some(ref cur) = st.current_track {
-            if cur.cover_url(600).as_deref() == Some(url) {
+            if cur.cover_url(300).as_deref() == Some(url)
+                || cur.cover_url(600).as_deref() == Some(url)
+            {
                 st.current_cover_path = Some(path.clone());
             }
         }

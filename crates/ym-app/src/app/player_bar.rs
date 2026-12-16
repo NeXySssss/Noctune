@@ -239,7 +239,7 @@ impl YmApp {
                             cx.notify();
                         }))
                         .child(self.cover_img(
-                            tr.cover_url(200),
+                            tr.cover_url(100),
                             if compact { 44.0 } else { 54.0 },
                             6.0,
                         )),
@@ -294,9 +294,7 @@ impl YmApp {
                                                 .px_1p5()
                                                 .py(px(1.))
                                                 .rounded(px(4.))
-                                                .bg(theme::with_alpha(pill_col, 0.16))
-                                                .border_1()
-                                                .border_color(theme::with_alpha(pill_col, 0.34))
+                                                .bg(theme::with_alpha(pill_col, 0.14))
                                                 .text_size(px(9.0))
                                                 .font_weight(FontWeight::BOLD)
                                                 .text_color(pill_col)
@@ -620,23 +618,19 @@ impl YmApp {
                                 .whitespace_nowrap()
                                 .px_1p5()
                                 .py_0p5()
-                                .rounded(px(5.))
-                                .bg(if ab_active {
-                                    theme::with_alpha(theme::accent_gold(), 0.22)
-                                } else if ab_pending {
-                                    theme::with_alpha(theme::accent_gold(), 0.12)
+                                .rounded(px(4.))
+                                .bg(if ab_active || ab_pending {
+                                    rgba(0xffcc0018)
                                 } else {
-                                    rgba(0x00000000).into()
+                                    rgba(0x00000000)
                                 })
-                                .border_1()
-                                .border_color(if ab_active {
-                                    theme::accent_gold()
-                                } else if ab_pending {
-                                    theme::with_alpha(theme::accent_gold(), 0.55)
-                                } else {
-                                    rgba(0xffffff1a).into()
+                                .hover(|s| {
+                                    if ab_active || ab_pending {
+                                        s.bg(rgba(0xffcc0028))
+                                    } else {
+                                        s.text_color(theme::white())
+                                    }
                                 })
-                                .hover(|s| s.bg(theme::bg_row_hover()))
                                 .active(|s| s.opacity(0.75))
                                 .cursor_pointer()
                                 .text_size(px(10.5))
@@ -644,7 +638,7 @@ impl YmApp {
                                 .text_color(if ab_active || ab_pending {
                                     theme::accent_gold()
                                 } else {
-                                    theme::text_secondary()
+                                    theme::text_muted()
                                 })
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.core.cycle_ab_loop();
@@ -791,17 +785,12 @@ impl YmApp {
                                         wrap.child(
                                             div()
                                                 .absolute()
-                                                .top(px(5.))
+                                                .top(px(6.))
                                                 .left(relative(lo))
                                                 .w(relative(span))
-                                                .h(px(6.))
+                                                .h(px(4.))
                                                 .rounded_full()
-                                                .bg(theme::with_alpha(theme::accent_gold(), 0.34))
-                                                .border_1()
-                                                .border_color(theme::with_alpha(
-                                                    theme::accent_gold(),
-                                                    0.72,
-                                                )),
+                                                .bg(theme::with_alpha(theme::accent_gold(), 0.34)),
                                         )
                                         .child(
                                             div()
@@ -890,20 +879,15 @@ impl YmApp {
         let sleep_label: Option<String> = if self.ui.settings.modules.sleep_timer {
             if let Some(end_ts) = self.ui.sleep_timer_end_ts {
                 let rem = (end_ts - chrono::Utc::now().timestamp()).max(0) as f64;
-                Some(format!("☾ {}", format_mmss(rem)))
+                Some(format_mmss(rem))
             } else if self.ui.sleep_after_current {
-                Some("☾ После трека".to_string())
+                Some("После трека".to_string())
             } else {
                 None
             }
         } else {
             None
         };
-        let show_visualizer =
-            self.ui.settings.modules.visualizer && !compact && self.ui.is_playing;
-        let show_bookmark = self.ui.settings.modules.bookmarks_enabled && has_track;
-        let show_pip = self.ui.settings.modules.pip_lyrics;
-        let pip_active = self.pip_window.is_some();
 
         let right = div()
             .flex_shrink_0()
@@ -911,28 +895,7 @@ impl YmApp {
             .items_center()
             .justify_end()
             .gap(px(if compact { 4.0 } else { 8.0 }))
-            .when(show_visualizer, |d| {
-                d.child(
-                    div()
-                        .w(px(76.))
-                        .h(px(24.))
-                        .flex_shrink_0()
-                        .rounded(px(5.))
-                        .bg(rgba(0xffffff08))
-                        .border_1()
-                        .border_color(rgba(0xffffff12))
-                        .overflow_hidden()
-                        .flex()
-                        .items_center()
-                        .child(crate::visualizer::render_visualizer(
-                            self.core.spectrum(),
-                            &self.ui.settings.modules.visualizer_style,
-                            theme::accent_gold(),
-                            22.0,
-                        )),
-                )
-            })
-            .when(self.ui.is_playing && !compact && !show_visualizer, |d| {
+            .when(self.ui.is_playing && !compact, |d| {
                 d.child(
                     div()
                         .pr_0p5()
@@ -945,13 +908,14 @@ impl YmApp {
                         .id(eid("pb_sleep"))
                         .flex_shrink_0()
                         .whitespace_nowrap()
+                        .flex()
+                        .items_center()
+                        .gap_1()
                         .px_2()
                         .py_0p5()
                         .rounded_full()
-                        .bg(theme::with_alpha(theme::accent_gold(), 0.16))
-                        .border_1()
-                        .border_color(theme::with_alpha(theme::accent_gold(), 0.40))
-                        .hover(|s| s.bg(theme::with_alpha(theme::accent_gold(), 0.28)))
+                        .bg(theme::with_alpha(theme::accent_gold(), 0.14))
+                        .hover(|s| s.bg(theme::with_alpha(theme::accent_gold(), 0.24)))
                         .active(|s| s.opacity(0.75))
                         .cursor_pointer()
                         .text_size(px(10.5))
@@ -971,6 +935,7 @@ impl YmApp {
                                 cx.notify();
                             }),
                         )
+                        .child(icon(Icon::History, 11.0, theme::accent_gold()))
                         .child(label),
                 )
             })
@@ -1090,63 +1055,6 @@ impl YmApp {
                         .font_weight(FontWeight::BOLD)
                         .text_color(theme::accent_gold())
                         .child(self.ui.quality_badge.clone()),
-                )
-            })
-            .when(show_bookmark, |d| {
-                d.child(
-                    div()
-                        .id(eid("pb_bookmark"))
-                        .flex_shrink_0()
-                        .p_1p5()
-                        .rounded_full()
-                        .hover(|s| s.bg(theme::bg_row_hover()))
-                        .active(|s| s.opacity(0.7))
-                        .cursor_pointer()
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.open_input_modal(
-                                InputModal::AddBookmark,
-                                String::new(),
-                                window,
-                                cx,
-                            );
-                        }))
-                        .child(icon(Icon::Pin, 15.0, theme::text_secondary())),
-                )
-            })
-            .when(show_pip, |d| {
-                d.child(
-                    div()
-                        .id(eid("pb_pip"))
-                        .flex_shrink_0()
-                        .whitespace_nowrap()
-                        .px_1p5()
-                        .py_0p5()
-                        .rounded(px(5.))
-                        .bg(if pip_active {
-                            theme::with_alpha(theme::accent_gold(), 0.22)
-                        } else {
-                            theme::bg_chip()
-                        })
-                        .border_1()
-                        .border_color(if pip_active {
-                            theme::accent_gold()
-                        } else {
-                            rgba(0x00000000).into()
-                        })
-                        .hover(|s| s.bg(theme::bg_chip_hover()))
-                        .active(|s| s.opacity(0.75))
-                        .cursor_pointer()
-                        .text_size(px(10.5))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(if pip_active {
-                            theme::accent_gold()
-                        } else {
-                            theme::text_secondary()
-                        })
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.toggle_pip_lyrics(cx);
-                        }))
-                        .child("PiP"),
                 )
             })
             .child(

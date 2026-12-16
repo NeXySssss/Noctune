@@ -82,7 +82,7 @@ impl YmApp {
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.navigate(Page::Artist(aid.clone()), cx);
                                 }))
-                                .child(self.cover_img(a.cover_url(300), 124.0, 62.0))
+                                .child(self.cover_img(a.cover_url(200), 124.0, 62.0))
                                 .child(
                                     div()
                                         .w_full()
@@ -143,7 +143,7 @@ impl YmApp {
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.navigate(Page::Album(aid.clone()), cx);
                                 }))
-                                .child(self.cover_img(alb.cover_url(300), 144.0, 6.0))
+                                .child(self.cover_img(alb.cover_url(200), 144.0, 6.0))
                                 .child(
                                     div()
                                         .w_full()
@@ -201,7 +201,7 @@ impl YmApp {
                                         cx,
                                     );
                                 }))
-                                .child(self.cover_img(pl.cover_url(300), 144.0, 6.0))
+                                .child(self.cover_img(pl.cover_url(200), 144.0, 6.0))
                                 .child(
                                     div()
                                         .w_full()
@@ -463,7 +463,7 @@ impl YmApp {
                             .child(
                                 div()
                                     .shadow(soft_card_shadow())
-                                    .child(self.cover_img(a.cover_url(300), 140.0, 70.0)),
+                                    .child(self.cover_img(a.cover_url(200), 140.0, 70.0)),
                             )
                             .child(
                                 div()
@@ -677,7 +677,7 @@ impl YmApp {
                             .child(
                                 div()
                                     .relative()
-                                    .child(self.cover_img(alb.cover_url(300), 156.0, 6.0))
+                                    .child(self.cover_img(alb.cover_url(200), 156.0, 6.0))
                                     .when(pinned, |d| {
                                         d.child(
                                             div()
@@ -913,7 +913,7 @@ impl YmApp {
                             .child(
                                 div()
                                     .relative()
-                                    .child(self.cover_img(pl.cover_url(300), 156.0, 6.0))
+                                    .child(self.cover_img(pl.cover_url(200), 156.0, 6.0))
                                     .when(pinned, |d| {
                                         d.child(
                                             div()

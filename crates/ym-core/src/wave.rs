@@ -719,7 +719,7 @@ impl PlayerCore {
             st.wave_feedback_count = 0;
             st.last_error = None;
         }
-        if let Some(u) = synthetic.cover_url(600) {
+        if let Some(u) = synthetic.cover_url(300) {
             self.request_cover(u);
         }
         *self.active_track_req.write() = Some(req.clone());

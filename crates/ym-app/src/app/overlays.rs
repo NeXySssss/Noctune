@@ -45,23 +45,20 @@ impl YmApp {
         let has_override = !existing_override.is_empty();
 
         let menu_w = self.s(264.0);
-        let mut base_h = 266.0;
+        let mut base_h = 252.0;
         if first_artist_id.is_some() {
-            base_h += 36.0;
+            base_h += 32.0;
         }
         if mods.tagify {
-            base_h += 76.0;
+            base_h += 32.0;
         }
         if mods.bookmarks_enabled && is_current_track {
-            base_h += 36.0;
+            base_h += 32.0;
         }
-        // Local audio override (Uncensor / Module #19) + divider
-        base_h += 46.0;
+        // Local audio override (Uncensor / Module #19)
+        base_h += 32.0;
         if mods.trashbin {
-            base_h += 36.0;
-            if first_artist_name.is_some() {
-                base_h += 36.0;
-            }
+            base_h += 32.0;
         }
         let est_h = self.s(base_h);
         let left_x = menu
@@ -92,21 +89,21 @@ impl YmApp {
                 .id(id)
                 .flex()
                 .items_center()
-                .gap_3()
-                .px_3()
-                .py_2()
+                .gap_2p5()
+                .px_2p5()
+                .py_1p5()
                 .rounded(px(6.))
                 .cursor_pointer()
                 .hover(|s| s.bg(rgba(0xffffff16)))
                 .active(|s| s.opacity(0.75))
                 .on_click(move |ev, win, app| on_click(ev, win, app))
-                .child(icon(ic, self.s(15.0), ic_col))
+                .child(icon(ic, self.s(14.0), ic_col))
                 .child(
                     div()
                         .flex_1()
                         .min_w_0()
                         .truncate()
-                        .text_sm()
+                        .text_size(px(12.5))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(fg)
                         .child(label),
@@ -127,9 +124,9 @@ impl YmApp {
             .left(px(left_x))
             .top(px(top_y))
             .w(px(menu_w))
-            .p_1p5()
-            .rounded(px(10.))
-            .bg(rgb(0x282828))
+            .p_1()
+            .rounded(px(8.))
+            .bg(rgb(0x1f1f24))
             .border_1()
             .border_color(rgba(0xffffff1c))
             .shadow(soft_card_shadow())
@@ -243,33 +240,15 @@ impl YmApp {
         if mods.tagify {
             let tag_tid = track.id.clone();
             let tag_title = track.display_title();
-            card = card.child(item_row(
-                "ctx_tagify_add",
-                Icon::Edit,
-                "Тег / рейтинг…",
-                false,
-                Box::new(cx.listener(move |this, _, window, cx| {
-                    this.open_input_modal(
-                        InputModal::AddTrackTag {
-                            track_id: tag_tid.clone(),
-                            track_title: tag_title.clone(),
-                        },
-                        String::new(),
-                        window,
-                        cx,
-                    );
-                })),
-            ));
-
-            let mut stars = div().flex().items_center().gap_1();
+            let mut stars = div().flex().items_center().gap_0p5();
             for star in 1u8..=5u8 {
                 let filled = star <= cur_rating;
                 let rate_tid = track.id.clone();
                 stars = stars.child(
                     div()
                         .id(SharedString::from(format!("ctx_star_{star}")))
-                        .p_1()
-                        .rounded(px(5.))
+                        .p_0p5()
+                        .rounded(px(4.))
                         .cursor_pointer()
                         .hover(|s| s.bg(rgba(0xffffff1a)))
                         .active(|s| s.opacity(0.75))
@@ -299,7 +278,7 @@ impl YmApp {
             }
             card = card.child(
                 div()
-                    .px_3()
+                    .px_2p5()
                     .py_1p5()
                     .flex()
                     .items_center()
@@ -313,7 +292,34 @@ impl YmApp {
                             .whitespace_nowrap()
                             .child("Оценка"),
                     )
-                    .child(stars),
+                    .child(stars)
+                    .child(
+                        div()
+                            .id("ctx_tagify_add")
+                            .px_1p5()
+                            .py_0p5()
+                            .rounded(px(4.))
+                            .bg(rgba(0xffffff0e))
+                            .hover(|s| s.bg(rgba(0xffffff1c)).text_color(theme::accent_gold()))
+                            .active(|s| s.opacity(0.75))
+                            .cursor_pointer()
+                            .whitespace_nowrap()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::text_secondary())
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_input_modal(
+                                    InputModal::AddTrackTag {
+                                        track_id: tag_tid.clone(),
+                                        track_title: tag_title.clone(),
+                                    },
+                                    String::new(),
+                                    window,
+                                    cx,
+                                );
+                            }))
+                            .child("+Тег"),
+                    ),
             );
         }
 
@@ -338,9 +344,9 @@ impl YmApp {
                     .id("ctx_local_override")
                     .flex()
                     .items_center()
-                    .gap_3()
-                    .px_3()
-                    .py_2()
+                    .gap_2p5()
+                    .px_2p5()
+                    .py_1p5()
                     .rounded(px(6.))
                     .cursor_pointer()
                     .hover(|s| s.bg(rgba(0xffffff16)))
@@ -358,7 +364,7 @@ impl YmApp {
                     }))
                     .child(icon(
                         Icon::Note,
-                        self.s(15.0),
+                        self.s(14.0),
                         if has_override {
                             theme::accent_gold()
                         } else {
@@ -370,7 +376,7 @@ impl YmApp {
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .text_sm()
+                            .text_size(px(12.5))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(if has_override {
                                 theme::accent_gold()
@@ -386,30 +392,66 @@ impl YmApp {
 
         if mods.trashbin {
             let blk_tid = track.id.clone();
-            card = card.child(item_row(
-                "ctx_block_track",
-                Icon::Trash,
-                "Скрыть трек (Trashbin)",
-                true,
-                Box::new(cx.listener(move |this, _, _, cx| {
-                    this.context_menu = None;
-                    this.core.block_track(blk_tid.clone());
-                    cx.notify();
-                })),
-            ));
+            let danger_muted = theme::with_alpha(theme::danger_red(), 0.85);
+            let mut trash_row = div()
+                .flex()
+                .items_center()
+                .gap_1()
+                .px_1()
+                .py_0p5()
+                .child(
+                    div()
+                        .id("ctx_block_track")
+                        .flex_1()
+                        .min_w_0()
+                        .py_1p5()
+                        .px_2()
+                        .rounded(px(6.))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgba(0xff4d4f18)))
+                        .active(|s| s.opacity(0.75))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(danger_muted)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.context_menu = None;
+                            this.core.block_track(blk_tid.clone());
+                            cx.notify();
+                        }))
+                        .child("Скрыть трек"),
+                );
             if let Some(artist_name) = first_artist_name {
-                card = card.child(item_row(
-                    "ctx_block_artist",
-                    Icon::Dislike,
-                    "Скрыть артиста",
-                    true,
-                    Box::new(cx.listener(move |this, _, _, cx| {
-                        this.context_menu = None;
-                        this.core.block_artist(artist_name.clone());
-                        cx.notify();
-                    })),
-                ));
+                trash_row = trash_row
+                    .child(div().w(px(1.)).h(px(14.)).bg(theme::hairline()))
+                    .child(
+                        div()
+                            .id("ctx_block_artist")
+                            .flex_1()
+                            .min_w_0()
+                            .py_1p5()
+                            .px_2()
+                            .rounded(px(6.))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgba(0xff4d4f18)))
+                            .active(|s| s.opacity(0.75))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(danger_muted)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.context_menu = None;
+                                this.core.block_artist(artist_name.clone());
+                                cx.notify();
+                            }))
+                            .child("Скрыть артиста"),
+                    );
             }
+            card = card.child(trash_row);
         }
 
         if let Some(kind) = removable_playlist_kind {

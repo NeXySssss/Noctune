@@ -4,8 +4,8 @@ use crate::icons::{icon, Icon};
 use crate::theme;
 use crate::widgets::compact_toggle;
 use gpui::{
-    div, linear_color_stop, linear_gradient, prelude::*, px, rgba, ClipboardItem, Context,
-    FontWeight, Hsla, SharedString,
+    div, prelude::*, px, rgba, ClickEvent, ClipboardItem, Context, FontWeight, Hsla, SharedString,
+    Window,
 };
 use std::path::PathBuf;
 use ym_cache::ModulesConfig;
@@ -13,3175 +13,822 @@ use ym_core::{CombineMode, JamRole};
 
 const TOTAL_MODULES: usize = 19;
 
-/// Readable foreground ink (dark on bright accents like Gold/Amber, white on Crimson/Violet).
-fn accent_ink(accent: Hsla) -> Hsla {
-    if accent.l > 0.58 {
-        theme::text_dark()
-    } else {
-        theme::white()
+type ModRow = (ModulesTab, &'static str, &'static str, Icon, &'static str, &'static str, bool);
+type ClickFn = Box<dyn Fn(&ClickEvent, &mut Window, &mut gpui::App)>;
+
+const MODULES: &[ModRow] = &[
+    (ModulesTab::Audio, "speed_pitch", "mod_sw_speed_pitch", Icon::Sliders,
+     "Скорость и тон (Speed & Pitch)", "Ресемплинг в реальном времени для Slowed / Nightcore и сдвига тональности", true),
+    (ModulesTab::Audio, "ab_loop", "mod_sw_ab_loop", Icon::Repeat,
+     "A–B петля", "Зацикливание выбранного фрагмента трека между точками A и B", true),
+    (ModulesTab::Audio, "sleep_timer", "mod_sw_sleep_timer", Icon::History,
+     "Таймер сна", "Плавное затухание громкости и автоматическая пауза по таймеру", true),
+    (ModulesTab::Audio, "uncensor", "mod_sw_uncensor", Icon::Note,
+     "Оригинальные и Explicit версии", "Поиск оригинальных двойников в каталоге Яндекса и локальные аудиофайлы", true),
+    (ModulesTab::Visual, "power_bar", "mod_sw_power_bar", Icon::Search,
+     "Power Bar (Ctrl+K)", "Мгновенный поиск треков, плейлистов, страниц и команд с клавиатуры", true),
+    (ModulesTab::Visual, "visualizer", "mod_sw_visualizer", Icon::Wave,
+     "Аудио-визуализатор 120 FPS", "32-полосный FFT-спектр на GPU в реальном времени", true),
+    (ModulesTab::Visual, "pip_lyrics", "mod_sw_pip_lyrics", Icon::Lyrics,
+     "PiP мини-окно текста", "Отдельное компактное окно поверх других окон с караоке-текстом", true),
+    (ModulesTab::Visual, "lyrics_plus", "mod_sw_lyrics_plus", Icon::Lyrics,
+     "Текст+ и перевод", "Построчный перевод текста песни рядом с оригиналом", true),
+    (ModulesTab::Visual, "cat_jam", "mod_sw_cat_jam", Icon::Note,
+     "Cat Jam (Бит-индикатор)", "Синхронизированный с BPM трека анимированный бит-индикатор", false),
+    (ModulesTab::Library, "listening_stats", "mod_sw_listening_stats", Icon::Eq,
+     "Статистика прослушиваний", "Локальный учёт в SQLite: топ треков, артистов и активность по часам", true),
+    (ModulesTab::Library, "tagify", "mod_sw_tagify", Icon::Star,
+     "Теги и рейтинг ★ (Tagify)", "Пользовательские теги и оценка 1–5 ★ с фильтрацией в коллекции", false),
+    (ModulesTab::Library, "queue_time", "mod_sw_queue_time", Icon::Queue,
+     "Оставшееся время очереди", "Оставшаяся длительность и расчётное время окончания во вкладке «Очередь»", false),
+    (ModulesTab::Library, "dj_info_credits", "mod_sw_dj_info_credits", Icon::Artist,
+     "DJ-инфо и авторы трека", "Авторы и продюсеры из Яндекс API, тональность Camelot и BPM", false),
+    (ModulesTab::Library, "playlist_tools", "mod_sw_playlist_tools", Icon::Playlist,
+     "Инструменты плейлистов и комбинатор", "Дедупликация, сортировка и объединение любых двух плейлистов", true),
+    (ModulesTab::Library, "bookmarks", "mod_sw_bookmarks", Icon::Pin,
+     "Закладки таймкодов", "Сохранение точных моментов внутри треков с переходом в один клик", true),
+    (ModulesTab::Library, "trashbin", "mod_sw_trashbin", Icon::Dislike,
+     "Чёрный список (Trashbin)", "Автоматический пропуск заблокированных артистов и треков", true),
+    (ModulesTab::Sync, "jam", "mod_sw_jam", Icon::Link,
+     "Noctune Jam (Совместная комната)", "Синхронное прослушивание по локальной сети или VPN через WebSocket", true),
+    (ModulesTab::Sync, "dynamic_lights", "mod_sw_dynamic_lights", Icon::StarFilled,
+     "Динамическая подсветка (WLED / Home Assistant)", "Цвет обложки текущего трека на LED-ленты и светильники", true),
+    (ModulesTab::Sync, "backup", "", Icon::Offline,
+     "Резервная копия (Backup)", "Переносимый JSON-снимок настроек, модулей, папок, тегов и оценок", true),
+];
+
+fn mod_flag<'a>(m: &'a mut ModulesConfig, k: &str) -> Option<&'a mut bool> {
+    Some(match k {
+        "speed_pitch" => &mut m.speed_pitch, "ab_loop" => &mut m.ab_loop, "sleep_timer" => &mut m.sleep_timer,
+        "uncensor" => &mut m.prefer_original_tracks, "power_bar" => &mut m.power_bar, "visualizer" => &mut m.visualizer,
+        "pip_lyrics" => &mut m.pip_lyrics, "lyrics_plus" => &mut m.lyrics_plus, "cat_jam" => &mut m.cat_jam,
+        "listening_stats" => &mut m.listening_stats, "tagify" => &mut m.tagify, "queue_time" => &mut m.queue_time,
+        "dj_info_credits" => &mut m.dj_info_credits, "playlist_tools" => &mut m.playlist_tools,
+        "bookmarks" => &mut m.bookmarks_enabled, "trashbin" => &mut m.trashbin,
+        "jam" => &mut m.jam_enabled, "dynamic_lights" => &mut m.dynamic_lights,
+        _ => return None,
+    })
+}
+
+fn is_mod_on(m: &ModulesConfig, k: &str) -> bool {
+    match k {
+        "speed_pitch" => m.speed_pitch, "ab_loop" => m.ab_loop, "sleep_timer" => m.sleep_timer,
+        "uncensor" => m.prefer_original_tracks, "power_bar" => m.power_bar, "visualizer" => m.visualizer,
+        "pip_lyrics" => m.pip_lyrics, "lyrics_plus" => m.lyrics_plus, "cat_jam" => m.cat_jam,
+        "listening_stats" => m.listening_stats, "tagify" => m.tagify, "queue_time" => m.queue_time,
+        "dj_info_credits" => m.dj_info_credits, "playlist_tools" => m.playlist_tools,
+        "bookmarks" => m.bookmarks_enabled, "trashbin" => m.trashbin,
+        "jam" => m.jam_enabled, "dynamic_lights" => m.dynamic_lights,
+        _ => true,
     }
 }
 
-fn count_active_modules(m: &ModulesConfig) -> usize {
-    let flags = [
-        m.speed_pitch,
-        m.ab_loop,
-        m.sleep_timer,
-        m.prefer_original_tracks,
-        m.power_bar,
-        m.visualizer,
-        m.cat_jam,
-        m.pip_lyrics,
-        m.lyrics_plus,
-        m.listening_stats,
-        m.queue_time,
-        m.dj_info_credits,
-        m.tagify,
-        m.playlist_tools,
-        m.bookmarks_enabled,
-        m.trashbin,
-        m.jam_enabled,
-        m.dynamic_lights,
-    ];
-    // +1 for the built-in Backup module (always active)
-    flags.into_iter().filter(|&on| on).count() + 1
+fn ink(a: Hsla) -> Hsla { if a.l > 0.58 { theme::text_dark() } else { theme::white() } }
+fn row(gap: f32) -> gpui::Div { div().flex().items_center().gap(px(gap)) }
+fn col(gap: f32) -> gpui::Div { div().flex().flex_col().gap(px(gap)) }
+fn btw() -> gpui::Div { div().w_full().flex().items_center().justify_between().flex_wrap().gap_2() }
+fn mut_t(s: impl Into<SharedString>) -> gpui::Div { div().text_xs().text_color(theme::text_muted()).child(s.into()) }
+fn sec_t(s: impl Into<SharedString>) -> gpui::Div { div().text_xs().text_color(theme::text_secondary()).child(s.into()) }
+fn lbl(s: impl Into<SharedString>, c: Hsla, w: FontWeight) -> gpui::Div { div().text_xs().font_weight(w).text_color(c).whitespace_nowrap().child(s.into()) }
+fn trunc_w(s: impl Into<SharedString>) -> gpui::Div { div().flex_1().min_w_0().truncate().text_xs().text_color(theme::white()).child(s.into()) }
+fn drawer() -> gpui::Div { col(10.).w_full().bg(rgba(0x0c0c0fdd)).px_4().py_3().border_t_1().border_color(theme::hairline()) }
+fn box_lbl(s: String) -> gpui::Div { div().flex_1().min_w_0().h(px(28.)).px_2p5().rounded(px(7.)).bg(theme::bg_input()).flex().items_center().child(trunc_w(s)) }
+fn card_row(id: SharedString, l: impl IntoElement, r: impl IntoElement) -> gpui::Stateful<gpui::Div> {
+    div().id(id).w_full().px_3().py_1p5().rounded(px(7.)).bg(rgba(0xffffff08)).flex().items_center().justify_between().gap_3().child(l).child(r)
 }
-
-fn format_countdown_secs(secs: i64) -> String {
+fn pair(wide: bool, a: gpui::Div, b: gpui::Div) -> gpui::Div {
+    if wide { row(12.).w_full().items_start().child(div().flex_1().min_w_0().child(a)).child(div().flex_1().min_w_0().child(b)) } else { col(10.).w_full().child(a).child(b) }
+}
+fn fmt_cd(secs: i64) -> String {
     let s = secs.max(0) as u64;
-    let h = s / 3600;
-    let m = (s % 3600) / 60;
-    let rem = s % 60;
-    if h > 0 {
-        format!("{h}:{m:02}:{rem:02}")
-    } else {
-        format!("{m}:{rem:02}")
-    }
+    let (h, m, r) = (s / 3600, (s % 3600) / 60, s % 60);
+    if h > 0 { format!("{h}:{m:02}:{r:02}") } else { format!("{m}:{r:02}") }
 }
-
-fn format_pitch_label(pitch: f32) -> String {
-    if pitch.abs() < 0.05 {
-        "0 st".to_string()
-    } else {
-        format!("{pitch:+.0} st")
-    }
-}
-
 fn expand_tilde(raw: &str) -> PathBuf {
-    let trimmed = raw.trim();
-    if let Some(rest) = trimmed.strip_prefix("~/") {
-        if let Ok(home) = std::env::var("HOME") {
-            return PathBuf::from(home).join(rest);
-        }
-    }
-    PathBuf::from(trimmed)
+    if let Some(r) = raw.trim().strip_prefix("~/") { if let Ok(h) = std::env::var("HOME") { return PathBuf::from(h).join(r); } }
+    PathBuf::from(raw.trim())
 }
-
-fn section_header(ic: Icon, title: &'static str, active_meta: String) -> gpui::Div {
-    div()
-        .w_full()
-        .flex()
-        .flex_col()
-        .gap_2()
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap_3()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(icon(ic, 14.0, theme::text_muted()))
-                        .child(
-                            div()
-                                .text_sm()
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(theme::white())
-                                .child(title),
-                        ),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(theme::text_muted())
-                        .whitespace_nowrap()
-                        .child(active_meta),
-                ),
-        )
-        .child(div().w_full().h(px(1.)).bg(theme::hairline()))
+fn btn_b(id: SharedString, l: SharedString, ic: Option<Icon>, bg: Hsla, hv: Hsla, fg: Hsla, bc: Option<Hsla>, h: f32, cb: impl Fn(&ClickEvent, &mut Window, &mut gpui::App) + 'static) -> gpui::Stateful<gpui::Div> {
+    let mut b = div().id(id).h(px(h)).px_2p5().rounded(px(7.)).bg(bg).hover(move |s| s.bg(hv)).cursor_pointer().flex().items_center().gap_1p5().flex_shrink_0().on_click(cb);
+    if let Some(c) = bc { b = b.border_1().border_color(c); }
+    if let Some(i) = ic { b = b.child(icon(i, 12.5, fg)); }
+    b.child(lbl(l, fg, FontWeight::SEMIBOLD))
 }
-
-fn card_shell() -> gpui::Div {
-    div()
-        .w_full()
-        .p_4()
-        .rounded(px(10.))
-        .bg(theme::bg_card())
-        .border_1()
-        .border_color(theme::hairline())
-        .flex()
-        .flex_col()
-        .gap_3()
+fn seg(id: &'static str, l: &'static str, on: bool, cb: impl Fn(&ClickEvent, &mut Window, &mut gpui::App) + 'static) -> gpui::Stateful<gpui::Div> {
+    let (a, ah) = (theme::accent_gold(), theme::accent_gold_hover());
+    let (bg, hv, fg) = if on { (a, ah, ink(a)) } else { (theme::bg_chip(), theme::bg_chip_hover(), theme::text_secondary()) };
+    btn_b(id.into(), l.into(), None, bg, hv, fg, None, 26., cb)
 }
-
-fn two_col(wide: bool, left: gpui::Div, right: gpui::Div) -> gpui::Div {
-    if wide {
-        div()
-            .w_full()
-            .flex()
-            .items_stretch()
-            .gap_2p5()
-            .child(div().flex_1().min_w_0().flex().child(left))
-            .child(div().flex_1().min_w_0().flex().child(right))
-    } else {
-        div()
-            .w_full()
-            .flex()
-            .flex_col()
-            .gap_2p5()
-            .child(left)
-            .child(right)
-    }
+fn chip(id: impl Into<SharedString>, l: impl Into<SharedString>, ic: Option<Icon>, cb: impl Fn(&ClickEvent, &mut Window, &mut gpui::App) + 'static) -> gpui::Stateful<gpui::Div> {
+    btn_b(id.into(), l.into(), ic, theme::bg_chip(), theme::bg_chip_hover(), theme::white(), None, 28., cb)
 }
-
-fn status_badge(label: impl Into<SharedString>, active: bool, accent: Hsla) -> gpui::Div {
-    div()
-        .px_2()
-        .h(px(22.))
-        .rounded(px(6.))
-        .bg(if active {
-            theme::with_alpha(accent, 0.14)
-        } else {
-            rgba(0xffffff0a).into()
-        })
-        .border_1()
-        .border_color(if active {
-            theme::with_alpha(accent, 0.34)
-        } else {
-            theme::hairline()
-        })
-        .flex()
-        .items_center()
-        .gap_1p5()
-        .flex_shrink_0()
-        .child(
-            div()
-                .size(px(5.))
-                .rounded_full()
-                .bg(if active { accent } else { theme::text_muted() }),
-        )
-        .child(
-            div()
-                .text_xs()
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(if active {
-                    theme::white()
-                } else {
-                    theme::text_secondary()
-                })
-                .whitespace_nowrap()
-                .child(label.into()),
-        )
+fn pri(id: &'static str, l: &'static str, ic: Option<Icon>, cb: impl Fn(&ClickEvent, &mut Window, &mut gpui::App) + 'static) -> gpui::Stateful<gpui::Div> {
+    let a = theme::accent_gold();
+    btn_b(id.into(), l.into(), ic, a, theme::accent_gold_hover(), ink(a), None, 28., cb)
+}
+fn opt_btn(primary: bool, id: &'static str, l: &'static str, ic: Icon, cb: impl Fn(&ClickEvent, &mut Window, &mut gpui::App) + 'static) -> gpui::Stateful<gpui::Div> {
+    if primary { pri(id, l, Some(ic), cb) } else { chip(id, l, Some(ic), cb) }
+}
+fn dng(id: impl Into<SharedString>, l: &'static str, ic: Icon, cb: impl Fn(&ClickEvent, &mut Window, &mut gpui::App) + 'static) -> gpui::Stateful<gpui::Div> {
+    let r = theme::danger_red();
+    btn_b(id.into(), l.into(), Some(ic), theme::with_alpha(r, 0.16), theme::with_alpha(r, 0.28), theme::white(), Some(theme::with_alpha(r, 0.35)), 28., cb)
 }
 
 impl YmApp {
-    fn resolve_track_label(&self, track_id: &str) -> String {
-        if let Some(ref cur) = self.ui.current_track {
-            if cur.id == track_id {
-                return format!("{} — {}", cur.display_title(), cur.artist_names());
+    fn track_lbl(&self, tid: &str) -> String {
+        if let Some(c) = self.ui.current_track.as_ref().filter(|t| t.id == tid) {
+            return format!("{} — {}", c.display_title(), c.artist_names());
+        }
+        for list in [&self.ui.queue, &self.ui.liked_tracks, &self.ui.history_tracks] {
+            if let Some(t) = list.iter().find(|t| t.id == tid) {
+                return format!("{} — {}", t.display_title(), t.artist_names());
             }
         }
-        for list in [
-            self.ui.queue.as_slice(),
-            self.ui.liked_tracks.as_slice(),
-            self.ui.history_tracks.as_slice(),
-        ] {
-            if let Some(tr) = list.iter().find(|t| t.id == track_id) {
-                return format!("{} — {}", tr.display_title(), tr.artist_names());
-            }
-        }
-        format!("ID {track_id}")
+        format!("ID {tid}")
     }
 
-    fn resolve_combine_pair(&self) -> (Option<(u64, u64)>, Option<(u64, u64)>) {
+    fn combine_pair(&self) -> (Option<(u64, u64)>, Option<(u64, u64)>) {
         let pls = &self.ui.playlists;
-        let has_key = |k: (u64, u64)| pls.iter().any(|p| p.owner_uid() == k.0 && p.kind == k.1);
-        let a = self
-            .combine_pl_a
-            .filter(|&k| has_key(k))
-            .or_else(|| pls.first().map(|p| (p.owner_uid(), p.kind)));
-        let b = self
-            .combine_pl_b
-            .filter(|&k| has_key(k))
-            .or_else(|| {
-                pls.get(1)
-                    .or_else(|| pls.first())
-                    .map(|p| (p.owner_uid(), p.kind))
-            });
+        let has = |k: (u64, u64)| pls.iter().any(|p| p.owner_uid() == k.0 && p.kind == k.1);
+        let a = self.combine_pl_a.filter(|&k| has(k)).or_else(|| pls.first().map(|p| (p.owner_uid(), p.kind)));
+        let b = self.combine_pl_b.filter(|&k| has(k))
+            .or_else(|| pls.get(1).or_else(|| pls.first()).map(|p| (p.owner_uid(), p.kind)));
         (a, b)
     }
 
-    fn module_toggle_header(
-        &self,
-        row_id: &'static str,
-        toggle_id: &'static str,
-        ic: Icon,
-        title: &'static str,
-        subtitle: impl Into<SharedString>,
-        enabled: bool,
-        field: fn(&mut ModulesConfig) -> &mut bool,
-        cx: &mut Context<Self>,
-    ) -> gpui::Div {
-        let accent = theme::accent_gold();
-        div()
-            .w_full()
-            .flex()
-            .items_start()
-            .justify_between()
-            .gap_3()
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .items_start()
-                    .gap_2p5()
-                    .child(
-                        div()
-                            .mt(px(1.))
-                            .size(px(28.))
-                            .rounded(px(7.))
-                            .bg(if enabled {
-                                theme::with_alpha(accent, 0.12)
-                            } else {
-                                rgba(0xffffff08).into()
-                            })
-                            .border_1()
-                            .border_color(if enabled {
-                                theme::with_alpha(accent, 0.28)
-                            } else {
-                                theme::hairline()
-                            })
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .flex_shrink_0()
-                            .child(icon(
-                                ic,
-                                14.0,
-                                if enabled { accent } else { theme::text_muted() },
-                            )),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap_0p5()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme::white())
-                                    .child(title),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme::text_secondary())
-                                    .child(subtitle.into()),
-                            ),
-                    ),
-            )
-            .child(
-                div()
-                    .id(row_id)
-                    .mt(px(2.))
-                    .flex_shrink_0()
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        let next = !*field(&mut this.ui.settings.modules);
-                        *field(&mut this.ui.settings.modules) = next;
-                        this.core.mutate_modules(move |m| *field(m) = next);
-                        cx.notify();
-                    }))
-                    .child(compact_toggle(toggle_id, enabled)),
-            )
+    fn step_combine(&mut self, is_a: bool, d: isize, cx: &mut Context<Self>) {
+        let len = self.ui.playlists.len();
+        if len == 0 { return; }
+        let (a, b) = self.combine_pair();
+        let idx = if is_a { a } else { b }
+            .and_then(|(o, k)| self.ui.playlists.iter().position(|p| p.owner_uid() == o && p.kind == k))
+            .unwrap_or(0);
+        let p = &self.ui.playlists[((idx as isize + d).rem_euclid(len as isize)) as usize];
+        if is_a { self.combine_pl_a = Some((p.owner_uid(), p.kind)); } else { self.combine_pl_b = Some((p.owner_uid(), p.kind)); }
+        cx.notify();
     }
 
-    fn render_module_input(
+    fn toggle_mod(&mut self, k: &'static str, cx: &mut Context<Self>) {
+        let Some(f) = mod_flag(&mut self.ui.settings.modules, k) else { return; };
+        let next = !*f;
+        *f = next;
+        self.core.mutate_modules(move |c| {
+            if let Some(s) = mod_flag(c, k) { *s = next; }
+        });
+        cx.notify();
+    }
+
+    fn set_sp(&mut self, sp: f32, pt: f32, cx: &mut Context<Self>) {
+        self.core.set_speed_pitch(sp, pt);
+        (self.ui.playback_speed, self.ui.pitch_semitones) = (sp, pt);
+        cx.notify();
+    }
+
+    fn set_sleep(&mut self, mins: Option<u64>, cx: &mut Context<Self>) {
+        self.core.set_sleep_timer_mins(mins);
+        self.ui.sleep_timer_end_ts = self.core.state.read().sleep_timer_end_ts;
+        self.ui.sleep_after_current = false;
+        if let Some(m) = mins { self.show_toast(format!("Таймер сна: {m} мин")); }
+        cx.notify();
+    }
+
+    fn export_backup(&mut self, cx: &mut Context<Self>) {
+        match self.core.export_backup_to_downloads() {
+            Ok(p) => self.module_backup_path_input = p.display().to_string(),
+            Err(e) => self.show_toast(format!("Ошибка экспорта: {e}")),
+        }
+        cx.notify();
+    }
+
+    fn import_backup(&mut self, cx: &mut Context<Self>) {
+        let raw = self.module_backup_path_input.trim().to_string();
+        if raw.is_empty() {
+            self.show_toast("Укажи путь к JSON-файлу бэкапа");
+            return cx.notify();
+        }
+        match self.core.import_backup_from_path(expand_tilde(&raw)) {
+            Ok(()) => {
+                let st = self.core.state.read();
+                let m = &st.settings.modules;
+                self.module_wled_input = m.wled_url.clone();
+                self.module_ha_url_input = m.ha_url.clone();
+                self.module_ha_token_input = m.ha_token.clone();
+                self.module_ha_entity_input = m.ha_entity.clone();
+                self.module_jam_url_input = m.jam_last_url.clone();
+                self.module_uncensor_manifest_input = m.uncensor_manifest_url.clone();
+                self.ui.settings = st.settings.clone();
+                self.ui.track_tags = st.track_tags.clone();
+                self.ui.track_ratings = st.track_ratings.clone();
+            }
+            Err(e) => self.show_toast(format!("Ошибка импорта: {e}")),
+        }
+        cx.notify();
+    }
+
+    fn save_lights(&mut self) {
+        let (w, u, t, e) = (
+            self.module_wled_input.trim().to_string(),
+            self.module_ha_url_input.trim().to_string(),
+            self.module_ha_token_input.trim().to_string(),
+            self.module_ha_entity_input.trim().to_string(),
+        );
+        let m = &mut self.ui.settings.modules;
+        (m.wled_url, m.ha_url, m.ha_token, m.ha_entity) = (w.clone(), u.clone(), t.clone(), e.clone());
+        self.core.mutate_modules(move |c| {
+            (c.wled_url, c.ha_url, c.ha_token, c.ha_entity) = (w, u, t, e);
+        });
+    }
+
+    fn inp(
         &self,
         id: &'static str,
         label: &'static str,
         field: ActiveField,
-        value: &str,
-        placeholder: &'static str,
+        val: &str,
+        ph: &'static str,
         secret: bool,
-        clear_fn: fn(&mut Self),
+        clr: fn(&mut Self),
         cx: &mut Context<Self>,
     ) -> gpui::Div {
-        let accent = theme::accent_gold();
-        let focused = self.active_field == field;
-        let recessed = rgba(0x0c0c0fdd);
-
-        let display_text = if value.is_empty() {
-            if focused {
-                format!("{placeholder}|")
-            } else {
-                placeholder.to_string()
-            }
-        } else if focused {
-            format!("{value}|")
+        let foc = self.active_field == field;
+        let disp = if val.is_empty() {
+            if foc { format!("{ph}|") } else { ph.into() }
+        } else if foc {
+            format!("{val}|")
         } else if secret {
-            let char_count = value.chars().count();
-            if char_count > 8 {
-                let tail: String = value
-                    .chars()
-                    .skip(char_count.saturating_sub(4))
-                    .collect();
-                format!("••••••••••••{tail}")
-            } else {
-                "••••••••".to_string()
-            }
+            let n = val.chars().count();
+            if n > 8 { format!("••••••••••••{}", val.chars().skip(n - 4).collect::<String>()) } else { "••••••••".into() }
         } else {
-            value.to_string()
+            val.into()
         };
+        let bc = if foc { theme::with_alpha(theme::accent_gold(), 0.55) } else { theme::hairline() };
+        let tc = if val.is_empty() { theme::text_muted() } else { theme::white() };
+        let on_foc = cx.listener(move |t, _, w, cx| { t.active_field = field; t.focus_handle.focus(w, cx); cx.notify(); });
+        let on_clr = cx.listener(move |t, _, _, cx| { cx.stop_propagation(); clr(t); cx.notify(); });
+        let clr_btn = div().id(SharedString::from(format!("{id}_clr"))).p_1().rounded(px(5.))
+            .hover(|s| s.bg(rgba(0xffffff1a))).cursor_pointer().flex_shrink_0().on_click(on_clr)
+            .child(icon(Icon::Close, 11.0, theme::text_muted()));
 
-        let mut wrap = div().flex_1().min_w_0().flex().flex_col().gap_1();
+        let mut wrap = col(4.).flex_1().min_w_0();
         if !label.is_empty() {
-            wrap = wrap.child(
-                div()
-                    .text_xs()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(theme::text_secondary())
-                    .child(label),
-            );
+            wrap = wrap.child(lbl(label, theme::text_secondary(), FontWeight::MEDIUM));
         }
-
-        let clear_id = SharedString::from(format!("{id}_clr"));
-        wrap.child(
-            div()
-                .id(id)
-                .w_full()
-                .h(px(34.))
-                .px_3()
-                .rounded(px(7.))
-                .bg(recessed)
-                .border_1()
-                .border_color(if focused {
-                    theme::with_alpha(accent, 0.55)
-                } else {
-                    theme::hairline()
-                })
-                .cursor_text()
-                .flex()
-                .items_center()
-                .gap_2()
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.active_field = field;
-                    this.focus_handle.focus(window, cx);
-                    cx.notify();
-                }))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_xs()
-                        .text_color(if value.is_empty() {
-                            theme::text_muted()
-                        } else {
-                            theme::white()
-                        })
-                        .child(display_text),
-                )
-                .when(!value.is_empty(), |d| {
-                    d.child(
-                        div()
-                            .id(clear_id)
-                            .p_1()
-                            .rounded(px(5.))
-                            .hover(|s| s.bg(rgba(0xffffff1a)))
-                            .cursor_pointer()
-                            .flex_shrink_0()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                clear_fn(this);
-                                cx.notify();
-                            }))
-                            .child(icon(Icon::Close, 11.0, theme::text_muted())),
-                    )
-                }),
-        )
+        let box_el = row(8.).id(id).w_full().h(px(32.)).px_3().rounded(px(7.))
+            .bg(theme::bg_input()).border_1().border_color(bc).cursor_text().on_click(on_foc)
+            .child(div().flex_1().min_w_0().truncate().text_xs().text_color(tc).child(disp))
+            .when(!val.is_empty(), |d| d.child(clr_btn));
+        wrap.child(box_el)
     }
 
-    fn render_combine_playlist_picker(
-        &self,
-        is_a: bool,
-        selected: Option<(u64, u64)>,
-        cx: &mut Context<Self>,
-    ) -> gpui::Div {
-        let accent = theme::accent_gold();
-        let ink = accent_ink(accent);
-        let pls = &self.ui.playlists;
-        let tag = if is_a { "Плейлист A" } else { "Плейлист B" };
-        let prev_id = if is_a {
-            "mod_comb_a_prev"
-        } else {
-            "mod_comb_b_prev"
-        };
-        let next_id = if is_a {
-            "mod_comb_a_next"
-        } else {
-            "mod_comb_b_next"
-        };
-
-        let cur_idx = selected.and_then(|(o, k)| {
-            pls.iter()
-                .position(|p| p.owner_uid() == o && p.kind == k)
-        });
-        let cur_label = cur_idx
-            .and_then(|i| pls.get(i))
-            .map(|p| format!("{} ({})", truncate(&p.title, 26), p.track_count))
-            .unwrap_or_else(|| "Не выбран".to_string());
-        let idx_badge = cur_idx
-            .map(|i| format!("{}/{}", i + 1, pls.len()))
-            .unwrap_or_else(|| "—".to_string());
-
-        let mut box_el = div()
-            .flex_1()
-            .min_w_0()
-            .p_2p5()
-            .rounded(px(8.))
-            .bg(rgba(0xffffff08))
-            .border_1()
-            .border_color(theme::hairline())
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme::text_secondary())
-                            .whitespace_nowrap()
-                            .child(tag),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme::text_muted())
-                            .whitespace_nowrap()
-                            .child(idx_badge),
-                    ),
-            )
-            .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .items_center()
-                    .gap_1p5()
-                    .child(
-                        div()
-                            .id(prev_id)
-                            .size(px(28.))
-                            .rounded(px(6.))
-                            .bg(theme::bg_chip())
-                            .hover(|s| s.bg(theme::bg_chip_hover()))
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .flex_shrink_0()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                let len = this.ui.playlists.len();
-                                if len == 0 {
-                                    return;
-                                }
-                                let (cur_a, cur_b) = this.resolve_combine_pair();
-                                let cur = if is_a { cur_a } else { cur_b };
-                                let idx = cur
-                                    .and_then(|(o, k)| {
-                                        this.ui
-                                            .playlists
-                                            .iter()
-                                            .position(|p| p.owner_uid() == o && p.kind == k)
-                                    })
-                                    .unwrap_or(0);
-                                let prev = if idx == 0 { len - 1 } else { idx - 1 };
-                                let p = &this.ui.playlists[prev];
-                                let key = Some((p.owner_uid(), p.kind));
-                                if is_a {
-                                    this.combine_pl_a = key;
-                                } else {
-                                    this.combine_pl_b = key;
-                                }
-                                cx.notify();
-                            }))
-                            .child(icon(Icon::Back, 13.0, theme::white())),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .h(px(28.))
-                            .px_2p5()
-                            .rounded(px(6.))
-                            .bg(rgba(0x0c0c0fdd))
-                            .border_1()
-                            .border_color(theme::hairline())
-                            .flex()
-                            .items_center()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_xs()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(theme::white())
-                                    .child(cur_label),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id(next_id)
-                            .size(px(28.))
-                            .rounded(px(6.))
-                            .bg(theme::bg_chip())
-                            .hover(|s| s.bg(theme::bg_chip_hover()))
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .flex_shrink_0()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                let len = this.ui.playlists.len();
-                                if len == 0 {
-                                    return;
-                                }
-                                let (cur_a, cur_b) = this.resolve_combine_pair();
-                                let cur = if is_a { cur_a } else { cur_b };
-                                let idx = cur
-                                    .and_then(|(o, k)| {
-                                        this.ui
-                                            .playlists
-                                            .iter()
-                                            .position(|p| p.owner_uid() == o && p.kind == k)
-                                    })
-                                    .unwrap_or(0);
-                                let next = (idx + 1) % len;
-                                let p = &this.ui.playlists[next];
-                                let key = Some((p.owner_uid(), p.kind));
-                                if is_a {
-                                    this.combine_pl_a = key;
-                                } else {
-                                    this.combine_pl_b = key;
-                                }
-                                cx.notify();
-                            }))
-                            .child(icon(Icon::Forward, 13.0, theme::white())),
-                    ),
-            );
-
-        if !pls.is_empty() {
-            let mut chips = div().w_full().flex().flex_wrap().gap_1p5();
-            for (idx, pl) in pls.iter().take(12).enumerate() {
-                let owner = pl.owner_uid();
-                let kind = pl.kind;
-                let is_sel = selected == Some((owner, kind));
-                let chip_id = SharedString::from(format!(
-                    "mod_comb_{}_ch_{idx}",
-                    if is_a { "a" } else { "b" }
-                ));
-                let chip_label = truncate(&pl.title, 18);
-                chips = chips.child(
-                    div()
-                        .id(chip_id)
-                        .h(px(24.))
-                        .px_2()
-                        .rounded(px(6.))
-                        .bg(if is_sel { accent } else { theme::bg_chip() })
-                        .hover(move |s| {
-                            s.bg(if is_sel {
-                                theme::accent_gold_hover()
-                            } else {
-                                theme::bg_chip_hover()
-                            })
-                        })
-                        .cursor_pointer()
-                        .flex()
-                        .items_center()
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if is_a {
-                                this.combine_pl_a = Some((owner, kind));
-                            } else {
-                                this.combine_pl_b = Some((owner, kind));
-                            }
-                            cx.notify();
-                        }))
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(if is_sel {
-                                    FontWeight::SEMIBOLD
-                                } else {
-                                    FontWeight::NORMAL
-                                })
-                                .text_color(if is_sel { ink } else { theme::text_secondary() })
-                                .whitespace_nowrap()
-                                .child(chip_label),
-                        ),
-                );
+    fn summary(&self, key: &'static str) -> String {
+        let m = &self.ui.settings.modules;
+        let sp = if self.ui.playback_speed > 0.1 { self.ui.playback_speed } else { 1.0 };
+        let pt = self.ui.pitch_semitones;
+        match key {
+            "speed_pitch" if m.speed_pitch || (sp - 1.0).abs() > 0.01 || pt.abs() > 0.05 => {
+                let p = if pt.abs() < 0.05 { "0 st".into() } else { format!("{pt:+.0} st") };
+                format!("{sp:.2}× · {p}")
             }
-            box_el = box_el.child(chips);
-        }
-
-        box_el
-    }
-
-    // ─────────────────────────── Section 1: Audio & Playback ───────────────────────────
-
-    fn render_speed_pitch_card(&self, cx: &mut Context<Self>) -> gpui::Div {
-        let m = &self.ui.settings.modules;
-        let accent = theme::accent_gold();
-        let accent_hover = theme::accent_gold_hover();
-        let ink = accent_ink(accent);
-
-        let cur_speed = if self.ui.playback_speed > 0.1 {
-            self.ui.playback_speed
-        } else {
-            1.0
-        };
-        let cur_pitch = self.ui.pitch_semitones;
-        let modified = (cur_speed - 1.0).abs() > 0.01 || cur_pitch.abs() > 0.05;
-        let readout = format!("{cur_speed:.2}× · {}", format_pitch_label(cur_pitch));
-
-        let speed_presets: [(&'static str, &'static str, f32); 5] = [
-            ("mod_sp_080", "0.8× Slowed", 0.80),
-            ("mod_sp_085", "0.85×", 0.85),
-            ("mod_sp_100", "1.0× Норма", 1.00),
-            ("mod_sp_115", "1.15×", 1.15),
-            ("mod_sp_125", "1.25× Nightcore", 1.25),
-        ];
-
-        let mut speed_row = div().flex().items_center().flex_wrap().gap_1p5().child(
-            div()
-                .w(px(74.))
-                .text_xs()
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(theme::text_muted())
-                .whitespace_nowrap()
-                .child("Скорость"),
-        );
-        for (id, label, val) in speed_presets {
-            let active = (cur_speed - val).abs() < 0.015;
-            speed_row = speed_row.child(
-                div()
-                    .id(id)
-                    .h(px(28.))
-                    .px_2p5()
-                    .rounded(px(7.))
-                    .bg(if active { accent } else { theme::bg_chip() })
-                    .hover(move |s| {
-                        s.bg(if active {
-                            accent_hover
-                        } else {
-                            theme::bg_chip_hover()
-                        })
-                    })
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        let pitch = this.ui.pitch_semitones;
-                        this.core.set_speed_pitch(val, pitch);
-                        this.ui.playback_speed = val;
-                        cx.notify();
-                    }))
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(if active {
-                                FontWeight::SEMIBOLD
-                            } else {
-                                FontWeight::MEDIUM
-                            })
-                            .text_color(if active { ink } else { theme::white() })
-                            .whitespace_nowrap()
-                            .child(label),
-                    ),
-            );
-        }
-
-        let pitch_steps: [(&'static str, &'static str, f32); 5] = [
-            ("mod_pt_m2", "-2 st", -2.0),
-            ("mod_pt_m1", "-1 st", -1.0),
-            ("mod_pt_0", "0", 0.0),
-            ("mod_pt_p1", "+1 st", 1.0),
-            ("mod_pt_p2", "+2 st", 2.0),
-        ];
-
-        let mut pitch_row = div().flex().items_center().flex_wrap().gap_1p5().child(
-            div()
-                .w(px(74.))
-                .text_xs()
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(theme::text_muted())
-                .whitespace_nowrap()
-                .child("Тональность"),
-        );
-        for (id, label, st) in pitch_steps {
-            let active = (cur_pitch - st).abs() < 0.25;
-            pitch_row = pitch_row.child(
-                div()
-                    .id(id)
-                    .h(px(28.))
-                    .px_2p5()
-                    .rounded(px(7.))
-                    .bg(if active { accent } else { theme::bg_chip() })
-                    .hover(move |s| {
-                        s.bg(if active {
-                            accent_hover
-                        } else {
-                            theme::bg_chip_hover()
-                        })
-                    })
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        let sp = if this.ui.playback_speed > 0.1 {
-                            this.ui.playback_speed
-                        } else {
-                            1.0
-                        };
-                        this.core.set_speed_pitch(sp, st);
-                        this.ui.playback_speed = sp;
-                        this.ui.pitch_semitones = st;
-                        cx.notify();
-                    }))
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(if active {
-                                FontWeight::SEMIBOLD
-                            } else {
-                                FontWeight::MEDIUM
-                            })
-                            .text_color(if active { ink } else { theme::white() })
-                            .whitespace_nowrap()
-                            .child(label),
-                    ),
-            );
-        }
-
-        if modified {
-            pitch_row = pitch_row.child(
-                div()
-                    .id("mod_sp_reset")
-                    .ml_1()
-                    .h(px(28.))
-                    .px_2p5()
-                    .rounded(px(7.))
-                    .bg(rgba(0xffffff0a))
-                    .border_1()
-                    .border_color(theme::hairline())
-                    .hover(|s| s.bg(theme::bg_chip_hover()))
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.core.set_speed_pitch(1.0, 0.0);
-                        this.ui.playback_speed = 1.0;
-                        this.ui.pitch_semitones = 0.0;
-                        cx.notify();
-                    }))
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme::text_secondary())
-                            .whitespace_nowrap()
-                            .child("Сброс"),
-                    ),
-            );
-        }
-
-        card_shell()
-            .child(self.module_toggle_header(
-                "mod_tog_speed_pitch",
-                "mod_sw_speed_pitch",
-                Icon::Sliders,
-                "Скорость и тон (Speed & Pitch)",
-                "Нативный ресемплинг в реальном времени для Slowed / Nightcore и сдвига тональности.",
-                m.speed_pitch,
-                |cfg| &mut cfg.speed_pitch,
-                cx,
-            ))
-            .child(
-                div()
-                    .pt_3()
-                    .border_t_1()
-                    .border_color(theme::hairline())
-                    .flex()
-                    .flex_col()
-                    .gap_2p5()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .child(speed_row)
-                            .child(status_badge(readout, modified, accent)),
-                    )
-                    .child(pitch_row),
-            )
-    }
-
-    fn render_ab_loop_card(&self, cx: &mut Context<Self>) -> gpui::Div {
-        let m = &self.ui.settings.modules;
-        let accent = theme::accent_gold();
-        let accent_hover = theme::accent_gold_hover();
-        let ink = accent_ink(accent);
-
-        let (ab_status, ab_active) = match (self.ui.ab_loop_a, self.ui.ab_loop_b) {
-            (Some(a), Some(b)) => (
-                format!("A {} — B {}", theme::format_mmss(a), theme::format_mmss(b)),
-                true,
-            ),
-            (Some(a), None) => (format!("Точка A: {} (ждёт B)", theme::format_mmss(a)), true),
-            (None, _) => ("Петля не задана".to_string(), false),
-        };
-
-        card_shell()
-            .child(self.module_toggle_header(
-                "mod_tog_ab_loop",
-                "mod_sw_ab_loop",
-                Icon::Repeat,
-                "A–B петля",
-                "Зацикливание выбранного фрагмента трека между точками A и B.",
-                m.ab_loop,
-                |cfg| &mut cfg.ab_loop,
-                cx,
-            ))
-            .child(
-                div()
-                    .pt_3()
-                    .border_t_1()
-                    .border_color(theme::hairline())
-                    .flex()
-                    .flex_col()
-                    .gap_2p5()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .child(status_badge(ab_status, ab_active, accent)),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .flex_wrap()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .id("mod_ab_cycle")
-                                    .h(px(30.))
-                                    .px_3()
-                                    .rounded(px(7.))
-                                    .bg(if ab_active { accent } else { theme::bg_chip() })
-                                    .hover(move |s| {
-                                        s.bg(if ab_active {
-                                            accent_hover
-                                        } else {
-                                            theme::bg_chip_hover()
-                                        })
-                                    })
-                                    .cursor_pointer()
-                                    .flex()
-                                    .items_center()
-                                    .gap_1p5()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.core.cycle_ab_loop();
-                                        let st = this.core.state.read();
-                                        this.ui.ab_loop_a = st.ab_loop_a;
-                                        this.ui.ab_loop_b = st.ab_loop_b;
-                                        drop(st);
-                                        cx.notify();
-                                    }))
-                                    .child(icon(
-                                        Icon::Repeat,
-                                        13.0,
-                                        if ab_active { ink } else { theme::white() },
-                                    ))
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(if ab_active {
-                                                ink
-                                            } else {
-                                                theme::white()
-                                            })
-                                            .whitespace_nowrap()
-                                            .child("Поставить A / B / Сброс"),
-                                    ),
-                            )
-                            .when(self.ui.ab_loop_a.is_some(), |d| {
-                                d.child(
-                                    div()
-                                        .id("mod_ab_clear")
-                                        .h(px(30.))
-                                        .px_2p5()
-                                        .rounded(px(7.))
-                                        .bg(rgba(0xffffff0a))
-                                        .border_1()
-                                        .border_color(theme::hairline())
-                                        .hover(|s| s.bg(theme::bg_chip_hover()))
-                                        .cursor_pointer()
-                                        .flex()
-                                        .items_center()
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.core.clear_ab_loop();
-                                            this.ui.ab_loop_a = None;
-                                            this.ui.ab_loop_b = None;
-                                            cx.notify();
-                                        }))
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(theme::text_secondary())
-                                                .whitespace_nowrap()
-                                                .child("Очистить"),
-                                        ),
-                                )
-                            }),
-                    ),
-            )
-    }
-
-    fn render_sleep_timer_card(&self, cx: &mut Context<Self>) -> gpui::Div {
-        let m = &self.ui.settings.modules;
-        let accent = theme::accent_gold();
-        let accent_hover = theme::accent_gold_hover();
-        let ink = accent_ink(accent);
-
-        let now_ts = chrono::Utc::now().timestamp();
-        let (timer_label, timer_active) = if self.ui.sleep_after_current {
-            ("Пауза после трека".to_string(), true)
-        } else if let Some(end_ts) = self.ui.sleep_timer_end_ts {
-            let rem = (end_ts - now_ts).max(0);
-            (format!("Осталось {}", format_countdown_secs(rem)), true)
-        } else {
-            ("Выключен".to_string(), false)
-        };
-
-        let is_off = !self.ui.sleep_after_current && self.ui.sleep_timer_end_ts.is_none();
-        let mins_presets: [(&'static str, &'static str, u64); 4] = [
-            ("mod_slp_15", "15 мин", 15),
-            ("mod_slp_30", "30 мин", 30),
-            ("mod_slp_45", "45 мин", 45),
-            ("mod_slp_60", "60 мин", 60),
-        ];
-
-        let mut btns = div().flex().items_center().flex_wrap().gap_1p5().child(
-            div()
-                .id("mod_slp_off")
-                .h(px(28.))
-                .px_2p5()
-                .rounded(px(7.))
-                .bg(if is_off {
-                    theme::bg_chip_hover()
-                } else {
-                    theme::bg_chip()
-                })
-                .hover(|s| s.bg(theme::bg_chip_hover()))
-                .cursor_pointer()
-                .flex()
-                .items_center()
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.core.set_sleep_timer_mins(None);
-                    this.ui.sleep_timer_end_ts = None;
-                    this.ui.sleep_after_current = false;
-                    cx.notify();
-                }))
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(if is_off {
-                            theme::white()
-                        } else {
-                            theme::text_secondary()
-                        })
-                        .whitespace_nowrap()
-                        .child("Выкл"),
-                ),
-        );
-
-        for (id, label, mins) in mins_presets {
-            btns = btns.child(
-                div()
-                    .id(id)
-                    .h(px(28.))
-                    .px_2p5()
-                    .rounded(px(7.))
-                    .bg(theme::bg_chip())
-                    .hover(|s| s.bg(theme::bg_chip_hover()))
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.core.set_sleep_timer_mins(Some(mins));
-                        let st = this.core.state.read();
-                        this.ui.sleep_timer_end_ts = st.sleep_timer_end_ts;
-                        this.ui.sleep_after_current = false;
-                        drop(st);
-                        this.show_toast(format!("Таймер сна: {mins} мин"));
-                        cx.notify();
-                    }))
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme::white())
-                            .whitespace_nowrap()
-                            .child(label),
-                    ),
-            );
-        }
-
-        let after_on = self.ui.sleep_after_current;
-        btns = btns.child(
-            div()
-                .id("mod_slp_after")
-                .h(px(28.))
-                .px_2p5()
-                .rounded(px(7.))
-                .bg(if after_on { accent } else { theme::bg_chip() })
-                .hover(move |s| {
-                    s.bg(if after_on {
-                        accent_hover
-                    } else {
-                        theme::bg_chip_hover()
-                    })
-                })
-                .cursor_pointer()
-                .flex()
-                .items_center()
-                .on_click(cx.listener(|this, _, _, cx| {
-                    let next = !this.ui.sleep_after_current;
-                    this.core.set_sleep_after_current(next);
-                    this.ui.sleep_after_current = next;
-                    if next {
-                        this.ui.sleep_timer_end_ts = None;
-                        this.show_toast("Пауза после текущего трека");
-                    }
-                    cx.notify();
-                }))
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(if after_on {
-                            FontWeight::SEMIBOLD
-                        } else {
-                            FontWeight::MEDIUM
-                        })
-                        .text_color(if after_on { ink } else { theme::white() })
-                        .whitespace_nowrap()
-                        .child("После трека"),
-                ),
-        );
-
-        card_shell()
-            .child(self.module_toggle_header(
-                "mod_tog_sleep_timer",
-                "mod_sw_sleep_timer",
-                Icon::History,
-                "Таймер сна",
-                "Плавное затухание громкости и автоматическая пауза по таймеру.",
-                m.sleep_timer,
-                |cfg| &mut cfg.sleep_timer,
-                cx,
-            ))
-            .child(
-                div()
-                    .pt_3()
-                    .border_t_1()
-                    .border_color(theme::hairline())
-                    .flex()
-                    .flex_col()
-                    .gap_2p5()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(status_badge(timer_label, timer_active, accent)),
-                    )
-                    .child(btns),
-            )
-    }
-
-    fn render_uncensor_card(&self, cx: &mut Context<Self>) -> gpui::Div {
-        let m = &self.ui.settings.modules;
-        let accent = theme::accent_gold();
-        let accent_hover = theme::accent_gold_hover();
-        let ink = accent_ink(accent);
-
-        let mut overrides: Vec<(String, String)> = m
-            .local_audio_overrides
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-        overrides.sort_by(|a, b| a.0.cmp(&b.0));
-
-        let cur_track = self.ui.current_track.clone();
-        let uncensor_badge = self.ui.current_track_uncensor_badge.clone();
-
-        let mut list = div().w_full().flex().flex_col().gap_1p5();
-        if overrides.is_empty() {
-            list = list.child(
-                div()
-                    .text_xs()
-                    .text_color(theme::text_muted())
-                    .child("Локальные подмены не настроены. Можно привязать свой FLAC/MP3 к любому треку."),
-            );
-        } else {
-            for (idx, (tid, path)) in overrides.into_iter().enumerate() {
-                let label = self.resolve_track_label(&tid);
-                let del_id = SharedString::from(format!("mod_ov_del_{idx}"));
-                let tid_rm = tid.clone();
-                list = list.child(
-                    div()
-                        .w_full()
-                        .px_3()
-                        .py_2()
-                        .rounded(px(7.))
-                        .bg(rgba(0xffffff08))
-                        .border_1()
-                        .border_color(theme::hairline())
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_3()
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .gap_0p5()
-                                .child(
-                                    div()
-                                        .truncate()
-                                        .text_xs()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(theme::white())
-                                        .child(label),
-                                )
-                                .child(
-                                    div()
-                                        .truncate()
-                                        .text_xs()
-                                        .text_color(theme::text_muted())
-                                        .child(format!("#{tid} · {path}")),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .id(del_id)
-                                .h(px(26.))
-                                .px_2()
-                                .rounded(px(6.))
-                                .bg(theme::bg_chip())
-                                .hover(|s| s.bg(theme::with_alpha(theme::danger_red(), 0.25)))
-                                .cursor_pointer()
-                                .flex()
-                                .items_center()
-                                .gap_1()
-                                .flex_shrink_0()
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.core.clear_local_audio_override(&tid_rm);
-                                    this.ui
-                                        .settings
-                                        .modules
-                                        .local_audio_overrides
-                                        .remove(&tid_rm);
-                                    cx.notify();
-                                }))
-                                .child(icon(Icon::Close, 11.0, theme::text_secondary()))
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(theme::text_secondary())
-                                        .whitespace_nowrap()
-                                        .child("Удалить"),
-                                ),
-                        ),
-                );
+            "ab_loop" => match (self.ui.ab_loop_a, self.ui.ab_loop_b) {
+                (Some(_), Some(_)) => "A–B активна".into(),
+                (Some(a), None) => format!("A: {}", theme::format_mmss(a)),
+                _ => String::new(),
+            },
+            "sleep_timer" if self.ui.sleep_after_current => "После трека".into(),
+            "sleep_timer" => self.ui.sleep_timer_end_ts.map(|e| fmt_cd((e - chrono::Utc::now().timestamp()).max(0))).unwrap_or_default(),
+            "uncensor" => self.ui.current_track_uncensor_badge.clone()
+                .or_else(|| (self.ui.uncensor_manifest_count > 0).then(|| format!("Манифест: {}", self.ui.uncensor_manifest_count)))
+                .or_else(|| (!m.local_audio_overrides.is_empty()).then(|| format!("{} подмен", m.local_audio_overrides.len())))
+                .unwrap_or_default(),
+            "power_bar" if m.power_bar => "Ctrl+K".into(),
+            "visualizer" if m.visualizer => match m.visualizer_style.as_str() {
+                "wave" => "Волна", "radial" => "Радиальный", _ => "Столбцы",
+            }.into(),
+            "pip_lyrics" if self.pip_window.is_some() => "Открыто".into(),
+            "lyrics_plus" if m.lyrics_plus => m.lyrics_translate_lang.to_uppercase(),
+            "tagify" if !self.ui.track_tags.is_empty() || !self.ui.track_ratings.is_empty() => {
+                format!("{} тег. · {} ★", self.ui.track_tags.len(), self.ui.track_ratings.len())
             }
+            "playlist_tools" if !self.ui.playlists.is_empty() => format!("{} плейл.", self.ui.playlists.len()),
+            "bookmarks" if !m.bookmarks.is_empty() => format!("{} закл.", m.bookmarks.len()),
+            "trashbin" if !m.blocked_artists.is_empty() || !m.blocked_tracks.is_empty() => {
+                format!("{} скрыто", m.blocked_artists.len() + m.blocked_tracks.len())
+            }
+            "jam" => match self.ui.jam.role {
+                JamRole::Host => format!("Host :{}", m.jam_port),
+                JamRole::Guest => format!("Гость · {}", self.ui.jam.peer_count),
+                JamRole::Off => String::new(),
+            },
+            "dynamic_lights" if m.dynamic_lights && (!m.wled_url.trim().is_empty() || !m.ha_url.trim().is_empty()) => {
+                "Подключено".into()
+            }
+            _ => String::new(),
         }
-
-        card_shell()
-            .child(self.module_toggle_header(
-                "mod_tog_prefer_original",
-                "mod_sw_prefer_original",
-                Icon::Note,
-                "Предпочитать оригинальные / Explicit версии из каталога Яндекса",
-                "Проверяет track.substituted и ищет официального Explicit / оригинального двойника в каталоге Яндекса, а также подхватывает локальные аудиофайлы.",
-                m.prefer_original_tracks,
-                |cfg| &mut cfg.prefer_original_tracks,
-                cx,
-            ))
-            .child(
-                div()
-                    .pt_3()
-                    .border_t_1()
-                    .border_color(theme::hairline())
-                    .flex()
-                    .flex_col()
-                    .gap_2p5()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .flex_wrap()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(theme::text_secondary())
-                                            .whitespace_nowrap()
-                                            .child(format!(
-                                                "Локальные подмены аудио ({})",
-                                                m.local_audio_overrides.len()
-                                            )),
-                                    )
-                                    .when_some(uncensor_badge, |d, badge| {
-                                        d.child(status_badge(badge, true, accent))
-                                    }),
-                            )
-                            .when_some(cur_track, |d, tr| {
-                                let tid = tr.id.clone();
-                                let ttitle = tr.display_title();
-                                let existing = m
-                                    .local_audio_overrides
-                                    .get(&tid)
-                                    .cloned()
-                                    .unwrap_or_default();
-                                d.child(
-                                    div()
-                                        .id("mod_ov_add_cur")
-                                        .h(px(28.))
-                                        .px_3()
-                                        .rounded(px(7.))
-                                        .bg(accent)
-                                        .hover(move |s| s.bg(accent_hover))
-                                        .cursor_pointer()
-                                        .flex()
-                                        .items_center()
-                                        .gap_1p5()
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.open_input_modal(
-                                                InputModal::SetLocalAudioOverride {
-                                                    track_id: tid.clone(),
-                                                    track_title: ttitle.clone(),
-                                                },
-                                                existing.clone(),
-                                                window,
-                                                cx,
-                                            );
-                                        }))
-                                        .child(icon(Icon::Folder, 12.5, ink))
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(ink)
-                                                .whitespace_nowrap()
-                                                .child("Подменить текущий трек…"),
-                                        ),
-                                )
-                            }),
-                    )
-                    .child(list),
-            )
     }
 
-    // ─────────────────────────── Section 2: Visual & Interface ───────────────────────────
+    fn module_row(&self, spec: &ModRow, first: bool, wide: bool, cx: &mut Context<Self>) -> gpui::Div {
+        let &(_, key, sw_id, ic, title, sub, cfg) = spec;
+        let on = is_mod_on(&self.ui.settings.modules, key);
+        let open = cfg && self.expanded_module == Some(key);
+        let sum = self.summary(key);
+        let ic_col = if on { theme::accent_gold() } else { theme::text_muted() };
 
-    fn render_power_bar_card(&self, cx: &mut Context<Self>) -> gpui::Div {
-        let m = &self.ui.settings.modules;
-        card_shell()
-            .child(self.module_toggle_header(
-                "mod_tog_power_bar",
-                "mod_sw_power_bar",
-                Icon::Search,
-                "Power Bar (Ctrl+K)",
-                "Мгновенный поиск треков, плейлистов, страниц и быстрых команд с клавиатуры.",
-                m.power_bar,
-                |cfg| &mut cfg.power_bar,
-                cx,
-            ))
-            .child(
-                div()
-                    .pt_2p5()
-                    .border_t_1()
-                    .border_color(theme::hairline())
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme::text_muted())
-                            .whitespace_nowrap()
-                            .child("Горячая клавиша: Ctrl+K"),
-                    )
-                    .child(
-                        div()
-                            .id("mod_open_powerbar")
-                            .h(px(28.))
-                            .px_3()
-                            .rounded(px(7.))
-                            .bg(theme::bg_chip())
-                            .hover(|s| s.bg(theme::bg_chip_hover()))
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .gap_1p5()
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.power_bar_open = true;
-                                this.active_field = ActiveField::PowerBar;
-                                this.focus_handle.focus(window, cx);
-                                cx.notify();
-                            }))
-                            .child(icon(Icon::Search, 12.5, theme::white()))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme::white())
-                                    .whitespace_nowrap()
-                                    .child("Открыть"),
-                            ),
-                    ),
-            )
-    }
-
-    fn render_pip_lyrics_card(&self, cx: &mut Context<Self>) -> gpui::Div {
-        let m = &self.ui.settings.modules;
-        let accent = theme::accent_gold();
-        let is_open = self.pip_window.is_some();
-
-        card_shell()
-            .child(self.module_toggle_header(
-                "mod_tog_pip_lyrics",
-                "mod_sw_pip_lyrics",
-                Icon::Lyrics,
-                "PiP мини-окно текста",
-                "Отдельное компактное окно поверх других окон с синхронным караоке-текстом.",
-                m.pip_lyrics,
-                |cfg| &mut cfg.pip_lyrics,
-                cx,
-            ))
-            .child(
-                div()
-                    .pt_2p5()
-                    .border_t_1()
-                    .border_color(theme::hairline())
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(status_badge(
-                        if is_open { "Окно открыто" } else { "Скрыто" },
-                        is_open,
-                        accent,
-                    ))
-                    .child(
-                        div()
-                            .id("mod_pip_toggle")
-                            .h(px(28.))
-                            .px_3()
-                            .rounded(px(7.))
-                            .bg(theme::bg_chip())
-                            .hover(|s| s.bg(theme::bg_chip_hover()))
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .gap_1p5()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.toggle_pip_lyrics(cx);
-                            }))
-                            .child(icon(Icon::Fullscreen, 12.5, theme::white()))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme::white())
-                                    .whitespace_nowrap()
-                                    .child("Открыть / скрыть окно"),
-                            ),
-                    ),
-            )
-    }
-
-    fn render_visualizer_card(&self, cx: &mut Context<Self>) -> gpui::Div {
-        let m = &self.ui.settings.modules;
-        let accent = theme::accent_gold();
-        let accent_hover = theme::accent_gold_hover();
-        let ink = accent_ink(accent);
-
-        let styles: [(&'static str, &'static str, &'static str); 3] = [
-            ("mod_vis_bars", "bars", "Столбцы"),
-            ("mod_vis_wave", "wave", "Волна"),
-            ("mod_vis_radial", "radial", "Радиальный"),
-        ];
-
-        let mut seg = div()
-            .p_1()
-            .rounded(px(8.))
-            .bg(rgba(0x0c0c0fdd))
-            .border_1()
-            .border_color(theme::hairline())
-            .flex()
-            .items_center()
-            .gap_1();
-
-        for (id, style_key, label) in styles {
-            let active = m.visualizer_style == style_key;
-            seg = seg.child(
-                div()
-                    .id(id)
-                    .h(px(26.))
-                    .px_2p5()
-                    .rounded(px(6.))
-                    .bg(if active { accent } else { rgba(0x00000000).into() })
-                    .hover(move |s| {
-                        s.bg(if active {
-                            accent_hover
-                        } else {
-                            theme::bg_chip()
-                        })
-                    })
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.ui.settings.modules.visualizer_style = style_key.to_string();
-                        this.core
-                            .mutate_modules(|cfg| cfg.visualizer_style = style_key.to_string());
-                        cx.notify();
-                    }))
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(if active {
-                                FontWeight::SEMIBOLD
-                            } else {
-                                FontWeight::MEDIUM
-                            })
-                            .text_color(if active { ink } else { theme::text_secondary() })
-                            .whitespace_nowrap()
-                            .child(label),
-                    ),
-            );
-        }
-
-        card_shell()
-            .child(self.module_toggle_header(
-                "mod_tog_visualizer",
-                "mod_sw_visualizer",
-                Icon::Wave,
-                "Аудио-визуализатор 120 FPS",
-                "32-полосный FFT-спектр на GPU в реальном времени без нагрузки на CPU.",
-                m.visualizer,
-                |cfg| &mut cfg.visualizer,
-                cx,
-            ))
-            .child(
-                div()
-                    .pt_2p5()
-                    .border_t_1()
-                    .border_color(theme::hairline())
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .flex_wrap()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme::text_muted())
-                            .whitespace_nowrap()
-                            .child("Стиль отображения"),
-                    )
-                    .child(seg),
-            )
-    }
-
-    fn render_lyrics_plus_card(&self, cx: &mut Context<Self>) -> gpui::Div {
-        let m = &self.ui.settings.modules;
-        let accent = theme::accent_gold();
-        let accent_hover = theme::accent_gold_hover();
-        let ink = accent_ink(accent);
-
-        let langs: [(&'static str, &'static str, &'static str); 5] = [
-            ("mod_lyr_ru", "ru", "RU"),
-            ("mod_lyr_en", "en", "EN"),
-            ("mod_lyr_uk", "uk", "UK"),
-            ("mod_lyr_de", "de", "DE"),
-            ("mod_lyr_es", "es", "ES"),
-        ];
-
-        let mut lang_row = div().flex().items_center().flex_wrap().gap_1p5();
-        for (id, code, label) in langs {
-            let active = m.lyrics_translate_lang.eq_ignore_ascii_case(code);
-            lang_row = lang_row.child(
-                div()
-                    .id(id)
-                    .h(px(26.))
-                    .px_2p5()
-                    .rounded(px(6.))
-                    .bg(if active { accent } else { theme::bg_chip() })
-                    .hover(move |s| {
-                        s.bg(if active {
-                            accent_hover
-                        } else {
-                            theme::bg_chip_hover()
-                        })
-                    })
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.ui.settings.modules.lyrics_translate_lang = code.to_string();
-                        this.core
-                            .mutate_modules(|cfg| cfg.lyrics_translate_lang = code.to_string());
-                        cx.notify();
-                    }))
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(if active {
-                                FontWeight::SEMIBOLD
-                            } else {
-                                FontWeight::MEDIUM
-                            })
-                            .text_color(if active { ink } else { theme::white() })
-                            .whitespace_nowrap()
-                            .child(label),
-                    ),
-            );
-        }
-
-        card_shell()
-            .child(self.module_toggle_header(
-                "mod_tog_lyrics_plus",
-                "mod_sw_lyrics_plus",
-                Icon::Lyrics,
-                "Текст+ и перевод",
-                "Построчный перевод текста песни рядом с оригиналом во вкладке текста.",
-                m.lyrics_plus,
-                |cfg| &mut cfg.lyrics_plus,
-                cx,
-            ))
-            .child(
-                div()
-                    .pt_2p5()
-                    .border_t_1()
-                    .border_color(theme::hairline())
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .flex_wrap()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme::text_muted())
-                            .whitespace_nowrap()
-                            .child("Язык перевода"),
-                    )
-                    .child(lang_row),
-            )
-    }
-
-    fn render_cat_jam_card(&self, cx: &mut Context<Self>) -> gpui::Div {
-        let m = &self.ui.settings.modules;
-        card_shell().child(self.module_toggle_header(
-            "mod_tog_cat_jam",
-            "mod_sw_cat_jam",
-            Icon::Note,
-            "Cat Jam (Бит-индикатор)",
-            "Синхронизированный с BPM трека анимированный бит-индикатор в нижней панели плеера.",
-            m.cat_jam,
-            |cfg| &mut cfg.cat_jam,
-            cx,
-        ))
-    }
-
-    // ─────────────────────────── Section 3: Collection, Tags & Tools ───────────────────────────
-
-    fn render_stats_card(&self, cx: &mut Context<Self>) -> gpui::Div {
-        let m = &self.ui.settings.modules;
-        card_shell()
-            .child(self.module_toggle_header(
-                "mod_tog_listening_stats",
-                "mod_sw_listening_stats",
-                Icon::Eq,
-                "Статистика прослушиваний",
-                "Локальный учёт прослушиваний в SQLite: топ треков, артистов и активность по часам.",
-                m.listening_stats,
-                |cfg| &mut cfg.listening_stats,
-                cx,
-            ))
-            .child(
-                div()
-                    .pt_2p5()
-                    .border_t_1()
-                    .border_color(theme::hairline())
-                    .flex()
-                    .items_center()
-                    .justify_end()
-                    .child(
-                        div()
-                            .id("mod_open_stats")
-                            .h(px(28.))
-                            .px_3()
-                            .rounded(px(7.))
-                            .bg(theme::bg_chip())
-                            .hover(|s| s.bg(theme::bg_chip_hover()))
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .gap_1p5()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.navigate(Page::Stats, cx);
-                            }))
-                            .child(icon(Icon::Eq, 12.5, theme::white()))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme::white())
-                                    .whitespace_nowrap()
-                                    .child("Открыть статистику"),
-                            ),
-                    ),
-            )
-    }
-
-    fn render_tagify_card(&self, cx: &mut Context<Self>) -> gpui::Div {
-        let m = &self.ui.settings.modules;
-        let accent = theme::accent_gold();
-        let tagged_cnt = self.ui.track_tags.len();
-        let rated_cnt = self.ui.track_ratings.len();
-
-        card_shell()
-            .child(self.module_toggle_header(
-                "mod_tog_tagify",
-                "mod_sw_tagify",
-                Icon::Star,
-                "Теги и рейтинг ★ (Tagify)",
-                "Пользовательские теги и оценка 1–5 ★ с фильтрацией и сортировкой в коллекции.",
-                m.tagify,
-                |cfg| &mut cfg.tagify,
-                cx,
-            ))
-            .child(
-                div()
-                    .pt_2p5()
-                    .border_t_1()
-                    .border_color(theme::hairline())
-                    .flex()
-                    .items_center()
-                    .flex_wrap()
-                    .gap_2()
-                    .child(status_badge(
-                        format!("С тегами: {tagged_cnt}"),
-                        tagged_cnt > 0,
-                        accent,
-                    ))
-                    .child(status_badge(
-                        format!("С рейтингом: {rated_cnt}"),
-                        rated_cnt > 0,
-                        accent,
-                    )),
-            )
-    }
-
-    fn render_queue_time_card(&self, cx: &mut Context<Self>) -> gpui::Div {
-        let m = &self.ui.settings.modules;
-        card_shell().child(self.module_toggle_header(
-            "mod_tog_queue_time",
-            "mod_sw_queue_time",
-            Icon::Queue,
-            "Оставшееся время очереди",
-            "Точная оставшаяся длительность очереди и расчётное время окончания во вкладке «Очередь».",
-            m.queue_time,
-            |cfg| &mut cfg.queue_time,
-            cx,
-        ))
-    }
-
-    fn render_dj_credits_card(&self, cx: &mut Context<Self>) -> gpui::Div {
-        let m = &self.ui.settings.modules;
-        card_shell().child(self.module_toggle_header(
-            "mod_tog_dj_info_credits",
-            "mod_sw_dj_info_credits",
-            Icon::Artist,
-            "DJ-инфо и авторы трека",
-            "Авторы и продюсеры из Яндекс API (/tracks/{id}/credits), а также тональность Camelot и BPM.",
-            m.dj_info_credits,
-            |cfg| &mut cfg.dj_info_credits,
-            cx,
-        ))
-    }
-
-    fn render_playlist_combiner_card(&self, wide: bool, cx: &mut Context<Self>) -> gpui::Div {
-        let m = &self.ui.settings.modules;
-        let accent = theme::accent_gold();
-        let accent_hover = theme::accent_gold_hover();
-        let ink = accent_ink(accent);
-
-        let (sel_a, sel_b) = self.resolve_combine_pair();
-
-        let modes: [(&'static str, CombineMode, &'static str); 3] = [
-            ("mod_comb_union", CombineMode::Union, "Объединить (A ∪ B)"),
-            (
-                "mod_comb_inter",
-                CombineMode::Intersect,
-                "Пересечение (A ∩ B)",
-            ),
-            ("mod_comb_diff", CombineMode::Difference, "Разность (A \\ B)"),
-        ];
-
-        let mut mode_seg = div()
-            .p_1()
-            .rounded(px(8.))
-            .bg(rgba(0x0c0c0fdd))
-            .border_1()
-            .border_color(theme::hairline())
-            .flex()
-            .items_center()
-            .flex_wrap()
-            .gap_1();
-
-        for (id, mode, label) in modes {
-            let active = self.combine_mode == mode;
-            mode_seg = mode_seg.child(
-                div()
-                    .id(id)
-                    .h(px(26.))
-                    .px_2p5()
-                    .rounded(px(6.))
-                    .bg(if active { accent } else { rgba(0x00000000).into() })
-                    .hover(move |s| {
-                        s.bg(if active {
-                            accent_hover
-                        } else {
-                            theme::bg_chip()
-                        })
-                    })
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.combine_mode = mode;
-                        cx.notify();
-                    }))
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(if active {
-                                FontWeight::SEMIBOLD
-                            } else {
-                                FontWeight::MEDIUM
-                            })
-                            .text_color(if active { ink } else { theme::text_secondary() })
-                            .whitespace_nowrap()
-                            .child(label),
-                    ),
-            );
-        }
-
-        let pickers_block = if self.ui.playlists.is_empty() {
-            div()
-                .text_xs()
-                .text_color(theme::text_muted())
-                .child("Плейлисты ещё не загружены. После синхронизации коллекции здесь появятся твои плейлисты.")
-        } else {
-            two_col(
-                wide,
-                self.render_combine_playlist_picker(true, sel_a, cx),
-                self.render_combine_playlist_picker(false, sel_b, cx),
-            )
-        };
-
-        let title_input = self.render_module_input(
-            "mod_comb_title_in",
-            "",
-            ActiveField::ModuleCombineTitle,
-            &self.combine_title_input,
-            "Название для сохранения (необязательно — иначе только в очередь)",
-            false,
-            |this| this.combine_title_input.clear(),
-            cx,
-        );
-
-        let run_btn = div()
-            .id("mod_comb_run")
-            .h(px(34.))
-            .px_4()
-            .rounded(px(7.))
-            .bg(accent)
-            .hover(move |s| s.bg(accent_hover))
-            .cursor_pointer()
-            .flex()
-            .items_center()
-            .gap_1p5()
-            .flex_shrink_0()
-            .on_click(cx.listener(|this, _, _, cx| {
-                let (a, b) = this.resolve_combine_pair();
-                let (Some((oa, ka)), Some((ob, kb))) = (a, b) else {
-                    this.show_toast("Выбери два плейлиста для комбинатора");
-                    cx.notify();
-                    return;
-                };
-                let mode = this.combine_mode;
-                let save_title = {
-                    let t = this.combine_title_input.trim().to_string();
-                    if t.is_empty() {
-                        None
-                    } else {
-                        Some(t)
-                    }
-                };
-                this.show_toast("Собираю плейлисты…");
-                let c = this.core.clone();
-                this.rt.spawn(async move {
-                    c.combine_playlists(oa, ka, ob, kb, mode, save_title).await;
-                });
+        let text = col(2.).flex_1().min_w_0()
+            .child(div().truncate().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(theme::white()).child(title))
+            .child(div().truncate().text_xs().text_color(theme::text_secondary()).child(sub));
+        let mut left = row(12.).id(SharedString::from(format!("mod_row_{key}"))).flex_1().min_w_0()
+            .child(icon(ic, 16.0, ic_col)).child(text);
+        if cfg {
+            let clk = cx.listener(move |t, _, _, cx| {
+                t.expanded_module = (t.expanded_module != Some(key)).then_some(key);
                 cx.notify();
-            }))
-            .child(icon(Icon::Play, 12.0, ink))
-            .child(
-                div()
-                    .text_xs()
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(ink)
-                    .whitespace_nowrap()
-                    .child("Собрать и включить"),
-            );
-
-        card_shell()
-            .child(self.module_toggle_header(
-                "mod_tog_playlist_tools",
-                "mod_sw_playlist_tools",
-                Icon::Playlist,
-                "Инструменты плейлистов и комбинатор",
-                "Дедупликация, сортировка и теоретико-множественное объединение любых двух плейлистов.",
-                m.playlist_tools,
-                |cfg| &mut cfg.playlist_tools,
-                cx,
-            ))
-            .child(
-                div()
-                    .pt_3()
-                    .border_t_1()
-                    .border_color(theme::hairline())
-                    .flex()
-                    .flex_col()
-                    .gap_2p5()
-                    .child(pickers_block)
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .flex_wrap()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(theme::text_muted())
-                                    .whitespace_nowrap()
-                                    .child("Операция"),
-                            )
-                            .child(mode_seg),
-                    )
-                    .child(
-                        div()
-                            .w_full()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(title_input)
-                            .child(run_btn),
-                    ),
-            )
-    }
-
-    fn render_bookmarks_card(&self, cx: &mut Context<Self>) -> gpui::Div {
-        let m = &self.ui.settings.modules;
-        let accent = theme::accent_gold();
-        let accent_hover = theme::accent_gold_hover();
-        let ink = accent_ink(accent);
-        let has_cur = self.ui.current_track.is_some();
-
-        let mut list = div().w_full().flex().flex_col().gap_1p5();
-        if m.bookmarks.is_empty() {
-            list = list.child(
-                div()
-                    .text_xs()
-                    .text_color(theme::text_muted())
-                    .child("Пока нет сохранённых закладок. Нажми кнопку выше во время прослушивания."),
-            );
-        } else {
-            for (idx, bm) in m.bookmarks.iter().enumerate() {
-                let bm_jump = bm.clone();
-                let bm_id = bm.id.clone();
-                let go_id = SharedString::from(format!("mod_bm_go_{idx}"));
-                let del_id = SharedString::from(format!("mod_bm_del_{idx}"));
-                let time_str = theme::format_mmss(bm.position_secs);
-                let title_line = format!(
-                    "{} — {}",
-                    bm.track.display_title(),
-                    bm.track.artist_names()
-                );
-                let note = bm.note.clone();
-
-                list = list.child(
-                    div()
-                        .id(go_id)
-                        .w_full()
-                        .px_3()
-                        .py_2()
-                        .rounded(px(7.))
-                        .bg(rgba(0xffffff08))
-                        .border_1()
-                        .border_color(theme::hairline())
-                        .hover(|s| s.bg(theme::bg_row_hover()))
-                        .cursor_pointer()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_3()
-                        .on_click(cx.listener(move |this, _, _, _| {
-                            let c = this.core.clone();
-                            let target = bm_jump.clone();
-                            this.rt.spawn(async move {
-                                c.jump_to_bookmark(target).await;
-                            });
-                        }))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .items_center()
-                                .gap_2p5()
-                                .child(icon(Icon::Play, 12.0, accent))
-                                .child(
-                                    div()
-                                        .px_1p5()
-                                        .h(px(20.))
-                                        .rounded(px(5.))
-                                        .bg(theme::with_alpha(accent, 0.14))
-                                        .flex()
-                                        .items_center()
-                                        .flex_shrink_0()
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(accent)
-                                                .whitespace_nowrap()
-                                                .child(time_str),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .flex()
-                                        .flex_col()
-                                        .gap_0p5()
-                                        .child(
-                                            div()
-                                                .truncate()
-                                                .text_xs()
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(theme::white())
-                                                .child(title_line),
-                                        )
-                                        .when(!note.is_empty(), |d| {
-                                            d.child(
-                                                div()
-                                                    .truncate()
-                                                    .text_xs()
-                                                    .text_color(theme::text_secondary())
-                                                    .child(note),
-                                            )
-                                        }),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .id(del_id)
-                                .size(px(26.))
-                                .rounded(px(6.))
-                                .bg(theme::bg_chip())
-                                .hover(|s| s.bg(theme::with_alpha(theme::danger_red(), 0.25)))
-                                .cursor_pointer()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .flex_shrink_0()
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.core.remove_bookmark(&bm_id);
-                                    this.ui
-                                        .settings
-                                        .modules
-                                        .bookmarks
-                                        .retain(|b| b.id != bm_id);
-                                    cx.notify();
-                                }))
-                                .child(icon(Icon::Trash, 12.0, theme::text_secondary())),
-                        ),
-                );
-            }
+            });
+            left = left.cursor_pointer().on_click(clk);
         }
 
-        card_shell()
-            .child(self.module_toggle_header(
-                "mod_tog_bookmarks",
-                "mod_sw_bookmarks",
-                Icon::Pin,
-                "Закладки таймкодов",
-                "Сохранение точных моментов внутри треков с заметками и переходом в один клик.",
-                m.bookmarks_enabled,
-                |cfg| &mut cfg.bookmarks_enabled,
-                cx,
-            ))
-            .child(
-                div()
-                    .pt_3()
-                    .border_t_1()
-                    .border_color(theme::hairline())
-                    .flex()
-                    .flex_col()
-                    .gap_2p5()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .flex_wrap()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme::text_secondary())
-                                    .whitespace_nowrap()
-                                    .child(format!("Сохранённые закладки ({})", m.bookmarks.len())),
-                            )
-                            .child(
-                                div()
-                                    .id("mod_bm_add")
-                                    .h(px(28.))
-                                    .px_3()
-                                    .rounded(px(7.))
-                                    .bg(if has_cur { accent } else { theme::bg_chip() })
-                                    .hover(move |s| {
-                                        s.bg(if has_cur {
-                                            accent_hover
-                                        } else {
-                                            theme::bg_chip_hover()
-                                        })
-                                    })
-                                    .cursor_pointer()
-                                    .flex()
-                                    .items_center()
-                                    .gap_1p5()
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        if this.ui.current_track.is_some() {
-                                            this.open_input_modal(
-                                                InputModal::AddBookmark,
-                                                String::new(),
-                                                window,
-                                                cx,
-                                            );
-                                        } else {
-                                            this.show_toast("Нет активного трека для закладки");
-                                            cx.notify();
-                                        }
-                                    }))
-                                    .child(icon(
-                                        Icon::Plus,
-                                        12.0,
-                                        if has_cur { ink } else { theme::text_muted() },
-                                    ))
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(if has_cur {
-                                                ink
-                                            } else {
-                                                theme::text_muted()
-                                            })
-                                            .whitespace_nowrap()
-                                            .child("Сохранить текущий момент"),
-                                    ),
-                            ),
-                    )
-                    .child(list),
-            )
-    }
-
-    fn render_trashbin_card(&self, cx: &mut Context<Self>) -> gpui::Div {
-        let m = &self.ui.settings.modules;
-
-        let mut artists_wrap = div().w_full().flex().flex_wrap().gap_1p5();
-        if m.blocked_artists.is_empty() {
-            artists_wrap = artists_wrap.child(
-                div()
-                    .text_xs()
-                    .text_color(theme::text_muted())
-                    .child("Нет заблокированных артистов"),
+        let mut right = row(12.).flex_shrink_0();
+        if !sum.is_empty() { right = right.child(lbl(sum, theme::text_muted(), FontWeight::NORMAL)); }
+        if cfg {
+            let (cl, cc) = if open { ("Свернуть", theme::accent_gold()) } else { ("Настроить", theme::text_muted()) };
+            let clk = cx.listener(move |t, _, _, cx| {
+                t.expanded_module = (t.expanded_module != Some(key)).then_some(key);
+                cx.notify();
+            });
+            let c_el = lbl(cl, cc, FontWeight::MEDIUM).hover(|s| s.text_color(theme::white()));
+            right = right.child(
+                div().id(SharedString::from(format!("mod_cfg_{key}"))).h(px(26.)).px_2p5().rounded(px(6.))
+                    .hover(|s| s.bg(theme::bg_chip())).cursor_pointer().flex().items_center().on_click(clk).child(c_el),
             );
-        } else {
-            for (idx, artist) in m.blocked_artists.iter().enumerate() {
-                let id = SharedString::from(format!("mod_tb_art_{idx}"));
-                let artist_rm = artist.clone();
-                artists_wrap = artists_wrap.child(
-                    div()
-                        .id(id)
-                        .h(px(26.))
-                        .pl_2p5()
-                        .pr_1p5()
-                        .rounded(px(6.))
-                        .bg(rgba(0xffffff0a))
-                        .border_1()
-                        .border_color(theme::hairline())
-                        .hover(|s| s.bg(theme::with_alpha(theme::danger_red(), 0.22)))
-                        .cursor_pointer()
-                        .flex()
-                        .items_center()
-                        .gap_1p5()
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            let lower = artist_rm.trim().to_lowercase();
-                            this.core.unblock_artist(&artist_rm);
-                            this.ui
-                                .settings
-                                .modules
-                                .blocked_artists
-                                .retain(|a| a.trim().to_lowercase() != lower);
-                            cx.notify();
-                        }))
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(theme::white())
-                                .whitespace_nowrap()
-                                .child(artist.clone()),
-                        )
-                        .child(icon(Icon::Close, 11.0, theme::text_muted())),
-                );
-            }
+        }
+        if !sw_id.is_empty() {
+            let clk = cx.listener(move |t, _, _, cx| t.toggle_mod(key, cx));
+            right = right.child(
+                div().id(SharedString::from(format!("mod_tog_{key}"))).cursor_pointer().on_click(clk)
+                    .child(compact_toggle(sw_id, on)),
+            );
+        } else if key == "backup" {
+            let clk = cx.listener(|t, _, _, cx| t.export_backup(cx));
+            right = right.child(chip("mod_bak_quick_export", "Экспорт", None, clk));
         }
 
-        let mut tracks_wrap = div().w_full().flex().flex_wrap().gap_1p5();
-        if m.blocked_tracks.is_empty() {
-            tracks_wrap = tracks_wrap.child(
-                div()
-                    .text_xs()
-                    .text_color(theme::text_muted())
-                    .child("Нет заблокированных треков"),
-            );
-        } else {
-            for (idx, tid) in m.blocked_tracks.iter().enumerate() {
-                let id = SharedString::from(format!("mod_tb_trk_{idx}"));
-                let tid_rm = tid.clone();
-                let label = truncate(&self.resolve_track_label(tid), 36);
-                tracks_wrap = tracks_wrap.child(
-                    div()
-                        .id(id)
-                        .h(px(26.))
-                        .pl_2p5()
-                        .pr_1p5()
-                        .rounded(px(6.))
-                        .bg(rgba(0xffffff0a))
-                        .border_1()
-                        .border_color(theme::hairline())
-                        .hover(|s| s.bg(theme::with_alpha(theme::danger_red(), 0.22)))
-                        .cursor_pointer()
-                        .flex()
-                        .items_center()
-                        .gap_1p5()
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.core.unblock_track(&tid_rm);
-                            this.ui
-                                .settings
-                                .modules
-                                .blocked_tracks
-                                .retain(|t| t != &tid_rm);
-                            cx.notify();
-                        }))
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(theme::white())
-                                .whitespace_nowrap()
-                                .child(label),
-                        )
-                        .child(icon(Icon::Close, 11.0, theme::text_muted())),
-                );
-            }
+        let mut r = col(0.).w_full();
+        if !first { r = r.border_t_1().border_color(theme::hairline()); }
+        let hdr_row = div().w_full().min_h(px(56.)).px_4().py_3().hover(|s| s.bg(rgba(0xffffff05)))
+            .flex().items_center().justify_between().gap_3().child(left).child(right);
+        r = r.child(hdr_row);
+        if open {
+            if let Some(d) = self.render_drawer(key, wide, cx) { r = r.child(d); }
         }
-
-        card_shell()
-            .child(self.module_toggle_header(
-                "mod_tog_trashbin",
-                "mod_sw_trashbin",
-                Icon::Dislike,
-                "Чёрный список (Trashbin)",
-                "Автоматический пропуск заблокированных артистов и треков в очереди и Моей волне.",
-                m.trashbin,
-                |cfg| &mut cfg.trashbin,
-                cx,
-            ))
-            .child(
-                div()
-                    .pt_3()
-                    .border_t_1()
-                    .border_color(theme::hairline())
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_1p5()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme::text_secondary())
-                                    .child(format!(
-                                        "Артисты в чёрном списке ({})",
-                                        m.blocked_artists.len()
-                                    )),
-                            )
-                            .child(artists_wrap),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_1p5()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme::text_secondary())
-                                    .child(format!(
-                                        "Треки в чёрном списке ({})",
-                                        m.blocked_tracks.len()
-                                    )),
-                            )
-                            .child(tracks_wrap),
-                    ),
-            )
+        r
     }
 
-    // ─────────────────────────── Section 4: Jam, Lights & Backup ───────────────────────────
-
-    fn render_jam_card(&self, cx: &mut Context<Self>) -> gpui::Div {
-        let m = &self.ui.settings.modules;
-        let jam = &self.ui.jam;
-        let accent = theme::accent_gold();
-        let accent_hover = theme::accent_gold_hover();
-        let ink = accent_ink(accent);
-
-        let (role_label, jam_active) = match jam.role {
-            JamRole::Off => ("Отключён", false),
-            JamRole::Host => ("Хост комнаты", true),
-            JamRole::Guest => ("Гость комнаты", true),
+    fn render_drawer(&self, key: &'static str, wide: bool, cx: &mut Context<Self>) -> Option<gpui::Div> {
+        let simp = |d: &'static str, id: &'static str, bl: &'static str, ic: Icon, cb: ClickFn| {
+            drawer().child(btw().child(sec_t(d)).child(chip(id, bl, Some(ic), cb)))
         };
-
-        let mut status_row = div()
-            .flex()
-            .items_center()
-            .flex_wrap()
-            .gap_2()
-            .child(status_badge(role_label, jam_active, accent));
-
-        if jam_active {
-            status_row = status_row.child(status_badge(
-                format!("Участников: {}", jam.peer_count),
-                jam.peer_count > 0,
-                theme::badge_green(),
-            ));
+        match key {
+            "speed_pitch" => Some(self.drawer_speed_pitch(cx)),
+            "ab_loop" => Some(self.drawer_ab_loop(cx)),
+            "sleep_timer" => Some(self.drawer_sleep_timer(cx)),
+            "uncensor" => Some(self.drawer_uncensor(cx)),
+            "power_bar" => Some(simp("Быстрый поиск треков, плейлистов и команд по Ctrl+K", "mod_open_powerbar", "Открыть Ctrl+K", Icon::Search, Box::new(cx.listener(|t, _, w, cx| {
+                t.power_bar_open = true; t.active_field = ActiveField::PowerBar; t.focus_handle.focus(w, cx); cx.notify();
+            })))),
+            "visualizer" => Some(self.drawer_seg("Стиль визуализатора", &[("mod_vis_bars", "bars", "Столбцы"), ("mod_vis_wave", "wave", "Волна"), ("mod_vis_radial", "radial", "Радиальный")], &self.ui.settings.modules.visualizer_style, |c, v| c.visualizer_style = v.into(), cx)),
+            "pip_lyrics" => Some(simp(if self.pip_window.is_some() { "Мини-окно текста сейчас открыто" } else { "Мини-окно скрыто" }, "mod_pip_toggle", "Открыть / скрыть окно", Icon::Fullscreen, Box::new(cx.listener(|t, _, _, cx| t.toggle_pip_lyrics(cx))))),
+            "lyrics_plus" => Some(self.drawer_seg("Язык перевода", &[("mod_lyr_ru", "ru", "RU"), ("mod_lyr_en", "en", "EN"), ("mod_lyr_uk", "uk", "UK"), ("mod_lyr_de", "de", "DE"), ("mod_lyr_es", "es", "ES")], &self.ui.settings.modules.lyrics_translate_lang, |c, v| c.lyrics_translate_lang = v.into(), cx)),
+            "listening_stats" => Some(simp("Топ треков, артистов и активность по часам из локальной истории", "mod_open_stats", "Открыть статистику", Icon::Eq, Box::new(cx.listener(|t, _, _, cx| t.navigate(Page::Stats, cx))))),
+            "playlist_tools" => Some(self.drawer_playlist_tools(wide, cx)),
+            "bookmarks" => Some(self.drawer_bookmarks(cx)),
+            "trashbin" => Some(self.drawer_trashbin(cx)),
+            "jam" => Some(self.drawer_jam(cx)),
+            "dynamic_lights" => Some(self.drawer_dynamic_lights(wide, cx)),
+            "backup" => Some(self.drawer_backup(cx)),
+            _ => None,
         }
-        if !jam.status.is_empty() {
-            status_row = status_row.child(
-                div()
-                    .text_xs()
-                    .text_color(theme::text_secondary())
-                    .child(jam.status.clone()),
-            );
+    }
+
+    fn drawer_seg(&self, title: &'static str, opts: &[(&'static str, &'static str, &'static str)], cur: &str, set: fn(&mut ModulesConfig, &str), cx: &mut Context<Self>) -> gpui::Div {
+        let mut r = row(6.).flex_wrap();
+        for &(id, val, l) in opts {
+            let cb = cx.listener(move |t, _, _, cx| { set(&mut t.ui.settings.modules, val); t.core.mutate_modules(move |c| set(c, val)); cx.notify(); });
+            r = r.child(seg(id, l, cur.eq_ignore_ascii_case(val), cb));
         }
+        drawer().child(btw().child(sec_t(title)).child(r))
+    }
 
-        let mut body = div()
-            .pt_3()
-            .border_t_1()
-            .border_color(theme::hairline())
-            .flex()
-            .flex_col()
-            .gap_2p5()
-            .child(status_row);
+    fn drawer_speed_pitch(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let sp = if self.ui.playback_speed > 0.1 { self.ui.playback_speed } else { 1.0 };
+        let pt = self.ui.pitch_semitones;
+        let modf = (sp - 1.0).abs() > 0.01 || pt.abs() > 0.05;
 
-        if !jam.room_url.is_empty() {
-            body = body.child(
-                div()
-                    .w_full()
-                    .px_3()
-                    .py_2()
-                    .rounded(px(7.))
-                    .bg(rgba(0x0c0c0fdd))
-                    .border_1()
-                    .border_color(theme::hairline())
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(icon(Icon::Link, 13.0, accent))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme::white())
-                            .child(jam.room_url.clone()),
-                    ),
-            );
+        let mut sr = row(6.).flex_wrap().child(div().w(px(72.)).child(mut_t("Скорость")));
+        for (id, l, v) in [("mod_sp_080", "0.8× Slowed", 0.80), ("mod_sp_085", "0.85×", 0.85), ("mod_sp_100", "1.0×", 1.00), ("mod_sp_115", "1.15×", 1.15), ("mod_sp_125", "1.25× Nightcore", 1.25)] {
+            sr = sr.child(seg(id, l, (sp - v).abs() < 0.015, cx.listener(move |t, _, _, cx| t.set_sp(v, t.ui.pitch_semitones, cx))));
+        }
+        for (id, l, d) in [("mod_sp_dec", "−", -0.05f32), ("mod_sp_inc", "+", 0.05f32)] {
+            sr = sr.child(seg(id, l, false, cx.listener(move |t, _, _, cx| {
+                let b = if t.ui.playback_speed > 0.1 { t.ui.playback_speed } else { 1.0 };
+                t.set_sp((((b + d) * 100.0).round() / 100.0).clamp(0.5, 2.0), t.ui.pitch_semitones, cx);
+            })));
         }
 
-        match jam.role {
-            JamRole::Off => {
-                let url_input = self.render_module_input(
-                    "mod_jam_url_in",
-                    "",
-                    ActiveField::ModuleJamUrl,
-                    &self.module_jam_url_input,
-                    "ws://192.168.1.10:47470 — адрес комнаты друга",
-                    false,
-                    |this| this.module_jam_url_input.clear(),
+        let mut pr = row(6.).flex_wrap().child(div().w(px(72.)).child(mut_t("Тон")));
+        for (id, l, st) in [("mod_pt_m2", "-2 st", -2.0), ("mod_pt_m1", "-1 st", -1.0), ("mod_pt_0", "0", 0.0), ("mod_pt_p1", "+1 st", 1.0), ("mod_pt_p2", "+2 st", 2.0)] {
+            pr = pr.child(seg(id, l, (pt - st).abs() < 0.25, cx.listener(move |t, _, _, cx| {
+                t.set_sp(if t.ui.playback_speed > 0.1 { t.ui.playback_speed } else { 1.0 }, st, cx);
+            })));
+        }
+        for (id, l, d) in [("mod_pt_dec", "−", -1.0f32), ("mod_pt_inc", "+", 1.0f32)] {
+            pr = pr.child(seg(id, l, false, cx.listener(move |t, _, _, cx| {
+                let cur = if t.ui.playback_speed > 0.1 { t.ui.playback_speed } else { 1.0 };
+                t.set_sp(cur, (t.ui.pitch_semitones + d).clamp(-6.0, 6.0), cx);
+            })));
+        }
+        if modf { pr = pr.child(chip("mod_sp_reset", "Сброс", None, cx.listener(|t, _, _, cx| t.set_sp(1.0, 0.0, cx)))); }
+        drawer().child(sr).child(pr)
+    }
+
+    fn drawer_ab_loop(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let status = match (self.ui.ab_loop_a, self.ui.ab_loop_b) {
+            (Some(a), Some(b)) => format!("A {} — B {}", theme::format_mmss(a), theme::format_mmss(b)),
+            (Some(a), None) => format!("Точка A: {} (ждёт B)", theme::format_mmss(a)),
+            (None, _) => "Петля не задана".into(),
+        };
+        let on = self.ui.ab_loop_a.is_some();
+        let cyc = cx.listener(|t, _, _, cx| {
+            t.core.cycle_ab_loop();
+            let st = t.core.state.read();
+            (t.ui.ab_loop_a, t.ui.ab_loop_b) = (st.ab_loop_a, st.ab_loop_b);
+            cx.notify();
+        });
+        let clr = cx.listener(|t, _, _, cx| {
+            t.core.clear_ab_loop();
+            (t.ui.ab_loop_a, t.ui.ab_loop_b) = (None, None);
+            cx.notify();
+        });
+        let btn = opt_btn(on, "mod_ab_cycle", "Поставить A / B / Сброс", Icon::Repeat, cyc);
+        let right = row(8.).child(btn).when(on, |d| d.child(chip("mod_ab_clear", "Очистить", None, clr)));
+        drawer().child(btw().child(sec_t(status)).child(right))
+    }
+
+    fn drawer_sleep_timer(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let status = if self.ui.sleep_after_current {
+            "Пауза после текущего трека".into()
+        } else if let Some(e) = self.ui.sleep_timer_end_ts {
+            format!("Осталось {}", fmt_cd((e - chrono::Utc::now().timestamp()).max(0)))
+        } else {
+            "Выключен".into()
+        };
+        let off = !self.ui.sleep_after_current && self.ui.sleep_timer_end_ts.is_none();
+        let mut btns = row(6.).flex_wrap().child(seg("mod_slp_off", "Выкл", off, cx.listener(|t, _, _, cx| t.set_sleep(None, cx))));
+        for (id, l, m) in [("mod_slp_15", "15 мин", 15), ("mod_slp_30", "30 мин", 30), ("mod_slp_45", "45 мин", 45), ("mod_slp_60", "60 мин", 60)] {
+            btns = btns.child(seg(id, l, false, cx.listener(move |t, _, _, cx| t.set_sleep(Some(m), cx))));
+        }
+        let aft = cx.listener(|t, _, _, cx| {
+            let next = !t.ui.sleep_after_current;
+            t.core.set_sleep_after_current(next);
+            t.ui.sleep_after_current = next;
+            if next {
+                t.ui.sleep_timer_end_ts = None;
+                t.show_toast("Пауза после текущего трека");
+            }
+            cx.notify();
+        });
+        btns = btns.child(seg("mod_slp_after", "После трека", self.ui.sleep_after_current, aft));
+        drawer().child(sec_t(status)).child(btns)
+    }
+
+    fn drawer_uncensor(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let m = &self.ui.settings.modules;
+        let mut ov: Vec<_> = m.local_audio_overrides.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        ov.sort_by(|a, b| a.0.cmp(&b.0));
+        let cur = self.ui.current_track.clone();
+        let cur_val = cur.as_ref().and_then(|t| m.local_audio_overrides.get(&t.id).cloned()).unwrap_or_default();
+
+        let mut list = col(6.).w_full();
+        if ov.is_empty() {
+            list = list.child(mut_t("Локальные подмены не настроены."));
+        }
+        for (i, (tid, path)) in ov.into_iter().enumerate() {
+            let s = format!("{}  ·  #{tid} ({path})", self.track_lbl(&tid));
+            let del_cb = cx.listener(move |t, _, _, cx| {
+                t.core.clear_local_audio_override(&tid);
+                t.ui.settings.modules.local_audio_overrides.remove(&tid);
+                cx.notify();
+            });
+            let del = dng(SharedString::from(format!("mod_ov_del_{i}")), "Удалить", Icon::Close, del_cb);
+            list = list.child(card_row(SharedString::from(format!("mod_ov_r_{i}")), trunc_w(s), del));
+        }
+
+        let add_cb = cx.listener(move |t, _, w, cx| {
+            if let Some(ref tr) = cur {
+                t.open_input_modal(
+                    InputModal::SetLocalAudioOverride { track_id: tr.id.clone(), track_title: tr.display_title() },
+                    cur_val.clone(),
+                    w,
                     cx,
                 );
+            } else {
+                t.show_toast("Нет активного трека для подмены");
+                cx.notify();
+            }
+        });
+        let btn = opt_btn(self.ui.current_track.is_some(), "mod_ov_add_cur", "Подменить текущий трек…", Icon::Folder, add_cb);
+        let badge_txt = self.ui.current_track_uncensor_badge.as_deref()
+            .map(|b| format!(" · Сейчас: {b}"))
+            .unwrap_or_default();
+        let man_count = self.ui.uncensor_manifest_count;
+        let man_status = if man_count > 0 {
+            format!("Манифест: {man_count} треков")
+        } else {
+            "Манифест подмен list_v2.json (опционально)".into()
+        };
+        let man_in = self.inp(
+            "mod_unc_man_in", "", ActiveField::ModuleUncensorManifest, &self.module_uncensor_manifest_input,
+            "URL или путь к list_v2.json (формат FckCensorData / свой манифест)", false,
+            |t| t.module_uncensor_manifest_input.clear(), cx,
+        );
+        let man_load = cx.listener(|t, _, _, cx| {
+            let u = t.module_uncensor_manifest_input.trim().to_string();
+            t.ui.settings.modules.uncensor_manifest_url = u.clone();
+            t.core.set_uncensor_manifest_url(u);
+            cx.notify();
+        });
+        let desc = format!(
+            "Проверяет track.substituted, официальных Explicit-двойников, внешний манифест list_v2.json и локальные FLAC/MP3.{badge_txt}"
+        );
+        drawer()
+            .child(btw().child(div().flex_1().min_w(px(220.)).child(sec_t(desc))).child(btn))
+            .child(
+                col(6.).w_full()
+                    .child(mut_t(man_status))
+                    .child(row(8.).w_full().child(man_in).child(pri("mod_unc_man_load", "Загрузить", None, man_load))),
+            )
+            .child(list)
+    }
 
-                body = body.child(
-                    div()
-                        .w_full()
-                        .flex()
-                        .items_center()
-                        .flex_wrap()
-                        .gap_2()
-                        .child(
-                            div()
-                                .id("mod_jam_host")
-                                .h(px(34.))
-                                .px_3p5()
-                                .rounded(px(7.))
-                                .bg(accent)
-                                .hover(move |s| s.bg(accent_hover))
-                                .cursor_pointer()
-                                .flex()
-                                .items_center()
-                                .gap_1p5()
-                                .flex_shrink_0()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.core.start_jam_host();
-                                    cx.notify();
-                                }))
-                                .child(icon(Icon::Wave, 13.0, ink))
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(ink)
-                                        .whitespace_nowrap()
-                                        .child("Создать комнату"),
-                                ),
-                        )
-                        .child(url_input)
-                        .child(
-                            div()
-                                .id("mod_jam_join")
-                                .h(px(34.))
-                                .px_3p5()
-                                .rounded(px(7.))
-                                .bg(theme::bg_chip())
-                                .hover(|s| s.bg(theme::bg_chip_hover()))
-                                .cursor_pointer()
-                                .flex()
-                                .items_center()
-                                .gap_1p5()
-                                .flex_shrink_0()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    let url = this.module_jam_url_input.trim().to_string();
-                                    this.core.join_jam_room(url);
-                                    cx.notify();
-                                }))
-                                .child(icon(Icon::Link, 13.0, theme::white()))
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(theme::white())
-                                        .whitespace_nowrap()
-                                        .child("Подключиться"),
-                                ),
-                        ),
+    fn combine_picker(&self, is_a: bool, sel: Option<(u64, u64)>, cx: &mut Context<Self>) -> gpui::Div {
+        let label = sel
+            .and_then(|(o, k)| self.ui.playlists.iter().find(|p| p.owner_uid() == o && p.kind == k))
+            .map(|p| format!("{} ({})", truncate(&p.title, 26), p.track_count))
+            .unwrap_or_else(|| "Не выбран".into());
+        let (p_id, n_id) = if is_a { ("mod_comb_a_prev", "mod_comb_a_next") } else { ("mod_comb_b_prev", "mod_comb_b_next") };
+        let prev = cx.listener(move |t, _, _, cx| t.step_combine(is_a, -1, cx));
+        let next = cx.listener(move |t, _, _, cx| t.step_combine(is_a, 1, cx));
+        col(4.)
+            .child(mut_t(if is_a { "Плейлист A" } else { "Плейлист B" }))
+            .child(row(6.).w_full().child(chip(p_id, "<", None, prev)).child(box_lbl(label)).child(chip(n_id, ">", None, next)))
+    }
+
+    fn drawer_playlist_tools(&self, wide: bool, cx: &mut Context<Self>) -> gpui::Div {
+        let (sel_a, sel_b) = self.combine_pair();
+        let mut ms = row(6.).flex_wrap();
+        for (id, mode, l) in [
+            ("mod_comb_union", CombineMode::Union, "Объединить"),
+            ("mod_comb_inter", CombineMode::Intersect, "Пересечение"),
+            ("mod_comb_diff", CombineMode::Difference, "Разность"),
+        ] {
+            let cb = cx.listener(move |t, _, _, cx| { t.combine_mode = mode; cx.notify(); });
+            ms = ms.child(seg(id, l, self.combine_mode == mode, cb));
+        }
+        let pick = if self.ui.playlists.is_empty() {
+            mut_t("Плейлисты ещё не загружены.")
+        } else {
+            pair(wide, self.combine_picker(true, sel_a, cx), self.combine_picker(false, sel_b, cx))
+        };
+        let tin = self.inp(
+            "mod_comb_title_in", "", ActiveField::ModuleCombineTitle, &self.combine_title_input,
+            "Название (необязательно — иначе в очередь)", false, |t| t.combine_title_input.clear(), cx,
+        );
+        let run = cx.listener(|t, _, _, cx| {
+            let (Some((oa, ka)), Some((ob, kb))) = t.combine_pair() else {
+                t.show_toast("Выбери два плейлиста для комбинатора");
+                return cx.notify();
+            };
+            let (mode, title, c) = (t.combine_mode, t.combine_title_input.trim().to_string(), t.core.clone());
+            t.show_toast("Собираю плейлисты…");
+            t.rt.spawn(async move { c.combine_playlists(oa, ka, ob, kb, mode, (!title.is_empty()).then_some(title)).await });
+            cx.notify();
+        });
+        drawer()
+            .child(pick)
+            .child(btw().child(mut_t("Операция")).child(ms))
+            .child(row(8.).w_full().child(tin).child(pri("mod_comb_run", "Собрать и включить", Some(Icon::Play), run)))
+    }
+
+    fn drawer_bookmarks(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let bms = &self.ui.settings.modules.bookmarks;
+        let mut list = col(6.).w_full();
+        if bms.is_empty() {
+            list = list.child(mut_t("Пока нет сохранённых закладок."));
+        }
+        for (i, bm) in bms.iter().enumerate() {
+            let (bm_j, bm_id) = (bm.clone(), bm.id.clone());
+            let title = if bm.note.is_empty() {
+                format!("{} — {}", bm.track.display_title(), bm.track.artist_names())
+            } else {
+                format!("{} — {} · {}", bm.track.display_title(), bm.track.artist_names(), bm.note)
+            };
+            let del_cb = cx.listener(move |t, _, _, cx| {
+                cx.stop_propagation();
+                t.core.remove_bookmark(&bm_id);
+                t.ui.settings.modules.bookmarks.retain(|b| b.id != bm_id);
+                cx.notify();
+            });
+            let jmp_cb = cx.listener(move |t, _, _, _| {
+                let (c, tg) = (t.core.clone(), bm_j.clone());
+                t.rt.spawn(async move { c.jump_to_bookmark(tg).await });
+            });
+            let del = dng(SharedString::from(format!("mod_bm_del_{i}")), "Удалить", Icon::Trash, del_cb);
+            let ts = lbl(theme::format_mmss(bm.position_secs), theme::accent_gold(), FontWeight::SEMIBOLD);
+            let left = row(8.).flex_1().min_w_0().child(icon(Icon::Play, 11.5, theme::accent_gold())).child(ts).child(trunc_w(title));
+            list = list.child(
+                card_row(SharedString::from(format!("mod_bm_go_{i}")), left, del)
+                    .hover(|s| s.bg(theme::bg_row_hover())).cursor_pointer().on_click(jmp_cb),
+            );
+        }
+        let add_cb = cx.listener(|t, _, w, cx| {
+            if t.ui.current_track.is_some() {
+                t.open_input_modal(InputModal::AddBookmark, String::new(), w, cx);
+            } else {
+                t.show_toast("Нет активного трека для закладки");
+                cx.notify();
+            }
+        });
+        let btn = opt_btn(self.ui.current_track.is_some(), "mod_bm_add", "Сохранить текущий момент", Icon::Plus, add_cb);
+        drawer()
+            .child(btw().child(sec_t(format!("Сохранённые закладки ({})", bms.len()))).child(btn))
+            .child(list)
+    }
+
+    fn drawer_trashbin(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let m = &self.ui.settings.modules;
+        let arts: Vec<_> = m.blocked_artists.iter().map(|a| (a.clone(), a.clone())).collect();
+        let trks: Vec<_> = m.blocked_tracks.iter().map(|id| (id.clone(), truncate(&self.track_lbl(id), 36))).collect();
+        let mut sh = drawer();
+        for (title, empty, items, pfx, is_a) in [
+            ("Артисты", "Нет заблокированных артистов", arts, "mod_tb_art", true),
+            ("Треки", "Нет заблокированных треков", trks, "mod_tb_trk", false),
+        ] {
+            let len = items.len();
+            let mut ch = row(6.).w_full().flex_wrap();
+            if items.is_empty() { ch = ch.child(mut_t(empty)); }
+            for (i, (raw, label)) in items.into_iter().enumerate() {
+                let cb = cx.listener(move |t, _, _, cx| {
+                    if is_a {
+                        let lo = raw.trim().to_lowercase();
+                        t.core.unblock_artist(&raw);
+                        t.ui.settings.modules.blocked_artists.retain(|a| a.trim().to_lowercase() != lo);
+                    } else {
+                        t.core.unblock_track(&raw);
+                        t.ui.settings.modules.blocked_tracks.retain(|id| id != &raw);
+                    }
+                    cx.notify();
+                });
+                ch = ch.child(chip(SharedString::from(format!("{pfx}_{i}")), label, Some(Icon::Close), cb));
+            }
+            sh = sh.child(col(6.).child(sec_t(format!("{title} ({len})"))).child(ch));
+        }
+        sh
+    }
+
+    fn drawer_jam(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let jam = &self.ui.jam;
+        let role = match jam.role {
+            JamRole::Off => "Отключён".into(),
+            JamRole::Host => format!("Хост · участников: {}", jam.peer_count),
+            JamRole::Guest => format!("Гость · участников: {}", jam.peer_count),
+        };
+        let st_s = if jam.status.is_empty() { role } else { format!("{role} · {}", jam.status) };
+        let mut sh = drawer().child(sec_t(st_s));
+        if !jam.room_url.is_empty() {
+            sh = sh.child(box_lbl(jam.room_url.clone()));
+        }
+        let ctrl = match jam.role {
+            JamRole::Off => {
+                let h_cb = cx.listener(|t, _, _, cx| { t.core.start_jam_host(); cx.notify(); });
+                let j_cb = cx.listener(|t, _, _, cx| { t.core.join_jam_room(t.module_jam_url_input.trim().to_string()); cx.notify(); });
+                let u_in = self.inp(
+                    "mod_jam_url_in", "", ActiveField::ModuleJamUrl, &self.module_jam_url_input,
+                    "ws://192.168.1.10:47470 — адрес комнаты", false, |t| t.module_jam_url_input.clear(), cx,
                 );
+                row(8.).w_full().flex_wrap()
+                    .child(pri("mod_jam_host", "Создать комнату", Some(Icon::Wave), h_cb))
+                    .child(u_in)
+                    .child(chip("mod_jam_join", "Подключиться", Some(Icon::Link), j_cb))
             }
             JamRole::Host => {
-                let copy_url = jam.room_url.clone();
-                body = body.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .flex_wrap()
-                        .gap_2()
-                        .child(
-                            div()
-                                .id("mod_jam_copy")
-                                .h(px(32.))
-                                .px_3p5()
-                                .rounded(px(7.))
-                                .bg(accent)
-                                .hover(move |s| s.bg(accent_hover))
-                                .cursor_pointer()
-                                .flex()
-                                .items_center()
-                                .gap_1p5()
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    if !copy_url.is_empty() {
-                                        cx.write_to_clipboard(ClipboardItem::new_string(
-                                            copy_url.clone(),
-                                        ));
-                                        this.show_toast("Ссылка Jam-комнаты скопирована");
-                                        cx.notify();
-                                    }
-                                }))
-                                .child(icon(Icon::Link, 13.0, ink))
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(ink)
-                                        .whitespace_nowrap()
-                                        .child("Копировать ссылку"),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .id("mod_jam_stop")
-                                .h(px(32.))
-                                .px_3p5()
-                                .rounded(px(7.))
-                                .bg(theme::with_alpha(theme::danger_red(), 0.16))
-                                .border_1()
-                                .border_color(theme::with_alpha(theme::danger_red(), 0.35))
-                                .hover(|s| s.bg(theme::with_alpha(theme::danger_red(), 0.28)))
-                                .cursor_pointer()
-                                .flex()
-                                .items_center()
-                                .gap_1p5()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.core.stop_jam();
-                                    cx.notify();
-                                }))
-                                .child(icon(Icon::Close, 12.0, theme::white()))
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(theme::white())
-                                        .whitespace_nowrap()
-                                        .child("Остановить"),
-                                ),
-                        ),
-                );
+                let url = jam.room_url.clone();
+                let c_cb = cx.listener(move |t, _, _, cx| {
+                    if !url.is_empty() {
+                        cx.write_to_clipboard(ClipboardItem::new_string(url.clone()));
+                        t.show_toast("Ссылка Jam-комнаты скопирована");
+                        cx.notify();
+                    }
+                });
+                let s_cb = cx.listener(|t, _, _, cx| { t.core.stop_jam(); cx.notify(); });
+                row(8.)
+                    .child(pri("mod_jam_copy", "Копировать ссылку", Some(Icon::Link), c_cb))
+                    .child(dng("mod_jam_stop", "Остановить", Icon::Close, s_cb))
             }
-            JamRole::Guest => {
-                body = body.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            div()
-                                .id("mod_jam_stop")
-                                .h(px(32.))
-                                .px_3p5()
-                                .rounded(px(7.))
-                                .bg(theme::with_alpha(theme::danger_red(), 0.16))
-                                .border_1()
-                                .border_color(theme::with_alpha(theme::danger_red(), 0.35))
-                                .hover(|s| s.bg(theme::with_alpha(theme::danger_red(), 0.28)))
-                                .cursor_pointer()
-                                .flex()
-                                .items_center()
-                                .gap_1p5()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.core.stop_jam();
-                                    cx.notify();
-                                }))
-                                .child(icon(Icon::Close, 12.0, theme::white()))
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(theme::white())
-                                        .whitespace_nowrap()
-                                        .child("Отключиться"),
-                                ),
-                        ),
-                );
-            }
+            JamRole::Guest => row(8.).child(dng(
+                "mod_jam_stop", "Отключиться", Icon::Close,
+                cx.listener(|t, _, _, cx| { t.core.stop_jam(); cx.notify(); }),
+            )),
+        };
+        sh.child(ctrl)
+    }
+
+    fn drawer_dynamic_lights(&self, wide: bool, cx: &mut Context<Self>) -> gpui::Div {
+        let wled = self.inp("mod_wled_in", "WLED URL", ActiveField::ModuleWledUrl, &self.module_wled_input, "http://192.168.1.50", false, |t| t.module_wled_input.clear(), cx);
+        let ha_u = self.inp("mod_ha_url_in", "Home Assistant URL", ActiveField::ModuleHaUrl, &self.module_ha_url_input, "http://homeassistant.local:8123", false, |t| t.module_ha_url_input.clear(), cx);
+        let ha_t = self.inp("mod_ha_tok_in", "Home Assistant Token", ActiveField::ModuleHaToken, &self.module_ha_token_input, "Long-Lived Access Token", true, |t| t.module_ha_token_input.clear(), cx);
+        let ha_e = self.inp("mod_ha_ent_in", "Home Assistant Entity", ActiveField::ModuleHaEntity, &self.module_ha_entity_input, "light.desk_strip", false, |t| t.module_ha_entity_input.clear(), cx);
+        let s_cb = cx.listener(|t, _, _, cx| { t.save_lights(); t.show_toast("Настройки подсветки сохранены"); cx.notify(); });
+        let t_cb = cx.listener(|t, _, _, cx| {
+            t.save_lights();
+            let c = t.core.clone();
+            t.rt.spawn(async move { c.test_dynamic_lights().await });
+            cx.notify();
+        });
+        drawer()
+            .child(pair(wide, wled, ha_u))
+            .child(pair(wide, ha_t, ha_e))
+            .child(row(8.).child(pri("mod_lights_save", "Сохранить", Some(Icon::Check), s_cb)).child(chip("mod_lights_test", "Тест цвета", Some(Icon::StarFilled), t_cb)))
+    }
+
+    fn drawer_backup(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let p_in = self.inp(
+            "mod_bak_path_in", "", ActiveField::ModuleBackupPath, &self.module_backup_path_input,
+            "Путь к файлу noctune-backup-*.json", false, |t| t.module_backup_path_input.clear(), cx,
+        );
+        drawer()
+            .child(row(8.).child(pri("mod_bak_export", "Экспортировать в Загрузки", Some(Icon::Offline), cx.listener(|t, _, _, cx| t.export_backup(cx)))))
+            .child(row(8.).w_full().child(p_in).child(chip("mod_bak_import", "Импортировать JSON", Some(Icon::Folder), cx.listener(|t, _, _, cx| t.import_backup(cx)))))
+    }
+
+    fn render_group(&self, tab: ModulesTab, title: &'static str, show_title: bool, wide: bool, cx: &mut Context<Self>) -> gpui::Div {
+        let mut card = col(0.).w_full().rounded(px(10.)).bg(theme::bg_card()).overflow_hidden();
+        for (i, spec) in MODULES.iter().filter(|s| s.0 == tab).enumerate() {
+            card = card.child(self.module_row(spec, i == 0, wide, cx));
         }
-
-        card_shell()
-            .child(self.module_toggle_header(
-                "mod_tog_jam",
-                "mod_sw_jam",
-                Icon::Link,
-                "Noctune Jam (Совместная комната)",
-                "Синхронное прослушивание по локальной сети или VPN через встроенный WebSocket-сервер.",
-                m.jam_enabled,
-                |cfg| &mut cfg.jam_enabled,
-                cx,
-            ))
-            .child(body)
+        let mut wrap = col(8.).w_full();
+        if show_title { wrap = wrap.child(lbl(title, theme::text_muted(), FontWeight::SEMIBOLD)); }
+        wrap.child(card)
     }
-
-    fn render_dynamic_lights_card(&self, wide: bool, cx: &mut Context<Self>) -> gpui::Div {
-        let m = &self.ui.settings.modules;
-        let accent = theme::accent_gold();
-        let accent_hover = theme::accent_gold_hover();
-        let ink = accent_ink(accent);
-
-        let wled_in = self.render_module_input(
-            "mod_wled_in",
-            "WLED URL",
-            ActiveField::ModuleWledUrl,
-            &self.module_wled_input,
-            "http://192.168.1.50",
-            false,
-            |this| this.module_wled_input.clear(),
-            cx,
-        );
-        let ha_url_in = self.render_module_input(
-            "mod_ha_url_in",
-            "Home Assistant URL",
-            ActiveField::ModuleHaUrl,
-            &self.module_ha_url_input,
-            "http://homeassistant.local:8123",
-            false,
-            |this| this.module_ha_url_input.clear(),
-            cx,
-        );
-        let ha_tok_in = self.render_module_input(
-            "mod_ha_tok_in",
-            "Home Assistant Token",
-            ActiveField::ModuleHaToken,
-            &self.module_ha_token_input,
-            "Long-Lived Access Token",
-            true,
-            |this| this.module_ha_token_input.clear(),
-            cx,
-        );
-        let ha_ent_in = self.render_module_input(
-            "mod_ha_ent_in",
-            "Home Assistant Entity",
-            ActiveField::ModuleHaEntity,
-            &self.module_ha_entity_input,
-            "light.desk_strip",
-            false,
-            |this| this.module_ha_entity_input.clear(),
-            cx,
-        );
-
-        card_shell()
-            .child(self.module_toggle_header(
-                "mod_tog_dynamic_lights",
-                "mod_sw_dynamic_lights",
-                Icon::StarFilled,
-                "Динамическая подсветка (WLED / Home Assistant)",
-                "Отправляет доминирующий цвет обложки текущего трека на LED-ленты WLED и светильники Home Assistant.",
-                m.dynamic_lights,
-                |cfg| &mut cfg.dynamic_lights,
-                cx,
-            ))
-            .child(
-                div()
-                    .pt_3()
-                    .border_t_1()
-                    .border_color(theme::hairline())
-                    .flex()
-                    .flex_col()
-                    .gap_2p5()
-                    .child(two_col(wide, wled_in, ha_url_in))
-                    .child(two_col(wide, ha_tok_in, ha_ent_in))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .flex_wrap()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .id("mod_lights_save")
-                                    .h(px(32.))
-                                    .px_3p5()
-                                    .rounded(px(7.))
-                                    .bg(accent)
-                                    .hover(move |s| s.bg(accent_hover))
-                                    .cursor_pointer()
-                                    .flex()
-                                    .items_center()
-                                    .gap_1p5()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        let wled = this.module_wled_input.trim().to_string();
-                                        let ha_url = this.module_ha_url_input.trim().to_string();
-                                        let ha_tok = this.module_ha_token_input.trim().to_string();
-                                        let ha_ent = this.module_ha_entity_input.trim().to_string();
-                                        this.ui.settings.modules.wled_url = wled.clone();
-                                        this.ui.settings.modules.ha_url = ha_url.clone();
-                                        this.ui.settings.modules.ha_token = ha_tok.clone();
-                                        this.ui.settings.modules.ha_entity = ha_ent.clone();
-                                        this.core.mutate_modules(move |cfg| {
-                                            cfg.wled_url = wled;
-                                            cfg.ha_url = ha_url;
-                                            cfg.ha_token = ha_tok;
-                                            cfg.ha_entity = ha_ent;
-                                        });
-                                        this.show_toast("Настройки подсветки сохранены");
-                                        cx.notify();
-                                    }))
-                                    .child(icon(Icon::Check, 13.0, ink))
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(ink)
-                                            .whitespace_nowrap()
-                                            .child("Сохранить"),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .id("mod_lights_test")
-                                    .h(px(32.))
-                                    .px_3p5()
-                                    .rounded(px(7.))
-                                    .bg(theme::bg_chip())
-                                    .hover(|s| s.bg(theme::bg_chip_hover()))
-                                    .cursor_pointer()
-                                    .flex()
-                                    .items_center()
-                                    .gap_1p5()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        let wled = this.module_wled_input.trim().to_string();
-                                        let ha_url = this.module_ha_url_input.trim().to_string();
-                                        let ha_tok = this.module_ha_token_input.trim().to_string();
-                                        let ha_ent = this.module_ha_entity_input.trim().to_string();
-                                        this.ui.settings.modules.wled_url = wled.clone();
-                                        this.ui.settings.modules.ha_url = ha_url.clone();
-                                        this.ui.settings.modules.ha_token = ha_tok.clone();
-                                        this.ui.settings.modules.ha_entity = ha_ent.clone();
-                                        this.core.mutate_modules(move |cfg| {
-                                            cfg.wled_url = wled;
-                                            cfg.ha_url = ha_url;
-                                            cfg.ha_token = ha_tok;
-                                            cfg.ha_entity = ha_ent;
-                                        });
-                                        let c = this.core.clone();
-                                        this.rt.spawn(async move {
-                                            c.test_dynamic_lights().await;
-                                        });
-                                        cx.notify();
-                                    }))
-                                    .child(icon(Icon::StarFilled, 12.5, accent))
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(theme::white())
-                                            .whitespace_nowrap()
-                                            .child("Тест цвета"),
-                                    ),
-                            ),
-                    ),
-            )
-    }
-
-    fn render_backup_card(&self, cx: &mut Context<Self>) -> gpui::Div {
-        let accent = theme::accent_gold();
-        let accent_hover = theme::accent_gold_hover();
-        let ink = accent_ink(accent);
-
-        let path_input = self.render_module_input(
-            "mod_bak_path_in",
-            "",
-            ActiveField::ModuleBackupPath,
-            &self.module_backup_path_input,
-            "Путь к файлу noctune-backup-*.json",
-            false,
-            |this| this.module_backup_path_input.clear(),
-            cx,
-        );
-
-        card_shell()
-            .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .items_start()
-                    .justify_between()
-                    .gap_3()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .items_start()
-                            .gap_2p5()
-                            .child(
-                                div()
-                                    .mt(px(1.))
-                                    .size(px(28.))
-                                    .rounded(px(7.))
-                                    .bg(theme::with_alpha(accent, 0.12))
-                                    .border_1()
-                                    .border_color(theme::with_alpha(accent, 0.28))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .flex_shrink_0()
-                                    .child(icon(Icon::Offline, 14.0, accent)),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_0p5()
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(theme::white())
-                                            .child("Резервная копия настроек, тегов и рейтингов (Backup)"),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(theme::text_secondary())
-                                            .child("Полный переносимый JSON-снимок настроек, модулей, папок, пресетов Волны, тегов и оценок."),
-                                    ),
-                            ),
-                    )
-                    .child(status_badge("Встроен", true, accent)),
-            )
-            .child(
-                div()
-                    .pt_3()
-                    .border_t_1()
-                    .border_color(theme::hairline())
-                    .flex()
-                    .flex_col()
-                    .gap_2p5()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .flex_wrap()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .id("mod_bak_export")
-                                    .h(px(32.))
-                                    .px_3p5()
-                                    .rounded(px(7.))
-                                    .bg(accent)
-                                    .hover(move |s| s.bg(accent_hover))
-                                    .cursor_pointer()
-                                    .flex()
-                                    .items_center()
-                                    .gap_1p5()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        match this.core.export_backup_to_downloads() {
-                                            Ok(path) => {
-                                                this.module_backup_path_input =
-                                                    path.display().to_string();
-                                            }
-                                            Err(e) => {
-                                                this.show_toast(format!("Ошибка экспорта: {e}"));
-                                            }
-                                        }
-                                        cx.notify();
-                                    }))
-                                    .child(icon(Icon::Offline, 13.0, ink))
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(ink)
-                                            .whitespace_nowrap()
-                                            .child("Экспортировать в Загрузки"),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .w_full()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(path_input)
-                            .child(
-                                div()
-                                    .id("mod_bak_import")
-                                    .h(px(34.))
-                                    .px_3p5()
-                                    .rounded(px(7.))
-                                    .bg(theme::bg_chip())
-                                    .hover(|s| s.bg(theme::bg_chip_hover()))
-                                    .cursor_pointer()
-                                    .flex()
-                                    .items_center()
-                                    .gap_1p5()
-                                    .flex_shrink_0()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        let raw = this.module_backup_path_input.trim().to_string();
-                                        if raw.is_empty() {
-                                            this.show_toast("Укажи путь к JSON-файлу бэкапа");
-                                            cx.notify();
-                                            return;
-                                        }
-                                        let path = expand_tilde(&raw);
-                                        match this.core.import_backup_from_path(path) {
-                                            Ok(()) => {
-                                                let st = this.core.state.read();
-                                                let m = &st.settings.modules;
-                                                this.module_wled_input = m.wled_url.clone();
-                                                this.module_ha_url_input = m.ha_url.clone();
-                                                this.module_ha_token_input = m.ha_token.clone();
-                                                this.module_ha_entity_input = m.ha_entity.clone();
-                                                this.module_jam_url_input = m.jam_last_url.clone();
-                                                this.ui.settings = st.settings.clone();
-                                                this.ui.track_tags = st.track_tags.clone();
-                                                this.ui.track_ratings = st.track_ratings.clone();
-                                                drop(st);
-                                            }
-                                            Err(e) => {
-                                                this.show_toast(format!("Ошибка импорта: {e}"));
-                                            }
-                                        }
-                                        cx.notify();
-                                    }))
-                                    .child(icon(Icon::Folder, 13.0, theme::white()))
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(theme::white())
-                                            .whitespace_nowrap()
-                                            .child("Импортировать JSON"),
-                                    ),
-                            ),
-                    ),
-            )
-    }
-
-    // ─────────────────────────── Main Modules Hub Page ───────────────────────────
 
     pub(super) fn render_modules_page(&self, cx: &mut Context<Self>) -> gpui::Div {
         let accent = theme::accent_gold();
-        let accent_hover = theme::accent_gold_hover();
-        let ink = accent_ink(accent);
-        let m = &self.ui.settings.modules;
-        let active_total = count_active_modules(m);
-        let wide = self.center_w() >= 720.0;
+        let active_total = MODULES.iter().filter(|s| is_mod_on(&self.ui.settings.modules, s.1)).count();
+        let wide = self.center_w() >= 680.0;
+        let pb_cb = cx.listener(|t, _, w, cx| {
+            t.power_bar_open = true;
+            t.active_field = ActiveField::PowerBar;
+            t.focus_handle.focus(w, cx);
+            cx.notify();
+        });
 
-        let s1_active = [
-            m.speed_pitch,
-            m.ab_loop,
-            m.sleep_timer,
-            m.prefer_original_tracks,
-        ]
-        .into_iter()
-        .filter(|&v| v)
-        .count();
-        let s2_active = [
-            m.power_bar,
-            m.visualizer,
-            m.cat_jam,
-            m.pip_lyrics,
-            m.lyrics_plus,
-        ]
-        .into_iter()
-        .filter(|&v| v)
-        .count();
-        let s3_active = [
-            m.listening_stats,
-            m.queue_time,
-            m.dj_info_credits,
-            m.tagify,
-            m.playlist_tools,
-            m.bookmarks_enabled,
-            m.trashbin,
-        ]
-        .into_iter()
-        .filter(|&v| v)
-        .count();
-        let s4_active = [m.jam_enabled, m.dynamic_lights]
-            .into_iter()
-            .filter(|&v| v)
-            .count()
-            + 1; // +1 for built-in Backup
+        let hdr_l = col(2.)
+            .child(div().text_2xl().font_weight(FontWeight::BOLD).text_color(theme::white()).child("Модули"))
+            .child(mut_t(format!("{active_total} из {TOTAL_MODULES} активно")));
+        let hdr_r = row(8.).id("mod_open_powerbar_hdr").h(px(32.)).px_3().rounded(px(8.))
+            .bg(theme::bg_chip()).hover(|s| s.bg(theme::bg_chip_hover())).cursor_pointer().on_click(pb_cb)
+            .child(icon(Icon::Search, 13.0, theme::text_secondary()))
+            .child(lbl("Поиск команд (Ctrl+K)", theme::white(), FontWeight::MEDIUM));
+        let hdr = btw().child(hdr_l).child(hdr_r);
 
-        // ── Atmospheric Editorial Header ──
-        let header = div()
-            .w_full()
-            .px_7()
-            .pt_6()
-            .pb_5()
-            .bg(linear_gradient(
-                180.0,
-                linear_color_stop(theme::with_alpha(accent, 0.12), 0.0),
-                linear_color_stop(rgba(0x00000000), 1.0),
-            ))
-            .flex()
-            .items_end()
-            .justify_between()
-            .flex_wrap()
-            .gap_4()
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(260.))
-                    .flex()
-                    .flex_col()
-                    .gap_1p5()
-                    .child(
-                        div()
-                            .text_3xl()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(theme::white())
-                            .child("Модули"),
-                    )
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(theme::text_secondary())
-                            .child("Расширения для Noctune · нативное аудио, локальный SQLite и API Яндекс Музыки"),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .flex_wrap()
-                    .gap_2p5()
-                    .child(
-                        div()
-                            .h(px(34.))
-                            .px_3()
-                            .rounded(px(8.))
-                            .bg(theme::bg_island())
-                            .border_1()
-                            .border_color(theme::hairline())
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(div().size(px(6.)).rounded_full().bg(accent))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme::white())
-                                    .whitespace_nowrap()
-                                    .child(format!("Активно {active_total} / {TOTAL_MODULES}")),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id("mod_open_powerbar_hdr")
-                            .h(px(34.))
-                            .px_3p5()
-                            .rounded(px(8.))
-                            .bg(accent)
-                            .hover(move |s| s.bg(accent_hover))
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.power_bar_open = true;
-                                this.active_field = ActiveField::PowerBar;
-                                this.focus_handle.focus(window, cx);
-                                cx.notify();
-                            }))
-                            .child(icon(Icon::Search, 13.5, ink))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(ink)
-                                    .whitespace_nowrap()
-                                    .child("Открыть поиск (Ctrl+K)"),
-                            ),
-                    ),
-            );
+        let mut tabs = row(24.).w_full().border_b_1().border_color(theme::hairline());
+        for (id, tab, l) in [
+            ("mod_tab_all", ModulesTab::All, "Все"),
+            ("mod_tab_audio", ModulesTab::Audio, "Звук"),
+            ("mod_tab_visual", ModulesTab::Visual, "Интерфейс"),
+            ("mod_tab_library", ModulesTab::Library, "Коллекция"),
+            ("mod_tab_sync", ModulesTab::Sync, "Сеть и данные"),
+        ] {
+            let act = self.modules_tab == tab;
+            let (tc, fw, bc) = if act {
+                (theme::white(), FontWeight::SEMIBOLD, accent)
+            } else {
+                (theme::text_secondary(), FontWeight::MEDIUM, rgba(0x00000000).into())
+            };
+            let cb = cx.listener(move |t, _, _, cx| { t.modules_tab = tab; cx.notify(); });
+            let t_lbl = div().text_sm().font_weight(fw).text_color(tc).hover(|s| s.text_color(theme::white())).whitespace_nowrap().child(l);
+            tabs = tabs.child(div().id(id).pb_2p5().mb(px(-1.)).border_b_2().border_color(bc).cursor_pointer().on_click(cb).child(t_lbl));
+        }
 
-        // ── Section 1: Звук и воспроизведение ──
-        let sec_audio = div()
-            .w_full()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .child(section_header(
-                Icon::Sliders,
-                "Звук и воспроизведение",
-                format!("Активно {s1_active} / 4"),
-            ))
-            .child(self.render_speed_pitch_card(cx))
-            .child(two_col(
-                wide,
-                self.render_ab_loop_card(cx),
-                self.render_sleep_timer_card(cx),
-            ))
-            .child(self.render_uncensor_card(cx));
-
-        // ── Section 2: Визуал и интерфейс ──
-        let sec_visual = div()
-            .w_full()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .child(section_header(
-                Icon::Wave,
-                "Визуал и интерфейс",
-                format!("Активно {s2_active} / 5"),
-            ))
-            .child(two_col(
-                wide,
-                self.render_power_bar_card(cx),
-                self.render_pip_lyrics_card(cx),
-            ))
-            .child(two_col(
-                wide,
-                self.render_visualizer_card(cx),
-                self.render_lyrics_plus_card(cx),
-            ))
-            .child(self.render_cat_jam_card(cx));
-
-        // ── Section 3: Коллекция, теги и инструменты ──
-        let sec_tools = div()
-            .w_full()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .child(section_header(
-                Icon::Library,
-                "Коллекция, теги и инструменты",
-                format!("Активно {s3_active} / 7"),
-            ))
-            .child(two_col(
-                wide,
-                self.render_stats_card(cx),
-                self.render_tagify_card(cx),
-            ))
-            .child(two_col(
-                wide,
-                self.render_queue_time_card(cx),
-                self.render_dj_credits_card(cx),
-            ))
-            .child(self.render_playlist_combiner_card(wide, cx))
-            .child(self.render_bookmarks_card(cx))
-            .child(self.render_trashbin_card(cx));
-
-        // ── Section 4: Совместное прослушивание, умный свет и бэкап ──
-        let sec_sync = div()
-            .w_full()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .child(section_header(
-                Icon::Settings,
-                "Совместное прослушивание, умный свет и бэкап",
-                format!("Активно {s4_active} / 3"),
-            ))
-            .child(self.render_jam_card(cx))
-            .child(self.render_dynamic_lights_card(wide, cx))
-            .child(self.render_backup_card(cx));
-
-        div()
-            .w_full()
-            .flex()
-            .flex_col()
-            .pb_10()
-            .child(header)
-            .child(
-                div()
-                    .w_full()
-                    .px_7()
-                    .pt_2()
-                    .flex()
-                    .flex_col()
-                    .gap_7()
-                    .child(sec_audio)
-                    .child(sec_visual)
-                    .child(sec_tools)
-                    .child(sec_sync),
-            )
+        let show_titles = self.modules_tab == ModulesTab::All;
+        let mut body = col(20.).w_full();
+        for (tab, title) in [
+            (ModulesTab::Audio, "Звук"),
+            (ModulesTab::Visual, "Интерфейс"),
+            (ModulesTab::Library, "Коллекция"),
+            (ModulesTab::Sync, "Сеть и данные"),
+        ] {
+            if self.modules_tab == ModulesTab::All || self.modules_tab == tab {
+                body = body.child(self.render_group(tab, title, show_titles, wide, cx));
+            }
+        }
+        col(20.).w_full().px_7().pt_6().pb_10().child(hdr).child(tabs).child(body)
     }
 }

@@ -249,7 +249,7 @@ impl YmApp {
                     .bg(rgba(0x00000052))
                     .border_1()
                     .border_color(rgba(0xffffff16))
-                    .child(self.cover_img(tr.cover_url(300), 42.0, 8.0))
+                    .child(self.cover_img(tr.cover_url(100), 42.0, 8.0))
                     .child(
                         div()
                             .flex()
@@ -377,7 +377,7 @@ impl YmApp {
                                 div()
                                     .rounded(px(16.))
                                     .shadow(cover_glow_shadow(self.cur_fs_ambient, cover_scale))
-                                    .child(self.cover_img(tr.cover_url(600), cover_px, 16.0)),
+                                    .child(self.cover_img(tr.cover_url(400), cover_px, 16.0)),
                             ),
                     )
                     .child(

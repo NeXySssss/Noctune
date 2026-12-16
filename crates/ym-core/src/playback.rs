@@ -72,18 +72,161 @@ impl PlayerCore {
             ));
         }
 
-        // 3. Network stream (with optional Uncensor / Original twin resolution)
+        // 3. Optional user-configured `list_v2.json` replacement manifest
+        if prefer_original {
+            let manifest_urls = self
+                .uncensor_manifest
+                .read()
+                .as_ref()
+                .and_then(|m| m.audio_urls.get(&track.id).cloned())
+                .unwrap_or_default();
+            for url in manifest_urls {
+                let probe = match self
+                    .http
+                    .head(&url)
+                    .timeout(std::time::Duration::from_secs(4))
+                    .send()
+                    .await
+                {
+                    Ok(resp) if resp.status().as_u16() == 405 => {
+                        self.http
+                            .get(&url)
+                            .header("Range", "bytes=0-0")
+                            .timeout(std::time::Duration::from_secs(4))
+                            .send()
+                            .await
+                    }
+                    other => other,
+                };
+                match probe {
+                    Ok(resp) if resp.status().is_success() => {
+                        let codec_hint = infer_codec_from_url(&url);
+                        return Ok((
+                            PlayTrackRequest {
+                                track_id: track.id.clone(),
+                                media: TrackMediaInput::EncrawUrl {
+                                    url,
+                                    key_hex: None,
+                                    codec_hint,
+                                },
+                                duration_ms: track.duration_ms,
+                                r128_lufs: track.r128.as_ref().map(|r| r.i),
+                                r128_peak: track.r128.as_ref().map(|r| r.tp),
+                                start_playing,
+                                start_position_secs: 0.0,
+                                dj_analysis: cached_dj,
+                            },
+                            "MANIFEST".to_string(),
+                            Some("UNCENSOR".to_string()),
+                        ));
+                    }
+                    Ok(resp) => {
+                        tracing::warn!(
+                            "Manifest audio URL {} returned HTTP {} for track {}",
+                            url,
+                            resp.status(),
+                            track.id
+                        );
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            "Manifest audio URL {} unreachable for track {}: {e}",
+                            url,
+                            track.id
+                        );
+                    }
+                }
+            }
+        }
+
+        // 4. Network stream (manifest audioSourceId / catalog Uncensor twin + 403 fallback)
         let cli = self
             .client()
             .ok_or_else(|| anyhow::anyhow!("Не авторизован"))?;
-        let (stream_track_id, uncensor_badge) = if prefer_original {
+
+        if prefer_original {
+            let alt_source_id = self
+                .uncensor_manifest
+                .read()
+                .as_ref()
+                .and_then(|m| m.audio_source_ids.get(&track.id).cloned())
+                .filter(|id| !id.is_empty() && id != &track.id);
+            if let Some(alt_id) = alt_source_id {
+                if let Ok(info) = cli.get_file_info(&alt_id, quality).await {
+                    if let Some(url) = info.best_url().map(|s| s.to_string()) {
+                        let badge = info.badge();
+                        let key_hex = if info.transport == "encraw" {
+                            info.key.clone()
+                        } else {
+                            None
+                        };
+                        return Ok((
+                            PlayTrackRequest {
+                                track_id: track.id.clone(),
+                                media: TrackMediaInput::EncrawUrl {
+                                    url,
+                                    key_hex,
+                                    codec_hint: Some(info.codec.clone()),
+                                },
+                                duration_ms: track.duration_ms,
+                                r128_lufs: track.r128.as_ref().map(|r| r.i),
+                                r128_peak: track.r128.as_ref().map(|r| r.tp),
+                                start_playing,
+                                start_position_secs: 0.0,
+                                dj_analysis: cached_dj,
+                            },
+                            badge,
+                            Some("UNCENSOR".to_string()),
+                        ));
+                    }
+                }
+            }
+        }
+
+        let (stream_track_id, mut uncensor_badge) = if prefer_original {
             let (resolved, tag) =
                 crate::uncensor::resolve_original_track(&cli, track, &self.uncensor_cache).await;
             (resolved.id, tag.map(|s| s.to_uppercase()))
         } else {
             (track.id.clone(), None)
         };
-        let info = cli.get_file_info(&stream_track_id, quality).await?;
+
+        let info = if stream_track_id != track.id {
+            match cli.get_file_info(&stream_track_id, quality).await {
+                Ok(info) => info,
+                Err(err) => {
+                    tracing::warn!(
+                        "Uncensor twin {} failed for track {} ({err}); falling back to catalog track",
+                        stream_track_id,
+                        track.id
+                    );
+                    self.uncensor_cache.write().insert(track.id.clone(), None);
+                    uncensor_badge = None;
+                    cli.get_file_info(&track.id, quality).await?
+                }
+            }
+        } else {
+            match cli.get_file_info(&track.id, quality).await {
+                Ok(info) => info,
+                Err(primary_err) => {
+                    if let Some(sub) = track
+                        .substituted
+                        .as_deref()
+                        .filter(|s| !s.id.is_empty() && s.id != track.id)
+                    {
+                        match cli.get_file_info(&sub.id, quality).await {
+                            Ok(info) => {
+                                uncensor_badge = Some("ORIGINAL".to_string());
+                                info
+                            }
+                            Err(_) => return Err(primary_err),
+                        }
+                    } else {
+                        return Err(primary_err);
+                    }
+                }
+            }
+        };
         let url = info
             .best_url()
             .ok_or_else(|| anyhow::anyhow!("Пустой URL аудиопотока"))?
@@ -195,12 +338,12 @@ impl PlayerCore {
             st.ab_loop_b = None;
             st.current_track_uncensor_badge = None;
             st.current_cover_path = track
-                .cover_url(600)
+                .cover_url(300)
                 .and_then(|u| self.cover_map.read().get(&u).cloned());
         }
 
         // Cache cover in background (for GUI + local file:// MPRIS artUrl)
-        if let Some(cover_url) = track.cover_url(600) {
+        if let Some(cover_url) = track.cover_url(300) {
             self.request_cover(cover_url);
         }
 
@@ -241,8 +384,21 @@ impl PlayerCore {
                 if self.play_generation.load(std::sync::atomic::Ordering::Acquire) != my_gen {
                     return;
                 }
-                let msg = format!("Не удалось загрузить «{}»: {e}", track.title);
-                tracing::error!("{msg}");
+                let raw = e.to_string();
+                let msg = if raw.contains("no-rights") || raw.contains("track-download-info-error") {
+                    format!(
+                        "«{}» недоступен в Яндекс Музыке (нет прав на прослушивание)",
+                        track.title
+                    )
+                } else {
+                    let clean: String = raw.chars().take(120).collect();
+                    if raw.chars().count() > 120 {
+                        format!("Не удалось загрузить «{}»: {clean}…", track.title)
+                    } else {
+                        format!("Не удалось загрузить «{}»: {clean}", track.title)
+                    }
+                };
+                tracing::error!("Track load failed ({}): {raw}", track.id);
                 {
                     let mut st = self.state.write();
                     st.is_buffering = false;
@@ -534,5 +690,17 @@ impl PlayerCore {
         st.settings.muted = st.muted;
         let _ = st.settings.save();
     }
+}
 
+fn infer_codec_from_url(url: &str) -> Option<String> {
+    let clean = url.split(['?', '#']).next().unwrap_or(url);
+    let ext = clean.rsplit('.').next()?.to_ascii_lowercase();
+    match ext.as_str() {
+        "flac" => Some("flac".to_string()),
+        "mp3" => Some("mp3".to_string()),
+        "ogg" | "opus" => Some("ogg".to_string()),
+        "m4a" | "aac" | "mp4" => Some("aac".to_string()),
+        "wav" => Some("wav".to_string()),
+        _ => None,
+    }
 }

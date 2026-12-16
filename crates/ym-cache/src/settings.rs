@@ -182,6 +182,7 @@ pub struct ModulesConfig {
     pub blocked_tracks: Vec<String>,
     pub bookmarks: Vec<TrackBookmark>,
     pub prefer_original_tracks: bool,
+    pub uncensor_manifest_url: String,
     pub local_audio_overrides: HashMap<String, String>,
 }
 
@@ -217,6 +218,7 @@ impl Default for ModulesConfig {
             blocked_tracks: Vec::new(),
             bookmarks: Vec::new(),
             prefer_original_tracks: true,
+            uncensor_manifest_url: String::new(),
             local_audio_overrides: HashMap::new(),
         }
     }

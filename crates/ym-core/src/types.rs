@@ -129,5 +129,6 @@ pub struct PlayerUiState {
     pub track_tags: HashMap<String, Vec<String>>,
     pub track_ratings: HashMap<String, u8>,
     pub current_track_uncensor_badge: Option<String>,
+    pub uncensor_manifest_count: usize,
 }
 

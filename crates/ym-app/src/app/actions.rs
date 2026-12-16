@@ -203,38 +203,38 @@ impl YmApp {
                 }
                 if let Some(ref ab) = sr.artists {
                     for a in ab.results.iter().take(8) {
-                        self.request_cover(a.cover_url(300));
+                        self.request_cover(a.cover_url(200));
                     }
                 }
                 if let Some(ref albs) = sr.albums {
                     for a in albs.results.iter().take(10) {
-                        self.request_cover(a.cover_url(300));
+                        self.request_cover(a.cover_url(200));
                     }
                 }
                 self.search_result = Some(sr);
             }
             CoreNotification::ArtistLoaded(a) => {
                 self.detail_loading = false;
-                self.request_cover(a.artist.cover_url(400));
+                self.request_cover(a.artist.cover_url(300));
                 self.prefetch_tracks(&a.popular_tracks, 15);
                 for alb in a.albums.iter().take(12) {
-                    self.request_cover(alb.cover_url(300));
+                    self.request_cover(alb.cover_url(200));
                 }
                 for sim in a.similar_artists.iter().take(8) {
-                    self.request_cover(sim.cover_url(300));
+                    self.request_cover(sim.cover_url(200));
                 }
                 self.artist_detail = Some(a);
             }
             CoreNotification::AlbumLoaded(alb) => {
                 self.detail_loading = false;
-                self.request_cover(alb.cover_url(400));
+                self.request_cover(alb.cover_url(300));
                 let trs = alb.all_tracks();
                 self.prefetch_tracks(&trs, 24);
                 self.album_detail = Some(alb);
             }
             CoreNotification::PlaylistLoaded(pl) => {
                 self.detail_loading = false;
-                self.request_cover(pl.cover_url(400));
+                self.request_cover(pl.cover_url(300));
                 let trs: Vec<Track> = pl.tracks.iter().filter_map(|e| e.track.clone()).collect();
                 self.prefetch_tracks(&trs, 24);
                 self.playlist_rename_input = pl.title.clone();
@@ -294,6 +294,11 @@ impl YmApp {
             CoreNotification::CoverReady { url, path } => {
                 if self.cover_paths.get(&url) == Some(&path) {
                     return;
+                }
+                if self.cover_paths.len() >= 300 {
+                    self.cover_paths.clear();
+                    self.cover_ambients.clear();
+                    self.requested_covers.borrow_mut().clear();
                 }
                 self.cover_paths.insert(url.clone(), path.clone());
                 if ["/600x600", "/400x400", "/300x300", "/200x200"]
@@ -403,13 +408,13 @@ impl YmApp {
             Page::Collection(CollectionTab::Albums) => {
                 let albs = self.ui.liked_albums.clone();
                 for a in albs.iter().take(30) {
-                    self.request_cover(a.cover_url(300));
+                    self.request_cover(a.cover_url(200));
                 }
             }
             Page::Collection(CollectionTab::Artists) => {
                 let arts = self.ui.liked_artists.clone();
                 for a in arts.iter().take(36) {
-                    self.request_cover(a.cover_url(300));
+                    self.request_cover(a.cover_url(200));
                 }
             }
             Page::Collection(CollectionTab::History) => {
@@ -436,6 +441,11 @@ impl YmApp {
                 }
                 if self.module_jam_url_input.is_empty() && !m.jam_last_url.is_empty() {
                     self.module_jam_url_input = m.jam_last_url.clone();
+                }
+                if self.module_uncensor_manifest_input.is_empty()
+                    && !m.uncensor_manifest_url.is_empty()
+                {
+                    self.module_uncensor_manifest_input = m.uncensor_manifest_url.clone();
                 }
             }
             _ => {}
@@ -1328,6 +1338,7 @@ impl YmApp {
             ActiveField::ModuleJamUrl => &mut self.module_jam_url_input,
             ActiveField::ModuleBackupPath => &mut self.module_backup_path_input,
             ActiveField::ModuleCombineTitle => &mut self.combine_title_input,
+            ActiveField::ModuleUncensorManifest => &mut self.module_uncensor_manifest_input,
             ActiveField::None => &mut self.search_query,
         }
     }

@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use parking_lot::{Condvar, Mutex};
-use reqwest::blocking::Client;
+use reqwest::Client;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
@@ -12,20 +12,86 @@ use symphonia::core::io::MediaSource;
 use ym_api::{decode_hex_key, decrypt_encraw_in_place};
 
 const CHUNK_SIZE: u64 = 256 * 1024; // 256 KiB HTTP Range chunks (exact multiple of 16 for AES-CTR!)
-const MAX_CACHED_CHUNKS: usize = 20; // <= 5 MiB max RAM per active stream
-const READAHEAD_CHUNKS: u64 = 3; // Keep 768 KiB (~4-6s of lossless FLAC) prefetched ahead of decoder!
+const MAX_CACHED_CHUNKS: usize = 6; // <= 1.5 MiB max RAM per active stream
+const READAHEAD_CHUNKS: u64 = 2; // Keep 512 KiB prefetched ahead of decoder!
 
-/// Shared HTTP client with connection & TLS keep-alive pool across all streaming tracks.
-static STREAM_HTTP: LazyLock<Client> = LazyLock::new(|| {
-    Client::builder()
+/// Shared single-worker HTTP runtime + connection pool for all streaming tracks.
+/// Avoids `reqwest::blocking`'s default 16+ hidden `tokio-rt-worker` threads.
+static STREAM_HTTP: LazyLock<(tokio::runtime::Runtime, Client)> = LazyLock::new(|| {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .max_blocking_threads(1)
+        .thread_name("ym-audio-http")
+        .enable_all()
+        .build()
+        .expect("failed to build ym-audio HTTP runtime");
+    let client = Client::builder()
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(20))
-        .pool_max_idle_per_host(6)
-        .pool_idle_timeout(Duration::from_secs(90))
+        .pool_max_idle_per_host(4)
+        .pool_idle_timeout(Duration::from_secs(60))
         .user_agent("YandexMusicDesktop/5.128.0")
         .build()
-        .expect("failed to build shared streaming HTTP client")
+        .expect("failed to build shared streaming HTTP client");
+    (rt, client)
 });
+
+fn run_http<T: Send + 'static>(
+    fut: impl std::future::Future<Output = Result<T>> + Send + 'static,
+) -> Result<T> {
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    STREAM_HTTP.0.spawn(async move {
+        let _ = tx.send(fut.await);
+    });
+    rx.recv().context("ym-audio HTTP worker channel closed")?
+}
+
+fn http_get_range_bytes(url: &str, range: &str) -> Result<(Vec<u8>, Option<u64>)> {
+    let url = url.to_string();
+    let range = range.to_string();
+    run_http(async move {
+        let resp = STREAM_HTTP
+            .1
+            .get(&url)
+            .header("Range", range)
+            .send()
+            .await
+            .context("HTTP Range request failed")?;
+        let status = resp.status();
+        if !status.is_success() && status.as_u16() != 206 {
+            anyhow::bail!("HTTP {}", status);
+        }
+        let total = parse_content_range_total(resp.headers()).or_else(|| resp.content_length());
+        let data = resp.bytes().await?.to_vec();
+        Ok((data, total))
+    })
+}
+
+fn http_get_bytes(url: &str) -> Result<Vec<u8>> {
+    let url = url.to_string();
+    run_http(async move {
+        let resp = STREAM_HTTP
+            .1
+            .get(&url)
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(resp.bytes().await?.to_vec())
+    })
+}
+
+fn http_get_text(url: &str) -> Result<String> {
+    let url = url.to_string();
+    run_http(async move {
+        let resp = STREAM_HTTP
+            .1
+            .get(&url)
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(resp.text().await?)
+    })
+}
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub enum TrackMediaInput {
@@ -151,29 +217,14 @@ impl SharedStream {
                     "Stream closed",
                 ));
             }
-            match STREAM_HTTP
-                .get(&self.url)
-                .header("Range", format!("bytes={start}-{end}"))
-                .send()
-            {
-                Ok(resp) if resp.status().is_success() || resp.status().as_u16() == 206 => {
-                    match resp.bytes() {
-                        Ok(b) => {
-                            let mut data = b.to_vec();
-                            if let Some(ref k) = self.key {
-                                decrypt_encraw_in_place(k, start, &mut data);
-                            }
-                            return Ok(data);
-                        }
-                        Err(e) => last_err = Some(io::Error::other(e.to_string())),
+            match http_get_range_bytes(&self.url, &format!("bytes={start}-{end}")) {
+                Ok((mut data, _)) => {
+                    if let Some(ref k) = self.key {
+                        decrypt_encraw_in_place(k, start, &mut data);
                     }
+                    return Ok(data);
                 }
-                Ok(resp) => {
-                    last_err = Some(io::Error::other(format!("HTTP {}", resp.status())));
-                }
-                Err(e) => {
-                    last_err = Some(io::Error::other(e.to_string()));
-                }
+                Err(e) => last_err = Some(io::Error::other(e.to_string())),
             }
             if attempt < 2 && !self.closed.load(Ordering::Acquire) {
                 std::thread::sleep(Duration::from_millis(80 * (attempt as u64 + 1)));
@@ -306,19 +357,10 @@ impl StreamingEncrawSource {
 
         // Fetch first chunk (0..CHUNK_SIZE-1) to get exact Content-Range total size AND prime header!
         let end = CHUNK_SIZE - 1;
-        let resp = STREAM_HTTP
-            .get(&url)
-            .header("Range", format!("bytes=0-{end}"))
-            .send()
-            .context("HTTP Range initial request failed")?;
-        if !resp.status().is_success() && resp.status().as_u16() != 206 {
-            anyhow::bail!("Audio CDN returned HTTP {}", resp.status());
-        }
-        let total_len = parse_content_range_total(resp.headers())
-            .or_else(|| resp.content_length())
-            .unwrap_or(0);
-        let mut first_chunk = resp.bytes()?.to_vec();
-        let total_len = total_len.max(first_chunk.len() as u64);
+        let (mut first_chunk, total_len) =
+            http_get_range_bytes(&url, &format!("bytes=0-{end}"))
+                .context("HTTP Range initial request failed")?;
+        let total_len = total_len.unwrap_or(0).max(first_chunk.len() as u64);
         let total_chunks = total_len.div_ceil(CHUNK_SIZE);
 
         if let Some(ref k) = key {
@@ -472,12 +514,8 @@ pub struct HlsAudioSource {
 
 impl HlsAudioSource {
     pub fn open(master_url: String) -> Result<Self> {
-        let master_txt = STREAM_HTTP
-            .get(&master_url)
-            .send()
-            .context("Failed to fetch HLS master playlist")?
-            .error_for_status()?
-            .text()?;
+        let master_txt =
+            http_get_text(&master_url).context("Failed to fetch HLS master playlist")?;
         let mut media_url = master_url.clone();
         for line in master_txt.lines() {
             let l = line.trim();
@@ -502,11 +540,7 @@ impl HlsAudioSource {
     }
 
     fn refresh_playlist(&mut self) -> Result<()> {
-        let txt = STREAM_HTTP
-            .get(&self.media_playlist_url)
-            .send()?
-            .error_for_status()?
-            .text()?;
+        let txt = http_get_text(&self.media_playlist_url)?;
         for line in txt.lines() {
             let l = line.trim();
             if l.is_empty() || l.starts_with('#') {
@@ -540,18 +574,15 @@ impl HlsAudioSource {
                 }
             }
             if let Some(url) = self.pending_urls.pop_front() {
-                match STREAM_HTTP.get(&url).send().and_then(|r| r.error_for_status()) {
-                    Ok(resp) => match resp.bytes() {
-                        Ok(b) => {
-                            let audio = demux_mpegts_audio(&b);
-                            if !audio.is_empty() {
-                                self.buf = audio;
-                                self.buf_pos = 0;
-                                return Ok(true);
-                            }
+                match http_get_bytes(&url) {
+                    Ok(b) => {
+                        let audio = demux_mpegts_audio(&b);
+                        if !audio.is_empty() {
+                            self.buf = audio;
+                            self.buf_pos = 0;
+                            return Ok(true);
                         }
-                        Err(e) => tracing::warn!("HLS segment read error: {e}"),
-                    },
+                    }
                     Err(e) => tracing::warn!("HLS segment HTTP error: {e}"),
                 }
             }
@@ -654,5 +685,15 @@ mod tests {
         let extracted = demux_mpegts_audio(&ts);
         assert_eq!(extracted.len(), 188 - 18);
         assert_eq!(&extracted[0..4], &[0xFF, 0xFB, 0xB2, 0x04]);
+    }
+
+    #[test]
+    fn test_run_http_safe_inside_another_tokio_runtime() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let res = rt.block_on(async { run_http(async { Ok(42usize) }) });
+        assert_eq!(res.unwrap(), 42);
     }
 }

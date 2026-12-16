@@ -1,9 +1,144 @@
 use parking_lot::RwLock;
 use std::collections::HashMap;
+use std::path::PathBuf;
+use std::time::Duration;
 use ym_api::{Track, YmClient};
 
 const MAX_DURATION_DIFF_MS: u64 = 12_000;
 const MAX_CACHE_ENTRIES: usize = 1000;
+
+/// Parsed replacement manifest following the open `list_v2.json` schema (`sources[].tracksStorages[]`
+/// and `sources[].tracks[id].__fckCensor.audioSourceId`).
+#[derive(Debug, Clone, Default)]
+pub struct ReplacementManifest {
+    pub source_url: String,
+    pub audio_urls: HashMap<String, Vec<String>>,
+    pub audio_source_ids: HashMap<String, String>,
+}
+
+fn push_unique_url(map: &mut HashMap<String, Vec<String>>, id: String, url: String) {
+    let urls = map.entry(id).or_default();
+    if !urls.iter().any(|existing| existing == &url) {
+        urls.push(url);
+    }
+}
+
+fn normalize_manifest_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.contains("://") {
+        trimmed.to_string()
+    } else {
+        format!("https://{}", trimmed.trim_start_matches('/'))
+    }
+}
+
+fn json_id_string(v: &serde_json::Value) -> Option<String> {
+    match v {
+        serde_json::Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+        serde_json::Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+/// Parse a `list_v2.json` replacement manifest into track audio URLs and catalog `audioSourceId` mappings.
+pub fn parse_list_v2_manifest(json_str: &str, source_url: String) -> anyhow::Result<ReplacementManifest> {
+    let root: serde_json::Value = serde_json::from_str(json_str)
+        .map_err(|e| anyhow::anyhow!("Некорректный JSON манифеста: {e}"))?;
+    let sources = root
+        .get("sources")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| anyhow::anyhow!("В манифесте отсутствует массив sources"))?;
+
+    let mut manifest = ReplacementManifest {
+        source_url,
+        ..Default::default()
+    };
+
+    for src in sources {
+        if let Some(tracks_obj) = src.get("tracks").and_then(|v| v.as_object()) {
+            for (tid, val) in tracks_obj {
+                if let Some(alt_id) = val
+                    .get("__fckCensor")
+                    .and_then(|fc| fc.get("audioSourceId"))
+                    .and_then(json_id_string)
+                {
+                    manifest
+                        .audio_source_ids
+                        .entry(tid.clone())
+                        .or_insert(alt_id);
+                }
+            }
+        }
+
+        if let Some(storages) = src.get("tracksStorages").and_then(|v| v.as_array()) {
+            for storage in storages {
+                let url_template = storage.get("urlTemplate").and_then(|v| v.as_str());
+
+                if let (Some(tmpl), Some(track_ids)) = (
+                    url_template,
+                    storage.get("trackIds").and_then(|v| v.as_array()),
+                ) {
+                    for item in track_ids {
+                        let tid = json_id_string(item)
+                            .or_else(|| item.get("id").and_then(json_id_string));
+                        if let Some(id) = tid {
+                            let url = normalize_manifest_url(&tmpl.replace("%%", &id));
+                            push_unique_url(&mut manifest.audio_urls, id, url);
+                        }
+                    }
+                }
+
+                if let Some(repl_obj) = storage.get("tracks").and_then(|v| v.as_object()) {
+                    for (tid, repl) in repl_obj {
+                        let raw_val = json_id_string(repl)
+                            .or_else(|| repl.get("url").and_then(json_id_string));
+                        if let Some(raw) = raw_val {
+                            let resolved = if !raw.contains("://") {
+                                if let Some(tmpl) = url_template {
+                                    normalize_manifest_url(&tmpl.replace("%%", &raw))
+                                } else {
+                                    normalize_manifest_url(&raw)
+                                }
+                            } else {
+                                normalize_manifest_url(&raw)
+                            };
+                            push_unique_url(&mut manifest.audio_urls, tid.clone(), resolved);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(manifest)
+}
+
+/// Load a `list_v2.json` replacement manifest from an HTTP(S) URL or local JSON file path.
+pub async fn load_manifest(http: &reqwest::Client, url_or_path: &str) -> anyhow::Result<ReplacementManifest> {
+    let src = url_or_path.trim();
+    if src.is_empty() {
+        return Ok(ReplacementManifest::default());
+    }
+    let raw = if src.starts_with("http://") || src.starts_with("https://") {
+        http.get(src)
+            .timeout(Duration::from_secs(15))
+            .send()
+            .await?
+            .error_for_status()?
+            .text()
+            .await?
+    } else {
+        let path = if let Some(rest) = src.strip_prefix("~/") {
+            dirs::home_dir()
+                .map(|h| h.join(rest))
+                .unwrap_or_else(|| PathBuf::from(src))
+        } else {
+            PathBuf::from(src)
+        };
+        tokio::fs::read_to_string(&path).await?
+    };
+    parse_list_v2_manifest(&raw, src.to_string())
+}
 
 const SUFFIX_MARKERS: &[&str] = &[
     "clean",
@@ -111,7 +246,11 @@ pub async fn resolve_original_track(
     cache: &RwLock<HashMap<String, Option<Track>>>,
 ) -> (Track, Option<&'static str>) {
     if let Some(orig) = track.substituted.as_deref() {
-        if orig.available {
+        if orig.available
+            && !orig.id.is_empty()
+            && orig.id != track.id
+            && (orig.is_explicit() || !track.available)
+        {
             return (orig.clone(), Some("original"));
         }
     }
@@ -365,5 +504,92 @@ mod tests {
             Some("explicit"),
         );
         assert!(is_explicit_twin(&clean_no_id, &explicit_case_diff));
+    }
+
+    #[tokio::test]
+    async fn resolve_original_track_skips_non_explicit_substituted_when_track_playable() {
+        let cli = YmClient::new("dummy_token", 0).unwrap();
+        let cache = RwLock::new(HashMap::new());
+        let mut playable = make_track(
+            "2001",
+            "Монетка",
+            "art-1",
+            "ЛСП",
+            180_000,
+            true,
+            None,
+        );
+        playable.substituted = Some(Box::new(make_track(
+            "9999",
+            "Монетка",
+            "art-1",
+            "ЛСП",
+            180_000,
+            true,
+            None,
+        )));
+
+        let (resolved, tag) = resolve_original_track(&cli, &playable, &cache).await;
+        assert_eq!(resolved.id, "2001");
+        assert!(tag.is_none());
+
+        // Unavailable playable track falls back to available substituted original
+        let mut blocked = playable.clone();
+        blocked.available = false;
+        let (resolved2, tag2) = resolve_original_track(&cli, &blocked, &cache).await;
+        assert_eq!(resolved2.id, "9999");
+        assert_eq!(tag2, Some("original"));
+    }
+
+    #[test]
+    fn parse_list_v2_manifest_handles_storages_and_audio_source_ids() {
+        let json = r#"{
+            "sources": [
+                {
+                    "tracks": {
+                        "111": { "__fckCensor": { "audioSourceId": 999 } },
+                        "222": { "__fckCensor": { "audioSourceId": "888" } }
+                    },
+                    "tracksStorages": [
+                        {
+                            "urlTemplate": "raw.githubusercontent.com/example/repo/main/tracks/%%",
+                            "trackIds": [31192330, { "id": 123456, "durationMs": 180000 }],
+                            "tracks": {
+                                "555": "custom/555.mp3",
+                                "666": { "url": "https://cdn.example.com/666.flac", "durationMs": 200000 }
+                            }
+                        },
+                        {
+                            "urlTemplate": "mirror.example.com/tracks/%%.mp3",
+                            "trackIds": [31192330]
+                        }
+                    ]
+                }
+            ]
+        }"#;
+        let m = parse_list_v2_manifest(json, "https://example.com/list_v2.json".into()).unwrap();
+        assert_eq!(m.audio_source_ids.get("111").map(String::as_str), Some("999"));
+        assert_eq!(m.audio_source_ids.get("222").map(String::as_str), Some("888"));
+        assert_eq!(
+            m.audio_urls.get("31192330").map(Vec::as_slice),
+            Some(
+                &[
+                    "https://raw.githubusercontent.com/example/repo/main/tracks/31192330".to_string(),
+                    "https://mirror.example.com/tracks/31192330.mp3".to_string(),
+                ][..]
+            )
+        );
+        assert_eq!(
+            m.audio_urls.get("123456").map(Vec::as_slice),
+            Some(&["https://raw.githubusercontent.com/example/repo/main/tracks/123456".to_string()][..])
+        );
+        assert_eq!(
+            m.audio_urls.get("555").map(Vec::as_slice),
+            Some(&["https://raw.githubusercontent.com/example/repo/main/tracks/custom/555.mp3".to_string()][..])
+        );
+        assert_eq!(
+            m.audio_urls.get("666").map(Vec::as_slice),
+            Some(&["https://cdn.example.com/666.flac".to_string()][..])
+        );
     }
 }

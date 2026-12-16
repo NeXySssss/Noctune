@@ -90,257 +90,272 @@ impl YmApp {
                     };
                     let cur_pitch = self.ui.pitch_semitones;
                     let modified = (cur_speed - 1.0).abs() > 0.01 || cur_pitch.abs() > 0.05;
+                    let expanded = self.np_speed_expanded;
+                    let summary = if cur_pitch.abs() > 0.05 {
+                        format!("{:.2}× · {:+.0} st", cur_speed, cur_pitch)
+                    } else {
+                        format!("{:.2}×", cur_speed)
+                    };
 
-                    let presets: [(&'static str, f32, f32); 3] = [
-                        ("Slowed 0.85×", 0.85, 0.0),
-                        ("Норма 1.0×", 1.0, 0.0),
-                        ("Nightcore 1.2× +2st", 1.2, 2.0),
-                    ];
-                    let mut preset_row = div().flex().flex_wrap().items_center().gap_1p5();
-                    for (pi, (label, p_spd, p_pitch)) in presets.into_iter().enumerate() {
-                        let sel =
-                            (cur_speed - p_spd).abs() < 0.01 && (cur_pitch - p_pitch).abs() < 0.1;
-                        preset_row = preset_row.child(
+                    let mut section = div()
+                        .pt_3()
+                        .border_t_1()
+                        .border_color(theme::hairline())
+                        .flex()
+                        .flex_col()
+                        .gap_2p5()
+                        .child(
                             div()
-                                .id(SharedString::from(format!("np_sp_pre_{pi}")))
-                                .px_2()
-                                .py_0p5()
-                                .rounded_full()
-                                .whitespace_nowrap()
-                                .bg(if sel {
-                                    theme::with_alpha(theme::accent_gold(), 0.22)
-                                } else {
-                                    theme::bg_chip()
-                                })
-                                .border_1()
-                                .border_color(if sel {
-                                    theme::accent_gold()
-                                } else {
-                                    rgba(0x00000000).into()
-                                })
+                                .id("np_speed_toggle")
+                                .h(px(32.))
+                                .px_1()
+                                .rounded(px(6.))
+                                .hover(|s| s.bg(theme::bg_row_hover()))
+                                .active(|s| s.opacity(0.75))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.np_speed_expanded = !this.np_speed_expanded;
+                                    cx.notify();
+                                }))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme::white())
+                                        .child("Скорость и тон"),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .whitespace_nowrap()
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(if modified {
+                                            theme::accent_gold()
+                                        } else {
+                                            theme::text_muted()
+                                        })
+                                        .child(summary)
+                                        .child(
+                                            div()
+                                                .text_color(theme::text_muted())
+                                                .child(if expanded { "▴" } else { "▾" }),
+                                        ),
+                                ),
+                        );
+
+                    if expanded {
+                        let presets: [(&'static str, f32, f32); 3] = [
+                            ("Slowed 0.85×", 0.85, 0.0),
+                            ("Норма 1.0×", 1.0, 0.0),
+                            ("Nightcore 1.2× +2st", 1.2, 2.0),
+                        ];
+                        let mut preset_row = div().flex().flex_wrap().items_center().gap_1p5();
+                        for (pi, (label, p_spd, p_pitch)) in presets.into_iter().enumerate() {
+                            let sel = (cur_speed - p_spd).abs() < 0.01
+                                && (cur_pitch - p_pitch).abs() < 0.1;
+                            preset_row = preset_row.child(
+                                div()
+                                    .id(SharedString::from(format!("np_sp_pre_{pi}")))
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded(px(5.))
+                                    .whitespace_nowrap()
+                                    .bg(if sel {
+                                        theme::with_alpha(theme::accent_gold(), 0.18)
+                                    } else {
+                                        rgba(0xffffff0e).into()
+                                    })
+                                    .hover(|s| s.bg(theme::bg_chip_hover()))
+                                    .active(|s| s.opacity(0.75))
+                                    .cursor_pointer()
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(if sel {
+                                        theme::accent_gold()
+                                    } else {
+                                        theme::text_secondary()
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.core.set_speed_pitch(p_spd, p_pitch);
+                                        this.ui.playback_speed = p_spd;
+                                        this.ui.pitch_semitones = p_pitch;
+                                        cx.notify();
+                                    }))
+                                    .child(label),
+                            );
+                        }
+
+                        fn sp_step_btn(
+                            id: &'static str,
+                            text: &'static str,
+                            on_click: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App)
+                                + 'static,
+                        ) -> impl IntoElement {
+                            div()
+                                .id(id)
+                                .w(px(24.))
+                                .h(px(22.))
+                                .rounded(px(6.))
+                                .bg(theme::bg_chip())
                                 .hover(|s| s.bg(theme::bg_chip_hover()))
                                 .active(|s| s.opacity(0.75))
                                 .cursor_pointer()
-                                .text_size(px(10.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(if sel {
-                                    theme::accent_gold()
-                                } else {
-                                    theme::text_secondary()
-                                })
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.core.set_speed_pitch(p_spd, p_pitch);
-                                    this.ui.playback_speed = p_spd;
-                                    this.ui.pitch_semitones = p_pitch;
-                                    cx.notify();
-                                }))
-                                .child(label),
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_xs()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(theme::white())
+                                .on_click(on_click)
+                                .child(text)
+                        }
+
+                        section = section.child(preset_row).child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_1p5()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .text_size(px(11.0))
+                                                .text_color(theme::text_secondary())
+                                                .whitespace_nowrap()
+                                                .child("Скорость"),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap_1p5()
+                                                .child(sp_step_btn(
+                                                    "np_spd_dec",
+                                                    "−",
+                                                    cx.listener(|this, _, _, cx| {
+                                                        let cur = if this.ui.playback_speed > 0.0 {
+                                                            this.ui.playback_speed
+                                                        } else {
+                                                            1.0
+                                                        };
+                                                        let next = (((cur - 0.05) * 20.0).round()
+                                                            / 20.0)
+                                                            .clamp(0.5, 2.0);
+                                                        let pitch = this.ui.pitch_semitones;
+                                                        this.core.set_speed_pitch(next, pitch);
+                                                        this.ui.playback_speed = next;
+                                                        cx.notify();
+                                                    }),
+                                                ))
+                                                .child(
+                                                    div()
+                                                        .min_w(px(42.))
+                                                        .text_center()
+                                                        .whitespace_nowrap()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(theme::white())
+                                                        .child(format!("{:.2}×", cur_speed)),
+                                                )
+                                                .child(sp_step_btn(
+                                                    "np_spd_inc",
+                                                    "+",
+                                                    cx.listener(|this, _, _, cx| {
+                                                        let cur = if this.ui.playback_speed > 0.0 {
+                                                            this.ui.playback_speed
+                                                        } else {
+                                                            1.0
+                                                        };
+                                                        let next = (((cur + 0.05) * 20.0).round()
+                                                            / 20.0)
+                                                            .clamp(0.5, 2.0);
+                                                        let pitch = this.ui.pitch_semitones;
+                                                        this.core.set_speed_pitch(next, pitch);
+                                                        this.ui.playback_speed = next;
+                                                        cx.notify();
+                                                    }),
+                                                )),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .text_size(px(11.0))
+                                                .text_color(theme::text_secondary())
+                                                .whitespace_nowrap()
+                                                .child("Тон"),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap_1p5()
+                                                .child(sp_step_btn(
+                                                    "np_pit_dec",
+                                                    "−",
+                                                    cx.listener(|this, _, _, cx| {
+                                                        let spd = if this.ui.playback_speed > 0.0 {
+                                                            this.ui.playback_speed
+                                                        } else {
+                                                            1.0
+                                                        };
+                                                        let next = (this.ui.pitch_semitones - 1.0)
+                                                            .round()
+                                                            .clamp(-6.0, 6.0);
+                                                        this.core.set_speed_pitch(spd, next);
+                                                        this.ui.pitch_semitones = next;
+                                                        cx.notify();
+                                                    }),
+                                                ))
+                                                .child(
+                                                    div()
+                                                        .min_w(px(42.))
+                                                        .text_center()
+                                                        .whitespace_nowrap()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(theme::white())
+                                                        .child(format!("{:+.0} st", cur_pitch)),
+                                                )
+                                                .child(sp_step_btn(
+                                                    "np_pit_inc",
+                                                    "+",
+                                                    cx.listener(|this, _, _, cx| {
+                                                        let spd = if this.ui.playback_speed > 0.0 {
+                                                            this.ui.playback_speed
+                                                        } else {
+                                                            1.0
+                                                        };
+                                                        let next = (this.ui.pitch_semitones + 1.0)
+                                                            .round()
+                                                            .clamp(-6.0, 6.0);
+                                                        this.core.set_speed_pitch(spd, next);
+                                                        this.ui.pitch_semitones = next;
+                                                        cx.notify();
+                                                    }),
+                                                )),
+                                        ),
+                                ),
                         );
                     }
 
-                    fn sp_step_btn(
-                        id: &'static str,
-                        text: &'static str,
-                        on_click: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
-                    ) -> impl IntoElement {
-                        div()
-                            .id(id)
-                            .w(px(24.))
-                            .h(px(22.))
-                            .rounded(px(6.))
-                            .bg(theme::bg_chip())
-                            .hover(|s| s.bg(theme::bg_chip_hover()))
-                            .active(|s| s.opacity(0.75))
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_xs()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(theme::white())
-                            .on_click(on_click)
-                            .child(text)
-                    }
-
-                    Some(
-                        div()
-                            .p_3()
-                            .rounded(px(10.))
-                            .bg(theme::bg_card())
-                            .border_1()
-                            .border_color(if modified {
-                                theme::with_alpha(theme::accent_gold(), 0.32)
-                            } else {
-                                rgba(0xffffff12).into()
-                            })
-                            .flex()
-                            .flex_col()
-                            .gap_2p5()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(theme::white())
-                                            .child("Скорость и тон"),
-                                    )
-                                    .child(
-                                        div()
-                                            .whitespace_nowrap()
-                                            .text_size(px(11.0))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(if modified {
-                                                theme::accent_gold()
-                                            } else {
-                                                theme::text_secondary()
-                                            })
-                                            .child(format!(
-                                                "{:.2}× · {:+.0} st",
-                                                cur_speed, cur_pitch
-                                            )),
-                                    ),
-                            )
-                            .child(preset_row)
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_1p5()
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .justify_between()
-                                            .gap_2()
-                                            .child(
-                                                div()
-                                                    .text_size(px(11.0))
-                                                    .text_color(theme::text_secondary())
-                                                    .whitespace_nowrap()
-                                                    .child("Скорость"),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap_1p5()
-                                                    .child(sp_step_btn(
-                                                        "np_spd_dec",
-                                                        "−",
-                                                        cx.listener(|this, _, _, cx| {
-                                                            let cur = if this.ui.playback_speed > 0.0 {
-                                                                this.ui.playback_speed
-                                                            } else {
-                                                                1.0
-                                                            };
-                                                            let next = (((cur - 0.05) * 20.0).round() / 20.0)
-                                                                .clamp(0.5, 2.0);
-                                                            let pitch = this.ui.pitch_semitones;
-                                                            this.core.set_speed_pitch(next, pitch);
-                                                            this.ui.playback_speed = next;
-                                                            cx.notify();
-                                                        }),
-                                                    ))
-                                                    .child(
-                                                        div()
-                                                            .min_w(px(42.))
-                                                            .text_center()
-                                                            .whitespace_nowrap()
-                                                            .text_xs()
-                                                            .font_weight(FontWeight::SEMIBOLD)
-                                                            .text_color(theme::white())
-                                                            .child(format!("{:.2}×", cur_speed)),
-                                                    )
-                                                    .child(sp_step_btn(
-                                                        "np_spd_inc",
-                                                        "+",
-                                                        cx.listener(|this, _, _, cx| {
-                                                            let cur = if this.ui.playback_speed > 0.0 {
-                                                                this.ui.playback_speed
-                                                            } else {
-                                                                1.0
-                                                            };
-                                                            let next = (((cur + 0.05) * 20.0).round() / 20.0)
-                                                                .clamp(0.5, 2.0);
-                                                            let pitch = this.ui.pitch_semitones;
-                                                            this.core.set_speed_pitch(next, pitch);
-                                                            this.ui.playback_speed = next;
-                                                            cx.notify();
-                                                        }),
-                                                    )),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .justify_between()
-                                            .gap_2()
-                                            .child(
-                                                div()
-                                                    .text_size(px(11.0))
-                                                    .text_color(theme::text_secondary())
-                                                    .whitespace_nowrap()
-                                                    .child("Тон"),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap_1p5()
-                                                    .child(sp_step_btn(
-                                                        "np_pit_dec",
-                                                        "−",
-                                                        cx.listener(|this, _, _, cx| {
-                                                            let spd = if this.ui.playback_speed > 0.0 {
-                                                                this.ui.playback_speed
-                                                            } else {
-                                                                1.0
-                                                            };
-                                                            let next = (this.ui.pitch_semitones - 1.0)
-                                                                .round()
-                                                                .clamp(-6.0, 6.0);
-                                                            this.core.set_speed_pitch(spd, next);
-                                                            this.ui.pitch_semitones = next;
-                                                            cx.notify();
-                                                        }),
-                                                    ))
-                                                    .child(
-                                                        div()
-                                                            .min_w(px(42.))
-                                                            .text_center()
-                                                            .whitespace_nowrap()
-                                                            .text_xs()
-                                                            .font_weight(FontWeight::SEMIBOLD)
-                                                            .text_color(theme::white())
-                                                            .child(format!("{:+.0} st", cur_pitch)),
-                                                    )
-                                                    .child(sp_step_btn(
-                                                        "np_pit_inc",
-                                                        "+",
-                                                        cx.listener(|this, _, _, cx| {
-                                                            let spd = if this.ui.playback_speed > 0.0 {
-                                                                this.ui.playback_speed
-                                                            } else {
-                                                                1.0
-                                                            };
-                                                            let next = (this.ui.pitch_semitones + 1.0)
-                                                                .round()
-                                                                .clamp(-6.0, 6.0);
-                                                            this.core.set_speed_pitch(spd, next);
-                                                            this.ui.pitch_semitones = next;
-                                                            cx.notify();
-                                                        }),
-                                                    )),
-                                            ),
-                                    ),
-                            ),
-                    )
+                    Some(section)
                 } else {
                     None
                 };
@@ -395,7 +410,7 @@ impl YmApp {
                                     this.ensure_lyrics_for_current();
                                     cx.notify();
                                 }))
-                                .child(self.cover_img(cur.cover_url(600), np_cover, 10.0)),
+                                .child(self.cover_img(cur.cover_url(300), np_cover, 10.0)),
                         )
                         .child(
                             div()
@@ -611,52 +626,60 @@ impl YmApp {
                         );
                     }
 
-                    // Tagify inline Stars & Tags card
-                    if self.ui.settings.modules.tagify {
+                    // Inline Rating, Tags & Bookmark section
+                    if self.ui.settings.modules.tagify || self.ui.settings.modules.bookmarks_enabled
+                    {
                         let cur_id = cur.id.clone();
                         let cur_title = cur.display_title();
+                        let tagify_on = self.ui.settings.modules.tagify;
+                        let bookmarks_on = self.ui.settings.modules.bookmarks_enabled;
                         let rating = self.ui.track_ratings.get(&cur.id).copied().unwrap_or(0);
-                        let tags = self
-                            .ui
-                            .track_tags
-                            .get(&cur.id)
-                            .cloned()
-                            .unwrap_or_default();
+                        let tags = if tagify_on {
+                            self.ui.track_tags.get(&cur.id).cloned().unwrap_or_default()
+                        } else {
+                            Vec::new()
+                        };
 
                         let mut stars_row = div().flex().items_center().gap_0p5();
-                        for star in 1u8..=5 {
-                            let filled = star <= rating;
-                            let tid = cur_id.clone();
-                            stars_row = stars_row.child(
-                                div()
-                                    .id(SharedString::from(format!("np_star_{star}")))
-                                    .p_0p5()
-                                    .rounded(px(4.))
-                                    .hover(|s| s.bg(theme::bg_row_hover()))
-                                    .active(|s| s.opacity(0.7))
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        let cur_r =
-                                            this.ui.track_ratings.get(&tid).copied().unwrap_or(0);
-                                        let next_r = if cur_r == star { 0 } else { star };
-                                        this.core.set_track_rating(&tid, next_r);
-                                        if next_r == 0 {
-                                            this.ui.track_ratings.remove(&tid);
-                                        } else {
-                                            this.ui.track_ratings.insert(tid.clone(), next_r);
-                                        }
-                                        cx.notify();
-                                    }))
-                                    .child(icon(
-                                        if filled { Icon::StarFilled } else { Icon::Star },
-                                        15.0,
-                                        if filled {
-                                            theme::accent_gold()
-                                        } else {
-                                            theme::text_muted()
-                                        },
-                                    )),
-                            );
+                        if tagify_on {
+                            for star in 1u8..=5 {
+                                let filled = star <= rating;
+                                let tid = cur_id.clone();
+                                stars_row = stars_row.child(
+                                    div()
+                                        .id(SharedString::from(format!("np_star_{star}")))
+                                        .p_0p5()
+                                        .rounded(px(4.))
+                                        .hover(|s| s.bg(theme::bg_row_hover()))
+                                        .active(|s| s.opacity(0.7))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            let cur_r = this
+                                                .ui
+                                                .track_ratings
+                                                .get(&tid)
+                                                .copied()
+                                                .unwrap_or(0);
+                                            let next_r = if cur_r == star { 0 } else { star };
+                                            this.core.set_track_rating(&tid, next_r);
+                                            if next_r == 0 {
+                                                this.ui.track_ratings.remove(&tid);
+                                            } else {
+                                                this.ui.track_ratings.insert(tid.clone(), next_r);
+                                            }
+                                            cx.notify();
+                                        }))
+                                        .child(icon(
+                                            if filled { Icon::StarFilled } else { Icon::Star },
+                                            14.0,
+                                            if filled {
+                                                theme::accent_gold()
+                                            } else {
+                                                theme::text_muted()
+                                            },
+                                        )),
+                                );
+                            }
                         }
 
                         let mut tags_wrap = div().flex().flex_wrap().items_center().gap_1p5();
@@ -670,10 +693,8 @@ impl YmApp {
                                     .gap_1()
                                     .px_2()
                                     .py_0p5()
-                                    .rounded_full()
-                                    .bg(theme::bg_chip())
-                                    .border_1()
-                                    .border_color(rgba(0xffffff14))
+                                    .rounded(px(5.))
+                                    .bg(rgba(0xffffff0e))
                                     .text_size(px(11.0))
                                     .text_color(theme::white())
                                     .child(div().whitespace_nowrap().child(format!("#{tag}")))
@@ -681,7 +702,7 @@ impl YmApp {
                                         div()
                                             .id(SharedString::from(format!("np_tag_rm_{ti}")))
                                             .px_0p5()
-                                            .rounded_full()
+                                            .rounded(px(4.))
                                             .hover(|s| {
                                                 s.bg(rgba(0xffffff1a)).text_color(theme::white())
                                             })
@@ -703,45 +724,14 @@ impl YmApp {
                                     ),
                             );
                         }
+
                         let tid_add = cur_id.clone();
                         let ttitle_add = cur_title.clone();
-                        tags_wrap = tags_wrap.child(
-                            div()
-                                .id("np_add_tag_btn")
-                                .px_2()
-                                .py_0p5()
-                                .rounded_full()
-                                .bg(theme::with_alpha(theme::accent_gold(), 0.14))
-                                .border_1()
-                                .border_color(theme::with_alpha(theme::accent_gold(), 0.35))
-                                .hover(|s| s.bg(theme::with_alpha(theme::accent_gold(), 0.24)))
-                                .active(|s| s.opacity(0.75))
-                                .cursor_pointer()
-                                .whitespace_nowrap()
-                                .text_size(px(11.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme::accent_gold())
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.open_input_modal(
-                                        InputModal::AddTrackTag {
-                                            track_id: tid_add.clone(),
-                                            track_title: ttitle_add.clone(),
-                                        },
-                                        String::new(),
-                                        window,
-                                        cx,
-                                    );
-                                }))
-                                .child("+ Тег"),
-                        );
-
                         col = col.child(
                             div()
-                                .p_3()
-                                .rounded(px(10.))
-                                .bg(theme::bg_card())
-                                .border_1()
-                                .border_color(rgba(0xffffff12))
+                                .pt_3()
+                                .border_t_1()
+                                .border_color(theme::hairline())
                                 .flex()
                                 .flex_col()
                                 .gap_2()
@@ -751,40 +741,106 @@ impl YmApp {
                                         .items_center()
                                         .justify_between()
                                         .gap_2()
+                                        .child(stars_row)
                                         .child(
                                             div()
-                                                .text_xs()
-                                                .font_weight(FontWeight::BOLD)
-                                                .text_color(theme::white())
-                                                .child("Оценка и теги"),
-                                        )
-                                        .child(stars_row),
+                                                .flex()
+                                                .items_center()
+                                                .gap_2()
+                                                .when(tagify_on, |d| {
+                                                    d.child(
+                                                        div()
+                                                            .id("np_add_tag_btn")
+                                                            .px_1()
+                                                            .py_0p5()
+                                                            .cursor_pointer()
+                                                            .whitespace_nowrap()
+                                                            .text_xs()
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(theme::text_muted())
+                                                            .hover(|s| {
+                                                                s.text_color(theme::accent_gold())
+                                                            })
+                                                            .active(|s| s.opacity(0.75))
+                                                            .on_click(cx.listener(
+                                                                move |this, _, window, cx| {
+                                                                    this.open_input_modal(
+                                                                        InputModal::AddTrackTag {
+                                                                            track_id: tid_add
+                                                                                .clone(),
+                                                                            track_title: ttitle_add
+                                                                                .clone(),
+                                                                        },
+                                                                        String::new(),
+                                                                        window,
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            ))
+                                                            .child("+ Тег"),
+                                                    )
+                                                })
+                                                .when(bookmarks_on, |d| {
+                                                    d.child(
+                                                        div()
+                                                            .id("np_bookmark_btn")
+                                                            .p_1()
+                                                            .rounded(px(5.))
+                                                            .text_color(theme::text_muted())
+                                                            .hover(|s| {
+                                                                s.text_color(theme::accent_gold())
+                                                            })
+                                                            .active(|s| s.opacity(0.7))
+                                                            .cursor_pointer()
+                                                            .on_click(cx.listener(
+                                                                |this, _, window, cx| {
+                                                                    this.open_input_modal(
+                                                                        InputModal::AddBookmark,
+                                                                        String::new(),
+                                                                        window,
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            ))
+                                                            .child(
+                                                                gpui::svg()
+                                                                    .data(Icon::Pin.bytes())
+                                                                    .size(px(13.5)),
+                                                            ),
+                                                    )
+                                                }),
+                                        ),
                                 )
-                                .child(tags_wrap),
+                                .when(!tags.is_empty(), |d| d.child(tags_wrap)),
                         );
                     }
 
-                    // Speed & Pitch quick card
+                    // Speed & Pitch section
                     if let Some(sp_card) = speed_pitch_card {
                         col = col.child(sp_card);
                     }
 
-                    // DJ Info & Track Credits card
+                    // DJ Info & Track Credits section
                     if self.ui.settings.modules.dj_info_credits {
-                        let dj_info = self
+                        let dj_text = self
                             .ui
                             .dj_analyses
                             .get(&cur.id)
-                            .filter(|a| a.bpm > 0.0);
+                            .filter(|a| a.bpm > 0.0)
+                            .map(|a| {
+                                if a.camelot.is_empty() {
+                                    format!("{:.0} BPM", a.bpm)
+                                } else {
+                                    format!("{:.0} BPM · {}", a.bpm, a.camelot)
+                                }
+                            });
                         let credits_loaded =
                             self.track_credits_id.as_deref() == Some(cur.id.as_str());
 
-                        let mut credits_card = div()
-                            .p_3()
-                            .rounded(px(10.))
-                            .bg(theme::bg_card())
-                            .border_1()
-                            .border_color(rgba(0xffffff12))
+                        let mut credits_section = div()
+                            .pt_3()
+                            .border_t_1()
+                            .border_color(theme::hairline())
                             .flex()
                             .flex_col()
                             .gap_2()
@@ -797,52 +853,24 @@ impl YmApp {
                                     .child(
                                         div()
                                             .text_xs()
-                                            .font_weight(FontWeight::BOLD)
+                                            .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(theme::white())
-                                            .child("Инфо и авторы"),
+                                            .child("Об авторах"),
                                     )
-                                    .when_some(dj_info, |d, a| {
+                                    .when_some(dj_text, |d, txt| {
                                         d.child(
                                             div()
-                                                .flex()
-                                                .items_center()
-                                                .gap_1()
-                                                .child(
-                                                    div()
-                                                        .whitespace_nowrap()
-                                                        .px_1p5()
-                                                        .py(px(1.))
-                                                        .rounded(px(5.))
-                                                        .bg(theme::with_alpha(
-                                                            theme::accent_gold(),
-                                                            0.16,
-                                                        ))
-                                                        .text_size(px(10.0))
-                                                        .font_weight(FontWeight::BOLD)
-                                                        .text_color(theme::accent_gold())
-                                                        .child(format!("{:.0} BPM", a.bpm)),
-                                                )
-                                                .when(!a.camelot.is_empty(), |row| {
-                                                    row.child(
-                                                        div()
-                                                            .whitespace_nowrap()
-                                                            .px_1p5()
-                                                            .py(px(1.))
-                                                            .rounded(px(5.))
-                                                            .bg(theme::bg_chip())
-                                                            .text_size(px(10.0))
-                                                            .font_weight(FontWeight::BOLD)
-                                                            .text_color(theme::white())
-                                                            .child(a.camelot.clone()),
-                                                    )
-                                                }),
+                                                .whitespace_nowrap()
+                                                .text_size(px(11.0))
+                                                .text_color(theme::text_muted())
+                                                .child(txt),
                                         )
                                     }),
                             );
 
                         if credits_loaded {
                             if self.track_credits.is_empty() {
-                                credits_card = credits_card.child(
+                                credits_section = credits_section.child(
                                     div()
                                         .text_xs()
                                         .text_color(theme::text_muted())
@@ -874,34 +902,27 @@ impl YmApp {
                                             ),
                                     );
                                 }
-                                credits_card = credits_card.child(list);
+                                credits_section = credits_section.child(list);
                             }
                         } else {
-                            credits_card = credits_card.child(
+                            credits_section = credits_section.child(
                                 div()
                                     .id("np_load_credits_btn")
-                                    .w_full()
-                                    .py_1()
-                                    .px_2p5()
-                                    .rounded(px(7.))
-                                    .bg(theme::bg_chip())
-                                    .hover(|s| s.bg(theme::bg_chip_hover()))
-                                    .active(|s| s.opacity(0.75))
                                     .cursor_pointer()
                                     .whitespace_nowrap()
-                                    .text_center()
                                     .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme::text_secondary())
+                                    .text_color(theme::text_muted())
+                                    .hover(|s| s.text_color(theme::white()))
+                                    .active(|s| s.opacity(0.75))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.ensure_credits_for_current();
                                         cx.notify();
                                     }))
-                                    .child("Загрузить авторов"),
+                                    .child("Показать авторов"),
                             );
                         }
 
-                        col = col.child(credits_card);
+                        col = col.child(credits_section);
                     }
 
                     // "Далее в очереди" card (just like Spotify right sidebar!)
@@ -1443,13 +1464,7 @@ impl YmApp {
                             (chrono::Local::now() + chrono::Duration::seconds(total_secs as i64))
                                 .format("%H:%M")
                                 .to_string();
-                        let rem_tracks = upcoming.len()
-                            + if self.ui.queue_index < self.ui.queue.len() {
-                                1
-                            } else {
-                                0
-                            };
-                        Some((dur_text, finish_at, rem_tracks))
+                        Some((dur_text, finish_at))
                     } else {
                         None
                     };
@@ -1461,55 +1476,18 @@ impl YmApp {
                     .gap_1()
                     .px_3()
                     .pb_4()
-                    .when_some(queue_time_banner, |d, (dur_text, finish_at, rem_tracks)| {
+                    .child(dj_card)
+                    .when_some(queue_time_banner, |d, (dur_text, finish_at)| {
                         d.child(
                             div()
-                                .mb_1p5()
-                                .px_3()
-                                .py_2()
-                                .rounded(px(9.))
-                                .bg(theme::bg_card())
-                                .border_1()
-                                .border_color(rgba(0xffffff12))
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .flex()
-                                        .items_center()
-                                        .gap_1p5()
-                                        .child(icon(Icon::History, 13.0, theme::accent_gold()))
-                                        .child(
-                                            div()
-                                                .truncate()
-                                                .text_xs()
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(theme::white())
-                                                .child(format!(
-                                                    "Осталось {dur_text} · до {finish_at}"
-                                                )),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .whitespace_nowrap()
-                                        .px_1p5()
-                                        .py(px(1.))
-                                        .rounded(px(5.))
-                                        .bg(theme::bg_chip())
-                                        .text_size(px(10.5))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(theme::text_secondary())
-                                        .child(format!("{rem_tracks} тр.")),
-                                ),
+                                .px_1()
+                                .pb_0p5()
+                                .truncate()
+                                .text_size(px(11.0))
+                                .text_color(theme::text_muted())
+                                .child(format!("Осталось {dur_text} · до {finish_at}")),
                         )
                     })
-                    .child(dj_card)
                     .child(
                         div()
                             .flex()
@@ -1574,7 +1552,7 @@ impl YmApp {
                 let q_total = self.ui.queue.len();
                 let q_row_h: f32 = 50.0;
                 let header_est: f32 = if dj_on { 330.0 } else { 145.0 }
-                    + if has_queue_time { 44.0 } else { 0.0 };
+                    + if has_queue_time { 20.0 } else { 0.0 };
                 let scroll_y = (-f32::from(self.right_scroll.offset().y)).max(0.0);
                 let vp_h = f32::from(self.right_scroll.bounds().size.height).max(700.0);
                 let list_scroll = (scroll_y - header_est).max(0.0);
@@ -2036,40 +2014,35 @@ impl YmApp {
                     .child(
                         div()
                             .flex_shrink_0()
+                            .h(px(28.))
                             .px_4()
-                            .pb_2()
                             .flex()
                             .items_center()
-                            .gap_1p5()
+                            .justify_end()
+                            .gap_3()
                             .when(show_translate, |d| {
                                 d.child(
                                     div()
                                         .id("lyr_translate_btn")
                                         .whitespace_nowrap()
-                                        .px_2p5()
-                                        .py_1()
-                                        .rounded_full()
-                                        .bg(if translate_active {
-                                            theme::with_alpha(theme::accent_gold(), 0.22)
-                                        } else {
-                                            theme::bg_chip()
-                                        })
-                                        .border_1()
-                                        .border_color(if translate_active {
-                                            theme::accent_gold()
-                                        } else {
-                                            rgba(0x00000000).into()
-                                        })
-                                        .hover(|s| s.bg(theme::bg_chip_hover()))
-                                        .active(|s| s.opacity(0.75))
+                                        .py_0p5()
                                         .cursor_pointer()
                                         .text_xs()
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(if translate_active {
                                             theme::accent_gold()
                                         } else {
-                                            theme::text_secondary()
+                                            theme::text_muted()
                                         })
+                                        .when(translate_active, |d| d.underline())
+                                        .hover(|s| {
+                                            if translate_active {
+                                                s
+                                            } else {
+                                                s.text_color(theme::white())
+                                            }
+                                        })
+                                        .active(|s| s.opacity(0.75))
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.request_lyrics_translation(cx);
                                         }))
@@ -2081,34 +2054,28 @@ impl YmApp {
                                     div()
                                         .id("lyr_pip_btn")
                                         .whitespace_nowrap()
-                                        .px_2p5()
-                                        .py_1()
-                                        .rounded_full()
-                                        .bg(if pip_active {
-                                            theme::with_alpha(theme::accent_gold(), 0.22)
-                                        } else {
-                                            theme::bg_chip()
-                                        })
-                                        .border_1()
-                                        .border_color(if pip_active {
-                                            theme::accent_gold()
-                                        } else {
-                                            rgba(0x00000000).into()
-                                        })
-                                        .hover(|s| s.bg(theme::bg_chip_hover()))
-                                        .active(|s| s.opacity(0.75))
+                                        .py_0p5()
                                         .cursor_pointer()
                                         .text_xs()
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(if pip_active {
                                             theme::accent_gold()
                                         } else {
-                                            theme::text_secondary()
+                                            theme::text_muted()
                                         })
+                                        .when(pip_active, |d| d.underline())
+                                        .hover(|s| {
+                                            if pip_active {
+                                                s
+                                            } else {
+                                                s.text_color(theme::white())
+                                            }
+                                        })
+                                        .active(|s| s.opacity(0.75))
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.toggle_pip_lyrics(cx);
                                         }))
-                                        .child("PiP окно"),
+                                        .child("PiP"),
                                 )
                             }),
                     )

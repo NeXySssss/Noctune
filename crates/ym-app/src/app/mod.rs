@@ -4,6 +4,7 @@ mod detail;
 mod eq;
 mod fullscreen;
 mod home;
+mod image_cache;
 mod library;
 mod lyrics;
 mod modules;
@@ -128,6 +129,7 @@ pub struct YmApp {
     lyrics_error: Option<String>,
 
     // Local cover path + ambient color cache (GPUI renders PathBuf natively on GPU!)
+    cover_cache: gpui::Entity<image_cache::LruImageCache>,
     cover_paths: HashMap<String, PathBuf>,
     cover_ambients: HashMap<String, Hsla>,
     requested_covers: RefCell<HashSet<String>>,
@@ -210,10 +212,14 @@ pub struct YmApp {
     module_ha_entity_input: String,
     module_jam_url_input: String,
     module_backup_path_input: String,
+    module_uncensor_manifest_input: String,
     combine_pl_a: Option<(u64, u64)>,
     combine_pl_b: Option<(u64, u64)>,
     combine_mode: CombineMode,
     combine_title_input: String,
+    modules_tab: ModulesTab,
+    expanded_module: Option<&'static str>,
+    np_speed_expanded: bool,
 }
 
 
@@ -255,6 +261,8 @@ impl YmApp {
         let init_ha_token = ui.settings.modules.ha_token.clone();
         let init_ha_entity = ui.settings.modules.ha_entity.clone();
         let init_jam_url = ui.settings.modules.jam_last_url.clone();
+        let init_manifest_url = ui.settings.modules.uncensor_manifest_url.clone();
+        let cover_cache = image_cache::LruImageCache::new(cx);
         let mut app = Self {
             core: core.clone(),
             rt: rt.clone(),
@@ -325,6 +333,7 @@ impl YmApp {
             lyrics: None,
             lyrics_track_id: None,
             lyrics_error: None,
+            cover_cache,
             cover_paths: HashMap::new(),
             cover_ambients: HashMap::new(),
             requested_covers: RefCell::new(HashSet::new()),
@@ -406,10 +415,14 @@ impl YmApp {
             module_ha_entity_input: init_ha_entity,
             module_jam_url_input: init_jam_url,
             module_backup_path_input: String::new(),
+            module_uncensor_manifest_input: init_manifest_url,
             combine_pl_a: None,
             combine_pl_b: None,
             combine_mode: CombineMode::Union,
             combine_title_input: String::new(),
+            modules_tab: ModulesTab::All,
+            expanded_module: None,
+            np_speed_expanded: false,
         };
 
         // Covers are fetched lazily on demand by `cover_img()` for only what is actually visible.
@@ -545,6 +558,7 @@ impl YmApp {
                         || snap.sleep_after_current != this.ui.sleep_after_current
                         || snap.jam != this.ui.jam
                         || snap.current_track_uncensor_badge != this.ui.current_track_uncensor_badge
+                        || snap.uncensor_manifest_count != this.ui.uncensor_manifest_count
                         || (snap.position_secs - this.ui.position_secs).abs() > 0.35
                     {
                         this.ui.is_playing = snap.is_playing;
@@ -612,6 +626,7 @@ impl YmApp {
                             this.ui.current_track_uncensor_badge =
                                 snap.current_track_uncensor_badge.clone();
                         }
+                        this.ui.uncensor_manifest_count = snap.uncensor_manifest_count;
                         if track_changed {
                             this.ui.current_track = snap.current_track.clone();
                         }
@@ -658,10 +673,12 @@ impl YmApp {
                     this.flush_pending_covers();
                     if track_changed || dirty {
                         if let Some(ref cur) = this.ui.current_track {
-                            if this.fullscreen || (this.right_open && this.right_tab == RightTab::NowPlaying) {
-                                this.request_cover(cur.cover_url(600));
+                            if this.fullscreen {
+                                this.request_cover(cur.cover_url(400));
+                            } else if this.right_open && this.right_tab == RightTab::NowPlaying {
+                                this.request_cover(cur.cover_url(300));
                             } else {
-                                this.request_cover(cur.cover_url(200));
+                                this.request_cover(cur.cover_url(100));
                             }
                         }
                         if (this.right_open && this.right_tab == RightTab::Lyrics)
@@ -856,13 +873,14 @@ impl YmApp {
 
     fn current_ambient(&self) -> Option<Hsla> {
         let cur = self.ui.current_track.as_ref()?;
-        if let Some(u600) = cur.cover_url(600) {
-            if let Some(&c) = self.cover_ambients.get(&u600) {
-                return Some(c);
+        for size in [400, 300, 200, 100] {
+            if let Some(u) = cur.cover_url(size) {
+                if let Some(&c) = self.cover_ambients.get(&u) {
+                    return Some(c);
+                }
             }
         }
-        let u200 = cur.cover_url(200)?;
-        self.cover_ambients.get(&u200).copied()
+        None
     }
 
     fn ensure_lyrics_for_current(&mut self) {
@@ -1159,19 +1177,19 @@ impl YmApp {
             Page::Album(_) => self
                 .album_detail
                 .as_ref()
-                .and_then(|a| a.cover_url(400))
+                .and_then(|a| a.cover_url(300))
                 .and_then(|u| self.cover_ambients.get(&u).copied())
                 .unwrap_or_else(|| rgb(0x27272e).into()),
             Page::Playlist { .. } => self
                 .playlist_detail
                 .as_ref()
-                .and_then(|p| p.cover_url(400))
+                .and_then(|p| p.cover_url(300))
                 .and_then(|u| self.cover_ambients.get(&u).copied())
                 .unwrap_or_else(|| rgb(0x243342).into()),
             Page::Artist(_) => self
                 .artist_detail
                 .as_ref()
-                .and_then(|a| a.artist.cover_url(400))
+                .and_then(|a| a.artist.cover_url(300))
                 .and_then(|u| self.cover_ambients.get(&u).copied())
                 .unwrap_or_else(|| rgb(0x2a2520).into()),
             Page::Eq => rgb(0x2a2414).into(),
@@ -1362,6 +1380,7 @@ impl Render for YmApp {
         let dragging_edge = self.dragging_resize.map(|d| d.edge);
 
         let root_div = div()
+            .image_cache(self.cover_cache.clone())
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::handle_key_down))
             // Mouse Back / Forward side buttons (browser & Spotify style!)
@@ -1618,16 +1637,34 @@ impl Render for YmApp {
                         .absolute()
                         .bottom(px(toast_bottom))
                         .right(px(24.))
+                        .max_w(px(440.))
                         .opacity(toast_ease)
                         .px_4()
                         .py_2p5()
-                        .rounded(px(8.))
-                        .bg(theme::accent_gold())
-                        .text_sm()
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(theme::text_dark())
+                        .rounded(px(10.))
+                        .bg(rgb(0x1c1c22))
+                        .border_1()
+                        .border_color(rgba(0xffffff1a))
                         .shadow(soft_card_shadow())
-                        .child(msg),
+                        .flex()
+                        .items_center()
+                        .gap_2p5()
+                        .child(
+                            div()
+                                .size(px(6.))
+                                .rounded_full()
+                                .flex_shrink_0()
+                                .bg(theme::accent_gold()),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme::white())
+                                .child(msg),
+                        ),
                 )
             })
             .when_some(self.folder_popover.clone(), |d, pop| {
