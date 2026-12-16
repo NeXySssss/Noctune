@@ -299,6 +299,7 @@ impl YmApp {
                 .child(compact_toggle(toggle_id, on))
                 .child(
                     div()
+                        .whitespace_nowrap()
                         .text_xs()
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(if on {
@@ -536,7 +537,7 @@ impl YmApp {
                 .items_stretch()
                 .gap_4()
                 .child(div().flex_1().min_w_0().child(mixer_card))
-                .child(div().w(px(332.)).flex_shrink_0().child(xy_card))
+                .child(div().w(self.spx(340.)).flex_shrink_0().child(xy_card))
         } else {
             div()
                 .flex()
@@ -893,6 +894,7 @@ impl YmApp {
                         }))
                         .child(
                             div()
+                                .whitespace_nowrap()
                                 .text_xs()
                                 .font_weight(if active {
                                     FontWeight::SEMIBOLD
@@ -916,8 +918,9 @@ impl YmApp {
                     .gap_3()
                     .child(
                         div()
-                            .w(px(74.))
+                            .w(self.spx(88.))
                             .flex_shrink_0()
+                            .whitespace_nowrap()
                             .text_xs()
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme::text_muted())
@@ -1261,6 +1264,7 @@ impl YmApp {
             }))
             .child(
                 div()
+                    .whitespace_nowrap()
                     .text_xs()
                     .font_weight(if active {
                         FontWeight::SEMIBOLD
