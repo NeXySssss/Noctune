@@ -43,7 +43,7 @@ impl PlayerCore {
         self.sync_mobile_browse_tree();
         if need_smart_shuffle {
             let me = self.clone();
-            tokio::spawn(async move {
+            self.rt_handle.spawn(async move {
                 me.inject_smart_shuffle_tracks(None).await;
             });
         }
@@ -313,7 +313,7 @@ impl PlayerCore {
         let mut handles = Vec::with_capacity(seed_groups.len());
         for seeds in seed_groups {
             let cli_c = cli.clone();
-            handles.push(tokio::spawn(async move {
+            handles.push(self.rt_handle.spawn(async move {
                 let mut batch = Vec::new();
                 let resp = match cli_c.rotor_session_new(seeds.clone()).await {
                     Ok(r) => r,

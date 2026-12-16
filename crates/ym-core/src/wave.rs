@@ -37,7 +37,7 @@ impl PlayerCore {
                     st.wave_seeds = seeds;
                 }
                 let cli_fb = cli.clone();
-                tokio::spawn(async move {
+                self.rt_handle.spawn(async move {
                     let _ = cli_fb
                         .rotor_session_feedback(&sid, "radioStarted", None, None, bid.as_deref())
                         .await;
@@ -80,7 +80,7 @@ impl PlayerCore {
         };
         let Some(cli) = self.client() else { return };
         let me = self.clone();
-        tokio::spawn(async move {
+        self.rt_handle.spawn(async move {
             match cli.rotor_session_tracks(&sid, &queue_ids).await {
                 Ok(resp) => {
                     let mut st = me.state.write();
@@ -114,7 +114,7 @@ impl PlayerCore {
         let Some((sid, bid)) = info else { return };
         let ev = event_type.to_string();
         let tid = track_id.to_string();
-        tokio::spawn(async move {
+        self.rt_handle.spawn(async move {
             let _ = cli
                 .rotor_session_feedback(&sid, &ev, Some(&tid), played_secs, bid.as_deref())
                 .await;

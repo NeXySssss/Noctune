@@ -29,22 +29,22 @@ impl PlayerCore {
 
         // Kick off landing, wave settings, library & Ynison IN PARALLEL so Home renders in <300ms!
         let me1 = self.clone();
-        tokio::spawn(async move {
+        self.rt_handle.spawn(async move {
             me1.load_landing().await;
         });
         let me2 = self.clone();
-        tokio::spawn(async move {
+        self.rt_handle.spawn(async move {
             me2.load_wave_settings().await;
         });
         let me3 = self.clone();
-        tokio::spawn(async move {
+        self.rt_handle.spawn(async move {
             me3.sync_library().await;
             if me3.state.read().settings.ynison_enabled {
                 me3.refresh_ynison().await;
             }
         });
         let me4 = self.clone();
-        tokio::spawn(async move {
+        self.rt_handle.spawn(async move {
             me4.restore_playback_after_auth().await;
         });
 
@@ -434,7 +434,7 @@ impl PlayerCore {
             }
         }
         let me = self.clone();
-        tokio::spawn(async move {
+        self.rt_handle.spawn(async move {
             let res = me.cache.ensure_cover_cached(&url).await;
             me.cover_inflight.write().remove(&url);
             if let Ok(path) = res {

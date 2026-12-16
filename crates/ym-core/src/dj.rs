@@ -30,7 +30,7 @@ impl PlayerCore {
         let tid = req.track_id.clone();
         let media = req.media.clone();
         let dur_ms = req.duration_ms;
-        tokio::spawn(async move {
+        self.rt_handle.spawn(async move {
             let tid_inner = tid.clone();
             let res = tokio::task::spawn_blocking(move || {
                 let r = analyze_track_media(&media, dur_ms);
@@ -130,7 +130,7 @@ impl PlayerCore {
         };
 
         let me = self.clone();
-        tokio::spawn(async move {
+        self.rt_handle.spawn(async move {
             let pair_for_task = pair.clone();
             let job = NeuralWorkerJob {
                 from_track_id: req_a.track_id.clone(),
@@ -463,7 +463,7 @@ impl PlayerCore {
             .await;
         self.play_queue(tracks, start_index, false).await;
         let me = self.clone();
-        tokio::spawn(async move {
+        self.rt_handle.spawn(async move {
             me.sort_queue_for_dj_mix().await;
         });
     }

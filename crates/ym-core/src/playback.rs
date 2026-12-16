@@ -199,7 +199,7 @@ impl PlayerCore {
 
         let expected_id = next.id.clone();
         let me = self.clone();
-        tokio::spawn(async move {
+        self.rt_handle.spawn(async move {
             if let Ok((req, _)) = me.resolve_track_request(&next, true).await {
                 // Drop stale async preload if repeat mode or queue changed while resolving!
                 if me.preloaded_track_id.read().as_deref() != Some(expected_id.as_str()) {
@@ -234,7 +234,7 @@ impl PlayerCore {
                 Some(pos),
             );
         }
-        tokio::spawn(async move {
+        self.rt_handle.spawn(async move {
             let _ = cli.send_play_audio(&track, &pid, from, pos, pos).await;
         });
     }
@@ -243,7 +243,7 @@ impl PlayerCore {
         if self.audio.snapshot().track_id.is_none() && self.state.read().current_track.is_some() {
             // Restored session hasn't loaded into the audio engine yet — load & play from saved timestamp!
             let me = self.clone();
-            tokio::spawn(async move {
+            self.rt_handle.spawn(async move {
                 let (track, pos) = {
                     let st = me.state.read();
                     (st.current_track.clone(), st.position_secs)

@@ -30,7 +30,10 @@ ym-core = { path = "../ym-core" }
 [target.'cfg(target_os = "linux")'.dependencies]
 gpui_platform = { version = "0.3.0", features = ["wayland"] }
 
-[target.'cfg(not(target_os = "linux"))'.dependencies]
+[target.'cfg(target_os = "macos")'.dependencies]
+gpui_platform = { version = "0.3.0", features = ["font-kit", "runtime_shaders"] }
+
+[target.'cfg(not(any(target_os = "linux", target_os = "macos")))'.dependencies]
 gpui_platform = "0.3.0"
 
 [target.'cfg(windows)'.dependencies]
