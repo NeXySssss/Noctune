@@ -217,6 +217,12 @@ pub(super) enum InputModal {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum WavePresetsTab {
+    Saved,
+    Recent,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum WaveCatalogTab {
     Dashboard,
     Generative,

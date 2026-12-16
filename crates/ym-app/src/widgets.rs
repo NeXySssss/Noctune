@@ -246,6 +246,42 @@ pub fn macos_toggle(enabled: bool) -> impl IntoElement {
     .flex_shrink_0()
 }
 
+/// Compact 32x18 macOS-style switch with independent per-ID VSync spring motion.
+pub fn compact_toggle(id: &'static str, enabled: bool) -> impl IntoElement {
+    use gpui::{canvas, fill, point, size};
+    use std::time::Instant;
+
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            let now = Instant::now();
+            let t = window.with_global_id(id.into(), |gid, window| {
+                window.with_element_state(gid, |previous: Option<(f32, bool, Instant)>, window| {
+                    let (mut value, was_on, last) =
+                        previous.unwrap_or((if enabled { 1.0 } else { 0.0 }, enabled, now));
+                    let dt = if was_on == enabled {
+                        (now - last).as_secs_f32()
+                    } else {
+                        0.0
+                    };
+                    if theme::advance(&mut value, enabled, dt, 0.14) {
+                        window.request_animation_frame();
+                    }
+                    (theme::smoothstep(value), (value, enabled, now))
+                })
+            });
+            let color = theme::lerp_hsla(theme::bg_chip_hover(), theme::accent_gold(), t);
+            window.paint_quad(fill(bounds, color).corner_radii(px(9.)));
+            let origin = bounds.origin + point(px(2. + 14. * t), px(2.));
+            let knob = Bounds::new(origin, size(px(14.), px(14.)));
+            window.paint_quad(fill(knob, theme::white()).corner_radii(px(7.)));
+        },
+    )
+    .w(px(32.))
+    .h(px(18.))
+    .flex_shrink_0()
+}
+
 /// Vertical studio bipolar graphic-EQ fader (-12 dB .. +12 dB).
 /// Supports click, vertical drag, and sweeping horizontally across multiple faders while holding LMB!
 pub fn vertical_eq_slider<F>(
