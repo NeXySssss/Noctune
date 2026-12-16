@@ -972,6 +972,10 @@ impl YmApp {
                     }
                     ActiveField::ModalInput => self.submit_input_modal(cx),
                     ActiveField::AiPlaylistPrompt => self.trigger_ai_playlist_generate(cx),
+                    ActiveField::AiPlaylistGenreSearch => {
+                        self.active_field = ActiveField::None;
+                        cx.notify();
+                    }
                     ActiveField::AiPlaylistTitle => {
                         self.active_field = ActiveField::None;
                         cx.notify();
@@ -1047,6 +1051,7 @@ impl YmApp {
             ActiveField::LikesFilter => &mut self.likes_filter,
             ActiveField::WaveStationSearch => &mut self.wave_station_search,
             ActiveField::AiPlaylistPrompt => &mut self.ai_pl_prompt,
+            ActiveField::AiPlaylistGenreSearch => &mut self.ai_pl_genre_query,
             ActiveField::AiPlaylistTitle => &mut self.ai_pl_title_input,
             ActiveField::NewPlaylist => &mut self.new_playlist_name,
             ActiveField::RenamePlaylist => &mut self.playlist_rename_input,

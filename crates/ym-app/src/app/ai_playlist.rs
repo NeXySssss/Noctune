@@ -27,11 +27,18 @@ impl YmApp {
         self.ai_pl_error = None;
         self.active_field = ActiveField::None;
 
-        let mut extra_seeds = Vec::new();
+        let mut extra_seeds: Vec<String> = self
+            .ai_pl_pinned_seeds
+            .iter()
+            .map(|(seed, _)| seed.clone())
+            .collect();
         if self.ai_pl_anchor_current {
             if let Some(ref cur) = self.ui.current_track {
                 if !cur.id.starts_with("generative:") {
-                    extra_seeds.push(format!("track:{}", cur.id));
+                    let s = format!("track:{}", cur.id);
+                    if !extra_seeds.contains(&s) {
+                        extra_seeds.push(s);
+                    }
                 }
             }
         }
@@ -63,7 +70,83 @@ impl YmApp {
         let recessed = rgba(0x0c0c0fdd);
 
         let prompt_focused = self.active_field == ActiveField::AiPlaylistPrompt;
+        let genre_search_focused = self.active_field == ActiveField::AiPlaylistGenreSearch;
         let title_focused = self.active_field == ActiveField::AiPlaylistTitle;
+
+        // Live autocomplete suggestions extracted from words typed in the prompt!
+        let mut prompt_suggestions: Vec<(String, String, &'static str)> = Vec::new();
+        if !self.ai_pl_prompt.trim().is_empty() && !self.rotor_stations.is_empty() {
+            let words: Vec<String> = self
+                .ai_pl_prompt
+                .to_lowercase()
+                .split(|c: char| !c.is_alphanumeric() && c != '-')
+                .filter(|w| w.chars().count() >= 3)
+                .map(str::to_string)
+                .collect();
+            let mut seen_s: std::collections::HashSet<String> = self
+                .ai_pl_pinned_seeds
+                .iter()
+                .map(|(s, _)| s.clone())
+                .collect();
+            // First pass: exact name/tag matches across all prompt words (e.g. "рок", "гиперпоп")
+            for w in &words {
+                for st in &self.rotor_stations {
+                    let seed = st.seed();
+                    if seen_s.contains(&seed) {
+                        continue;
+                    }
+                    let nlow = st.station.name.to_lowercase();
+                    let tlow = st.station.id.tag.to_lowercase();
+                    if nlow == *w || tlow == *w || tlow == format!("{w}genre") {
+                        seen_s.insert(seed.clone());
+                        let kind_lbl = match st.station.id.item_type.as_str() {
+                            "genre" => "Жанр",
+                            "micro-genre" => "Микрожанр",
+                            "epoch" => "Эпоха",
+                            "mood" => "Настроение",
+                            "activity" => "Занятие",
+                            _ => "Тег",
+                        };
+                        prompt_suggestions.push((seed, st.station.name.clone(), kind_lbl));
+                    }
+                }
+            }
+            // Second pass: prefix/contains matches for remaining room (up to 8 suggestions)
+            for w in &words {
+                if prompt_suggestions.len() >= 8 {
+                    break;
+                }
+                for st in &self.rotor_stations {
+                    if prompt_suggestions.len() >= 8 {
+                        break;
+                    }
+                    let seed = st.seed();
+                    if seen_s.contains(&seed) {
+                        continue;
+                    }
+                    if !matches!(
+                        st.station.id.item_type.as_str(),
+                        "genre" | "micro-genre" | "mood" | "epoch" | "activity"
+                    ) {
+                        continue;
+                    }
+                    let nlow = st.station.name.to_lowercase();
+                    let tlow = st.station.id.tag.to_lowercase();
+                    if nlow.contains(w.as_str()) || tlow.contains(w.as_str()) {
+                        seen_s.insert(seed.clone());
+                        let kind_lbl = match st.station.id.item_type.as_str() {
+                            "genre" => "Жанр",
+                            "micro-genre" => "Микрожанр",
+                            "epoch" => "Эпоха",
+                            "mood" => "Настроение",
+                            "activity" => "Занятие",
+                            _ => "Тег",
+                        };
+                        prompt_suggestions.push((seed, st.station.name.clone(), kind_lbl));
+                    }
+                }
+            }
+        }
 
         // ── 01. Full-bleed atmospheric header (matches clean Wave Studio language) ──
         let hero = div()
@@ -529,6 +612,309 @@ impl YmApp {
                 .child(seg_row("Темп BPM", bpm_seg))
         };
 
+        // Live Yandex tag suggestions based on what's typed in prompt (click to pin exact API seed!)
+        let mut suggest_bar: Option<gpui::Div> = None;
+        if !prompt_suggestions.is_empty() {
+            let mut srow = div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_1p5()
+                .child(
+                    div()
+                        .whitespace_nowrap()
+                        .text_xs()
+                        .text_color(theme::text_muted())
+                        .child("Закрепить точные теги Яндекса:"),
+                );
+            for (si, (seed, name, kind_lbl)) in prompt_suggestions.into_iter().enumerate() {
+                let seed_c = seed.clone();
+                let name_c = name.clone();
+                srow = srow.child(
+                    div()
+                        .id(SharedString::from(format!("ai_sug_{si}")))
+                        .px_2p5()
+                        .py_1()
+                        .rounded(px(6.))
+                        .bg(surface_2)
+                        .hover(|s| s.bg(theme::bg_chip_hover()))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if !this.ai_pl_pinned_seeds.iter().any(|(s, _)| s == &seed_c) {
+                                this.ai_pl_pinned_seeds
+                                    .push((seed_c.clone(), name_c.clone()));
+                            }
+                            cx.notify();
+                        }))
+                        .child(icon(Icon::Plus, 10.0, accent))
+                        .child(
+                            div()
+                                .whitespace_nowrap()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme::white())
+                                .child(name),
+                        )
+                        .child(
+                            div()
+                                .whitespace_nowrap()
+                                .text_size(px(10.0))
+                                .text_color(theme::text_muted())
+                                .child(kind_lbl),
+                        ),
+                );
+            }
+            suggest_bar = Some(srow);
+        }
+
+        // Exact Yandex Genres & Tags Picker (pinned chips + live search across all 700 stations)
+        let genre_q = self.ai_pl_genre_query.trim().to_lowercase();
+        let curated_genres: &[(&str, &str)] = &[
+            ("genre:allrock", "Рок"),
+            ("genre:hyperpopgenre", "Гиперпоп"),
+            ("genre:postpunk", "Постпанк"),
+            ("micro-genre:shoegaze", "Шугейз"),
+            ("genre:alternative", "Альтернатива"),
+            ("genre:rusrock", "Русский рок"),
+            ("genre:indie", "Инди"),
+            ("genre:metal", "Метал"),
+            ("genre:metalcoregenre", "Металкор"),
+            ("genre:rusrap", "Русский рэп"),
+            ("genre:rap", "Рэп и хип-хоп"),
+            ("genre:phonkgenre", "Фонк"),
+            ("genre:electronics", "Электроника"),
+            ("micro-genre:synthwave", "Синтвейв"),
+            ("micro-genre:breakcore", "Брейккор"),
+            ("genre:dnb", "Драм-н-бэйс"),
+            ("genre:ambientgenre", "Эмбиент"),
+            ("genre:pop", "Поп"),
+            ("epoch:nineties", "1990-е"),
+            ("epoch:eighties", "1980-е"),
+        ];
+
+        let picker_items: Vec<(String, String)> = if !genre_q.is_empty() {
+            self.rotor_stations
+                .iter()
+                .filter(|st| {
+                    matches!(
+                        st.station.id.item_type.as_str(),
+                        "genre" | "micro-genre" | "mood" | "epoch" | "activity" | "local-language"
+                    ) && (st.station.name.to_lowercase().contains(&genre_q)
+                        || st.station.id.tag.to_lowercase().contains(&genre_q))
+                })
+                .take(24)
+                .map(|st| (st.seed(), st.station.name.clone()))
+                .collect()
+        } else {
+            curated_genres
+                .iter()
+                .map(|(s, n)| ((*s).to_string(), (*n).to_string()))
+                .collect()
+        };
+
+        let mut pinned_tray = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_1p5();
+        for (pi, (seed, label)) in self.ai_pl_pinned_seeds.iter().enumerate() {
+            let s_rm = seed.clone();
+            pinned_tray = pinned_tray.child(
+                div()
+                    .id(SharedString::from(format!("ai_pin_{pi}")))
+                    .px_2p5()
+                    .py_1()
+                    .rounded(px(6.))
+                    .bg(accent)
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.ai_pl_pinned_seeds.retain(|(s, _)| s != &s_rm);
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .whitespace_nowrap()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(ink)
+                            .child(label.clone()),
+                    )
+                    .child(icon(Icon::Close, 9.0, ink)),
+            );
+        }
+
+        let mut genre_chips = div().flex().flex_wrap().items_center().gap_1p5();
+        for (gi, (seed, label)) in picker_items.into_iter().enumerate() {
+            let pinned = self.ai_pl_pinned_seeds.iter().any(|(s, _)| s == &seed);
+            let s_tog = seed.clone();
+            let l_tog = label.clone();
+            genre_chips = genre_chips.child(
+                div()
+                    .id(SharedString::from(format!("ai_gn_{gi}")))
+                    .px_2p5()
+                    .py_1()
+                    .rounded(px(6.))
+                    .bg(if pinned { accent } else { recessed.into() })
+                    .hover(move |s| {
+                        s.bg(if pinned {
+                            accent_hover
+                        } else {
+                            theme::bg_chip_hover()
+                        })
+                    })
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(pos) = this
+                            .ai_pl_pinned_seeds
+                            .iter()
+                            .position(|(s, _)| s == &s_tog)
+                        {
+                            this.ai_pl_pinned_seeds.remove(pos);
+                        } else {
+                            this.ai_pl_pinned_seeds
+                                .push((s_tog.clone(), l_tog.clone()));
+                        }
+                        cx.notify();
+                    }))
+                    .child(icon(
+                        if pinned { Icon::Check } else { Icon::Plus },
+                        9.5,
+                        if pinned { ink } else { theme::text_muted() },
+                    ))
+                    .child(
+                        div()
+                            .whitespace_nowrap()
+                            .text_xs()
+                            .font_weight(if pinned {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(if pinned {
+                                ink
+                            } else {
+                                theme::text_secondary()
+                            })
+                            .child(label),
+                    ),
+            );
+        }
+
+        let genre_picker_block = div()
+            .flex()
+            .flex_col()
+            .gap_2p5()
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2p5()
+                            .child(
+                                div()
+                                    .whitespace_nowrap()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme::white())
+                                    .child("Точные жанры и теги Яндекса"),
+                            )
+                            .when(!self.ai_pl_pinned_seeds.is_empty(), |d| {
+                                d.child(
+                                    div()
+                                        .id("ai_pins_clear")
+                                        .cursor_pointer()
+                                        .text_xs()
+                                        .text_color(theme::text_muted())
+                                        .hover(|s| s.text_color(theme::white()))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.ai_pl_pinned_seeds.clear();
+                                            cx.notify();
+                                        }))
+                                        .child("Сбросить"),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id("ai_pl_genre_search")
+                            .w(px(260.))
+                            .max_w_full()
+                            .px_3()
+                            .py_1()
+                            .rounded(px(7.))
+                            .bg(recessed)
+                            .when(genre_search_focused, |d| {
+                                d.border_1().border_color(theme::with_alpha(accent, 0.55))
+                            })
+                            .cursor_text()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.active_field = ActiveField::AiPlaylistGenreSearch;
+                                this.focus_handle.focus(window, cx);
+                                cx.notify();
+                            }))
+                            .child(icon(Icon::Search, 12.0, theme::text_muted()))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(if self.ai_pl_genre_query.is_empty() {
+                                        theme::text_muted()
+                                    } else {
+                                        theme::white()
+                                    })
+                                    .child(if self.ai_pl_genre_query.is_empty() {
+                                        if genre_search_focused {
+                                            "гиперпоп, металкор, шугейз...|".to_string()
+                                        } else {
+                                            "Найти любой из 700 жанров...".to_string()
+                                        }
+                                    } else if genre_search_focused {
+                                        format!("{}|", self.ai_pl_genre_query)
+                                    } else {
+                                        self.ai_pl_genre_query.clone()
+                                    }),
+                            )
+                            .when(!self.ai_pl_genre_query.is_empty(), |d| {
+                                d.child(
+                                    div()
+                                        .id("ai_pl_genre_search_clear")
+                                        .p_0p5()
+                                        .rounded(px(4.))
+                                        .hover(|s| s.bg(rgba(0xffffff1a)))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.ai_pl_genre_query.clear();
+                                            cx.notify();
+                                        }))
+                                        .child(icon(Icon::Close, 10.5, theme::text_muted())),
+                                )
+                            }),
+                    ),
+            )
+            .when(!self.ai_pl_pinned_seeds.is_empty(), |d| d.child(pinned_tray))
+            .child(genre_chips);
+
         let studio_card = div()
             .p_5()
             .rounded(px(12.))
@@ -537,7 +923,10 @@ impl YmApp {
             .flex_col()
             .gap_3p5()
             .child(prompt_row)
+            .when_some(suggest_bar, |d, sb| d.child(sb))
             .child(starter_row)
+            .child(div().w_full().h(px(1.)).bg(rgba(0xffffff0c)))
+            .child(genre_picker_block)
             .child(div().w_full().h(px(1.)).bg(rgba(0xffffff0c)))
             .child(params_grid)
             .child(switches_row);

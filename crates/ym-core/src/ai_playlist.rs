@@ -210,9 +210,13 @@ fn parse_prompt_to_plan(
 
     for s in extra_seeds {
         push_unique(&mut seeds, s.clone());
+        if let Some(found) = stations.iter().find(|st| st.seed() == *s) {
+            push_unique(&mut labels, found.station.name.clone());
+            keywords.push(found.station.name.to_lowercase());
+        }
     }
 
-    // 1. Curated semantic RU/EN synonym rules -> official Yandex Rotor v2 seeds
+    // 1. Curated semantic RU/EN synonym rules -> verified official Yandex Rotor v2 seeds
     let rules: &[(&[&str], &str, &str)] = &[
         // Activities
         (&["тачк", "машин", "рул", "трасс", "поездка", "дорог", "driving", "car"], "activity:driving", "За рулём"),
@@ -245,37 +249,74 @@ fn parse_prompt_to_plan(
         (&["новое", "незнаком", "свеж", "открыт", "discover", "fresh"], "settingDiversity:discover", "Незнакомое"),
         (&["популярн", "хиты", "чарт", "popular", "hits"], "settingDiversity:popular", "Популярное"),
         (&["любим", "проверен", "favorite"], "settingDiversity:favorite", "Любимое"),
-        // Popular genres/micro-genres aliases
+        // Verified exact Yandex genre & micro-genre seeds
+        (&["гиперпоп", "hyperpop"], "genre:hyperpopgenre", "Гиперпоп"),
         (&["шугейз", "shoegaze"], "micro-genre:shoegaze", "Шугейз"),
-        (&["постпанк", "пост-панк", "post-punk", "postpunk"], "micro-genre:post-punk", "Постпанк"),
+        (&["постпанк", "пост-панк", "post-punk", "postpunk"], "genre:postpunk", "Постпанк"),
+        (&["построк", "пост-рок", "post-rock", "postrock"], "genre:postrock", "Построк"),
         (&["синтвейв", "synthwave", "ретровейв"], "micro-genre:synthwave", "Синтвейв"),
         (&["дарквейв", "darkwave"], "micro-genre:darkwave", "Дарквейв"),
-        (&["лоу-фай", "лоуфай", "lofi", "lo-fi"], "micro-genre:lofi", "Лоу-фай"),
-        (&["фонк", "phonk"], "micro-genre:phonk", "Фонк"),
+        (&["лоу-фай", "лоуфай", "lofi", "lo-fi"], "micro-genre:lofi-hip-hop", "Лоу-фай хип-хоп"),
+        (&["фонк", "phonk"], "genre:phonkgenre", "Фонк"),
         (&["дрим-поп", "дримпоп", "dream pop", "dreampop"], "micro-genre:dream-pop", "Дрим-поп"),
-        (&["вичуха", "вичхаус", "witch house"], "micro-genre:witch-house", "Witch House"),
-        (&["эмбиент", "ambient"], "genre:ambient", "Эмбиент"),
+        (&["вичуха", "вичхаус", "витч-хаус", "witch house"], "micro-genre:witch-house", "Витч-хаус"),
+        (&["брейккор", "breakcore"], "micro-genre:breakcore", "Брейккор"),
+        (&["глитч", "glitch"], "micro-genre:glitch", "Глитч"),
+        (&["металкор", "metalcore"], "genre:metalcoregenre", "Металкор"),
+        (&["ню-метал", "нюметал", "nu metal", "numetal"], "genre:numetal", "Ню-метал"),
+        (&["поп-панк", "поппанк", "pop-punk", "pop punk"], "micro-genre:pop-punk", "Поп-панк"),
+        (&["гранж", "grunge"], "micro-genre:grunge", "Гранж"),
+        (&["эмо-рэп", "эморэп", "emo rap"], "micro-genre:emo-rap", "Эмо-рэп"),
+        (&["эмо-поп", "эмопоп", "emo pop"], "micro-genre:emo-pop", "Эмо-поп"),
+        (&["хардстайл", "hardstyle"], "micro-genre:hardstyle", "Хардстайл"),
+        (&["рейв", "rave"], "micro-genre:new-rave", "Нью-рейв"),
+        (&["эмбиент", "ambient"], "genre:ambientgenre", "Эмбиент"),
         (&["техно", "techno"], "genre:techno", "Техно"),
         (&["хаус", "house"], "genre:house", "Хаус"),
-        (&["драм-н-бейс", "днб", "dnb", "drum and bass"], "genre:dnb", "Drum & Bass"),
-        (&["рэп", "хип-хоп", "rap", "hip-hop"], "genre:rap", "Рэп и хип-хоп"),
+        (&["транс", "trance"], "genre:trance", "Транс"),
+        (&["дабстеп", "dubstep"], "genre:dubstep", "Дабстеп"),
+        (&["драм-н-бейс", "драм-н-бэйс", "днб", "dnb", "drum and bass"], "genre:dnb", "Драм-н-бэйс"),
         (&["русский рэп", "русрэп"], "genre:rusrap", "Русский рэп"),
+        (&["рэп", "хип-хоп", "rap", "hip-hop"], "genre:rap", "Рэп и хип-хоп"),
         (&["русский рок", "русрок"], "genre:rusrock", "Русский рок"),
+        (&["альтернатив", "альтрок", "alternative"], "genre:alternative", "Альтернатива"),
         (&["инди", "indie"], "genre:indie", "Инди"),
         (&["метал", "metal"], "genre:metal", "Метал"),
         (&["панк", "punk"], "genre:punk", "Панк"),
         (&["джаз", "jazz"], "genre:jazz", "Джаз"),
         (&["рок", "rock"], "genre:allrock", "Рок"),
+        (&["поп", "pop"], "genre:pop", "Поп"),
         (&["электроник", "electronic", "edm"], "genre:electronics", "Электроника"),
     ];
 
     for (needles, seed, lbl) in rules {
         if needles.iter().any(|n| lower.contains(n)) {
             // Avoid broad parent genre overshadowing a specific subgenre already matched
-            if (*seed == "genre:punk" && seeds.iter().any(|s| s == "micro-genre:post-punk"))
+            if (*seed == "genre:punk"
+                && seeds
+                    .iter()
+                    .any(|s| s == "genre:postpunk" || s == "micro-genre:pop-punk"))
                 || (*seed == "genre:allrock"
-                    && seeds.iter().any(|s| s == "genre:rusrock" || s == "genre:indie"))
-                || (*seed == "genre:rap" && seeds.iter().any(|s| s == "genre:rusrap"))
+                    && seeds
+                        .iter()
+                        .any(|s| s == "genre:rusrock" || s == "genre:postrock"))
+                || (*seed == "genre:pop"
+                    && seeds.iter().any(|s| {
+                        s == "genre:hyperpopgenre"
+                            || s == "micro-genre:dream-pop"
+                            || s == "micro-genre:pop-punk"
+                            || s == "micro-genre:emo-pop"
+                    }))
+                || (*seed == "genre:metal"
+                    && seeds
+                        .iter()
+                        .any(|s| s == "genre:metalcoregenre" || s == "genre:numetal"))
+                || (*seed == "genre:rap"
+                    && seeds
+                        .iter()
+                        .any(|s| s == "genre:rusrap" || s == "micro-genre:emo-rap"))
+                || (*seed == "genre:house"
+                    && seeds.iter().any(|s| s == "micro-genre:witch-house"))
             {
                 continue;
             }
@@ -952,6 +993,11 @@ mod tests {
         assert_eq!(plan.bpm_override, Some((120, 145)));
         assert_eq!(plan.count_override, Some(40));
         assert_eq!(plan.artist_queries, vec!["ЛСП".to_string()]);
+
+        let rock_hp = parse_prompt_to_plan("рок и гиперпоп", &[], &stations, &[]);
+        assert!(rock_hp.seeds.contains(&"genre:allrock".to_string()));
+        assert!(rock_hp.seeds.contains(&"genre:hyperpopgenre".to_string()));
+        assert!(!rock_hp.seeds.contains(&"genre:pop".to_string()));
     }
 
     #[test]

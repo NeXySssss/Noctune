@@ -244,6 +244,7 @@ pub(super) enum ActiveField {
     LikesFilter,
     WaveStationSearch,
     AiPlaylistPrompt,
+    AiPlaylistGenreSearch,
     AiPlaylistTitle,
     NewPlaylist,
     RenamePlaylist,

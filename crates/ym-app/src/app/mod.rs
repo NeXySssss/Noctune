@@ -85,6 +85,8 @@ pub struct YmApp {
     selected_wave_seeds: HashSet<String>,
     // Native AI Playlist Studio
     ai_pl_prompt: String,
+    ai_pl_genre_query: String,
+    ai_pl_pinned_seeds: Vec<(String, String)>,
     ai_pl_title_input: String,
     ai_pl_count: usize,
     ai_pl_familiarity: u8,
@@ -253,6 +255,8 @@ impl YmApp {
             wave_base_seed: None,
             selected_wave_seeds: HashSet::new(),
             ai_pl_prompt: String::new(),
+            ai_pl_genre_query: String::new(),
+            ai_pl_pinned_seeds: Vec::new(),
             ai_pl_title_input: String::new(),
             ai_pl_count: 30,
             ai_pl_familiarity: 35,
