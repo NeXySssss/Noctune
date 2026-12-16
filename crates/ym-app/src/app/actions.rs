@@ -733,9 +733,30 @@ impl YmApp {
         cx.notify();
     }
 
-    pub(super) fn handle_key_down(&mut self, ev: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn handle_key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let ks = &ev.keystroke;
         let key = ks.key.as_str();
+
+        // macOS standard Cmd+Q / Cmd+H / Cmd+W (including Russian layout equivalents)
+        if ks.modifiers.platform && !ks.modifiers.control && !ks.modifiers.alt {
+            match key {
+                "q" | "й" => {
+                    self.core.save_session_now();
+                    cx.quit();
+                    return;
+                }
+                "h" | "р" => {
+                    cx.hide();
+                    return;
+                }
+                "w" | "ц" => {
+                    self.core.save_session_now();
+                    window.remove_window();
+                    return;
+                }
+                _ => {}
+            }
+        }
 
         // Ctrl+F -> focus search bar
         if (ks.modifiers.control || ks.modifiers.platform) && (key == "f" || key == "а") {

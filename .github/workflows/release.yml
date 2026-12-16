@@ -110,6 +110,16 @@ jobs:
           cp target/aarch64-apple-darwin/release/ym-native "$APP/Contents/MacOS/ym-native"
           chmod +x "$APP/Contents/MacOS/ym-native"
           file "$APP/Contents/MacOS/ym-native"
+          if [ -f assets/icon.png ]; then
+            ICONSET="dist/AppIcon.iconset"
+            mkdir -p "$ICONSET"
+            for sz in 16 32 128 256 512; do
+              sips -z $sz $sz assets/icon.png --out "$ICONSET/icon_${sz}x${sz}.png" >/dev/null
+              dbl=$((sz * 2))
+              sips -z $dbl $dbl assets/icon.png --out "$ICONSET/icon_${sz}x${sz}@2x.png" >/dev/null
+            done
+            iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/AppIcon.icns"
+          fi
           cat > "$APP/Contents/Info.plist" << EOF
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -118,6 +128,7 @@ jobs:
             <key>CFBundleDevelopmentRegion</key><string>ru</string>
             <key>CFBundleDisplayName</key><string>Яндекс Музыка</string>
             <key>CFBundleExecutable</key><string>ym-native</string>
+            <key>CFBundleIconFile</key><string>AppIcon</string>
             <key>CFBundleIdentifier</key><string>ru.nexys.ym-rust</string>
             <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
             <key>CFBundleName</key><string>YM-Rust</string>

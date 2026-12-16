@@ -14,10 +14,15 @@ mod theme;
 mod widgets;
 
 use app::YmApp;
-use gpui::{px, size, App, AppContext, Bounds, TitlebarOptions, WindowBounds, WindowOptions};
+use gpui::{
+    actions, px, size, App, AppContext, Bounds, KeyBinding, Menu, MenuItem, TitlebarOptions,
+    WindowBounds, WindowOptions,
+};
 use gpui_platform::application;
 use std::sync::Arc;
 use ym_core::PlayerCore;
+
+actions!(ym_app, [Quit, Hide]);
 
 #[cfg(target_os = "linux")]
 fn tune_linux_allocator() {
@@ -90,6 +95,24 @@ fn main() -> anyhow::Result<()> {
 
     let core_exit = core.clone();
     application().run(move |cx: &mut App| {
+        let core_quit = core.clone();
+        cx.on_action(move |_: &Quit, cx| {
+            core_quit.save_session_now();
+            cx.quit();
+        });
+        cx.on_action(|_: &Hide, cx| {
+            cx.hide();
+        });
+        cx.bind_keys([
+            KeyBinding::new("cmd-q", Quit, None),
+            KeyBinding::new("cmd-h", Hide, None),
+        ]);
+        cx.set_menus(vec![Menu::new("Яндекс Музыка").items(vec![
+            MenuItem::action("Скрыть Яндекс Музыку", Hide),
+            MenuItem::separator(),
+            MenuItem::action("Выйти из Яндекс Музыки", Quit),
+        ])]);
+
         let core_close = core.clone();
         cx.on_window_closed(move |cx, _window_id| {
             core_close.save_session_now();

@@ -9,13 +9,9 @@ type Aes128Ctr = ctr::Ctr128BE<aes::Aes128>;
 pub const APP_VERSION: &str = "5.128.0";
 
 pub fn client_header() -> &'static str {
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     {
         "YandexMusicDesktopAppWindows/5.128.0"
-    }
-    #[cfg(target_os = "macos")]
-    {
-        "YandexMusicDesktopAppDarwin/5.128.0"
     }
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
@@ -24,13 +20,9 @@ pub fn client_header() -> &'static str {
 }
 
 pub fn secret_key() -> &'static str {
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     {
         "kzqU4XhfCaY6B6JTHODeq5"
-    }
-    #[cfg(target_os = "macos")]
-    {
-        "uz0zSpaYCLmgk6C7YLdo5F"
     }
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
