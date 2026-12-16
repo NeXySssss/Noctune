@@ -388,7 +388,15 @@ pub struct YmApp {
     // Native Monitor-Refresh-Rate VSync Animation & Karaoke Engine (ZERO FPS cap!)
     last_frame_at: Instant,
     anim_clock: f32,
+    frame_pending: bool,
+    cache_usage: Option<(u64, u64)>,
+    cache_scan: Option<gpui::Task<()>>,
+    garland: crate::garland::Garland,
+    fireworks: crate::fireworks::Fireworks,
+    lights_visible: bool,
     live_pos_secs: f64,
+    playback_clock: crate::karaoke::PlaybackClock,
+    lyrics_layouts: [crate::karaoke::Layout; 2],
     cur_header_tint: Hsla,
     cur_fs_ambient: Hsla,
     page_anim: f32,
@@ -461,6 +469,7 @@ impl YmApp {
         let restored_wave_seeds = ui.wave_seeds.clone();
         let restored_wave_title = ui.wave_title.clone();
 
+        let lights_visible = ui.settings.show_holiday_lights(chrono::Local::now().date_naive());
         let mut app = Self {
             core: core.clone(),
             rt: rt.clone(),
@@ -525,7 +534,15 @@ impl YmApp {
             dragging_resize: None,
             last_frame_at: Instant::now(),
             anim_clock: 0.0,
+            frame_pending: false,
+            cache_usage: None,
+            cache_scan: None,
+            garland: Default::default(),
+            fireworks: Default::default(),
+            lights_visible,
             live_pos_secs: restored_pos,
+            playback_clock: Default::default(),
+            lyrics_layouts: Default::default(),
             cur_header_tint: rgb(0x2a2314).into(),
             cur_fs_ambient: rgb(0x2d2418).into(),
             page_anim: 1.0,
@@ -584,7 +601,9 @@ impl YmApp {
         // Lightweight background Core Sync Loop (80ms) — strictly for notifications & audio telemetry.
         // All animations & smooth scrolling run at NATIVE MONITOR VSYNC HZ via `window.request_animation_frame()`!
         cx.spawn(async move |this, cx| {
+            #[cfg(all(target_os = "linux", target_env = "gnu"))]
             let mut last_tick = Instant::now();
+            let mut last_calendar_check = Instant::now();
             let mut last_playing = false;
             let mut last_track_id: Option<String> = None;
             let mut last_vol_pct = 0u32;
@@ -598,8 +617,6 @@ impl YmApp {
                     .await;
 
                 let now = Instant::now();
-                let dt = (now - last_tick).as_secs_f32().clamp(0.01, 0.25);
-                last_tick = now;
 
                 let mut notifs = Vec::new();
                 while let Ok(n) = notify_rx.try_recv() {
@@ -608,6 +625,10 @@ impl YmApp {
 
                 let ok = this.update(cx, |this, cx| {
                     let mut dirty = !notifs.is_empty();
+                    if now.duration_since(last_calendar_check) >= Duration::from_secs(1) {
+                        last_calendar_check = now;
+                        dirty |= this.refresh_holiday_lights();
+                    }
                     let mut library_notif = false;
                     for n in notifs {
                         if matches!(
@@ -727,6 +748,7 @@ impl YmApp {
                     drop(snap);
 
                     if track_changed {
+                        this.playback_clock = Default::default();
                         this.track_swap_anim = 0.0;
                         this.lyrics_user_cooldown = 0.0;
                         this.lyrics_scroll.reset();
@@ -754,7 +776,8 @@ impl YmApp {
                     // Periodically return freed glibc heap arenas back to the Linux kernel
                     #[cfg(all(target_os = "linux", target_env = "gnu"))]
                     {
-                        trim_accum += dt;
+                        trim_accum += (now - last_tick).as_secs_f32().min(0.25);
+                        last_tick = now;
                         if trim_accum >= 5.0 {
                             trim_accum = 0.0;
                             unsafe extern "C" {
@@ -790,10 +813,10 @@ impl YmApp {
     /// `self.viewport_w` and the center island never gets crushed below 360px.
     fn effective_pane_widths(&self) -> (f32, f32, f32) {
         let vw = self.viewport_w.max(640.0);
-        let right_slide = theme::ease_out_cubic(self.right_width_anim);
+        let right_slide = theme::smoothstep(self.right_width_anim);
         let mut sb = self.s(self.sidebar_width);
         let mut rp = self.s(self.right_panel_width) * right_slide;
-        let gutters = if right_slide > 0.01 { 32.0 } else { 24.0 };
+        let gutters = 24.0 + 8.0 * right_slide;
         let min_center = 360.0;
         let budget = (vw - min_center - gutters).max(160.0);
 
@@ -935,17 +958,10 @@ impl YmApp {
             return false;
         }
 
-        let pos = self.live_pos_secs;
-        let active_idx = lyr
-            .lines
-            .iter()
-            .enumerate()
-            .rev()
-            .find(|(_, l)| pos + 0.12 >= l.time_secs)
-            .map(|(i, _)| i);
+        let focus = crate::karaoke::Focus::at(lyr, self.live_pos_secs);
 
         // Child 0 in lyrics scroll container is the top spacer/intro block, so line `i` is child `i + 1`!
-        let target_child = active_idx.map(|i| i + 1).unwrap_or(0);
+        let target_child = focus.index.map(|i| i + 1).unwrap_or(0);
         let handle = if fs_visible {
             &self.fs_lyrics_scroll
         } else {
@@ -966,12 +982,19 @@ impl YmApp {
         }
 
         let vp_top = f32::from(vp.top());
-        let item_center = f32::from(item_bounds.top()) + f32::from(item_bounds.size.height) * 0.5;
+        let midpoint = |b: gpui::Bounds<Pixels>| f32::from(b.top()) + f32::from(b.size.height) * 0.5;
+        let current = midpoint(item_bounds);
+        let previous = handle.bounds_for_item(target_child.saturating_sub(1))
+            .map_or(current, midpoint);
+        let item_center = previous + (current - previous) * focus.blend;
         let focus_ratio = if fs_visible { 0.38 } else { 0.35 };
         let target_y = ((vp_top + vp_h * focus_ratio) - item_center).clamp(-max_y, 0.0);
         let cur_y = f32::from(handle.offset().y);
-        if (target_y - cur_y).abs() > 0.6 {
-            let next_y = theme::damp(cur_y, target_y, 6.8, dt);
+        if (target_y - cur_y).abs() > 0.15 {
+            // Focus already eases the handoff. Limit only the catch-up after a seek or scroll.
+            let delta = target_y - cur_y;
+            let limit = (800.0 + 6.0 * delta.abs()) * dt;
+            let next_y = cur_y + delta.clamp(-limit, limit);
             handle.set_offset(point(px(0.), px(next_y)));
             true
         } else {
@@ -984,20 +1007,7 @@ impl YmApp {
         if self.cover_paths.contains_key(&u) {
             return;
         }
-        let disk = self.core.cache().cover_cache_path(&u);
-        if disk.exists() {
-            if u.contains("/600x600")
-                || u.contains("/400x400")
-                || u.contains("/300x300")
-                || u.contains("/200x200")
-            {
-                if let Some(amb) = theme::sample_ambient_color(&disk) {
-                    self.cover_ambients.insert(u.clone(), amb);
-                }
-            }
-            self.cover_paths.insert(u, disk);
-            return;
-        }
+        // The core handles cache hits too. Keep filesystem access off the render thread.
         let c = self.core.clone();
         self.rt.spawn(async move {
             c.request_cover(u);
@@ -1159,6 +1169,7 @@ impl YmApp {
             }
             CoreNotification::LyricsLoaded(lyr) => {
                 if self.lyrics_track_id.as_deref() == Some(lyr.track_id.as_str()) {
+                    self.lyrics_layouts = Default::default();
                     self.lyrics = Some(lyr);
                     self.lyrics_error = None;
                 }
@@ -1168,16 +1179,27 @@ impl YmApp {
                 self.lyrics_error = Some(e);
             }
             CoreNotification::CoverReady { url, path } => {
-                if url.contains("/600x600")
-                    || url.contains("/400x400")
-                    || url.contains("/300x300")
-                    || url.contains("/200x200")
-                {
-                    if let Some(amb) = theme::sample_ambient_color(&path) {
-                        self.cover_ambients.insert(url.clone(), amb);
-                    }
+                if self.cover_paths.get(&url) == Some(&path) {
+                    return;
                 }
-                self.cover_paths.insert(url, path);
+                self.cover_paths.insert(url.clone(), path.clone());
+                if ["/600x600", "/400x400", "/300x300", "/200x200"]
+                    .iter()
+                    .any(|size| url.contains(size))
+                {
+                    let sample = cx.background_executor().spawn(async move {
+                        (theme::sample_ambient_color(&path), path)
+                    });
+                    cx.spawn(async move |this, cx| {
+                        let (Some(color), path) = sample.await else { return };
+                        let _ = this.update(cx, |this, cx| {
+                            if this.cover_paths.get(&url) == Some(&path) {
+                                this.cover_ambients.insert(url, color);
+                                cx.notify();
+                            }
+                        });
+                    }).detach();
+                }
             }
             CoreNotification::DownloadProgress { .. } => {}
             CoreNotification::YnisonUpdated(snap) => {
@@ -1310,6 +1332,8 @@ impl YmApp {
         if self.page != Page::Search {
             self.back_stack.push(self.page.clone());
             self.page = Page::Search;
+            self.page_anim = 0.0;
+            self.center_scroll.reset();
         }
         self.search_loading = true;
         let kind = self.search_tab.api_type().to_string();
@@ -4824,7 +4848,11 @@ impl YmApp {
                         theme::white()
                     })
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.search_tab = t;
+                        if this.search_tab != t {
+                            this.page_anim = 0.0;
+                            this.center_scroll.reset();
+                            this.search_tab = t;
+                        }
                         this.submit_search(cx);
                     }))
                     .child(t.label()),
@@ -6855,11 +6883,93 @@ impl YmApp {
 
     // ─────────────────────────── Settings View ───────────────────────────
 
+    fn refresh_holiday_lights(&mut self) -> bool {
+        let today = chrono::Local::now().date_naive();
+        let visible = self.ui.settings.show_holiday_lights(today);
+        if let Some(year) = self.fireworks.check(today, visible, self.ui.settings.last_fireworks_year) {
+            self.ui.settings.last_fireworks_year = Some(year);
+            self.core.mutate_settings(|settings| settings.last_fireworks_year = Some(year));
+        }
+        if self.lights_visible == visible {
+            return self.fireworks.elapsed().is_some();
+        }
+        self.lights_visible = visible;
+        self.garland = Default::default();
+        true
+    }
+
+    fn top_inset(&self) -> f32 {
+        if self.lights_visible {
+            crate::garland::HEIGHT
+        } else if cfg!(windows) {
+            32.0
+        } else {
+            0.0
+        }
+    }
+
+    fn lights_width(&self) -> f32 {
+        #[cfg(windows)]
+        let controls = crate::desktop::CONTROLS_WIDTH;
+        #[cfg(not(windows))]
+        let controls = 0.0;
+        (self.viewport_w - controls).max(0.0)
+    }
+
+    fn with_titlebar(&self, root: gpui::Div, _window: &Window, cx: &mut Context<Self>) -> gpui::Div {
+        #[cfg(windows)]
+        let root = root.child(crate::desktop::titlebar(_window.is_maximized(), self.top_inset()));
+
+        root.when(self.lights_visible, |d| {
+            d.child(self.garland.render(self.lights_width(), |app| &mut app.garland, cx))
+        })
+    }
+
+    fn scan_cache_usage(&mut self, cx: &mut Context<Self>) {
+        let cache = self.core.cache().clone();
+        let scan = cx.background_executor().spawn(async move { cache.cache_usage_bytes() });
+        self.cache_scan = Some(cx.spawn(async move |this, cx| {
+            let usage = scan.await;
+            let _ = this.update(cx, |this, cx| {
+                this.cache_usage = Some(usage);
+                cx.notify();
+            });
+        }));
+    }
+
+    fn discord_option(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        option: fn(&mut ym_cache::AppSettings) -> &mut bool,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        div()
+            .id(id)
+            .flex()
+            .items_center()
+            .justify_between()
+            .pl_4()
+            .gap_3()
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, _, cx| {
+                let next = !*option(&mut this.ui.settings);
+                *option(&mut this.ui.settings) = next;
+                this.core.mutate_settings(|settings| *option(settings) = next);
+                cx.notify();
+            }))
+            .child(div().text_sm().text_color(theme::text_secondary()).child(label))
+            .child(macos_toggle(enabled))
+    }
+
     fn render_settings(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let s = &self.ui.settings;
-        let (cov_bytes, off_bytes) = self.core.cache().cache_usage_bytes();
-        let cov_mb = cov_bytes as f64 / (1024.0 * 1024.0);
-        let off_mb = off_bytes as f64 / (1024.0 * 1024.0);
+        let usage = self.cache_usage.map_or_else(
+            || "Подсчёт размера кеша…".to_string(),
+            |(covers, offline)| format!("Обложки: {:.1} МБ • Офлайн: {:.1} МБ",
+                covers as f64 / 1048576.0, offline as f64 / 1048576.0),
+        );
 
         let q_btn = |q: AudioQuality, active: AudioQuality, cx: &mut Context<Self>| {
             let is_a = q == active;
@@ -6982,6 +7092,30 @@ impl YmApp {
                     .flex_col()
                     .gap_4()
                     .child(div().text_base().font_weight(FontWeight::BOLD).child("Интерфейс и масштаб"))
+                    .child(
+                        div()
+                            .id("set_holiday_lights")
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_4()
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let enabled = !this.ui.settings.holiday_lights;
+                                this.ui.settings.holiday_lights = enabled;
+                                this.core.mutate_settings(|settings| settings.holiday_lights = enabled);
+                                this.refresh_holiday_lights();
+                                cx.notify();
+                            }))
+                            .child(
+                                div().flex_1().min_w_0().flex().flex_col().gap_1()
+                                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD)
+                                        .child("Новогодняя гирлянда"))
+                                    .child(div().text_xs().text_color(theme::text_muted())
+                                        .child("С 15 декабря по 15 января. Лампочки переливаются в такт музыке и лопаются по нажатию. 31 декабря и в новогоднюю полночь появится салют.")),
+                            )
+                            .child(macos_toggle(s.holiday_lights)),
+                    )
                     .child(
                         div()
                             .flex()
@@ -7248,7 +7382,7 @@ impl YmApp {
                                 this.ui.settings.minimize_to_tray = next;
                                 cx.notify();
                             }))
-                            .child(div().text_sm().child("Сворачивать в системный трей"))
+                            .child(div().text_sm().child("Скрывать в трей при закрытии окна"))
                             .child(macos_toggle(s.minimize_to_tray)),
                     )
                     .child(
@@ -7264,9 +7398,22 @@ impl YmApp {
                                 this.ui.settings.discord_rpc_enabled = next;
                                 cx.notify();
                             }))
-                            .child(div().text_sm().child("Discord Rich Presence («Слушает Яндекс Музыку»)"))
+                            .gap_3()
+                            .child(div().flex_1().min_w_0().flex().flex_col().gap_1()
+                                .child(div().text_sm().font_weight(FontWeight::SEMIBOLD)
+                                    .child("Discord Rich Presence"))
+                                .child(div().text_xs().text_color(theme::text_muted())
+                                    .child("Показывать трек и исполнителя в профиле Discord. Для этого откройте Discord на компьютере.")))
                             .child(macos_toggle(s.discord_rpc_enabled)),
                     )
+                    .when(s.discord_rpc_enabled, |d| {
+                        d.child(self.discord_option("rpc_cover", "Показывать обложку",
+                            |s| &mut s.discord_show_cover, s.discord_show_cover, cx))
+                            .child(self.discord_option("rpc_time", "Показывать время и длительность",
+                                |s| &mut s.discord_show_time, s.discord_show_time, cx))
+                            .child(self.discord_option("rpc_pause", "Оставлять статус на паузе",
+                                |s| &mut s.discord_show_paused, s.discord_show_paused, cx))
+                    })
                     .child(
                         div()
                             .id("set_yn")
@@ -7449,7 +7596,7 @@ impl YmApp {
                                     .text_xs()
                                     .text_color(theme::text_secondary())
                                     .child(format!(
-                                        "Обложки: {cov_mb:.1} МБ • Офлайн: {off_mb:.1} МБ • {}",
+                                        "{usage} • {}",
                                         self.ui
                                             .account
                                             .as_ref()
@@ -7467,6 +7614,7 @@ impl YmApp {
                                 "Очистить обложки",
                                 cx.listener(|this, _, _, cx| {
                                     let _ = this.core.cache().clear_cover_cache();
+                                    this.scan_cache_usage(cx);
                                     this.cover_paths.clear();
                                     this.cover_ambients.clear();
                                     this.requested_covers.borrow_mut().clear();
@@ -8664,8 +8812,8 @@ impl YmApp {
             }
         };
 
-        let slide = theme::ease_out_cubic(self.right_width_anim);
-        let tab_fade = 0.35 + 0.65 * theme::ease_out_cubic(self.right_tab_anim);
+        let slide = theme::smoothstep(self.right_width_anim);
+        let tab_fade = 0.45 + 0.55 * theme::smoothstep(self.right_tab_anim);
         let (_, _, width) = self.effective_pane_widths();
 
         let body: gpui::AnyElement = if self.right_tab == RightTab::Lyrics {
@@ -8724,6 +8872,7 @@ impl YmApp {
         let mut scroller = div()
             .id(id)
             .track_scroll(scroll_handle)
+            .when(!is_fs_lyrics, |d| d.opacity(0.45 + 0.55 * theme::smoothstep(self.right_tab_anim)))
             .flex_1()
             .h_full()
             .overflow_y_scroll()
@@ -8782,16 +8931,7 @@ impl YmApp {
         };
 
         let pos = self.live_pos_secs;
-        let active_idx = if lyr.synced {
-            lyr.lines
-                .iter()
-                .enumerate()
-                .rev()
-                .find(|(_, l)| pos + 0.12 >= l.time_secs)
-                .map(|(i, _)| i)
-        } else {
-            None
-        };
+        let focus = crate::karaoke::Focus::at(lyr, pos);
 
         // Child 0: top breathing room + live instrumental intro dots before first line
         let first_ts = lyr.lines.iter().find(|l| !l.text.is_empty()).map(|l| l.time_secs);
@@ -8801,8 +8941,9 @@ impl YmApp {
             .unwrap_or(0.0);
         scroller = scroller.child(
             div()
-                .pt(px(if large { 56.0 } else { 20.0 }))
-                .pb_2()
+                .h(px(if large { 84.0 } else { 48.0 }))
+                .flex_shrink_0()
+                .items_center()
                 .flex()
                 .when(centered, |d| d.justify_center())
                 .when(in_intro, |d| {
@@ -8810,9 +8951,27 @@ impl YmApp {
                 }),
         );
 
+        // Keep measured heights for distant lines, so scrolling and seeking retain
+        // accurate offsets without shaping every word of the song on every frame.
+        let (width, transition) = if is_fs_lyrics {
+            (self.viewport_w, self.fs_anim)
+        } else {
+            (self.effective_pane_widths().2, self.right_width_anim)
+        };
+        let measured = self.lyrics_layouts[is_fs_lyrics as usize]
+            .unchanged(width, self.ui_scale, centered, transition)
+            && scroll_handle.children_count() == lyr.lines.len() + 2;
+        let near = scroll_handle.top_item().saturating_sub(6)..=scroll_handle.bottom_item() + 6;
+
         // Children 1..=N: lyric lines (index `i` is child `i + 1`)
         for (i, line) in lyr.lines.iter().enumerate() {
-            let is_active = active_idx == Some(i);
+            if measured && !near.contains(&(i + 1))
+                && let Some(bounds) = scroll_handle.bounds_for_item(i + 1)
+            {
+                scroller = scroller.child(div().h(bounds.size.height).flex_shrink_0());
+                continue;
+            }
+            let strength = focus.strength(i);
             let ts = line.time_secs;
             let synced = lyr.synced;
 
@@ -8821,7 +8980,7 @@ impl YmApp {
 
             if line.text.is_empty() {
                 // Empty line in LRC marks an instrumental interlude
-                let show_dots = is_active && synced;
+                let show_dots = strength > 0.0 && synced;
                 let gap_prog = if let Some(nt) = next_ts {
                     ((pos - ts) / (nt - ts).max(0.5)).clamp(0.0, 1.0) as f32
                 } else {
@@ -8829,7 +8988,9 @@ impl YmApp {
                 };
                 scroller = scroller.child(
                     div()
-                        .min_h(px(if large { 24.0 } else { 14.0 }))
+                        .h(px(if large { 34.0 } else { 28.0 }))
+                        .flex_shrink_0()
+                        .opacity(strength)
                         .flex()
                         .items_center()
                         .when(centered, |d| d.justify_center())
@@ -8840,177 +9001,78 @@ impl YmApp {
                 continue;
             }
 
-            let base_sz = self.s(if centered {
-                32.0
-            } else if large {
-                25.0
+            let size = self.s(if centered { 30.0 } else if large { 23.0 } else { 15.0 });
+            let duration = next_ts.map_or(4.5, |end| (end - ts).max(0.1));
+            let vocal = if strength > 0.0 {
+                let estimate = (line.text.chars().count() as f64 * 0.082).clamp(1.4, 7.2);
+                duration.min(estimate.max(duration * 0.70))
             } else {
-                16.0
-            });
-            let inactive_sz = self.s(if centered {
-                25.0
-            } else if large {
-                20.0
-            } else {
-                14.0
-            });
+                duration
+            };
+            let progress = ((pos - ts) / vocal).clamp(0.0, 1.0) as f32;
+            let pause = duration - vocal;
+            let gap = pause > 2.4 && pos > ts + vocal;
+            let idle = theme::with_alpha(theme::white(), focus.opacity(i));
+            let text = crate::karaoke::line_text(&line.text, progress, idle, strength);
+            let inset = if centered { 20.0 } else { 14.0 };
 
-            if is_active && synced {
-                // Calculate smooth vocal duration so word sweep stays tight with actual singing
-                let raw_dur = next_ts.map(|nt| (nt - ts).max(0.6)).unwrap_or(4.5);
-                let est_vocal = (line.text.chars().count() as f64 * 0.082).clamp(1.4, 7.2);
-                let vocal_dur = raw_dur.min(est_vocal.max(raw_dur * 0.70)).max(0.6);
-                let line_progress = ((pos - ts) / vocal_dur).clamp(0.0, 1.0) as f32;
-                let post_gap = raw_dur - vocal_dur;
-                let in_post_gap = post_gap > 2.4 && pos > ts + vocal_dur;
-                let post_gap_prog = if in_post_gap {
-                    ((pos - (ts + vocal_dur)) / post_gap.max(0.5)).clamp(0.0, 1.0) as f32
-                } else {
-                    0.0
-                };
-
-                // Weighted word-by-word sequential Karaoke highlight!
-                let words: Vec<&str> = line.text.split_whitespace().collect();
-                let weights: Vec<f32> = words
-                    .iter()
-                    .map(|w| w.chars().count() as f32 + 1.4)
-                    .collect();
-                let total_w: f32 = weights.iter().sum::<f32>().max(1.0);
-
-                let word_gap = if centered { 9.0 } else if large { 7.0 } else { 4.5 };
-                let mut words_row = div()
-                    .w_full()
-                    .flex()
-                    .flex_wrap()
-                    .items_baseline()
-                    .gap_x(px(word_gap))
-                    .gap_y(px(2.0))
-                    .when(centered, |d| d.justify_center());
-
-                let mut accum = 0.0f32;
-                for (w, wt) in words.iter().zip(weights.iter()) {
-                    let w_start = accum / total_w;
-                    let w_end = (accum + *wt) / total_w;
-                    accum += *wt;
-
-                    // Pure smooth color/glow sweep — ZERO layout/padding mutation so the box never jitters!
-                    let w_color = if line_progress >= w_end {
-                        theme::white()
-                    } else if line_progress >= w_start {
-                        let wt_local =
-                            ((line_progress - w_start) / (w_end - w_start).max(0.001)).clamp(0.0, 1.0);
-                        let glow = (wt_local * std::f32::consts::PI).sin();
-                        theme::lerp_hsla(
-                            theme::with_alpha(theme::white(), 0.72),
-                            theme::accent_gold(),
-                            (0.55 + 0.45 * glow).clamp(0.0, 1.0),
-                        )
-                    } else {
-                        theme::with_alpha(theme::white(), 0.40)
-                    };
-
-                    words_row = words_row.child(
-                        div()
-                            .text_size(px(base_sz))
-                            .font_weight(FontWeight::EXTRA_BOLD)
-                            .text_color(w_color)
-                            .child((*w).to_string()),
-                    );
-                }
-
-                // Hairline real-time 60 FPS progress underline beneath active line
-                let bar_w = if centered { 260.0 } else if large { 220.0 } else { 140.0 };
-                let progress_bar = div()
-                    .w(px(bar_w))
-                    .h(px(2.5))
-                    .mt_2()
-                    .rounded_full()
-                    .bg(rgba(0xffffff1a))
-                    .overflow_hidden()
-                    .child(
-                        div()
-                            .h_full()
-                            .w(relative(line_progress))
-                            .rounded_full()
+            // All rows retain the same metrics through the handoff, even for wrapped lines.
+            let row = div()
+                .id(SharedString::from(format!("{id}_lyr_{i}")))
+                .relative()
+                .flex_shrink_0()
+                .px(px(inset))
+                .py(px(if large { 12.0 } else { 9.0 }))
+                .rounded(px(12.))
+                .bg(theme::with_alpha(theme::white(), 0.065 * strength))
+                .border_l(px(if centered { 0.0 } else { 3.0 }))
+                .border_color(theme::with_alpha(theme::accent_gold(), strength))
+                .text_size(px(size))
+                .font_weight(FontWeight::BOLD)
+                .text_color(idle)
+                .when(centered, |d| d.text_center())
+                .when(synced, |d| {
+                    d.cursor_pointer()
+                        .hover(|s| s.bg(rgba(0xffffff16)).text_color(theme::white()))
+                        .active(|s| s.opacity(0.8))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.live_pos_secs = ts;
+                            this.lyrics_user_cooldown = 0.0;
+                            let c = this.core.clone();
+                            this.rt.spawn(async move { c.seek_secs(ts).await });
+                            cx.notify();
+                        }))
+                })
+                .child(text)
+                .when(strength > 0.0, |d| {
+                    let bar = div()
+                        .absolute()
+                        .bottom(px(3.0))
+                        .left(px(inset))
+                        .right(px(inset))
+                        .h(px(2.5))
+                        .rounded_full()
+                        .opacity(strength)
+                        .bg(rgba(0xffffff1a))
+                        .child(div().h_full().w(relative(progress)).rounded_full()
                             .bg(linear_gradient(
                                 90.0,
                                 linear_color_stop(theme::accent_gold(), 0.0),
                                 linear_color_stop(theme::white(), 1.0),
-                            )),
-                    );
-
-                let active_card = div()
-                    .id(SharedString::from(format!("{id}_lyr_{i}")))
-                    .px(px(if centered { 20.0 } else { 14.0 }))
-                    .py(px(if large { 12.0 } else { 8.0 }))
-                    .rounded(px(12.))
-                    .bg(rgba(0xffffff0f))
-                    .border_l(px(if centered { 0.0 } else { 3.0 }))
-                    .border_color(theme::accent_gold())
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.live_pos_secs = ts;
-                        this.lyrics_user_cooldown = 0.0;
-                        let c = this.core.clone();
-                        this.rt.spawn(async move { c.seek_secs(ts).await });
-                        cx.notify();
-                    }))
-                    .flex()
-                    .flex_col()
-                    .when(centered, |d| d.items_center())
-                    .child(words_row)
-                    .child(progress_bar)
-                    .when(in_post_gap, |d| {
-                        d.child(
-                            div()
-                                .pt_2()
-                                .child(karaoke_dots(self.anim_clock, post_gap_prog, large)),
-                        )
-                    });
-
-                scroller = scroller.child(active_card);
-            } else {
-                // Inactive line: Apple Music depth-of-field opacity falloff
-                let alpha = match active_idx {
-                    Some(a) if i < a => {
-                        let d = a - i;
-                        if d == 1 { 0.30 } else { 0.22 }
-                    }
-                    Some(a) => match i - a {
-                        1 => 0.64,
-                        2 => 0.44,
-                        3 => 0.28,
-                        _ => 0.20,
-                    },
-                    None => 0.72,
-                };
-                let color = theme::with_alpha(theme::white(), alpha);
-
-                scroller = scroller.child(
-                    div()
-                        .id(SharedString::from(format!("{id}_lyr_{i}")))
-                        .px(px(if centered { 20.0 } else { 14.0 }))
-                        .py(px(if large { 6.0 } else { 4.0 }))
-                        .rounded(px(10.))
-                        .when(centered, |d| d.flex().justify_center())
-                        .when(synced, |d| {
-                            d.cursor_pointer()
-                                .hover(|s| s.bg(rgba(0xffffff0e)).text_color(theme::white()))
-                                .active(|s| s.opacity(0.72))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.live_pos_secs = ts;
-                                    this.lyrics_user_cooldown = 0.0;
-                                    let c = this.core.clone();
-                                    this.rt.spawn(async move { c.seek_secs(ts).await });
-                                    cx.notify();
-                                }))
-                        })
-                        .text_size(px(inactive_sz))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(color)
-                        .child(line.text.clone()),
-                );
-            }
+                            )));
+                    d.child(bar)
+                })
+                .when(duration > 8.0, |d| {
+                    // Reserve space for instrumental dots before they become visible.
+                    d.child(div().h(px(32.)).flex().items_center()
+                        .when(centered, |d| d.justify_center())
+                        .when(gap && strength > 0., |d| {
+                            let elapsed = (pos - ts - vocal) as f32;
+                            d.opacity(strength * theme::smoothstep(elapsed / 0.24))
+                                .child(karaoke_dots(self.anim_clock, elapsed / pause as f32, large))
+                        }))
+                });
+            scroller = scroller.child(row);
         }
 
         // Songwriters credit + generous bottom breathing space so final lines center cleanly
@@ -9055,7 +9117,7 @@ impl YmApp {
         } else {
             None
         };
-        let swap_ease = theme::ease_out_cubic(self.track_swap_anim);
+        let swap_ease = theme::smoothstep(self.track_swap_anim);
         let swap_opacity = 0.42 + 0.58 * swap_ease;
 
         let left = if let (Some(tr_a), Some(tr_b)) = (cur, dj_next) {
@@ -9647,6 +9709,10 @@ impl YmApp {
         };
 
         let toggle_rt = |tab: RightTab, this: &mut Self, cx: &mut Context<Self>| {
+            if this.right_tab != tab && !(this.fullscreen && tab == RightTab::Lyrics) {
+                this.right_tab_anim = 0.0;
+                this.right_scroll.reset();
+            }
             if this.fullscreen {
                 if tab == RightTab::Lyrics {
                     this.karaoke_focus = !this.karaoke_focus;
@@ -10055,7 +10121,7 @@ impl YmApp {
     }
 
     fn render_fullscreen(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let ease = theme::ease_out_quint(self.fs_anim);
+        let ease = theme::smoothstep(self.fs_anim);
         let inset_pad = (1.0 - ease) * 16.0;
 
         // Living breathing ambient backdrop derived from track artwork
@@ -10064,7 +10130,7 @@ impl YmApp {
         let angle = 175.0 + (self.anim_clock * 0.35).sin() * 14.0;
 
         // Animated Apple Music-style cover size (grows smoothly on Play, settles down on Pause)
-        let cover_scale = theme::ease_out_cubic(self.cover_play_scale);
+        let cover_scale = theme::smoothstep(self.cover_play_scale);
         let cover_px = 296.0 + 56.0 * cover_scale;
 
         let mode_pill = |id: &'static str, label: &'static str, karaoke: bool, cx: &mut Context<Self>| {
@@ -10177,6 +10243,7 @@ impl YmApp {
                     )),
             );
 
+        let stage_opacity = theme::smoothstep((self.karaoke_anim * 2.0 - 1.0).abs());
         let main_stage: gpui::AnyElement = if self.karaoke_anim >= 0.5 {
             // Pure Center-Stage Karaoke Mode!
             let header_pill = if let Some(ref tr) = self.ui.current_track {
@@ -10264,6 +10331,7 @@ impl YmApp {
 
             div()
                 .flex_1()
+                .opacity(stage_opacity)
                 .w_full()
                 .overflow_hidden()
                 .flex()
@@ -10507,6 +10575,7 @@ impl YmApp {
 
             div()
                 .flex_1()
+                .opacity(stage_opacity)
                 .flex()
                 .overflow_hidden()
                 .px_8()
@@ -10525,6 +10594,7 @@ impl YmApp {
         div()
             .absolute()
             .inset_0()
+            .top(px(self.top_inset()))
             .opacity(ease)
             .p(px(inset_pad))
             .bg(theme::bg_outer())
@@ -11857,7 +11927,12 @@ impl YmApp {
     /// (60 / 120 / 144 / 165 / 240 / 360 Hz — zero artificial FPS cap, 0% CPU when idle!).
     fn step_vsync_frame(&mut self, window: &mut Window) {
         let now = Instant::now();
-        let dt = (now - self.last_frame_at).as_secs_f32().clamp(0.0005, 0.05);
+        // The first redraw after idle starts the transition at its actual starting point.
+        let dt = if self.frame_pending {
+            (now - self.last_frame_at).as_secs_f32().min(0.05)
+        } else {
+            0.0
+        };
         self.last_frame_at = now;
 
         let mut animating = self.ui.is_playing || self.ui.is_buffering || self.ui.dj_mixing;
@@ -11873,7 +11948,9 @@ impl YmApp {
         } else {
             self.ui.position_secs
         };
-        self.live_pos_secs = live_pos;
+        self.live_pos_secs = self.playback_clock.sample(
+            live_pos, dt, self.ui.is_playing && !self.ui.is_buffering,
+        );
 
         if animating {
             self.anim_clock = (self.anim_clock + dt) % 628.3185;
@@ -11892,14 +11969,8 @@ impl YmApp {
         }
 
         // 3. Page & tab smooth opacity transitions
-        if self.page_anim < 0.999 {
-            self.page_anim = (self.page_anim + dt * 5.2).min(1.0);
-            animating = true;
-        }
-        if self.right_tab_anim < 0.999 {
-            self.right_tab_anim = (self.right_tab_anim + dt * 5.8).min(1.0);
-            animating = true;
-        }
+        animating |= theme::advance(&mut self.page_anim, true, dt, 0.20);
+        animating |= theme::advance(&mut self.right_tab_anim, true, dt, 0.17);
 
         // 4. Overlay / popover / context menu / modal fade-in
         let has_overlay = self.context_menu.is_some()
@@ -11912,9 +11983,8 @@ impl YmApp {
             self.overlay_anim = 0.0;
         }
         self.had_overlay = has_overlay;
-        if has_overlay && self.overlay_anim < 0.999 {
-            self.overlay_anim = (self.overlay_anim + dt * 7.5).min(1.0);
-            animating = true;
+        if has_overlay {
+            animating |= theme::advance(&mut self.overlay_anim, true, dt, 0.15);
         }
 
         // 5. Smooth damped volume slider
@@ -11928,10 +11998,7 @@ impl YmApp {
         }
 
         // 6. Track swap fade & DJ mix progress interpolation
-        if self.track_swap_anim < 0.999 {
-            self.track_swap_anim = (self.track_swap_anim + dt * 3.8).min(1.0);
-            animating = true;
-        }
+        animating |= theme::advance(&mut self.track_swap_anim, true, dt, 0.25);
         if self.ui.dj_mixing {
             let target_p = self.ui.dj_mix_progress.clamp(0.0, 1.0);
             if self.dj_mix_visual_prog > target_p + 0.20 {
@@ -11946,41 +12013,10 @@ impl YmApp {
         }
 
         // 7. Right panel slide, Fullscreen zoom, Karaoke focus, Cover scale
-        let target_right = if self.right_open { 1.0 } else { 0.0 };
-        if (self.right_width_anim - target_right).abs() > 0.004 {
-            self.right_width_anim = theme::damp(self.right_width_anim, target_right, 13.0, dt);
-            if (self.right_width_anim - target_right).abs() <= 0.004 {
-                self.right_width_anim = target_right;
-            }
-            animating = true;
-        }
-
-        let target_fs = if self.fullscreen { 1.0 } else { 0.0 };
-        if (self.fs_anim - target_fs).abs() > 0.004 {
-            self.fs_anim = theme::damp(self.fs_anim, target_fs, 12.5, dt);
-            if (self.fs_anim - target_fs).abs() <= 0.004 {
-                self.fs_anim = target_fs;
-            }
-            animating = true;
-        }
-
-        let target_kf = if self.karaoke_focus { 1.0 } else { 0.0 };
-        if (self.karaoke_anim - target_kf).abs() > 0.004 {
-            self.karaoke_anim = theme::damp(self.karaoke_anim, target_kf, 11.0, dt);
-            if (self.karaoke_anim - target_kf).abs() <= 0.004 {
-                self.karaoke_anim = target_kf;
-            }
-            animating = true;
-        }
-
-        let target_scale = if self.ui.is_playing { 1.0 } else { 0.0 };
-        if (self.cover_play_scale - target_scale).abs() > 0.004 {
-            self.cover_play_scale = theme::damp(self.cover_play_scale, target_scale, 9.5, dt);
-            if (self.cover_play_scale - target_scale).abs() <= 0.004 {
-                self.cover_play_scale = target_scale;
-            }
-            animating = true;
-        }
+        animating |= theme::advance(&mut self.right_width_anim, self.right_open, dt, 0.24);
+        animating |= theme::advance(&mut self.fs_anim, self.fullscreen, dt, 0.29);
+        animating |= theme::advance(&mut self.karaoke_anim, self.karaoke_focus, dt, 0.28);
+        animating |= theme::advance(&mut self.cover_play_scale, self.ui.is_playing, dt, 0.36);
 
         // 8. Ambient gradient morphing
         let target_tint = self.center_header_tint();
@@ -11998,26 +12034,32 @@ impl YmApp {
             animating = true;
         }
 
+        if self.lights_visible {
+            let rms = (self.ui.current_track.is_some() && self.ui.is_playing && !self.ui.is_buffering)
+                .then(|| self.core.signal_level());
+            let beat_phase = self.ui.current_track.as_ref()
+                .and_then(|track| self.ui.dj_analyses.get(&track.id))
+                .filter(|a| a.bpm > 0.0)
+                .map(|a| (self.live_pos_secs - a.beat_offset_secs) * f64::from(a.bpm) / 60.0);
+            animating |= self.garland.step(
+                self.lights_width(), dt, self.current_ambient(), rms, beat_phase,
+            );
+        }
+
         // 9. Toast fade-in / fade-out
         if self.toast_text.is_some() {
             if self.toast_ttl_secs > 0.0 {
                 self.toast_ttl_secs = (self.toast_ttl_secs - dt).max(0.0);
-                if self.toast_anim < 0.999 {
-                    self.toast_anim = theme::damp(self.toast_anim, 1.0, 14.0, dt);
-                }
+                theme::advance(&mut self.toast_anim, true, dt, 0.18);
+                animating = true;
+            } else if theme::advance(&mut self.toast_anim, false, dt, 0.22) {
                 animating = true;
             } else {
-                self.toast_anim = theme::damp(self.toast_anim, 0.0, 12.0, dt);
-                if self.toast_anim < 0.02 {
-                    self.toast_anim = 0.0;
-                    self.toast_text = None;
-                } else {
-                    animating = true;
-                }
+                self.toast_text = None;
             }
         }
 
-        // 10. Karaoke spring auto-scroll
+        // 10. Karaoke auto-scroll
         if self.lyrics_user_cooldown > 0.0 {
             self.lyrics_user_cooldown = (self.lyrics_user_cooldown - dt).max(0.0);
             animating = true;
@@ -12026,7 +12068,9 @@ impl YmApp {
         }
 
         // Request next compositor VSync frame ONLY while something is actively moving!
-        if animating {
+        animating |= self.fireworks.elapsed().is_some();
+        self.frame_pending = animating && window.is_visible();
+        if self.frame_pending {
             window.request_animation_frame();
         }
     }
@@ -12034,11 +12078,11 @@ impl YmApp {
 
 impl Render for YmApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.step_vsync_frame(window);
         // Track live viewport size for responsive breakpoints & apply global UI scale
         let vp = window.viewport_size();
         self.viewport_w = f32::from(vp.width).max(320.0);
         self.viewport_h = f32::from(vp.height).max(320.0);
+        self.step_vsync_frame(window);
         window.set_rem_size(px(16.0 * self.ui_scale));
 
         let dragging_edge = self.dragging_resize.map(|d| d.edge);
@@ -12104,15 +12148,26 @@ impl Render for YmApp {
             })
             .text_color(theme::text_primary())
             .bg(theme::bg_outer())
+            .pt(px(self.top_inset()))
             .relative();
 
         if self.auth_required {
-            return root_div.child(self.render_auth(cx));
+            let auth = root_div
+                .child(self.render_auth(cx))
+                .when_some(self.fireworks.elapsed(), |d, t| d.child(crate::fireworks::render(t)));
+            return self.with_titlebar(auth, window, cx);
         }
 
-        let fully_fullscreen = self.fullscreen && self.fs_anim >= 0.99;
+        if self.page == Page::Settings {
+            if self.cache_scan.is_none() {
+                self.scan_cache_usage(cx);
+            }
+        } else {
+            self.cache_scan = None;
+        }
+        let fully_fullscreen = self.fullscreen && self.fs_anim >= 1.0;
 
-        let toast_ease = theme::ease_out_cubic(self.toast_anim);
+        let toast_ease = theme::smoothstep(self.toast_anim);
         let toast_bottom = 90.0 - (1.0 - toast_ease) * 16.0;
 
         let mut out = root_div.flex().flex_col();
@@ -12131,7 +12186,7 @@ impl Render for YmApp {
 
             // Smooth ambient tint morph + pure GPU opacity page fade (zero pixel jumping!)
             let tint = self.cur_header_tint;
-            let page_ease = 0.25 + 0.75 * theme::ease_out_cubic(self.page_anim);
+            let page_ease = 0.5 + 0.5 * theme::smoothstep(self.page_anim);
 
             let center_island = div()
                 .flex_1()
@@ -12214,7 +12269,7 @@ impl Render for YmApp {
             if self.right_open || self.right_width_anim > 0.01 {
                 let right_handle = div()
                     .id("resize_right_handle")
-                    .w(px(8.))
+                    .w(px(8. * theme::smoothstep(self.right_width_anim)))
                     .h_full()
                     .flex_shrink_0()
                     .cursor_col_resize()
@@ -12260,11 +12315,12 @@ impl Render for YmApp {
                 .child(self.render_player_bar("main", false, cx));
         }
 
-        let overlay_fade = 0.15 + 0.85 * theme::ease_out_cubic(self.overlay_anim);
+        let overlay_fade = 0.20 + 0.80 * theme::smoothstep(self.overlay_anim);
         let elem = out
             .when(self.fullscreen || self.fs_anim > 0.01, |d| {
                 d.child(self.render_fullscreen(cx))
             })
+            .when_some(self.fireworks.elapsed(), |d, t| d.child(crate::fireworks::render(t)))
             .when_some(self.toast_text.clone(), |d, msg| {
                 d.child(
                     div()
@@ -12340,7 +12396,7 @@ impl Render for YmApp {
 
         // Kick off fetching for any newly rendered uncached covers immediately!
         self.flush_pending_covers();
-        elem
+        self.with_titlebar(elem, window, cx)
     }
 }
 

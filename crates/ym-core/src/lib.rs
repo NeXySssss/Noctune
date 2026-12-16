@@ -54,6 +54,8 @@ pub enum CoreNotification {
 #[derive(Debug, Clone, Default)]
 pub struct PlayerUiState {
     pub current_track: Option<Track>,
+    /// Only publish pauses for tracks played in the current session.
+    pub discord_played_track: Option<String>,
     pub current_cover_path: Option<PathBuf>,
     pub quality_badge: String,
     pub is_playing: bool,
@@ -307,6 +309,11 @@ impl PlayerCore {
         &self.cache
     }
 
+    /// Current music level for audio-reactive visuals.
+    pub fn signal_level(&self) -> f32 {
+        self.audio.signal_level()
+    }
+
     /// Lock-free / sub-10ms audio-clock position in seconds for 60 FPS seekbar & karaoke rendering.
     pub fn live_position_secs(&self) -> f64 {
         let snap = self.audio.snapshot();
@@ -429,6 +436,7 @@ impl PlayerCore {
         let mut st = self.state.write();
         st.account = None;
         st.current_track = None;
+        st.discord_played_track = None;
         st.is_playing = false;
         self.emit(CoreNotification::AuthRequired(None));
     }
@@ -1310,6 +1318,7 @@ impl PlayerCore {
         self.audio.send(AudioCommand::Stop);
         let mut st = self.state.write();
         st.is_playing = false;
+        st.discord_played_track = None;
         st.position_secs = 0.0;
     }
 
@@ -2389,6 +2398,9 @@ impl PlayerCore {
                 st.duration_secs = snap.duration_secs;
             }
             st.is_playing = snap.is_playing;
+            if snap.is_playing && snap.track_id != st.discord_played_track {
+                st.discord_played_track.clone_from(&snap.track_id);
+            }
             st.is_buffering = snap.is_buffering;
             st.dj_mixing = snap.dj_mixing;
             st.dj_mix_progress = snap.dj_mix_progress;
@@ -2589,16 +2601,24 @@ impl PlayerCore {
                         String::new(),
                     ),
                 };
-            let dp = DiscordPresence {
-                track_id: track_id.clone(),
-                title: title.clone(),
-                artist: artists.join(", "),
-                album: album.clone(),
-                cover_url: http_cover,
-                track_url: track_url.clone(),
-                position_secs: st.position_secs,
-                duration_secs: st.duration_secs,
-                is_playing: status == PlaybackStatus::Playing,
+            let playing = status == PlaybackStatus::Playing;
+            let show_paused = st.settings.discord_show_paused
+                && st.discord_played_track.as_deref() == Some(track_id.as_str());
+            let dp = if st.settings.discord_rpc_enabled && (playing || show_paused) {
+                DiscordPresence {
+                    track_id: track_id.clone(),
+                    title: title.clone(),
+                    artist: artists.join(", "),
+                    album: album.clone(),
+                    cover_url: if st.settings.discord_show_cover { http_cover } else { String::new() },
+                    track_url: track_url.clone(),
+                    position_secs: st.position_secs,
+                    duration_secs: st.duration_secs,
+                    is_playing: playing,
+                    show_time: st.settings.discord_show_time,
+                }
+            } else {
+                DiscordPresence::default()
             };
             let snap = MediaStateSnapshot {
                 status,

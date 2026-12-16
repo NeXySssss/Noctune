@@ -3,7 +3,7 @@ use anyhow::Result;
 use parking_lot::Mutex;
 use ringbuf::traits::Consumer;
 use ringbuf::HeapCons;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 
 pub struct OutputShared {
@@ -11,6 +11,7 @@ pub struct OutputShared {
     pub playing: AtomicBool,
     pub flush_requested: AtomicBool,
     pub played_frames: AtomicU64,
+    pub(crate) level_bits: AtomicU32,
     pub eq_dirty: Mutex<Option<EqSettings>>,
 }
 
@@ -21,6 +22,7 @@ impl OutputShared {
             playing: AtomicBool::new(false),
             flush_requested: AtomicBool::new(false),
             played_frames: AtomicU64::new(0),
+            level_bits: AtomicU32::new(0),
             eq_dirty: Mutex::new(None),
         }
     }
@@ -44,6 +46,7 @@ pub fn render_audio_block(
 
     if !is_playing && dsp.is_effectively_silent() {
         out.fill(0.0);
+        shared.level_bits.store(0, Ordering::Relaxed);
         return;
     }
 
@@ -57,7 +60,19 @@ pub fn render_audio_block(
             .played_frames
             .fetch_add((popped / 2) as u64, Ordering::Relaxed);
     }
+    shared.level_bits.store(signal_level(out).to_bits(), Ordering::Relaxed);
     dsp.process_interleaved(out);
+}
+
+// Sample one stereo pair in eight before volume scaling. No extra locks or allocations.
+fn signal_level(out: &[f32]) -> f32 {
+    let mut power = 0.0;
+    let frames = out.as_chunks::<2>().0.iter().step_by(8);
+    let samples = frames.len() * 2;
+    for pair in frames {
+        power += pair[0] * pair[0] + pair[1] * pair[1];
+    }
+    (power / samples.max(1) as f32).sqrt()
 }
 
 pub enum AudioSinkHandle {
@@ -400,4 +415,17 @@ fn start_cpal_sink(
         stop_tx,
         _thread: thread,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::signal_level;
+
+    #[test]
+    fn stereo_level_tracks_power_and_silence() {
+        assert_eq!(signal_level(&[]), 0.0);
+        assert_eq!(signal_level(&[0.0; 512]), 0.0);
+        assert_eq!(signal_level(&[0.25, -0.25].repeat(256)), 0.25);
+        assert!((signal_level(&[0.0, 1.0].repeat(256)) - 0.5_f32.sqrt()).abs() < 1e-6);
+    }
 }

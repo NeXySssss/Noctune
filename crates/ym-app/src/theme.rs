@@ -234,7 +234,7 @@ pub fn format_mmss(secs: f64) -> String {
 /// Smooth exponential frame-rate-independent lerp toward `target`.
 #[inline]
 pub fn damp(cur: f32, target: f32, speed: f32, dt: f32) -> f32 {
-    let factor = 1.0 - (-speed * dt.max(0.001)).exp();
+    let factor = 1.0 - (-speed * dt.max(0.0)).exp();
     cur + (target - cur) * factor
 }
 
@@ -255,9 +255,21 @@ pub fn ease_in_out_cubic(t: f32) -> f32 {
 }
 
 #[inline]
-pub fn ease_out_quint(t: f32) -> f32 {
-    let x = 1.0 - t.clamp(0.0, 1.0);
-    1.0 - x * x * x * x * x
+pub fn smoothstep(t: f32) -> f32 {
+    let x = t.clamp(0.0, 1.0);
+    x * x * (3.0 - 2.0 * x)
+}
+
+/// Keep linear progress so reversing an animation never resets its position.
+pub fn advance(progress: &mut f32, forward: bool, dt: f32, duration: f32) -> bool {
+    let step = dt / duration;
+    if forward {
+        *progress = (*progress + step).min(1.0);
+        *progress < 1.0
+    } else {
+        *progress = (*progress - step).max(0.0);
+        *progress > 0.0
+    }
 }
 
 /// Blend two colors smoothly in linear RGBA space (avoids muddy HSL hue wrap artifacts).
@@ -328,4 +340,35 @@ pub fn sample_ambient_color(path: &Path) -> Option<Hsla> {
         }
         .into(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn motion_is_independent_of_refresh_rate() {
+        for hz in [30, 60, 120, 144, 240] {
+            let mut progress = 0.0;
+            for _ in 0..hz / 2 {
+                advance(&mut progress, true, 1.0 / hz as f32, 1.0);
+            }
+            assert!((smoothstep(progress) - 0.5).abs() < 0.0001, "{hz} Hz");
+        }
+    }
+
+    #[test]
+    fn reversal_preserves_position_and_settles() {
+        let mut progress = 0.0;
+        assert!(advance(&mut progress, true, 0.08, 0.2));
+        let mid = progress;
+        assert!(advance(&mut progress, false, 0.0, 0.2));
+        assert_eq!(progress, mid);
+        assert!(advance(&mut progress, false, 0.02, 0.2));
+        assert!(progress < mid);
+        assert!(!advance(&mut progress, false, 0.4, 0.2));
+        assert_eq!(progress, 0.0);
+        assert!(!advance(&mut progress, true, 0.4, 0.2));
+        assert_eq!(progress, 1.0);
+    }
 }

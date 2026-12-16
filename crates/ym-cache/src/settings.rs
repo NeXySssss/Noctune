@@ -151,9 +151,14 @@ pub struct AppSettings {
     pub minimize_to_tray: bool,
     pub ynison_enabled: bool,
     pub discord_rpc_enabled: bool,
+    pub discord_show_paused: bool,
+    pub discord_show_cover: bool,
+    pub discord_show_time: bool,
     pub ui_scale: f32,
     pub theme_accent: String,
     pub theme_bg: String,
+    pub holiday_lights: bool,
+    pub last_fireworks_year: Option<i32>,
     pub sidebar_width: f32,
     pub right_panel_width: f32,
     pub pinned_items: Vec<String>,
@@ -184,9 +189,14 @@ impl Default for AppSettings {
             minimize_to_tray: true,
             ynison_enabled: true,
             discord_rpc_enabled: true,
+            discord_show_paused: true,
+            discord_show_cover: true,
+            discord_show_time: true,
             ui_scale: 1.0,
             theme_accent: "gold".to_string(),
             theme_bg: "obsidian".to_string(),
+            holiday_lights: true,
+            last_fireworks_year: None,
             sidebar_width: 274.0,
             right_panel_width: 302.0,
             pinned_items: Vec::new(),
@@ -199,6 +209,12 @@ impl Default for AppSettings {
 }
 
 impl AppSettings {
+    /// Local calendar dates, including both ends of the holiday season.
+    pub fn show_holiday_lights(&self, date: chrono::NaiveDate) -> bool {
+        use chrono::Datelike;
+        self.holiday_lights && matches!((date.month(), date.day()), (12, 15..=31) | (1, 1..=15))
+    }
+
     pub fn is_pinned(&self, key: &str) -> bool {
         self.pinned_items.iter().any(|k| k == key)
     }
@@ -410,5 +426,27 @@ impl AppSettings {
         }
         std::fs::write(&p, serde_json::to_string_pretty(self)?)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::AppSettings;
+    use chrono::NaiveDate;
+
+    #[test]
+    fn holiday_lights_follow_local_calendar_and_saved_preference() {
+        let mut settings: AppSettings = serde_json::from_str("{}").unwrap();
+        let date = |y, m, d| NaiveDate::from_ymd_opt(y, m, d).unwrap();
+        for day in [date(2026, 12, 15), date(2026, 12, 31), date(2027, 1, 1), date(2027, 1, 15)] {
+            assert!(settings.show_holiday_lights(day), "{day}");
+        }
+        for day in [date(2026, 12, 14), date(2027, 1, 16), date(2027, 7, 1)] {
+            assert!(!settings.show_holiday_lights(day), "{day}");
+        }
+        settings.holiday_lights = false;
+        let saved = serde_json::to_string(&settings).unwrap();
+        let restored: AppSettings = serde_json::from_str(&saved).unwrap();
+        assert!(!restored.show_holiday_lights(date(2027, 12, 25)));
     }
 }
