@@ -8,7 +8,7 @@ export PATH="$HOME/.cargo/bin:$PATH"
 cd "$ROOT_DIR"
 
 ABI="${1:-aarch64,x86_64}"
-OUT_APK="${2:-$ROOT_DIR/dist/ym-native-android.apk}"
+OUT_APK="${2:-$ROOT_DIR/dist/noctune-android.apk}"
 mkdir -p "$(dirname "$OUT_APK")"
 
 echo "==> [1/4] Building Makepad Rust APK for $ABI (no Gradle, no JVM UI)..."

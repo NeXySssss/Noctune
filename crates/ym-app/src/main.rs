@@ -53,7 +53,7 @@ fn main() -> anyhow::Result<()> {
         if let (Some(job), Some(out)) = (raw_args.get(pos + 1), raw_args.get(pos + 2)) {
             return ym_audio::run_neural_worker_cli(job, out);
         }
-        anyhow::bail!("Usage: ym-native --neural-dj-worker <job.json> <out.bin>");
+        anyhow::bail!("Usage: noctune --neural-dj-worker <job.json> <out.bin>");
     }
 
     #[cfg(all(target_os = "linux", target_env = "gnu"))]

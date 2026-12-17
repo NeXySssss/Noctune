@@ -25,7 +25,7 @@ impl YnisonClient {
     pub fn new(token: impl Into<String>) -> Self {
         Self {
             token: token.into(),
-            device_id: format!("ym-native-{}", &Uuid::new_v4().to_string()[..12]),
+            device_id: format!("noctune-{}", &Uuid::new_v4().to_string()[..12]),
         }
     }
 

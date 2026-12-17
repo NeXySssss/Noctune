@@ -556,31 +556,38 @@ pub fn portable_root() -> Option<PathBuf> {
     None
 }
 
+fn resolve_app_dir(base: PathBuf) -> PathBuf {
+    let modern = base.join("noctune");
+    let legacy = base.join("ym-native");
+    if !modern.exists() && legacy.exists() {
+        let _ = std::fs::rename(&legacy, &modern);
+    }
+    if modern.exists() || !legacy.exists() {
+        modern
+    } else {
+        legacy
+    }
+}
+
 pub fn config_dir() -> PathBuf {
     if let Some(root) = portable_root() {
         return root.join("config");
     }
-    dirs::config_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("ym-native")
+    resolve_app_dir(dirs::config_dir().unwrap_or_else(|| PathBuf::from(".")))
 }
 
 pub fn data_dir() -> PathBuf {
     if let Some(root) = portable_root() {
         return root.join("library");
     }
-    dirs::data_local_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("ym-native")
+    resolve_app_dir(dirs::data_local_dir().unwrap_or_else(|| PathBuf::from(".")))
 }
 
 pub fn cache_dir() -> PathBuf {
     if let Some(root) = portable_root() {
         return root.join("cache");
     }
-    dirs::cache_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("ym-native")
+    resolve_app_dir(dirs::cache_dir().unwrap_or_else(|| PathBuf::from(".")))
 }
 
 pub fn settings_path() -> PathBuf {
@@ -803,5 +810,22 @@ mod tests {
                 "https://b.example/list.json",
             ]
         );
+    }
+
+    #[test]
+    fn resolve_app_dir_migrates_legacy_ym_native_and_prefers_noctune() {
+        let base = std::env::temp_dir().join(format!("noctune-dir-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(base.join("ym-native")).unwrap();
+        std::fs::write(base.join("ym-native/settings.json"), "{}").unwrap();
+
+        let resolved = super::resolve_app_dir(base.clone());
+        assert_eq!(resolved, base.join("noctune"));
+        assert!(base.join("noctune/settings.json").exists());
+        assert!(!base.join("ym-native").exists());
+
+        let fresh_base = std::env::temp_dir().join(format!("noctune-fresh-test-{}", uuid::Uuid::new_v4()));
+        assert_eq!(super::resolve_app_dir(fresh_base.clone()), fresh_base.join("noctune"));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -99,7 +99,7 @@ fn pick_platform_asset(assets: &[GhAsset]) -> Option<&GhAsset> {
 pub async fn check_for_update() -> Result<Option<UpdateInfo>> {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(15))
-        .user_agent(format!("ym-native/{CURRENT_VERSION}"))
+        .user_agent(format!("noctune/{CURRENT_VERSION}"))
         .build()?;
 
     let url = format!("https://api.github.com/repos/{GITHUB_REPO}/releases/latest");
@@ -149,7 +149,7 @@ where
 {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(300))
-        .user_agent(format!("ym-native/{CURRENT_VERSION}"))
+        .user_agent(format!("noctune/{CURRENT_VERSION}"))
         .build()?;
 
     let resp = client
@@ -163,7 +163,7 @@ where
     }
 
     let total = resp.content_length().unwrap_or(info.size_bytes).max(1);
-    let tmp_dir = std::env::temp_dir().join(format!("ym-native-update-{}", std::process::id()));
+    let tmp_dir = std::env::temp_dir().join(format!("noctune-update-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp_dir);
     std::fs::create_dir_all(&tmp_dir)?;
     let archive_path = tmp_dir.join(&info.asset_name);
@@ -222,19 +222,22 @@ fn apply_archive_and_relaunch(archive_path: &Path, tmp_dir: &Path) -> Result<()>
     for entry in tar.entries()? {
         let mut entry = entry?;
         let path = entry.path()?;
-        if path.file_name().and_then(|s| s.to_str()) == Some("ym-native") {
-            let dst = tmp_dir.join("ym-native-new");
+        if matches!(
+            path.file_name().and_then(|s| s.to_str()),
+            Some("noctune" | "ym-native")
+        ) {
+            let dst = tmp_dir.join("noctune-new");
             entry.unpack(&dst)?;
             extracted_bin = Some(dst);
             break;
         }
     }
 
-    let new_bin =
-        extracted_bin.ok_or_else(|| anyhow::anyhow!("В архиве обновления не найден ym-native"))?;
+    let new_bin = extracted_bin
+        .ok_or_else(|| anyhow::anyhow!("В архиве обновления не найден бинарник noctune"))?;
 
     // Write staged file inside the same directory as `exe` so `rename` is atomic on the same FS!
-    let staged = exe_dir.join(format!(".ym-native.update.{}", std::process::id()));
+    let staged = exe_dir.join(format!(".noctune.update.{}", std::process::id()));
     std::fs::copy(&new_bin, &staged).with_context(|| {
         format!(
             "Нет прав на запись в {} (установите обновление вручную)",
@@ -243,7 +246,7 @@ fn apply_archive_and_relaunch(archive_path: &Path, tmp_dir: &Path) -> Result<()>
     })?;
     std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755))?;
     // On Linux, atomic rename over a running ELF succeeds without ETXTBSY!
-    std::fs::rename(&staged, &exe).context("Не удалось заменить бинарник ym-native")?;
+    std::fs::rename(&staged, &exe).context("Не удалось заменить бинарник noctune")?;
     let _ = std::fs::remove_dir_all(tmp_dir);
 
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -257,18 +260,19 @@ fn apply_archive_and_relaunch(archive_path: &Path, tmp_dir: &Path) -> Result<()>
 
 #[cfg(target_os = "windows")]
 fn apply_archive_and_relaunch(archive_path: &Path, tmp_dir: &Path) -> Result<()> {
-    let exe = std::env::current_exe().context("Не удалось определить путь ym-native.exe")?;
+    let exe = std::env::current_exe().context("Не удалось определить путь noctune.exe")?;
     let exe_dir = exe
         .parent()
         .ok_or_else(|| anyhow::anyhow!("Некорректный путь exe"))?;
 
     let file = std::fs::File::open(archive_path)?;
     let mut zip = zip::ZipArchive::new(file)?;
-    let new_exe = tmp_dir.join("ym-native.exe");
+    let new_exe = tmp_dir.join("noctune.exe");
     let mut found = false;
     for i in 0..zip.len() {
         let mut entry = zip.by_index(i)?;
-        if entry.name().ends_with("ym-native.exe") {
+        let name = entry.name().to_string();
+        if name.ends_with("noctune.exe") || name.ends_with("ym-native.exe") {
             let mut out = std::fs::File::create(&new_exe)?;
             std::io::copy(&mut entry, &mut out)?;
             found = true;
@@ -276,15 +280,15 @@ fn apply_archive_and_relaunch(archive_path: &Path, tmp_dir: &Path) -> Result<()>
         }
     }
     if !found {
-        anyhow::bail!("В архиве обновления не найден ym-native.exe");
+        anyhow::bail!("В архиве обновления не найден noctune.exe");
     }
 
     // On Windows, a running .exe cannot be overwritten directly, but CAN be renamed!
     let old_exe = exe.with_extension("exe.old");
     let _ = std::fs::remove_file(&old_exe);
-    let staged = exe_dir.join("ym-native.exe.new");
+    let staged = exe_dir.join("noctune.exe.new");
     std::fs::copy(&new_exe, &staged)?;
-    std::fs::rename(&exe, &old_exe).context("Не удалось переименовать текущий ym-native.exe")?;
+    std::fs::rename(&exe, &old_exe).context("Не удалось переименовать текущий noctune.exe")?;
     if let Err(e) = std::fs::rename(&staged, &exe) {
         let _ = std::fs::rename(&old_exe, &exe);
         return Err(e.into());
@@ -302,7 +306,7 @@ fn apply_archive_and_relaunch(archive_path: &Path, tmp_dir: &Path) -> Result<()>
 
 #[cfg(target_os = "macos")]
 fn find_macos_app_bundle(exe: &Path) -> Option<PathBuf> {
-    // Expected layout: /Applications/YM-Rust.app/Contents/MacOS/ym-native
+    // Expected layout: /Applications/Noctune.app/Contents/MacOS/noctune
     let macos_dir = exe.parent()?;
     let contents_dir = macos_dir.parent()?;
     let app_dir = contents_dir.parent()?;
@@ -359,7 +363,12 @@ fn apply_archive_and_relaunch(archive_path: &Path, tmp_dir: &Path) -> Result<()>
             .context("Обновление установлено, но перезапуск не удался")?;
     } else {
         // Standalone binary invocation (outside .app bundle)
-        let new_bin = new_app.join("Contents/MacOS/ym-native");
+        let modern_bin = new_app.join("Contents/MacOS/noctune");
+        let new_bin = if modern_bin.exists() {
+            modern_bin
+        } else {
+            new_app.join("Contents/MacOS/ym-native")
+        };
         let staged = exe.with_extension("update.tmp");
         std::fs::copy(&new_bin, &staged)?;
         std::fs::rename(&staged, &exe)?;

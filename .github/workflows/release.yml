@@ -47,7 +47,7 @@ jobs:
       - name: Package tar.gz
         run: |
           mkdir -p dist
-          tar -C target/release -czf dist/noctune-linux-x86_64.tar.gz ym-native
+          tar -C target/release -czf dist/noctune-linux-x86_64.tar.gz noctune
           ls -lh dist/noctune-linux-x86_64.tar.gz
       - name: Publish Linux asset to GitHub Release
         uses: softprops/action-gh-release@v2
@@ -73,7 +73,7 @@ jobs:
         run: |
           $pkg = "dist/Noctune-Portable"
           New-Item -ItemType Directory -Force -Path $pkg | Out-Null
-          Copy-Item "target/release/ym-native.exe" "$pkg/ym-native.exe"
+          Copy-Item "target/release/noctune.exe" "$pkg/noctune.exe"
           New-Item -ItemType File -Force -Path $pkg/portable | Out-Null
           Copy-Item "README.md" "$pkg/README.txt"
           Compress-Archive -Path "$pkg/*" -DestinationPath "dist/noctune-windows-x64-portable.zip" -Force
@@ -107,9 +107,9 @@ jobs:
           VER="${TAG#v}"
           APP="dist/Noctune.app"
           mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-          cp target/aarch64-apple-darwin/release/ym-native "$APP/Contents/MacOS/ym-native"
-          chmod +x "$APP/Contents/MacOS/ym-native"
-          file "$APP/Contents/MacOS/ym-native"
+          cp target/aarch64-apple-darwin/release/noctune "$APP/Contents/MacOS/noctune"
+          chmod +x "$APP/Contents/MacOS/noctune"
+          file "$APP/Contents/MacOS/noctune"
           if [ -f assets/icon.png ]; then
             ICONSET="dist/AppIcon.iconset"
             mkdir -p "$ICONSET"
@@ -127,7 +127,7 @@ jobs:
           <dict>
             <key>CFBundleDevelopmentRegion</key><string>ru</string>
             <key>CFBundleDisplayName</key><string>Noctune</string>
-            <key>CFBundleExecutable</key><string>ym-native</string>
+            <key>CFBundleExecutable</key><string>noctune</string>
             <key>CFBundleIconFile</key><string>AppIcon</string>
             <key>CFBundleIdentifier</key><string>dev.nexys.noctune</string>
             <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
@@ -180,18 +180,18 @@ jobs:
       - name: Build Pure-Rust Makepad APK (arm64 + x86_64) with Android Auto
         run: |
           chmod +x scripts/build-android-apk.sh
-          ./scripts/build-android-apk.sh aarch64,x86_64 dist/ym-native-android.apk
-          unzip -l dist/ym-native-android.apk | grep -E "libmakepad\.so|automotive_app_desc|classes\.dex"
+          ./scripts/build-android-apk.sh aarch64,x86_64 dist/noctune-android.apk
+          unzip -l dist/noctune-android.apk | grep -E "libmakepad\.so|automotive_app_desc|classes\.dex"
       - name: Upload APK workflow artifact
         uses: actions/upload-artifact@v4
         with:
-          name: ym-native-android
-          path: dist/ym-native-android.apk
+          name: noctune-android
+          path: dist/noctune-android.apk
       - name: Publish Android APK to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ inputs.tag || github.ref_name }}
-          files: dist/ym-native-android.apk
+          files: dist/noctune-android.apk
 
   ios-arm64:
     needs: create-release

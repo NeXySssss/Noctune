@@ -47,10 +47,18 @@ pub fn auth_config_path() -> PathBuf {
             return exe_dir.join("data").join("config").join("auth.json");
         }
     }
-    dirs::config_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("ym-native")
-        .join("auth.json")
+    let base = dirs::config_dir().unwrap_or_else(|| PathBuf::from("."));
+    let modern = base.join("noctune");
+    let legacy = base.join("ym-native");
+    if !modern.exists() && legacy.exists() {
+        let _ = std::fs::rename(&legacy, &modern);
+    }
+    let dir = if modern.exists() || !legacy.exists() {
+        modern
+    } else {
+        legacy
+    };
+    dir.join("auth.json")
 }
 
 pub fn save_auth(auth: &StoredAuth) -> anyhow::Result<()> {

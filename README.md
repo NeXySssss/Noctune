@@ -47,8 +47,8 @@
 
 1. Скачайте **`noctune-windows-x64-portable.zip`** со страницы [Releases](https://github.com/NeXySssss/Noctune/releases/latest).
 2. Распакуйте архив в любую папку (хоть на флешку).
-3. Запустите `ym-native.exe`.
-   - Пока рядом с `ym-native.exe` лежит пустой файл `portable`, все настройки, токен, база треков и кеш хранятся рядом в папке `data\` (ничего не пишется в `%APPDATA%`).
+3. Запустите `noctune.exe`.
+   - Пока рядом с `noctune.exe` лежит пустой файл `portable`, все настройки, токен, база треков и кеш хранятся рядом в папке `data\` (ничего не пишется в `%APPDATA%`).
    - Если хотите обычное хранение в `%APPDATA%` — просто удалите файл `portable`.
 
 ### macOS (Apple Silicon M1–M4)
@@ -78,10 +78,10 @@
 git clone https://github.com/NeXySssss/Noctune.git
 cd Noctune
 cargo build --release -p ym-app
-./target/release/ym-native
+./target/release/noctune
 ```
 
-*(По желанию скопируйте бинарник в `~/.local/bin/ym-native`.)*
+*(По желанию скопируйте бинарник в `~/.local/bin/noctune`.)*
 
 ---
 
