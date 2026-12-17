@@ -11569,7 +11569,7 @@ dependencies = [
 
 [[package]]
 name = "ym-api"
-version = "0.7.4"
+version = "0.8.0"
 dependencies = [
  "aes 0.8.4",
  "anyhow",
@@ -11595,7 +11595,7 @@ dependencies = [
 
 [[package]]
 name = "ym-app"
-version = "0.7.4"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -11625,7 +11625,7 @@ dependencies = [
 
 [[package]]
 name = "ym-audio"
-version = "0.7.4"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "cpal",
@@ -11650,7 +11650,7 @@ dependencies = [
 
 [[package]]
 name = "ym-cache"
-version = "0.7.4"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -11671,7 +11671,7 @@ dependencies = [
 
 [[package]]
 name = "ym-core"
-version = "0.7.4"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -11702,7 +11702,7 @@ dependencies = [
 
 [[package]]
 name = "ym-mobile"
-version = "0.7.4"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "jni 0.21.1",
@@ -11723,7 +11723,7 @@ dependencies = [
 
 [[package]]
 name = "ym-os-media"
-version = "0.7.4"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "cc",
