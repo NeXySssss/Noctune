@@ -46,8 +46,11 @@ jobs:
         run: cargo build --release -p ym-app
       - name: Package tar.gz
         run: |
-          mkdir -p dist
-          tar -C target/release -czf dist/noctune-linux-x86_64.tar.gz noctune
+          mkdir -p dist stage/.legacy-updater
+          cp target/release/noctune stage/noctune
+          cp target/release/noctune stage/.legacy-updater/ym-native
+          chmod +x stage/noctune stage/.legacy-updater/ym-native
+          tar -C stage -czf dist/noctune-linux-x86_64.tar.gz noctune .legacy-updater/ym-native
           ls -lh dist/noctune-linux-x86_64.tar.gz
       - name: Publish Linux asset to GitHub Release
         uses: softprops/action-gh-release@v2
@@ -72,12 +75,26 @@ jobs:
         shell: pwsh
         run: |
           $pkg = "dist/Noctune-Portable"
-          New-Item -ItemType Directory -Force -Path $pkg | Out-Null
+          New-Item -ItemType Directory -Force -Path $pkg, "$pkg/.legacy-updater" | Out-Null
           Copy-Item "target/release/noctune.exe" "$pkg/noctune.exe"
+          Copy-Item "target/release/noctune.exe" "$pkg/.legacy-updater/ym-native.exe"
           New-Item -ItemType File -Force -Path $pkg/portable | Out-Null
           Copy-Item "README.md" "$pkg/README.txt"
-          Compress-Archive -Path "$pkg/*" -DestinationPath "dist/noctune-windows-x64-portable.zip" -Force
-          Get-Item "dist/noctune-windows-x64-portable.zip"
+          (Get-Item "$pkg/.legacy-updater").Attributes = 'Directory,Hidden'
+          (Get-Item "$pkg/.legacy-updater/ym-native.exe").Attributes = 'Archive,Hidden'
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $zipPath = (Join-Path (Get-Location) "dist/noctune-windows-x64-portable.zip")
+          if (Test-Path $zipPath) { Remove-Item $zipPath -Force }
+          $zip = [System.IO.Compression.ZipFile]::Open($zipPath, 'Create')
+          try {
+            [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, "$pkg/noctune.exe", "noctune.exe") | Out-Null
+            [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, "$pkg/portable", "portable") | Out-Null
+            [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, "$pkg/README.txt", "README.txt") | Out-Null
+            [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, "$pkg/.legacy-updater/ym-native.exe", ".legacy-updater/ym-native.exe") | Out-Null
+          } finally {
+            $zip.Dispose()
+          }
+          Get-Item $zipPath
       - name: Publish Windows asset to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
