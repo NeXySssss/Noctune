@@ -495,18 +495,16 @@ impl YmClient {
         Ok(list.into_iter().next())
     }
 
-    pub async fn rotor_station_settings(
+    pub async fn rotor_station_settings2(
         &self,
         station_id: &str,
-        mood: u8,
-        energy: u8,
+        mood_energy: &str,
         diversity: &str,
         language: &str,
     ) -> Result<()> {
-        let path = format!("rotor/station/{station_id}/settings");
+        let path = format!("rotor/station/{station_id}/settings2");
         let body = json!({
-            "mood": mood.clamp(1, 4),
-            "energy": energy.clamp(1, 4),
+            "moodEnergy": mood_energy,
             "diversity": diversity,
             "language": language,
         });

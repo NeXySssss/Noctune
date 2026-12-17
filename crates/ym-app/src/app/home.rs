@@ -20,13 +20,13 @@ impl YmApp {
 
         // 1. YT Music-style mood chips row + unmistakable 1-click "▶ Моя волна" button!
         let moods: &[(&str, &[&str])] = &[
-            ("Заряд энергии", &["user:onyourwave", "moodEnergy:active"]),
-            ("Спокойное", &["user:onyourwave", "moodEnergy:calm"]),
-            ("Весёлое", &["user:onyourwave", "moodEnergy:fun"]),
-            ("Грустное", &["user:onyourwave", "moodEnergy:sad"]),
-            ("Незнакомое", &["user:onyourwave", "diversity:discover"]),
-            ("Любимое", &["user:onyourwave", "diversity:favorite"]),
-            ("Без слов", &["user:onyourwave", "language:without-words"]),
+            ("Заряд энергии", &["user:onyourwave", "settingMoodEnergy:active"]),
+            ("Спокойное", &["user:onyourwave", "settingMoodEnergy:calm"]),
+            ("Весёлое", &["user:onyourwave", "settingMoodEnergy:fun"]),
+            ("Грустное", &["user:onyourwave", "settingMoodEnergy:sad"]),
+            ("Незнакомое", &["user:onyourwave", "settingDiversity:discover"]),
+            ("Любимое", &["user:onyourwave", "settingDiversity:favorite"]),
+            ("Без слов", &["user:onyourwave", "settingLanguage:without-words"]),
         ];
 
         let mut mood_bar = div()

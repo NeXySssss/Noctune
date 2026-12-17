@@ -8,6 +8,60 @@ use ym_api::{
 use ym_audio::{AudioCommand, PlayTrackRequest, TrackDjAnalysis, TrackMediaInput};
 use ym_cache::WavePreset;
 
+/// Maps a 4×4 Mood (`1..=4`, sad→fun) × Energy (`1..=4`, calm→active) XY cell to:
+/// 1. Yandex `POST /rotor/station/{id}/settings2` `moodEnergy` enum (`"active" | "fun" | "calm" | "sad" | "all"`).
+/// 2. Live `POST /rotor/session/new` `settingMoodEnergy:*` seeds (0, 1, or 2 seeds — Yandex accepts
+///    corner pairs like `settingMoodEnergy:active` + `settingMoodEnergy:fun` -> `"Бодрое · Весёлое"`).
+pub fn mood_energy_grid_to_seeds(mood: u8, energy: u8) -> (&'static str, Vec<&'static str>) {
+    let m = mood.clamp(1, 4);
+    let e = energy.clamp(1, 4);
+    let mut seeds = Vec::with_capacity(2);
+    match e {
+        4 => seeds.push("settingMoodEnergy:active"),
+        1 => seeds.push("settingMoodEnergy:calm"),
+        _ => {}
+    }
+    match m {
+        4 => seeds.push("settingMoodEnergy:fun"),
+        1 => seeds.push("settingMoodEnergy:sad"),
+        _ => {}
+    }
+    let primary = match (e, m) {
+        (4, _) => "active",
+        (1, _) => "calm",
+        (_, 4) => "fun",
+        (_, 1) => "sad",
+        _ => "all",
+    };
+    (primary, seeds)
+}
+
+/// Maps a Yandex `settings2.moodEnergy` value back to a representative cell on the 4×4 XY pad.
+pub fn mood_energy_to_grid(mood_energy: &str) -> (u8, u8) {
+    match mood_energy {
+        "active" => (3, 4),
+        "fun" => (4, 3),
+        "calm" => (2, 1),
+        "sad" => (1, 2),
+        _ => (2, 2),
+    }
+}
+
+/// Human-readable Russian summary of the selected 4×4 Mood × Energy XY cell.
+pub fn mood_energy_label(mood: u8, energy: u8) -> &'static str {
+    match (mood.clamp(1, 4), energy.clamp(1, 4)) {
+        (4, 4) => "Бодрое · Весёлое",
+        (1, 4) => "Бодрое · Грустное",
+        (_, 4) => "Бодрое",
+        (4, 1) => "Спокойное · Весёлое",
+        (1, 1) => "Спокойное · Грустное",
+        (_, 1) => "Спокойное",
+        (4, _) => "Весёлое",
+        (1, _) => "Грустное",
+        _ => "Баланс · Любое",
+    }
+}
+
 impl PlayerCore {
     fn build_wave_options(
         &self,
@@ -590,13 +644,17 @@ impl PlayerCore {
         let (mood_lvl, energy_lvl) = {
             let mut st = self.state.write();
             if let Ok(Some(info)) = info_res
-                && let Some(ref s) = info.settings
+                && let Some(ref s2) = info.settings2
+                && let Some(ref me) = s2.mood_energy
             {
-                if let Some(m) = s.mood {
-                    st.settings.wave_mood_level = m.clamp(1, 4);
-                }
-                if let Some(e) = s.energy {
-                    st.settings.wave_energy_level = e.clamp(1, 4);
+                let (cur_primary, _) = mood_energy_grid_to_seeds(
+                    st.settings.wave_mood_level,
+                    st.settings.wave_energy_level,
+                );
+                if cur_primary != me.as_str() {
+                    let (m, e) = mood_energy_to_grid(me);
+                    st.settings.wave_mood_level = m;
+                    st.settings.wave_energy_level = e;
                 }
             }
             if let Some(ref rooms) = mv_rooms {
@@ -616,46 +674,170 @@ impl PlayerCore {
         });
     }
 
-    /// Apply 2D Mood (1..4) × Energy (1..4) setting on `user:onyourwave` live.
+    /// Apply 2D Mood (1..4) × Energy (1..4) setting on `user:onyourwave` via `POST .../settings2`
+    /// and seamlessly steer the active Rotor wave queue without interrupting the playing track.
     pub async fn set_wave_mood_energy_grid(self: &Arc<Self>, mood: u8, energy: u8) {
         let m = mood.clamp(1, 4);
         let e = energy.clamp(1, 4);
-        let (diversity, language) = {
+        let (primary, mood_seeds) = mood_energy_grid_to_seeds(m, e);
+        let label = mood_energy_label(m, e);
+
+        let (diversity, language, active_wave_ctx) = {
             let mut st = self.state.write();
             st.settings.wave_mood_level = m;
             st.settings.wave_energy_level = e;
             let _ = st.settings.save();
-            let div = st
+            let raw_div = st
                 .wave_seeds
                 .iter()
-                .find_map(|s| s.strip_prefix("diversity:"))
-                .unwrap_or("default")
-                .to_string();
+                .find_map(|s| {
+                    s.strip_prefix("settingDiversity:")
+                        .or_else(|| s.strip_prefix("diversity:"))
+                })
+                .unwrap_or("default");
+            let div = if raw_div == "diverse" {
+                "discover".to_string()
+            } else {
+                raw_div.to_string()
+            };
             let lang = st
                 .wave_seeds
                 .iter()
-                .find_map(|s| s.strip_prefix("language:"))
+                .find_map(|s| {
+                    s.strip_prefix("settingLanguage:")
+                        .or_else(|| s.strip_prefix("language:"))
+                })
                 .unwrap_or("any")
                 .to_string();
-            (div, lang)
+            let is_multivibe = st.wave_seeds.iter().any(|s| s.starts_with("multivibe:"));
+            let ctx = if st.wave_active && !st.wave_generative_active && !is_multivibe {
+                let mut next_seeds: Vec<String> = st
+                    .wave_seeds
+                    .iter()
+                    .filter(|s| {
+                        !s.starts_with("settingMoodEnergy:") && !s.starts_with("moodEnergy:")
+                    })
+                    .cloned()
+                    .collect();
+                if next_seeds.is_empty() {
+                    next_seeds.push("user:onyourwave".into());
+                }
+                for ms in &mood_seeds {
+                    next_seeds.push((*ms).to_string());
+                }
+                let cur_id = st
+                    .current_track
+                    .as_ref()
+                    .filter(|t| !t.id.starts_with("generative:"))
+                    .map(|t| t.id.clone());
+                let recent_ids: Vec<String> = st
+                    .queue
+                    .iter()
+                    .take(st.queue_index + 1)
+                    .rev()
+                    .take(12)
+                    .filter(|t| !t.id.starts_with("generative:"))
+                    .map(|t| t.id.clone())
+                    .collect();
+                Some((next_seeds, cur_id, recent_ids))
+            } else {
+                None
+            };
+            (div, lang, ctx)
         };
+
         let Some(cli) = self.client() else { return };
-        match cli
-            .rotor_station_settings("user:onyourwave", m, e, &diversity, &language)
+        if let Err(err) = cli
+            .rotor_station_settings2("user:onyourwave", primary, &diversity, &language)
             .await
         {
-            Ok(()) => {
-                self.emit(CoreNotification::Toast(format!(
-                    "Настроение {m}/4 · Энергия {e}/4 применено"
-                )));
-            }
-            Err(err) => {
-                tracing::warn!("set_wave_mood_energy_grid failed: {err:#}");
-                self.emit(CoreNotification::Toast(format!(
-                    "Не удалось применить настройки волны: {err}"
-                )));
+            tracing::warn!("set_wave_mood_energy_grid settings2 failed: {err:#}");
+            self.emit(CoreNotification::Toast(format!(
+                "Не удалось применить настройки волны: {err}"
+            )));
+            return;
+        }
+
+        // If a personal Rotor wave is already playing, seamlessly replace upcoming tracks
+        // with the new mood/energy blend without cutting off the current song!
+        if let Some((next_seeds, cur_id, recent_ids)) = active_wave_ctx {
+            let opts = self.build_wave_options(
+                next_seeds.clone(),
+                cur_id.clone(),
+                recent_ids,
+                Vec::new(),
+                None,
+                None,
+            );
+            let incog = opts.incognito;
+            let ai_red = opts.ai_content_reduced;
+            if let Ok(resp) = cli.rotor_session_new_full(&opts).await {
+                self.ingest_rotor_track_params(&resp.sequence);
+                let mut next_tracks: Vec<Track> = resp
+                    .sequence
+                    .into_iter()
+                    .map(|s| s.track)
+                    .filter(|t| cur_id.as_deref() != Some(t.id.as_str()))
+                    .collect();
+                if !next_tracks.is_empty() {
+                    let wave_name = resp
+                        .wave
+                        .as_ref()
+                        .map(|w| w.name.clone())
+                        .filter(|n| !n.is_empty())
+                        .unwrap_or_else(|| format!("Моя волна · {label}"));
+                    let sid = resp.radio_session_id.clone();
+                    let bid = resp.batch_id.clone();
+                    let started_ev = RotorFeedbackPayload {
+                        event: RotorFeedbackEvent {
+                            event_type: "radioStarted".into(),
+                            timestamp: Utc::now().to_rfc3339(),
+                            track_id: cur_id,
+                            total_played_seconds: None,
+                        },
+                        batch_id: bid.clone(),
+                    };
+                    *self.rotor.write() = Some(RotorState {
+                        session_id: sid.clone(),
+                        batch_id: bid,
+                        seeds: next_seeds.clone(),
+                        refilling: false,
+                        pending_feedbacks: Vec::new(),
+                        history_feedbacks: vec![started_ev.clone()],
+                    });
+                    {
+                        let mut st = self.state.write();
+                        let keep_len = (st.queue_index + 1).min(st.queue.len());
+                        st.queue.truncate(keep_len);
+                        st.queue.append(&mut next_tracks);
+                        st.queue_revision = st.queue_revision.wrapping_add(1);
+                        st.wave_title = wave_name;
+                        st.wave_seeds = next_seeds;
+                        st.wave_session_id = Some(sid.clone());
+                        st.wave_feedback_count = 1;
+                        st.wave_incognito = incog;
+                        st.wave_ai_reduced = ai_red;
+                    }
+                    self.clear_preload_sync();
+                    self.broadcast_jam_state_if_host();
+                    self.maybe_preload_next().await;
+                    let cli_fb = cli.clone();
+                    self.rt_handle.spawn(async move {
+                        let _ = cli_fb
+                            .rotor_session_feedbacks_batch(&sid, std::slice::from_ref(&started_ev))
+                            .await;
+                    });
+                    self.emit(CoreNotification::Toast(format!(
+                        "Волна обновлена: {label}"
+                    )));
+                    return;
+                }
             }
         }
+
+        self.emit(CoreNotification::Toast(format!(
+            "Настроение и энергия: {label}"
+        )));
     }
 
     /// Reset cross-device Last Wave on Yandex servers (`POST /rotor/wave/last/reset`).
@@ -972,9 +1154,41 @@ impl PlayerCore {
 
 #[cfg(test)]
 mod tests {
+    use super::{mood_energy_grid_to_seeds, mood_energy_label, mood_energy_to_grid};
     use ym_api::{auto_discover_token, RotorSessionNewOptions, YmClient};
     use ym_audio::source::open_media_source;
     use ym_audio::TrackMediaInput;
+
+    #[test]
+    fn mood_energy_grid_maps_corners_edges_and_center() {
+        assert_eq!(
+            mood_energy_grid_to_seeds(4, 4),
+            ("active", vec!["settingMoodEnergy:active", "settingMoodEnergy:fun"])
+        );
+        assert_eq!(
+            mood_energy_grid_to_seeds(1, 4),
+            ("active", vec!["settingMoodEnergy:active", "settingMoodEnergy:sad"])
+        );
+        assert_eq!(
+            mood_energy_grid_to_seeds(4, 1),
+            ("calm", vec!["settingMoodEnergy:calm", "settingMoodEnergy:fun"])
+        );
+        assert_eq!(
+            mood_energy_grid_to_seeds(1, 1),
+            ("calm", vec!["settingMoodEnergy:calm", "settingMoodEnergy:sad"])
+        );
+        assert_eq!(mood_energy_grid_to_seeds(2, 2), ("all", vec![]));
+        assert_eq!(mood_energy_grid_to_seeds(3, 3), ("all", vec![]));
+        assert_eq!(mood_energy_grid_to_seeds(4, 3), ("fun", vec!["settingMoodEnergy:fun"]));
+        assert_eq!(mood_energy_grid_to_seeds(1, 2), ("sad", vec!["settingMoodEnergy:sad"]));
+        assert_eq!(mood_energy_label(4, 4), "Бодрое · Весёлое");
+        assert_eq!(mood_energy_label(2, 2), "Баланс · Любое");
+
+        for me in ["active", "fun", "calm", "sad", "all"] {
+            let (m, e) = mood_energy_to_grid(me);
+            assert_eq!(mood_energy_grid_to_seeds(m, e).0, me);
+        }
+    }
 
     #[tokio::test]
     #[ignore]

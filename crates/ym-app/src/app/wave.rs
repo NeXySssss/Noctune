@@ -26,22 +26,6 @@ fn station_category_label(item_type: &str) -> &'static str {
     }
 }
 
-fn mood_energy_readout(mood: u8, energy: u8) -> String {
-    let e = match energy {
-        1 => "Спокойное",
-        2 => "Умеренное",
-        3 => "Драйвовое",
-        _ => "Бодрое",
-    };
-    let m = match mood {
-        1 => "Грустнее",
-        2 => "Меланхолия",
-        3 => "Позитивное",
-        _ => "Весёлое",
-    };
-    format!("{e} · {m}")
-}
-
 impl YmApp {
     /// Assemble the final multi-seed vector from base anchor + selected chips.
     fn collect_constructor_seeds(&self) -> Vec<String> {
@@ -890,10 +874,23 @@ impl YmApp {
                             })
                         })
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            if !this.selected_wave_seeds.remove(&s) {
+                            let added = if !this.selected_wave_seeds.remove(&s) {
                                 this.selected_wave_seeds
                                     .retain(|x| !x.starts_with(&format!("{prefix}:")));
                                 this.selected_wave_seeds.insert(s.clone());
+                                true
+                            } else {
+                                false
+                            };
+                            if prefix == "settingMoodEnergy" {
+                                let (m, e) = if added {
+                                    let val = s.strip_prefix("settingMoodEnergy:").unwrap_or("all");
+                                    ym_core::mood_energy_to_grid(val)
+                                } else {
+                                    (2, 2)
+                                };
+                                this.ui.settings.wave_mood_level = m;
+                                this.ui.settings.wave_energy_level = e;
                             }
                             cx.notify();
                         }))
@@ -1129,6 +1126,13 @@ impl YmApp {
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.ui.settings.wave_mood_level = m_val;
                             this.ui.settings.wave_energy_level = e_val;
+                            this.selected_wave_seeds.retain(|x| {
+                                !x.starts_with("settingMoodEnergy:") && !x.starts_with("moodEnergy:")
+                            });
+                            let (_, mood_seeds) = ym_core::mood_energy_grid_to_seeds(m_val, e_val);
+                            for ms in mood_seeds {
+                                this.selected_wave_seeds.insert(ms.to_string());
+                            }
                             let c = this.core.clone();
                             this.rt.spawn(async move {
                                 c.set_wave_mood_energy_grid(m_val, e_val).await;
@@ -1239,7 +1243,7 @@ impl YmApp {
                             .text_xs()
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme::white())
-                            .child(mood_energy_readout(cur_m, cur_e)),
+                            .child(ym_core::mood_energy_label(cur_m, cur_e)),
                     )
                     .child(
                         div()
