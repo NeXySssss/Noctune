@@ -284,7 +284,6 @@ impl PlayerCore {
             if promoted.as_ref().map(|r| r.track_id.as_str()) == Some(next_id.as_str()) {
                 *self.active_track_req.write() = promoted;
             }
-            *self.neural_ready_pair.write() = None;
             self.kill_neural_worker();
             *self.preloaded_track_id.write() = None;
             *self.preloaded_track_meta.write() = None;

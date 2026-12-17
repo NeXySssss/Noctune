@@ -1,56 +1,20 @@
-use crate::{ActiveNeuralWorker, CoreNotification, PlayerCore};
-use anyhow::Result;
-use parking_lot::Mutex;
-use std::sync::atomic::Ordering;
+use crate::{CoreNotification, PlayerCore};
 use std::sync::Arc;
-use uuid::Uuid;
 use ym_api::Track;
 use ym_audio::{
     analyze_track_media, is_neural_dj_allowed_on_host, is_neural_model_ready, plan_dj_mix_order,
-    r128_gain, read_transition_file, system_memory_mib, trim_process_heap, AudioCommand, DjConfig,
+    r128_gain, system_memory_mib, trim_process_heap, AudioCommand, DjConfig,
     DjSetMode, DjTransitionStyle, NeuralWorkerJob, PlayTrackRequest, TrackDjAnalysis,
 };
 use ym_cache::RepeatMode;
 
 impl PlayerCore {
-    /// Immediately terminate any running `--neural-dj-worker` subprocess and invalidate its
-    /// generation token so at most ONE worker can ever exist and zero orphan processes survive
-    /// track skips, queue edits, DJ toggles, or app exit.
+    /// Invalidate the current request synchronously. Its task kills and reaps
+    /// the child before a replacement may start, without blocking the UI.
     pub fn kill_neural_worker(&self) {
-        let active = {
-            let mut guard = self.neural_worker.lock();
-            self.neural_worker_gen.fetch_add(1, Ordering::AcqRel);
-            guard.take()
-        };
-        *self.neural_inflight.write() = None;
-        if let Some(mut active) = active {
-            // Closing stdin triggers the worker's parent-death watchdog immediately.
-            drop(active.stdin.take());
-            let mut child_guard = active.child.lock();
-            if let Some(child) = child_guard.as_mut() {
-                let _ = child.kill();
-                let _ = child.try_wait();
-            }
-        }
+        self.neural_worker.cancel();
     }
 
-    fn begin_neural_worker(&self, pair: (String, String)) -> u64 {
-        let prev = {
-            let mut guard = self.neural_worker.lock();
-            let next_gen = self.neural_worker_gen.fetch_add(1, Ordering::AcqRel) + 1;
-            *self.neural_inflight.write() = Some(pair);
-            (next_gen, guard.take())
-        };
-        if let Some(mut active) = prev.1 {
-            drop(active.stdin.take());
-            let mut child_guard = active.child.lock();
-            if let Some(child) = child_guard.as_mut() {
-                let _ = child.kill();
-                let _ = child.try_wait();
-            }
-        }
-        prev.0
-    }
     pub(super) fn spawn_dj_analyze(self: &Arc<Self>, req: &PlayTrackRequest) {
         if !self.state.read().dj_enabled {
             return;
@@ -102,73 +66,49 @@ impl PlayerCore {
     /// Separates the transition windows of Deck A and Deck B into 4 stems (`vocals`, `drums`, `bass`, `other`),
     /// locks beat grids, prevents vocal clash, and arms the pre-rendered PCM inside `AudioEngine`.
     pub(super) fn maybe_spawn_neural_dj_render(self: &Arc<Self>, forced_trigger_secs: Option<f64>) {
-        let (enabled, is_playing, style, set_mode, transition_secs, beatmatch, norm_enabled) = {
-            let st = self.state.read();
-            (
-                st.dj_enabled,
-                st.is_playing,
-                st.dj_style,
-                st.dj_set_mode,
-                st.dj_transition_secs,
-                st.dj_beatmatch,
-                st.settings.normalization,
-            )
-        };
-        if !enabled && forced_trigger_secs.is_none() {
-            return;
-        }
-        // Do not spin up background AI rendering while paused/idle (e.g. restored session on launch).
-        if !is_playing && forced_trigger_secs.is_none() {
+        let mut st = self.state.write();
+        if forced_trigger_secs.is_none() && (!st.dj_enabled || !st.is_playing) {
             return;
         }
 
         if !is_neural_dj_allowed_on_host() {
             if let Some(mib) = system_memory_mib() {
                 let gb = (mib as f64 / 1024.0).round() as u64;
-                self.state.write().dj_neural_status =
-                    format!("✓ DSP-режим ({gb} ГБ ОЗУ — экономия памяти)");
+                st.dj_neural_status = format!("✓ DSP-режим ({gb} ГБ ОЗУ — экономия памяти)");
             } else {
-                self.state.write().dj_neural_status = "✓ DSP-режим".into();
+                st.dj_neural_status = "✓ DSP-режим".into();
             }
             return;
         }
 
-        let Some(req_a) = self.active_track_req.read().clone() else {
-            return;
-        };
-        let Some(req_b) = self.next_track_req.read().clone() else {
+        // Hold the deck snapshot through reservation so a preload reset cannot
+        // race between reading the pair and registering a new child.
+        let active = self.active_track_req.read();
+        let next = self.next_track_req.read();
+        let (Some(req_a), Some(req_b)) = (active.as_ref(), next.as_ref()) else {
             return;
         };
         if req_a.track_id == req_b.track_id {
             return;
         }
+        if forced_trigger_secs.is_none() {
+            let inf = self.dj_inflight.read();
+            if inf.contains(&req_a.track_id) || inf.contains(&req_b.track_id) {
+                return;
+            }
+        }
 
         let pair = (req_a.track_id.clone(), req_b.track_id.clone());
-
-        if forced_trigger_secs.is_none() {
-            // Wait if BPM analysis for A or B is currently running (it will re-trigger us in ~120ms!)
-            {
-                let inf = self.dj_inflight.read();
-                if inf.contains(&req_a.track_id) || inf.contains(&req_b.track_id) {
-                    return;
-                }
-            }
-            if self.neural_ready_pair.read().as_ref() == Some(&pair) {
-                return;
-            }
-            if self.neural_inflight.read().as_ref() == Some(&pair) {
-                return;
-            }
-        }
-
-        // Kill any previous worker atomically before starting the single new worker!
-        let my_gen = self.begin_neural_worker(pair.clone());
-        if forced_trigger_secs.is_some() {
-            *self.neural_ready_pair.write() = None;
-        }
-
-        let analysis_a = self.state.read().dj_analyses.get(&req_a.track_id).cloned();
-        let analysis_b = self.state.read().dj_analyses.get(&req_b.track_id).cloned();
+        let Some((id, cancel)) = self
+            .neural_worker
+            .reserve(pair.clone(), forced_trigger_secs.is_some())
+        else {
+            return;
+        };
+        st.dj_neural_status.clear();
+        let norm_enabled = st.settings.normalization;
+        let analysis_a = st.dj_analyses.get(&req_a.track_id).cloned();
+        let analysis_b = st.dj_analyses.get(&req_b.track_id).cloned();
         let gain_a = if norm_enabled {
             match (req_a.r128_lufs, req_a.r128_peak) {
                 (Some(i), Some(tp)) => r128_gain(i, tp),
@@ -186,178 +126,60 @@ impl PlayerCore {
             1.0
         };
 
+        let job = NeuralWorkerJob {
+            from_track_id: req_a.track_id.clone(),
+            media_a: req_a.media.clone(),
+            dur_a_ms: req_a.duration_ms,
+            gain_a,
+            analysis_a,
+            to_track_id: req_b.track_id.clone(),
+            media_b: req_b.media.clone(),
+            dur_b_ms: req_b.duration_ms,
+            gain_b,
+            analysis_b,
+            set_mode: st.dj_set_mode,
+            style: st.dj_style,
+            transition_secs: st.dj_transition_secs,
+            beatmatch: st.dj_beatmatch,
+            forced_trigger_secs,
+        };
+
         let me = self.clone();
         self.rt_handle.spawn(async move {
-            let pair_for_task = pair.clone();
-            let job = NeuralWorkerJob {
-                from_track_id: req_a.track_id.clone(),
-                media_a: req_a.media.clone(),
-                dur_a_ms: req_a.duration_ms,
-                gain_a,
-                analysis_a,
-                to_track_id: req_b.track_id.clone(),
-                media_b: req_b.media.clone(),
-                dur_b_ms: req_b.duration_ms,
-                gain_b,
-                analysis_b,
-                set_mode,
-                style,
-                transition_secs,
-                beatmatch,
-                forced_trigger_secs,
-            };
-
-            let me_worker = me.clone();
-            let res = tokio::task::spawn_blocking(move || -> anyhow::Result<Option<ym_audio::PreRenderedTransition>> {
-                use std::io::BufRead;
-                struct TempFileGuard(std::path::PathBuf);
-                impl Drop for TempFileGuard {
-                    fn drop(&mut self) {
-                        let _ = std::fs::remove_file(&self.0);
+            let result = me
+                .neural_worker
+                .render(id, job, cancel, |msg| {
+                    let mut st = me.state.write();
+                    if me.neural_worker.is_current(id) {
+                        st.dj_neural_status = msg.to_owned();
                     }
-                }
-                if me_worker.neural_worker_gen.load(Ordering::Acquire) != my_gen {
-                    return Ok(None);
-                }
+                })
+                .await;
 
-                let exe = std::env::current_exe()?;
-                let uid = Uuid::new_v4();
-                let tmp = std::env::temp_dir();
-                let job_path = tmp.join(format!("ym-dj-job-{uid}.json"));
-                let out_path = tmp.join(format!("ym-dj-out-{uid}.bin"));
-                let _job_guard = TempFileGuard(job_path.clone());
-                let _out_guard = TempFileGuard(out_path.clone());
-                std::fs::write(&job_path, serde_json::to_vec(&job)?)?;
-
-                let mut cmd = std::process::Command::new(&exe);
-                cmd.arg("--neural-dj-worker")
-                    .arg(&job_path)
-                    .arg(&out_path)
-                    .env("NOCTUNE_WATCH_PARENT_STDIN", "1")
-                    .stdin(std::process::Stdio::piped())
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::piped());
-                #[cfg(windows)]
+            let mut st = me.state.write();
+            let active = me.active_track_req.read();
+            let next = me.next_track_req.read();
+            me.neural_worker.finish(id, || {
+                if active.as_ref().is_none_or(|r| r.track_id != pair.0)
+                    || next.as_ref().is_none_or(|r| r.track_id != pair.1)
                 {
-                    use std::os::windows::process::CommandExt;
-                    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+                    return false;
                 }
-
-                let mut child = cmd.spawn()?;
-                let stdin = child.stdin.take();
-                let stderr = child.stderr.take();
-                let child_slot = Arc::new(Mutex::new(Some(child)));
-
-                // Register worker under lock while verifying generation (zero TOCTOU race!)
-                let superseded = {
-                    let mut guard = me_worker.neural_worker.lock();
-                    if me_worker.neural_worker_gen.load(Ordering::Acquire) != my_gen {
-                        true
-                    } else {
-                        *guard = Some(ActiveNeuralWorker {
-                            generation: my_gen,
-                            stdin,
-                            child: Arc::clone(&child_slot),
-                        });
-                        false
-                    }
-                };
-                if superseded {
-                    if let Some(mut c) = child_slot.lock().take() {
-                        let _ = c.kill();
-                        let _ = c.wait();
-                    }
-                    return Ok(None);
-                }
-
-                if let Some(stderr) = stderr {
-                    let reader = std::io::BufReader::new(stderr);
-                    for line in reader.lines().map_while(Result::ok) {
-                        if me_worker.neural_worker_gen.load(Ordering::Acquire) != my_gen {
-                            break;
-                        }
-                        if let Some(msg) = line.strip_prefix("STATUS:") {
-                            me_worker.state.write().dj_neural_status = msg.to_string();
-                        }
-                    }
-                }
-
-                // Clear active registration if still ours (closes stdin pipe cleanly).
-                {
-                    let mut guard = me_worker.neural_worker.lock();
-                    if guard.as_ref().is_some_and(|w| w.generation == my_gen) {
-                        guard.take();
-                    }
-                }
-
-                // Always reap the subprocess so zero POSIX zombies can accumulate.
-                let status = if let Some(mut c) = child_slot.lock().take() {
-                    c.wait()?
-                } else {
-                    return Ok(None);
-                };
-
-                if me_worker.neural_worker_gen.load(Ordering::Acquire) != my_gen {
-                    return Ok(None);
-                }
-                if !status.success() {
-                    anyhow::bail!("AI worker exited with {status}");
-                }
-                let tr = read_transition_file(&out_path)?;
-                Ok(Some(tr))
-            })
-            .await;
-
-            // Clear inflight marker if it's still ours
-            {
-                let mut inf = me.neural_inflight.write();
-                if inf.as_ref() == Some(&pair_for_task)
-                    && me.neural_worker_gen.load(Ordering::Acquire) == my_gen
-                {
-                    *inf = None;
-                }
-            }
-
-            match res {
-                Ok(Ok(Some(transition))) => {
-                    // Verify active + next haven't changed while HTDemucs was rendering!
-                    let still_current = me.neural_worker_gen.load(Ordering::Acquire) == my_gen
-                        && me
-                            .active_track_req
-                            .read()
-                            .as_ref()
-                            .map(|r| r.track_id == pair_for_task.0)
-                            .unwrap_or(false)
-                        && me
-                            .next_track_req
-                            .read()
-                            .as_ref()
-                            .map(|r| r.track_id == pair_for_task.1)
-                            .unwrap_or(false);
-                    if still_current {
-                        *me.neural_ready_pair.write() = Some(pair_for_task);
+                match result {
+                    Ok(transition) => {
                         me.audio
                             .send(AudioCommand::SetPreRenderedTransition(transition));
+                        true
+                    }
+                    Err(e) => {
+                        tracing::warn!("Neural DJ render failed, using DSP: {e:#}");
+                        st.dj_neural_status = format!("DSP-резерв ({e})");
+                        false
                     }
                 }
-                Ok(Ok(None)) => {
-                    // Cleanly cancelled/superseded by a track switch, queue change, or DJ disable.
-                }
-                Ok(Err(e)) => {
-                    if me.neural_worker_gen.load(Ordering::Acquire) == my_gen {
-                        tracing::warn!(
-                            "Neural 4-stem DJ render skipped (using clean DSP fallback): {e:#}"
-                        );
-                        me.state.write().dj_neural_status = format!("DSP-резерв ({e})");
-                    }
-                }
-                Err(e) => {
-                    tracing::warn!("Neural DJ task join error: {e}");
-                }
-            }
+            });
         });
     }
-
 
     /// Configure the real-time stratum-dsp Club AI DJ automix engine.
     pub async fn set_dj_config(
@@ -378,6 +200,7 @@ impl PlayerCore {
         };
         {
             let mut st = self.state.write();
+            self.kill_neural_worker();
             st.dj_enabled = enabled;
             st.dj_style = style;
             st.dj_set_mode = set_mode;
@@ -391,8 +214,6 @@ impl PlayerCore {
             let _ = st.settings.save();
         }
         self.audio.send(AudioCommand::SetDjConfig(cfg));
-        *self.neural_ready_pair.write() = None;
-        self.kill_neural_worker();
 
         if enabled {
             // Immediately ensure active & next tracks are resolved, analyzed, and neural-rendered!
@@ -454,13 +275,20 @@ impl PlayerCore {
 
         // Ensure Deck B is loaded before firing!
         if self.preloaded_track_id.read().as_deref() != Some(next.id.as_str()) {
+            self.clear_preload_sync();
             *self.preloaded_track_id.write() = Some(next.id.clone());
             *self.preloaded_track_meta.write() = Some(next.clone());
             if let Some(u) = next.cover_url(200) {
                 self.request_cover(u);
             }
             if let Ok((req, _, _)) = self.resolve_track_request(&next, true).await {
-                *self.next_track_req.write() = Some(req.clone());
+                {
+                    let expected = self.preloaded_track_id.read();
+                    if expected.as_deref() != Some(next.id.as_str()) {
+                        return;
+                    }
+                    *self.next_track_req.write() = Some(req.clone());
+                }
                 self.spawn_dj_analyze(&req);
                 self.audio.send(AudioCommand::PreloadNext(req));
                 tokio::time::sleep(std::time::Duration::from_millis(120)).await;
