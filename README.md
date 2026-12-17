@@ -90,7 +90,7 @@
 
 ### Linux (готовый бинарник или сборка из исходников)
 
-Готовый архив **`noctune-linux-x64.tar.gz`** доступен в [Releases](https://github.com/NeXySssss/Noctune/releases/latest).
+Готовый архив **`noctune-linux-x86_64.tar.gz`** доступен в [Releases](https://github.com/NeXySssss/Noctune/releases/latest).
 
 Для сборки из исходников установите Rust (stable) и системные зависимости для PipeWire и Wayland:
 
