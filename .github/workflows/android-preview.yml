@@ -1,0 +1,40 @@
+name: Android preview
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check mobile UI bindings
+        run: python3 scripts/check-mobile-ui.py
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,x86_64-linux-android
+      - name: Test taps, swipes and scroll cancellation
+        run: |
+          rustc --edition 2024 --test crates/ym-mobile/src/gestures.rs -o "$RUNNER_TEMP/gesture-tests"
+          "$RUNNER_TEMP/gesture-tests"
+      - uses: Swatinem/rust-cache@v2
+      - name: Install build utilities
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y zip unzip
+      - name: Install cargo-makepad (pinned rev)
+        run: |
+          cargo install --locked --git https://github.com/makepad/makepad --rev 15cf31c3a0f67f762acf7c382b8322554b6415d3 cargo-makepad
+      - name: Install Makepad Android NDK/SDK toolchain (no Gradle)
+        run: |
+          cargo makepad android --abi=aarch64,x86_64 install-toolchain
+      - name: Build Pure-Rust Makepad APK (arm64 + x86_64) with Android Auto
+        run: |
+          chmod +x scripts/build-android-apk.sh
+          ./scripts/build-android-apk.sh aarch64,x86_64 dist/noctune-android.apk
+          unzip -l dist/noctune-android.apk | grep -E "libmakepad\.so|automotive_app_desc|classes\.dex"
+      - name: Upload APK workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: noctune-android
+          path: dist/noctune-android.apk

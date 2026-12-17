@@ -1,5 +1,6 @@
 pub use makepad_widgets;
 
+mod gestures;
 pub mod app;
 pub mod runtime;
 

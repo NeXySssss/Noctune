@@ -17,7 +17,7 @@ export RUSTC_BOOTSTRAP=1
 cargo makepad android \
   --abi="$ABI" \
   --package-name="ru.nexys.ymrust" \
-  --app-label="ym_rust" \
+  --app-label="Noctune" \
   --no-icon \
   build \
   -p ym-mobile \

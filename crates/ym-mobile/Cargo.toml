@@ -14,7 +14,7 @@ path = "src/main.rs"
 
 [package.metadata.makepad.android]
 identifier = "ru.nexys.ymrust"
-label = "Яндекс Музыка"
+label = "Noctune"
 version_code = 30
 version_name = "0.3.0"
 min_sdk_version = 28

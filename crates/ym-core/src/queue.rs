@@ -86,25 +86,36 @@ impl PlayerCore {
     }
 
     pub fn remove_from_queue(&self, index: usize) {
-        let mut need_clear = false;
-        {
+        self.remove_queue_item(index, None);
+    }
+
+    /// Reject stale positions from a menu opened before a queue change.
+    pub fn remove_at_revision(&self, index: usize, revision: u64) -> bool {
+        self.remove_queue_item(index, Some(revision))
+    }
+
+    fn remove_queue_item(&self, index: usize, revision: Option<u64>) -> bool {
+        let was_next = {
             let mut st = self.state.write();
-            if index < st.queue.len() && index != st.queue_index {
-                let was_next = index == st.queue_index + 1;
-                st.queue.remove(index);
-                if index < st.queue_index {
-                    st.queue_index -= 1;
-                }
-                st.queue_revision = st.queue_revision.wrapping_add(1);
-                if was_next {
-                    need_clear = true;
-                }
+            if revision.is_some_and(|r| r != st.queue_revision)
+                || index >= st.queue.len()
+                || index == st.queue_index
+            {
+                return false;
             }
-        }
-        if need_clear {
+            let was_next = index == st.queue_index + 1;
+            st.queue.remove(index);
+            if index < st.queue_index {
+                st.queue_index -= 1;
+            }
+            st.queue_revision = st.queue_revision.wrapping_add(1);
+            was_next
+        };
+        if was_next {
             self.clear_preload_sync();
         }
         self.broadcast_jam_state_if_host();
+        true
     }
 
     pub fn clear_upcoming_queue(&self) {
