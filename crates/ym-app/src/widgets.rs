@@ -1,11 +1,19 @@
 use gpui::{
-    div, prelude::*, px, relative, Bounds, BoxShadow, Hsla, MouseButton, Pixels, Point, SharedString,
+    div, prelude::*, px, relative, Bounds, BoxShadow, DispatchPhase, Hsla, MouseButton,
+    MouseMoveEvent, MouseUpEvent, Pixels, Point, SharedString,
 };
+use std::cell::RefCell;
 
 use crate::theme;
 
+thread_local! {
+    static ACTIVE_BAR_SLIDER: RefCell<Option<SharedString>> = const { RefCell::new(None) };
+    static ACTIVE_EQ_SWEEP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// Render a clean macOS-style interactive progress/volume bar.
-/// Clicking or dragging computes exact `0.0..=1.0` ratio using the bar's actual rendered bounds.
+/// Captures drag origin per slider ID so panel resizes never corrupt sliders, and scrubbing
+/// keeps tracking smoothly even when the pointer drifts vertically outside the 16px hit bar.
 pub fn bar_slider<F>(
     id: impl Into<SharedString>,
     fraction: f32,
@@ -24,9 +32,9 @@ where
     let bounds_paint = bounds_holder.clone();
     let on_change = std::rc::Rc::new(on_change);
     let on_down = on_change.clone();
-    let bounds_down = bounds_holder.clone();
-    let on_move = on_change;
-    let bounds_move = bounds_holder;
+    let bounds_down = bounds_holder;
+    let id_down = id_str.clone();
+    let id_paint = id_str.clone();
 
     let grp_name = SharedString::from(format!("sl_grp_{id_str}"));
 
@@ -39,19 +47,12 @@ where
         .h(px(height_px.max(16.0)))
         .cursor_pointer()
         .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
+            cx.stop_propagation();
+            ACTIVE_BAR_SLIDER.with(|active| *active.borrow_mut() = Some(id_down.clone()));
             let b = bounds_down.get();
             if b.size.width > px(1.0) {
                 let ratio = ((ev.position.x - b.origin.x) / b.size.width).clamp(0.0, 1.0);
                 on_down(&ratio, window, cx);
-            }
-        })
-        .on_mouse_move(move |ev, window, cx| {
-            if ev.pressed_button == Some(MouseButton::Left) {
-                let b = bounds_move.get();
-                if b.size.width > px(1.0) {
-                    let ratio = ((ev.position.x - b.origin.x) / b.size.width).clamp(0.0, 1.0);
-                    on_move(&ratio, window, cx);
-                }
             }
         });
 
@@ -61,20 +62,55 @@ where
         root = root.flex_1().min_w(px(40.0));
     }
 
-    // Track bounds accurately during paint via zero-cost invisible canvas child
+    // Track bounds & register window-scoped drag continuation strictly for the originating slider.
     let bounds_tracker = gpui::canvas(
         move |bounds, _window, _cx| {
             bounds_paint.set(bounds);
+            bounds
         },
-        |_, _, _, _| {},
+        move |bounds, _, window, _| {
+            let id_move = id_paint.clone();
+            let on_move = on_change.clone();
+            window.on_mouse_event(move |ev: &MouseMoveEvent, phase, window, cx| {
+                if phase != DispatchPhase::Bubble {
+                    return;
+                }
+                let is_active = ACTIVE_BAR_SLIDER.with(|a| a.borrow().as_ref() == Some(&id_move));
+                if !is_active {
+                    return;
+                }
+                if ev.pressed_button == Some(MouseButton::Left) {
+                    if bounds.size.width > px(1.0) {
+                        let ratio =
+                            ((ev.position.x - bounds.origin.x) / bounds.size.width).clamp(0.0, 1.0);
+                        on_move(&ratio, window, cx);
+                    }
+                } else {
+                    ACTIVE_BAR_SLIDER.with(|a| *a.borrow_mut() = None);
+                }
+            });
+            let id_up = id_paint.clone();
+            window.on_mouse_event(move |ev: &MouseUpEvent, phase, _, _| {
+                if phase == DispatchPhase::Bubble && ev.button == MouseButton::Left {
+                    ACTIVE_BAR_SLIDER.with(|a| {
+                        let mut guard = a.borrow_mut();
+                        if guard.as_ref() == Some(&id_up) {
+                            *guard = None;
+                        }
+                    });
+                }
+            });
+        },
     )
     .absolute()
     .size_full();
 
     let hover_fill = if fill_color == theme::white() {
         theme::accent_gold()
-    } else {
+    } else if fill_color == theme::accent_gold() {
         theme::accent_gold_hover()
+    } else {
+        theme::lerp_hsla(fill_color, theme::white(), 0.22)
     };
 
     root.child(bounds_tracker)
@@ -268,7 +304,14 @@ fn spring_toggle(
             window.paint_quad(fill(bounds, color).corner_radii(px(radius)));
             let origin = bounds.origin + point(px(inset + travel * t), px(inset));
             let knob = Bounds::new(origin, size(px(knob_d), px(knob_d)));
-            window.paint_quad(fill(knob, theme::white()).corner_radii(px(knob_d * 0.5)));
+            // Keep knob contrast crisp on bright accent presets (Mono / Gold / Cyber).
+            let knob_col = theme::lerp_hsla(theme::white(), theme::text_on_accent(), t);
+            window.paint_quad(
+                fill(knob, knob_col)
+                    .corner_radii(px(knob_d * 0.5))
+                    .border_widths(px(0.5))
+                    .border_color(gpui::rgba(0x00000030)),
+            );
         },
     )
     .w(px(w))
@@ -313,7 +356,13 @@ where
         move |bounds, _window, _cx| {
             bounds_paint.set(bounds);
         },
-        |_, _, _, _| {},
+        |_, _, window, _| {
+            window.on_mouse_event(|ev: &MouseUpEvent, phase, _, _| {
+                if phase == DispatchPhase::Bubble && ev.button == MouseButton::Left {
+                    ACTIVE_EQ_SWEEP.with(|active| active.set(false));
+                }
+            });
+        },
     )
     .absolute()
     .size_full();
@@ -343,6 +392,8 @@ where
         .justify_center()
         .cursor_pointer()
         .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
+            cx.stop_propagation();
+            ACTIVE_EQ_SWEEP.with(|active| active.set(true));
             let b = bounds_down.get();
             if b.size.height > px(1.0) {
                 let ratio = (1.0 - ((ev.position.y - b.origin.y) / b.size.height)).clamp(0.0, 1.0);
@@ -351,12 +402,17 @@ where
         })
         .on_mouse_move(move |ev, window, cx| {
             if ev.pressed_button == Some(MouseButton::Left) {
+                if !ACTIVE_EQ_SWEEP.with(std::cell::Cell::get) {
+                    return;
+                }
                 let b = bounds_move.get();
                 if b.size.height > px(1.0) {
                     let ratio =
                         (1.0 - ((ev.position.y - b.origin.y) / b.size.height)).clamp(0.0, 1.0);
                     on_move(&ratio, window, cx);
                 }
+            } else {
+                ACTIVE_EQ_SWEEP.with(|active| active.set(false));
             }
         })
         .child(bounds_tracker)
@@ -385,6 +441,7 @@ where
                         .right_0()
                         .top(relative(fill_top))
                         .h(relative(fill_h))
+                        .rounded_full()
                         .bg(fill_col),
                 ),
         )

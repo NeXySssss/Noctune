@@ -6,7 +6,7 @@ use crate::widgets::{
     cover_glow_shadow, eq_bars,
 };
 use gpui::{
-    div, linear_color_stop, linear_gradient, prelude::*, px, rgb, rgba,
+    div, linear_color_stop, linear_gradient, prelude::*, px, rgba,
     Context, FontWeight, MouseButton,
 };
 
@@ -17,7 +17,7 @@ impl YmApp {
 
         // Living breathing ambient backdrop derived from track artwork + dynamic mesh layer
         let top_col = theme::breathe_color(self.cur_fs_ambient, self.anim_clock * 0.55, 0.14);
-        let mid_col = theme::lerp_hsla(top_col, rgb(0x0b0b0e).into(), 0.52);
+        let mid_col = theme::lerp_hsla(top_col, theme::bg_outer(), 0.52);
         let angle = 175.0 + (self.anim_clock * 0.35).sin() * 14.0;
 
         // Secondary drifting editorial mesh accent layer (soft counter-angled depth, zero garish neon)
@@ -26,18 +26,39 @@ impl YmApp {
         let mesh_alpha = 0.15 + 0.045 * (self.anim_clock * 0.42).cos();
         let mesh_col = theme::with_alpha(mesh_base, mesh_alpha);
         let mesh_tail = theme::with_alpha(
-            theme::lerp_hsla(theme::accent_secondary(), rgb(0x08080b).into(), 0.72),
+            theme::lerp_hsla(theme::accent_secondary(), theme::bg_outer(), 0.72),
             0.05 + 0.02 * (self.anim_clock * 0.31).sin(),
         );
         let mesh_angle = 312.0 + (self.anim_clock * 0.21).cos() * 26.0;
 
-        // Responsive animated cover size clamped against both viewport width and height
-        let cover_scale = theme::smoothstep(self.cover_play_scale);
-        let max_cover = ((self.viewport_h - 330.0).min(self.viewport_w * 0.34)).clamp(176.0, 348.0);
-        let cover_px = (max_cover - 42.0) + 42.0 * cover_scale;
         let viz_on = self.ui.settings.modules.visualizer;
         let viz_style = self.ui.settings.modules.visualizer_style.clone();
         let viz_radial_behind_cover = viz_on && viz_style == "radial";
+
+        // Responsive animated cover size clamped in effective pixels against viewport height and width
+        let cover_scale = theme::smoothstep(self.cover_play_scale);
+        let viz_dock_h = if viz_on && !viz_radial_behind_cover {
+            100.0
+        } else {
+            0.0
+        };
+        let chrome_h = self.top_inset()
+            + self.s(68.0)
+            + viz_dock_h
+            + self.s(80.0)
+            + self.s(190.0);
+        let avail_stage_h = (self.viewport_h - chrome_h).max(120.0);
+        let avail_w = (self.viewport_w * 0.34).max(120.0);
+        let max_cover_raw = if viz_radial_behind_cover {
+            (avail_stage_h / 1.48).min(avail_w / 1.48)
+        } else {
+            (avail_stage_h - 18.0).min(avail_w)
+        };
+        let max_cover_eff = max_cover_raw.clamp(112.0, self.s(348.0).min(380.0));
+        let shrink_delta = (max_cover_eff * 0.12).min(42.0);
+        let cover_eff = (max_cover_eff - shrink_delta) + shrink_delta * cover_scale;
+        // `cover_img` applies `self.s(...)`, so divide out `ui_scale` to avoid double-scaling
+        let cover_unscaled = cover_eff / self.ui_scale;
 
         let mode_pill = |id: &'static str, label: &'static str, karaoke: bool, cx: &mut Context<Self>| {
             let active = self.karaoke_focus == karaoke;
@@ -79,14 +100,17 @@ impl YmApp {
 
         let topbar = div()
             .flex()
+            .flex_wrap()
             .items_center()
             .justify_between()
+            .gap_2()
             .px_7()
             .pt_5()
             .pb_3()
             .flex_shrink_0()
             .child(
                 div()
+                    .flex_shrink_0()
                     .flex()
                     .items_center()
                     .gap_2p5()
@@ -101,6 +125,7 @@ impl YmApp {
                     ))
                     .child(
                         div()
+                            .whitespace_nowrap()
                             .text_xs()
                             .font_weight(FontWeight::BOLD)
                             .text_color(theme::text_secondary())
@@ -126,9 +151,12 @@ impl YmApp {
             )
             .child(
                 div()
+                    .min_w_0()
                     .flex()
+                    .flex_wrap()
                     .items_center()
-                    .gap_2p5()
+                    .justify_end()
+                    .gap_2()
                     .when(viz_on, |d| {
                         let viz_pill = |id: &'static str, key: &'static str, label: &'static str| {
                             let active = viz_style == key;
@@ -427,9 +455,9 @@ impl YmApp {
                 let fs_art_id = tr.artists.first().map(|a| a.id.clone()).filter(|s| !s.is_empty());
 
                 let frame_h = if viz_radial_behind_cover {
-                    max_cover * 1.48
+                    max_cover_eff * 1.48
                 } else {
-                    max_cover + 18.0
+                    max_cover_eff + 18.0
                 };
                 div()
                     .flex_1()
@@ -452,6 +480,7 @@ impl YmApp {
                         div()
                             .relative()
                             .size(px(frame_h))
+                            .flex_shrink_0()
                             .flex()
                             .items_center()
                             .justify_center()
@@ -475,70 +504,79 @@ impl YmApp {
                             })
                             .child(
                                 div()
-                                    .rounded(px(16.))
+                                    .rounded(self.spx(16.))
                                     .shadow(cover_glow_shadow(self.cur_fs_ambient, cover_scale))
-                                    .child(self.cover_img(tr.cover_url(400), cover_px, 16.0)),
+                                    .child(self.cover_img(tr.cover_url(400), cover_unscaled, 16.0)),
                             ),
                     )
                     .child(
                         div()
-                            .id("fs_split_title")
-                            .pt_1()
+                            .w_full()
                             .max_w(px(460.))
-                            .truncate()
-                            .whitespace_nowrap()
-                            .text_2xl()
-                            .font_weight(FontWeight::EXTRA_BOLD)
-                            .text_color(theme::white())
-                            .when_some(fs_alb_id, |d, aid| {
-                                d.cursor_pointer()
-                                    .hover(|s| s.underline())
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.fullscreen = false;
-                                        this.navigate(Page::Album(aid.clone()), cx);
-                                    }))
-                            })
-                            .child(tr.display_title()),
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .id("fs_split_title")
+                                    .pt_1()
+                                    .max_w_full()
+                                    .truncate()
+                                    .whitespace_nowrap()
+                                    .text_2xl()
+                                    .font_weight(FontWeight::EXTRA_BOLD)
+                                    .text_color(theme::white())
+                                    .when_some(fs_alb_id, |d, aid| {
+                                        d.cursor_pointer()
+                                            .hover(|s| s.underline())
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.fullscreen = false;
+                                                this.navigate(Page::Album(aid.clone()), cx);
+                                            }))
+                                    })
+                                    .child(tr.display_title()),
+                            )
+                            .child(
+                                div()
+                                    .id("fs_split_artist")
+                                    .max_w_full()
+                                    .truncate()
+                                    .whitespace_nowrap()
+                                    .text_base()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme::text_secondary())
+                                    .when_some(fs_art_id, |d, aid| {
+                                        d.cursor_pointer()
+                                            .hover(|s| s.text_color(theme::white()).underline())
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.fullscreen = false;
+                                                this.navigate(Page::Artist(aid.clone()), cx);
+                                            }))
+                                    })
+                                    .child(tr.artist_names()),
+                            )
+                            .when(!album_str.is_empty(), |d| {
+                                d.child(
+                                    div()
+                                        .id("fs_split_album")
+                                        .max_w_full()
+                                        .truncate()
+                                        .whitespace_nowrap()
+                                        .text_xs()
+                                        .text_color(theme::text_muted())
+                                        .when_some(fs_alb_id2, |d, aid| {
+                                            d.cursor_pointer()
+                                                .hover(|s| s.text_color(theme::white()).underline())
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.fullscreen = false;
+                                                    this.navigate(Page::Album(aid.clone()), cx);
+                                                }))
+                                        })
+                                        .child(album_str),
+                                )
+                            }),
                     )
-                    .child(
-                        div()
-                            .id("fs_split_artist")
-                            .max_w(px(460.))
-                            .truncate()
-                            .whitespace_nowrap()
-                            .text_base()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme::text_secondary())
-                            .when_some(fs_art_id, |d, aid| {
-                                d.cursor_pointer()
-                                    .hover(|s| s.text_color(theme::white()).underline())
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.fullscreen = false;
-                                        this.navigate(Page::Artist(aid.clone()), cx);
-                                    }))
-                            })
-                            .child(tr.artist_names()),
-                    )
-                    .when(!album_str.is_empty(), |d| {
-                        d.child(
-                            div()
-                                .id("fs_split_album")
-                                .max_w(px(460.))
-                                .truncate()
-                                .whitespace_nowrap()
-                                .text_xs()
-                                .text_color(theme::text_muted())
-                                .when_some(fs_alb_id2, |d, aid| {
-                                    d.cursor_pointer()
-                                        .hover(|s| s.text_color(theme::white()).underline())
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.fullscreen = false;
-                                            this.navigate(Page::Album(aid.clone()), cx);
-                                        }))
-                                })
-                                .child(album_str),
-                        )
-                    })
                     .child(
                         div()
                             .pt_3()
@@ -654,7 +692,7 @@ impl YmApp {
                     .items_center()
                     .justify_center()
                     .gap_4()
-                    .child(self.cover_img(None, 240.0, 16.0))
+                    .child(self.cover_img(None, cover_unscaled.min(240.0), 16.0))
                     .child(
                         div()
                             .text_lg()
@@ -710,6 +748,7 @@ impl YmApp {
                         div()
                             .absolute()
                             .inset_0()
+                            .rounded(px(inset_pad * 0.8))
                             .bg(linear_gradient(
                                 mesh_angle,
                                 linear_color_stop(mesh_col, 0.0),

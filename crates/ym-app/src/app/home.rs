@@ -16,7 +16,6 @@ impl YmApp {
 
     pub(super) fn render_home(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let default_wave_playing = self.is_default_wave_active() && self.ui.is_playing;
-        let wave_playing = self.ui.wave_active && self.ui.is_playing;
 
         // 1. YT Music-style mood chips row + unmistakable 1-click "▶ Моя волна" button!
         let moods: &[(&str, &[&str])] = &[
@@ -41,7 +40,7 @@ impl YmApp {
                     .items_center()
                     .gap_2()
                     .px_4()
-                    .h(px(36.))
+                    .h(self.spx(36.))
                     .rounded_full()
                     .bg(theme::accent_gold())
                     .hover(|s| s.bg(theme::accent_gold_hover()))
@@ -52,9 +51,9 @@ impl YmApp {
                         div()
                             .flex()
                             .items_center()
-                            .child(eq_bars(true, theme::text_on_accent(), 14.0))
+                            .child(eq_bars(true, theme::text_on_accent(), self.s(14.0)))
                     } else {
-                        div().child(icon(Icon::Play, 15.0, theme::text_on_accent()))
+                        div().child(icon(Icon::Play, self.s(15.0), theme::text_on_accent()))
                     })
                     .child(
                         div()
@@ -76,7 +75,7 @@ impl YmApp {
                 div()
                     .id(SharedString::from(format!("mood_chip_{i}")))
                     .px_3p5()
-                    .h(px(34.))
+                    .h(self.spx(34.))
                     .rounded(px(8.))
                     .bg(theme::bg_chip())
                     .hover(|s| s.bg(theme::bg_chip_hover()))
@@ -97,7 +96,7 @@ impl YmApp {
             div()
                 .id("mood_tune_btn")
                 .px_3()
-                .h(px(34.))
+                .h(self.spx(34.))
                 .rounded(px(8.))
                 .bg(theme::bg_chip())
                 .hover(|s| s.bg(theme::bg_chip_hover()))
@@ -108,12 +107,12 @@ impl YmApp {
                 .text_xs()
                 .text_color(theme::text_secondary())
                 .on_click(cx.listener(|this, _, _, cx| this.navigate(Page::Wave, cx)))
-                .child(icon(Icon::Sliders, 13.0, theme::text_secondary()))
+                .child(icon(Icon::Sliders, self.s(13.0), theme::text_secondary()))
                 .child("Настроить"),
         );
 
         // 2. Responsive Spotify Quick-Access Grid (3 cols when wide, 2 cols when narrow!)
-        let cols_per_row = if self.center_w() < 560.0 { 2 } else { 3 };
+        let cols_per_row = if self.center_w() < self.s(560.0) { 2 } else { 3 };
         let mut quick_tiles: Vec<gpui::AnyElement> = Vec::with_capacity(6);
 
         // Tile 0: Моя волна
@@ -138,6 +137,7 @@ impl YmApp {
                     div()
                         .size(self.spx(58.))
                         .flex_shrink_0()
+                        .rounded_l(px(6.))
                         .bg(linear_gradient(
                             135.0,
                             linear_color_stop(rgb(0xffcc00), 0.0),
@@ -169,13 +169,13 @@ impl YmApp {
                         .items_center()
                         .justify_center()
                         .child(icon(
-                            if wave_playing {
+                            if default_wave_playing {
                                 Icon::Pause
                             } else {
                                 Icon::Play
                             },
                             self.s(14.0),
-                            theme::text_dark(),
+                            theme::text_on_accent(),
                         )),
                 )
                 .into_any_element(),
@@ -201,7 +201,7 @@ impl YmApp {
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.navigate(Page::Collection(CollectionTab::Likes), cx);
                 }))
-                .child(self.liked_gradient_cover(58.0, 0.0))
+                .child(self.liked_gradient_cover_left_rounded(58.0, 6.0))
                 .child(
                     div()
                         .flex_1()
@@ -228,7 +228,7 @@ impl YmApp {
                             cx.stop_propagation();
                             this.play_source(TrackSource::LikedAll, 0, false, cx);
                         }))
-                        .child(icon(Icon::Play, self.s(14.0), theme::text_dark())),
+                        .child(icon(Icon::Play, self.s(14.0), theme::text_on_accent())),
                 )
                 .into_any_element(),
         );
@@ -239,6 +239,7 @@ impl YmApp {
             let kind = pl.kind;
             let grp = SharedString::from(format!("qt_pl_{idx}"));
             let rmb_key = playlist_key(owner, kind);
+            let display_title = self.item_display_name(&rmb_key, &pl.title);
             let rmb_orig = pl.title.clone();
             let rmb_cover = pl.cover_url(300);
             let wave_seed = format!("playlist:{owner}_{kind}");
@@ -285,7 +286,7 @@ impl YmApp {
                             cx,
                         );
                     }))
-                    .child(self.cover_img(pl.cover_url(100), 58.0, 0.0))
+                    .child(self.cover_img_left_rounded(pl.cover_url(100), 58.0, 6.0))
                     .child(
                         div()
                             .flex_1()
@@ -294,7 +295,7 @@ impl YmApp {
                             .text_sm()
                             .font_weight(FontWeight::BOLD)
                             .text_color(theme::white())
-                            .child(pl.title.clone()),
+                            .child(display_title),
                     )
                     .into_any_element(),
             );
@@ -348,20 +349,20 @@ impl YmApp {
                         .items_center()
                         .gap_1p5()
                         .px_3()
-                        .h(px(32.))
+                        .h(self.spx(32.))
                         .rounded_full()
                         .bg(if active_now {
-                            rgba(0xffcc0028)
+                            theme::with_alpha(theme::accent_gold(), 0.16)
                         } else {
-                            rgba(0xffcc0014)
+                            theme::with_alpha(theme::accent_gold(), 0.08)
                         })
                         .border_1()
                         .border_color(if active_now {
                             theme::accent_gold()
                         } else {
-                            rgba(0xffcc0038).into()
+                            theme::with_alpha(theme::accent_gold(), 0.22)
                         })
-                        .hover(|s| s.bg(rgba(0xffcc002a)))
+                        .hover(|s| s.bg(theme::with_alpha(theme::accent_gold(), 0.17)))
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.start_wave_full(
@@ -390,9 +391,13 @@ impl YmApp {
         // 3. Pre-parsed Landing blocks from Yandex Music API (ZERO JSON parsing per frame!)
         // Mount the New Year spruce strictly beside the compact top shelf ("Собираем для вас", 3 items)
         // so "Новые релизы" and all shelves below always keep 100% of the window width.
-        if self.tree_visible && self.center_w() >= 900.0 {
+        if self.tree_visible && self.center_w() >= self.s(900.0) {
             let mut left_col = div().flex_1().min_w_0().flex().flex_col().gap_6();
-            if self.landing_loaded {
+            if let Some(ref err) = self.landing_error
+                && self.landing_blocks.is_empty()
+            {
+                left_col = left_col.child(self.render_landing_error(err, cx));
+            } else if self.landing_loaded {
                 if let Some(first) = self.landing_blocks.first() {
                     left_col = left_col.child(self.render_home_block(0, first, cx));
                 }
@@ -426,7 +431,11 @@ impl YmApp {
                         .child(self.render_holiday_tree_card(cx)),
                 );
             }
-            if self.landing_loaded {
+            if let Some(ref err) = self.landing_error
+                && self.landing_blocks.is_empty()
+            {
+                body = body.child(self.render_landing_error(err, cx));
+            } else if self.landing_loaded {
                 for (bi, block) in self.landing_blocks.iter().enumerate() {
                     body = body.child(self.render_home_block(bi, block, cx));
                 }
@@ -441,6 +450,63 @@ impl YmApp {
         }
 
         body
+    }
+
+    fn render_landing_error(&self, err: &str, cx: &mut Context<Self>) -> gpui::Div {
+        div()
+            .p_4()
+            .rounded(px(12.))
+            .bg(theme::bg_card())
+            .border_1()
+            .border_color(theme::with_alpha(theme::danger_red(), 0.35))
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(theme::white())
+                            .child("Не удалось загрузить рекомендации"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme::text_secondary())
+                            .child(err.to_string()),
+                    ),
+            )
+            .child(
+                div()
+                    .id("home_landing_retry")
+                    .px_4()
+                    .h(self.spx(34.))
+                    .rounded_full()
+                    .bg(theme::accent_gold())
+                    .hover(|s| s.bg(theme::accent_gold_hover()))
+                    .active(|s| s.opacity(0.78))
+                    .cursor_pointer()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .text_xs()
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(theme::text_on_accent())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.landing_loaded = false;
+                        this.reload_current_page(cx);
+                    }))
+                    .child("Повторить"),
+            )
     }
 
     fn render_holiday_tree_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -551,7 +617,7 @@ impl YmApp {
                         .bg(linear_gradient(
                             140.0,
                             linear_color_stop(rgb(slot.rim_hex), 0.0),
-                            linear_color_stop(rgb(0x1b1e26), 1.0),
+                            linear_color_stop(theme::bg_card(), 1.0),
                         ))
                         .flex()
                         .items_center()
@@ -579,7 +645,7 @@ impl YmApp {
                         .rounded_full()
                         .border_1()
                         .border_color(rim_color)
-                        .bg(rgb(0x14171c))
+                        .bg(theme::bg_recessed())
                         .cursor_pointer()
                         .flex()
                         .items_center()
@@ -663,7 +729,7 @@ impl YmApp {
             }
         } else {
             for slot in ORNAMENTS.iter().take(decorative_count) {
-                let d = slot.diameter * 0.82;
+                let d = slot.diameter;
                 let left = (slot.x - d * 0.5) * scale;
                 let top = (slot.y - d * 0.5) * scale;
                 scene = scene.child(
@@ -678,7 +744,7 @@ impl YmApp {
                         .bg(linear_gradient(
                             135.0,
                             linear_color_stop(rgb(slot.rim_hex), 0.0),
-                            linear_color_stop(rgb(0x1a1e28), 1.0),
+                            linear_color_stop(theme::bg_card(), 1.0),
                         ))
                         .flex()
                         .items_center()
@@ -774,9 +840,9 @@ impl YmApp {
                     .bg(rgba(0xffffff08))
                     .border_1()
                     .border_color(if caption_accent {
-                        rgba(0xffcc0035)
+                        theme::with_alpha(theme::accent_gold(), 0.21)
                     } else {
-                        rgba(0xffffff0c)
+                        rgba(0xffffff0c).into()
                     })
                     .flex()
                     .flex_col()
@@ -823,6 +889,12 @@ impl YmApp {
                     let kind = pl.kind;
                     let grp = SharedString::from(format!("card_pl_{bi}_{ei}"));
                     let rmb_key = playlist_key(owner, kind);
+                    let display_title = self.item_display_name(&rmb_key, &pl.title);
+                    let track_count_label = format!(
+                        "{} {}",
+                        pl.track_count,
+                        theme::plural_ru(pl.track_count as i64, "трек", "трека", "треков")
+                    );
                     let rmb_orig = pl.title.clone();
                     let rmb_cover = pl.cover_url(300);
                     let wave_seed = format!("playlist:{owner}_{kind}");
@@ -832,6 +904,7 @@ impl YmApp {
                             .group(grp.clone())
                             .w(self.spx(178.))
                             .flex_shrink_0()
+                            .overflow_hidden()
                             .p_2p5()
                             .rounded(px(8.))
                             .bg(theme::bg_card())
@@ -890,27 +963,33 @@ impl YmApp {
                                             .child(icon(
                                                 Icon::Play,
                                                 self.s(18.0),
-                                                theme::text_dark(),
+                                                theme::text_on_accent(),
                                             )),
                                     ),
                             )
                             .child(
                                 div()
+                                    .w_full()
+                                    .min_w_0()
                                     .flex()
                                     .flex_col()
                                     .gap_0p5()
                                     .child(
                                         div()
+                                            .w_full()
+                                            .truncate()
                                             .text_sm()
                                             .font_weight(FontWeight::BOLD)
                                             .text_color(theme::white())
-                                            .child(truncate(&pl.title, 20)),
+                                            .child(display_title),
                                     )
                                     .child(
                                         div()
+                                            .w_full()
+                                            .truncate()
                                             .text_xs()
                                             .text_color(theme::text_secondary())
-                                            .child(format!("{} треков", pl.track_count)),
+                                            .child(track_count_label),
                                     ),
                             ),
                     );
@@ -940,6 +1019,7 @@ impl YmApp {
                     let aid = alb.id.clone();
                     let grp = SharedString::from(format!("card_nr_{bi}_{ei}"));
                     let rmb_key = album_key(&alb.id);
+                    let display_title = self.item_display_name(&rmb_key, &alb.title);
                     let rmb_orig = alb.title.clone();
                     let rmb_cover = alb.cover_url(300);
                     let wave_seed = format!("album:{}", alb.id);
@@ -949,6 +1029,7 @@ impl YmApp {
                             .group(grp.clone())
                             .w(self.spx(178.))
                             .flex_shrink_0()
+                            .overflow_hidden()
                             .p_2p5()
                             .rounded(px(8.))
                             .bg(theme::bg_card())
@@ -1001,27 +1082,33 @@ impl YmApp {
                                             .child(icon(
                                                 Icon::Play,
                                                 self.s(18.0),
-                                                theme::text_dark(),
+                                                theme::text_on_accent(),
                                             )),
                                     ),
                             )
                             .child(
                                 div()
+                                    .w_full()
+                                    .min_w_0()
                                     .flex()
                                     .flex_col()
                                     .gap_0p5()
                                     .child(
                                         div()
+                                            .w_full()
+                                            .truncate()
                                             .text_sm()
                                             .font_weight(FontWeight::BOLD)
                                             .text_color(theme::white())
-                                            .child(truncate(&alb.title, 20)),
+                                            .child(display_title),
                                     )
                                     .child(
                                         div()
+                                            .w_full()
+                                            .truncate()
                                             .text_xs()
                                             .text_color(theme::text_secondary())
-                                            .child(truncate(&alb.artist_names(), 22)),
+                                            .child(alb.artist_names()),
                                     ),
                             ),
                     );
@@ -1041,18 +1128,36 @@ impl YmApp {
                     .into_any_element()
             }
             HomeBlock::Chart { title, tracks } => {
-                let mut left_col = div().flex_1().flex().flex_col().gap_1();
-                let mut right_col = div().flex_1().flex().flex_col().gap_1();
+                let single_col = self.center_w() < self.s(700.0);
                 let src = TrackSource::HomeChart(bi);
-                for (i, tr) in tracks.iter().enumerate() {
-                    let row_el = self.render_compact_home_track(tr, i, src, cx);
-                    if i < 6 {
-                        left_col = left_col.child(row_el);
-                    } else {
-                        right_col = right_col.child(row_el);
+                let grid = if single_col {
+                    let mut col = div().w_full().min_w_0().flex().flex_col().gap_1();
+                    for (i, tr) in tracks.iter().enumerate() {
+                        col = col.child(self.render_compact_home_track(bi, tr, i, src, cx));
                     }
-                }
+                    col
+                } else {
+                    let mut left_col = div().flex_1().min_w_0().flex().flex_col().gap_1();
+                    let mut right_col = div().flex_1().min_w_0().flex().flex_col().gap_1();
+                    for (i, tr) in tracks.iter().enumerate() {
+                        let row_el = self.render_compact_home_track(bi, tr, i, src, cx);
+                        if i < 6 {
+                            left_col = left_col.child(row_el);
+                        } else {
+                            right_col = right_col.child(row_el);
+                        }
+                    }
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .flex()
+                        .gap_4()
+                        .child(left_col)
+                        .child(right_col)
+                };
                 div()
+                    .w_full()
+                    .min_w_0()
                     .flex()
                     .flex_col()
                     .gap_3()
@@ -1063,7 +1168,7 @@ impl YmApp {
                             .text_color(theme::white())
                             .child(title.clone()),
                     )
-                    .child(div().flex().gap_4().child(left_col).child(right_col))
+                    .child(grid)
                     .into_any_element()
             }
         }
@@ -1071,6 +1176,7 @@ impl YmApp {
 
     pub(super) fn render_compact_home_track(
         &self,
+        bi: usize,
         track: &Track,
         idx: usize,
         source: TrackSource,
@@ -1084,12 +1190,9 @@ impl YmApp {
             .unwrap_or(false);
         let liked = self.ui.liked_ids.contains(&track.id);
 
-        let chart_alb_id = track
-            .albums
-            .first()
-            .map(|a| a.id.clone())
-            .filter(|s| !s.is_empty());
         let mut chart_artists = div()
+            .w_full()
+            .min_w_0()
             .flex()
             .items_center()
             .overflow_hidden()
@@ -1100,12 +1203,13 @@ impl YmApp {
         } else {
             for (ai, art) in track.artists.iter().enumerate() {
                 if ai > 0 {
-                    chart_artists = chart_artists.child(div().mr_1().child(","));
+                    chart_artists = chart_artists.child(div().flex_shrink_0().mr_1().child(","));
                 }
                 let aid = art.id.clone();
                 chart_artists = chart_artists.child(
                     div()
-                        .id(SharedString::from(format!("hc_art_{idx}_{ai}")))
+                        .id(SharedString::from(format!("hc_art_{bi}_{idx}_{ai}")))
+                        .min_w_0()
                         .truncate()
                         .when(!aid.is_empty(), |d| {
                             d.cursor_pointer()
@@ -1124,7 +1228,9 @@ impl YmApp {
         let red = theme::danger_red();
 
         div()
-            .id(SharedString::from(format!("hchart_{idx}")))
+            .id(SharedString::from(format!("hchart_{bi}_{idx}")))
+            .w_full()
+            .min_w_0()
             .flex()
             .items_center()
             .gap_3()
@@ -1158,6 +1264,7 @@ impl YmApp {
             .child(
                 div()
                     .w(self.spx(20.))
+                    .flex_shrink_0()
                     .flex()
                     .items_center()
                     .justify_center()
@@ -1202,7 +1309,7 @@ impl YmApp {
                             .gap_1p5()
                             .child(
                                 div()
-                                    .id(SharedString::from(format!("hc_tit_{idx}")))
+                                    .id(SharedString::from(format!("hc_tit_{bi}_{idx}")))
                                     .min_w_0()
                                     .truncate()
                                     .text_sm()
@@ -1214,14 +1321,6 @@ impl YmApp {
                                     } else {
                                         theme::white()
                                     })
-                                    .when_some(chart_alb_id, |d, aid| {
-                                        d.cursor_pointer()
-                                            .hover(|s| s.underline())
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                cx.stop_propagation();
-                                                this.navigate(Page::Album(aid.clone()), cx);
-                                            }))
-                                    })
                                     .child(track.display_title()),
                             )
                             .when(is_blocked_ym, |d| d.child(self.blocked_track_badge())),
@@ -1230,7 +1329,8 @@ impl YmApp {
             )
             .child(
                 div()
-                    .id(SharedString::from(format!("hchart_like_{idx}")))
+                    .id(SharedString::from(format!("hchart_like_{bi}_{idx}")))
+                    .flex_shrink_0()
                     .p_1p5()
                     .rounded_full()
                     .hover(|s| s.bg(theme::bg_row_hover()))
@@ -1254,6 +1354,8 @@ impl YmApp {
             )
             .child(
                 div()
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
                     .text_xs()
                     .text_color(theme::text_muted())
                     .child(format_mmss(track.duration_secs())),

@@ -4,13 +4,77 @@ use crate::icons::{icon, Icon};
 use crate::theme::{self};
 use crate::widgets::soft_card_shadow;
 use gpui::{
-    div, prelude::*, px, rgb, rgba,
+    div, prelude::*, px,
     Context, FontWeight, MouseButton, SharedString,
 };
 use ym_api::Track;
 
 impl YmApp {
     // ─────────────────────────── Detail Views (Artist / Album / Playlist) ───────────────────────────
+
+    fn render_detail_error(
+        &self,
+        id: &'static str,
+        title: &'static str,
+        err: &str,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        div().px_6().py_4().child(
+            div()
+                .p_4()
+                .rounded(px(12.))
+                .bg(theme::bg_card())
+                .border_1()
+                .border_color(theme::with_alpha(theme::danger_red(), 0.35))
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(theme::white())
+                                .child(title),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme::text_secondary())
+                                .child(err.to_string()),
+                        ),
+                )
+                .child(
+                    div()
+                        .id(id)
+                        .px_4()
+                        .h(self.spx(34.))
+                        .rounded_full()
+                        .bg(theme::accent_gold())
+                        .hover(|s| s.bg(theme::accent_gold_hover()))
+                        .active(|s| s.opacity(0.78))
+                        .cursor_pointer()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .text_xs()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(theme::text_on_accent())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.reload_current_page(cx);
+                        }))
+                        .child("Повторить"),
+                ),
+        )
+    }
 
     pub(super) fn render_artist_detail(&self, cx: &mut Context<Self>) -> impl IntoElement {
         if self.detail_loading {
@@ -19,6 +83,9 @@ impl YmApp {
                 .text_sm()
                 .text_color(theme::text_secondary())
                 .child("Загружаю артиста...");
+        }
+        if let Some(ref err) = self.detail_error {
+            return self.render_detail_error("art_retry", "Не удалось загрузить артиста", err, cx);
         }
         let Some(ref info) = self.artist_detail else {
             return div().px_6().text_sm().text_color(theme::text_muted()).child("Артист не найден");
@@ -36,18 +103,21 @@ impl YmApp {
             .pb_6()
             .child(
                 div()
+                    .flex_shrink_0()
                     .shadow(soft_card_shadow())
                     .child(self.cover_img(info.artist.cover_url(300), 176.0, 88.0)),
             )
             .child(
                 div()
+                    .flex_1()
+                    .min_w_0()
                     .flex()
                     .flex_col()
                     .gap_2()
                     .child(div().text_xs().text_color(theme::white()).child("Исполнитель"))
                     .child(
                         div()
-                            .text_size(px(46.))
+                            .text_size(self.spx(46.))
                             .font_weight(FontWeight::EXTRA_BOLD)
                             .text_color(theme::white())
                             .child(info.artist.name.clone()),
@@ -56,6 +126,7 @@ impl YmApp {
 
         let actions = div()
             .flex()
+            .flex_wrap()
             .items_center()
             .gap_4()
             .px_6()
@@ -63,7 +134,7 @@ impl YmApp {
             .child(
                 div()
                     .id("art_play")
-                    .size(px(52.))
+                    .size(self.spx(52.))
                     .rounded_full()
                     .bg(theme::accent_gold())
                     .hover(|s| s.bg(theme::accent_gold_hover()))
@@ -74,13 +145,13 @@ impl YmApp {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.play_source(TrackSource::ArtistPopular, 0, false, cx);
                     }))
-                    .child(icon(Icon::Play, 22.0, theme::text_on_accent())),
+                    .child(icon(Icon::Play, self.s(22.0), theme::text_on_accent())),
             )
             .child(
                 div()
                     .id("art_wave")
                     .px_4()
-                    .h(px(36.))
+                    .h(self.spx(36.))
                     .rounded_full()
                     .bg(theme::bg_chip())
                     .hover(|s| s.bg(theme::bg_chip_hover()))
@@ -103,11 +174,15 @@ impl YmApp {
                             cx,
                         );
                     }))
-                    .child(icon(Icon::Wave, 15.0, theme::white()))
+                    .child(icon(Icon::Wave, self.s(15.0), theme::white()))
                     .child("Волна по артисту"),
             );
 
-        let mut pop_list = div().flex().flex_col().px_4();
+        let mut pop_list = div()
+            .flex()
+            .flex_col()
+            .px_4()
+            .child(self.render_table_header());
         for (i, tr) in info.popular_tracks.iter().take(15).enumerate() {
             pop_list = pop_list.child(self.render_track_row(tr, i, TrackSource::ArtistPopular, None, cx));
         }
@@ -116,6 +191,7 @@ impl YmApp {
         for (i, alb) in info.albums.iter().take(12).enumerate() {
             let aid = alb.id.clone();
             let rmb_key = album_key(&alb.id);
+            let display_title = self.item_display_name(&rmb_key, &alb.title);
             let rmb_orig = alb.title.clone();
             let rmb_cov = alb.cover_url(300);
             let wave_seed = format!("album:{}", alb.id);
@@ -161,7 +237,7 @@ impl YmApp {
                             .truncate()
                             .text_sm()
                             .font_weight(FontWeight::BOLD)
-                            .child(alb.title.clone()),
+                            .child(display_title),
                     )
                     .child(
                         div()
@@ -174,35 +250,59 @@ impl YmApp {
             );
         }
 
-        div()
+        let has_tracks = !info.popular_tracks.is_empty();
+        let has_albums = !info.albums.is_empty();
+
+        let mut page = div()
             .flex()
             .flex_col()
             .gap_4()
             .pb_8()
             .child(header)
-            .child(actions)
-            .child(
+            .child(actions);
+
+        if has_tracks {
+            page = page
+                .child(
+                    div()
+                        .px_6()
+                        .text_lg()
+                        .font_weight(FontWeight::BOLD)
+                        .child("Популярные треки"),
+                )
+                .child(pop_list);
+        }
+        if has_albums {
+            page = page
+                .child(
+                    div()
+                        .px_6()
+                        .pt_4()
+                        .text_lg()
+                        .font_weight(FontWeight::BOLD)
+                        .child("Альбомы"),
+                )
+                .child(albs);
+        }
+        if !has_tracks && !has_albums {
+            page = page.child(
                 div()
                     .px_6()
-                    .text_lg()
-                    .font_weight(FontWeight::BOLD)
-                    .child("Популярные треки"),
-            )
-            .child(pop_list)
-            .child(
-                div()
-                    .px_6()
-                    .pt_4()
-                    .text_lg()
-                    .font_weight(FontWeight::BOLD)
-                    .child("Альбомы"),
-            )
-            .child(albs)
+                    .py_4()
+                    .text_sm()
+                    .text_color(theme::text_muted())
+                    .child("У этого исполнителя пока нет доступных треков и альбомов."),
+            );
+        }
+        page
     }
 
     pub(super) fn render_album_detail(&self, cx: &mut Context<Self>) -> impl IntoElement {
         if self.detail_loading {
             return div().px_6().text_sm().text_color(theme::text_secondary()).child("Загружаю альбом...");
+        }
+        if let Some(ref err) = self.detail_error {
+            return self.render_detail_error("alb_retry", "Не удалось загрузить альбом", err, cx);
         }
         let Some(ref alb) = self.album_detail else {
             return div().px_6().text_sm().text_color(theme::text_muted()).child("Альбом не найден");
@@ -218,12 +318,52 @@ impl YmApp {
         let alb_key_ren = alb_key.clone();
         let alb_orig_ren = alb.title.clone();
         let alb_cur_ren = alb_display.clone();
-        let artists_str = alb
-            .artists
-            .iter()
-            .map(|a| a.name.as_str())
-            .collect::<Vec<_>>()
-            .join(", ");
+
+        let mut meta_row = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .text_sm()
+            .text_color(theme::text_secondary());
+        let mut has_meta_prefix = false;
+        for (ai, art) in alb.artists.iter().enumerate() {
+            if art.name.trim().is_empty() {
+                continue;
+            }
+            if has_meta_prefix {
+                meta_row = meta_row.child(div().mr_1().child(","));
+            }
+            let aid = art.id.clone();
+            meta_row = meta_row.child(
+                div()
+                    .id(SharedString::from(format!("alb_hdr_art_{ai}")))
+                    .when(!aid.is_empty(), |d| {
+                        d.cursor_pointer()
+                            .text_color(theme::white())
+                            .font_weight(FontWeight::MEDIUM)
+                            .hover(|s| s.underline())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.navigate(Page::Artist(aid.clone()), cx);
+                            }))
+                    })
+                    .child(art.name.clone()),
+            );
+            has_meta_prefix = true;
+        }
+        if let Some(y) = alb.year {
+            meta_row = meta_row.child(if has_meta_prefix {
+                format!(" • {y}")
+            } else {
+                y.to_string()
+            });
+            has_meta_prefix = true;
+        }
+        let tracks_word = theme::plural_ru(tracks.len() as i64, "трек", "трека", "треков");
+        meta_row = meta_row.child(if has_meta_prefix {
+            format!(" • {} {tracks_word}", tracks.len())
+        } else {
+            format!("{} {tracks_word}", tracks.len())
+        });
 
         let header = div()
             .flex()
@@ -234,35 +374,29 @@ impl YmApp {
             .pb_6()
             .child(
                 div()
+                    .flex_shrink_0()
                     .shadow(soft_card_shadow())
                     .child(self.cover_img(alb.cover_url(300), 192.0, 8.0)),
             )
             .child(
                 div()
+                    .flex_1()
+                    .min_w_0()
                     .flex()
                     .flex_col()
                     .gap_2()
                     .child(div().text_xs().text_color(theme::white()).child("Альбом"))
                     .child(
                         div()
-                            .text_size(px(40.))
+                            .text_size(self.spx(40.))
                             .font_weight(FontWeight::EXTRA_BOLD)
                             .text_color(theme::white())
                             .child(alb_display),
                     )
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(theme::text_secondary())
-                            .child(format!(
-                                "{}{} • {} треков",
-                                artists_str,
-                                alb.year.map(|y| format!(" • {y}")).unwrap_or_default(),
-                                tracks.len()
-                            )),
-                    ),
+                    .child(meta_row),
             );
 
+        let sec = theme::accent_secondary();
         let actions = div()
             .flex()
             .flex_wrap()
@@ -292,17 +426,17 @@ impl YmApp {
                     .px_3p5()
                     .h(self.spx(36.))
                     .rounded_full()
-                    .bg(rgba(0xb794f41e))
+                    .bg(theme::with_alpha(sec, 0.12))
                     .border_1()
-                    .border_color(rgba(0xb794f455))
-                    .hover(|s| s.bg(rgba(0xb794f433)))
+                    .border_color(theme::with_alpha(sec, 0.34))
+                    .hover(move |s| s.bg(theme::with_alpha(sec, 0.20)))
                     .cursor_pointer()
                     .flex()
                     .items_center()
                     .gap_1p5()
                     .text_xs()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(0xd6bcfa))
+                    .text_color(sec)
                     .on_click(cx.listener({
                         let aid_s = alb.id.clone();
                         move |this, _, _, cx| {
@@ -313,7 +447,7 @@ impl YmApp {
                             );
                         }
                     }))
-                    .child(icon(Icon::StarFilled, self.s(12.0), rgb(0xd6bcfa).into()))
+                    .child(icon(Icon::StarFilled, self.s(12.0), sec))
                     .child("Умный шафл"),
             )
             .child(
@@ -454,7 +588,11 @@ impl YmApp {
                             .as_ref()
                             .map(|a| a.all_tracks())
                             .unwrap_or_default();
-                        this.show_toast(format!("Скачиваю {} треков офлайн...", list.len()));
+                        this.show_toast(format!(
+                            "Скачиваю {} {} офлайн...",
+                            list.len(),
+                            theme::plural_ru(list.len() as i64, "трек", "трека", "треков")
+                        ));
                         let c = this.core.clone();
                         this.rt.spawn(async move {
                             for t in list {
@@ -469,8 +607,19 @@ impl YmApp {
             );
 
         let mut list = div().flex().flex_col().px_4().pb_8().child(self.render_table_header());
-        for (i, tr) in tracks.iter().enumerate() {
-            list = list.child(self.render_track_row(tr, i, TrackSource::Album, None, cx));
+        if tracks.is_empty() {
+            list = list.child(
+                div()
+                    .py_8()
+                    .px_4()
+                    .text_sm()
+                    .text_color(theme::text_muted())
+                    .child("В этом альбоме пока нет доступных треков."),
+            );
+        } else {
+            for (i, tr) in tracks.iter().enumerate() {
+                list = list.child(self.render_track_row(tr, i, TrackSource::Album, None, cx));
+            }
         }
 
         div()
@@ -485,6 +634,9 @@ impl YmApp {
         if self.detail_loading {
             return div().px_6().text_sm().text_color(theme::text_secondary()).child("Загружаю плейлист...");
         }
+        if let Some(ref err) = self.detail_error {
+            return self.render_detail_error("pl_retry", "Не удалось загрузить плейлист", err, cx);
+        }
         let Some(ref pl) = self.playlist_detail else {
             return div().px_6().text_sm().text_color(theme::text_muted()).child("Плейлист не найден");
         };
@@ -493,10 +645,20 @@ impl YmApp {
             self.ui.settings.modules.playlist_tools || self.ui.settings.modules.tagify;
         let display_items = self.apply_track_sort_and_tag_filter_refs(&track_refs);
         let use_transformed = self.has_active_track_view_transform();
-        let count_label = if display_items.len() != track_refs.len() {
-            format!("{} из {} треков", display_items.len(), track_refs.len())
+        let total_n = track_refs.len();
+        let count_label = if display_items.len() != total_n {
+            format!(
+                "{} из {} {}",
+                display_items.len(),
+                total_n,
+                theme::plural_ru(total_n as i64, "трека", "треков", "треков")
+            )
         } else {
-            format!("{} треков", track_refs.len())
+            format!(
+                "{} {}",
+                total_n,
+                theme::plural_ru(total_n as i64, "трек", "трека", "треков")
+            )
         };
         let is_mine = self
             .ui
@@ -525,18 +687,21 @@ impl YmApp {
             .pb_6()
             .child(
                 div()
+                    .flex_shrink_0()
                     .shadow(soft_card_shadow())
                     .child(self.cover_img(pl.cover_url(300), 192.0, 8.0)),
             )
             .child(
                 div()
+                    .flex_1()
+                    .min_w_0()
                     .flex()
                     .flex_col()
                     .gap_2()
                     .child(div().text_xs().text_color(theme::white()).child("Плейлист"))
                     .child(
                         div()
-                            .text_size(px(40.))
+                            .text_size(self.spx(40.))
                             .font_weight(FontWeight::EXTRA_BOLD)
                             .text_color(theme::white())
                             .child(pl_display),
@@ -549,6 +714,7 @@ impl YmApp {
                     ),
             );
 
+        let sec = theme::accent_secondary();
         let mut actions = div()
             .flex()
             .flex_wrap()
@@ -591,17 +757,17 @@ impl YmApp {
                     .px_3p5()
                     .h(self.spx(36.))
                     .rounded_full()
-                    .bg(rgba(0xb794f41e))
+                    .bg(theme::with_alpha(sec, 0.12))
                     .border_1()
-                    .border_color(rgba(0xb794f455))
-                    .hover(|s| s.bg(rgba(0xb794f433)))
+                    .border_color(theme::with_alpha(sec, 0.34))
+                    .hover(move |s| s.bg(theme::with_alpha(sec, 0.20)))
                     .cursor_pointer()
                     .flex()
                     .items_center()
                     .gap_1p5()
                     .text_xs()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(0xd6bcfa))
+                    .text_color(sec)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.play_source_smart_shuffle(
                             TrackSource::Playlist,
@@ -609,7 +775,7 @@ impl YmApp {
                             cx,
                         );
                     }))
-                    .child(icon(Icon::StarFilled, self.s(12.0), rgb(0xd6bcfa).into()))
+                    .child(icon(Icon::StarFilled, self.s(12.0), sec))
                     .child("Умный шафл"),
             )
             .child(
@@ -779,7 +945,11 @@ impl YmApp {
                             .as_ref()
                             .map(|p| p.tracks.iter().filter_map(|e| e.track.clone()).collect())
                             .unwrap_or_default();
-                        this.show_toast(format!("Скачиваю {} треков офлайн...", list.len()));
+                        this.show_toast(format!(
+                            "Скачиваю {} {} офлайн...",
+                            list.len(),
+                            theme::plural_ru(list.len() as i64, "трек", "трека", "треков")
+                        ));
                         let c = this.core.clone();
                         this.rt.spawn(async move {
                             for t in list {
@@ -795,7 +965,7 @@ impl YmApp {
 
         if is_mine && kind != 3 {
             actions = actions
-                .child(div().w(px(210.)).child(self.render_input_box(
+                .child(div().w(self.spx(210.)).child(self.render_input_box(
                     "pl_ren_in",
                     ActiveField::RenamePlaylist,
                     &self.playlist_rename_input,
@@ -807,7 +977,7 @@ impl YmApp {
                     div()
                         .id("pl_del")
                         .px_3()
-                        .h(px(34.))
+                        .h(self.spx(36.))
                         .rounded_full()
                         .bg(if confirming {
                             theme::danger_red()

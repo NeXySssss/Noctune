@@ -99,8 +99,13 @@ impl YmApp {
     pub(super) fn render_stats_page(&self, cx: &mut Context<Self>) -> gpui::Div {
         let body = match (&self.stats_report, self.stats_loading) {
             (None, true) => self.render_stats_loading(),
+            (Some(rep), true) if rep.total_plays == 0 && rep.total_skips == 0 => {
+                self.render_stats_loading()
+            }
             (None, false) => self.render_stats_empty(false, cx),
-            (Some(rep), _) if rep.total_plays == 0 && rep.total_skips == 0 => self.render_stats_empty(true, cx),
+            (Some(rep), false) if rep.total_plays == 0 && rep.total_skips == 0 => {
+                self.render_stats_empty(true, cx)
+            }
             (Some(rep), _) => self.render_stats_body(rep, cx),
         };
         div().w_full().min_w_0().flex().flex_col().gap_5().px_6().pb_8()
@@ -110,7 +115,7 @@ impl YmApp {
 
     fn render_stats_header(&self, cx: &mut Context<Self>) -> gpui::Div {
         let ranges = [("stats_rng_7", "7 дней", Some(7)), ("stats_rng_30", "30 дней", Some(30)), ("stats_rng_all", "Всё время", None)];
-        let mut segmented = div().p_1().rounded(px(8.)).bg(rgba(0x0c0c0fdd)).flex().items_center().gap_1();
+        let mut segmented = div().p_1().rounded(px(8.)).bg(theme::bg_recessed()).flex().items_center().gap_1();
 
         for (id, label, days) in ranges {
             let active = self.stats_days == days;
@@ -161,16 +166,91 @@ impl YmApp {
                     .child("Noctune автоматически записывает каждый трек, проигранный 5 секунд и дольше, пока включён модуль «Статистика»."),
             )
             .when(!stats_enabled, |d| {
-                d.child(div().text_xs().text_color(theme::accent_gold()).child("Модуль «Статистика» сейчас отключён — включи его в разделе «Модули»."))
+                d.child(
+                    div()
+                        .text_xs()
+                        .text_color(theme::accent_gold())
+                        .text_center()
+                        .child("Модуль «Статистика» сейчас отключён — включи его, чтобы записывать историю."),
+                )
             })
             .child(
-                div().id("stats_empty_reload_btn").mt_1().px_4().py_2().rounded(px(8.))
-                    .bg(theme::accent_gold()).hover(|s| s.bg(theme::accent_gold_hover()))
-                    .cursor_pointer().flex().items_center().gap_2()
-                    .text_xs().font_weight(FontWeight::BOLD).text_color(theme::text_on_accent()).whitespace_nowrap()
-                    .on_click(cx.listener(|this, _, _, cx| this.reload_stats(this.stats_days, cx)))
-                    .child(icon(Icon::Repeat, 13.0, theme::text_on_accent()))
-                    .child(btn_label),
+                div()
+                    .mt_1()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_center()
+                    .gap_2()
+                    .when(!stats_enabled, |d| {
+                        d.child(
+                            div()
+                                .id("stats_enable_mod_btn")
+                                .px_4()
+                                .py_2()
+                                .rounded(px(8.))
+                                .bg(theme::accent_gold())
+                                .hover(|s| s.bg(theme::accent_gold_hover()))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .text_xs()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(theme::text_on_accent())
+                                .whitespace_nowrap()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.ui.settings.modules.listening_stats = true;
+                                    this.core.mutate_modules(|m| m.listening_stats = true);
+                                    this.show_toast("Модуль «Статистика» включён");
+                                    this.reload_stats(this.stats_days, cx);
+                                }))
+                                .child(icon(Icon::Check, 13.0, theme::text_on_accent()))
+                                .child("Включить статистику"),
+                        )
+                    })
+                    .child(
+                        div()
+                            .id("stats_empty_reload_btn")
+                            .px_4()
+                            .py_2()
+                            .rounded(px(8.))
+                            .bg(if stats_enabled {
+                                theme::accent_gold()
+                            } else {
+                                theme::bg_chip()
+                            })
+                            .hover(|s| {
+                                if stats_enabled {
+                                    s.bg(theme::accent_gold_hover())
+                                } else {
+                                    s.bg(theme::bg_chip_hover())
+                                }
+                            })
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .text_xs()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(if stats_enabled {
+                                theme::text_on_accent()
+                            } else {
+                                theme::white()
+                            })
+                            .whitespace_nowrap()
+                            .on_click(cx.listener(|this, _, _, cx| this.reload_stats(this.stats_days, cx)))
+                            .child(icon(
+                                Icon::Repeat,
+                                13.0,
+                                if stats_enabled {
+                                    theme::text_on_accent()
+                                } else {
+                                    theme::white()
+                                },
+                            ))
+                            .child(btn_label),
+                    ),
             )
     }
 
@@ -198,13 +278,37 @@ impl YmApp {
             ("Средний BPM", bpm_value, bpm_sub.into(), Icon::Wave, theme::text_secondary(), None),
         ];
 
-        let mut strip = card_shell().flex().items_stretch().overflow_hidden();
+        let avail_w = (self.center_w() - 56.0).max(200.0);
+        let wide_strip = avail_w >= self.s(640.0);
+        let two_col = !wide_strip && avail_w >= self.s(310.0);
+        let cell_min_w = if wide_strip {
+            self.s(150.0)
+        } else if two_col {
+            (avail_w * 0.46).max(self.s(150.0))
+        } else {
+            avail_w
+        };
+
+        let mut strip = card_shell().flex().flex_wrap().items_stretch().overflow_hidden();
         for (i, (label, value, sub, ic, ic_color, progress)) in metrics.into_iter().enumerate() {
-            if i > 0 {
+            if wide_strip && i > 0 {
                 strip = strip.child(div().w(px(1.)).flex_shrink_0().bg(theme::hairline()));
             }
             strip = strip.child(
-                div().flex_1().min_w(px(0.)).px_4().py_3p5().flex().flex_col().justify_between().gap_1p5()
+                div()
+                    .flex_1()
+                    .min_w(px(cell_min_w))
+                    .when(two_col && i >= 2, |d| d.border_t_1().border_color(theme::hairline()))
+                    .when(two_col && !i.is_multiple_of(2), |d| d.border_l_1().border_color(theme::hairline()))
+                    .when(!wide_strip && !two_col && i > 0, |d| {
+                        d.border_t_1().border_color(theme::hairline())
+                    })
+                    .px_4()
+                    .py_3p5()
+                    .flex()
+                    .flex_col()
+                    .justify_between()
+                    .gap_1p5()
                     .child(
                         div().flex().items_center().justify_between().gap_2()
                             .child(div().truncate().text_xs().font_weight(FontWeight::MEDIUM).text_color(theme::text_secondary()).child(label))
@@ -228,6 +332,7 @@ impl YmApp {
         let bar_max_h = (chart_h - self.s(18.0)).max(32.0);
         let max_f = max_bucket.max(1) as f32;
 
+        let compact_hours = self.center_w() < self.s(640.0);
         let mut bars_row = div().w_full().flex().items_end().gap(px(4.0));
         for (hour, &count) in rep.hourly_plays.iter().enumerate() {
             let ratio = count as f32 / max_f;
@@ -235,6 +340,11 @@ impl YmApp {
             let is_top_peak = max_bucket > 0 && hour == peak_hour;
             let bar_h = if count == 0 { 3.0 } else { (ratio * bar_max_h).max(6.0) };
             let bar_color: Hsla = if is_peak { theme::accent_gold() } else if count > 0 { rgba(0xffffff2c).into() } else { rgba(0xffffff0c).into() };
+            let show_hour_label = if compact_hours {
+                matches!(hour, 0 | 6 | 12 | 18 | 23)
+            } else {
+                matches!(hour, 0 | 4 | 8 | 12 | 16 | 20 | 23)
+            };
 
             bars_row = bars_row.child(
                 div().flex_1().min_w(px(6.0)).flex().flex_col().items_center().gap_1p5()
@@ -247,7 +357,7 @@ impl YmApp {
                     )
                     .child(
                         div().h(self.spx(14.0)).flex().items_center().justify_center()
-                            .when(matches!(hour, 0 | 4 | 8 | 12 | 16 | 20 | 23), |d| {
+                            .when(show_hour_label, |d| {
                                 d.child(
                                     div().text_size(self.spx(10.0))
                                         .font_weight(if is_peak { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
@@ -260,7 +370,7 @@ impl YmApp {
         }
 
         let peak_lbl = (max_bucket > 0).then(|| format!("Пик: {peak_hour:02}:00 · {max_bucket}×"));
-        let plot = div().w_full().p_3().rounded(px(8.)).bg(rgba(0x0c0c0fdd)).child(bars_row);
+        let plot = div().w_full().p_3().rounded(px(8.)).bg(theme::bg_recessed()).child(bars_row);
         stats_section_card(Icon::Wave, theme::accent_gold(), "Активность по часам суток", peak_lbl, plot)
     }
 
@@ -338,8 +448,9 @@ impl YmApp {
             }
         }
 
+        let card_min_w = self.s(260.0).min((self.center_w() - 56.0).max(200.0));
         stats_section_card(Icon::Note, theme::accent_gold(), "Топ треков", Some(format!("Топ {}", tracks.len().min(10))), list)
-            .flex_1().min_w(self.spx(300.))
+            .flex_1().min_w(px(card_min_w))
     }
 
     fn render_stats_top_artists(&self, artists: &[TopArtistStat], cx: &mut Context<Self>) -> gpui::Div {
@@ -375,8 +486,9 @@ impl YmApp {
             }
         }
 
+        let card_min_w = self.s(260.0).min((self.center_w() - 56.0).max(200.0));
         stats_section_card(Icon::Artist, theme::accent_gold(), "Топ артистов", Some(format!("Топ {}", artists.len().min(10))), list)
-            .flex_1().min_w(self.spx(300.))
+            .flex_1().min_w(px(card_min_w))
     }
 
     fn render_stats_most_skipped(&self, skipped: &[TopTrackStat], cx: &mut Context<Self>) -> gpui::Div {

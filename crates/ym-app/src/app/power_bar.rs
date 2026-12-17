@@ -118,11 +118,12 @@ fn station_kind_label(item_type: &str) -> &'static str {
 }
 
 impl YmApp {
-    fn close_power_bar(&mut self) {
+    pub(super) fn close_power_bar(&mut self) {
         self.power_bar_open = false;
         self.power_bar_query.clear();
         self.power_bar_selected = 0;
         self.active_field = ActiveField::None;
+        self.input_select_all = false;
     }
 
     pub(super) fn power_bar_items(&self) -> Vec<PowerBarItem> {
@@ -418,9 +419,80 @@ impl YmApp {
         let items = self.power_bar_items();
         let selected_idx = if items.is_empty() { 0 } else { self.power_bar_selected.min(items.len() - 1) };
         let query_empty = self.power_bar_query.is_empty();
+        let focused = self.active_field == ActiveField::PowerBar;
+        let selected_all = focused && self.input_select_all && !query_empty;
         let accent = theme::accent_gold();
         let max_modal_w = (self.viewport_w - 32.0).max(320.0);
+        let top_margin = self.top_inset() + 56.0;
+        let list_max_h = (self.viewport_h - top_margin - 130.0).clamp(160.0, 440.0);
         let caret = || div().w(px(1.5)).h(px(18.)).flex_shrink_0().rounded_full().bg(accent);
+
+        let input_content = if query_empty {
+            div()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .flex()
+                .items_center()
+                .gap(px(1.))
+                .when(focused, |d| d.child(caret()))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .when(focused, |d| d.ml(px(4.)))
+                        .truncate()
+                        .text_base()
+                        .text_color(theme::text_muted())
+                        .child("Команды, треки, теги, плейлисты и станции..."),
+                )
+        } else if focused {
+            div()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .flex()
+                .items_center()
+                .justify_end()
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .min_w_full()
+                        .flex()
+                        .items_center()
+                        .gap(px(1.))
+                        .child(
+                            div()
+                                .whitespace_nowrap()
+                                .text_base()
+                                .font_weight(FontWeight::MEDIUM)
+                                .when(selected_all, |d| {
+                                    d.px_1()
+                                        .rounded(px(3.))
+                                        .bg(theme::with_alpha(accent, 0.28))
+                                })
+                                .text_color(theme::white())
+                                .child(self.power_bar_query.clone()),
+                        )
+                        .child(caret()),
+                )
+        } else {
+            div()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .flex()
+                .items_center()
+                .child(
+                    div()
+                        .w_full()
+                        .truncate()
+                        .text_base()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme::white())
+                        .child(self.power_bar_query.clone()),
+                )
+        };
 
         let search_header = div().id("power_bar_input").w_full().px_4().py(px(14.))
             .flex().items_center().gap_3().cursor_text()
@@ -428,25 +500,20 @@ impl YmApp {
                 cx.stop_propagation();
                 this.focus_handle.focus(window, cx);
                 this.active_field = ActiveField::PowerBar;
+                this.input_select_all = false;
                 cx.notify();
             }))
             .child(icon(Icon::Search, 17.0, if query_empty { theme::text_secondary() } else { accent }))
-            .child(
-                div().flex_1().min_w_0().overflow_hidden().flex().items_center().gap(px(1.))
-                    .when(query_empty, |d| {
-                        d.child(caret()).child(div().ml(px(4.)).truncate().text_base().text_color(theme::text_muted()).child("Команды, треки, теги, плейлисты и станции..."))
-                    })
-                    .when(!query_empty, |d| {
-                        d.child(div().truncate().text_base().font_weight(FontWeight::MEDIUM).text_color(theme::white()).child(self.power_bar_query.clone()))
-                            .child(caret())
-                    }),
-            )
+            .child(input_content)
             .when(!query_empty, |d| {
                 d.child(
                     div().id("power_bar_clear").p_1().rounded(px(6.)).cursor_pointer().hover(|s| s.bg(rgba(0xffffff14)))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
                             this.power_bar_query.clear();
                             this.power_bar_selected = 0;
+                            this.input_select_all = false;
                             cx.notify();
                         }))
                         .child(icon(Icon::Close, 13.0, theme::text_muted())),
@@ -454,7 +521,7 @@ impl YmApp {
             })
             .child(div().flex_shrink_0().text_xs().font_weight(FontWeight::MEDIUM).text_color(theme::text_muted()).whitespace_nowrap().child("Esc"));
 
-        let mut list = div().id("power_bar_list").track_scroll(&self.power_bar_scroll).w_full().max_h(px(440.)).overflow_y_scroll()
+        let mut list = div().id("power_bar_list").track_scroll(&self.power_bar_scroll).w_full().max_h(px(list_max_h)).overflow_y_scroll()
             .p_1p5().flex().flex_col().gap_0p5();
 
         for (idx, item) in items.into_iter().enumerate() {
@@ -488,13 +555,19 @@ impl YmApp {
             );
         }
 
-        let footer = div().w_full().px_4().py_2().bg(theme::bg_recessed())
+        let footer = div().w_full().px_4().py_2().rounded_b(px(13.)).bg(theme::bg_recessed())
             .border_t_1().border_color(theme::hairline())
             .flex().items_center().justify_between().gap_3()
             .child(div().text_xs().text_color(theme::text_muted()).whitespace_nowrap().child("↑↓ выбор · Enter открыть · Esc закрыть"))
-            .child(div().text_xs().text_color(theme::text_muted()).whitespace_nowrap().child("Ctrl+K"));
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme::text_muted())
+                    .whitespace_nowrap()
+                    .child(if cfg!(target_os = "macos") { "⌘K" } else { "Ctrl+K" }),
+            );
 
-        let modal_card = div().w(px(580.)).max_w(px(max_modal_w)).mt(px(88.))
+        let modal_card = div().w(px(580.)).max_w(px(max_modal_w)).mt(px(top_margin))
             .rounded(px(14.)).bg(theme::bg_popover()).border_1().border_color(theme::hairline())
             .shadow(soft_card_shadow()).overflow_hidden().flex().flex_col()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())

@@ -4586,7 +4586,7 @@ impl App {
                     LISTS.write().lyrics = Some(lyr);
                     need_rebuild = true;
                 }
-                CoreNotification::LyricsFailed(_) => {
+                CoreNotification::LyricsFailed { .. } => {
                     LISTS.write().lyrics = None;
                     need_rebuild = true;
                 }

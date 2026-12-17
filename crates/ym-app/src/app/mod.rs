@@ -164,11 +164,14 @@ pub struct YmApp {
     search_tab: SearchTab,
     search_result: Option<SearchResponse>,
     search_loading: bool,
+    search_error: Option<String>,
     artist_detail: Option<ArtistBriefInfo>,
     album_detail: Option<AlbumWithTracks>,
     playlist_detail: Option<Playlist>,
     playlist_rename_input: String,
     detail_loading: bool,
+    detail_error: Option<String>,
+    landing_error: Option<String>,
 
     // Collection
     likes_filter: String,
@@ -281,7 +284,11 @@ pub struct YmApp {
     visualizer_dock_open: bool,
     power_bar_scroll: gpui::ScrollHandle,
     confirm_delete_playlist: Option<(u64, u64)>,
+    confirm_delete_preset: Option<String>,
+    confirm_exit_multivibe: Option<String>,
+    confirm_import_backup: bool,
     confirm_logout: bool,
+    input_select_all: bool,
     profile_refreshing: bool,
     track_credits_loading: bool,
     stream_widget: Option<crate::stream_widget::StreamWidget>,
@@ -390,7 +397,7 @@ impl YmApp {
             ai_pl_genre_query: String::new(),
             ai_pl_pinned_seeds: Vec::new(),
             ai_pl_title_input: String::new(),
-            ai_pl_count: 30,
+            ai_pl_count: 25,
             ai_pl_familiarity: 35,
             ai_pl_bpm: BpmBand::Any,
             ai_pl_arc: EnergyArc::Wave,
@@ -409,11 +416,14 @@ impl YmApp {
             search_tab: SearchTab::All,
             search_result: None,
             search_loading: false,
+            search_error: None,
             artist_detail: None,
             album_detail: None,
             playlist_detail: None,
             playlist_rename_input: String::new(),
             detail_loading: false,
+            detail_error: None,
+            landing_error: None,
             likes_filter: String::new(),
             creating_playlist: false,
             new_playlist_name: String::new(),
@@ -520,7 +530,11 @@ impl YmApp {
             visualizer_dock_open: init_viz_dock,
             power_bar_scroll: gpui::ScrollHandle::new(),
             confirm_delete_playlist: None,
+            confirm_delete_preset: None,
+            confirm_exit_multivibe: None,
+            confirm_import_backup: false,
             confirm_logout: false,
+            input_select_all: false,
             profile_refreshing: false,
             track_credits_loading: false,
             stream_widget: None,
@@ -810,7 +824,13 @@ impl YmApp {
                         }
                     }
                     if this.pip_window.is_some() {
-                        this.sync_pip_snapshot();
+                        let pip_closed = this.pip_snapshot.read().is_ok_and(|s| s.closed);
+                        if pip_closed {
+                            this.pip_window = None;
+                            dirty = true;
+                        } else if track_changed || dirty {
+                            this.sync_pip_snapshot();
+                        }
                     }
 
                     if dirty {
@@ -1123,6 +1143,39 @@ impl YmApp {
             .child(initial)
     }
 
+    fn cover_img_left_rounded(&self, url: Option<String>, size_px: f32, radius_px: f32) -> gpui::Div {
+        let sz = self.s(size_px);
+        let rad = self.s(radius_px);
+        let box_div = div()
+            .size(px(sz))
+            .flex_shrink_0()
+            .rounded_l(px(rad))
+            .overflow_hidden()
+            .bg(theme::bg_card_hover())
+            .flex()
+            .items_center()
+            .justify_center();
+
+        if let Some(ref u) = url {
+            if let Some(path) = self.cover_paths.get(u) {
+                return box_div.child(
+                    img(path.clone())
+                        .size(px(sz))
+                        .rounded_l(px(rad))
+                        .object_fit(ObjectFit::Cover),
+                );
+            }
+            if self.requested_covers.borrow_mut().insert(u.clone()) {
+                self.pending_covers.borrow_mut().push(u.clone());
+            }
+        }
+        box_div.child(icon(
+            Icon::Note,
+            (sz * 0.36).max(14.0),
+            theme::text_muted(),
+        ))
+    }
+
     fn liked_gradient_cover(&self, size_px: f32, radius_px: f32) -> gpui::Div {
         let sz = self.s(size_px);
         let rad = self.s(radius_px);
@@ -1130,6 +1183,24 @@ impl YmApp {
             .size(px(sz))
             .flex_shrink_0()
             .rounded(px(rad))
+            .bg(linear_gradient(
+                135.0,
+                linear_color_stop(theme::liked_purple(), 0.0),
+                linear_color_stop(theme::liked_pink(), 1.0),
+            ))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(icon(Icon::HeartFilled, sz * 0.44, theme::white()))
+    }
+
+    fn liked_gradient_cover_left_rounded(&self, size_px: f32, radius_px: f32) -> gpui::Div {
+        let sz = self.s(size_px);
+        let rad = self.s(radius_px);
+        div()
+            .size(px(sz))
+            .flex_shrink_0()
+            .rounded_l(px(rad))
             .bg(linear_gradient(
                 135.0,
                 linear_color_stop(theme::liked_purple(), 0.0),
@@ -1150,13 +1221,37 @@ impl YmApp {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let focused = self.active_field == field;
+        let selected_all = focused && self.input_select_all && !value.is_empty();
         let is_empty = value.is_empty();
-        let display: SharedString = if is_empty {
-            placeholder.into()
-        } else if focused {
-            format!("{value}|").into()
+        let is_secret = field == ActiveField::AuthToken;
+        let shown_text: String = if is_secret && !is_empty {
+            let chars: Vec<char> = value.chars().collect();
+            if chars.len() <= 10 {
+                "•".repeat(chars.len())
+            } else {
+                let tail: String = chars[chars.len() - 4..].iter().collect();
+                format!("{}{}", "•".repeat((chars.len() - 4).min(24)), tail)
+            }
         } else {
-            value.to_string().into()
+            value.to_string()
+        };
+        let display: SharedString = if is_empty {
+            if focused {
+                format!("| {placeholder}").into()
+            } else {
+                placeholder.into()
+            }
+        } else if focused {
+            format!("{shown_text}|").into()
+        } else {
+            shown_text.into()
+        };
+        let lead_icon = match field {
+            ActiveField::Search | ActiveField::LikesFilter | ActiveField::WaveStationSearch => {
+                Some(Icon::Search)
+            }
+            ActiveField::AuthToken => Some(Icon::Link),
+            _ => None,
         };
 
         div()
@@ -1178,24 +1273,41 @@ impl YmApp {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
                     this.focus_handle.focus(window, cx);
                     this.active_field = field;
+                    this.input_select_all = false;
                     cx.notify();
                 }),
             )
-            .child(icon(Icon::Search, 15.0, theme::text_secondary()))
+            .when_some(lead_icon, |d, ic| {
+                d.child(icon(ic, self.s(15.0), theme::text_secondary()))
+            })
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
-                    .truncate()
-                    .text_sm()
-                    .text_color(if is_empty {
-                        theme::text_muted()
-                    } else {
-                        theme::text_primary()
-                    })
-                    .child(display),
+                    .overflow_hidden()
+                    .flex()
+                    .items_center()
+                    .when(focused && !is_empty, |d| d.justify_end())
+                    .child(
+                        div()
+                            .when(!focused, |d| d.w_full().truncate())
+                            .whitespace_nowrap()
+                            .text_sm()
+                            .when(selected_all, |d| {
+                                d.px_1()
+                                    .rounded(px(3.))
+                                    .bg(theme::with_alpha(theme::accent_gold(), 0.28))
+                            })
+                            .text_color(if is_empty {
+                                theme::text_muted()
+                            } else {
+                                theme::text_primary()
+                            })
+                            .child(display),
+                    ),
             )
             .when(!is_empty, |d| {
                 d.child(
@@ -1205,12 +1317,21 @@ impl YmApp {
                         .rounded_full()
                         .cursor_pointer()
                         .hover(|s| s.bg(theme::bg_row_hover()))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
                             this.active_field = field;
+                            this.input_select_all = false;
                             this.active_text_mut().clear();
+                            if field == ActiveField::LikesFilter {
+                                this.center_scroll.reset();
+                            } else if field == ActiveField::Search {
+                                this.search_result = None;
+                                this.search_error = None;
+                            }
                             cx.notify();
                         }))
-                        .child(icon(Icon::Close, 13.0, theme::text_secondary())),
+                        .child(icon(Icon::Close, self.s(13.0), theme::text_secondary())),
                 )
             })
     }
@@ -1294,38 +1415,39 @@ impl YmApp {
     // ─────────────────────────── Overlays & Layout ───────────────────────────
 
     fn center_header_tint(&self) -> Hsla {
+        let soft_accent = theme::lerp_hsla(theme::bg_island(), theme::accent_gold(), 0.14);
         match &self.page {
-            Page::Home => self
-                .current_ambient()
-                .unwrap_or_else(|| rgb(0x2a2314).into()),
-            Page::Collection(CollectionTab::Likes) => rgb(0x3a2678).into(),
+            Page::Home => self.current_ambient().unwrap_or(soft_accent),
+            Page::Collection(CollectionTab::Likes) => {
+                theme::lerp_hsla(theme::bg_island(), theme::liked_purple(), 0.32)
+            }
             Page::Album(_) => self
                 .album_detail
                 .as_ref()
                 .and_then(|a| a.cover_url(300))
                 .and_then(|u| self.cover_ambients.get(&u).copied())
-                .unwrap_or_else(|| rgb(0x27272e).into()),
+                .unwrap_or_else(theme::bg_card),
             Page::Playlist { .. } => self
                 .playlist_detail
                 .as_ref()
                 .and_then(|p| p.cover_url(300))
                 .and_then(|u| self.cover_ambients.get(&u).copied())
-                .unwrap_or_else(|| rgb(0x243342).into()),
+                .unwrap_or_else(theme::bg_card),
             Page::Artist(_) => self
                 .artist_detail
                 .as_ref()
                 .and_then(|a| a.artist.cover_url(300))
                 .and_then(|u| self.cover_ambients.get(&u).copied())
-                .unwrap_or_else(|| rgb(0x2a2520).into()),
-            Page::Eq => rgb(0x2a2414).into(),
+                .unwrap_or_else(theme::bg_card),
+            Page::Eq => soft_accent,
             Page::Profile => self
                 .ui
                 .account
                 .as_ref()
                 .and_then(|a| a.avatar_url())
                 .and_then(|u| self.cover_ambients.get(&u).copied())
-                .unwrap_or_else(|| rgb(0x2a2316).into()),
-            _ => rgb(0x1b1b20).into(),
+                .unwrap_or(soft_accent),
+            _ => theme::bg_card(),
         }
     }
     /// Advance all smooth scrolls & UI animations locked 1:1 to the monitor's native VSync refresh rate
@@ -1520,10 +1642,16 @@ impl YmApp {
 
         // Request next compositor VSync frame ONLY while something is actively moving!
         animating |= self.fireworks.elapsed().is_some();
-        animating |= playing_audio && self.ui.settings.modules.cat_jam;
-        if self.pip_window.is_some() {
-            self.sync_pip_snapshot();
-        }
+        animating |= self.page == Page::Wave && self.ui.wave_active && playing_audio;
+        let cat_jam_visible = playing_audio
+            && self.ui.settings.modules.cat_jam
+            && (self.fullscreen
+                || (self.layout_mode() == ym_cache::LayoutMode::Classic
+                    && ((self.viewport_w - 460.0) * 0.5) >= self.s(310.0))
+                || (self.layout_mode() != ym_cache::LayoutMode::Classic
+                    && self.right_open
+                    && self.right_tab == RightTab::NowPlaying));
+        animating |= cat_jam_visible;
         self.frame_pending = animating && window.is_visible();
         if self.frame_pending {
             window.request_animation_frame();
@@ -1555,6 +1683,19 @@ impl Render for YmApp {
             .image_cache(self.cover_cache.clone())
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::handle_key_down))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if this.active_field != ActiveField::None
+                        && this.active_field != ActiveField::ModalInput
+                        && this.active_field != ActiveField::PowerBar
+                    {
+                        this.active_field = ActiveField::None;
+                        this.input_select_all = false;
+                        cx.notify();
+                    }
+                }),
+            )
             // Mouse Back / Forward side buttons (browser & Spotify style!)
             .on_mouse_down(
                 MouseButton::Navigate(NavigationDirection::Back),
@@ -1621,28 +1762,83 @@ impl Render for YmApp {
             .pt(px(self.top_inset()))
             .relative();
 
+        let toast_ease = theme::smoothstep(self.toast_anim);
+        let render_toast_banner = |bottom_px: f32, msg: String| {
+            div()
+                .absolute()
+                .bottom(px(bottom_px))
+                .right(px(24.))
+                .max_w(px(440.))
+                .opacity(toast_ease)
+                .px_4()
+                .py_2p5()
+                .rounded(px(10.))
+                .bg(theme::bg_popover())
+                .border_1()
+                .border_color(rgba(0xffffff1a))
+                .shadow(soft_card_shadow())
+                .flex()
+                .items_center()
+                .gap_2p5()
+                .child(
+                    div()
+                        .size(px(6.))
+                        .rounded_full()
+                        .flex_shrink_0()
+                        .bg(theme::accent_gold()),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme::white())
+                        .child(msg),
+                )
+        };
+
         if self.auth_required {
-            let auth = root_div
-                .child(self.render_auth(cx))
-                .when_some(self.fireworks.elapsed(), |d, t| d.child(crate::fireworks::render(t)));
-            return self.with_garland(auth, cx);
+            let auth = self
+                .with_garland(
+                    root_div
+                        .child(self.render_auth(cx))
+                        .when_some(self.fireworks.elapsed(), |d, t| {
+                            d.child(crate::fireworks::render(t))
+                        }),
+                    cx,
+                )
+                .when_some(self.toast_text.clone(), |d, msg| {
+                    let b = 24.0 - (1.0 - toast_ease) * 16.0;
+                    d.child(render_toast_banner(b, msg))
+                });
+            return auth;
         }
 
-        if self.page == Page::Settings {
-            if self.cache_scan.is_none() {
-                self.scan_cache_usage(cx);
-            }
-        } else {
-            self.cache_scan = None;
-        }
         let fully_fullscreen = self.fullscreen && self.fs_anim >= 1.0;
 
         let layout_mode = self.layout_mode();
         let show_left_sidebar = layout_mode != ym_cache::LayoutMode::MobileHub;
         let show_bottom_player = layout_mode == ym_cache::LayoutMode::Classic;
-
-        let toast_ease = theme::smoothstep(self.toast_anim);
-        let toast_bottom = (if show_bottom_player { 90.0 } else { 20.0 }) - (1.0 - toast_ease) * 16.0;
+        let viz_dock_h = if show_bottom_player
+            && self.ui.settings.modules.visualizer
+            && self.visualizer_dock_open
+            && !self.fullscreen
+        {
+            self.s(68.0)
+        } else {
+            0.0
+        };
+        let base_toast_bottom = if self.fullscreen {
+            self.s(80.0) + 14.0
+        } else if show_bottom_player {
+            self.s(80.0) + viz_dock_h + 12.0
+        } else if layout_mode == ym_cache::LayoutMode::MobileHub && self.right_open {
+            self.s(64.0) + 12.0
+        } else {
+            20.0
+        };
+        let toast_bottom = base_toast_bottom - (1.0 - toast_ease) * 16.0;
 
         let mut out = root_div.flex().flex_col();
         if !fully_fullscreen {
@@ -1688,15 +1884,22 @@ impl Render for YmApp {
                             div()
                                 .id("center_main_scroll")
                                 .track_scroll(&self.center_scroll)
-                                .on_scroll(cx.listener(|this, ev: &gpui::ScrollEvent, _, cx| {
-                                    if this.center_scroll.on_wheel(ev) {
-                                        cx.stop_propagation();
-                                        cx.notify();
-                                    }
-                                }))
                                 .flex_1()
+                                .min_h_0()
                                 .overflow_y_scroll()
-                                .child(div().opacity(page_ease).child(center_body)),
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .min_h_full()
+                                        .on_scroll(cx.listener(|this, ev: &gpui::ScrollEvent, _, cx| {
+                                            if this.center_scroll.on_wheel(ev) {
+                                                cx.stop_propagation();
+                                                cx.notify();
+                                            }
+                                        }))
+                                        .opacity(page_ease)
+                                        .child(center_body),
+                                ),
                         ),
                 )
                 .when(self.snow_visible, |d| {
@@ -1913,42 +2116,6 @@ impl Render for YmApp {
             }),
             cx,
         )
-            .when_some(self.toast_text.clone(), |d, msg| {
-                d.child(
-                    div()
-                        .absolute()
-                        .bottom(px(toast_bottom))
-                        .right(px(24.))
-                        .max_w(px(440.))
-                        .opacity(toast_ease)
-                        .px_4()
-                        .py_2p5()
-                        .rounded(px(10.))
-                        .bg(theme::bg_popover())
-                        .border_1()
-                        .border_color(rgba(0xffffff1a))
-                        .shadow(soft_card_shadow())
-                        .flex()
-                        .items_center()
-                        .gap_2p5()
-                        .child(
-                            div()
-                                .size(px(6.))
-                                .rounded_full()
-                                .flex_shrink_0()
-                                .bg(theme::accent_gold()),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_xs()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(theme::white())
-                                .child(msg),
-                        ),
-                )
-            })
             .when_some(self.folder_popover.clone(), |d, pop| {
                 d.child(
                     div()
@@ -2014,6 +2181,9 @@ impl Render for YmApp {
             })
             .when(self.power_bar_open, |d| {
                 d.child(self.render_power_bar(cx))
+            })
+            .when_some(self.toast_text.clone(), |d, msg| {
+                d.child(render_toast_banner(toast_bottom, msg))
             });
 
         // Kick off fetching for any newly rendered uncached covers immediately!

@@ -20,7 +20,7 @@ impl YmApp {
                         .liked_tracks
                         .iter()
                         .filter(|t| {
-                            t.title.to_lowercase().contains(&q)
+                            t.display_title().to_lowercase().contains(&q)
                                 || t.artist_names().to_lowercase().contains(&q)
                                 || t.album_title().to_lowercase().contains(&q)
                         })
@@ -242,6 +242,11 @@ impl YmApp {
                 }
                 self.landing_blocks = parsed;
                 self.landing_loaded = true;
+                self.landing_error = None;
+            }
+            CoreNotification::LandingLoadFailed(err) => {
+                self.landing_loaded = true;
+                self.landing_error = Some(err);
             }
             CoreNotification::WaveSettingsLoaded(ws) => self.wave_settings = Some(ws),
             CoreNotification::RotorCatalogLoaded {
@@ -296,6 +301,7 @@ impl YmApp {
             }
             CoreNotification::SearchLoaded(sr) => {
                 self.search_loading = false;
+                self.search_error = None;
                 if let Some(ref tb) = sr.tracks {
                     self.prefetch_tracks(&tb.results, 20);
                 }
@@ -311,32 +317,64 @@ impl YmApp {
                 }
                 self.search_result = Some(sr);
             }
+            CoreNotification::SearchFailed(err) => {
+                self.search_loading = false;
+                self.search_error = Some(err);
+            }
             CoreNotification::ArtistLoaded(a) => {
-                self.detail_loading = false;
-                self.request_cover(a.artist.cover_url(300));
-                self.prefetch_tracks(&a.popular_tracks, 15);
-                for alb in a.albums.iter().take(12) {
-                    self.request_cover(alb.cover_url(200));
+                if matches!(&self.page, Page::Artist(id) if id == &a.artist.id) {
+                    self.detail_loading = false;
+                    self.detail_error = None;
+                    self.request_cover(a.artist.cover_url(300));
+                    self.prefetch_tracks(&a.popular_tracks, 15);
+                    for alb in a.albums.iter().take(12) {
+                        self.request_cover(alb.cover_url(200));
+                    }
+                    self.artist_detail = Some(a);
                 }
-                for sim in a.similar_artists.iter().take(8) {
-                    self.request_cover(sim.cover_url(200));
+            }
+            CoreNotification::ArtistLoadFailed { artist_id, error } => {
+                if matches!(&self.page, Page::Artist(id) if id == &artist_id) {
+                    self.detail_loading = false;
+                    self.detail_error = Some(error);
                 }
-                self.artist_detail = Some(a);
             }
             CoreNotification::AlbumLoaded(alb) => {
-                self.detail_loading = false;
-                self.request_cover(alb.cover_url(300));
-                let trs = alb.all_tracks();
-                self.prefetch_tracks(&trs, 24);
-                self.album_detail = Some(alb);
+                if matches!(&self.page, Page::Album(id) if id == &alb.id) {
+                    self.detail_loading = false;
+                    self.detail_error = None;
+                    self.request_cover(alb.cover_url(300));
+                    let trs = alb.all_tracks();
+                    self.prefetch_tracks(&trs, 24);
+                    self.album_detail = Some(alb);
+                }
+            }
+            CoreNotification::AlbumLoadFailed { album_id, error } => {
+                if matches!(&self.page, Page::Album(id) if id == &album_id) {
+                    self.detail_loading = false;
+                    self.detail_error = Some(error);
+                }
             }
             CoreNotification::PlaylistLoaded(pl) => {
-                self.detail_loading = false;
-                self.request_cover(pl.cover_url(300));
-                let trs: Vec<Track> = pl.tracks.iter().filter_map(|e| e.track.clone()).collect();
-                self.prefetch_tracks(&trs, 24);
-                self.playlist_rename_input = pl.title.clone();
-                self.playlist_detail = Some(pl);
+                if matches!(&self.page, Page::Playlist { owner_uid, kind } if *owner_uid == pl.owner_uid() && *kind == pl.kind) {
+                    self.detail_loading = false;
+                    self.detail_error = None;
+                    self.request_cover(pl.cover_url(300));
+                    let trs: Vec<Track> = pl.tracks.iter().filter_map(|e| e.track.clone()).collect();
+                    self.prefetch_tracks(&trs, 24);
+                    self.playlist_rename_input = pl.title.clone();
+                    self.playlist_detail = Some(pl);
+                }
+            }
+            CoreNotification::PlaylistLoadFailed {
+                owner_uid,
+                kind,
+                error,
+            } => {
+                if matches!(&self.page, Page::Playlist { owner_uid: o, kind: k } if *o == owner_uid && *k == kind) {
+                    self.detail_loading = false;
+                    self.detail_error = Some(error);
+                }
             }
             CoreNotification::LyricsLoaded(lyr) => {
                 if self.lyrics_track_id.as_deref() == Some(lyr.track_id.as_str()) {
@@ -360,11 +398,19 @@ impl YmApp {
                             c.translate_lyrics(tid, lines).await;
                         });
                     }
+                    if self.pip_window.is_some() {
+                        self.sync_pip_snapshot();
+                    }
                 }
             }
-            CoreNotification::LyricsFailed(e) => {
-                self.lyrics = None;
-                self.lyrics_error = Some(e);
+            CoreNotification::LyricsFailed { track_id, error } => {
+                if self.lyrics_track_id.as_deref() == Some(track_id.as_str()) {
+                    self.lyrics = None;
+                    self.lyrics_error = Some(error);
+                    if self.pip_window.is_some() {
+                        self.sync_pip_snapshot();
+                    }
+                }
             }
             CoreNotification::TrackCreditsLoaded { track_id, credits } => {
                 self.track_credits_loading = false;
@@ -480,41 +526,62 @@ impl YmApp {
         }
     }
 
-    pub(super) fn navigate(&mut self, target: Page, cx: &mut Context<Self>) {
+    fn activate_page(&mut self, force_reload: bool, cx: &mut Context<Self>) {
         self.close_all_popovers();
+        self.active_field = ActiveField::None;
+        self.input_select_all = false;
         self.confirm_delete_playlist = None;
+        self.confirm_delete_preset = None;
+        self.confirm_exit_multivibe = None;
+        self.confirm_import_backup = false;
         self.confirm_logout = false;
         self.fullscreen = false;
-        if self.page != target {
-            self.back_stack.push(self.page.clone());
-            if self.back_stack.len() > 30 {
-                self.back_stack.remove(0);
-            }
-            self.forward_stack.clear();
-            self.page = target.clone();
-            self.page_anim = 0.0;
-            self.center_scroll.reset();
+        self.track_tag_filter = None;
+        if self.page != Page::Settings {
+            self.cache_scan = None;
         }
         let c = self.core.clone();
-        match target {
+        match self.page.clone() {
             Page::Artist(id) => {
-                self.detail_loading = true;
-                self.artist_detail = None;
-                self.rt.spawn(async move { c.load_artist(id).await });
+                let already = !force_reload
+                    && self
+                        .artist_detail
+                        .as_ref()
+                        .is_some_and(|a| a.artist.id == id);
+                if !already {
+                    self.detail_loading = true;
+                    self.detail_error = None;
+                    self.artist_detail = None;
+                    self.rt.spawn(async move { c.load_artist(id).await });
+                }
             }
             Page::Album(id) => {
-                self.detail_loading = true;
-                self.album_detail = None;
-                self.rt.spawn(async move { c.load_album(id).await });
+                let already = !force_reload
+                    && self.album_detail.as_ref().is_some_and(|a| a.id == id);
+                if !already {
+                    self.detail_loading = true;
+                    self.detail_error = None;
+                    self.album_detail = None;
+                    self.rt.spawn(async move { c.load_album(id).await });
+                }
             }
             Page::Playlist { owner_uid, kind } => {
-                self.detail_loading = true;
-                self.playlist_detail = None;
-                self.rt
-                    .spawn(async move { c.load_playlist(owner_uid, kind).await });
+                let already = !force_reload
+                    && self
+                        .playlist_detail
+                        .as_ref()
+                        .is_some_and(|p| p.owner_uid() == owner_uid && p.kind == kind);
+                if !already {
+                    self.detail_loading = true;
+                    self.detail_error = None;
+                    self.playlist_detail = None;
+                    self.rt
+                        .spawn(async move { c.load_playlist(owner_uid, kind).await });
+                }
             }
             Page::Home => {
-                if !self.landing_loaded {
+                if force_reload || !self.landing_loaded || self.landing_error.is_some() {
+                    self.landing_error = None;
                     self.rt.spawn(async move { c.load_landing().await });
                 }
             }
@@ -527,7 +594,11 @@ impl YmApp {
                     self.rt.spawn(async move { c.load_rotor_catalog().await });
                 }
             }
-            Page::Collection(CollectionTab::Likes) => {}
+            Page::Settings => {
+                if self.cache_scan.is_none() {
+                    self.scan_cache_usage(cx);
+                }
+            }
             Page::Collection(CollectionTab::Albums) => {
                 let albs = self.ui.liked_albums.clone();
                 for a in albs.iter().take(30) {
@@ -571,13 +642,32 @@ impl YmApp {
         cx.notify();
     }
 
+    pub(super) fn reload_current_page(&mut self, cx: &mut Context<Self>) {
+        self.activate_page(true, cx);
+    }
+
+    pub(super) fn navigate(&mut self, target: Page, cx: &mut Context<Self>) {
+        let changed = self.page != target;
+        if changed {
+            self.back_stack.push(self.page.clone());
+            if self.back_stack.len() > 30 {
+                self.back_stack.remove(0);
+            }
+            self.forward_stack.clear();
+            self.page = target;
+            self.page_anim = 0.0;
+            self.center_scroll.reset();
+        }
+        self.activate_page(false, cx);
+    }
+
     pub(super) fn go_back(&mut self, cx: &mut Context<Self>) {
         if let Some(prev) = self.back_stack.pop() {
             self.forward_stack.push(self.page.clone());
             self.page = prev;
             self.page_anim = 0.0;
             self.center_scroll.reset();
-            cx.notify();
+            self.activate_page(false, cx);
         }
     }
 
@@ -587,13 +677,20 @@ impl YmApp {
             self.page = next;
             self.page_anim = 0.0;
             self.center_scroll.reset();
-            cx.notify();
+            self.activate_page(false, cx);
         }
     }
 
     pub(super) fn submit_search(&mut self, cx: &mut Context<Self>) {
+        self.active_field = ActiveField::None;
+        self.input_select_all = false;
+        self.fullscreen = false;
         let q = self.search_query.trim().to_string();
         if q.is_empty() {
+            self.search_result = None;
+            self.search_error = None;
+            self.search_loading = false;
+            cx.notify();
             return;
         }
         if self.page != Page::Search {
@@ -603,6 +700,7 @@ impl YmApp {
             self.center_scroll.reset();
         }
         self.search_loading = true;
+        self.search_error = None;
         let kind = self.search_tab.api_type().to_string();
         let c = self.core.clone();
         self.rt.spawn(async move { c.search(q, kind).await });
@@ -870,11 +968,15 @@ impl YmApp {
     pub(super) fn request_lyrics_translation(&mut self, cx: &mut Context<Self>) {
         if self.lyrics_translate_enabled {
             self.lyrics_translate_enabled = false;
-            self.sync_pip_snapshot();
+            self.lyrics_layouts = Default::default();
+            if self.pip_window.is_some() {
+                self.sync_pip_snapshot();
+            }
             cx.notify();
             return;
         }
         self.lyrics_translate_enabled = true;
+        self.lyrics_layouts = Default::default();
         let Some(ref lyr) = self.lyrics else {
             self.ensure_lyrics_for_current();
             cx.notify();
@@ -883,7 +985,9 @@ impl YmApp {
         if self.lyrics_translations_track_id.as_deref() == Some(lyr.track_id.as_str())
             && self.lyrics_translations.len() == lyr.lines.len()
         {
-            self.sync_pip_snapshot();
+            if self.pip_window.is_some() {
+                self.sync_pip_snapshot();
+            }
             cx.notify();
             return;
         }
@@ -1061,7 +1165,7 @@ impl YmApp {
                         .liked_tracks
                         .iter()
                         .filter(|t| {
-                            t.title.to_lowercase().contains(&q)
+                            t.display_title().to_lowercase().contains(&q)
                                 || t.artist_names().to_lowercase().contains(&q)
                                 || t.album_title().to_lowercase().contains(&q)
                         })
@@ -1128,7 +1232,17 @@ impl YmApp {
         seed_hint: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        let tracks = self.tracks_for_source(source);
+        let base = self.tracks_for_source(source);
+        let tracks: Vec<Track> = if self.has_active_track_view_transform()
+            && matches!(source, TrackSource::LikedFiltered | TrackSource::Playlist)
+        {
+            self.apply_track_sort_and_tag_filter(&base)
+                .into_iter()
+                .map(|(_, t)| t)
+                .collect()
+        } else {
+            base
+        };
         if tracks.is_empty() {
             return;
         }
@@ -1141,7 +1255,17 @@ impl YmApp {
     }
 
     pub(super) fn play_source_dj_mix(&mut self, source: TrackSource, cx: &mut Context<Self>) {
-        let tracks = self.tracks_for_source(source);
+        let base = self.tracks_for_source(source);
+        let tracks: Vec<Track> = if self.has_active_track_view_transform()
+            && matches!(source, TrackSource::LikedFiltered | TrackSource::Playlist)
+        {
+            self.apply_track_sort_and_tag_filter(&base)
+                .into_iter()
+                .map(|(_, t)| t)
+                .collect()
+        } else {
+            base
+        };
         if tracks.is_empty() {
             return;
         }
@@ -1179,16 +1303,28 @@ impl YmApp {
     }
 
     pub(super) fn submit_token(&mut self, cx: &mut Context<Self>) {
+        if self.auth_busy {
+            return;
+        }
         if let Some(tok) = parse_token_input(&self.token_input) {
             self.cancel_auth_flows();
             self.auth_busy = true;
             self.auth_error = None;
+            let epoch = self.auth_epoch;
             let c = self.core.clone();
-            self.rt.spawn(async move {
-                if let Err(e) = c.login_with_token(tok).await {
-                    c.emit(CoreNotification::AuthRequired(Some(e.to_string())));
+            let rx = self.rt.spawn(async move { c.login_with_token(tok).await });
+            cx.spawn(async move |this, cx| {
+                if let Ok(Err(e)) = rx.await {
+                    let _ = this.update(cx, |this, cx| {
+                        if this.auth_epoch == epoch {
+                            this.auth_busy = false;
+                            this.auth_error = Some(e.to_string());
+                            cx.notify();
+                        }
+                    });
                 }
-            });
+            })
+            .detach();
         } else {
             self.auth_error = Some("Вставь токен y0_... или URL после редиректа".into());
         }
@@ -1197,7 +1333,9 @@ impl YmApp {
 
     pub(super) fn handle_key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let ks = &ev.keystroke;
-        let key = ks.key.as_str();
+        let key_lower = ks.key.to_lowercase();
+        let key = key_lower.as_str();
+        let cmd = ks.modifiers.control || ks.modifiers.platform;
 
         // macOS standard Cmd+Q / Cmd+H / Cmd+W (including Russian layout equivalents)
         if ks.modifiers.platform && !ks.modifiers.control && !ks.modifiers.alt {
@@ -1221,7 +1359,8 @@ impl YmApp {
         }
 
         // Ctrl+K / Cmd+K -> Power Bar Spotlight Command Palette
-        if (ks.modifiers.control || ks.modifiers.platform)
+        if cmd
+            && !ks.modifiers.alt
             && (key == "k" || key == "л")
             && self.ui.settings.modules.power_bar
             && !self.auth_required
@@ -1230,24 +1369,34 @@ impl YmApp {
             if self.power_bar_open {
                 self.power_bar_query.clear();
                 self.power_bar_selected = 0;
+                self.power_bar_scroll.scroll_to_item(0);
                 self.close_all_popovers();
+                self.input_modal = None;
+                self.playlist_picker_track = None;
                 self.active_field = ActiveField::PowerBar;
+                self.input_select_all = false;
             } else if self.active_field == ActiveField::PowerBar {
                 self.active_field = ActiveField::None;
+                self.input_select_all = false;
             }
             cx.notify();
             return;
         }
-        // Ctrl+F -> focus search bar
-        if (ks.modifiers.control || ks.modifiers.platform) && (key == "f" || key == "а") {
+        // Ctrl+F -> focus search bar (only outside Auth screen)
+        if cmd && !ks.modifiers.alt && (key == "f" || key == "а") && !self.auth_required {
             self.power_bar_open = false;
+            self.power_bar_query.clear();
+            self.input_modal = None;
+            self.playlist_picker_track = None;
+            self.close_all_popovers();
             self.active_field = ActiveField::Search;
+            self.input_select_all = !self.search_query.is_empty();
             self.fullscreen = false;
             cx.notify();
             return;
         }
         // UI Scaling hotkeys: Ctrl + / Ctrl - / Ctrl 0
-        if ks.modifiers.control || ks.modifiers.platform {
+        if cmd && !ks.modifiers.alt {
             match key {
                 "=" | "+" => {
                     self.set_ui_scale(self.ui_scale + 0.05, cx);
@@ -1264,28 +1413,57 @@ impl YmApp {
                 _ => {}
             }
         }
-        // Alt+Left / Alt+Right browser-style history navigation
-        if ks.modifiers.alt && key == "left" {
-            self.go_back(cx);
-            return;
+        // Alt+Left / Alt+Right browser-style history navigation (only outside Auth/modals/inputs)
+        if ks.modifiers.alt
+            && !cmd
+            && !self.auth_required
+            && self.active_field == ActiveField::None
+            && self.input_modal.is_none()
+            && self.playlist_picker_track.is_none()
+        {
+            if key == "left" {
+                self.go_back(cx);
+                return;
+            }
+            if key == "right" {
+                self.go_forward(cx);
+                return;
+            }
         }
-        if ks.modifiers.alt && key == "right" {
-            self.go_forward(cx);
-            return;
-        }
+        // Layered Escape: dismiss topmost surface only, never nuke Fullscreen from behind a modal.
         if key == "escape" {
-            self.power_bar_open = false;
-            self.power_bar_query.clear();
-            self.power_bar_selected = 0;
-            self.fullscreen = false;
-            self.playlist_picker_track = None;
-            self.close_all_popovers();
-            self.input_modal = None;
-            self.active_field = ActiveField::None;
+            self.input_select_all = false;
+            if self.power_bar_open {
+                self.close_power_bar();
+            } else if self.input_modal.is_some() {
+                self.input_modal = None;
+                self.active_field = ActiveField::None;
+            } else if self.playlist_picker_track.is_some() {
+                self.playlist_picker_track = None;
+            } else if self.context_menu.is_some()
+                || self.lib_context_menu.is_some()
+                || self.artist_context_menu.is_some()
+                || self.folder_context_menu.is_some()
+            {
+                self.context_menu = None;
+                self.lib_context_menu = None;
+                self.artist_context_menu = None;
+                self.folder_context_menu = None;
+            } else if self.folder_popover.is_some() {
+                self.folder_popover = None;
+            } else if self.creating_playlist {
+                self.creating_playlist = false;
+                self.new_playlist_name.clear();
+                self.active_field = ActiveField::None;
+            } else if self.active_field != ActiveField::None {
+                self.active_field = ActiveField::None;
+            } else if self.fullscreen {
+                self.fullscreen = false;
+            }
             cx.notify();
             return;
         }
-        if key == "f11" {
+        if key == "f11" && !self.auth_required && self.input_modal.is_none() {
             self.fullscreen = !self.fullscreen;
             if self.fullscreen {
                 self.ensure_lyrics_for_current();
@@ -1294,16 +1472,89 @@ impl YmApp {
             return;
         }
 
-        // If typing in an active text input, handle UTF-8 text editing + Ctrl+V paste!
+        // If typing in an active text input, handle UTF-8 text editing + Ctrl+A/C/X/V/Backspace!
         if self.active_field != ActiveField::None {
-            if (ks.modifiers.control || ks.modifiers.platform) && (key == "v" || key == "м") {
-                if let Some(item) = cx.read_from_clipboard()
-                    && let Some(txt) = item.text() {
-                        let clean = txt.replace(['\r', '\n'], " ");
-                        self.active_text_mut().push_str(&clean);
+            if cmd && !ks.modifiers.alt {
+                match key {
+                    "a" | "ф" => {
+                        self.input_select_all = !self.active_text_mut().is_empty();
                         cx.notify();
+                        return;
                     }
-                return;
+                    "c" | "с" => {
+                        let txt = self.active_text_mut().clone();
+                        if !txt.is_empty() {
+                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(txt));
+                        }
+                        return;
+                    }
+                    "x" | "ч" => {
+                        let txt = self.active_text_mut().clone();
+                        if !txt.is_empty() {
+                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(txt));
+                            self.active_text_mut().clear();
+                            self.input_select_all = false;
+                            if self.active_field == ActiveField::PowerBar {
+                                self.power_bar_selected = 0;
+                                self.power_bar_scroll.scroll_to_item(0);
+                            } else if self.active_field == ActiveField::LikesFilter {
+                                self.center_scroll.reset();
+                            }
+                            cx.notify();
+                        }
+                        return;
+                    }
+                    "v" | "м" => {
+                        if let Some(item) = cx.read_from_clipboard()
+                            && let Some(txt) = item.text()
+                        {
+                            let clean: String = txt
+                                .chars()
+                                .map(|c| if c == '\r' || c == '\n' || c == '\t' { ' ' } else { c })
+                                .filter(|c| !c.is_control())
+                                .collect();
+                            if self.input_select_all {
+                                self.active_text_mut().clear();
+                                self.input_select_all = false;
+                            }
+                            self.active_text_mut().push_str(&clean);
+                            if self.active_field == ActiveField::PowerBar {
+                                self.power_bar_selected = 0;
+                                self.power_bar_scroll.scroll_to_item(0);
+                            } else if self.active_field == ActiveField::LikesFilter {
+                                self.center_scroll.reset();
+                            }
+                            cx.notify();
+                        }
+                        return;
+                    }
+                    "backspace" => {
+                        if self.input_select_all {
+                            self.active_text_mut().clear();
+                            self.input_select_all = false;
+                        } else {
+                            let s = self.active_text_mut();
+                            while s.ends_with(char::is_whitespace) {
+                                s.pop();
+                            }
+                            while let Some(c) = s.chars().last() {
+                                if c.is_whitespace() {
+                                    break;
+                                }
+                                s.pop();
+                            }
+                        }
+                        if self.active_field == ActiveField::PowerBar {
+                            self.power_bar_selected = 0;
+                            self.power_bar_scroll.scroll_to_item(0);
+                        } else if self.active_field == ActiveField::LikesFilter {
+                            self.center_scroll.reset();
+                        }
+                        cx.notify();
+                        return;
+                    }
+                    _ => {}
+                }
             }
             match key {
                 "up" if self.active_field == ActiveField::PowerBar => {
@@ -1312,136 +1563,167 @@ impl YmApp {
                 "down" if self.active_field == ActiveField::PowerBar => {
                     self.power_bar_move_selection(1, cx);
                 }
-                "backspace" => {
-                    self.active_text_mut().pop();
+                "backspace" | "delete" => {
+                    if self.input_select_all {
+                        self.active_text_mut().clear();
+                        self.input_select_all = false;
+                    } else {
+                        self.active_text_mut().pop();
+                    }
                     if self.active_field == ActiveField::PowerBar {
                         self.power_bar_selected = 0;
+                        self.power_bar_scroll.scroll_to_item(0);
                     }
-                    if self.active_field == ActiveField::LikesFilter
-                        || self.active_field == ActiveField::WaveStationSearch
-                    {
+                    if self.active_field == ActiveField::LikesFilter {
                         self.center_scroll.reset();
                     }
                     cx.notify();
                 }
-                "enter" => match self.active_field {
-                    ActiveField::PowerBar => self.power_bar_confirm(cx),
-                    ActiveField::Search => self.submit_search(cx),
-                    ActiveField::AuthToken => self.submit_token(cx),
-                    ActiveField::NewPlaylist => {
-                        let name = self.new_playlist_name.trim().to_string();
-                        if !name.is_empty() {
-                            self.creating_playlist = false;
-                            self.new_playlist_name.clear();
+                "enter" => {
+                    self.input_select_all = false;
+                    match self.active_field {
+                        ActiveField::PowerBar => self.power_bar_confirm(cx),
+                        ActiveField::Search => self.submit_search(cx),
+                        ActiveField::AuthToken => self.submit_token(cx),
+                        ActiveField::NewPlaylist => {
+                            let name = self.new_playlist_name.trim().to_string();
+                            if !name.is_empty() {
+                                self.creating_playlist = false;
+                                self.new_playlist_name.clear();
+                                self.active_field = ActiveField::None;
+                                let c = self.core.clone();
+                                self.rt.spawn(async move { c.create_playlist(name).await });
+                                cx.notify();
+                            }
+                        }
+                        ActiveField::RenamePlaylist => {
+                            if let Some(kind) = self.playlist_detail.as_ref().map(|p| p.kind) {
+                                let new_title = self.playlist_rename_input.trim().to_string();
+                                if !new_title.is_empty() {
+                                    self.active_field = ActiveField::None;
+                                    let c = self.core.clone();
+                                    self.rt.spawn(async move {
+                                        c.rename_playlist(kind, new_title).await
+                                    });
+                                    cx.notify();
+                                }
+                            }
+                        }
+                        ActiveField::ModalInput => self.submit_input_modal(cx),
+                        ActiveField::MultivibeJoin => {
+                            self.submit_multivibe_or_jam_join(cx);
+                        }
+                        ActiveField::AiPlaylistPrompt => self.trigger_ai_playlist_generate(cx),
+                        ActiveField::AiPlaylistGenreSearch => {
                             self.active_field = ActiveField::None;
-                            let c = self.core.clone();
-                            self.rt.spawn(async move { c.create_playlist(name).await });
+                            cx.notify();
+                        }
+                        ActiveField::AiPlaylistTitle => {
+                            self.active_field = ActiveField::None;
+                            cx.notify();
+                        }
+                        ActiveField::ModuleWledUrl
+                        | ActiveField::ModuleHaUrl
+                        | ActiveField::ModuleHaToken
+                        | ActiveField::ModuleHaEntity => {
+                            self.save_lights();
+                            self.active_field = ActiveField::None;
+                            self.show_toast("Настройки подсветки сохранены");
+                            cx.notify();
+                        }
+                        ActiveField::ModuleJamUrl => {
+                            let url = self.module_jam_url_input.trim().to_string();
+                            if !url.is_empty() {
+                                self.core.join_jam_room(url);
+                            }
+                            self.active_field = ActiveField::None;
+                            cx.notify();
+                        }
+                        ActiveField::ModuleBackupPath => {
+                            self.active_field = ActiveField::None;
+                            self.import_backup(cx);
+                        }
+                        ActiveField::ModuleCombineTitle => {
+                            self.active_field = ActiveField::None;
+                            cx.notify();
+                        }
+                        ActiveField::ModuleUncensorManifest => {
+                            let u = self.module_uncensor_manifest_input.trim().to_string();
+                            self.active_field = ActiveField::None;
+                            if !u.is_empty() {
+                                let is_remote =
+                                    u.starts_with("http://") || u.starts_with("https://");
+                                if is_remote && !self.ui.settings.modules.uncensor_external_warn_acked
+                                {
+                                    self.pending_uncensor_manifest = Some((truncate(&u, 32), u));
+                                } else {
+                                    let mut next = self
+                                        .ui
+                                        .settings
+                                        .modules
+                                        .effective_uncensor_manifest_urls();
+                                    if !next.iter().any(|x| x == &u) {
+                                        next.push(u);
+                                    }
+                                    self.ui.settings.modules.prefer_original_tracks = true;
+                                    self.ui.settings.modules.uncensor_manifest_urls = next;
+                                    self.ui.settings.modules.uncensor_manifest_url.clear();
+                                    self.module_uncensor_manifest_input.clear();
+                                    let saved =
+                                        self.ui.settings.modules.uncensor_manifest_urls.clone();
+                                    self.core.mutate_modules(|m| {
+                                        m.prefer_original_tracks = true;
+                                        m.uncensor_manifest_urls = saved;
+                                        m.uncensor_manifest_url.clear();
+                                    });
+                                    let c = self.core.clone();
+                                    self.rt.spawn(async move {
+                                        c.reload_uncensor_manifests(true).await
+                                    });
+                                }
+                            }
+                            cx.notify();
+                        }
+                        _ => {
+                            self.active_field = ActiveField::None;
                             cx.notify();
                         }
                     }
-                    ActiveField::RenamePlaylist => {
-                        if let Some(kind) = self.playlist_detail.as_ref().map(|p| p.kind) {
-                            let new_title = self.playlist_rename_input.trim().to_string();
-                            if !new_title.is_empty() {
-                                self.active_field = ActiveField::None;
-                                let c = self.core.clone();
-                                self.rt
-                                    .spawn(async move { c.rename_playlist(kind, new_title).await });
-                                cx.notify();
-                            }
-                        }
-                    }
-                    ActiveField::ModalInput => self.submit_input_modal(cx),
-                    ActiveField::MultivibeJoin => {
-                        self.submit_multivibe_or_jam_join(cx);
-                    }
-                    ActiveField::AiPlaylistPrompt => self.trigger_ai_playlist_generate(cx),
-                    ActiveField::AiPlaylistGenreSearch => {
-                        self.active_field = ActiveField::None;
-                        cx.notify();
-                    }
-                    ActiveField::AiPlaylistTitle => {
-                        self.active_field = ActiveField::None;
-                        cx.notify();
-                    }
-                    ActiveField::ModuleWledUrl
-                    | ActiveField::ModuleHaUrl
-                    | ActiveField::ModuleHaToken
-                    | ActiveField::ModuleHaEntity => {
-                        self.save_lights();
-                        self.active_field = ActiveField::None;
-                        self.show_toast("Настройки подсветки сохранены");
-                        cx.notify();
-                    }
-                    ActiveField::ModuleJamUrl => {
-                        let url = self.module_jam_url_input.trim().to_string();
-                        if !url.is_empty() {
-                            self.core.join_jam_room(url);
-                        }
-                        self.active_field = ActiveField::None;
-                        cx.notify();
-                    }
-                    ActiveField::ModuleBackupPath => {
-                        self.active_field = ActiveField::None;
-                        self.import_backup(cx);
-                    }
-                    ActiveField::ModuleCombineTitle => {
-                        self.active_field = ActiveField::None;
-                        cx.notify();
-                    }
-                    ActiveField::ModuleUncensorManifest => {
-                        let u = self.module_uncensor_manifest_input.trim().to_string();
-                        self.active_field = ActiveField::None;
-                        if !u.is_empty() {
-                            let is_remote = u.starts_with("http://") || u.starts_with("https://");
-                            if is_remote && !self.ui.settings.modules.uncensor_external_warn_acked {
-                                self.pending_uncensor_manifest = Some((truncate(&u, 32), u));
-                            } else {
-                                let mut next = self.ui.settings.modules.effective_uncensor_manifest_urls();
-                                if !next.iter().any(|x| x == &u) {
-                                    next.push(u);
-                                }
-                                self.ui.settings.modules.uncensor_manifest_urls = next;
-                                self.ui.settings.modules.uncensor_manifest_url.clear();
-                                self.module_uncensor_manifest_input.clear();
-                                let saved = self.ui.settings.modules.uncensor_manifest_urls.clone();
-                                self.core.mutate_modules(|m| {
-                                    m.uncensor_manifest_urls = saved;
-                                    m.uncensor_manifest_url.clear();
-                                });
-                                let c = self.core.clone();
-                                self.rt.spawn(async move { c.reload_uncensor_manifests(true).await });
-                            }
-                        }
-                        cx.notify();
-                    }
-                    _ => {
-                        self.active_field = ActiveField::None;
-                        cx.notify();
-                    }
-                },
+                }
                 _ => {
-                    if !ks.modifiers.control && !ks.modifiers.alt && !ks.modifiers.platform
+                    if !cmd
+                        && !ks.modifiers.alt
                         && let Some(ref ch) = ks.key_char
-                            && !ch.chars().any(|c| c.is_control()) {
-                                self.active_text_mut().push_str(ch);
-                                if self.active_field == ActiveField::PowerBar {
-                                    self.power_bar_selected = 0;
-                                }
-                                if self.active_field == ActiveField::LikesFilter
-                                    || self.active_field == ActiveField::WaveStationSearch
-                                {
-                                    self.center_scroll.reset();
-                                }
-                                cx.notify();
-                            }
+                        && !ch.chars().any(|c| c.is_control())
+                    {
+                        if self.input_select_all {
+                            self.active_text_mut().clear();
+                            self.input_select_all = false;
+                        }
+                        self.active_text_mut().push_str(ch);
+                        if self.active_field == ActiveField::PowerBar {
+                            self.power_bar_selected = 0;
+                            self.power_bar_scroll.scroll_to_item(0);
+                        }
+                        if self.active_field == ActiveField::LikesFilter {
+                            self.center_scroll.reset();
+                        }
+                        cx.notify();
+                    }
                 }
             }
             return;
         }
 
-        // Global playback shortcuts when no text input is focused
-        if !self.auth_required {
+        // Global playback shortcuts only when no modifiers, no auth screen, and no blocking modal/menu
+        let modal_blocking = self.input_modal.is_some()
+            || self.playlist_picker_track.is_some()
+            || self.context_menu.is_some()
+            || self.lib_context_menu.is_some()
+            || self.artist_context_menu.is_some()
+            || self.folder_context_menu.is_some()
+            || self.folder_popover.is_some();
+        if !self.auth_required && !cmd && !ks.modifiers.alt && !modal_blocking {
             match key {
                 "space" => {
                     self.core.toggle_play_pause();

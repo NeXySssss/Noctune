@@ -24,21 +24,6 @@ const RU_MONTHS_GEN: [&str; 12] = [
     "декабря",
 ];
 
-fn plural_ru<'a>(n: i64, one: &'a str, few: &'a str, many: &'a str) -> &'a str {
-    let abs = n.unsigned_abs();
-    let rem100 = abs % 100;
-    let rem10 = abs % 10;
-    if (11..=14).contains(&rem100) {
-        many
-    } else if rem10 == 1 {
-        one
-    } else if (2..=4).contains(&rem10) {
-        few
-    } else {
-        many
-    }
-}
-
 fn format_ru_date_from_utc(dt_utc: DateTime<Utc>) -> String {
     let local = dt_utc.with_timezone(&Local);
     let month = RU_MONTHS_GEN
@@ -79,7 +64,7 @@ fn format_days_remaining(iso: &str, now: DateTime<Utc>) -> Option<(i64, String)>
     let label = if days == 0 {
         "истекает сегодня".to_string()
     } else {
-        let word = plural_ru(days, "день", "дня", "дней");
+        let word = theme::plural_ru(days, "день", "дня", "дней");
         format!("осталось {days} {word}")
     };
     Some((days, label))
@@ -115,7 +100,7 @@ fn format_duration_days(days: u32) -> Option<String> {
         175..=186 => Some("за 6 мес.".into()),
         360..=370 => Some("в год".into()),
         n => {
-            let word = plural_ru(i64::from(n), "день", "дня", "дней");
+            let word = theme::plural_ru(i64::from(n), "день", "дня", "дней");
             Some(format!("на {n} {word}"))
         }
     }
@@ -184,9 +169,40 @@ impl YmApp {
             return div()
                 .px_6()
                 .py_8()
-                .text_sm()
-                .text_color(theme::text_secondary())
-                .child("Аккаунт не загружен.");
+                .flex()
+                .flex_col()
+                .items_start()
+                .gap_3()
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(theme::text_secondary())
+                        .child("Аккаунт не загружен."),
+                )
+                .child(
+                    div()
+                        .id("prof_empty_refresh_btn")
+                        .px_4()
+                        .h(self.spx(34.))
+                        .rounded_full()
+                        .bg(accent)
+                        .hover(move |s| s.bg(accent_hover))
+                        .active(|s| s.opacity(0.78))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .text_xs()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(ink)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.trigger_profile_refresh(cx);
+                        }))
+                        .child(if self.profile_refreshing {
+                            "Обновляю…"
+                        } else {
+                            "Обновить статус"
+                        }),
+                );
         };
 
         let display_name = acc.best_display_name();
@@ -285,6 +301,8 @@ impl YmApp {
                         div()
                             .flex_1()
                             .min_w(self.spx(220.))
+                            .max_w_full()
+                            .overflow_hidden()
                             .flex()
                             .flex_col()
                             .gap_1p5()
@@ -330,12 +348,17 @@ impl YmApp {
                             )
                             .child(
                                 div()
+                                    .w_full()
+                                    .min_w_0()
                                     .flex()
                                     .flex_wrap()
                                     .items_center()
                                     .gap_3()
                                     .child(
                                         div()
+                                            .max_w_full()
+                                            .min_w_0()
+                                            .truncate()
                                             .text_size(self.spx(30.0))
                                             .font_weight(FontWeight::EXTRA_BOLD)
                                             .text_color(theme::white())
@@ -386,6 +409,9 @@ impl YmApp {
                             .when(!meta_parts.is_empty(), |d| {
                                 d.child(
                                     div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .truncate()
                                         .text_xs()
                                         .text_color(theme::text_secondary())
                                         .child(meta_parts.join(" • ")),
@@ -573,6 +599,7 @@ impl YmApp {
             div()
                 .flex_1()
                 .min_w(self.spx(148.))
+                .overflow_hidden()
                 .p_3p5()
                 .rounded(px(10.))
                 .bg(recessed)
@@ -583,6 +610,9 @@ impl YmApp {
                 .gap_1()
                 .child(
                     div()
+                        .w_full()
+                        .min_w_0()
+                        .truncate()
                         .text_size(self.spx(11.0))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme::text_muted())
@@ -590,6 +620,9 @@ impl YmApp {
                 )
                 .child(
                     div()
+                        .w_full()
+                        .min_w_0()
+                        .truncate()
                         .text_sm()
                         .font_weight(FontWeight::BOLD)
                         .text_color(value_col)
@@ -611,12 +644,15 @@ impl YmApp {
                     .as_deref()
                     .and_then(format_ru_date)
                     .unwrap_or_else(|| "не указана".into());
-                let headline = if finished {
+                let rem = expires.as_deref().and_then(|d| format_days_remaining(d, now));
+                let is_expired = rem.as_ref().is_some_and(|(days, _)| *days < 0);
+                let headline = if is_expired {
+                    format!("Завершилась {date_str}")
+                } else if finished {
                     format!("Закончится {date_str}")
                 } else {
                     format!("Продление {date_str}")
                 };
-                let rem = expires.as_deref().and_then(|d| format_days_remaining(d, now));
                 let badge = rem.map(|(days, txt)| {
                     let col = if days < 0 {
                         theme::danger_red()
@@ -639,12 +675,12 @@ impl YmApp {
                     ),
                     (
                         "Автопродление",
-                        if finished {
+                        if finished || is_expired {
                             "Отключено".into()
                         } else {
                             "Включено".into()
                         },
-                        if finished {
+                        if finished || is_expired {
                             theme::text_secondary()
                         } else {
                             theme::badge_green()
@@ -665,7 +701,9 @@ impl YmApp {
                 }
                 SubscriptionCardData {
                     headline,
-                    subtext: Some(if finished {
+                    subtext: Some(if is_expired {
+                        "Срок действия подписки истёк.".into()
+                    } else if finished {
                         "Автопродление отключено — после этой даты подписка завершится.".into()
                     } else {
                         "Подписка активна и продлевается автоматически.".into()
@@ -705,7 +743,7 @@ impl YmApp {
                 SubscriptionCardData {
                     headline: "Семейная подписка активна".into(),
                     subtext: Some(
-                        "Вы состоите в семейной группе Яндекс Плюса — точная дата списания и продления видна только владельцу группы (API Яндекса обновляет подтверждение доступа каждые 7 дней)."
+                        "Ты состоишь в семейной группе Яндекс Плюса — точная дата списания и продления видна только владельцу группы (API Яндекса обновляет подтверждение доступа каждые 7 дней)."
                             .into(),
                     ),
                     countdown_badge: Some(("Активна".into(), theme::badge_green())),
@@ -717,17 +755,23 @@ impl YmApp {
                 remainder_days,
             } => {
                 let date_str = end.as_deref().and_then(format_ru_date);
-                let headline = if let Some(ref d) = date_str {
+                let rem = end.as_deref().and_then(|d| format_days_remaining(d, now));
+                let is_expired = rem.as_ref().is_some_and(|(days, _)| *days < 0);
+                let headline = if is_expired {
+                    if let Some(ref d) = date_str {
+                        format!("Завершилась {d}")
+                    } else {
+                        "Срок действия подписки истёк".into()
+                    }
+                } else if let Some(ref d) = date_str {
                     format!("Закончится {d}")
                 } else if let Some(days) = remainder_days {
-                    let word = plural_ru(i64::from(days), "день", "дня", "дней");
+                    let word = theme::plural_ru(i64::from(days), "день", "дня", "дней");
                     format!("Осталось {days} {word}")
                 } else {
                     "Подписка активна".into()
                 };
-                let badge = end
-                    .as_deref()
-                    .and_then(|d| format_days_remaining(d, now))
+                let badge = rem
                     .map(|(days, txt)| {
                         let col = if days < 0 {
                             theme::danger_red()
@@ -740,7 +784,7 @@ impl YmApp {
                     })
                     .or_else(|| {
                         remainder_days.map(|days| {
-                            let word = plural_ru(i64::from(days), "день", "дня", "дней");
+                            let word = theme::plural_ru(i64::from(days), "день", "дня", "дней");
                             let col = if days <= 7 {
                                 rgb(0xf59e0b).into()
                             } else {
@@ -752,11 +796,19 @@ impl YmApp {
                 let tiles = vec![
                     ("Тип подписки", "Предоплаченный Плюс".into(), theme::white()),
                     ("Автопродление", "Отключено".into(), theme::text_secondary()),
-                    ("Музыка и Lossless", "Доступны".into(), theme::badge_green()),
+                    if is_expired {
+                        ("Статус", "Истекла".into(), theme::danger_red())
+                    } else {
+                        ("Музыка и Lossless", "Доступны".into(), theme::badge_green())
+                    },
                 ];
                 SubscriptionCardData {
                     headline,
-                    subtext: Some("Разовая или подарочная подписка без автоматического списания.".into()),
+                    subtext: Some(if is_expired {
+                        "Срок действия подписки истёк.".into()
+                    } else {
+                        "Разовая или подарочная подписка без автоматического списания.".into()
+                    }),
                     countdown_badge: badge,
                     tiles,
                 }

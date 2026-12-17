@@ -4,7 +4,7 @@ use crate::icons::{icon, Icon};
 use crate::theme::{self};
 use crate::widgets::soft_card_shadow;
 use gpui::{
-    div, prelude::*, px, rgb, rgba,
+    div, prelude::*, px, rgba,
     Context, FontWeight, MouseButton, SharedString, Window,
 };
 use ym_api::Track;
@@ -45,7 +45,7 @@ impl YmApp {
         let has_override = !existing_override.is_empty();
 
         let menu_w = self.s(264.0);
-        let mut base_h = 252.0;
+        let mut base_h = 284.0;
         if first_artist_id.is_some() {
             base_h += 32.0;
         }
@@ -108,7 +108,7 @@ impl YmApp {
                         .flex_1()
                         .min_w_0()
                         .truncate()
-                        .text_size(px(12.5))
+                        .text_xs()
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(fg)
                         .child(label),
@@ -124,7 +124,7 @@ impl YmApp {
         let tr4 = track.clone();
         let tr5 = track.clone();
         let tr6 = track.clone();
-        let menu_max_h = (self.viewport_h - min_top - 12.0).max(180.0);
+        let menu_max_h = (self.viewport_h - top_y - 12.0).max(160.0);
 
         let mut card = div()
             .id("ctx_menu_card")
@@ -231,6 +231,7 @@ impl YmApp {
                 false,
                 Box::new(cx.listener(move |this, _, _, cx| {
                     this.context_menu = None;
+                    this.modal_scroll.reset();
                     this.playlist_picker_track = Some(tr3.clone());
                     cx.notify();
                 })),
@@ -242,10 +243,14 @@ impl YmApp {
                 false,
                 Box::new(cx.listener(move |this, _, _, cx| {
                     this.context_menu = None;
-                    this.show_toast(format!("Скачиваю «{}»...", tr4.title));
-                    let c = this.core.clone();
-                    let t = tr4.clone();
-                    this.rt.spawn(async move { c.download_offline_track(t).await });
+                    if offline {
+                        this.show_toast("Трек уже сохранён офлайн");
+                    } else {
+                        this.show_toast(format!("Скачиваю «{}»...", tr4.title));
+                        let c = this.core.clone();
+                        let t = tr4.clone();
+                        this.rt.spawn(async move { c.download_offline_track(t).await });
+                    }
                     cx.notify();
                 })),
             ))
@@ -416,7 +421,7 @@ impl YmApp {
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .text_size(px(12.5))
+                            .text_xs()
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(if has_override {
                                 theme::accent_gold()
@@ -495,6 +500,7 @@ impl YmApp {
         }
 
         if let Some(kind) = removable_playlist_kind {
+            let track_id_rem = track.id.clone();
             card = card.child(item_row(
                 "ctx_rem",
                 Icon::Close,
@@ -503,8 +509,9 @@ impl YmApp {
                 Box::new(cx.listener(move |this, _, _, cx| {
                     this.context_menu = None;
                     let c = this.core.clone();
+                    let tid = track_id_rem.clone();
                     this.rt
-                        .spawn(async move { c.remove_track_from_playlist(kind, idx).await });
+                        .spawn(async move { c.remove_track_from_playlist(kind, idx, Some(tid)).await });
                     cx.notify();
                 })),
             ));
@@ -567,7 +574,14 @@ impl YmApp {
         } else {
             None
         };
-        let est_h = self.s(296.0 + (self.ui.settings.folders.len() as f32) * 34.0);
+        let mut base_h = 296.0 + (self.ui.settings.folders.len() as f32) * 34.0;
+        if has_custom {
+            base_h += 36.0;
+        }
+        if cur_folder_id.is_some() {
+            base_h += 34.0;
+        }
+        let est_h = self.s(base_h);
         let left_x = menu
             .x
             .min((self.viewport_w - menu_w - 12.0).max(8.0))
@@ -593,7 +607,7 @@ impl YmApp {
         );
         let wave_cover = menu.cover_url.clone();
 
-        let lib_max_h = (self.viewport_h - min_top - 12.0).max(180.0);
+        let lib_max_h = (self.viewport_h - top_y - 12.0).max(160.0);
         let mut card = div()
             .id("lib_ctx_card")
             .absolute()
@@ -957,17 +971,16 @@ impl YmApp {
             .min((self.viewport_h - max_h - 90.0).max(min_top))
             .max(min_top);
 
-        let mut rows = div()
-            .id("fld_pop_scroll")
-            .track_scroll(&self.folder_scroll)
+        let rows_max_h = (self.viewport_h - top_y - 110.0).clamp(140.0, self.s(340.0));
+        let mut rows_inner = div()
+            .w_full()
+            .min_h_full()
             .on_scroll(cx.listener(|this, ev: &gpui::ScrollEvent, _, cx| {
                 cx.stop_propagation();
                 if this.folder_scroll.on_wheel(ev) {
                     cx.notify();
                 }
             }))
-            .max_h(px(self.s(340.0)))
-            .overflow_y_scroll()
             .flex()
             .flex_col()
             .gap_1();
@@ -986,7 +999,7 @@ impl YmApp {
                     let cov = alb.cover_url(300);
                     let wave_seed = format!("album:{aid}");
 
-                    rows = rows.child(
+                    rows_inner = rows_inner.child(
                         div()
                             .id(SharedString::from(format!("fpop_item_{idx}")))
                             .flex()
@@ -1049,6 +1062,7 @@ impl YmApp {
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         cx.stop_propagation();
                                         let key_m = k_rm.clone();
+                                        this.ui.settings.remove_item_from_folders(&key_m);
                                         this.core.mutate_settings(|s| {
                                             s.remove_item_from_folders(&key_m);
                                         });
@@ -1077,7 +1091,7 @@ impl YmApp {
                             let cov = pl.cover_url(300);
                             let wave_seed = format!("playlist:{owner}_{kind}");
 
-                            rows = rows.child(
+                            rows_inner = rows_inner.child(
                                 div()
                                     .id(SharedString::from(format!("fpop_item_{idx}")))
                                     .flex()
@@ -1146,6 +1160,7 @@ impl YmApp {
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 cx.stop_propagation();
                                                 let key_m = k_rm.clone();
+                                                this.ui.settings.remove_item_from_folders(&key_m);
                                                 this.core.mutate_settings(|s| {
                                                     s.remove_item_from_folders(&key_m);
                                                 });
@@ -1163,16 +1178,23 @@ impl YmApp {
         }
 
         if shown == 0 {
-            rows = rows.child(
+            rows_inner = rows_inner.child(
                 div()
                     .py_6()
                     .px_3()
                     .text_xs()
                     .text_color(theme::text_muted())
                     .text_center()
-                    .child("Папка пуста — перетащи сюда альбом/плейлист или добавь через ПКМ"),
+                    .child("Папка пуста — перетащи альбом/плейлист на папку в медиатеке или добавь через ПКМ"),
             );
         }
+
+        let rows = div()
+            .id("fld_pop_scroll")
+            .track_scroll(&self.folder_scroll)
+            .max_h(px(rows_max_h))
+            .overflow_y_scroll()
+            .child(rows_inner);
 
         let card = div()
             .id("fld_pop_card")
@@ -1182,7 +1204,7 @@ impl YmApp {
             .w(px(pop_w))
             .p_3()
             .rounded(px(12.))
-            .bg(rgb(0x242424))
+            .bg(theme::bg_popover())
             .border_1()
             .border_color(rgba(0xffffff20))
             .shadow(soft_card_shadow())
@@ -1537,7 +1559,7 @@ impl YmApp {
             .w(px(menu_w))
             .p_1p5()
             .rounded(px(10.))
-            .bg(rgb(0x282828))
+            .bg(theme::bg_popover())
             .border_1()
             .border_color(rgba(0xffffff1c))
             .shadow(soft_card_shadow())
@@ -1713,9 +1735,10 @@ impl YmApp {
             .child(
                 div()
                     .w(self.spx(420.))
+                    .max_w(px((self.viewport_w - 32.0).max(280.0)))
                     .p_5()
                     .rounded(px(14.))
-                    .bg(rgb(0x242424))
+                    .bg(theme::bg_popover())
                     .border_1()
                     .border_color(rgba(0xffffff1e))
                     .shadow(soft_card_shadow())
@@ -1826,17 +1849,15 @@ impl YmApp {
     pub(super) fn render_playlist_picker(&self, track: &Track, cx: &mut Context<Self>) -> impl IntoElement {
         let my_uid = self.ui.account.as_ref().map(|a| a.account.uid).unwrap_or(0);
         let list_max_h = (self.viewport_h - 180.0).clamp(160.0, 360.0);
-        let mut list = div()
-            .id("picker_scroll")
-            .track_scroll(&self.modal_scroll)
+        let mut list_inner = div()
+            .w_full()
+            .min_h_full()
             .on_scroll(cx.listener(|this, ev: &gpui::ScrollEvent, _, cx| {
                 cx.stop_propagation();
                 if this.modal_scroll.on_wheel(ev) {
                     cx.notify();
                 }
             }))
-            .max_h(px(list_max_h))
-            .overflow_y_scroll()
             .flex()
             .flex_col()
             .gap_1();
@@ -1848,7 +1869,8 @@ impl YmApp {
             editable_count += 1;
             let kind = pl.kind;
             let tr = track.clone();
-            list = list.child(
+            let disp_title = self.item_display_name(&playlist_key(pl.owner_uid(), pl.kind), &pl.title);
+            list_inner = list_inner.child(
                 div()
                     .id(SharedString::from(format!("pick_pl_{i}")))
                     .flex()
@@ -1867,23 +1889,44 @@ impl YmApp {
                         cx.notify();
                     }))
                     .child(self.cover_img(pl.cover_url(100), 38.0, 5.0))
-                    .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(pl.title.clone())),
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(disp_title),
+                    ),
             );
         }
         if editable_count == 0 {
-            list = list.child(
+            let empty_hint = if self.layout_mode() == ym_cache::LayoutMode::MobileHub {
+                "Нет своих плейлистов. Создай новый плейлист в Медиатеке."
+            } else {
+                "Нет своих плейлистов. Создай новый в боковой панели."
+            };
+            list_inner = list_inner.child(
                 div()
                     .py_6()
                     .text_sm()
                     .text_color(theme::text_muted())
-                    .child("Нет своих плейлистов. Создай новый в боковой панели."),
+                    .child(empty_hint),
             );
         }
+        let list = div()
+            .id("picker_scroll")
+            .track_scroll(&self.modal_scroll)
+            .max_h(px(list_max_h))
+            .overflow_y_scroll()
+            .child(list_inner);
 
         div()
             .id("picker_backdrop")
             .absolute()
             .inset_0()
+            .occlude()
+            .on_scroll(|_, _, cx| cx.stop_propagation())
             .bg(rgba(0x000000aa))
             .flex()
             .items_center()
@@ -1891,6 +1934,15 @@ impl YmApp {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.playlist_picker_track = None;
+                    cx.notify();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
                     this.playlist_picker_track = None;
                     cx.notify();
                 }),
@@ -1909,20 +1961,26 @@ impl YmApp {
                     .flex_col()
                     .gap_3()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .justify_between()
+                            .gap_2()
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
                                     .text_base()
                                     .font_weight(FontWeight::BOLD)
-                                    .child(format!("Добавить «{}»", truncate(&track.title, 24))),
+                                    .child(format!("Добавить «{}»", track.display_title())),
                             )
                             .child(
                                 div()
                                     .id("pick_close")
+                                    .flex_shrink_0()
                                     .p_1()
                                     .rounded_full()
                                     .hover(|s| s.bg(theme::bg_row_hover()))

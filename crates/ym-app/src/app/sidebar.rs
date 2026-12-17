@@ -42,6 +42,9 @@ impl YmApp {
                 ))
                 .child(
                     div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
                         .text_sm()
                         .font_weight(if active {
                             FontWeight::BOLD
@@ -91,6 +94,7 @@ impl YmApp {
                         div()
                             .id("nav_wave")
                             .flex_1()
+                            .min_w_0()
                             .flex()
                             .items_center()
                             .gap_3()
@@ -104,12 +108,13 @@ impl YmApp {
                             .child(if wave_playing {
                                 div()
                                     .w(px(19.))
+                                    .flex_shrink_0()
                                     .flex()
                                     .items_center()
                                     .justify_center()
                                     .child(eq_bars(true, theme::accent_gold(), 15.0))
                             } else {
-                                div().child(icon(
+                                div().flex_shrink_0().child(icon(
                                     Icon::Wave,
                                     19.0,
                                     if self.ui.wave_active || self.page == Page::Wave {
@@ -121,6 +126,9 @@ impl YmApp {
                             })
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
                                     .text_sm()
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(if self.ui.wave_active || self.page == Page::Wave {
@@ -135,6 +143,7 @@ impl YmApp {
                         div()
                             .id("nav_wave_play")
                             .size(px(30.))
+                            .flex_shrink_0()
                             .rounded_full()
                             .bg(theme::accent_gold())
                             .hover(|s| s.bg(theme::accent_gold_hover()))
@@ -222,7 +231,9 @@ impl YmApp {
             let active = self.sidebar_filter == f;
             div()
                 .id(id)
-                .when(embedded_in_hub, |d| d.flex_1().h(px(28.)).rounded(px(7.)))
+                .when(embedded_in_hub, |d| {
+                    d.flex_1().min_w_0().px_1().h(self.spx(26.)).rounded(px(7.))
+                })
                 .when(!embedded_in_hub, |d| d.px_3().py_1().rounded_full())
                 .flex()
                 .items_center()
@@ -276,24 +287,21 @@ impl YmApp {
                     }
                     cx.notify();
                 }))
-                .child(label)
+                .child(div().min_w_0().max_w_full().truncate().child(label))
         };
 
         let mut lib_list = div()
-            .id("sidebar_lib_scroll")
-            .track_scroll(&self.sidebar_scroll)
+            .w_full()
+            .min_h_full()
             .on_scroll(cx.listener(|this, ev: &gpui::ScrollEvent, _, cx| {
                 if this.sidebar_scroll.on_wheel(ev) {
                     cx.stop_propagation();
                     cx.notify();
                 }
             }))
-            .flex_1()
-            .min_h_0()
             .flex()
             .flex_col()
             .gap_1()
-            .overflow_y_scroll()
             .pr_1();
 
         let likes_active = self.page == Page::Collection(CollectionTab::Likes);
@@ -385,14 +393,14 @@ impl YmApp {
                             }))
                             .child(
                                 div()
-                                    .size(px(32.))
+                                    .size(self.spx(32.))
                                     .flex_shrink_0()
-                                    .rounded(px(7.))
+                                    .rounded(self.spx(7.))
                                     .bg(rgb(0x163826))
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .child(icon(Icon::Offline, 15.0, theme::badge_green())),
+                                    .child(icon(Icon::Offline, self.s(15.0), theme::badge_green())),
                             )
                             .child(
                                 div()
@@ -439,11 +447,13 @@ impl YmApp {
                     .child(
                         div()
                             .flex_1()
+                            .min_w_0()
                             .overflow_hidden()
                             .flex()
                             .flex_col()
                             .child(
                                 div()
+                                    .truncate()
                                     .text_sm()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(if likes_active {
@@ -455,6 +465,7 @@ impl YmApp {
                             )
                             .child(
                                 div()
+                                    .truncate()
                                     .text_xs()
                                     .text_color(theme::text_secondary())
                                     .child(format!("Плейлист • {} треков", self.ui.liked_tracks.len())),
@@ -478,30 +489,37 @@ impl YmApp {
                     }))
                     .child(
                         div()
-                            .size(px(46.))
+                            .size(self.spx(46.))
                             .flex_shrink_0()
-                            .rounded(px(7.))
+                            .rounded(self.spx(7.))
                             .bg(rgb(0x163826))
                             .flex()
                             .items_center()
                             .justify_center()
-                            .child(icon(Icon::Offline, 20.0, theme::badge_green())),
+                            .child(icon(Icon::Offline, self.s(20.0), theme::badge_green())),
                     )
                     .child(
                         div()
                             .flex_1()
+                            .min_w_0()
                             .overflow_hidden()
                             .flex()
                             .flex_col()
                             .child(
                                 div()
+                                    .truncate()
                                     .text_sm()
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme::text_primary())
+                                    .text_color(if off_active {
+                                        theme::accent_gold()
+                                    } else {
+                                        theme::text_primary()
+                                    })
                                     .child("Офлайн"),
                             )
                             .child(
                                 div()
+                                    .truncate()
                                     .text_xs()
                                     .text_color(theme::text_secondary())
                                     .child(format!("Скачано • {}", self.ui.offline_tracks.len())),
@@ -511,7 +529,11 @@ impl YmApp {
         }
 
         let (sb_w_raw, _, rp_w_raw) = self.effective_pane_widths();
-        let sb_w = if embedded_in_hub { rp_w_raw } else { sb_w_raw };
+        let pop_x = if embedded_in_hub {
+            (self.viewport_w - rp_w_raw - self.s(300.0) - 24.0).max(12.0)
+        } else {
+            sb_w_raw + 16.0
+        };
 
         // Folders (visible in Playlists & Albums views; click opens floating popover, drop moves item in!)
         if matches!(
@@ -582,9 +604,10 @@ impl YmApp {
                                     .unwrap_or(false);
                                 this.close_all_popovers();
                                 if !already {
+                                    this.folder_scroll.reset();
                                     this.folder_popover = Some(FolderPopover {
                                         folder_id: fid_click.clone(),
-                                        x: sb_w + 16.0,
+                                        x: pop_x,
                                         y: f32::from(ev.position.y) - 24.0,
                                     });
                                 }
@@ -892,6 +915,7 @@ impl YmApp {
             SidebarFilter::Artists => {
                 for (i, a) in self.ui.liked_artists.iter().enumerate() {
                     let aid = a.id.clone();
+                    let active = matches!(&self.page, Page::Artist(id) if id == &aid);
                     let rmb_id = a.id.clone();
                     let rmb_name = a.name.clone();
                     let rmb_cov = a.cover_url(300);
@@ -904,6 +928,7 @@ impl YmApp {
                             .p_2()
                             .rounded(px(8.))
                             .cursor_pointer()
+                            .when(active, |d| d.bg(theme::bg_row_active()))
                             .hover(|s| s.bg(theme::bg_row_hover()))
                             .on_mouse_down(
                                 MouseButton::Right,
@@ -925,18 +950,25 @@ impl YmApp {
                             .child(
                                 div()
                                     .flex_1()
+                                    .min_w_0()
                                     .overflow_hidden()
                                     .flex()
                                     .flex_col()
                                     .child(
                                         div()
+                                            .truncate()
                                             .text_sm()
                                             .font_weight(FontWeight::MEDIUM)
-                                            .text_color(theme::text_primary())
-                                            .child(truncate(&a.name, 22)),
+                                            .text_color(if active {
+                                                theme::accent_gold()
+                                            } else {
+                                                theme::text_primary()
+                                            })
+                                            .child(a.name.clone()),
                                     )
                                     .child(
                                         div()
+                                            .truncate()
                                             .text_xs()
                                             .text_color(theme::text_secondary())
                                             .child("Исполнитель"),
@@ -991,11 +1023,14 @@ impl YmApp {
                     .flex()
                     .items_center()
                     .justify_between()
+                    .gap_2()
                     .px_2()
                     .pt_1()
                     .child(
                         div()
                             .id("lib_header_btn")
+                            .flex_1()
+                            .min_w_0()
                             .flex()
                             .items_center()
                             .gap_2()
@@ -1008,6 +1043,8 @@ impl YmApp {
                             })
                             .child(
                                 div()
+                                    .min_w_0()
+                                    .truncate()
                                     .when(embedded_in_hub, |d| {
                                         d.text_base().text_color(theme::white())
                                     })
@@ -1020,6 +1057,7 @@ impl YmApp {
                     )
                     .child(
                         div()
+                            .flex_shrink_0()
                             .flex()
                             .items_center()
                             .gap_1()
@@ -1099,7 +1137,15 @@ impl YmApp {
             );
         }
 
-        lib_island.child(lib_list)
+        lib_island.child(
+            div()
+                .id("sidebar_lib_scroll")
+                .track_scroll(&self.sidebar_scroll)
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .child(lib_list),
+        )
     }
 
     // ─────────────────────────── Top Bar inside Center Island ───────────────────────────
@@ -1113,7 +1159,7 @@ impl YmApp {
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "Яндекс".into());
 
-        let narrow_top = self.center_w() < 480.0;
+        let narrow_top = self.center_w() < self.s(480.0);
         div()
             .flex()
             .items_center()
@@ -1268,6 +1314,8 @@ impl YmApp {
                                     .when(!narrow_top, |d| {
                                         d.child(
                                             div()
+                                                .max_w(self.spx(130.))
+                                                .truncate()
                                                 .text_xs()
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(if profile_active {

@@ -82,7 +82,10 @@ impl YmApp {
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let (_, _, rp_w) = self.effective_pane_widths();
-        let avail_unscaled = ((rp_w - 36.0) / self.ui_scale).clamp(180.0, 316.0);
+        let inner_w = (rp_w - self.s(36.0).max(36.0)).max(96.0);
+        let avail_unscaled = (inner_w / self.ui_scale)
+            .min(316.0)
+            .max(96.0 / self.ui_scale);
         let cover_sz = if hub_mode {
             avail_unscaled.min(288.0)
         } else {
@@ -172,12 +175,14 @@ impl YmApp {
             col = col.child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
                     .gap_2()
                     .child(
                         div()
                             .flex()
+                            .flex_wrap()
                             .items_center()
                             .gap_1p5()
                             .min_w_0()
@@ -240,6 +245,7 @@ impl YmApp {
                         div()
                             .flex_shrink_0()
                             .flex()
+                            .flex_wrap()
                             .items_center()
                             .gap_1p5()
                             .child(self.render_mobile_dj_cluster(dj_on, dj_mixing, &dj_label, cx))
@@ -316,7 +322,7 @@ impl YmApp {
         let cover_wrap = div().w_full().flex().justify_center().child(
             div()
                 .id("mp_cover_fs")
-                .rounded(px(14.))
+                .rounded(self.spx(14.))
                 .shadow(cover_glow_shadow(
                     self.cur_fs_ambient,
                     if self.ui.is_playing { 0.55 } else { 0.15 },
@@ -752,7 +758,9 @@ impl YmApp {
                         .min_w(px(34.))
                         .px_1p5()
                         .rounded(px(9.))
-                        .when(self.ui.smart_shuffle, |d| d.bg(rgba(0xb794f422)))
+                        .when(self.ui.smart_shuffle, |d| {
+                            d.bg(theme::with_alpha(accent2, 0.14))
+                        })
                         .hover(|s| s.bg(theme::bg_row_hover()))
                         .active(|s| s.opacity(0.72))
                         .cursor_pointer()
@@ -769,7 +777,7 @@ impl YmApp {
                             Icon::Shuffle,
                             16.5,
                             if self.ui.smart_shuffle {
-                                rgb(0xd6bcfa).into()
+                                accent2
                             } else if self.ui.shuffle {
                                 accent
                             } else {
@@ -777,7 +785,7 @@ impl YmApp {
                             },
                         ))
                         .when(self.ui.smart_shuffle, |d| {
-                            d.child(icon(Icon::StarFilled, 9.0, rgb(0xd6bcfa).into()))
+                            d.child(icon(Icon::StarFilled, 9.0, accent2))
                         }),
                 )
                 .child(
@@ -927,6 +935,9 @@ impl YmApp {
                         cx.listener(|this, &ratio: &f32, _, cx| {
                             this.core.set_volume(ratio);
                             this.ui.volume = ratio;
+                            if ratio > 0.0 {
+                                this.ui.muted = false;
+                            }
                             this.vol_visual = ratio;
                             cx.notify();
                         }),
@@ -1231,7 +1242,6 @@ impl YmApp {
             .px_2p5()
             .pt_1p5()
             .pb_2()
-            .bg(theme::bg_island())
             .child(
                 div()
                     .w_full()
@@ -1387,10 +1397,44 @@ impl YmApp {
                         div()
                             .w_full()
                             .h(px(2.5))
+                            .rounded_b(px(10.))
                             .bg(rgba(0xffffff16))
-                            .child(div().h_full().w(relative(prog)).bg(accent)),
+                            .child(
+                                div()
+                                    .h_full()
+                                    .w(relative(prog))
+                                    .when(prog >= 0.99, |d| d.rounded_b(px(10.)))
+                                    .when(prog < 0.99, |d| d.rounded_bl(px(10.)))
+                                    .bg(accent),
+                            ),
                     ),
             )
+    }
+
+    fn open_mobile_search_or_power_bar(
+        &mut self,
+        window: &mut gpui::Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.ui.settings.modules.power_bar {
+            self.power_bar_open = true;
+            self.power_bar_query.clear();
+            self.power_bar_selected = 0;
+            self.power_bar_scroll.scroll_to_item(0);
+            self.close_all_popovers();
+            self.input_modal = None;
+            self.playlist_picker_track = None;
+            self.active_field = ActiveField::PowerBar;
+            self.input_select_all = false;
+            self.focus_handle.focus(window, cx);
+            cx.notify();
+        } else {
+            self.navigate(Page::Search, cx);
+            self.active_field = ActiveField::Search;
+            self.input_select_all = !self.search_query.is_empty();
+            self.focus_handle.focus(window, cx);
+            cx.notify();
+        }
     }
 
     /// Mobile Hub Tab 1 (`Меню`): replaces the top half of the left sidebar with a tactile mobile launcher.
@@ -1480,14 +1524,7 @@ impl YmApp {
                             border: Some(theme::hairline()),
                         })
                         .on_click(cx.listener(|this, _, window, cx| {
-                            if this.ui.settings.modules.power_bar {
-                                this.power_bar_open = true;
-                                this.active_field = ActiveField::PowerBar;
-                                this.focus_handle.focus(window, cx);
-                                cx.notify();
-                            } else {
-                                this.navigate(Page::Search, cx);
-                            }
+                            this.open_mobile_search_or_power_bar(window, cx);
                         })),
                     )
                     .child(
@@ -1758,6 +1795,7 @@ impl YmApp {
         let tools_row = div()
             .w_full()
             .flex()
+            .flex_wrap()
             .gap_2()
             .child(
                 div()
@@ -1806,7 +1844,9 @@ impl YmApp {
                     .items_center()
                     .justify_center()
                     .gap_1p5()
-                    .on_click(cx.listener(|this, _, _, cx| this.navigate(Page::Search, cx)))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_mobile_search_or_power_bar(window, cx);
+                    }))
                     .child(icon(Icon::Search, 13.5, theme::text_secondary()))
                     .child(
                         div()
@@ -1997,6 +2037,7 @@ impl YmApp {
         let mut bar = div()
             .w_full()
             .flex_shrink_0()
+            .rounded_b(px(10.))
             .bg(theme::bg_recessed())
             .border_t_1()
             .border_color(theme::hairline())
@@ -2075,7 +2116,9 @@ impl YmApp {
                     )
                     .child(
                         div()
+                            .max_w_full()
                             .truncate()
+                            .text_center()
                             .text_size(px(10.0))
                             .font_weight(if active {
                                 FontWeight::SEMIBOLD

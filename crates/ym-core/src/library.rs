@@ -90,7 +90,7 @@ impl PlayerCore {
         self.rt_handle.spawn(async move {
             me3.sync_library().await;
             if me3.state.read().settings.ynison_enabled {
-                me3.refresh_ynison().await;
+                me3.refresh_ynison(false).await;
             }
         });
         let me4 = self.clone();
@@ -276,17 +276,17 @@ impl PlayerCore {
     pub fn logout(&self) {
         // Only revoke on Yandex's server if Noctune itself issued this device-bound token
         // (never revoke tokens auto-imported from the official Yandex Music desktop app).
-        let revoke_tok = load_saved_auth()
-            .filter(|a| a.device_id.is_some())
-            .map(|a| a.token);
-        clear_auth();
-        if let Some(tok) = revoke_tok {
-            self.rt_handle.spawn(async move {
-                if let Err(e) = revoke_oauth_token(&tok).await {
-                    tracing::debug!("Server token revoke skipped: {e}");
-                }
-            });
-        }
+        self.rt_handle.spawn(async move {
+            let revoke_tok = load_saved_auth()
+                .filter(|a| a.device_id.is_some())
+                .map(|a| a.token);
+            clear_auth();
+            if let Some(tok) = revoke_tok
+                && let Err(e) = revoke_oauth_token(&tok).await
+            {
+                tracing::debug!("Server token revoke skipped: {e}");
+            }
+        });
         *self.client.write() = None;
         self.clear_preload_sync();
         self.audio.send(AudioCommand::Stop);
@@ -364,10 +364,16 @@ impl PlayerCore {
     }
 
     pub async fn load_landing(self: &Arc<Self>) {
-        let Some(cli) = self.client() else { return };
+        let Some(cli) = self.client() else {
+            self.emit(CoreNotification::LandingLoadFailed("Нет активной сессии".into()));
+            return;
+        };
         match cli.get_landing().await {
             Ok(resp) => self.emit(CoreNotification::LandingLoaded(resp)),
-            Err(e) => tracing::warn!("Landing load failed: {e:#}"),
+            Err(e) => {
+                tracing::warn!("Landing load failed: {e:#}");
+                self.emit(CoreNotification::LandingLoadFailed(e.to_string()));
+            }
         }
     }
 
@@ -379,45 +385,98 @@ impl PlayerCore {
     }
 
     pub async fn search(self: &Arc<Self>, query: String, kind: String) {
-        let Some(cli) = self.client() else { return };
+        let Some(cli) = self.client() else {
+            self.emit(CoreNotification::SearchFailed("Нет активной сессии".into()));
+            return;
+        };
         if query.trim().is_empty() {
             return;
         }
         match cli.search(query.trim(), &kind, 0).await {
             Ok(res) => self.emit(CoreNotification::SearchLoaded(res)),
-            Err(e) => self.emit(CoreNotification::Toast(format!("Ошибка поиска: {e}"))),
+            Err(e) => {
+                self.emit(CoreNotification::SearchFailed(e.to_string()));
+                self.emit(CoreNotification::Toast(format!("Ошибка поиска: {e}")));
+            }
         }
     }
 
     pub async fn load_artist(self: &Arc<Self>, artist_id: String) {
-        let Some(cli) = self.client() else { return };
+        let Some(cli) = self.client() else {
+            self.emit(CoreNotification::ArtistLoadFailed {
+                artist_id,
+                error: "Нет активной сессии".into(),
+            });
+            return;
+        };
         match cli.get_artist_brief(&artist_id).await {
             Ok(info) => self.emit(CoreNotification::ArtistLoaded(info)),
-            Err(e) => self.emit(CoreNotification::Toast(format!("Ошибка артиста: {e}"))),
+            Err(e) => {
+                self.emit(CoreNotification::ArtistLoadFailed {
+                    artist_id,
+                    error: e.to_string(),
+                });
+                self.emit(CoreNotification::Toast(format!("Ошибка артиста: {e}")));
+            }
         }
     }
 
     pub async fn load_album(self: &Arc<Self>, album_id: String) {
-        let Some(cli) = self.client() else { return };
+        let Some(cli) = self.client() else {
+            self.emit(CoreNotification::AlbumLoadFailed {
+                album_id,
+                error: "Нет активной сессии".into(),
+            });
+            return;
+        };
         match cli.get_album_with_tracks(&album_id).await {
             Ok(alb) => self.emit(CoreNotification::AlbumLoaded(alb)),
-            Err(e) => self.emit(CoreNotification::Toast(format!("Ошибка альбома: {e}"))),
+            Err(e) => {
+                self.emit(CoreNotification::AlbumLoadFailed {
+                    album_id,
+                    error: e.to_string(),
+                });
+                self.emit(CoreNotification::Toast(format!("Ошибка альбома: {e}")));
+            }
         }
     }
 
     pub async fn load_playlist(self: &Arc<Self>, owner_uid: u64, kind: u64) {
-        let Some(cli) = self.client() else { return };
+        let Some(cli) = self.client() else {
+            self.emit(CoreNotification::PlaylistLoadFailed {
+                owner_uid,
+                kind,
+                error: "Нет активной сессии".into(),
+            });
+            return;
+        };
         match cli.get_playlist(owner_uid, kind).await {
             Ok(pl) => self.emit(CoreNotification::PlaylistLoaded(pl)),
-            Err(e) => self.emit(CoreNotification::Toast(format!("Ошибка плейлиста: {e}"))),
+            Err(e) => {
+                self.emit(CoreNotification::PlaylistLoadFailed {
+                    owner_uid,
+                    kind,
+                    error: e.to_string(),
+                });
+                self.emit(CoreNotification::Toast(format!("Ошибка плейлиста: {e}")));
+            }
         }
     }
 
     pub async fn load_lyrics(self: &Arc<Self>, track_id: String) {
-        let Some(cli) = self.client() else { return };
+        let Some(cli) = self.client() else {
+            self.emit(CoreNotification::LyricsFailed {
+                track_id,
+                error: "Нет активной сессии".into(),
+            });
+            return;
+        };
         match cli.get_lyrics(&track_id).await {
             Ok(lyr) => self.emit(CoreNotification::LyricsLoaded(lyr)),
-            Err(e) => self.emit(CoreNotification::LyricsFailed(e.to_string())),
+            Err(e) => self.emit(CoreNotification::LyricsFailed {
+                track_id,
+                error: e.to_string(),
+            }),
         }
     }
 
@@ -472,6 +531,7 @@ impl PlayerCore {
                             "Добавлено в «{}»",
                             updated.title
                         )));
+                        self.emit(CoreNotification::PlaylistLoaded(updated));
                         self.sync_library().await;
                     }
                     Err(e) => self.emit(CoreNotification::Toast(format!("Ошибка добавления: {e}"))),
@@ -481,18 +541,46 @@ impl PlayerCore {
         }
     }
 
-    pub async fn remove_track_from_playlist(self: &Arc<Self>, kind: u64, index: usize) {
+    pub async fn remove_track_from_playlist(
+        self: &Arc<Self>,
+        kind: u64,
+        hint_index: usize,
+        expected_track_id: Option<String>,
+    ) {
         let Some(cli) = self.client() else { return };
         let owner_uid = cli.uid();
-        if let Ok(pl) = cli.get_playlist(owner_uid, kind).await {
-            match cli.playlist_remove_track(kind, pl.revision, index).await {
-                Ok(updated) => {
-                    self.emit(CoreNotification::Toast("Трек удалён из плейлиста".into()));
-                    self.emit(CoreNotification::PlaylistLoaded(updated));
-                    self.sync_library().await;
+        match cli.get_playlist(owner_uid, kind).await {
+            Ok(pl) => {
+                let server_index = if let Some(ref tid) = expected_track_id {
+                    let hint_matches = pl
+                        .tracks
+                        .get(hint_index)
+                        .is_some_and(|e| e.id == *tid || e.track.as_ref().is_some_and(|t| t.id == *tid));
+                    if hint_matches {
+                        Some(hint_index)
+                    } else {
+                        pl.tracks
+                            .iter()
+                            .position(|e| e.id == *tid || e.track.as_ref().is_some_and(|t| t.id == *tid))
+                    }
+                } else {
+                    (hint_index < pl.tracks.len()).then_some(hint_index)
+                };
+                let Some(idx) = server_index else {
+                    self.emit(CoreNotification::Toast("Трек уже отсутствует в плейлисте".into()));
+                    self.emit(CoreNotification::PlaylistLoaded(pl));
+                    return;
+                };
+                match cli.playlist_remove_track(kind, pl.revision, idx).await {
+                    Ok(updated) => {
+                        self.emit(CoreNotification::Toast("Трек удалён из плейлиста".into()));
+                        self.emit(CoreNotification::PlaylistLoaded(updated));
+                        self.sync_library().await;
+                    }
+                    Err(e) => self.emit(CoreNotification::Toast(format!("Ошибка удаления: {e}"))),
                 }
-                Err(e) => self.emit(CoreNotification::Toast(format!("Ошибка удаления: {e}"))),
             }
+            Err(e) => self.emit(CoreNotification::Toast(format!("Ошибка плейлиста: {e}"))),
         }
     }
 
@@ -657,16 +745,30 @@ impl PlayerCore {
         self.emit(CoreNotification::Toast("Удалено из офлайн-кеша".into()));
     }
 
-    pub async fn refresh_ynison(self: &Arc<Self>) {
-        let Some(cli) = self.client() else { return };
+    pub async fn refresh_ynison(self: &Arc<Self>, notify_result: bool) {
+        let Some(cli) = self.client() else {
+            if notify_result {
+                self.emit(CoreNotification::Toast("Ynison: нет активной сессии".into()));
+            }
+            return;
+        };
         let yn = YnisonClient::new(cli.token());
         match yn.pull_state().await {
             Ok(snap) => {
+                let devices = snap.device_count;
                 self.state.write().ynison = Some(snap.clone());
                 self.emit(CoreNotification::YnisonUpdated(snap));
+                if notify_result {
+                    self.emit(CoreNotification::Toast(format!(
+                        "Ynison синхронизирован · устройств: {devices}"
+                    )));
+                }
             }
             Err(e) => {
                 tracing::debug!("Ynison sync skipped: {e:#}");
+                if notify_result {
+                    self.emit(CoreNotification::Toast(format!("Ошибка Ynison: {e}")));
+                }
             }
         }
     }

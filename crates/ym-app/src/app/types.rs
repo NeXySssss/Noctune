@@ -1,7 +1,7 @@
 use crate::icons::{icon, Icon};
 use crate::theme;
 use crate::widgets::soft_card_shadow;
-use gpui::{div, point, prelude::*, px, rgba, Context, FontWeight, ScrollHandle, Window};
+use gpui::{div, point, prelude::*, px, Context, FontWeight, ScrollHandle, Window};
 use ym_api::{Album, Playlist, Track};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -173,7 +173,7 @@ impl Render for DragPreview {
             .py_2()
             .max_w(px(240.))
             .rounded(px(9.))
-            .bg(rgba(0x282828ee))
+            .bg(theme::with_alpha(theme::bg_popover(), 0.93))
             .border_1()
             .border_color(theme::accent_gold())
             .shadow(soft_card_shadow())
@@ -342,7 +342,7 @@ impl SmoothScroll {
     pub(super) fn on_wheel(&mut self, ev: &gpui::ScrollEvent) -> bool {
         let dy = match ev.delta {
             gpui::ScrollDelta::Lines(d) => d.y * 68.0,
-            gpui::ScrollDelta::Pixels(p) => f32::from(p.y) * 1.15,
+            gpui::ScrollDelta::Pixels(p) => f32::from(p.y),
         };
         if dy.abs() < 0.05 {
             return false;

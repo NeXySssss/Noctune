@@ -174,11 +174,12 @@ impl YmApp {
             .border_b_1()
             .border_color(theme::hairline())
             .flex()
+            .flex_wrap()
             .items_center()
             .justify_between()
             .gap_4()
             .child({
-                let mut tabs = div().flex().items_center().gap_4();
+                let mut tabs = div().min_w_0().flex().flex_wrap().items_center().gap_4();
                 for (si, mode) in [
                     TrackSortMode::Default,
                     TrackSortMode::Title,
@@ -230,13 +231,15 @@ impl YmApp {
             });
 
         let mut unique_tags = BTreeSet::new();
-        if self.ui.settings.modules.tagify && !self.ui.track_tags.is_empty() {
-            for tr in tracks {
-                if let Some(tags) = self.ui.track_tags.get(&tr.id) {
-                    for tag in tags {
-                        let clean = tag.trim();
-                        if !clean.is_empty() {
-                            unique_tags.insert(clean.to_string());
+        if self.ui.settings.modules.tagify {
+            if !self.ui.track_tags.is_empty() {
+                for tr in tracks {
+                    if let Some(tags) = self.ui.track_tags.get(&tr.id) {
+                        for tag in tags {
+                            let clean = tag.trim();
+                            if !clean.is_empty() {
+                                unique_tags.insert(clean.to_string());
+                            }
                         }
                     }
                 }
@@ -248,7 +251,13 @@ impl YmApp {
 
         let show_tags = self.ui.settings.modules.tagify && !unique_tags.is_empty();
         if show_tags {
-            let mut tag_strip = div().pb_1().flex().flex_wrap().items_center().gap_1p5();
+            let mut tag_strip = div()
+                .min_w_0()
+                .pb_1()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_1p5();
             let all_active = self.track_tag_filter.is_none();
             tag_strip = tag_strip.child(
                 div()
@@ -285,7 +294,17 @@ impl YmApp {
                     .child("Все теги"),
             );
 
-            for (ti, tag) in unique_tags.into_iter().take(12).enumerate() {
+            let mut visible_tags: Vec<String> = unique_tags.into_iter().take(12).collect();
+            if let Some(ref active_tag) = self.track_tag_filter
+                && !visible_tags.iter().any(|t| t == active_tag)
+            {
+                if visible_tags.len() >= 12 {
+                    visible_tags.pop();
+                }
+                visible_tags.push(active_tag.clone());
+            }
+
+            for (ti, tag) in visible_tags.into_iter().enumerate() {
                 let active = self.track_tag_filter.as_deref() == Some(tag.as_str());
                 let tag_click = tag.clone();
                 tag_strip = tag_strip.child(
@@ -335,8 +354,8 @@ impl YmApp {
 
     pub(super) fn render_table_header(&self) -> impl IntoElement {
         let cw = self.center_w();
-        let show_album = cw >= 620.0;
-        let album_w = if cw >= 820.0 {
+        let show_album = cw >= self.s(620.0);
+        let album_w = if cw >= self.s(820.0) {
             self.s(200.0)
         } else {
             self.s(130.0)
@@ -447,8 +466,8 @@ impl YmApp {
             removable_playlist_kind,
         } = args;
         let cw = self.center_w();
-        let show_album = cw >= 620.0;
-        let album_w = if cw >= 820.0 {
+        let show_album = cw >= self.s(620.0);
+        let album_w = if cw >= self.s(820.0) {
             self.s(200.0)
         } else {
             self.s(130.0)
@@ -521,7 +540,6 @@ impl YmApp {
             .first()
             .map(|a| a.id.clone())
             .filter(|s| !s.is_empty());
-        let row_alb_id2 = row_alb_id.clone();
 
         let mut row_artists = div()
             .min_w_0()
@@ -704,14 +722,6 @@ impl YmApp {
                                     } else {
                                         theme::white()
                                     })
-                                    .when_some(row_alb_id, |d, aid| {
-                                        d.cursor_pointer()
-                                            .hover(|s| s.underline())
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                cx.stop_propagation();
-                                                this.navigate(Page::Album(aid.clone()), cx);
-                                            }))
-                                    })
                                     .child(track.display_title()),
                             )
                             .when(is_blocked_ym, |d| d.child(self.blocked_track_badge())),
@@ -730,7 +740,7 @@ impl YmApp {
                         .truncate()
                         .text_xs()
                         .text_color(theme::text_secondary())
-                        .when_some(row_alb_id2, |d, aid| {
+                        .when_some(row_alb_id, |d, aid| {
                             d.cursor_pointer()
                                 .hover(|s| s.text_color(theme::white()).underline())
                                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -871,7 +881,7 @@ impl YmApp {
             .pb_8()
             .child(self.render_table_header());
 
-        if total == 0 && self.track_tag_filter.is_some() {
+        if total == 0 && self.ui.settings.modules.tagify && self.track_tag_filter.is_some() {
             return list.child(
                 div()
                     .py_8()
@@ -894,6 +904,24 @@ impl YmApp {
                             cx.notify();
                         }),
                     )),
+            );
+        }
+
+        if total == 0 {
+            let empty_msg = if source == TrackSource::LikedFiltered
+                && !self.likes_filter.trim().is_empty()
+            {
+                "Ничего не найдено по фильтру"
+            } else {
+                "Треков пока нет"
+            };
+            return list.child(
+                div()
+                    .py_8()
+                    .px_4()
+                    .text_sm()
+                    .text_color(theme::text_muted())
+                    .child(empty_msg),
             );
         }
 

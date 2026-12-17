@@ -378,6 +378,22 @@ pub fn sample_ambient_color(path: &Path) -> Option<Hsla> {
     )
 }
 
+/// Pick the right Russian plural form for any integer (1 трек, 2 трека, 5 треков).
+pub fn plural_ru<'a>(n: i64, one: &'a str, few: &'a str, many: &'a str) -> &'a str {
+    let abs = n.unsigned_abs();
+    let rem100 = abs % 100;
+    let rem10 = abs % 10;
+    if (11..=14).contains(&rem100) {
+        many
+    } else if rem10 == 1 {
+        one
+    } else if (2..=4).contains(&rem10) {
+        few
+    } else {
+        many
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

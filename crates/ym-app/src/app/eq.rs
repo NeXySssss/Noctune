@@ -80,7 +80,17 @@ impl YmApp {
         let mut faders_row = div()
             .id("eq_studio_faders_scroll")
             .flex_1()
+            .min_w_0()
             .overflow_x_scroll()
+            .on_scroll(|ev: &gpui::ScrollEvent, _, cx| {
+                let (dx, dy) = match ev.delta {
+                    gpui::ScrollDelta::Lines(d) => (d.x.abs(), d.y.abs()),
+                    gpui::ScrollDelta::Pixels(p) => (f32::from(p.x).abs(), f32::from(p.y).abs()),
+                };
+                if dx > dy && dx > 0.01 {
+                    cx.stop_propagation();
+                }
+            })
             .flex()
             .items_start()
             .gap(px(4.0))
@@ -103,6 +113,8 @@ impl YmApp {
                     .child(
                         div()
                             .id(SharedString::from(format!("seq_db_{i}")))
+                            .px_0p5()
+                            .rounded(px(4.))
                             .text_size(self.spx(10.0))
                             .font_weight(if active_band {
                                 FontWeight::BOLD
@@ -116,8 +128,20 @@ impl YmApp {
                             } else {
                                 theme::text_muted()
                             })
+                            .hover(|s| s.bg(theme::bg_chip()).text_color(theme::white()))
                             .cursor_pointer()
                             .on_click(cx.listener(move |this, _, _, cx| {
+                                let cur_db = this
+                                    .ui
+                                    .settings
+                                    .eq
+                                    .normalized_gains()
+                                    .get(i)
+                                    .copied()
+                                    .unwrap_or(0.0);
+                                if cur_db.abs() < 0.05 {
+                                    return;
+                                }
                                 let mut next = this.ui.settings.eq.clone();
                                 next.set_gain(i, 0.0);
                                 next.preset_name = "Свой".into();
@@ -133,9 +157,21 @@ impl YmApp {
                         fader_h,
                         active_band,
                         cx.listener(move |this, &ratio: &f32, _, cx| {
+                            let next_db =
+                                (((ratio * 24.0 - 12.0) * 10.0).round() / 10.0).clamp(-12.0, 12.0);
+                            let cur_db = this
+                                .ui
+                                .settings
+                                .eq
+                                .normalized_gains()
+                                .get(i)
+                                .copied()
+                                .unwrap_or(0.0);
+                            if this.ui.settings.eq.enabled && (next_db - cur_db).abs() < 0.05 {
+                                return;
+                            }
                             let mut next = this.ui.settings.eq.clone();
-                            let v = ((ratio * 24.0 - 12.0) * 2.0).round() / 2.0;
-                            next.set_gain(i, v);
+                            next.set_gain(i, next_db);
                             next.enabled = true;
                             next.preset_name = "Свой".into();
                             this.core.set_eq(next.clone());
@@ -252,7 +288,7 @@ impl YmApp {
                             .gap_3()
                             .child(
                                 div()
-                                    .w(px(64.))
+                                    .w(self.spx(64.))
                                     .text_xs()
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(theme::text_secondary())
@@ -266,10 +302,19 @@ impl YmApp {
                                 theme::bg_chip(),
                                 Some(240.0),
                                 cx.listener(|this, &ratio: &f32, _, cx| {
+                                    let next_db = (((ratio * 18.0 - 12.0) * 10.0).round() / 10.0)
+                                        .clamp(-12.0, 6.0);
+                                    let cur_db = this.ui.settings.eq.preamp_db;
+                                    if this.ui.settings.eq.enabled
+                                        && (next_db - cur_db).abs() < 0.05
+                                    {
+                                        return;
+                                    }
                                     let mut next = this.ui.settings.eq.clone();
                                     next.ensure_32();
-                                    next.preamp_db = ((ratio * 18.0 - 12.0) * 2.0).round() / 2.0;
+                                    next.preamp_db = next_db;
                                     next.enabled = true;
+                                    next.preset_name = "Свой".into();
                                     this.core.set_eq(next.clone());
                                     this.ui.settings.eq = next;
                                     cx.notify();
@@ -278,18 +323,35 @@ impl YmApp {
                             .child(
                                 div()
                                     .id("seq_preamp_rst")
+                                    .px_2()
+                                    .py_1()
+                                    .rounded(px(6.))
+                                    .bg(theme::bg_chip())
+                                    .hover(|s| {
+                                        s.bg(theme::bg_chip_hover())
+                                            .text_color(theme::accent_gold())
+                                    })
                                     .text_xs()
                                     .font_weight(FontWeight::BOLD)
                                     .cursor_pointer()
                                     .text_color(theme::white())
                                     .on_click(cx.listener(|this, _, _, cx| {
+                                        if this.ui.settings.eq.preamp_db.abs() < 0.05 {
+                                            return;
+                                        }
                                         let mut next = this.ui.settings.eq.clone();
+                                        next.ensure_32();
                                         next.preamp_db = 0.0;
+                                        next.preset_name = "Свой".into();
                                         this.core.set_eq(next.clone());
                                         this.ui.settings.eq = next;
                                         cx.notify();
                                     }))
-                                    .child(format!("{:+.1} dB", eq.preamp_db)),
+                                    .child(if eq.preamp_db.abs() > 0.05 {
+                                        format!("{:+.1} dB · сброс", eq.preamp_db)
+                                    } else {
+                                        format!("{:+.1} dB", eq.preamp_db)
+                                    }),
                             ),
                     ),
             )
@@ -321,7 +383,8 @@ impl YmApp {
                             .flex()
                             .items_start()
                             .gap_2()
-                            .child(div().pt(px(22.)).child(scale_col))
+                            .when(!eq.enabled, |d| d.opacity(0.45))
+                            .child(div().pt(self.spx(22.)).child(scale_col))
                             .child(faders_row),
                     ),
             )

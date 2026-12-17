@@ -30,7 +30,14 @@ impl YmApp {
                     .mutate_settings(|settings| *option(settings) = next);
                 cx.notify();
             }))
-            .child(div().text_sm().text_color(theme::text_secondary()).child(label))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_sm()
+                    .text_color(theme::text_secondary())
+                    .child(label),
+            )
             .child(macos_toggle(SharedString::from(format!("{id}_tog")), enabled))
     }
 
@@ -57,6 +64,7 @@ impl YmApp {
                 .cursor_pointer()
                 .text_xs()
                 .font_weight(FontWeight::SEMIBOLD)
+                .whitespace_nowrap()
                 .bg(if is_a {
                     theme::white()
                 } else {
@@ -66,6 +74,13 @@ impl YmApp {
                     theme::text_dark()
                 } else {
                     theme::white()
+                })
+                .hover(move |s| {
+                    if is_a {
+                        s.bg(theme::white())
+                    } else {
+                        s.bg(theme::bg_chip_hover())
+                    }
                 })
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.core.set_quality(q);
@@ -105,6 +120,7 @@ impl YmApp {
                     .child(
                         div()
                             .flex()
+                            .flex_wrap()
                             .gap_2()
                             .child(q_btn(AudioQuality::Lossless, s.quality, cx))
                             .child(q_btn(AudioQuality::High, s.quality, cx))
@@ -116,6 +132,7 @@ impl YmApp {
                             .flex()
                             .items_center()
                             .justify_between()
+                            .gap_3()
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, _, cx| {
                                 let next = !this.ui.settings.normalization;
@@ -125,6 +142,8 @@ impl YmApp {
                             }))
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w_0()
                                     .text_sm()
                                     .text_color(theme::text_primary())
                                     .child("Нормализация громкости (R128 / ReplayGain -14 LUFS)"),
@@ -134,11 +153,12 @@ impl YmApp {
                     .child(
                         div()
                             .flex()
+                            .flex_wrap()
                             .items_center()
-                            .gap_4()
+                            .gap_3()
                             .child(
                                 div()
-                                    .w(px(150.))
+                                    .w(self.spx(150.))
                                     .text_sm()
                                     .text_color(theme::text_secondary())
                                     .child(format!("Кроссфейд: {:.0} сек", s.crossfade_secs)),
@@ -151,9 +171,13 @@ impl YmApp {
                                 theme::bg_chip(),
                                 Some(220.0),
                                 cx.listener(|this, &ratio: &f32, _, cx| {
-                                    let secs = (ratio * 10.0).round();
-                                    this.core.set_crossfade(secs);
-                                    this.ui.settings.crossfade_secs = secs;
+                                    let rounded = (ratio * 10.0).round();
+                                    let cur = this.ui.settings.crossfade_secs;
+                                    if (rounded - cur).abs() < 0.05 {
+                                        return;
+                                    }
+                                    this.core.set_crossfade(rounded);
+                                    this.ui.settings.crossfade_secs = rounded;
                                     cx.notify();
                                 }),
                             )),
@@ -233,6 +257,7 @@ impl YmApp {
                                         div().id(("cat-coat", i)).flex().items_center().gap_2()
                                             .px_3().py_2().rounded_full().bg(theme::bg_chip())
                                             .border_1().border_color(if selected { theme::accent_gold() } else { theme::bg_chip() })
+                                            .hover(|s| s.bg(theme::bg_chip_hover()))
                                             .cursor_pointer().text_xs()
                                             .child(div().size(px(13.)).rounded_full().bg(rgb(swatch))
                                                 .border_1().border_color(rgba(0xffffff45)))
@@ -325,11 +350,14 @@ impl YmApp {
                     .child(
                         div()
                             .flex()
+                            .flex_wrap()
                             .items_center()
                             .justify_between()
-                            .gap_4()
+                            .gap_3()
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w_0()
                                     .flex()
                                     .flex_col()
                                     .child(
@@ -351,6 +379,7 @@ impl YmApp {
                             .child(
                                 div()
                                     .flex()
+                                    .flex_wrap()
                                     .items_center()
                                     .gap_2()
                                     .child(self.action_chip(
@@ -734,10 +763,14 @@ impl YmApp {
                     .child(
                         div()
                             .flex()
+                            .flex_wrap()
                             .items_center()
                             .justify_between()
+                            .gap_3()
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w_0()
                                     .text_xs()
                                     .text_color(theme::text_secondary())
                                     .child(format!(
@@ -782,6 +815,7 @@ impl YmApp {
                             .flex()
                             .items_center()
                             .justify_between()
+                            .gap_3()
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, _, cx| {
                                 let next = !this.ui.settings.minimize_to_tray;
@@ -789,7 +823,13 @@ impl YmApp {
                                 this.ui.settings.minimize_to_tray = next;
                                 cx.notify();
                             }))
-                            .child(div().text_sm().child("Скрывать в трей при закрытии окна"))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_sm()
+                                    .child("Скрывать в трей при закрытии окна"),
+                            )
                             .child(macos_toggle("set_tray_tog", s.minimize_to_tray)),
                     )
                     .when(cfg!(target_os = "macos"), |d| {
@@ -884,7 +924,8 @@ impl YmApp {
                         d.child(
                             div().id("copy-obs-url").mx_2().px_3().py_2()
                                 .rounded(px(10.)).bg(theme::bg_chip())
-                                .flex().flex_wrap().items_center().justify_between().gap_2()
+                                .hover(|s| s.bg(theme::bg_chip_hover()))
+                                .flex().flex_wrap().items_center().justify_between().gap_3()
                                 .cursor_pointer()
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     cx.write_to_clipboard(gpui::ClipboardItem::new_string(
@@ -893,10 +934,22 @@ impl YmApp {
                                     this.show_toast("Ссылка для OBS скопирована");
                                     cx.notify();
                                 }))
-                                .child(div().text_xs().text_color(theme::text_secondary())
-                                    .child(crate::stream_widget::url()))
-                                .child(div().text_sm().font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme::accent_gold()).child("Скопировать ссылку для OBS")),
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_xs()
+                                        .text_color(theme::text_secondary())
+                                        .child(crate::stream_widget::url()),
+                                )
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme::accent_gold())
+                                        .whitespace_nowrap()
+                                        .child("Скопировать ссылку для OBS"),
+                                ),
                         )
                         .child(
                             div()
@@ -987,33 +1040,55 @@ impl YmApp {
                             .flex()
                             .items_center()
                             .justify_between()
+                            .gap_3()
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, _, cx| {
                                 let next = !this.ui.settings.ynison_enabled;
                                 this.core.set_ynison_enabled(next);
                                 this.ui.settings.ynison_enabled = next;
+                                if next {
+                                    let c = this.core.clone();
+                                    this.rt.spawn(async move { c.refresh_ynison(true).await });
+                                }
                                 cx.notify();
                             }))
-                            .child(div().text_sm().child("Синхронизация устройств (Ynison WebSocket)"))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_sm()
+                                    .child("Синхронизация устройств (Ynison WebSocket)"),
+                            )
                             .child(macos_toggle("set_yn_tog", s.ynison_enabled)),
                     )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(div().text_xs().text_color(theme::text_secondary()).child(ynison_info))
-                            .child(self.action_chip(
-                                "yn_sync_now",
-                                "Синхронизировать",
-                                cx.listener(|this, _, _, cx| {
-                                    this.show_toast("Синхронизация Ynison...");
-                                    let c = this.core.clone();
-                                    this.rt.spawn(async move { c.refresh_ynison().await });
-                                    cx.notify();
-                                }),
-                            )),
-                    ),
+                    .when(s.ynison_enabled, |d| {
+                        d.child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .justify_between()
+                                .gap_3()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_xs()
+                                        .text_color(theme::text_secondary())
+                                        .child(ynison_info),
+                                )
+                                .child(self.action_chip(
+                                    "yn_sync_now",
+                                    "Синхронизировать",
+                                    cx.listener(|this, _, _, cx| {
+                                        this.show_toast("Синхронизация Ynison...");
+                                        let c = this.core.clone();
+                                        this.rt.spawn(async move { c.refresh_ynison(true).await });
+                                        cx.notify();
+                                    }),
+                                )),
+                        )
+                    }),
             )
             .child(
                 div()
@@ -1026,10 +1101,14 @@ impl YmApp {
                     .child(
                         div()
                             .flex()
+                            .flex_wrap()
                             .items_center()
                             .justify_between()
+                            .gap_3()
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w_0()
                                     .flex()
                                     .flex_col()
                                     .gap_0p5()
@@ -1059,6 +1138,7 @@ impl YmApp {
                             .child(
                                 div()
                                     .flex()
+                                    .flex_wrap()
                                     .items_center()
                                     .gap_2()
                                     .when_some(self.available_update.clone(), |d, upd| {
@@ -1077,6 +1157,7 @@ impl YmApp {
                                                 .text_xs()
                                                 .font_weight(FontWeight::BOLD)
                                                 .text_color(theme::text_on_accent())
+                                                .whitespace_nowrap()
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     if this.update_progress.is_some() {
                                                         return;
@@ -1150,16 +1231,22 @@ impl YmApp {
                     .rounded(px(10.))
                     .bg(theme::bg_card())
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
+                    .gap_3()
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
                             .flex()
                             .items_center()
                             .gap_3()
                             .child(self.user_avatar_el(36.0))
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w_0()
                                     .flex()
                                     .flex_col()
                                     .gap_1()
@@ -1190,6 +1277,8 @@ impl YmApp {
                     .child(
                         div()
                             .flex()
+                            .flex_wrap()
+                            .items_center()
                             .gap_2()
                             .child(self.action_chip(
                                 "open_prof_from_set",
@@ -1202,17 +1291,46 @@ impl YmApp {
                                 "clear_cov",
                                 "Очистить обложки",
                                 cx.listener(|this, _, window, cx| {
-                                    let _ = this.core.clear_cover_cache();
-                                    this.scan_cache_usage(cx);
-                                    this.cover_paths.clear();
-                                    this.cover_ambients.clear();
-                                    this.requested_covers.borrow_mut().clear();
-                                    this.pending_covers.borrow_mut().clear();
-                                    this.cover_cache.update(cx, |cache, cx| {
-                                        cache.clear(window, cx);
-                                    });
-                                    this.show_toast("Кеш обложек очищен");
-                                    cx.notify();
+                                    let core = this.core.clone();
+                                    let clear = cx
+                                        .background_executor()
+                                        .spawn(async move { core.clear_cover_cache() });
+                                    cx.spawn_in(window, async move |this, cx| {
+                                        let res = clear.await;
+                                        let _ = cx.update(|window, app| {
+                                            if let Some(entity) = this.upgrade() {
+                                                entity.update(app, |this, cx| {
+                                                    match res {
+                                                        Ok(()) => {
+                                                            this.cover_paths.clear();
+                                                            this.cover_ambients.clear();
+                                                            this.requested_covers
+                                                                .borrow_mut()
+                                                                .clear();
+                                                            this.pending_covers
+                                                                .borrow_mut()
+                                                                .clear();
+                                                            this.cover_cache.update(
+                                                                cx,
+                                                                |cache, cx| {
+                                                                    cache.clear(window, cx);
+                                                                },
+                                                            );
+                                                            this.scan_cache_usage(cx);
+                                                            this.show_toast("Кеш обложек очищен");
+                                                        }
+                                                        Err(e) => {
+                                                            this.show_toast(format!(
+                                                                "Не удалось очистить кеш обложек: {e}"
+                                                            ));
+                                                        }
+                                                    }
+                                                    cx.notify();
+                                                });
+                                            }
+                                        });
+                                    })
+                                    .detach();
                                 }),
                             ))
                             .child(self.action_chip(

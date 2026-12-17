@@ -21,67 +21,135 @@ impl YmApp {
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let is_fs_lyrics = id != "right_lyrics_scroll";
+        // Paint the SmoothScroll wheel interceptor as a sibling overlay after `scroller` so its
+        // bubble-phase handler stops propagation before GPUI's built-in `overflow_y_scroll`
+        // listener, while keeping lyric lines as direct children for `bounds_for_item(i + 1)`.
+        let wrap_scroll = |scroller: gpui::Stateful<gpui::Div>, cx: &mut Context<Self>| {
+            div()
+                .relative()
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .when(is_fs_lyrics, |d| d.h_full())
+                .flex()
+                .flex_col()
+                .child(scroller)
+                .child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .on_scroll(cx.listener(move |this, ev: &gpui::ScrollEvent, _, cx| {
+                            // Pause auto-scroll briefly and glide smoothly with mouse wheel!
+                            this.lyrics_user_cooldown = 3.5;
+                            let handled = if is_fs_lyrics {
+                                this.fs_lyrics_scroll.on_wheel(ev)
+                            } else {
+                                this.lyrics_scroll.on_wheel(ev)
+                            };
+                            if handled {
+                                cx.stop_propagation();
+                                cx.notify();
+                            }
+                        })),
+                )
+        };
+
         let mut scroller = div()
             .id(id)
             .track_scroll(scroll_handle)
             .when(!is_fs_lyrics, |d| d.opacity(0.45 + 0.55 * theme::smoothstep(self.right_tab_anim)))
             .flex_1()
+            .w_full()
             .min_h_0()
-            .when(is_fs_lyrics, |d| d.h_full())
             .overflow_y_scroll()
             .flex()
             .flex_col()
-            .gap(px(if large { 14.0 } else { 8.0 }))
-            .px(px(if centered { 36.0 } else if large { 24.0 } else { 14.0 }))
-            .on_scroll(cx.listener(move |this, ev: &gpui::ScrollEvent, _, cx| {
-                // Pause auto-scroll briefly and glide smoothly with mouse wheel!
-                this.lyrics_user_cooldown = 3.5;
-                let handled = if is_fs_lyrics {
-                    this.fs_lyrics_scroll.on_wheel(ev)
-                } else {
-                    this.lyrics_scroll.on_wheel(ev)
-                };
-                if handled {
-                    cx.stop_propagation();
-                    cx.notify();
-                }
-            }));
+            .gap(self.spx(if large { 14.0 } else { 8.0 }))
+            .px(self.spx(if centered { 36.0 } else if large { 24.0 } else { 14.0 }));
+
+        if self.ui.current_track.is_none() {
+            return wrap_scroll(
+                scroller.child(
+                    div()
+                        .py_10()
+                        .flex()
+                        .flex_col()
+                        .when(centered, |d| d.items_center())
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme::text_muted())
+                                .child("Включи трек, чтобы увидеть текст"),
+                        ),
+                ),
+                cx,
+            );
+        }
 
         if let Some(ref err) = self.lyrics_error {
-            return scroller.child(
-                div()
-                    .py_10()
-                    .flex()
-                    .flex_col()
-                    .when(centered, |d| d.items_center())
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_base()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme::text_muted())
-                            .child(err.clone()),
-                    ),
+            return wrap_scroll(
+                scroller.child(
+                    div()
+                        .py_10()
+                        .flex()
+                        .flex_col()
+                        .when(centered, |d| d.items_center())
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_base()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme::text_muted())
+                                .child(err.clone()),
+                        ),
+                ),
+                cx,
             );
         }
 
         let Some(ref lyr) = self.lyrics else {
-            return scroller.child(
-                div()
-                    .py_10()
-                    .flex()
-                    .items_center()
-                    .when(centered, |d| d.justify_center())
-                    .gap_3()
-                    .child(karaoke_dots(self.anim_clock, 0.5, large))
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(theme::text_muted())
-                            .child("Загружаю текст песни..."),
-                    ),
+            return wrap_scroll(
+                scroller.child(
+                    div()
+                        .py_10()
+                        .flex()
+                        .items_center()
+                        .when(centered, |d| d.justify_center())
+                        .gap_3()
+                        .child(karaoke_dots(self.anim_clock, 0.5, large))
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(theme::text_muted())
+                                .child("Загружаю текст песни..."),
+                        ),
+                ),
+                cx,
             );
         };
+
+        if lyr.lines.is_empty() {
+            return wrap_scroll(
+                scroller.child(
+                    div()
+                        .py_10()
+                        .flex()
+                        .flex_col()
+                        .when(centered, |d| d.items_center())
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_base()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme::text_muted())
+                                .child("Текст песни недоступен"),
+                        ),
+                ),
+                cx,
+            );
+        }
 
         let pos = self.live_pos_secs;
         let focus = crate::karaoke::Focus::at(lyr, pos);
@@ -98,7 +166,7 @@ impl YmApp {
             .unwrap_or(0.0);
         scroller = scroller.child(
             div()
-                .h(px(if large { 84.0 } else { 48.0 }))
+                .h(self.spx(if large { 84.0 } else { 48.0 }))
                 .flex_shrink_0()
                 .items_center()
                 .flex()
@@ -145,7 +213,7 @@ impl YmApp {
                 };
                 scroller = scroller.child(
                     div()
-                        .h(px(if large { 34.0 } else { 28.0 }))
+                        .h(self.spx(if large { 34.0 } else { 28.0 }))
                         .flex_shrink_0()
                         .opacity(strength)
                         .flex()
@@ -171,7 +239,7 @@ impl YmApp {
             let gap = pause > 2.4 && pos > ts + vocal;
             let idle = theme::with_alpha(theme::white(), focus.opacity(i));
             let text = crate::karaoke::line_text(&line.text, progress, idle, strength);
-            let inset = if centered { 20.0 } else { 14.0 };
+            let inset = self.s(if centered { 20.0 } else { 14.0 });
             let translation = if show_translations {
                 self.lyrics_translations
                     .get(i)
@@ -188,7 +256,7 @@ impl YmApp {
                 .relative()
                 .flex_shrink_0()
                 .px(px(inset))
-                .py(px(if large { 12.0 } else { 9.0 }))
+                .py(self.spx(if large { 12.0 } else { 9.0 }))
                 .rounded(px(12.))
                 .bg(theme::with_alpha(theme::white(), 0.065 * strength))
                 .border_l(px(if centered { 0.0 } else { 3.0 }))
@@ -243,7 +311,7 @@ impl YmApp {
                 })
                 .when(duration > 8.0, |d| {
                     // Reserve space for instrumental dots before they become visible.
-                    d.child(div().h(px(32.)).flex().items_center()
+                    d.child(div().h(self.spx(32.)).flex().items_center()
                         .when(centered, |d| d.justify_center())
                         .when(gap && strength > 0., |d| {
                             let elapsed = (pos - ts - vocal) as f32;
@@ -263,7 +331,7 @@ impl YmApp {
         scroller = scroller.child(
             div()
                 .pt_6()
-                .pb(px(if large { 240.0 } else { 140.0 }))
+                .pb(self.spx(if large { 240.0 } else { 140.0 }))
                 .px_3()
                 .flex()
                 .when(centered, |d| d.justify_center())
@@ -272,7 +340,7 @@ impl YmApp {
                 }),
         );
 
-        scroller
+        wrap_scroll(scroller, cx)
     }
 
 }

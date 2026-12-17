@@ -1,8 +1,7 @@
 use super::*;
 use gpui::{canvas, fill, size, Bounds, ClipboardItem};
 use ym_api::{
-    discover_external_token, encode_qr_matrix, oauth_authorize_url, parse_token_input,
-    DeviceCodeResponse,
+    encode_qr_matrix, oauth_authorize_url, parse_token_input, DeviceCodeResponse,
 };
 use ym_core::{DeviceLoginPoll, MagicQrLoginPoll};
 
@@ -94,6 +93,7 @@ impl YmApp {
         }
         self.auth_tab = tab;
         self.auth_error = None;
+        self.auth_busy = false;
         self.active_field = if tab == AuthTab::Token {
             ActiveField::AuthToken
         } else {
@@ -506,8 +506,10 @@ impl YmApp {
             ))
             .child(self.render_auth_tab_pill("auth_tab_tok", "Токен", AuthTab::Token, cx));
 
+        let card_w = self.s(384.0).min((self.viewport_w - 32.0).max(300.0));
         let mut card = div()
-            .w(px(384.))
+            .w(px(card_w))
+            .flex_shrink_0()
             .p(px(28.))
             .rounded(px(20.))
             .bg(theme::bg_island())
@@ -806,7 +808,11 @@ impl YmApp {
                             .justify_center()
                             .text_xs()
                             .text_color(theme::text_secondary())
-                            .child("Запрашиваю код у Яндекс ID..."),
+                            .child(if self.auth_busy {
+                                "Проверяю сессию..."
+                            } else {
+                                "Запрашиваю код у Яндекс ID..."
+                            }),
                     );
                 } else {
                     card = card.child(
@@ -848,8 +854,10 @@ impl YmApp {
                             .h(px(42.))
                             .rounded_full()
                             .bg(theme::accent_gold())
-                            .hover(|s| s.bg(theme::accent_gold_hover()))
-                            .cursor_pointer()
+                            .when(!self.auth_busy, |d| {
+                                d.hover(|s| s.bg(theme::accent_gold_hover())).cursor_pointer()
+                            })
+                            .when(self.auth_busy, |d| d.opacity(0.6))
                             .flex()
                             .items_center()
                             .justify_center()
@@ -871,8 +879,10 @@ impl YmApp {
                                     .h(px(36.))
                                     .rounded_full()
                                     .bg(theme::bg_chip())
-                                    .hover(|s| s.bg(theme::bg_chip_hover()))
-                                    .cursor_pointer()
+                                    .when(!self.auth_busy, |d| {
+                                        d.hover(|s| s.bg(theme::bg_chip_hover())).cursor_pointer()
+                                    })
+                                    .when(self.auth_busy, |d| d.opacity(0.55))
                                     .flex()
                                     .items_center()
                                     .justify_center()
@@ -880,6 +890,9 @@ impl YmApp {
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(theme::text_primary())
                                     .on_click(cx.listener(|this, _, _, cx| {
+                                        if this.auth_busy {
+                                            return;
+                                        }
                                         if let Some(text) =
                                             cx.read_from_clipboard().and_then(|c| c.text())
                                             && let Some(tok) = parse_token_input(&text)
@@ -950,8 +963,10 @@ impl YmApp {
                         .h(px(36.))
                         .rounded_full()
                         .bg(theme::bg_chip())
-                        .hover(|s| s.bg(theme::bg_chip_hover()))
-                        .cursor_pointer()
+                        .when(!self.auth_busy, |d| {
+                            d.hover(|s| s.bg(theme::bg_chip_hover())).cursor_pointer()
+                        })
+                        .when(self.auth_busy, |d| d.opacity(0.55))
                         .flex()
                         .items_center()
                         .justify_center()
@@ -959,27 +974,56 @@ impl YmApp {
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme::text_secondary())
                         .on_click(cx.listener(|this, _, _, cx| {
-                            if let Some(tok) = discover_external_token() {
-                                this.token_input = tok;
-                                this.submit_token(cx);
-                            } else {
-                                this.auth_error = Some(
-                                    "Сессия официального приложения на ПК не найдена".into(),
-                                );
-                                cx.notify();
+                            if this.auth_busy {
+                                return;
                             }
+                            this.auth_busy = true;
+                            this.auth_error = None;
+                            let epoch = this.auth_epoch;
+                            let probe = cx
+                                .background_executor()
+                                .spawn(async move { ym_api::discover_external_token() });
+                            cx.spawn(async move |this, cx| {
+                                let found = probe.await;
+                                let _ = this.update(cx, |this, cx| {
+                                    if this.auth_epoch != epoch || !this.auth_required {
+                                        return;
+                                    }
+                                    this.auth_busy = false;
+                                    if let Some(tok) = found {
+                                        this.token_input = tok;
+                                        this.submit_token(cx);
+                                    } else {
+                                        this.auth_error = Some(
+                                            "Сессия официального приложения на ПК не найдена".into(),
+                                        );
+                                        cx.notify();
+                                    }
+                                });
+                            })
+                            .detach();
+                            cx.notify();
                         }))
                         .child("Автоимпорт из Я.Музыки на ПК"),
                 ),
         );
 
         div()
+            .id("auth_scroll")
             .size_full()
+            .overflow_y_scroll()
             .bg(theme::bg_outer())
-            .flex()
-            .items_center()
-            .justify_center()
-            .p_6()
-            .child(card)
+            .child(
+                div()
+                    .w_full()
+                    .min_h_full()
+                    .px_4()
+                    .py_6()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .child(card),
+            )
     }
 }

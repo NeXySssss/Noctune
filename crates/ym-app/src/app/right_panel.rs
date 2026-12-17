@@ -16,11 +16,18 @@ impl YmApp {
 
     pub(super) fn render_right_island(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let mode = self.layout_mode();
+        let effective_tab = if mode != ym_cache::LayoutMode::MobileHub
+            && matches!(self.right_tab, RightTab::Library | RightTab::Menu)
+        {
+            RightTab::NowPlaying
+        } else {
+            self.right_tab
+        };
         let tab_btn = |id: &'static str, label: &'static str, t: RightTab, seg: bool, cx: &mut Context<Self>| {
-            let active = self.right_tab == t;
+            let active = effective_tab == t;
             div()
                 .id(id)
-                .when(seg, |d| d.flex_1().h(px(26.)).rounded(px(7.)))
+                .when(seg, |d| d.flex_1().min_w_0().px_1().h(self.spx(28.)).rounded(px(7.)))
                 .when(!seg, |d| d.px_2p5().py_1().rounded_full())
                 .flex()
                 .items_center()
@@ -51,7 +58,7 @@ impl YmApp {
                     }
                     cx.notify();
                 }))
-                .child(label)
+                .child(div().min_w_0().max_w_full().truncate().child(label))
         };
 
         let header: Option<gpui::Div> = match mode {
@@ -165,7 +172,7 @@ impl YmApp {
             },
         };
 
-        let content: gpui::Div = match self.right_tab {
+        let content: gpui::Div = match effective_tab {
             RightTab::Menu => self.render_mobile_menu_tab(cx),
             RightTab::Library => div(),
             RightTab::NowPlaying => {
@@ -465,7 +472,10 @@ impl YmApp {
                         let liked = self.ui.liked_ids.contains(&cur.id);
                         let tr_like = cur.clone();
                         let (_, _, eff_rp_w) = self.effective_pane_widths();
-                        let np_cover = ((eff_rp_w / self.ui_scale) - 34.0).clamp(140.0, 480.0);
+                        let inner_w = (eff_rp_w - self.s(36.0).max(40.0)).max(96.0);
+                        let np_cover = (inner_w / self.ui_scale)
+                            .min(320.0)
+                            .max(96.0 / self.ui_scale);
                         let np_album_id = cur
                             .albums
                             .first()
@@ -502,22 +512,29 @@ impl YmApp {
                         col = col
                             .child(
                                 div()
-                                    .id("np_cover_fs")
-                                    .cursor_pointer()
-                                    .shadow(soft_card_shadow())
-                                    .on_mouse_down(
-                                        MouseButton::Right,
-                                        cx.listener(|this, ev: &gpui::MouseDownEvent, _, cx| {
-                                            cx.stop_propagation();
-                                            this.open_current_track_menu(ev.position, cx);
-                                        }),
-                                    )
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.fullscreen = true;
-                                        this.ensure_lyrics_for_current();
-                                        cx.notify();
-                                    }))
-                                    .child(self.cover_img(cur.cover_url(300), np_cover, 10.0)),
+                                    .w_full()
+                                    .flex()
+                                    .justify_center()
+                                    .child(
+                                        div()
+                                            .id("np_cover_fs")
+                                            .rounded(self.spx(10.))
+                                            .cursor_pointer()
+                                            .shadow(soft_card_shadow())
+                                            .on_mouse_down(
+                                                MouseButton::Right,
+                                                cx.listener(|this, ev: &gpui::MouseDownEvent, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.open_current_track_menu(ev.position, cx);
+                                                }),
+                                            )
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.fullscreen = true;
+                                                this.ensure_lyrics_for_current();
+                                                cx.notify();
+                                            }))
+                                            .child(self.cover_img(cur.cover_url(300), np_cover, 10.0)),
+                                    ),
                             )
                             .child(
                                 div()
@@ -904,12 +921,10 @@ impl YmApp {
                                                     d.child(
                                                         div()
                                                             .id("np_bookmark_btn")
+                                                            .group("np_bm")
                                                             .p_1()
                                                             .rounded(px(5.))
-                                                            .text_color(theme::text_muted())
-                                                            .hover(|s| {
-                                                                s.text_color(theme::accent_gold())
-                                                            })
+                                                            .hover(|s| s.bg(theme::bg_row_hover()))
                                                             .active(|s| s.opacity(0.7))
                                                             .cursor_pointer()
                                                             .on_click(cx.listener(
@@ -923,9 +938,14 @@ impl YmApp {
                                                                 },
                                                             ))
                                                             .child(
-                                                                gpui::svg()
-                                                                    .data(Icon::Pin.bytes())
-                                                                    .size(px(13.5)),
+                                                                icon(
+                                                                    Icon::Pin,
+                                                                    self.s(13.5),
+                                                                    theme::text_muted(),
+                                                                )
+                                                                .group_hover("np_bm", |s| {
+                                                                    s.text_color(theme::accent_gold())
+                                                                }),
                                                             ),
                                                     )
                                                 }),
@@ -1108,21 +1128,26 @@ impl YmApp {
                                         .child(
                                             div()
                                                 .flex_1()
+                                                .min_w_0()
                                                 .overflow_hidden()
                                                 .flex()
                                                 .flex_col()
                                                 .child(
                                                     div()
+                                                        .min_w_0()
+                                                        .truncate()
                                                         .text_xs()
                                                         .font_weight(FontWeight::SEMIBOLD)
                                                         .text_color(theme::white())
-                                                        .child(truncate(&next_tr.display_title(), 24)),
+                                                        .child(next_tr.display_title()),
                                                 )
                                                 .child(
                                                     div()
+                                                        .min_w_0()
+                                                        .truncate()
                                                         .text_xs()
                                                         .text_color(theme::text_secondary())
-                                                        .child(truncate(&next_tr.artist_names(), 26)),
+                                                        .child(next_tr.artist_names()),
                                                 ),
                                         ),
                                 ),
@@ -1308,16 +1333,16 @@ impl YmApp {
                             .py_0p5()
                             .rounded(px(6.))
                             .bg(if is_ready {
-                                rgba(0x1ed76022)
+                                theme::with_alpha(theme::badge_green(), 0.14)
                             } else {
-                                rgba(0xb794f422)
+                                theme::with_alpha(theme::accent_secondary(), 0.14)
                             })
                             .text_size(px(10.5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(if is_ready {
-                                rgb(0x4ade80)
+                                rgb(0x4ade80).into()
                             } else {
-                                rgb(0xd6bcfa)
+                                theme::accent_secondary()
                             })
                             .child(self.ui.dj_neural_status.clone()),
                     );
@@ -1686,9 +1711,9 @@ impl YmApp {
                 // Dynamically virtualize Queue list so even 1,000+ tracks only render ~22 visible rows
                 // (prevents decoding hundreds of off-screen cover textures into RAM!)
                 let q_total = self.ui.queue.len();
-                let q_row_h: f32 = self.s(50.0);
-                let header_est: f32 = if dj_on { 330.0 } else { 145.0 }
-                    + if has_queue_time { 20.0 } else { 0.0 };
+                let q_row_h: f32 = self.s(54.0);
+                let header_est: f32 = self.s(if dj_on { 330.0 } else { 145.0 })
+                    + if has_queue_time { self.s(20.0) } else { 0.0 };
                 let scroll_y = (-f32::from(self.right_scroll.offset().y)).max(0.0);
                 let vp_h = f32::from(self.right_scroll.bounds().size.height).max(700.0);
                 let list_scroll = (scroll_y - header_est).max(0.0);
@@ -1701,8 +1726,10 @@ impl YmApp {
                 let q_top_pad = q_start as f32 * q_row_h;
                 let q_bot_pad = (q_total - q_end) as f32 * q_row_h;
 
+                // Dedicated gap_0 container keeps total virtualized height invariant across q_start transitions
+                let mut q_list = div().w_full().flex().flex_col().gap_0();
                 if q_top_pad > 0.5 {
-                    col = col.child(div().h(px(q_top_pad)).flex_shrink_0());
+                    q_list = q_list.child(div().h(px(q_top_pad)).flex_shrink_0());
                 }
                 for i in q_start..q_end {
                     let tr = &self.ui.queue[i];
@@ -1716,144 +1743,155 @@ impl YmApp {
                             None
                         }
                     });
-                    col = col.child(
+                    q_list = q_list.child(
                         div()
-                            .id(SharedString::from(format!("qrow_{i}")))
+                            .w_full()
                             .h(px(q_row_h))
                             .flex_shrink_0()
-                            .flex()
-                            .items_center()
-                            .gap_2p5()
-                            .px_1p5()
-                            .rounded(px(6.))
-                            .when(self.is_track_blocked_by_ym(tr), |d| {
-                                let red = theme::danger_red();
-                                d.bg(theme::with_alpha(red, 0.11))
-                                    .border_1()
-                                    .border_color(theme::with_alpha(red, 0.36))
-                            })
-                            .when(!self.is_track_blocked_by_ym(tr) && cur, |d| {
-                                d.bg(theme::bg_row_active())
-                            })
-                            .when(is_blocked, |d| d.opacity(0.45))
-                            .hover(|s| s.bg(theme::bg_row_hover()))
-                            .cursor_pointer()
-                            .on_mouse_down(
-                                MouseButton::Right,
-                                cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
-                                    cx.stop_propagation();
-                                    if let Some(t) = this.ui.queue.get(i).cloned() {
-                                        this.open_track_context_menu(t, i, None, ev.position, cx);
-                                    }
-                                }),
-                            )
-                            .on_click(cx.listener(move |this, _, _, _| {
-                                let c = this.core.clone();
-                                this.rt.spawn(async move { c.jump_to_queue_index(i).await });
-                            }))
-                            .child(self.cover_img(tr.cover_url(100), 38.0, 5.0))
+                            .py_0p5()
                             .child(
                                 div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .overflow_hidden()
+                                    .id(SharedString::from(format!("qrow_{i}")))
+                                    .h_full()
+                                    .w_full()
                                     .flex()
-                                    .flex_col()
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap_1()
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .truncate()
-                                                    .text_xs()
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(if self.is_track_blocked_by_ym(tr) {
-                                                        theme::danger_red()
-                                                    } else if cur {
-                                                        theme::accent_gold()
-                                                    } else {
-                                                        theme::white()
-                                                    })
-                                                    .child(tr.display_title()),
-                                            )
-                                            .when(self.is_track_blocked_by_ym(tr), |d| {
-                                                d.child(self.blocked_track_badge())
-                                            })
-                                            .when(is_ai, |d| {
-                                                d.child(
-                                                    div()
-                                                        .flex_shrink_0()
-                                                        .px_1()
-                                                        .rounded(px(4.))
-                                                        .bg(rgba(0xb794f428))
-                                                        .text_size(px(9.5))
-                                                        .font_weight(FontWeight::BOLD)
-                                                        .text_color(rgb(0xd6bcfa))
-                                                        .child("✦ AI"),
-                                                )
-                                            }),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap_1p5()
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .truncate()
-                                                    .text_xs()
-                                                    .text_color(theme::text_secondary())
-                                                    .child(tr.artist_names()),
-                                            )
-                                            .when_some(dj_tag, |d, tag| {
-                                                d.child(
-                                                    div()
-                                                        .flex_shrink_0()
-                                                        .text_size(px(9.5))
-                                                        .font_weight(FontWeight::MEDIUM)
-                                                        .text_color(theme::accent_gold())
-                                                        .child(tag),
-                                                )
-                                            }),
-                                    ),
-                            )
-                            .when(cur && self.ui.is_playing, |d| {
-                                d.child(
-                                    div()
-                                        .pr_1()
-                                        .child(eq_bars(
-                                            true,
-                                            theme::accent_gold(),
-                                            14.0,
-                                        )),
-                                )
-                            })
-                            .when(!cur, |d| {
-                                d.child(
-                                    div()
-                                        .id(SharedString::from(format!("qrm_{i}")))
-                                        .p_1()
-                                        .rounded_full()
-                                        .hover(|s| s.bg(theme::bg_chip()))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                    .items_center()
+                                    .gap_2p5()
+                                    .px_1p5()
+                                    .rounded(px(6.))
+                                    .when(self.is_track_blocked_by_ym(tr), |d| {
+                                        let red = theme::danger_red();
+                                        d.bg(theme::with_alpha(red, 0.11))
+                                            .border_1()
+                                            .border_color(theme::with_alpha(red, 0.36))
+                                    })
+                                    .when(!self.is_track_blocked_by_ym(tr) && cur, |d| {
+                                        d.bg(theme::bg_row_active())
+                                    })
+                                    .when(is_blocked, |d| d.opacity(0.45))
+                                    .hover(|s| s.bg(theme::bg_row_hover()))
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Right,
+                                        cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
                                             cx.stop_propagation();
-                                            this.core.remove_from_queue(i);
-                                            cx.notify();
-                                        }))
-                                        .child(icon(Icon::Close, 12.0, theme::text_muted())),
-                                )
-                            }),
+                                            if let Some(t) = this.ui.queue.get(i).cloned() {
+                                                this.open_track_context_menu(t, i, None, ev.position, cx);
+                                            }
+                                        }),
+                                    )
+                                    .on_click(cx.listener(move |this, _, _, _| {
+                                        let c = this.core.clone();
+                                        this.rt.spawn(async move { c.jump_to_queue_index(i).await });
+                                    }))
+                                    .child(self.cover_img(tr.cover_url(100), 38.0, 5.0))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .flex()
+                                            .flex_col()
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_1()
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .truncate()
+                                                            .text_xs()
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(if self.is_track_blocked_by_ym(tr) {
+                                                                theme::danger_red()
+                                                            } else if cur {
+                                                                theme::accent_gold()
+                                                            } else {
+                                                                theme::white()
+                                                            })
+                                                            .child(tr.display_title()),
+                                                    )
+                                                    .when(self.is_track_blocked_by_ym(tr), |d| {
+                                                        d.child(self.blocked_track_badge())
+                                                    })
+                                                    .when(is_ai, |d| {
+                                                        d.child(
+                                                            div()
+                                                                .flex_shrink_0()
+                                                                .px_1()
+                                                                .rounded(px(4.))
+                                                                .bg(theme::with_alpha(
+                                                                    theme::accent_secondary(),
+                                                                    0.16,
+                                                                ))
+                                                                .text_size(px(9.5))
+                                                                .font_weight(FontWeight::BOLD)
+                                                                .text_color(theme::accent_secondary())
+                                                                .child("✦ AI"),
+                                                        )
+                                                    }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_1p5()
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .truncate()
+                                                            .text_xs()
+                                                            .text_color(theme::text_secondary())
+                                                            .child(tr.artist_names()),
+                                                    )
+                                                    .when_some(dj_tag, |d, tag| {
+                                                        d.child(
+                                                            div()
+                                                                .flex_shrink_0()
+                                                                .text_size(px(9.5))
+                                                                .font_weight(FontWeight::MEDIUM)
+                                                                .text_color(theme::accent_gold())
+                                                                .child(tag),
+                                                        )
+                                                    }),
+                                            ),
+                                    )
+                                    .when(cur && self.ui.is_playing, |d| {
+                                        d.child(
+                                            div()
+                                                .pr_1()
+                                                .child(eq_bars(
+                                                    true,
+                                                    theme::accent_gold(),
+                                                    14.0,
+                                                )),
+                                        )
+                                    })
+                                    .when(!cur, |d| {
+                                        d.child(
+                                            div()
+                                                .id(SharedString::from(format!("qrm_{i}")))
+                                                .p_1()
+                                                .rounded_full()
+                                                .hover(|s| s.bg(theme::bg_chip()))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.core.remove_from_queue(i);
+                                                    cx.notify();
+                                                }))
+                                                .child(icon(Icon::Close, 12.0, theme::text_muted())),
+                                        )
+                                    }),
+                            ),
                     );
                 }
                 if q_bot_pad > 0.5 {
-                    col = col.child(div().h(px(q_bot_pad)).flex_shrink_0());
+                    q_list = q_list.child(div().h(px(q_bot_pad)).flex_shrink_0());
                 }
+                col = col.child(q_list);
                 col
             }
             RightTab::Lyrics => div(),
@@ -1963,7 +2001,9 @@ impl YmApp {
                     .gap_2()
                     .child(
                         div()
-                            .w(px(44.))
+                            .w(self.spx(46.))
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme::text_secondary())
@@ -1989,7 +2029,9 @@ impl YmApp {
                     .child(
                         div()
                             .id("eq_preamp_rst")
-                            .w(px(38.))
+                            .w(self.spx(38.))
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
                             .text_xs()
                             .cursor_pointer()
                             .text_color(if eq.preamp_db.abs() > 0.1 {
@@ -2020,7 +2062,9 @@ impl YmApp {
                             .gap_2()
                             .child(
                                 div()
-                                    .w(px(36.))
+                                    .w(self.spx(36.))
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
                                     .text_xs()
                                     .text_color(theme::text_secondary())
                                     .child(label),
@@ -2050,7 +2094,9 @@ impl YmApp {
                             .child(
                                 div()
                                     .id(SharedString::from(format!("eq_rst_{i}")))
-                                    .w(px(36.))
+                                    .w(self.spx(36.))
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
                                     .text_xs()
                                     .cursor_pointer()
                                     .text_color(if db > 0.1 {
@@ -2105,6 +2151,7 @@ impl YmApp {
                     .child(
                         div()
                             .flex()
+                            .flex_wrap()
                             .items_center()
                             .gap_2()
                             .child(self.action_chip(
@@ -2137,9 +2184,10 @@ impl YmApp {
         let tab_fade = 0.45 + 0.55 * theme::smoothstep(self.right_tab_anim);
         let (_, _, width) = self.effective_pane_widths();
 
-        let body: gpui::AnyElement = if self.right_tab == RightTab::Library {
-            self.render_library_panel(true, cx).into_any_element()
-        } else if self.right_tab == RightTab::Lyrics {
+        let body: gpui::AnyElement =
+            if mode == ym_cache::LayoutMode::MobileHub && effective_tab == RightTab::Library {
+                self.render_library_panel(true, cx).into_any_element()
+            } else if effective_tab == RightTab::Lyrics {
             let show_translate = self.ui.settings.modules.lyrics_plus;
             let show_pip = self.ui.settings.modules.pip_lyrics;
             let translate_active = self.lyrics_translate_enabled || self.lyrics_translating;
@@ -2242,21 +2290,27 @@ impl YmApp {
             div()
                 .id("right_panel_scroll")
                 .track_scroll(&self.right_scroll)
-                .on_scroll(cx.listener(|this, ev: &gpui::ScrollEvent, _, cx| {
-                    if this.right_scroll.on_wheel(ev) {
-                        cx.stop_propagation();
-                        cx.notify();
-                    }
-                }))
                 .flex_1()
                 .min_h_0()
                 .overflow_y_scroll()
-                .child(div().opacity(tab_fade).child(content))
+                .child(
+                    div()
+                        .w_full()
+                        .min_h_full()
+                        .on_scroll(cx.listener(|this, ev: &gpui::ScrollEvent, _, cx| {
+                            if this.right_scroll.on_wheel(ev) {
+                                cx.stop_propagation();
+                                cx.notify();
+                            }
+                        }))
+                        .opacity(tab_fade)
+                        .child(content),
+                )
                 .into_any_element()
         };
 
         let show_mini_player = mode != ym_cache::LayoutMode::Classic
-            && self.right_tab != RightTab::NowPlaying;
+            && effective_tab != RightTab::NowPlaying;
         let show_mobile_tabs = mode == ym_cache::LayoutMode::MobileHub;
 
         let snow = self.snow_visible;

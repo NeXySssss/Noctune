@@ -23,8 +23,9 @@ impl YmApp {
         let center_w = (self.viewport_w * 0.36)
             .clamp(300.0, 560.0)
             .min((self.viewport_w - 280.0).max(240.0));
-        let side_budget = ((self.viewport_w - center_w - 56.0) * 0.5).max(110.0);
-        let compact = side_budget < 245.0;
+        let side_budget = ((self.viewport_w - center_w - self.s(56.0)) * 0.5).max(110.0);
+        let eff_side = side_budget / self.ui_scale;
+        let compact = eff_side < 245.0;
 
         let dj_next = if self.ui.dj_mixing {
             self.ui
@@ -493,7 +494,7 @@ impl YmApp {
         };
 
         let cat_jam_bpm = cur.and_then(|tr| {
-            if self.ui.settings.modules.cat_jam && side_budget >= 310.0 {
+            if self.ui.settings.modules.cat_jam && eff_side >= 310.0 {
                 Some(
                     self.ui
                         .dj_analyses
@@ -576,7 +577,9 @@ impl YmApp {
                                     .min_w(px(28.))
                                     .px_1p5()
                                     .rounded(px(7.))
-                                    .when(self.ui.smart_shuffle, |d| d.bg(rgba(0xb794f422)))
+                                    .when(self.ui.smart_shuffle, |d| {
+                                        d.bg(theme::with_alpha(theme::accent_secondary(), 0.14))
+                                    })
                                     .hover(|s| s.bg(theme::bg_row_hover()))
                                     .active(|s| s.opacity(0.72))
                                     .cursor_pointer()
@@ -593,7 +596,7 @@ impl YmApp {
                                         Icon::Shuffle,
                                         16.0,
                                         if self.ui.smart_shuffle {
-                                            rgb(0xd6bcfa).into()
+                                            theme::accent_secondary()
                                         } else if self.ui.shuffle {
                                             theme::accent_gold()
                                         } else {
@@ -601,7 +604,11 @@ impl YmApp {
                                         },
                                     ))
                                     .when(self.ui.smart_shuffle, |d| {
-                                        d.child(icon(Icon::StarFilled, 9.0, rgb(0xd6bcfa).into()))
+                                        d.child(icon(
+                                            Icon::StarFilled,
+                                            9.0,
+                                            theme::accent_secondary(),
+                                        ))
                                     }),
                             )
                             .child(icon_btn(eid("pb_prev"), Icon::Prev, theme::white()).on_click(
@@ -809,7 +816,7 @@ impl YmApp {
                     .child(
                         div()
                             .w(self.spx(38.))
-                            .h(px(16.))
+                            .h(self.spx(16.))
                             .flex_shrink_0()
                             .flex()
                             .items_center()
@@ -903,7 +910,7 @@ impl YmApp {
                     .child(
                         div()
                             .w(self.spx(38.))
-                            .h(px(16.))
+                            .h(self.spx(16.))
                             .flex_shrink_0()
                             .flex()
                             .items_center()
@@ -964,26 +971,77 @@ impl YmApp {
             None
         };
 
-        let vol_w = if side_budget < 200.0 {
+        let gap_px = if compact { 3.0 } else { 6.0 };
+        let vol_w = if eff_side < 200.0 {
             self.s(54.0)
-        } else if side_budget < 290.0 {
+        } else if eff_side < 290.0 {
             self.s(70.0)
         } else {
             self.s(86.0)
         };
-        let show_viz_btn = self.ui.settings.modules.visualizer && side_budget >= 235.0;
-        let show_eq_btn = side_budget >= 210.0;
-        let show_badge = !self.ui.quality_badge.is_empty() && side_budget >= 310.0;
-        let show_vol_pct = side_budget >= 310.0;
-        let show_dj = side_budget >= 370.0;
+        // Core always-visible right controls: Lyrics + Queue + Fullscreen + Mute + Volume slider
+        let mut used_w = 4.0 * 28.0 + 4.0 * gap_px + vol_w;
+        if let Some(ref lbl) = sleep_label {
+            let sleep_w = self.s(if lbl.chars().count() > 6 { 98.0 } else { 62.0 }) + gap_px;
+            used_w += sleep_w;
+        }
+        let dj_active = self.ui.dj_enabled || self.ui.dj_mixing;
+        let dj_est_w = if self.ui.dj_mixing {
+            self.s(100.0)
+        } else if self.ui.dj_enabled {
+            self.s(118.0)
+        } else {
+            self.s(44.0)
+        };
+        let show_eq_btn = if eff_side >= 210.0 && used_w + 28.0 + gap_px <= side_budget {
+            used_w += 28.0 + gap_px;
+            true
+        } else {
+            false
+        };
+        // Keep active DJ status prioritized over secondary pills while still fitting inside side_budget
+        let mut show_dj = false;
+        if dj_active && eff_side >= 280.0 && used_w + dj_est_w + gap_px <= side_budget {
+            used_w += dj_est_w + gap_px;
+            show_dj = true;
+        }
+        let show_viz_btn = if self.ui.settings.modules.visualizer
+            && id_prefix == "main"
+            && eff_side >= 235.0
+            && used_w + 28.0 + gap_px <= side_budget
+        {
+            used_w += 28.0 + gap_px;
+            true
+        } else {
+            false
+        };
+        let show_badge = if !self.ui.quality_badge.is_empty()
+            && eff_side >= 310.0
+            && used_w + self.s(52.0) + gap_px <= side_budget
+        {
+            used_w += self.s(52.0) + gap_px;
+            true
+        } else {
+            false
+        };
+        let show_vol_pct = if eff_side >= 310.0 && used_w + self.s(36.0) + gap_px <= side_budget {
+            used_w += self.s(36.0) + gap_px;
+            true
+        } else {
+            false
+        };
+        if !dj_active && eff_side >= 370.0 && used_w + dj_est_w + gap_px <= side_budget {
+            show_dj = true;
+        }
 
         let right = div()
             .flex_1()
             .min_w_0()
+            .overflow_hidden()
             .flex()
             .items_center()
             .justify_end()
-            .gap(px(if compact { 3.0 } else { 6.0 }))
+            .gap(px(gap_px))
             .when_some(sleep_label, |d, label| {
                 d.child(
                     div()
@@ -1078,6 +1136,7 @@ impl YmApp {
                                     }
                                 })
                                 .cursor_pointer()
+                                .whitespace_nowrap()
                                 .text_xs()
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(if dj_mixing {
@@ -1277,6 +1336,9 @@ impl YmApp {
                         cx.listener(|this, &ratio: &f32, _, cx| {
                             this.core.set_volume(ratio);
                             this.ui.volume = ratio;
+                            if ratio > 0.0 {
+                                this.ui.muted = false;
+                            }
                             this.vol_visual = ratio;
                             cx.notify();
                         }),
