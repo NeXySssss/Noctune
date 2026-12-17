@@ -1024,18 +1024,28 @@ impl YmApp {
                     .map(|b| format!("{} BPM", b.round() as u32))
                     .unwrap_or_default();
 
+                let is_blocked_ym = self.is_track_blocked_by_ym(tr);
+                let red = theme::danger_red();
+
                 list = list.child(
                     div()
                         .id(SharedString::from(format!("ai_tr_{idx}")))
                         .px_2p5()
                         .py_1p5()
                         .rounded(px(8.))
-                        .bg(if is_cur {
-                            theme::bg_row_active()
-                        } else {
-                            rgba(0x00000000).into()
+                        .when(is_blocked_ym, |d| {
+                            d.bg(theme::with_alpha(red, 0.11))
+                                .border_1()
+                                .border_color(theme::with_alpha(red, 0.36))
                         })
-                        .hover(|s| s.bg(theme::bg_row_hover()))
+                        .when(!is_blocked_ym && is_cur, |d| d.bg(theme::bg_row_active()))
+                        .hover(move |s| {
+                            if is_blocked_ym {
+                                s.bg(theme::with_alpha(red, 0.19))
+                            } else {
+                                s.bg(theme::bg_row_hover())
+                            }
+                        })
                         .cursor_pointer()
                         .flex()
                         .items_center()
@@ -1054,8 +1064,18 @@ impl YmApp {
                                 .w(px(22.))
                                 .flex_shrink_0()
                                 .text_xs()
-                                .text_color(if is_cur { accent } else { theme::text_muted() })
-                                .child(format!("{}", idx + 1)),
+                                .text_color(if is_blocked_ym {
+                                    red
+                                } else if is_cur {
+                                    accent
+                                } else {
+                                    theme::text_muted()
+                                })
+                                .child(if is_blocked_ym {
+                                    icon(Icon::Dislike, 13.0, red).into_any_element()
+                                } else {
+                                    format!("{}", idx + 1).into_any_element()
+                                }),
                         )
                         .child(self.cover_img(tr.cover_url(100), 38.0, 5.0))
                         .child(
@@ -1068,11 +1088,29 @@ impl YmApp {
                                 .gap_0p5()
                                 .child(
                                     div()
-                                        .truncate()
-                                        .text_xs()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(if is_cur { accent } else { theme::white() })
-                                        .child(tr.display_title()),
+                                        .w_full()
+                                        .min_w_0()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(if is_blocked_ym {
+                                                    red
+                                                } else if is_cur {
+                                                    accent
+                                                } else {
+                                                    theme::white()
+                                                })
+                                                .child(tr.display_title()),
+                                        )
+                                        .when(is_blocked_ym, |d| {
+                                            d.child(self.blocked_track_badge())
+                                        }),
                                 )
                                 .child(
                                     div()

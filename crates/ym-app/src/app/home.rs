@@ -648,6 +648,9 @@ impl YmApp {
             }
         }
 
+        let is_blocked_ym = self.is_track_blocked_by_ym(track);
+        let red = theme::danger_red();
+
         div()
             .id(SharedString::from(format!("hchart_{idx}")))
             .flex()
@@ -656,8 +659,19 @@ impl YmApp {
             .px_2()
             .py_1p5()
             .rounded(px(6.))
-            .when(is_cur, |d| d.bg(theme::bg_row_active()))
-            .hover(|s| s.bg(theme::bg_row_hover()))
+            .when(is_blocked_ym, |d| {
+                d.bg(theme::with_alpha(red, 0.11))
+                    .border_1()
+                    .border_color(theme::with_alpha(red, 0.36))
+            })
+            .when(!is_blocked_ym && is_cur, |d| d.bg(theme::bg_row_active()))
+            .hover(move |s| {
+                if is_blocked_ym {
+                    s.bg(theme::with_alpha(red, 0.19))
+                } else {
+                    s.bg(theme::bg_row_hover())
+                }
+            })
             .cursor_pointer()
             .on_mouse_down(
                 MouseButton::Right,
@@ -675,8 +689,11 @@ impl YmApp {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .child(if is_cur && self.ui.is_playing {
+                    .child(if is_blocked_ym {
+                        icon(Icon::Dislike, self.s(14.0), red).into_any_element()
+                    } else if is_cur && self.ui.is_playing {
                         eq_bars(self.anim_clock, true, theme::accent_gold(), self.s(14.0))
+                            .into_any_element()
                     } else {
                         div()
                             .text_xs()
@@ -687,9 +704,15 @@ impl YmApp {
                                 theme::text_muted()
                             })
                             .child(format!("{}", idx + 1))
+                            .into_any_element()
                     }),
             )
-            .child(self.cover_img(track.cover_url(100), 44.0, 5.0))
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .when(is_blocked_ym, |d| d.opacity(0.65))
+                    .child(self.cover_img(track.cover_url(100), 44.0, 5.0)),
+            )
             .child(
                 div()
                     .flex_1()
@@ -700,25 +723,36 @@ impl YmApp {
                     .items_start()
                     .child(
                         div()
-                            .id(SharedString::from(format!("hc_tit_{idx}")))
-                            .max_w_full()
-                            .truncate()
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(if is_cur {
-                                theme::accent_gold()
-                            } else {
-                                theme::white()
-                            })
-                            .when_some(chart_alb_id, |d, aid| {
-                                d.cursor_pointer()
-                                    .hover(|s| s.underline())
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.navigate(Page::Album(aid.clone()), cx);
-                                    }))
-                            })
-                            .child(track.display_title()),
+                            .w_full()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("hc_tit_{idx}")))
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(if is_blocked_ym {
+                                        red
+                                    } else if is_cur {
+                                        theme::accent_gold()
+                                    } else {
+                                        theme::white()
+                                    })
+                                    .when_some(chart_alb_id, |d, aid| {
+                                        d.cursor_pointer()
+                                            .hover(|s| s.underline())
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.navigate(Page::Album(aid.clone()), cx);
+                                            }))
+                                    })
+                                    .child(track.display_title()),
+                            )
+                            .when(is_blocked_ym, |d| d.child(self.blocked_track_badge())),
                     )
                     .child(chart_artists),
             )

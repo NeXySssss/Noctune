@@ -1711,7 +1711,15 @@ impl YmApp {
                             .gap_2p5()
                             .px_1p5()
                             .rounded(px(6.))
-                            .when(cur, |d| d.bg(theme::bg_row_active()))
+                            .when(self.is_track_blocked_by_ym(tr), |d| {
+                                let red = theme::danger_red();
+                                d.bg(theme::with_alpha(red, 0.11))
+                                    .border_1()
+                                    .border_color(theme::with_alpha(red, 0.36))
+                            })
+                            .when(!self.is_track_blocked_by_ym(tr) && cur, |d| {
+                                d.bg(theme::bg_row_active())
+                            })
                             .when(is_blocked, |d| d.opacity(0.45))
                             .hover(|s| s.bg(theme::bg_row_hover()))
                             .cursor_pointer()
@@ -1755,13 +1763,18 @@ impl YmApp {
                                                     .truncate()
                                                     .text_xs()
                                                     .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(if cur {
+                                                    .text_color(if self.is_track_blocked_by_ym(tr) {
+                                                        theme::danger_red()
+                                                    } else if cur {
                                                         theme::accent_gold()
                                                     } else {
                                                         theme::white()
                                                     })
                                                     .child(tr.display_title()),
                                             )
+                                            .when(self.is_track_blocked_by_ym(tr), |d| {
+                                                d.child(self.blocked_track_badge())
+                                            })
                                             .when(is_ai, |d| {
                                                 d.child(
                                                     div()

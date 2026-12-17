@@ -373,6 +373,45 @@ impl YmApp {
             )
     }
 
+    /// True when Yandex Music marks `track` as unavailable/blocked (RKN / no-rights)
+    /// and neither offline cache, local override, nor active Uncensor manifest provides it.
+    pub(super) fn is_track_blocked_by_ym(&self, track: &Track) -> bool {
+        if track.id.is_empty() || track.id.starts_with("generative:") {
+            return false;
+        }
+        if self.ui.offline_ids.contains(&track.id)
+            || self
+                .ui
+                .settings
+                .modules
+                .local_audio_overrides
+                .contains_key(&track.id)
+            || (self.ui.settings.modules.prefer_original_tracks
+                && self.ui.uncensor_manifest_ids.contains(&track.id))
+        {
+            return false;
+        }
+        track.is_unavailable() || self.ui.unavailable_track_ids.contains(&track.id)
+    }
+
+    pub(super) fn blocked_track_badge(&self) -> gpui::Div {
+        let red = theme::danger_red();
+        div()
+            .flex_shrink_0()
+            .px_1p5()
+            .py(px(1.))
+            .rounded(px(4.))
+            .bg(theme::with_alpha(red, 0.18))
+            .border_1()
+            .border_color(theme::with_alpha(red, 0.45))
+            .text_size(self.spx(10.0))
+            .line_height(self.spx(12.0))
+            .font_weight(FontWeight::BOLD)
+            .text_color(red)
+            .whitespace_nowrap()
+            .child("Заблокирован")
+    }
+
     pub(super) fn render_track_row(
         &self,
         track: &Track,
@@ -420,6 +459,8 @@ impl YmApp {
             .as_ref()
             .map(|t| t.id == track.id)
             .unwrap_or(false);
+        let is_blocked_ym = self.is_track_blocked_by_ym(track);
+        let red = theme::danger_red();
         let liked = self.ui.liked_ids.contains(&track.id);
         let menu_open = self
             .context_menu
@@ -488,7 +529,11 @@ impl YmApp {
             .items_center()
             .overflow_hidden()
             .text_xs()
-            .text_color(theme::text_secondary());
+            .text_color(if is_blocked_ym {
+                theme::with_alpha(red, 0.78)
+            } else {
+                theme::text_secondary()
+            });
         if track.artists.is_empty() {
             row_artists = row_artists.child(track.artist_names());
         } else {
@@ -561,8 +606,21 @@ impl YmApp {
             .gap_3()
             .px_4()
             .rounded(px(6.))
-            .when(is_cur || menu_open, |d| d.bg(theme::bg_row_active()))
-            .hover(|s| s.bg(theme::bg_row_hover()))
+            .when(is_blocked_ym, |d| {
+                d.bg(theme::with_alpha(red, 0.11))
+                    .border_1()
+                    .border_color(theme::with_alpha(red, 0.36))
+            })
+            .when(!is_blocked_ym && (is_cur || menu_open), |d| {
+                d.bg(theme::bg_row_active())
+            })
+            .hover(move |s| {
+                if is_blocked_ym {
+                    s.bg(theme::with_alpha(red, 0.19))
+                } else {
+                    s.bg(theme::bg_row_hover())
+                }
+            })
             .cursor_pointer()
             .on_mouse_down(
                 MouseButton::Right,
@@ -590,8 +648,11 @@ impl YmApp {
                     .flex_shrink_0()
                     .flex()
                     .items_center()
-                    .child(if is_cur && self.ui.is_playing {
+                    .child(if is_blocked_ym {
+                        icon(Icon::Dislike, self.s(15.0), red).into_any_element()
+                    } else if is_cur && self.ui.is_playing {
                         eq_bars(self.anim_clock, true, theme::accent_gold(), self.s(15.0))
+                            .into_any_element()
                     } else {
                         div()
                             .text_sm()
@@ -602,9 +663,15 @@ impl YmApp {
                                 theme::text_muted()
                             })
                             .child(format!("{}", display_idx + 1))
+                            .into_any_element()
                     }),
             )
-            .child(self.cover_img(track.cover_url(100), 40.0, 5.0))
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .when(is_blocked_ym, |d| d.opacity(0.65))
+                    .child(self.cover_img(track.cover_url(100), 40.0, 5.0)),
+            )
             .child(
                 div()
                     .flex_1()
@@ -615,28 +682,39 @@ impl YmApp {
                     .items_start()
                     .child(
                         div()
-                            .id(SharedString::from(format!(
-                                "tr_tit_{}_{}",
-                                track.id, display_idx
-                            )))
-                            .max_w_full()
-                            .truncate()
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(if is_cur {
-                                theme::accent_gold()
-                            } else {
-                                theme::white()
-                            })
-                            .when_some(row_alb_id, |d, aid| {
-                                d.cursor_pointer()
-                                    .hover(|s| s.underline())
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.navigate(Page::Album(aid.clone()), cx);
-                                    }))
-                            })
-                            .child(track.display_title()),
+                            .w_full()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!(
+                                        "tr_tit_{}_{}",
+                                        track.id, display_idx
+                                    )))
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(if is_blocked_ym {
+                                        red
+                                    } else if is_cur {
+                                        theme::accent_gold()
+                                    } else {
+                                        theme::white()
+                                    })
+                                    .when_some(row_alb_id, |d, aid| {
+                                        d.cursor_pointer()
+                                            .hover(|s| s.underline())
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.navigate(Page::Album(aid.clone()), cx);
+                                            }))
+                                    })
+                                    .child(track.display_title()),
+                            )
+                            .when(is_blocked_ym, |d| d.child(self.blocked_track_badge())),
                     )
                     .child(sub_row),
             )

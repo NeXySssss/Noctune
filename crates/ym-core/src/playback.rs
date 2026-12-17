@@ -408,9 +408,11 @@ impl PlayerCore {
                     return;
                 }
                 let raw = e.to_string();
-                let msg = if raw.contains("no-rights") || raw.contains("track-download-info-error") {
+                let is_no_rights =
+                    raw.contains("no-rights") || raw.contains("track-download-info-error");
+                let msg = if is_no_rights {
                     format!(
-                        "«{}» недоступен в Яндекс Музыке (нет прав на прослушивание)",
+                        "«{}» заблокирован или недоступен в Яндекс Музыке (нет прав)",
                         track.title
                     )
                 } else {
@@ -424,6 +426,9 @@ impl PlayerCore {
                 tracing::error!("Track load failed ({}): {raw}", track.id);
                 {
                     let mut st = self.state.write();
+                    if is_no_rights {
+                        st.unavailable_track_ids.insert(track.id.clone());
+                    }
                     st.is_buffering = false;
                     st.is_playing = false;
                     st.last_error = Some(msg.clone());

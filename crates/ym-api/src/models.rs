@@ -237,6 +237,10 @@ pub struct Track {
     #[serde(default)]
     pub available: bool,
     #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub disclaimers: Vec<String>,
+    #[serde(default)]
     pub artists: Vec<Artist>,
     #[serde(default)]
     pub albums: Vec<Album>,
@@ -270,6 +274,19 @@ pub struct DerivedColors {
 }
 
 impl Track {
+    /// True when Yandex Music marks this track as unavailable / blocked (e.g. RKN / no-rights)
+    /// and there is no playable `substituted` counterpart attached.
+    pub fn is_unavailable(&self) -> bool {
+        let has_playable_sub = self
+            .substituted
+            .as_deref()
+            .is_some_and(|s| s.available && !s.id.is_empty());
+        if has_playable_sub {
+            return false;
+        }
+        !self.available || self.error.as_deref().is_some_and(|e| !e.is_empty())
+    }
+
     pub fn display_title(&self) -> String {
         match self.version.as_deref().filter(|v| !v.is_empty()) {
             Some(ver) => format!("{} ({})", self.title, ver),

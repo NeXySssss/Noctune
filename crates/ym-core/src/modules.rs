@@ -557,6 +557,7 @@ impl PlayerCore {
             {
                 let mut st = self.state.write();
                 st.uncensor_manifest_count = 0;
+                st.uncensor_manifest_ids.clear();
                 st.uncensor_manifest_statuses.clear();
             }
             self.emit(CoreNotification::LibraryUpdated);
@@ -573,10 +574,17 @@ impl PlayerCore {
             .into_iter()
             .map(|s| (s.url, s.track_count, s.error))
             .collect();
+        let manifest_ids: std::collections::HashSet<String> = merged
+            .audio_urls
+            .keys()
+            .chain(merged.audio_source_ids.keys())
+            .cloned()
+            .collect();
         *self.uncensor_manifest.write() = (total > 0).then_some(merged);
         {
             let mut st = self.state.write();
             st.uncensor_manifest_count = total;
+            st.uncensor_manifest_ids = manifest_ids;
             st.uncensor_manifest_statuses = ui_statuses;
         }
         self.emit(CoreNotification::LibraryUpdated);
