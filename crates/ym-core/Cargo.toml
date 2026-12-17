@@ -33,3 +33,6 @@ tar = "0.4"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 zip = { version = "2", default-features = false, features = ["deflate"] }
+
+[lints]
+workspace = true

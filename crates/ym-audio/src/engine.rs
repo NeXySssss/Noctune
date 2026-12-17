@@ -816,14 +816,9 @@ fn decoder_loop(
                     // If this exact track was already preloaded for gapless, grab it instantly!
                     preload_gen = preload_gen.wrapping_add(1);
                     preload_inflight_id = None;
-                    let opened = if preloaded
-                        .as_ref()
-                        .map(|p| {
-                            p.req.track_id == req.track_id && p.req.media.same_source(&req.media)
-                        })
-                        .unwrap_or(false)
-                    {
-                        let mut d = preloaded.take().unwrap();
+                    let opened = if let Some(mut d) = preloaded.take_if(|p| {
+                        p.req.track_id == req.track_id && p.req.media.same_source(&req.media)
+                    }) {
                         if d.req.dj_analysis.is_none() {
                             d.req.dj_analysis = req.dj_analysis.clone();
                         }
@@ -1100,8 +1095,7 @@ fn decoder_loop(
                             || (manual_mix_now && (dec.decoded_secs() - tr.trigger_at_secs).abs() <= 3.0))
                 },
             );
-            if neural_ready {
-                let mut tr = pending_neural.take().unwrap();
+            if neural_ready && let Some(mut tr) = pending_neural.take() {
                 manual_mix_now = false;
                 // Grab a 60ms probe from Deck A (normalized) and correlate against the first 220ms
                 // of `tr.pcm_48k` (which starts with 100% raw Track A!) for 0.00ms entry lock!
@@ -1324,7 +1318,9 @@ fn decoder_loop(
 
             // Reached the final 60ms exit needle — run sample-accurate cross-correlation against
             // Deck B (~420ms window around `resume_b_at_secs`) so exit has 0.00ms beat jump & 0.00 dB jump!
-            let finished_np = active_neural.take().unwrap();
+            let Some(finished_np) = active_neural.take() else {
+                continue;
+            };
             let tail_slice = &finished_np.transition.pcm_48k[finished_np.offset..];
 
             if let Some(mut next_dec) = preloaded.take() {

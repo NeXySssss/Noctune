@@ -4,6 +4,7 @@ use http_body_util::Full;
 use hyper::{
     Method, Request, Response, StatusCode,
     body::{Bytes, Incoming},
+    header::HeaderValue,
     server::conn::http1,
     service::service_fn,
 };
@@ -85,7 +86,7 @@ fn reply(status: StatusCode, mime: &'static str, data: impl Into<Bytes>) -> Repl
         .header("X-Content-Type-Options", "nosniff")
         .header("Content-Security-Policy", CSP)
         .body(Full::new(data.into()))
-        .unwrap()
+        .unwrap_or_else(|_| Response::new(Full::new(Bytes::new())))
 }
 
 fn is_allowed_request(
@@ -149,7 +150,7 @@ async fn serve(req: Request<Incoming>, core: Arc<PlayerCore>) -> Result<Reply, I
             let mut response = reply(StatusCode::OK, mime, bytes);
             response.headers_mut().insert(
                 "cache-control",
-                "private, max-age=3600, immutable".parse().unwrap(),
+                HeaderValue::from_static("private, max-age=3600, immutable"),
             );
             response
         }
