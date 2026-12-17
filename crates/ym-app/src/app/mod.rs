@@ -1,5 +1,6 @@
 mod actions;
 mod ai_playlist;
+mod auth;
 mod detail;
 mod eq;
 mod fullscreen;
@@ -38,9 +39,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use ym_api::{
-    auto_discover_token, load_saved_auth, oauth_authorize_url, AccountStatus, AlbumWithTracks,
-    ArtistBriefInfo, Playlist, PlusInfo, RotorLastWave, RotorStationItem, SearchResponse, Track,
-    TrackCreditItem, TrackLyrics, UserAccount, WaveSettingsResponse,
+    load_saved_auth, AccountStatus, AlbumWithTracks, ArtistBriefInfo, Playlist, PlusInfo,
+    RotorLastWave, RotorStationItem, SearchResponse, Track, TrackCreditItem, TrackLyrics,
+    UserAccount, WaveSettingsResponse,
 };
 use ym_core::{
     updater, BpmBand, CombineMode, CoreNotification, EnergyArc, GeneratedAiPlaylist,
@@ -53,11 +54,15 @@ pub struct YmApp {
     ui: PlayerUiState,
     focus_handle: FocusHandle,
 
-    // Auth
+    // Auth (OAuth Device Flow + QR + token fallback)
     auth_required: bool,
     auth_busy: bool,
     token_input: String,
     auth_error: Option<String>,
+    auth_device: Option<auth::DeviceAuthState>,
+    auth_device_loading: bool,
+    auth_epoch: u64,
+    auth_token_fallback_open: bool,
 
     // Navigation & Layout (Spotify 3-pane Bento)
     page: Page,
@@ -271,7 +276,7 @@ impl YmApp {
         let init_jam_url = ui.settings.modules.jam_last_url.clone();
         let init_viz_dock = ui.settings.modules.visualizer;
         let cover_cache = image_cache::LruImageCache::new(cx);
-        let mut app = Self {
+        let app = Self {
             core: core.clone(),
             rt: rt.clone(),
             ui,
@@ -280,6 +285,10 @@ impl YmApp {
             auth_busy: true,
             token_input: String::new(),
             auth_error: None,
+            auth_device: None,
+            auth_device_loading: false,
+            auth_epoch: 0,
+            auth_token_fallback_open: false,
             page: Page::Home,
             back_stack: Vec::new(),
             forward_stack: Vec::new(),
@@ -442,18 +451,16 @@ impl YmApp {
         };
 
         // Covers are fetched lazily on demand by `cover_img()` for only what is actually visible.
-        // Kick off auto-login on our dedicated Tokio runtime (NEVER blocks GPUI!)
-        if let Some(tok) = auto_discover_token() {
+        // Kick off auto-login (with silent refresh_token renewal) on our dedicated Tokio runtime!
+        {
             let c = core.clone();
             rt.spawn(async move {
-                if let Err(e) = c.login_with_token(tok).await {
-                    c.emit(CoreNotification::AuthRequired(Some(e.to_string())));
+                match c.try_restore_saved_auth().await {
+                    Ok(Some(_)) => {}
+                    Ok(None) => c.emit(CoreNotification::AuthRequired(None)),
+                    Err(e) => c.emit(CoreNotification::AuthRequired(Some(e.to_string()))),
                 }
             });
-        } else {
-            app.auth_busy = false;
-            app.auth_required = true;
-            app.active_field = ActiveField::AuthToken;
         }
 
         // Silent background check for GitHub Releases updates 4s after launch
@@ -1114,94 +1121,7 @@ impl YmApp {
     }
 
 
-    // ─────────────────────────── Auth & Overlays ───────────────────────────
-
-    fn render_auth(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .size_full()
-            .bg(theme::bg_outer())
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(
-                div()
-                    .w(px(440.))
-                    .p_8()
-                    .rounded(px(14.))
-                    .bg(theme::bg_island())
-                    .flex()
-                    .flex_col()
-                    .gap_4()
-                    .child(
-                        div()
-                            .text_2xl()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(theme::white())
-                            .child("Noctune"),
-                    )
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(theme::text_secondary())
-                            .child("Войди через Яндекс OAuth или вставь токен y0_..."),
-                    )
-                    .child(
-                        div()
-                            .id("auth_open_br")
-                            .h(px(42.))
-                            .rounded_full()
-                            .bg(theme::accent_gold())
-                            .hover(|s| s.bg(theme::accent_gold_hover()))
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_sm()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(theme::text_dark())
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                let _ = open::that(oauth_authorize_url());
-                                this.show_toast("Открыл Яндекс OAuth в браузере");
-                                cx.notify();
-                            }))
-                            .child("Войти через Яндекс в браузере"),
-                    )
-                    .child(self.render_input_box(
-                        "auth_tok_in",
-                        ActiveField::AuthToken,
-                        &self.token_input,
-                        "Вставь URL после входа или токен (Ctrl+V, Enter)...",
-                        cx,
-                    ))
-                    .child(
-                        div()
-                            .flex()
-                            .gap_2()
-                            .child(self.action_chip(
-                                "auth_submit",
-                                if self.auth_busy { "Вход..." } else { "Войти" },
-                                cx.listener(|this, _, _, cx| this.submit_token(cx)),
-                            ))
-                            .child(self.action_chip(
-                                "auth_auto",
-                                "Автоимпорт с ПК",
-                                cx.listener(|this, _, _, cx| {
-                                    if let Some(tok) = auto_discover_token() {
-                                        this.token_input = tok;
-                                        this.submit_token(cx);
-                                    } else {
-                                        this.auth_error = Some("Токен на ПК не найден".into());
-                                        cx.notify();
-                                    }
-                                }),
-                            )),
-                    )
-                    .when_some(self.auth_error.clone(), |d, e| {
-                        d.child(div().text_xs().text_color(theme::danger_red()).child(e))
-                    }),
-            )
-    }
-
+    // ─────────────────────────── Overlays & Layout ───────────────────────────
 
     fn center_header_tint(&self) -> Hsla {
         match &self.page {

@@ -989,7 +989,9 @@ impl YmApp {
                                         this.confirm_logout = false;
                                         this.core.logout();
                                         this.auth_required = true;
-                                        this.active_field = ActiveField::AuthToken;
+                                        this.auth_token_fallback_open = false;
+                                        this.active_field = ActiveField::None;
+                                        this.start_device_auth(true, cx);
                                     } else {
                                         this.confirm_logout = true;
                                         this.show_toast("Нажми «Точно выйти?» ещё раз для выхода");

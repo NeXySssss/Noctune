@@ -4,13 +4,31 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use ym_api::{
-    clear_auth, decode_hex_key, decrypt_encraw_in_place, save_auth, AccountStatus, StoredAuth, Track, YmClient, YnisonClient,
+    clear_auth, decode_hex_key, decrypt_encraw_in_place, discover_external_token, load_saved_auth,
+    poll_device_token, refresh_oauth_token, request_device_code, revoke_oauth_token, save_auth,
+    stable_device_id, AccountStatus, DeviceCodeResponse, DevicePollResult, OAuthTokenResponse,
+    StoredAuth, Track, YmClient, YnisonClient,
 };
 use ym_audio::AudioCommand;
 
+#[derive(Debug, Clone)]
+pub enum DeviceLoginPoll {
+    Pending,
+    SlowDown,
+    Authorized(AccountStatus),
+    Expired,
+    Denied,
+    Error(String),
+}
+
 impl PlayerCore {
-    /// Authenticate with a Yandex OAuth token, validate against `account/status`, persist, and sync library.
-    pub async fn login_with_token(self: &Arc<Self>, token: String) -> Result<AccountStatus> {
+    async fn finish_login(
+        self: &Arc<Self>,
+        token: String,
+        refresh_token: Option<String>,
+        expires_at: Option<u64>,
+        device_id: Option<String>,
+    ) -> Result<AccountStatus> {
         let tmp = YmClient::new(token.clone(), 0)?;
         let status = tmp.account_status().await?;
         let uid = status.account.uid;
@@ -23,6 +41,9 @@ impl PlayerCore {
             token,
             uid,
             login: status.account.login.clone(),
+            refresh_token,
+            expires_at,
+            device_id,
         });
         self.state.write().account = Some(status.clone());
         self.emit(CoreNotification::AuthReady(status.clone()));
@@ -51,8 +72,106 @@ impl PlayerCore {
         Ok(status)
     }
 
+    /// Authenticate with a raw Yandex OAuth token, validate against `account/status`, persist, and sync library.
+    pub async fn login_with_token(self: &Arc<Self>, token: String) -> Result<AccountStatus> {
+        self.finish_login(token, None, None, None).await
+    }
+
+    /// Authenticate with an OAuth Device Flow / refresh response (persists `refresh_token`,
+    /// `expires_at`, and Noctune's stable `device_id` for silent renewal & server logout).
+    pub async fn login_with_oauth(
+        self: &Arc<Self>,
+        oauth: OAuthTokenResponse,
+    ) -> Result<AccountStatus> {
+        let expires_at = oauth.expires_at_unix();
+        self.finish_login(
+            oauth.access_token,
+            oauth.refresh_token,
+            expires_at,
+            Some(stable_device_id()),
+        )
+        .await
+    }
+
+    /// Restore a saved session on startup, silently renewing expiring/expired tokens via
+    /// `refresh_token`, or falling back to discovering a token from official Yandex Music / cider-ctl.
+    pub async fn try_restore_saved_auth(self: &Arc<Self>) -> Result<Option<AccountStatus>> {
+        if let Some(saved) = load_saved_auth() {
+            // Proactively refresh within 24h of expiry if we hold a refresh_token.
+            if saved.is_expiring_soon(86_400)
+                && let Some(ref rt) = saved.refresh_token
+                && let Ok(fresh) = refresh_oauth_token(rt).await
+                && let Ok(status) = self.login_with_oauth(fresh).await
+            {
+                return Ok(Some(status));
+            }
+
+            let saved_refresh = saved.refresh_token.clone();
+            match self
+                .finish_login(
+                    saved.token,
+                    saved.refresh_token,
+                    saved.expires_at,
+                    saved.device_id,
+                )
+                .await
+            {
+                Ok(status) => return Ok(Some(status)),
+                Err(first_err) => {
+                    if let Some(ref rt) = saved_refresh
+                        && let Ok(fresh) = refresh_oauth_token(rt).await
+                    {
+                        let status = self.login_with_oauth(fresh).await?;
+                        return Ok(Some(status));
+                    }
+                    return Err(first_err);
+                }
+            }
+        }
+
+        if let Some(ext_tok) = discover_external_token()
+            && let Ok(status) = self.login_with_token(ext_tok).await
+        {
+            return Ok(Some(status));
+        }
+
+        Ok(None)
+    }
+
+    /// Start OAuth Device Flow (`POST https://oauth.yandex.ru/device/code`).
+    pub async fn start_device_login(&self) -> Result<DeviceCodeResponse> {
+        request_device_code(None).await
+    }
+
+    /// Poll OAuth Device Flow once; automatically signs in and saves the session on approval.
+    pub async fn poll_device_login(self: &Arc<Self>, device_code: &str) -> DeviceLoginPoll {
+        match poll_device_token(device_code).await {
+            DevicePollResult::Pending => DeviceLoginPoll::Pending,
+            DevicePollResult::SlowDown => DeviceLoginPoll::SlowDown,
+            DevicePollResult::Expired => DeviceLoginPoll::Expired,
+            DevicePollResult::Denied => DeviceLoginPoll::Denied,
+            DevicePollResult::Error(msg) => DeviceLoginPoll::Error(msg),
+            DevicePollResult::Authorized(oauth) => match self.login_with_oauth(oauth).await {
+                Ok(status) => DeviceLoginPoll::Authorized(status),
+                Err(e) => DeviceLoginPoll::Error(e.to_string()),
+            },
+        }
+    }
+
     pub fn logout(&self) {
+        // Only revoke on Yandex's server if Noctune itself issued this device-bound token
+        // (never revoke tokens auto-imported from the official Yandex Music desktop app).
+        let revoke_tok = load_saved_auth()
+            .filter(|a| a.device_id.is_some())
+            .map(|a| a.token);
         clear_auth();
+        if let Some(tok) = revoke_tok {
+            self.rt_handle.spawn(async move {
+                if let Err(e) = revoke_oauth_token(&tok).await {
+                    tracing::debug!("Server token revoke skipped: {e}");
+                }
+            });
+        }
         *self.client.write() = None;
         self.clear_preload_sync();
         self.audio.send(AudioCommand::Stop);

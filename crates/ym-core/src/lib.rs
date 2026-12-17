@@ -19,6 +19,7 @@ pub use ai_playlist::{
     AiPlaylistRequest, AiPlaylistTrack, BpmBand, EnergyArc, GeneratedAiPlaylist,
 };
 pub use jam::{JamIncomingEvent, JamRole, JamSnapshot, JamTransport, JamWireMessage};
+pub use library::DeviceLoginPoll;
 pub use stats::{ListeningStatsReport, TopArtistStat, TopTrackStat};
 pub use types::{CombineMode, CoreNotification, PlayerUiState};
 pub use wave::{mood_energy_grid_to_seeds, mood_energy_label, mood_energy_to_grid};
