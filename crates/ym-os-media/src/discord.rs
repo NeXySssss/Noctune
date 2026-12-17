@@ -3,11 +3,8 @@ use std::io::{Read, Write};
 use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-/// Discord Application ID used for Rich Presence handshake.
-///
-/// NOTE: Discord desktop locks the top-level activity title ("Listening to <App Name>")
-/// to the Application Name configured in Discord Developer Portal for this Client ID.
-pub const DEFAULT_DISCORD_APP_ID: &str = "1269826362399522849";
+/// Official Noctune Discord Application ID ("Noctune - Клиент для Я.Музыки").
+pub const DEFAULT_DISCORD_APP_ID: &str = "1583191868290764975";
 pub const NOCTUNE_DISCORD_BRAND: &str = "Noctune - Клиент для Яндекс Музыки";
 pub const NOCTUNE_GITHUB_URL: &str = "https://github.com/NeXySssss/Noctune";
 pub const NOCTUNE_ICON_URL: &str =
