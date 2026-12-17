@@ -13,6 +13,7 @@ pub(super) enum PowerAction {
     PlayTrack(Box<ym_api::Track>),
     StartWaveStation { seed: String, title: String },
     TogglePlayPause,
+    StartDefaultWave,
     NextTrack,
     ToggleShuffle,
     ToggleFullscreen,
@@ -148,7 +149,8 @@ impl YmApp {
         let m = &self.ui.settings.modules;
         let commands = [
             (true, None, "Главная", "Главная", "главная home main старт рекомендации витрина", "Рекомендации, чарты и новые релизы".into(), Icon::Home, PowerAction::Navigate(Page::Home)),
-            (true, Some(0), "Моя волна", "Моя волна", "моя волна wave поток радио станции rotor", "Персональный поток и 700+ станций".into(), Icon::Wave, PowerAction::Navigate(Page::Wave)),
+            (true, Some(0), "Моя волна", "Запустить Мою волну", "моя волна wave поток запустить слушать без настроек чистая", "Сразу включить чистую Мою волну без фильтров".into(), Icon::Play, PowerAction::StartDefaultWave),
+            (true, None, "Настройки волны", "Настройки Моей волны", "моя волна настройки конструктор радио станции rotor", "Конструктор, пресеты и 700+ станций".into(), Icon::Wave, PowerAction::Navigate(Page::Wave)),
             (true, Some(3), "AI-плейлист", "AI-плейлист", "ai-плейлист ai playlist ии генерация плейлист студия", "Генерация плейлиста по текстовому описанию".into(), Icon::Star, PowerAction::Navigate(Page::AiPlaylist)),
             (true, Some(1), "Модули", "Модули", "модули modules плагины расширения spicetify", "Настройка расширений и функций Noctune".into(), Icon::Sliders, PowerAction::Navigate(Page::Modules)),
             (m.listening_stats, Some(2), "Статистика", "Статистика", "статистика stats аналитика история топ прослушивания", "История и аналитика прослушиваний".into(), Icon::History, PowerAction::Navigate(Page::Stats)),
@@ -330,6 +332,7 @@ impl YmApp {
             PowerAction::PlayTrack(track) => self.play_list(vec![*track], 0, cx),
             PowerAction::StartWaveStation { seed, title } => self.start_wave(vec![seed], title, cx),
             PowerAction::TogglePlayPause => { self.core.toggle_play_pause(); cx.notify(); }
+            PowerAction::StartDefaultWave => { self.start_default_wave(cx); }
             PowerAction::NextTrack => {
                 let c = self.core.clone();
                 self.rt.spawn(async move { c.next_track().await });

@@ -15,6 +15,7 @@ impl YmApp {
     // ─────────────────────────── Home View (Spotify + YT Music) ───────────────────────────
 
     pub(super) fn render_home(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let default_wave_playing = self.is_default_wave_active() && self.ui.is_playing;
         let wave_playing = self.ui.wave_active && self.ui.is_playing;
 
         // 1. YT Music-style mood chips row + unmistakable 1-click "▶ Моя волна" button!
@@ -47,20 +48,20 @@ impl YmApp {
                     .active(|s| s.opacity(0.78))
                     .cursor_pointer()
                     .on_click(cx.listener(|this, _, _, cx| this.start_default_wave(cx)))
-                    .child(if wave_playing {
+                    .child(if default_wave_playing {
                         div()
                             .flex()
                             .items_center()
-                            .child(eq_bars(self.anim_clock, true, theme::text_dark(), 14.0))
+                            .child(eq_bars(self.anim_clock, true, theme::text_on_accent(), 14.0))
                     } else {
-                        div().child(icon(Icon::Play, 15.0, theme::text_dark()))
+                        div().child(icon(Icon::Play, 15.0, theme::text_on_accent()))
                     })
                     .child(
                         div()
                             .text_sm()
                             .font_weight(FontWeight::BOLD)
-                            .text_color(theme::text_dark())
-                            .child(if wave_playing {
+                            .text_color(theme::text_on_accent())
+                            .child(if default_wave_playing {
                                 "Моя волна • Пауза"
                             } else {
                                 "Моя волна"

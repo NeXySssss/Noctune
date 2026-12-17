@@ -80,6 +80,7 @@ impl YmApp {
         let recessed = theme::bg_recessed();
 
         let wave_playing = self.ui.wave_active && self.ui.is_playing;
+        let default_wave_playing = self.is_default_wave_active() && self.ui.is_playing;
         let has_mix = !self.selected_wave_seeds.is_empty() || self.wave_base_seed.is_some();
         let can_save_preset =
             has_mix || (self.ui.wave_active && !self.ui.wave_generative_active);
@@ -147,7 +148,7 @@ impl YmApp {
                 }
             }))
             .child(icon(
-                if wave_playing && !has_mix {
+                if default_wave_playing && !has_mix {
                     Icon::Pause
                 } else {
                     Icon::Play
@@ -164,7 +165,7 @@ impl YmApp {
                         let n = self.selected_wave_seeds.len()
                             + usize::from(self.wave_base_seed.is_some());
                         format!("Запустить ({n})")
-                    } else if wave_playing {
+                    } else if default_wave_playing {
                         "Пауза".into()
                     } else {
                         "Слушать".into()
@@ -207,6 +208,18 @@ impl YmApp {
             .items_center()
             .gap_2()
             .child(primary_btn);
+
+        if has_mix || (self.ui.wave_active && !self.is_default_wave_active()) {
+            hero_actions = hero_actions.child(quiet_action(
+                "wave_pure_default_btn",
+                Icon::Play,
+                accent,
+                "Чистая волна",
+                Box::new(|this, _, cx| {
+                    this.start_default_wave(cx);
+                }),
+            ));
+        }
 
         if can_save_preset {
             hero_actions = hero_actions.child(quiet_action(

@@ -1503,12 +1503,12 @@ impl YmApp {
                     ),
             );
 
-        // Hero Wave card
+        // Hero Wave card (sibling click targets: left opens Wave studio, right Play starts default wave directly)
         let wave_active = self.ui.wave_active || self.page == Page::Wave;
+        let default_wave_playing = self.is_default_wave_active() && self.ui.is_playing;
         let wave_hero = div()
-            .id("mh_wave_hero")
             .w_full()
-            .p_3()
+            .p_1p5()
             .rounded(px(12.))
             .bg(theme::bg_card())
             .border_1()
@@ -1517,20 +1517,23 @@ impl YmApp {
             } else {
                 theme::hairline()
             })
-            .hover(|s| s.bg(theme::bg_card_hover()))
-            .cursor_pointer()
             .flex()
             .items_center()
             .justify_between()
-            .gap_2p5()
-            .on_click(cx.listener(|this, _, _, cx| this.navigate(Page::Wave, cx)))
+            .gap_2()
             .child(
                 div()
+                    .id("mh_wave_hero")
                     .flex_1()
                     .min_w_0()
+                    .p_1p5()
+                    .rounded(px(9.))
+                    .hover(|s| s.bg(theme::bg_card_hover()))
+                    .cursor_pointer()
                     .flex()
                     .items_center()
                     .gap_2p5()
+                    .on_click(cx.listener(|this, _, _, cx| this.navigate(Page::Wave, cx)))
                     .child(
                         div()
                             .size(px(38.))
@@ -1565,10 +1568,10 @@ impl YmApp {
                                     .truncate()
                                     .text_size(px(11.0))
                                     .text_color(theme::text_secondary())
-                                    .child(if wave_playing {
+                                    .child(if default_wave_playing {
                                         "Персональный поток · играет"
                                     } else {
-                                        "Персональный поток · 700+ станций"
+                                        "▶ справа — сразу без настроек"
                                     }),
                             ),
                     ),
@@ -1576,6 +1579,7 @@ impl YmApp {
             .child(
                 div()
                     .id("mh_wave_play")
+                    .mr_1p5()
                     .size(px(34.))
                     .flex_shrink_0()
                     .rounded_full()
@@ -1587,11 +1591,14 @@ impl YmApp {
                     .items_center()
                     .justify_center()
                     .on_click(cx.listener(|this, _, _, cx| {
-                        cx.stop_propagation();
                         this.start_default_wave(cx);
                     }))
                     .child(icon(
-                        if wave_playing { Icon::Pause } else { Icon::Play },
+                        if default_wave_playing {
+                            Icon::Pause
+                        } else {
+                            Icon::Play
+                        },
                         13.5,
                         theme::text_on_accent(),
                     )),

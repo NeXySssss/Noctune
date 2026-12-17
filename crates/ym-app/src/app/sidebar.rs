@@ -58,6 +58,7 @@ impl YmApp {
         };
 
         let wave_playing = self.ui.wave_active && self.ui.is_playing;
+        let default_wave_playing = self.is_default_wave_active() && self.ui.is_playing;
         let top_island = div()
             .flex()
             .flex_col()
@@ -143,7 +144,7 @@ impl YmApp {
                             .justify_center()
                             .on_click(cx.listener(|this, _, _, cx| this.start_default_wave(cx)))
                             .child(icon(
-                                if wave_playing {
+                                if default_wave_playing {
                                     Icon::Pause
                                 } else {
                                     Icon::Play

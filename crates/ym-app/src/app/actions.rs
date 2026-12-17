@@ -911,11 +911,21 @@ impl YmApp {
         self.start_wave_full(seeds, title, None, None, cx);
     }
 
+    pub(super) fn is_default_wave_active(&self) -> bool {
+        self.ui.wave_active
+            && !self.ui.wave_generative_active
+            && (self.active_wave_seeds.is_empty()
+                || (self.active_wave_seeds.len() == 1
+                    && self.active_wave_seeds[0] == "user:onyourwave"))
+    }
+
     pub(super) fn start_default_wave(&mut self, cx: &mut Context<Self>) {
-        if self.ui.wave_active && self.ui.current_track.is_some() {
+        if self.is_default_wave_active() && self.ui.current_track.is_some() {
             self.core.toggle_play_pause();
             cx.notify();
         } else {
+            self.selected_wave_seeds.clear();
+            self.wave_base_seed = None;
             self.start_wave_full(
                 vec!["user:onyourwave".into()],
                 "Моя волна".into(),
