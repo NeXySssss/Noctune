@@ -366,12 +366,13 @@ impl YmApp {
         body = body.child(quick_grid);
 
         // 3. Pre-parsed Landing blocks from Yandex Music API (ZERO JSON parsing per frame!)
-        // When the New Year tree is enabled, mount it in the open right area beside the top shelves.
-        if self.tree_visible && self.center_w() >= 860.0 {
+        // Mount the New Year spruce strictly beside the compact top shelf ("Собираем для вас", 3 items)
+        // so "Новые релизы" and all shelves below always keep 100% of the window width.
+        if self.tree_visible && self.center_w() >= 900.0 {
             let mut left_col = div().flex_1().min_w_0().flex().flex_col().gap_6();
             if self.landing_loaded {
-                for (bi, block) in self.landing_blocks.iter().enumerate().take(2) {
-                    left_col = left_col.child(self.render_home_block(bi, block, cx));
+                if let Some(first) = self.landing_blocks.first() {
+                    left_col = left_col.child(self.render_home_block(0, first, cx));
                 }
             } else {
                 left_col = left_col.child(
@@ -390,7 +391,7 @@ impl YmApp {
                     .child(self.render_holiday_tree_card(cx)),
             );
             if self.landing_loaded {
-                for (bi, block) in self.landing_blocks.iter().enumerate().skip(2) {
+                for (bi, block) in self.landing_blocks.iter().enumerate().skip(1) {
                     body = body.child(self.render_home_block(bi, block, cx));
                 }
             }
@@ -428,7 +429,11 @@ impl YmApp {
         let scale = self.ui_scale;
         let default_wave_playing = self.is_default_wave_active() && self.ui.is_playing;
         let artists = &self.holiday_tree_artists;
-        let decorative_count = if artists.is_empty() { 5 } else { artists.len().min(MAX_ORNAMENTS) };
+        let decorative_count = if artists.is_empty() {
+            MAX_ORNAMENTS
+        } else {
+            artists.len().min(MAX_ORNAMENTS)
+        };
 
         let mut scene = div()
             .relative()
@@ -485,9 +490,9 @@ impl YmApp {
                         .items_center()
                         .justify_center()
                         .child(if default_wave_playing {
-                            eq_bars(true, theme::text_dark(), self.s(13.0)).into_any_element()
+                            eq_bars(true, theme::text_dark(), self.s(11.0)).into_any_element()
                         } else {
-                            icon(Icon::Wave, self.s(17.0), theme::text_dark()).into_any_element()
+                            icon(Icon::Wave, self.s(13.0), theme::text_dark()).into_any_element()
                         }),
                 ),
         );
@@ -501,9 +506,9 @@ impl YmApp {
                     && !artist.artist_id.is_empty()
                     && self.active_wave_seeds.len() == 1
                     && self.active_wave_seeds[0] == format!("artist:{}", artist.artist_id);
-                let lift = if hovered { -2.0 } else { 0.0 };
+                let lift = if hovered { -1.5 } else { 0.0 };
                 let d = slot.diameter;
-                let inner = (d - 4.0).max(16.0);
+                let inner = (d - 3.0).max(16.0);
                 let left = (slot.x - d * 0.5) * scale;
                 let top = (slot.y - d * 0.5 + lift) * scale;
 
@@ -522,7 +527,7 @@ impl YmApp {
                         .bg(linear_gradient(
                             140.0,
                             linear_color_stop(rgb(slot.rim_hex), 0.0),
-                            linear_color_stop(rgb(0x1f222c), 1.0),
+                            linear_color_stop(rgb(0x1b1e26), 1.0),
                         ))
                         .flex()
                         .items_center()
@@ -537,7 +542,7 @@ impl YmApp {
                 let rim_color: gpui::Hsla = if active_artist_wave || hovered {
                     theme::accent_gold()
                 } else {
-                    rgb(slot.rim_hex).into()
+                    theme::with_alpha(rgb(slot.rim_hex).into(), 0.78)
                 };
 
                 scene = scene.child(
@@ -548,10 +553,9 @@ impl YmApp {
                         .top(px(top))
                         .size(px(d * scale))
                         .rounded_full()
-                        .border_2()
+                        .border_1()
                         .border_color(rim_color)
-                        .bg(rgb(0x181c22))
-                        .shadow(soft_card_shadow())
+                        .bg(rgb(0x14171c))
                         .cursor_pointer()
                         .flex()
                         .items_center()
@@ -600,49 +604,31 @@ impl YmApp {
                                 .rounded_full()
                                 .overflow_hidden()
                                 .child(body_el)
-                                // Glossy glass highlight reflection on the upper-left of the bauble
+                                // Delicate curved specular highlight at upper-left of glass sphere
                                 .child(
                                     div()
                                         .absolute()
-                                        .left(px(inner * 0.14 * scale))
+                                        .left(px(inner * 0.16 * scale))
                                         .top(px(inner * 0.10 * scale))
-                                        .w(px(inner * 0.34 * scale))
-                                        .h(px(inner * 0.18 * scale))
+                                        .w(px(inner * 0.30 * scale))
+                                        .h(px(inner * 0.13 * scale))
                                         .rounded_full()
-                                        .bg(rgba(0xffffff42)),
+                                        .bg(rgba(0xffffff33)),
                                 )
                                 .when(active_artist_wave && self.ui.is_playing, |el| {
                                     el.child(
                                         div()
                                             .absolute()
                                             .inset_0()
-                                            .bg(rgba(0x00000072))
+                                            .rounded_full()
+                                            .bg(rgba(0x00000078))
                                             .flex()
                                             .items_center()
                                             .justify_center()
-                                            .child(eq_bars(true, theme::accent_gold(), self.s(13.0))),
+                                            .child(eq_bars(true, theme::accent_gold(), self.s(12.0))),
                                     )
                                 }),
-                        )
-                        .when(idx == 0, |el| {
-                            el.child(
-                                div()
-                                    .absolute()
-                                    .right(px(-3.0 * scale))
-                                    .bottom(px(-2.0 * scale))
-                                    .px_1()
-                                    .h(px(15.0 * scale))
-                                    .rounded_full()
-                                    .bg(theme::accent_gold())
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .text_size(px(9.0 * scale))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(theme::text_dark())
-                                    .child("#1"),
-                            )
-                        }),
+                        ),
                 );
             }
         } else {
@@ -735,38 +721,32 @@ impl YmApp {
 
         div()
             .relative()
-            .w(px((CANVAS_W + 16.0) * scale))
+            .w(px((CANVAS_W + 12.0) * scale))
             .flex_shrink_0()
-            .rounded(px(16.0))
-            .bg(linear_gradient(
-                165.0,
-                linear_color_stop(rgba(0x11251de8), 0.0),
-                linear_color_stop(rgba(0x121319f0), 1.0),
-            ))
+            .rounded(px(14.0))
+            .bg(rgba(0xffffff06))
             .border_1()
-            .border_color(rgba(0xffffff16))
-            .shadow(soft_card_shadow())
-            .p_2()
+            .border_color(rgba(0xffffff10))
+            .px_1p5()
+            .pt_1()
+            .pb_2()
             .flex()
             .flex_col()
             .items_center()
-            .gap_1p5()
-            .when(self.snow_visible, |d| {
-                d.child(crate::snow::render_snow_cap(37, 7.5, 14.0))
-            })
+            .gap_1()
             .child(scene)
             .child(
                 div()
                     .w_full()
-                    .h(self.spx(48.0))
-                    .px_3()
-                    .rounded(px(10.0))
-                    .bg(rgba(0xffffff0b))
+                    .h(self.spx(42.0))
+                    .px_2p5()
+                    .rounded(px(9.0))
+                    .bg(rgba(0xffffff08))
                     .border_1()
                     .border_color(if caption_accent {
-                        rgba(0xffcc003a)
+                        rgba(0xffcc0035)
                     } else {
-                        rgba(0xffffff10)
+                        rgba(0xffffff0c)
                     })
                     .flex()
                     .flex_col()

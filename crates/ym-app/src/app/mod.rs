@@ -1042,7 +1042,12 @@ impl YmApp {
 
         if let Some(ref u) = url {
             if let Some(path) = self.cover_paths.get(u) {
-                return box_div.child(img(path.clone()).size(px(sz)).object_fit(ObjectFit::Cover));
+                return box_div.child(
+                    img(path.clone())
+                        .size(px(sz))
+                        .rounded(px(rad))
+                        .object_fit(ObjectFit::Cover),
+                );
             }
             // Auto-fetch any rendered cover that isn't cached yet (fixes missing covers >30!)
             if self.requested_covers.borrow_mut().insert(u.clone()) {
