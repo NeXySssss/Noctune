@@ -432,7 +432,11 @@ impl PlayerCore {
                             t.display_title(),
                             t.artists.iter().map(|a| a.name.clone()).collect(),
                             t.album_title(),
-                            t.track_url(),
+                            if t.id.starts_with("generative:") {
+                                String::new()
+                            } else {
+                                t.track_url()
+                            },
                             art,
                             http_cov,
                         )

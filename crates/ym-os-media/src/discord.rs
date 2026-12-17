@@ -3,8 +3,15 @@ use std::io::{Read, Write};
 use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-/// Public Discord Application ID named "Яндекс Музыку" (shows as "Слушает Яндекс Музыку" with Yandex Music icon).
+/// Discord Application ID used for Rich Presence handshake.
+///
+/// NOTE: Discord desktop locks the top-level activity title ("Listening to <App Name>")
+/// to the Application Name configured in Discord Developer Portal for this Client ID.
 pub const DEFAULT_DISCORD_APP_ID: &str = "1269826362399522849";
+pub const NOCTUNE_DISCORD_BRAND: &str = "Noctune - Клиент для Яндекс Музыки";
+pub const NOCTUNE_GITHUB_URL: &str = "https://github.com/NeXySssss/Noctune";
+pub const NOCTUNE_ICON_URL: &str =
+    "https://raw.githubusercontent.com/NeXySssss/Noctune/main/assets/icon.png";
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct DiscordPresence {
@@ -36,7 +43,7 @@ impl DiscordRpcClient {
     pub fn start(initial_enabled: bool) -> Self {
         let (tx, rx) = mpsc::channel::<RpcMsg>();
         let _ = std::thread::Builder::new()
-            .name("ym-discord-rpc".into())
+            .name("noctune-discord-rpc".into())
             .spawn(move || worker_loop(rx, initial_enabled));
         Self { tx }
     }
@@ -269,9 +276,9 @@ fn listening_activity(p: &DiscordPresence, start_ms: i64, end_ms: i64) -> Value 
     }
 
     let mut activity = serde_json::Map::new();
-    // ActivityType::Listening = 2 -> renders "Слушает Яндекс Музыку" + live progress bar!
+    // ActivityType::Listening = 2 -> renders "Слушает ..." + live progress bar.
     activity.insert("type".into(), json!(2));
-    // StatusDisplayType::Details = 2 -> shows "♫ • <Track Title>" in server member list!
+    // StatusDisplayType::Details = 2 -> shows "♫ • <Track Title>" in server member list.
     activity.insert("status_display_type".into(), json!(2));
     activity.insert("details".into(), json!(details));
     activity.insert("state".into(), json!(discord_str(&state)));
@@ -291,23 +298,31 @@ fn listening_activity(p: &DiscordPresence, start_ms: i64, end_ms: i64) -> Value 
     let mut assets = serde_json::Map::new();
     if p.cover_url.starts_with("http://") || p.cover_url.starts_with("https://") {
         assets.insert("large_image".into(), json!(p.cover_url));
-    }
-    if !assets.is_empty() && !p.album.trim().is_empty() {
-        assets.insert("large_text".into(), json!(discord_str(&p.album)));
+        let large_text = if !p.album.trim().is_empty() {
+            discord_str(&p.album)
+        } else {
+            NOCTUNE_DISCORD_BRAND.to_string()
+        };
+        assets.insert("large_text".into(), json!(large_text));
+        assets.insert("small_image".into(), json!(NOCTUNE_ICON_URL));
+        assets.insert("small_text".into(), json!(NOCTUNE_DISCORD_BRAND));
     }
     if !assets.is_empty() {
         activity.insert("assets".into(), Value::Object(assets));
     }
 
+    let mut buttons = Vec::with_capacity(2);
     if p.track_url.starts_with("https://") {
-        activity.insert(
-            "buttons".into(),
-            json!([{
-                "label": "Открыть в Яндекс Музыке",
-                "url": p.track_url,
-            }]),
-        );
+        buttons.push(json!({
+            "label": "Открыть трек",
+            "url": p.track_url,
+        }));
     }
+    buttons.push(json!({
+        "label": "Noctune на GitHub",
+        "url": NOCTUNE_GITHUB_URL,
+    }));
+    activity.insert("buttons".into(), Value::Array(buttons));
 
     Value::Object(activity)
 }
@@ -481,13 +496,33 @@ mod tests {
     }
 
     #[test]
-    fn playing_keeps_art_and_live_timestamps() {
+    fn playing_keeps_art_brand_buttons_and_live_timestamps() {
         let p = playing();
         let activity = listening_activity(&p, 1000, 233000);
         assert_eq!(activity["details"], p.title);
         assert_eq!(activity["state"], "▶ Играет · Север");
         assert_eq!(activity["assets"]["large_image"], p.cover_url);
+        assert_eq!(activity["assets"]["large_text"], p.album);
+        assert_eq!(activity["assets"]["small_image"], NOCTUNE_ICON_URL);
+        assert_eq!(activity["assets"]["small_text"], NOCTUNE_DISCORD_BRAND);
         assert_eq!(activity["timestamps"], json!({"start":1000,"end":233000}));
+        assert_eq!(
+            activity["buttons"],
+            json!([
+                { "label": "Открыть трек", "url": p.track_url },
+                { "label": "Noctune на GitHub", "url": NOCTUNE_GITHUB_URL }
+            ])
+        );
+
+        let mut no_link = p;
+        no_link.track_url.clear();
+        no_link.album.clear();
+        let fallback = listening_activity(&no_link, 1000, 233000);
+        assert_eq!(fallback["assets"]["large_text"], NOCTUNE_DISCORD_BRAND);
+        assert_eq!(
+            fallback["buttons"],
+            json!([{ "label": "Noctune на GitHub", "url": NOCTUNE_GITHUB_URL }])
+        );
     }
 
     #[test]
