@@ -53,9 +53,20 @@ fn format_ru_date(iso: &str) -> Option<String> {
     Some(format_ru_date_from_utc(parsed.with_timezone(&Utc)))
 }
 
-fn format_unix_date(ts: u64) -> Option<String> {
+fn format_unix_date_with_days(ts: u64, now: DateTime<Utc>) -> Option<String> {
     let dt = Utc.timestamp_opt(i64::try_from(ts).ok()?, 0).single()?;
-    Some(format_ru_date_from_utc(dt))
+    let date = format_ru_date_from_utc(dt);
+    let diff_secs = (dt - now).num_seconds();
+    if diff_secs < 0 {
+        Some(format!("{date} · истёк"))
+    } else {
+        let days = (diff_secs + 43_199) / 86_400;
+        if days > 0 {
+            Some(format!("{date} ({days} дн.)"))
+        } else {
+            Some(date)
+        }
+    }
 }
 
 fn format_days_remaining(iso: &str, now: DateTime<Utc>) -> Option<(i64, String)> {
@@ -218,7 +229,10 @@ impl YmApp {
         } else {
             self.ui.auth_method.as_str()
         };
-        let token_expires = self.ui.token_expires_at.and_then(format_unix_date);
+        let token_expires = self
+            .ui
+            .token_expires_at
+            .and_then(|ts| format_unix_date_with_days(ts, now));
 
         // ── Hero Card ─────────────────────────────────────────────────────────────────────────────
         let avatar_ring = div()
@@ -558,7 +572,7 @@ impl YmApp {
         let info_tile = |label: &'static str, value: String, value_col: gpui::Hsla| {
             div()
                 .flex_1()
-                .min_w(self.spx(170.))
+                .min_w(self.spx(148.))
                 .p_3p5()
                 .rounded(px(10.))
                 .bg(recessed)
