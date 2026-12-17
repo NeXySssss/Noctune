@@ -54,6 +54,7 @@ impl PlayerCore {
     pub fn logout(&self) {
         clear_auth();
         *self.client.write() = None;
+        self.clear_preload_sync();
         self.audio.send(AudioCommand::Stop);
         let mut st = self.state.write();
         st.account = None;

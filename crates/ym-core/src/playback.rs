@@ -391,7 +391,6 @@ impl PlayerCore {
                 }
                 *self.active_track_req.write() = Some(req.clone());
                 *self.next_track_req.write() = None;
-                *self.neural_ready_pair.write() = None;
                 self.kill_neural_worker();
                 self.spawn_dj_analyze(&req);
                 self.audio.send(AudioCommand::LoadTrack(req));
@@ -488,6 +487,9 @@ impl PlayerCore {
         if self.preloaded_track_id.read().as_deref() == Some(next.id.as_str()) {
             return;
         }
+        if self.preloaded_track_id.read().is_some() {
+            self.clear_preload_sync();
+        }
         *self.preloaded_track_id.write() = Some(next.id.clone());
         *self.preloaded_track_meta.write() = Some(next.clone());
         if let Some(u) = next.cover_url(200) {
@@ -499,12 +501,14 @@ impl PlayerCore {
         self.rt_handle.spawn(async move {
             if let Ok((req, badge, uncensor_badge)) = me.resolve_track_request(&next, true).await {
                 // Drop stale async preload if repeat mode or queue changed while resolving!
-                if me.preloaded_track_id.read().as_deref() != Some(expected_id.as_str()) {
-                    return;
+                {
+                    let expected = me.preloaded_track_id.read();
+                    if expected.as_deref() != Some(expected_id.as_str()) {
+                        return;
+                    }
+                    *me.preloaded_track_badges.write() = Some((expected_id, badge, uncensor_badge));
+                    *me.next_track_req.write() = Some(req.clone());
                 }
-                *me.preloaded_track_badges.write() = Some((expected_id, badge, uncensor_badge));
-                *me.next_track_req.write() = Some(req.clone());
-                *me.neural_ready_pair.write() = None;
                 me.spawn_dj_analyze(&req);
                 me.audio.send(AudioCommand::PreloadNext(req));
                 me.maybe_spawn_neural_dj_render(None);
@@ -641,7 +645,7 @@ impl PlayerCore {
     }
 
     pub fn stop(&self) {
-        self.kill_neural_worker();
+        self.clear_preload_sync();
         self.audio.send(AudioCommand::Stop);
         let mut st = self.state.write();
         st.is_playing = false;
