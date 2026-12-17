@@ -11705,6 +11705,7 @@ name = "ym-mobile"
 version = "0.7.4"
 dependencies = [
  "anyhow",
+ "chrono",
  "jni 0.21.1",
  "makepad-android-state",
  "makepad-widgets",

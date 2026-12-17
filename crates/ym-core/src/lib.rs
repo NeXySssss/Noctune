@@ -43,6 +43,11 @@ use ym_os_media::{
     mobile_bridge, DiscordRpcClient, OsMediaController,
 };
 
+fn saved_queue_path(uid: u64, wave: bool) -> PathBuf {
+    let kind = if wave { "wave" } else { "queue" };
+    ym_cache::config_dir().join(format!("{kind}-{uid}.json"))
+}
+
 struct RotorState {
     session_id: String,
     batch_id: Option<String>,
@@ -81,6 +86,8 @@ pub struct PlayerCore {
     active_track_req: Arc<RwLock<Option<PlayTrackRequest>>>,
     next_track_req: Arc<RwLock<Option<PlayTrackRequest>>>,
     neural_worker: neural_worker::NeuralWorker,
+    #[cfg(target_os = "android")]
+    session_writer: mpsc::UnboundedSender<(u64, PlaybackSession)>,
     last_saved_session_pos: Arc<RwLock<(Option<String>, f64)>>,
     http: reqwest::Client,
     jam: Arc<jam::JamController>,
@@ -139,6 +146,36 @@ impl PlayerCore {
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
 
+        #[cfg(target_os = "android")]
+        let session_writer = {
+            let (send, mut writes) = mpsc::unbounded_channel::<(u64, PlaybackSession)>();
+            // A single worker owns the temporary files, preserving seek order.
+            tokio::spawn(async move {
+                while let Some((uid, session)) = writes.recv().await {
+                    let _ = tokio::task::spawn_blocking(move || {
+                        if session.wave_active {
+                            if let Err(e) = session.save_path(saved_queue_path(uid, true)) {
+                                tracing::warn!("Could not save wave: {e}");
+                            }
+                        }
+                        if let Err(e) = session.save_path(saved_queue_path(uid, false)) {
+                            tracing::warn!("Could not checkpoint playback: {e}");
+                        }
+                    }).await;
+                }
+            });
+            send
+        };
+        #[cfg(target_os = "android")]
+        let restored_session = ym_api::load_saved_auth().and_then(|saved| {
+            let path = saved_queue_path(saved.uid, false);
+            if !path.exists() {
+                let old = ym_cache::settings::session_path();
+                if old.is_file() { let _ = std::fs::rename(old, &path); }
+            }
+            PlaybackSession::load_path(path)
+        });
+        #[cfg(not(target_os = "android"))]
         let restored_session = PlaybackSession::load();
         let has_restored_track = restored_session
             .as_ref()
@@ -253,6 +290,8 @@ impl PlayerCore {
             active_track_req: Arc::new(RwLock::new(None)),
             next_track_req: Arc::new(RwLock::new(None)),
             neural_worker: neural_worker::NeuralWorker::default(),
+            #[cfg(target_os = "android")]
+            session_writer,
             last_saved_session_pos: Arc::new(RwLock::new((None, -100.0))),
             http,
             jam: Arc::new(jam::JamController::new()),
@@ -337,31 +376,83 @@ impl PlayerCore {
 
     /// Persist the current playback session (track, exact timestamp, queue, active wave) atomically on a blocking worker.
     pub fn save_session_now(&self) {
-        let live_pos = self.live_position_secs();
-        let (session, track_id) = {
+        self.save_session_at(None);
+    }
+
+    fn save_session_at(&self, position: Option<f64>) {
+        let live_pos = position.unwrap_or_else(|| self.live_position_secs());
+        let (session, track_id, _owner) = {
             let st = self.state.read();
             if st.queue.is_empty() {
                 return;
             }
             let tid = st.current_track.as_ref().map(|t| t.id.clone());
+            let idx = st.queue_index.min(st.queue.len()-1);
+            let end = (idx.saturating_sub(40)+200).min(st.queue.len());
+            let start = end.saturating_sub(200);
             let s = PlaybackSession {
-                queue: st.queue.clone(),
-                queue_index: st.queue_index,
+                queue: st.queue[start..end].to_vec(),
+                queue_index: idx-start,
                 position_secs: live_pos,
                 wave_active: st.wave_active,
                 wave_title: st.wave_title.clone(),
                 wave_seeds: st.wave_seeds.clone(),
                 ai_injected_ids: st.ai_injected_ids.iter().cloned().collect(),
             };
-            (s, tid)
+            let owner = if cfg!(target_os = "android") {
+                let Some(account) = st.account.as_ref() else { return };
+                Some(account.account.uid)
+            } else { None };
+            (s, tid, owner)
         };
         *self.last_saved_session_pos.write() = (track_id, live_pos);
-        self.rt_handle.spawn_blocking(move || {
-            let _ = session.save();
-        });
+        #[cfg(target_os = "android")]
+        if let Some(uid) = _owner {
+            let _ = self.session_writer.send((uid, session));
+        }
+        #[cfg(not(target_os = "android"))]
+        self.rt_handle.spawn_blocking(move || { let _ = session.save(); });
+    }
+
+    /// Resume the user's station independently of a more recent playlist.
+    pub async fn resume_mobile_wave(self: &Arc<Self>) {
+        let (user, revision, generation) = {
+            let st = self.state.read();
+            (st.account.as_ref().map(|a| a.account.uid), st.queue_revision,
+             self.play_generation.load(std::sync::atomic::Ordering::Acquire))
+        };
+        let Some(uid) = user else { return };
+        let saved = tokio::task::spawn_blocking(move ||
+            PlaybackSession::load_path(saved_queue_path(uid, true))).await.ok().flatten();
+        {
+            let st = self.state.read();
+            if st.account.as_ref().map(|a| a.account.uid) != Some(uid)
+                || st.queue_revision != revision
+                || self.play_generation.load(std::sync::atomic::Ordering::Acquire) != generation {
+                return;
+            }
+        }
+        let Some(saved) = saved.filter(|s| s.wave_active) else {
+            self.start_wave(vec!["user:onyourwave".into()], "Моя волна".into()).await;
+            return;
+        };
+        self.save_session_now();
+        *self.rotor.write() = None;
+        {
+            let mut st = self.state.write();
+            st.queue = saved.queue;
+            st.queue_index = saved.queue_index;
+            st.queue_revision = st.queue_revision.wrapping_add(1);
+            st.wave_active = true;
+            st.wave_title = saved.wave_title;
+            st.wave_seeds = saved.wave_seeds;
+            st.ai_injected_ids = saved.ai_injected_ids.into_iter().collect();
+        }
+        self.play_current_index_at(true, saved.position_secs).await;
     }
 
     async fn restore_playback_after_auth(self: &Arc<Self>) {
+        let generation = self.play_generation.load(std::sync::atomic::Ordering::Acquire);
         // Only restore if audio engine hasn't already started playing something else
         if self.audio.snapshot().track_id.is_some() {
             return;
@@ -377,8 +468,10 @@ impl PlayerCore {
             self.request_cover(cover_url);
         }
         if let Ok((mut req, badge, uncensor_badge)) = self.resolve_track_request(&track, false).await {
-            // Double-check user didn't start a different track while we were resolving
-            if self.audio.snapshot().track_id.is_some() {
+            // A newer user action or logout wins even before the audio callback runs.
+            if self.audio.snapshot().track_id.is_some()
+                || self.play_generation.load(std::sync::atomic::Ordering::Acquire) != generation
+                || self.state.read().current_track.as_ref().map(|t| &t.id) != Some(&track.id) {
                 return;
             }
             req.start_position_secs = pos;

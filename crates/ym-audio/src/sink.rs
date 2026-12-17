@@ -1,13 +1,16 @@
 use crate::dsp::{DspProcessor, EqSettings, OUTPUT_SAMPLE_RATE};
 use anyhow::Result;
 use parking_lot::Mutex;
-use ringbuf::traits::{Consumer, Split};
+use ringbuf::traits::Consumer;
+#[cfg(any(test, target_os = "linux"))]
+use ringbuf::traits::Split;
 use ringbuf::HeapCons;
 use std::f32::consts::PI;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 
 pub const SPECTRUM_BANDS: usize = 32;
+pub static OUTPUT_SHORT_BLOCKS: AtomicU64 = AtomicU64::new(0);
 const FFT_SIZE: usize = 2048;
 const FFT_HOP: usize = 512;
 const SPECTRUM_MIN_HZ: f32 = 34.0;
@@ -335,6 +338,9 @@ pub fn render_audio_block(
 
     let popped = cons.pop_slice(out);
     if popped < out.len() {
+        if is_playing && !flushed {
+            OUTPUT_SHORT_BLOCKS.fetch_add(1, Ordering::Relaxed);
+        }
         out[popped..].fill(0.0);
     }
     if popped > 0 {
@@ -416,7 +422,12 @@ pub fn start_audio_sink(
         }
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "android")]
+    {
+        start_android_sink(cons, shared)
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
     {
         start_cpal_sink(cons, shared)
     }
@@ -639,6 +650,67 @@ fn start_pipewire_sink(
     }
 }
 
+// Oboe's default output follows Android's media route. Keep the engine's stereo
+// 48 kHz clock across route changes, even when the new hardware runs at 44.1 kHz.
+#[cfg(target_os = "android")]
+fn start_android_sink(cons: HeapCons<f32>, shared: Arc<OutputShared>) -> Result<AudioSinkHandle> {
+    use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+    use std::sync::mpsc::{channel, sync_channel, RecvTimeoutError};
+    use std::time::Duration;
+
+    let (ready_tx, ready_rx) = sync_channel::<Result<()>>(1);
+    let (stop_tx, stop_rx) = channel();
+    let thread = std::thread::Builder::new().name("ym-media-route".into()).spawn(move || {
+        let input = Arc::new(Mutex::new(cons));
+        let mut started = false;
+        loop {
+            let failed = Arc::new(AtomicBool::new(false));
+            let open = || -> Result<cpal::Stream> {
+                let device = cpal::default_host().default_output_device()
+                    .ok_or_else(|| anyhow::anyhow!("No Android media output"))?;
+                let config = cpal::StreamConfig {
+                    channels: 2,
+                    sample_rate: cpal::SampleRate(OUTPUT_SAMPLE_RATE),
+                    buffer_size: cpal::BufferSize::Default,
+                };
+                let source = input.clone();
+                let state = shared.clone();
+                let disconnect = failed.clone();
+                let stream = device.build_output_stream(&config,
+                    move |data: &mut [f32], _| {
+                        if let Some(mut consumer) = source.try_lock() {
+                            render_audio_block(&mut consumer, &state, data);
+                        } else { data.fill(0.0); }
+                    },
+                    move |_| disconnect.store(true, Ordering::Release), None)?;
+                stream.play()?;
+                Ok(stream)
+            };
+            match open() {
+                Ok(stream) => {
+                    if !started { let _ = ready_tx.send(Ok(())); started = true; }
+                    // Both Oboe error callbacks may fire. Only this owner may
+                    // destroy or reopen the stream, never the callback itself.
+                    while !failed.load(Ordering::Acquire) {
+                        if !matches!(stop_rx.recv_timeout(Duration::from_millis(300)), Err(RecvTimeoutError::Timeout)) {
+                            return;
+                        }
+                    }
+                    drop(stream);
+                }
+                Err(err) if !started => { let _ = ready_tx.send(Err(err)); return; }
+                Err(_) => {}
+            }
+            if !matches!(stop_rx.recv_timeout(Duration::from_millis(750)), Err(RecvTimeoutError::Timeout)) {
+                return;
+            }
+        }
+    })?;
+    ready_rx.recv()??;
+    Ok(AudioSinkHandle::Cpal { stop_tx, _thread: thread })
+}
+
+#[cfg(not(target_os = "android"))]
 fn start_cpal_sink(
     mut cons: HeapCons<f32>,
     shared: Arc<OutputShared>,

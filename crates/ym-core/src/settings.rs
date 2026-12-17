@@ -45,6 +45,12 @@ impl PlayerCore {
         let _ = st.settings.save();
     }
 
+    /// Apply a drag preview without writing settings on every pointer event.
+    pub fn preview_mobile_eq(&self, eq: EqSettings) {
+        self.audio.send(AudioCommand::SetEq(eq.clone()));
+        self.state.write().settings.eq = eq;
+    }
+
     pub fn set_eq(&self, eq: EqSettings) {
         self.audio.send(AudioCommand::SetEq(eq.clone()));
         let mut st = self.state.write();

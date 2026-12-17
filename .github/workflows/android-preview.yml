@@ -9,7 +9,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Check mobile UI bindings
-        run: python3 scripts/check-mobile-ui.py
+        run: |
+          rustc --edition 2024 scripts/check-mobile-ui.rs -o "$RUNNER_TEMP/check-mobile-ui"
+          "$RUNNER_TEMP/check-mobile-ui"
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android,x86_64-linux-android

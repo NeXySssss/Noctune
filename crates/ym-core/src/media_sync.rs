@@ -394,7 +394,7 @@ impl PlayerCore {
             if snap.is_playing && snap.track_id.is_some() {
                 let should_save = {
                     let (ref prev_id, prev_pos) = *self.last_saved_session_pos.read();
-                    prev_id != &snap.track_id || (snap.position_secs - prev_pos).abs() >= 30.0
+                    prev_id != &snap.track_id || (snap.position_secs - prev_pos).abs() >= if cfg!(target_os = "android") { 8.0 } else { 30.0 }
                 };
                 if should_save {
                     self.save_session_now();

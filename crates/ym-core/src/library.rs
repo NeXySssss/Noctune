@@ -227,6 +227,21 @@ impl PlayerCore {
     }
 
     pub fn logout(&self) {
+        #[cfg(target_os = "android")]
+        {
+            self.play_generation.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            *self.rotor.write() = None;
+            let mut st = self.state.write();
+            st.queue.clear();
+            st.queue_index = 0;
+            st.queue_revision = st.queue_revision.wrapping_add(1);
+            st.wave_active = false;
+            st.wave_seeds.clear();
+            st.wave_title.clear();
+            st.position_secs = 0.0;
+            st.duration_secs = 0.0;
+            st.is_buffering = false;
+        }
         // Only revoke on Yandex's server if Noctune itself issued this device-bound token
         // (never revoke tokens auto-imported from the official Yandex Music desktop app).
         let revoke_tok = load_saved_auth()

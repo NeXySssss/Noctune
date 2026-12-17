@@ -10,7 +10,6 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 use tokio::runtime::Runtime;
-use ym_api::auto_discover_token;
 use ym_core::{CoreNotification, PlayerCore};
 
 static TOKIO_RT: OnceLock<Runtime> = OnceLock::new();
@@ -19,7 +18,12 @@ static BOOT_STARTED: OnceLock<Mutex<bool>> = OnceLock::new();
 static PENDING_NOTIFS: OnceLock<Mutex<VecDeque<CoreNotification>>> = OnceLock::new();
 
 #[cfg(target_os = "android")]
-static NDK_CTX_INIT: OnceLock<()> = OnceLock::new();
+static NDK_CTX_INIT: OnceLock<jni::objects::GlobalRef> = OnceLock::new();
+
+#[cfg(target_os = "android")]
+pub fn has_android_context() -> bool {
+    NDK_CTX_INIT.get().is_some()
+}
 
 /// Bridge Makepad's JavaVM + Activity (or Android Auto Service ApplicationContext) into
 /// `ndk-context` so `cpal`/Oboe AAudio works seamlessly on Android without crashing.
@@ -35,10 +39,36 @@ pub fn ensure_ndk_context(vm_override: *mut std::ffi::c_void, ctx_override: *mut
     } else {
         makepad_android_state::get_activity() as *mut std::ffi::c_void
     };
-    if !vm.is_null() && !ctx.is_null() {
-        NDK_CTX_INIT.get_or_init(|| unsafe {
-            ndk_context::initialize_android_context(vm, ctx);
+    if vm.is_null() || ctx.is_null() || NDK_CTX_INIT.get().is_some() {
+        return;
+    }
+    // Both Activity and MediaBrowserService share one application reference.
+    // Never retain an Activity after a configuration change.
+    let Ok(java_vm) = (unsafe { jni::JavaVM::from_raw(vm.cast()) }) else {
+        return;
+    };
+    let Ok(mut env) = java_vm.attach_current_thread() else {
+        return;
+    };
+    let context = unsafe { jni::objects::JObject::from_raw(ctx.cast()) };
+    let application = env.with_local_frame(4, |env| -> jni::errors::Result<_> {
+        let app = env
+            .call_method(
+                &context,
+                "getApplicationContext",
+                "()Landroid/content/Context;",
+                &[],
+            )?
+            .l()?;
+        env.new_global_ref(app)
+    });
+    if let Ok(app) = application {
+        NDK_CTX_INIT.get_or_init(|| {
+            unsafe { ndk_context::initialize_android_context(vm, app.as_raw().cast()) };
+            app
         });
+    } else {
+        let _ = env.exception_clear();
     }
 }
 
@@ -121,39 +151,21 @@ pub fn ensure_core_started(storage_root: Option<PathBuf>) {
                     }
                 });
 
-                // Auto-login from saved token if available (retry transient cold-boot DNS/WiFi delays)
-                if let Some(token) = auto_discover_token() {
-                    let mut last_err = None;
-                    for attempt in 0..4 {
-                        match core.login_with_token(token.clone()).await {
-                            Ok(_) => {
-                                last_err = None;
-                                core.load_landing().await;
-                                break;
-                            }
-                            Err(err) => {
-                                let msg = format!("{err:#}");
-                                tracing::warn!(
-                                    "Mobile auto-login attempt {} failed: {msg}",
-                                    attempt + 1
-                                );
-                                // Do not retry explicit 401/403 auth rejections
-                                if msg.contains("401") || msg.contains("403") {
-                                    last_err = Some(msg);
-                                    break;
-                                }
-                                last_err = Some(msg);
-                                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-                            }
+                // Use the application's own saved session and preserve its renewal data.
+                for attempt in 0..4 {
+                    match core.try_restore_saved_auth().await {
+                        Ok(Some(_)) => break,
+                        Ok(None) => {
+                            core.emit(CoreNotification::AuthRequired(None));
+                            break;
                         }
+                        Err(_) if attempt < 3 => {
+                            tokio::time::sleep(std::time::Duration::from_secs(2)).await
+                        }
+                        Err(_) => core.emit(CoreNotification::AuthRequired(Some(
+                            "Не удалось восстановить вход. Проверьте сеть и повторите.".into(),
+                        ))),
                     }
-                    if let Some(err) = last_err {
-                        core.emit(CoreNotification::AuthRequired(Some(format!(
-                            "Не удалось войти автоматически: {err}"
-                        ))));
-                    }
-                } else {
-                    core.emit(CoreNotification::AuthRequired(None));
                 }
             }
             Err(err) => {

@@ -81,6 +81,7 @@ impl App {
             else if count == 0 { "Нет результатов. Измените запрос или повторите поиск.".into() }
             else { format!("Станций: {count} · страница {} из {}", s.page+1, count.div_ceil(4)) };
         text_at!(station_total, &total);
+        ui.view(cx, ids!(studio_restart)).set_visible(cx, !s.ai);
         caption!(studio_start, if !s.ai { "Запустить микс" } else if s.busy { "Собираем…" } else { "Собрать плейлист" });
         text_at!(studio_status, if s.ai { &s.status } else { "Пресеты сохраняют уже запущенную волну" });
         caption!(result_save, if s.saving { "Сохраняем…" } else { "Сохранить в плейлисты" });

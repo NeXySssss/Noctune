@@ -4,7 +4,13 @@ import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
+import android.content.BroadcastReceiver;
+import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
+import android.media.AudioAttributes;
+import android.media.AudioFocusRequest;
+import android.media.AudioManager;
 import android.content.pm.ServiceInfo;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
@@ -60,6 +66,70 @@ public class YmAutoMediaService extends MediaBrowserService {
     private String lastArtPath = "";
     private Bitmap cachedArt = null;
 
+    private final String commandAction = "ru.nexys.ymrust.media." + java.util.UUID.randomUUID();
+    private AudioManager audio;
+    private AudioFocusRequest focus;
+    private boolean focused;
+    private boolean resumeOnGain;
+    private boolean stopped;
+    private int shownState = -1;
+    private int lastDuration = -1;
+    private long prepareUntil;
+
+    private final BroadcastReceiver receiver = new BroadcastReceiver() {
+        @Override public void onReceive(Context context, Intent intent) {
+            if (AudioManager.ACTION_AUDIO_BECOMING_NOISY.equals(intent.getAction())) {
+                if (focused || resumeOnGain) pauseByUser();
+            } else if (commandAction.equals(intent.getAction())) {
+                String cmd = intent.getStringExtra("command");
+                if ("play".equals(cmd)) playByUser();
+                else if ("pause".equals(cmd)) pauseByUser();
+                else if ("prev".equals(cmd) || "next".equals(cmd)) nativeMediaAction(cmd, 0);
+            }
+        }
+    };
+
+    private void pauseByUser() {
+        resumeOnGain = false;
+        nativeMediaAction("pause", 0);
+        releaseFocus();
+    }
+
+    private void playByUser() {
+        stopped = false;
+        resumeOnGain = false;
+        nativeMediaAction("play", 0);
+    }
+
+    private void onFocusChange(int change) {
+        if (change == AudioManager.AUDIOFOCUS_GAIN) {
+            focused = true;
+            if (resumeOnGain) playByUser();
+        } else if (change == AudioManager.AUDIOFOCUS_LOSS ||
+                   change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT ||
+                   change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK) {
+            boolean wasPlaying = focused && shownState == PlaybackState.STATE_PLAYING;
+            focused = false;
+            resumeOnGain = change != AudioManager.AUDIOFOCUS_LOSS && (resumeOnGain || wasPlaying);
+            if (wasPlaying) nativeMediaAction("pause", 0);
+            if (!resumeOnGain) releaseFocus();
+        }
+    }
+
+    private void releaseFocus() {
+        if (focus != null && audio != null) audio.abandonAudioFocusRequest(focus);
+        focused = false;
+        resumeOnGain = false;
+    }
+
+    @Override public int onStartCommand(Intent intent, int flags, int startId) {
+        // Commands only come from the MediaSession or our private receiver.
+        stopped = false;
+        prepareUntil = android.os.SystemClock.elapsedRealtime() + 5000;
+        syncPlaybackState();
+        return START_NOT_STICKY;
+    }
+
     private final Runnable syncLoop = new Runnable() {
         @Override
         public void run() {
@@ -80,8 +150,20 @@ public class YmAutoMediaService extends MediaBrowserService {
         }
 
         createNotificationChannel();
+        audio = getSystemService(AudioManager.class);
+        AudioAttributes attrs = new AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_MEDIA)
+                .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build();
+        focus = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+                .setAudioAttributes(attrs).setOnAudioFocusChangeListener(this::onFocusChange)
+                .setWillPauseWhenDucked(true).build();
+        IntentFilter filter = new IntentFilter(commandAction);
+        filter.addAction(AudioManager.ACTION_AUDIO_BECOMING_NOISY);
+        if (Build.VERSION.SDK_INT >= 33) registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED);
+        else registerReceiver(receiver, filter);
 
-        session = new MediaSession(this, "YM-Rust");
+        session = new MediaSession(this, "Noctune");
+        session.setPlaybackToLocal(attrs);
         session.setFlags(
                 MediaSession.FLAG_HANDLES_MEDIA_BUTTONS
                         | MediaSession.FLAG_HANDLES_TRANSPORT_CONTROLS
@@ -89,21 +171,21 @@ public class YmAutoMediaService extends MediaBrowserService {
         session.setCallback(new MediaSession.Callback() {
             @Override
             public void onPlay() {
-                nativeMediaAction("play", 0);
-                syncPlaybackState();
+                playByUser();
             }
 
             @Override
             public void onPause() {
-                nativeMediaAction("pause", 0);
-                syncPlaybackState();
+                pauseByUser();
             }
 
             @Override
             public void onStop() {
+                stopped = true;
                 nativeMediaAction("stop", 0);
+                releaseFocus();
                 stopForegroundCompat();
-                syncPlaybackState();
+                stopSelf();
             }
 
             @Override
@@ -127,6 +209,7 @@ public class YmAutoMediaService extends MediaBrowserService {
             @Override
             public void onPlayFromMediaId(String mediaId, Bundle extras) {
                 if (mediaId != null && !mediaId.isEmpty()) {
+                    stopped = false;
                     nativePlayMediaId(mediaId);
                     syncPlaybackState();
                 }
@@ -134,6 +217,7 @@ public class YmAutoMediaService extends MediaBrowserService {
 
             @Override
             public void onPlayFromSearch(String query, Bundle extras) {
+                stopped = false;
                 nativeSearchAndPlay(query != null ? query : "");
                 syncPlaybackState();
             }
@@ -155,6 +239,8 @@ public class YmAutoMediaService extends MediaBrowserService {
 
     @Override
     public void onDestroy() {
+        unregisterReceiver(receiver);
+        releaseFocus();
         if (handler != null) {
             handler.removeCallbacks(syncLoop);
         }
@@ -231,7 +317,7 @@ public class YmAutoMediaService extends MediaBrowserService {
             float speed = 0.0f;
             if ("playing".equals(stateStr)) {
                 pbState = PlaybackState.STATE_PLAYING;
-                speed = 1.0f;
+                speed = (float) st.optDouble("speed", 1.0);
             } else if ("paused".equals(stateStr)) {
                 pbState = PlaybackState.STATE_PAUSED;
             } else if ("buffering".equals(stateStr)) {
@@ -244,9 +330,9 @@ public class YmAutoMediaService extends MediaBrowserService {
                     | PlaybackState.ACTION_PAUSE
                     | PlaybackState.ACTION_PLAY_PAUSE
                     | PlaybackState.ACTION_STOP
-                    | PlaybackState.ACTION_SKIP_TO_NEXT
-                    | PlaybackState.ACTION_SKIP_TO_PREVIOUS
-                    | PlaybackState.ACTION_SEEK_TO
+                    | (st.optBoolean("can_next") ? PlaybackState.ACTION_SKIP_TO_NEXT : 0L)
+                    | (st.optBoolean("can_prev") ? PlaybackState.ACTION_SKIP_TO_PREVIOUS : 0L)
+                    | (durMs > 0 ? PlaybackState.ACTION_SEEK_TO : 0L)
                     | PlaybackState.ACTION_PLAY_FROM_MEDIA_ID
                     | PlaybackState.ACTION_PLAY_FROM_SEARCH;
 
@@ -262,10 +348,12 @@ public class YmAutoMediaService extends MediaBrowserService {
 
             session.setPlaybackState(pb.build());
 
-            if (!trackId.isEmpty() && (!trackId.equals(lastTrackId) || !artUrl.equals(lastArtPath))) {
+            boolean changed = !trackId.equals(lastTrackId) || !artUrl.equals(lastArtPath);
+            if (!trackId.isEmpty() && (changed || durMs != lastDuration)) {
+                lastDuration = (int) durMs;
                 lastTrackId = trackId;
                 lastArtPath = artUrl;
-                cachedArt = loadLocalArt(artUrl);
+                if (changed) cachedArt = loadLocalArt(artUrl);
 
                 MediaMetadata.Builder md = new MediaMetadata.Builder()
                         .putString(MediaMetadata.METADATA_KEY_MEDIA_ID, trackId)
@@ -282,10 +370,26 @@ public class YmAutoMediaService extends MediaBrowserService {
                 session.setMetadata(md.build());
             }
 
-            if (pbState == PlaybackState.STATE_PLAYING || pbState == PlaybackState.STATE_BUFFERING) {
-                updateForegroundNotification(title, artist);
-            } else if (pbState == PlaybackState.STATE_STOPPED && foregroundStarted) {
+            if (stopped) return;
+            boolean active = pbState == PlaybackState.STATE_PLAYING || pbState == PlaybackState.STATE_BUFFERING;
+            if (active || (foregroundStarted && pbState == PlaybackState.STATE_PAUSED)) {
+                prepareUntil = 0;
+                if (!foregroundStarted || changed || shownState != pbState) {
+                    shownState = pbState;
+                    updateForegroundNotification(title, artist);
+                }
+                if (active && !focused && !resumeOnGain) {
+                    focused = audio.requestAudioFocus(focus) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED;
+                    if (!focused) nativeMediaAction("pause", 0);
+                } else if (!active && focused) {
+                    releaseFocus();
+                }
+            } else if (android.os.SystemClock.elapsedRealtime() >= prepareUntil &&
+                    (foregroundStarted || prepareUntil != 0)) {
+                prepareUntil = 0;
+                releaseFocus();
                 stopForegroundCompat();
+                stopSelf();
             }
         } catch (Throwable t) {
             Log.e(TAG, "syncPlaybackState failed", t);
@@ -318,6 +422,11 @@ public class YmAutoMediaService extends MediaBrowserService {
         }
     }
 
+    private PendingIntent command(String cmd, int id) {
+        Intent action = new Intent(commandAction).setPackage(getPackageName()).putExtra("command", cmd);
+        return PendingIntent.getBroadcast(this, id, action, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+    }
+
     private void updateForegroundNotification(String title, String artist) {
         Intent launch = getPackageManager().getLaunchIntentForPackage(getPackageName());
         int piFlags = Build.VERSION.SDK_INT >= 23
@@ -333,8 +442,17 @@ public class YmAutoMediaService extends MediaBrowserService {
         b.setSmallIcon(android.R.drawable.ic_media_play)
                 .setContentTitle(title.isEmpty() ? "Яндекс Музыка" : title)
                 .setContentText(artist)
-                .setOngoing(true)
-                .setStyle(new Notification.MediaStyle().setMediaSession(session.getSessionToken()));
+                .setOnlyAlertOnce(true)
+                .setCategory(Notification.CATEGORY_TRANSPORT)
+                .setVisibility(Notification.VISIBILITY_PUBLIC)
+                .setOngoing(shownState != PlaybackState.STATE_PAUSED)
+                .addAction(android.R.drawable.ic_media_previous, "Назад", command("prev", 1));
+        if (shownState == PlaybackState.STATE_PAUSED)
+            b.addAction(android.R.drawable.ic_media_play, "Играть", command("play", 2));
+        else b.addAction(android.R.drawable.ic_media_pause, "Пауза", command("pause", 3));
+        b.addAction(android.R.drawable.ic_media_next, "Далее", command("next", 4))
+                .setStyle(new Notification.MediaStyle().setMediaSession(session.getSessionToken())
+                        .setShowActionsInCompactView(0, 1, 2));
         if (cachedArt != null) {
             b.setLargeIcon(cachedArt);
         }

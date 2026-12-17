@@ -15,12 +15,13 @@ path = "src/main.rs"
 [package.metadata.makepad.android]
 identifier = "ru.nexys.ymrust"
 label = "Noctune"
-version_code = 30
-version_name = "0.3.0"
+version_code = 34
+version_name = "0.7.4-d"
 min_sdk_version = 28
 
 [dependencies]
 anyhow.workspace = true
+chrono.workspace = true
 parking_lot.workspace = true
 serde.workspace = true
 serde_json.workspace = true

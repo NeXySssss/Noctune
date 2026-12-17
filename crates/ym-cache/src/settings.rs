@@ -30,7 +30,11 @@ pub struct PlaybackSession {
 
 impl PlaybackSession {
     pub fn load() -> Option<Self> {
-        let raw = std::fs::read_to_string(session_path()).ok()?;
+        Self::load_path(session_path())
+    }
+
+    pub fn load_path(path: PathBuf) -> Option<Self> {
+        let raw = std::fs::read_to_string(path).ok()?;
         let s: Self = serde_json::from_str(&raw).ok()?;
         if s.queue.is_empty() || s.queue_index >= s.queue.len() {
             return None;
@@ -39,6 +43,10 @@ impl PlaybackSession {
     }
 
     pub fn save(&self) -> Result<()> {
+        self.save_path(session_path())
+    }
+
+    pub fn save_path(&self, p: PathBuf) -> Result<()> {
         if self.queue.is_empty() {
             return Ok(());
         }
@@ -66,13 +74,12 @@ impl PlaybackSession {
             wave_seeds: self.wave_seeds.clone(),
             ai_injected_ids: self.ai_injected_ids.clone(),
         };
-        let p = session_path();
         if let Some(parent) = p.parent() {
             std::fs::create_dir_all(parent)?;
         }
         let tmp = p.with_extension("json.tmp");
         std::fs::write(&tmp, serde_json::to_vec(&compact)?)?;
-        let _ = std::fs::rename(&tmp, &p);
+        std::fs::rename(&tmp, &p)?;
         Ok(())
     }
 }
@@ -319,6 +326,9 @@ pub struct AppSettings {
     pub holiday_cat_repairs: bool,
     pub holiday_cat_coat: CatCoat,
     pub snow_effect: bool,
+    pub mobile_reduce_motion: bool,
+    pub mobile_follow_lyrics: bool,
+    pub mobile_lyrics_offset_ms: i32,
     pub last_fireworks_year: Option<i32>,
     pub sidebar_width: f32,
     pub right_panel_width: f32,
@@ -372,6 +382,9 @@ impl Default for AppSettings {
             holiday_cat_repairs: true,
             holiday_cat_coat: CatCoat::default(),
             snow_effect: true,
+            mobile_reduce_motion: false,
+            mobile_follow_lyrics: true,
+            mobile_lyrics_offset_ms: 180,
             last_fireworks_year: None,
             sidebar_width: 274.0,
             right_panel_width: 302.0,
@@ -659,6 +672,33 @@ mod tests {
     use chrono::NaiveDate;
     use std::collections::HashMap;
     use ym_api::Track;
+
+    #[test]
+    fn account_queue_round_trip_keeps_position_and_wave_in_a_bounded_window() {
+        use super::PlaybackSession;
+        let dir = std::env::temp_dir().join(format!("noctune-queue-test-{}",std::process::id()));
+        let path = dir.join("user-1-wave.json");
+        let session = PlaybackSession {
+            queue: (0..2500).map(|id| Track {id: id.to_string(), ..Default::default()}).collect(),
+            queue_index: 2091,
+            wave_active: true,
+            wave_title: "Моя волна".into(),
+            position_secs: 126.75,
+            wave_seeds: vec!["user:onyourwave".into()],
+            ..Default::default()
+        };
+        session.save_path(path.clone()).unwrap();
+        PlaybackSession::default().save_path(path.clone()).unwrap();
+        assert!(PlaybackSession::load_path(dir.join("user-2-wave.json")).is_none());
+        let restored = PlaybackSession::load_path(path.clone()).unwrap();
+        assert_eq!(restored.queue.len(), 200);
+        assert_eq!(restored.queue[restored.queue_index].id, "2091");
+        assert_eq!(restored.wave_seeds, session.wave_seeds);
+        assert_eq!(restored.position_secs, 126.75);
+        assert!(restored.wave_active);
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
 
     #[test]
     fn holiday_lights_follow_local_calendar_and_saved_preference() {

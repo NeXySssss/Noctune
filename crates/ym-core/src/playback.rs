@@ -394,7 +394,7 @@ impl PlayerCore {
                 self.kill_neural_worker();
                 self.spawn_dj_analyze(&req);
                 self.audio.send(AudioCommand::LoadTrack(req));
-                self.save_session_now();
+                self.save_session_at(Some(start_pos));
                 self.trigger_dynamic_lights_for_track(&track);
                 self.broadcast_jam_state_if_host();
                 self.send_rotor_feedback("trackStarted", &track.id, None);
@@ -593,6 +593,7 @@ impl PlayerCore {
     pub fn play(self: &Arc<Self>) {
         if self.audio.snapshot().track_id.is_none() && self.state.read().current_track.is_some() {
             // Restored session hasn't loaded into the audio engine yet — load & play from saved timestamp!
+            let generation = self.play_generation.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
             let me = self.clone();
             self.rt_handle.spawn(async move {
                 let (track, pos) = {
@@ -603,7 +604,8 @@ impl PlayerCore {
                     && let Ok((mut req, badge, uncensor_badge)) =
                         me.resolve_track_request(&tr, true).await
                     {
-                        req.start_position_secs = pos;
+                        if me.play_generation.load(std::sync::atomic::Ordering::Acquire) != generation { return; }
+                    req.start_position_secs = pos;
                         {
                             let mut st = me.state.write();
                             st.quality_badge = badge;
@@ -662,7 +664,7 @@ impl PlayerCore {
         };
         self.audio.send(AudioCommand::SeekSecs(clamped));
         self.state.write().position_secs = clamped;
-        self.save_session_now();
+        self.save_session_at(Some(clamped));
         self.broadcast_jam_state_if_host();
         self.os_media
             .emit_seeked((clamped * 1_000_000.0) as i64)
@@ -687,6 +689,17 @@ impl PlayerCore {
             self.play_current_index(true).await;
         self.sync_mobile_browse_tree();
         } else {
+            #[cfg(target_os = "android")]
+            if self.rotor.read().is_none() {
+                let station = {
+                    let st = self.state.read();
+                    st.wave_active.then(|| (st.wave_seeds.clone(), st.wave_title.clone()))
+                };
+                if let Some((seeds, title)) = station {
+                    self.start_wave(seeds, title).await;
+                    return;
+                }
+            }
             self.pause();
         }
     }
