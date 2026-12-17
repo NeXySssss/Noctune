@@ -1146,7 +1146,12 @@ impl YmApp {
         let ctrl = match jam.role {
             JamRole::Off => {
                 let h_cb = cx.listener(|t, _, _, cx| {
-                    t.core.start_jam_host();
+                    if let Some(code) = t.core.start_jam_host() {
+                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(code.clone()));
+                        t.show_toast(format!(
+                            "Jam-комната {code} создана и скопирована (Nostr E2E + P2P)"
+                        ));
+                    }
                     cx.notify();
                 });
                 let lan_cb = cx.listener(|t, _, _, cx| {

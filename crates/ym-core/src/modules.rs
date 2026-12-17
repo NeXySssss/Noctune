@@ -668,13 +668,14 @@ impl PlayerCore {
         }
     }
 
-    /// Starts the default global free Hybrid room (Nostr E2E + lazy `iroh` P2P QUIC).
-    pub fn start_jam_host(self: &Arc<Self>) {
+    /// Starts the default global free Hybrid room (Nostr E2E + lazy `iroh` P2P QUIC),
+    /// returning the generated room code (`NOCT-XXXX-XXXX`) on success.
+    pub fn start_jam_host(self: &Arc<Self>) -> Option<String> {
         if !self.state.read().settings.modules.jam_enabled {
             self.emit(CoreNotification::Toast(
                 "Сначала включи модуль «Noctune Jam»".into(),
             ));
-            return;
+            return None;
         }
         let initial = self.build_jam_sync_msg();
         match self
@@ -682,17 +683,16 @@ impl PlayerCore {
             .start_hybrid_host(&self.rt_handle, initial, self.jam_event_tx.clone())
         {
             Ok(snap) => {
+                let code = snap.room_code.clone();
                 self.state.write().jam = snap.clone();
-                self.emit(CoreNotification::JamUpdated(snap.clone()));
-                self.emit(CoreNotification::Toast(format!(
-                    "Комната создана: {} (Nostr E2E + P2P)",
-                    snap.room_code
-                )));
+                self.emit(CoreNotification::JamUpdated(snap));
+                Some(code)
             }
             Err(e) => {
                 self.emit(CoreNotification::Toast(format!(
                     "Не удалось создать Jam-комнату: {e}"
                 )));
+                None
             }
         }
     }
@@ -803,6 +803,7 @@ impl PlayerCore {
                 queue,
                 queue_index,
             } => {
+                let synced_at = std::time::Instant::now();
                 let cur_pos = self.live_position_secs();
                 let (cur_track_id, cur_playing) = {
                     let st = self.state.read();
@@ -836,26 +837,51 @@ impl PlayerCore {
                             st.queue_index = new_idx;
                             st.queue_revision = st.queue_revision.wrapping_add(1);
                         }
-                        self.play_current_index(is_playing).await;
-                        if position_secs > 1.5 {
-                            self.seek_secs(position_secs).await;
+                        self.play_current_index_at(is_playing, position_secs).await;
+                        // Compensate for guest track download / decoder startup time so both
+                        // listeners land on the exact same beat without a 0.0s intro blip!
+                        if is_playing {
+                            let elapsed = synced_at.elapsed().as_secs_f64();
+                            if elapsed >= 0.45 {
+                                self.seek_secs(position_secs + elapsed).await;
+                            }
                         }
                     } else {
                         self.stop();
                     }
                 } else {
+                    let mut next_changed = false;
                     if !queue.is_empty() {
+                        let clamped_idx = queue_index.min(queue.len() - 1);
                         let mut st = self.state.write();
-                        st.queue = queue;
-                        st.queue_index = queue_index.min(st.queue.len().saturating_sub(1));
-                        st.queue_revision = st.queue_revision.wrapping_add(1);
+                        let old_next_id = st
+                            .queue
+                            .get(st.queue_index + 1)
+                            .map(|t| t.id.clone());
+                        let new_next_id = queue.get(clamped_idx + 1).map(|t| t.id.clone());
+                        let queue_changed = st.queue_index != clamped_idx
+                            || st.queue.len() != queue.len()
+                            || st
+                                .queue
+                                .iter()
+                                .zip(queue.iter())
+                                .any(|(a, b)| a.id != b.id);
+                        if queue_changed {
+                            st.queue = queue;
+                            st.queue_index = clamped_idx;
+                            st.queue_revision = st.queue_revision.wrapping_add(1);
+                            next_changed = old_next_id != new_next_id;
+                        }
+                    }
+                    if next_changed {
+                        self.maybe_preload_next().await;
                     }
                     if is_playing && !cur_playing {
                         self.play();
                     } else if !is_playing && cur_playing {
                         self.pause();
                     }
-                    if (cur_pos - position_secs).abs() >= 2.0 {
+                    if (cur_pos - position_secs).abs() >= 0.9 {
                         self.seek_secs(position_secs).await;
                     }
                 }

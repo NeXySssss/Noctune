@@ -2193,6 +2193,7 @@ impl YmApp {
         let ink = theme::text_on_accent();
         let accent_hover = theme::accent_gold_hover();
         let rooms = &self.ui.multivibe_rooms;
+        let jam = &self.ui.jam;
 
         let header = div()
             .flex()
@@ -2235,7 +2236,7 @@ impl YmApp {
                         div()
                             .text_xs()
                             .text_color(theme::text_muted())
-                            .child("Официальное объединение вкусов с другом — ссылки работают и в Яндекс Музыке"),
+                            .child("Бленд вкусов Яндекса + бесплатная синхронизация треков и таймкода через Noctune Jam"),
                     ),
             )
             .child(
@@ -2337,7 +2338,7 @@ impl YmApp {
                                 theme::white()
                             })
                             .child(if self.multivibe_join_input.is_empty() {
-                                "Вставь ссылку друга: https://music.yandex.ru/multivibe/…".to_string()
+                                "Ссылка music.yandex.ru/multivibe/… или код Jam NOCT-XXXX-XXXX".to_string()
                             } else {
                                 format!(
                                     "{}{}",
@@ -2374,17 +2375,7 @@ impl YmApp {
                     .items_center()
                     .gap_1p5()
                     .on_click(cx.listener(|this, _, _, cx| {
-                        let link = this.multivibe_join_input.trim().to_string();
-                        if link.is_empty() {
-                            this.show_toast("Вставь ссылку вида https://music.yandex.ru/multivibe/…");
-                            cx.notify();
-                            return;
-                        }
-                        this.multivibe_join_input.clear();
-                        this.active_field = ActiveField::None;
-                        let c = this.core.clone();
-                        this.rt.spawn(async move { c.enter_multivibe_room(link).await });
-                        cx.notify();
+                        this.submit_multivibe_or_jam_join(cx);
                     }))
                     .child(icon(Icon::Wave, 13.0, accent))
                     .child(
@@ -2393,9 +2384,146 @@ impl YmApp {
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme::white())
                             .whitespace_nowrap()
-                            .child("Объединить"),
+                            .child("Объединить / Войти"),
                     ),
             );
+
+        // Live Jam sync banner right inside "My Wave for Two" whenever Jam is active
+        let jam_banner: Option<gpui::Div> = if jam.role != ym_core::JamRole::Off {
+            let role_lbl = match jam.role {
+                ym_core::JamRole::Host => format!("Jam Хост · участников: {}", jam.peer_count),
+                ym_core::JamRole::Guest => format!("Jam Гость · участников: {}", jam.peer_count),
+                ym_core::JamRole::Off => String::new(),
+            };
+            let (badge_lbl, badge_col) = match jam.transport {
+                ym_core::JamTransport::HybridP2p => ("P2P QUIC", theme::badge_green()),
+                ym_core::JamTransport::HybridNostr => ("Nostr E2E", accent),
+                ym_core::JamTransport::LanWs => ("LAN WS", theme::text_secondary()),
+                ym_core::JamTransport::Off => ("Jam", theme::text_secondary()),
+            };
+            let share_code = jam.room_url.clone();
+            let copy_code = share_code.clone();
+            let status_s = jam.status.clone();
+            Some(
+                div()
+                    .w_full()
+                    .px_3()
+                    .py_2()
+                    .rounded(px(9.))
+                    .bg(theme::with_alpha(badge_col, 0.10))
+                    .border_1()
+                    .border_color(theme::with_alpha(badge_col, 0.32))
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .h(px(20.))
+                                    .px_2()
+                                    .rounded(px(5.))
+                                    .bg(theme::with_alpha(badge_col, 0.18))
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(badge_col)
+                                    .whitespace_nowrap()
+                                    .child(badge_lbl),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme::white())
+                                    .whitespace_nowrap()
+                                    .child(role_lbl),
+                            )
+                            .when(!status_s.is_empty(), |d| {
+                                d.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme::text_secondary())
+                                        .child(status_s),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .when(!share_code.is_empty(), |d| {
+                                d.child(
+                                    div()
+                                        .id("mv_jam_copy_code")
+                                        .h(px(26.))
+                                        .px_2p5()
+                                        .rounded(px(6.))
+                                        .bg(theme::bg_input())
+                                        .border_1()
+                                        .border_color(theme::hairline())
+                                        .hover(|s| s.border_color(accent))
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.write_to_clipboard(
+                                                gpui::ClipboardItem::new_string(copy_code.clone()),
+                                            );
+                                            this.show_toast("Код Jam-комнаты скопирован");
+                                            cx.notify();
+                                        }))
+                                        .child(icon(Icon::Link, 11.5, accent))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(accent)
+                                                .whitespace_nowrap()
+                                                .child(share_code),
+                                        ),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .id("mv_jam_stop_btn")
+                                    .h(px(26.))
+                                    .px_2p5()
+                                    .rounded(px(6.))
+                                    .bg(theme::with_alpha(theme::danger_red(), 0.16))
+                                    .hover(|s| s.bg(theme::with_alpha(theme::danger_red(), 0.30)))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.core.stop_jam();
+                                        cx.notify();
+                                    }))
+                                    .child(icon(Icon::Close, 11.0, theme::white()))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme::white())
+                                            .whitespace_nowrap()
+                                            .child("Стоп Jam"),
+                                    ),
+                            ),
+                    ),
+            )
+        } else {
+            None
+        };
 
         let rooms_body = if rooms.is_empty() {
             div()
@@ -2413,12 +2541,12 @@ impl YmApp {
                 let title = room.display_name();
                 let ready = room.is_ready();
                 let seeds = room.seeds().to_vec();
-                let is_playing_this = self.ui.wave_active
+                let is_this_room_active = self.ui.wave_active
                     && !self.ui.wave_generative_active
-                    && self.ui.is_playing
                     && !seeds.is_empty()
                     && self.active_wave_seeds.len() == seeds.len()
                     && seeds.iter().all(|s| self.active_wave_seeds.contains(s));
+                let is_playing_this = is_this_room_active && self.ui.is_playing;
                 let avatars = room.avatar_urls(100);
                 let first_av = avatars.first().cloned();
                 let second_av = avatars.get(1).cloned();
@@ -2476,51 +2604,116 @@ impl YmApp {
                 let room_id_exit = room.id.clone();
                 let play_title = title.clone();
                 let play_seeds = seeds.clone();
-                let play_cov = first_av;
+                let play_cov = first_av.clone();
+                let jam_title = title.clone();
+                let jam_seeds = seeds.clone();
+                let jam_cov = first_av;
 
                 let mut card_actions = div().flex().items_center().gap_1p5().flex_shrink_0();
                 if ready {
-                    card_actions = card_actions.child(
-                        div()
-                            .id(SharedString::from(format!("mv_play_{ri}")))
-                            .h(px(28.))
-                            .px_2p5()
-                            .rounded(px(7.))
-                            .bg(accent)
-                            .hover(move |s| s.bg(accent_hover))
-                            .active(|s| s.opacity(0.78))
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if is_playing_this {
-                                    this.core.toggle_play_pause();
+                    card_actions = card_actions
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("mv_play_{ri}")))
+                                .h(px(28.))
+                                .px_2p5()
+                                .rounded(px(7.))
+                                .bg(accent)
+                                .hover(move |s| s.bg(accent_hover))
+                                .active(|s| s.opacity(0.78))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if is_this_room_active {
+                                        this.core.toggle_play_pause();
+                                        cx.notify();
+                                    } else {
+                                        this.start_wave_full(
+                                            play_seeds.clone(),
+                                            play_title.clone(),
+                                            Some("Моя волна на двоих".into()),
+                                            play_cov.clone(),
+                                            cx,
+                                        );
+                                    }
+                                }))
+                                .child(icon(
+                                    if is_playing_this { Icon::Pause } else { Icon::Play },
+                                    11.0,
+                                    ink,
+                                ))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(ink)
+                                        .whitespace_nowrap()
+                                        .child(if is_playing_this { "Пауза" } else { "Слушать" }),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("mv_jam_{ri}")))
+                                .h(px(28.))
+                                .px_2p5()
+                                .rounded(px(7.))
+                                .bg(theme::with_alpha(accent, 0.16))
+                                .border_1()
+                                .border_color(theme::with_alpha(accent, 0.36))
+                                .hover(|s| s.bg(theme::with_alpha(accent, 0.26)))
+                                .active(|s| s.opacity(0.78))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    // Auto-enable Noctune Jam if disabled so 1-click "Вместе" just works.
+                                    if !this.ui.settings.modules.jam_enabled {
+                                        this.ui.settings.modules.jam_enabled = true;
+                                        this.core.mutate_modules(|m| m.jam_enabled = true);
+                                    }
+                                    if is_this_room_active {
+                                        if !is_playing_this {
+                                            this.core.play();
+                                        }
+                                    } else {
+                                        this.start_wave_full(
+                                            jam_seeds.clone(),
+                                            jam_title.clone(),
+                                            Some("Моя волна на двоих".into()),
+                                            jam_cov.clone(),
+                                            cx,
+                                        );
+                                    }
+                                    let code = if this.ui.jam.role == ym_core::JamRole::Host
+                                        && !this.ui.jam.room_url.is_empty()
+                                    {
+                                        Some(this.ui.jam.room_url.clone())
+                                    } else {
+                                        this.core.start_jam_host()
+                                    };
+                                    if let Some(code) = code {
+                                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                            code.clone(),
+                                        ));
+                                        this.show_toast(format!(
+                                            "Волна + Jam! Код {code} скопирован — отправь другу"
+                                        ));
+                                    }
                                     cx.notify();
-                                } else {
-                                    this.start_wave_full(
-                                        play_seeds.clone(),
-                                        play_title.clone(),
-                                        Some("Моя волна на двоих".into()),
-                                        play_cov.clone(),
-                                        cx,
-                                    );
-                                }
-                            }))
-                            .child(icon(
-                                if is_playing_this { Icon::Pause } else { Icon::Play },
-                                11.0,
-                                ink,
-                            ))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(ink)
-                                    .whitespace_nowrap()
-                                    .child(if is_playing_this { "Пауза" } else { "Слушать" }),
-                            ),
-                    );
+                                }))
+                                .child(icon(Icon::Wave, 11.5, accent))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(accent)
+                                        .whitespace_nowrap()
+                                        .child("Вместе (Jam)"),
+                                ),
+                        );
                 }
 
                 card_actions = card_actions
@@ -2655,7 +2848,40 @@ impl YmApp {
             .flex_col()
             .gap_3()
             .child(header)
+            .when_some(jam_banner, |d, b| d.child(b))
             .child(join_row)
             .child(rooms_body)
+    }
+
+    pub(super) fn submit_multivibe_or_jam_join(&mut self, cx: &mut Context<Self>) {
+        let raw = self.multivibe_join_input.trim().to_string();
+        if raw.is_empty() {
+            self.show_toast("Вставь ссылку music.yandex.ru/multivibe/… или код Jam NOCT-XXXX-XXXX");
+            cx.notify();
+            return;
+        }
+        self.multivibe_join_input.clear();
+        self.active_field = ActiveField::None;
+
+        let upper = raw.to_ascii_uppercase();
+        let is_jam_code = upper.starts_with("NOCT-")
+            || upper.starts_with("NOCT ")
+            || upper.starts_with("NOCTUNE://")
+            || upper.starts_with("WS://")
+            || upper.starts_with("WSS://");
+        if is_jam_code {
+            if !self.ui.settings.modules.jam_enabled {
+                self.ui.settings.modules.jam_enabled = true;
+                self.core.mutate_modules(|m| m.jam_enabled = true);
+            }
+            self.core.join_jam_room(raw);
+            cx.notify();
+            return;
+        }
+
+        let c = self.core.clone();
+        self.rt
+            .spawn(async move { c.enter_multivibe_room(raw).await });
+        cx.notify();
     }
 }

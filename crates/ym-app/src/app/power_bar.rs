@@ -370,7 +370,19 @@ impl YmApp {
                 });
                 cx.notify();
             }
-            PowerAction::StartJamHost => { self.core.start_jam_host(); cx.notify(); }
+            PowerAction::StartJamHost => {
+                if !self.ui.settings.modules.jam_enabled {
+                    self.ui.settings.modules.jam_enabled = true;
+                    self.core.mutate_modules(|m| m.jam_enabled = true);
+                }
+                if let Some(code) = self.core.start_jam_host() {
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(code.clone()));
+                    self.show_toast(format!(
+                        "Jam-комната {code} создана и скопирована (Nostr E2E + P2P)"
+                    ));
+                }
+                cx.notify();
+            }
             PowerAction::OpenSearch(query) => { self.search_query = query; self.submit_search(cx); }
         }
     }

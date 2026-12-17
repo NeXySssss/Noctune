@@ -1259,14 +1259,7 @@ impl YmApp {
                     }
                     ActiveField::ModalInput => self.submit_input_modal(cx),
                     ActiveField::MultivibeJoin => {
-                        let link = self.multivibe_join_input.trim().to_string();
-                        if !link.is_empty() {
-                            self.multivibe_join_input.clear();
-                            self.active_field = ActiveField::None;
-                            let c = self.core.clone();
-                            self.rt.spawn(async move { c.enter_multivibe_room(link).await });
-                            cx.notify();
-                        }
+                        self.submit_multivibe_or_jam_join(cx);
                     }
                     ActiveField::AiPlaylistPrompt => self.trigger_ai_playlist_generate(cx),
                     ActiveField::AiPlaylistGenreSearch => {

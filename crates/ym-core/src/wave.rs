@@ -337,6 +337,7 @@ impl PlayerCore {
                     let keep_len = (st.queue_index + 1).min(st.queue.len());
                     st.queue.truncate(keep_len);
                     st.queue.append(&mut next_tracks);
+                    st.queue_revision = st.queue_revision.wrapping_add(1);
                     st.wave_active = true;
                     st.wave_generative_active = false;
                     st.wave_title = wave_name.clone();
@@ -347,6 +348,7 @@ impl PlayerCore {
                     st.wave_ai_reduced = ai_red;
                 }
                 self.clear_preload_sync();
+                self.broadcast_jam_state_if_host();
                 self.maybe_preload_next().await;
                 self.rt_handle.spawn(async move {
                     let _ = cli
@@ -427,6 +429,7 @@ impl PlayerCore {
                     st.wave_ai_reduced = ai_red;
                 }
                 self.clear_preload_sync();
+                self.broadcast_jam_state_if_host();
                 self.maybe_preload_next().await;
                 self.emit(CoreNotification::Toast(format!(
                     "Разогретая сессия «{title}» клонирована — очередь обновлена!"
@@ -501,6 +504,7 @@ impl PlayerCore {
                         for item in resp.sequence {
                             st.queue.push(item.track);
                         }
+                        st.queue_revision = st.queue_revision.wrapping_add(1);
                     }
                     if let Some(ref mut r) = *me.rotor.write() {
                         if let Some(bid) = resp.batch_id {
@@ -508,6 +512,7 @@ impl PlayerCore {
                         }
                         r.refilling = false;
                     }
+                    me.broadcast_jam_state_if_host();
                 }
                 Err(e) => {
                     tracing::warn!("Rotor refill error: {e:#}");
