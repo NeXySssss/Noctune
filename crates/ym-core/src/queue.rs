@@ -81,7 +81,7 @@ impl PlayerCore {
         *self.preloaded_track_badges.write() = None;
         *self.next_track_req.write() = None;
         *self.neural_ready_pair.write() = None;
-        *self.neural_inflight.write() = None;
+        self.kill_neural_worker();
         self.audio.send(AudioCommand::ClearPreload);
     }
 

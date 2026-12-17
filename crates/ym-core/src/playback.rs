@@ -392,7 +392,7 @@ impl PlayerCore {
                 *self.active_track_req.write() = Some(req.clone());
                 *self.next_track_req.write() = None;
                 *self.neural_ready_pair.write() = None;
-                *self.neural_inflight.write() = None;
+                self.kill_neural_worker();
                 self.spawn_dj_analyze(&req);
                 self.audio.send(AudioCommand::LoadTrack(req));
                 self.save_session_now();
@@ -621,6 +621,7 @@ impl PlayerCore {
         self.audio.send(AudioCommand::SetPlaying(true));
         self.state.write().is_playing = true;
         self.broadcast_jam_state_if_host();
+        self.maybe_spawn_neural_dj_render(None);
     }
 
     pub fn pause(&self) {
@@ -640,6 +641,7 @@ impl PlayerCore {
     }
 
     pub fn stop(&self) {
+        self.kill_neural_worker();
         self.audio.send(AudioCommand::Stop);
         let mut st = self.state.write();
         st.is_playing = false;

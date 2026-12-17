@@ -101,6 +101,7 @@ fn main() -> anyhow::Result<()> {
     application().run(move |cx: &mut App| {
         let core_quit = core.clone();
         cx.on_action(move |_: &Quit, cx| {
+            core_quit.kill_neural_worker();
             core_quit.save_session_now();
             cx.quit();
         });
@@ -121,6 +122,7 @@ fn main() -> anyhow::Result<()> {
         cx.on_window_closed(move |cx, _window_id| {
             core_close.save_session_now();
             if cx.windows().is_empty() {
+                core_close.kill_neural_worker();
                 cx.quit();
             }
         })
@@ -164,6 +166,7 @@ fn main() -> anyhow::Result<()> {
         cx.activate(true);
     });
 
+    core_exit.kill_neural_worker();
     core_exit.save_session_now();
     Ok(())
 }

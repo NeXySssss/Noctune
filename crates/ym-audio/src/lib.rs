@@ -20,9 +20,10 @@ pub use engine::{
     MIN_PLAYBACK_SPEED,
 };
 pub use neural_dj::{
-    ensure_neural_model_ready, find_sample_accurate_splice_lag, is_neural_model_ready,
-    read_transition_file, render_neural_transition, run_neural_worker_cli, trim_process_heap,
-    write_transition_file, NeuralTransitionInput, NeuralWorkerJob,
+    ensure_neural_model_ready, find_sample_accurate_splice_lag, is_neural_dj_allowed_on_host,
+    is_neural_model_ready, read_transition_file, render_neural_transition, run_neural_worker_cli,
+    system_memory_mib, trim_process_heap, write_transition_file, NeuralTransitionInput,
+    NeuralWorkerJob,
 };
 pub use sink::{SpectrumAnalyzer, SPECTRUM_BANDS};
 pub use source::TrackMediaInput;

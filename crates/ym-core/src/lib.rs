@@ -23,7 +23,7 @@ pub use types::{CombineMode, CoreNotification, PlayerUiState};
 pub use wave::{mood_energy_grid_to_seeds, mood_energy_label, mood_energy_to_grid};
 
 use anyhow::Result;
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -51,6 +51,12 @@ struct RotorState {
 }
 
 type PreloadedBadges = (String, String, Option<String>);
+
+pub(crate) struct ActiveNeuralWorker {
+    pub(crate) generation: u64,
+    pub(crate) stdin: Option<std::process::ChildStdin>,
+    pub(crate) child: Arc<Mutex<Option<std::process::Child>>>,
+}
 
 pub struct PlayerCore {
     pub state: Arc<RwLock<PlayerUiState>>,
@@ -80,6 +86,8 @@ pub struct PlayerCore {
     next_track_req: Arc<RwLock<Option<PlayTrackRequest>>>,
     neural_inflight: Arc<RwLock<Option<(String, String)>>>,
     neural_ready_pair: Arc<RwLock<Option<(String, String)>>>,
+    neural_worker: Arc<Mutex<Option<ActiveNeuralWorker>>>,
+    neural_worker_gen: Arc<std::sync::atomic::AtomicU64>,
     last_saved_session_pos: Arc<RwLock<(Option<String>, f64)>>,
     http: reqwest::Client,
     jam: Arc<jam::JamController>,
@@ -253,6 +261,8 @@ impl PlayerCore {
             next_track_req: Arc::new(RwLock::new(None)),
             neural_inflight: Arc::new(RwLock::new(None)),
             neural_ready_pair: Arc::new(RwLock::new(None)),
+            neural_worker: Arc::new(Mutex::new(None)),
+            neural_worker_gen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             last_saved_session_pos: Arc::new(RwLock::new((None, -100.0))),
             http,
             jam: Arc::new(jam::JamController::new()),
@@ -402,5 +412,10 @@ impl PlayerCore {
     pub fn emit(&self, n: CoreNotification) {
         let _ = self.notify_tx.send(n);
     }
+}
 
+impl Drop for PlayerCore {
+    fn drop(&mut self) {
+        self.kill_neural_worker();
+    }
 }

@@ -285,7 +285,7 @@ impl PlayerCore {
                 *self.active_track_req.write() = promoted;
             }
             *self.neural_ready_pair.write() = None;
-            *self.neural_inflight.write() = None;
+            self.kill_neural_worker();
             *self.preloaded_track_id.write() = None;
             *self.preloaded_track_meta.write() = None;
             self.state.write().dj_neural_status.clear();

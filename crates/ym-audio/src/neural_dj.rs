@@ -22,7 +22,136 @@ const DEMUCS_T: usize = 343_980; // ~7.80s at 44,100 Hz
 #[cfg(not(any(target_os = "android", target_os = "ios", all(target_os = "macos", target_arch = "x86_64"))))]
 const DEMUCS_OVERLAP: usize = 66_150; // 1.50s smooth Hann overlap-add
 
+/// Minimum total physical RAM required to run HTDemucs neural stem separation safely in the
+/// background. 8 GB Macs/PCs (<= 8192 MiB) stay on the zero-overhead real-time DSP Club AI DJ
+/// engine instead of thrashing swap, unless `NOCTUNE_FORCE_NEURAL_DJ=1` is set.
+pub const MIN_NEURAL_DJ_RAM_MIB: u64 = 10 * 1024;
+
 static MODEL_READY: Mutex<bool> = Mutex::new(false);
+
+/// Query total physical host RAM in MiB without external crate dependencies.
+pub fn system_memory_mib() -> Option<u64> {
+    #[cfg(target_os = "macos")]
+    {
+        unsafe extern "C" {
+            fn sysctlbyname(
+                name: *const std::ffi::c_char,
+                oldp: *mut std::ffi::c_void,
+                oldlenp: *mut usize,
+                newp: *const std::ffi::c_void,
+                newlen: usize,
+            ) -> std::ffi::c_int;
+        }
+        let mut memsize: u64 = 0;
+        let mut len = std::mem::size_of::<u64>();
+        let ret = unsafe {
+            sysctlbyname(
+                c"hw.memsize".as_ptr(),
+                (&raw mut memsize).cast::<std::ffi::c_void>(),
+                &raw mut len,
+                std::ptr::null(),
+                0,
+            )
+        };
+        if ret == 0 && memsize > 0 {
+            return Some(memsize / (1024 * 1024));
+        }
+        None
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let content = std::fs::read_to_string("/proc/meminfo").ok()?;
+        for line in content.lines() {
+            if let Some(rest) = line.strip_prefix("MemTotal:") {
+                let kib = rest.split_whitespace().next()?.parse::<u64>().ok()?;
+                if kib > 0 {
+                    return Some(kib / 1024);
+                }
+            }
+        }
+        None
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        #[repr(C)]
+        struct MemoryStatusEx {
+            _dw_length: u32,
+            _dw_memory_load: u32,
+            ull_total_phys: u64,
+            _rest: [u64; 6],
+        }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GlobalMemoryStatusEx(lp_buffer: *mut MemoryStatusEx) -> i32;
+        }
+        let mut status = MemoryStatusEx {
+            _dw_length: std::mem::size_of::<MemoryStatusEx>() as u32,
+            _dw_memory_load: 0,
+            ull_total_phys: 0,
+            _rest: [0; 6],
+        };
+        let ok = unsafe { GlobalMemoryStatusEx(&raw mut status) };
+        if ok != 0 && status.ull_total_phys > 0 {
+            return Some(status.ull_total_phys / (1024 * 1024));
+        }
+        None
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        None
+    }
+}
+
+#[cfg(any(
+    test,
+    not(any(
+        target_os = "android",
+        target_os = "ios",
+        all(target_os = "macos", target_arch = "x86_64")
+    ))
+))]
+fn neural_dj_ram_sufficient(mem_mib: Option<u64>, force_override: bool) -> bool {
+    if force_override {
+        return true;
+    }
+    mem_mib.is_none_or(|mib| mib >= MIN_NEURAL_DJ_RAM_MIB)
+}
+
+#[cfg(not(any(
+    target_os = "android",
+    target_os = "ios",
+    all(target_os = "macos", target_arch = "x86_64")
+)))]
+fn neural_dj_force_override_enabled() -> bool {
+    std::env::var("NOCTUNE_FORCE_NEURAL_DJ")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+}
+
+/// Returns `true` when this host platform & physical RAM budget can safely run HTDemucs v4
+/// neural stem separation without starving the OS (automatically disabled on <=8 GB machines
+/// in favor of the lightweight real-time DSP Club AI DJ engine).
+pub fn is_neural_dj_allowed_on_host() -> bool {
+    #[cfg(any(
+        target_os = "android",
+        target_os = "ios",
+        all(target_os = "macos", target_arch = "x86_64")
+    ))]
+    {
+        false
+    }
+    #[cfg(not(any(
+        target_os = "android",
+        target_os = "ios",
+        all(target_os = "macos", target_arch = "x86_64")
+    )))]
+    {
+        neural_dj_ram_sufficient(system_memory_mib(), neural_dj_force_override_enabled())
+    }
+}
 
 /// Ask glibc on Linux to return freed heap arenas/pages to the OS immediately after heavy AI work.
 pub fn trim_process_heap() {
@@ -77,23 +206,39 @@ pub fn ensure_neural_model_ready(
         return Ok(());
     }
 
-    // Force standard CPU EP on Linux/Windows: 2.6x FASTER than XnnpackExecutionProvider (1.7s vs 4.5s)
-    // and avoids XNNPACK's catastrophic 8.5 GB BFCArena expansion! (macOS Apple Silicon keeps CoreML.)
-    #[cfg(not(target_os = "macos"))]
+    // Force standard CPU EP on ALL platforms (including macOS Apple Silicon):
+    // - Avoids CoreML MLProgram GPU/Metal unified-memory bloat (up to 10+ GB on 8 GB Macs!)
+    // - Avoids XNNPACK's catastrophic 8.5 GB BFCArena expansion (and CPU EP is 2.6x faster!)
+    if std::env::var_os("STEMMER_FORCE_CPU").is_none() {
+        unsafe {
+            std::env::set_var("STEMMER_FORCE_CPU", "1");
+        }
+    }
     if std::env::var_os("STEMMER_EP_FORCE").is_none() {
         unsafe {
             std::env::set_var("STEMMER_EP_FORCE", "cpu");
         }
     }
 
-    // Keep ONNX Runtime thread count polite so background inference NEVER stutters audio or games.
+    // Keep ONNX Runtime thread count polite so background inference stays lean in RAM and
+    // never stutters audio playback, games, or desktop UI.
     if std::env::var_os("STEMMER_ORT_INTRA_THREADS").is_none() {
         let cpus = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4);
-        let polite_threads = (cpus / 2).clamp(2, 8);
+        let polite_threads = (cpus / 2).clamp(2, 4);
         unsafe {
             std::env::set_var("STEMMER_ORT_INTRA_THREADS", polite_threads.to_string());
+        }
+    }
+    if std::env::var_os("STEMMER_ORT_INTER_THREADS").is_none() {
+        unsafe {
+            std::env::set_var("STEMMER_ORT_INTER_THREADS", "1");
+        }
+    }
+    if std::env::var_os("STEMMER_ORT_PARALLEL").is_none() {
+        unsafe {
+            std::env::set_var("STEMMER_ORT_PARALLEL", "0");
         }
     }
 
@@ -1377,10 +1522,63 @@ pub fn read_transition_file(path: &std::path::Path) -> Result<PreRenderedTransit
 /// writes the rendered 48 kHz PCM transition to `<out.bin>`, and exits immediately so the OS
 /// reclaims 100% of ONNX Runtime's RAM!
 pub fn run_neural_worker_cli(job_path: &str, out_path: &str) -> Result<()> {
+    if !is_neural_dj_allowed_on_host() {
+        bail!("HTDemucs отключён на системах с <10 ГБ ОЗУ для экономии памяти");
+    }
+
+    // 1. Parent-death watchdog: when Noctune spawns us with a piped stdin and
+    //    `NOCTUNE_WATCH_PARENT_STDIN=1`, closing that pipe (on track skip, DJ off, app quit,
+    //    or even a sudden parent crash/SIGKILL) triggers immediate self-termination so orphaned
+    //    workers can NEVER linger in the background.
+    if std::env::var_os("NOCTUNE_WATCH_PARENT_STDIN").is_some() {
+        let _ = std::thread::Builder::new()
+            .name("dj-parent-watchdog".into())
+            .spawn(|| {
+                use std::io::Read;
+                let mut stdin = std::io::stdin().lock();
+                let mut buf = [0u8; 64];
+                loop {
+                    match stdin.read(&mut buf) {
+                        Ok(0) | Err(_) => std::process::exit(130),
+                        Ok(_) => {}
+                    }
+                }
+            });
+    }
+
+    // 2. Stall + hard wall-clock watchdog: guarantees a wedged inference or stalled model
+    //    download can never keep a heavy worker alive indefinitely.
+    let started_at = std::time::Instant::now();
+    let last_activity_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let watchdog_activity = Arc::clone(&last_activity_ms);
+    let _ = std::thread::Builder::new()
+        .name("dj-timeout-watchdog".into())
+        .spawn(move || {
+            const MAX_IDLE_SECS: u64 = 120;
+            const MAX_TOTAL_SECS: u64 = 300;
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+                let total_secs = started_at.elapsed().as_secs();
+                let last_secs =
+                    watchdog_activity.load(std::sync::atomic::Ordering::Relaxed) / 1000;
+                if total_secs.saturating_sub(last_secs) >= MAX_IDLE_SECS
+                    || total_secs >= MAX_TOTAL_SECS
+                {
+                    eprintln!("STATUS:DSP-резерв (таймаут AI-воркера)");
+                    std::process::exit(124);
+                }
+            }
+        });
+
     let raw = std::fs::read_to_string(job_path).context("Failed reading neural worker job")?;
     let job: NeuralWorkerJob = serde_json::from_str(&raw).context("Invalid neural worker job")?;
 
-    let status_cb: Arc<dyn Fn(String) + Send + Sync> = Arc::new(|msg: String| {
+    let cb_activity = Arc::clone(&last_activity_ms);
+    let status_cb: Arc<dyn Fn(String) + Send + Sync> = Arc::new(move |msg: String| {
+        cb_activity.store(
+            started_at.elapsed().as_millis() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
         eprintln!("STATUS:{msg}");
     });
 
@@ -1497,6 +1695,22 @@ mod tests {
             find_sample_accurate_splice_lag(needle, &hay).expect("should find exact lag");
         assert_eq!(found_lag, true_lag);
         assert!(corr > 0.99, "expected corr > 0.99, got {corr}");
+    }
+
+    #[test]
+    fn neural_dj_ram_guard_blocks_8gb_and_allows_12gb_plus() {
+        assert!(!neural_dj_ram_sufficient(Some(8 * 1024), false));
+        assert!(!neural_dj_ram_sufficient(Some(8_000), false));
+        assert!(neural_dj_ram_sufficient(Some(8 * 1024), true));
+        assert!(neural_dj_ram_sufficient(Some(10 * 1024), false));
+        assert!(neural_dj_ram_sufficient(Some(16 * 1024), false));
+        assert!(neural_dj_ram_sufficient(None, false));
+
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+        {
+            let mib = system_memory_mib().expect("should detect physical host RAM");
+            assert!(mib >= 512, "unexpectedly tiny detected RAM: {mib} MiB");
+        }
     }
 
     #[test]
