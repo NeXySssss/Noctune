@@ -5,7 +5,7 @@ use crate::theme::{self};
 use crate::widgets::compact_toggle;
 use gpui::{
     canvas, div, fill, linear_color_stop, linear_gradient, point, prelude::*, px, rgba, size,
-    Bounds, Context, FontWeight, SharedString,
+    Bounds, Context, FontWeight, MouseButton, SharedString,
 };
 use ym_api::Track;
 use ym_core::{AiPlaylistRequest, BpmBand, EnergyArc};
@@ -1050,6 +1050,20 @@ impl YmApp {
                         .flex()
                         .items_center()
                         .gap_3()
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                                cx.stop_propagation();
+                                if let Some(track) = this
+                                    .ai_pl_result
+                                    .as_ref()
+                                    .and_then(|res| res.tracks.get(idx))
+                                    .map(|item| item.track.clone())
+                                {
+                                    this.open_track_context_menu(track, idx, None, ev.position, cx);
+                                }
+                            }),
+                        )
                         .on_click(cx.listener(move |this, _, _, cx| {
                             let Some(ref res) = this.ai_pl_result else {
                                 return;

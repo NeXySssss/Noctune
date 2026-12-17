@@ -892,6 +892,9 @@ impl YmApp {
             SidebarFilter::Artists => {
                 for (i, a) in self.ui.liked_artists.iter().enumerate() {
                     let aid = a.id.clone();
+                    let rmb_id = a.id.clone();
+                    let rmb_name = a.name.clone();
+                    let rmb_cov = a.cover_url(300);
                     lib_list = lib_list.child(
                         div()
                             .id(SharedString::from(format!("sb_art_{i}")))
@@ -902,6 +905,19 @@ impl YmApp {
                             .rounded(px(8.))
                             .cursor_pointer()
                             .hover(|s| s.bg(theme::bg_row_hover()))
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    this.open_artist_context_menu(
+                                        rmb_id.clone(),
+                                        rmb_name.clone(),
+                                        rmb_cov.clone(),
+                                        ev.position,
+                                        cx,
+                                    );
+                                }),
+                            )
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.navigate(Page::Artist(aid.clone()), cx);
                             }))

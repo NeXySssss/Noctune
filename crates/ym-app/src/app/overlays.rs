@@ -60,6 +60,10 @@ impl YmApp {
         if mods.trashbin {
             base_h += 32.0;
         }
+        if self.ui.jam.role == ym_core::JamRole::Guest {
+            base_h += 32.0;
+        }
+        let min_top = self.top_inset() + 8.0;
         let est_h = self.s(base_h);
         let left_x = menu
             .x
@@ -67,8 +71,8 @@ impl YmApp {
             .max(8.0);
         let top_y = menu
             .y
-            .min((self.viewport_h - est_h - 12.0).max(8.0))
-            .max(8.0);
+            .min((self.viewport_h - est_h - 12.0).max(min_top))
+            .max(min_top);
 
         type MenuClick = Box<dyn Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static>;
         let item_row = |id: &'static str,
@@ -120,7 +124,7 @@ impl YmApp {
         let tr4 = track.clone();
         let tr5 = track.clone();
         let tr6 = track.clone();
-        let menu_max_h = (self.viewport_h - 16.0).max(180.0);
+        let menu_max_h = (self.viewport_h - min_top - 12.0).max(180.0);
 
         let mut card = div()
             .id("ctx_menu_card")
@@ -553,16 +557,25 @@ impl YmApp {
         let cur_folder_id = self.ui.settings.item_folder_id(&menu.key).map(|s| s.to_string());
         let display_name = self.item_display_name(&menu.key, &menu.original_title);
 
+        let min_top = self.top_inset() + 8.0;
         let menu_w = self.s(252.0);
-        let est_h = self.s(260.0 + (self.ui.settings.folders.len() as f32) * 34.0);
+        let item_url = if let Some(alb_id) = menu.key.strip_prefix("alb:") {
+            Some(format!("https://music.yandex.ru/album/{alb_id}"))
+        } else if let Some(rest) = menu.key.strip_prefix("pl:") {
+            rest.split_once(':')
+                .map(|(owner, kind)| format!("https://music.yandex.ru/users/{owner}/playlists/{kind}"))
+        } else {
+            None
+        };
+        let est_h = self.s(296.0 + (self.ui.settings.folders.len() as f32) * 34.0);
         let left_x = menu
             .x
             .min((self.viewport_w - menu_w - 12.0).max(8.0))
             .max(8.0);
         let top_y = menu
             .y
-            .min((self.viewport_h - est_h - 12.0).max(8.0))
-            .max(8.0);
+            .min((self.viewport_h - est_h - 12.0).max(min_top))
+            .max(min_top);
 
         let key_pin = menu.key.clone();
         let key_ren = menu.key.clone();
@@ -580,7 +593,7 @@ impl YmApp {
         );
         let wave_cover = menu.cover_url.clone();
 
-        let lib_max_h = (self.viewport_h - 16.0).max(180.0);
+        let lib_max_h = (self.viewport_h - min_top - 12.0).max(180.0);
         let mut card = div()
             .id("lib_ctx_card")
             .absolute()
@@ -728,6 +741,34 @@ impl YmApp {
                             }),
                     ),
             )
+            .when_some(item_url, |d, url| {
+                d.child(
+                    div()
+                        .id("lctx_copy_link")
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .px_3()
+                        .py_2()
+                        .rounded(px(6.))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgba(0xffffff16)))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.lib_context_menu = None;
+                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(url.clone()));
+                            this.show_toast("Ссылка скопирована");
+                            cx.notify();
+                        }))
+                        .child(icon(Icon::Link, self.s(15.0), theme::text_secondary()))
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme::white())
+                                .child("Скопировать ссылку"),
+                        ),
+                )
+            })
             .child(div().h(px(1.)).my_1().bg(rgba(0xffffff14)))
             .child(
                 div()
@@ -904,6 +945,7 @@ impl YmApp {
         let fid_drop = folder.id.clone();
         let fname_drop = folder.name.clone();
 
+        let min_top = self.top_inset() + 8.0;
         let pop_w = self.s(300.0);
         let max_h = self.s(420.0);
         let left_x = pop
@@ -912,8 +954,8 @@ impl YmApp {
             .max(10.0);
         let top_y = pop
             .y
-            .min((self.viewport_h - max_h - 90.0).max(12.0))
-            .max(12.0);
+            .min((self.viewport_h - max_h - 90.0).max(min_top))
+            .max(min_top);
 
         let mut rows = div()
             .id("fld_pop_scroll")
@@ -1253,6 +1295,210 @@ impl YmApp {
             .child(card)
     }
 
+    pub(super) fn render_artist_context_menu(
+        &self,
+        menu: &ArtistContextMenu,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let min_top = self.top_inset() + 8.0;
+        let menu_w = self.s(236.0);
+        let trashbin_on = self.ui.settings.modules.trashbin;
+        let est_h = self.s(if trashbin_on { 216.0 } else { 176.0 });
+        let left_x = menu
+            .x
+            .min((self.viewport_w - menu_w - 12.0).max(8.0))
+            .max(8.0);
+        let top_y = menu
+            .y
+            .min((self.viewport_h - est_h - 12.0).max(min_top))
+            .max(min_top);
+
+        let aid_open = menu.artist_id.clone();
+        let aid_wave = menu.artist_id.clone();
+        let name_wave = menu.artist_name.clone();
+        let cov_wave = menu.cover_url.clone();
+        let aid_mix = menu.artist_id.clone();
+        let name_mix = menu.artist_name.clone();
+        let artist_url = format!("https://music.yandex.ru/artist/{}", menu.artist_id);
+        let name_block = menu.artist_name.clone();
+
+        let card = div()
+            .id("actx_card")
+            .absolute()
+            .left(px(left_x))
+            .top(px(top_y))
+            .w(px(menu_w))
+            .p_1p5()
+            .rounded(px(10.))
+            .bg(theme::bg_popover())
+            .border_1()
+            .border_color(rgba(0xffffff1c))
+            .shadow(soft_card_shadow())
+            .flex()
+            .flex_col()
+            .gap_0p5()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .id("actx_open")
+                    .flex()
+                    .items_center()
+                    .gap_2p5()
+                    .px_3()
+                    .py_2()
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgba(0xffffff16)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.artist_context_menu = None;
+                        this.navigate(Page::Artist(aid_open.clone()), cx);
+                    }))
+                    .child(icon(Icon::Artist, self.s(15.0), theme::text_secondary()))
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme::white())
+                            .child("Открыть артиста"),
+                    ),
+            )
+            .child(
+                div()
+                    .id("actx_wave")
+                    .flex()
+                    .items_center()
+                    .gap_2p5()
+                    .px_3()
+                    .py_2()
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgba(0xffffff16)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.start_wave_full(
+                            vec![format!("artist:{aid_wave}")],
+                            format!("Похоже на {name_wave}"),
+                            Some(format!("По артисту • {name_wave}")),
+                            cov_wave.clone(),
+                            cx,
+                        );
+                    }))
+                    .child(icon(Icon::Wave, self.s(15.0), theme::accent_gold()))
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme::white())
+                            .child("Волна по артисту"),
+                    ),
+            )
+            .child(
+                div()
+                    .id("actx_wave_mix")
+                    .flex()
+                    .items_center()
+                    .gap_2p5()
+                    .px_3()
+                    .py_2()
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgba(0xffffff16)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.artist_context_menu = None;
+                        this.wave_base_seed = Some((
+                            format!("artist:{aid_mix}"),
+                            format!("Артист: {name_mix}"),
+                        ));
+                        this.navigate(Page::Wave, cx);
+                        this.show_toast(format!("«{name_mix}» добавлен базой в конструктор Волны"));
+                    }))
+                    .child(icon(Icon::Plus, self.s(15.0), theme::text_secondary()))
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme::white())
+                            .child("В конструктор волны"),
+                    ),
+            )
+            .child(
+                div()
+                    .id("actx_link")
+                    .flex()
+                    .items_center()
+                    .gap_2p5()
+                    .px_3()
+                    .py_2()
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgba(0xffffff16)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.artist_context_menu = None;
+                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(artist_url.clone()));
+                        this.show_toast("Ссылка скопирована");
+                        cx.notify();
+                    }))
+                    .child(icon(Icon::Link, self.s(15.0), theme::text_secondary()))
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme::white())
+                            .child("Скопировать ссылку"),
+                    ),
+            )
+            .when(trashbin_on, |d| {
+                d.child(div().h(px(1.)).my_1().bg(rgba(0xffffff14)))
+                    .child(
+                        div()
+                            .id("actx_block")
+                            .flex()
+                            .items_center()
+                            .gap_2p5()
+                            .px_3()
+                            .py_2()
+                            .rounded(px(6.))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgba(0xff4d4f18)))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.artist_context_menu = None;
+                                this.core.block_artist(name_block.clone());
+                                cx.notify();
+                            }))
+                            .child(icon(Icon::Trash, self.s(14.0), theme::danger_red()))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme::danger_red())
+                                    .child("Скрыть артиста"),
+                            ),
+                    )
+            });
+
+        div()
+            .id("actx_backdrop")
+            .absolute()
+            .inset_0()
+            .occlude()
+            .on_scroll(|_, _, cx| cx.stop_propagation())
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.artist_context_menu = None;
+                    cx.notify();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, _, _, cx| {
+                    this.artist_context_menu = None;
+                    cx.notify();
+                }),
+            )
+            .child(card)
+    }
+
     pub(super) fn render_folder_context_menu(
         &self,
         menu: &FolderContextMenu,
@@ -1272,6 +1518,7 @@ impl YmApp {
         let fid_del = folder.id.clone();
         let fname_del = folder.name.clone();
 
+        let min_top = self.top_inset() + 8.0;
         let menu_w = self.s(210.0);
         let left_x = menu
             .x
@@ -1279,8 +1526,8 @@ impl YmApp {
             .max(8.0);
         let top_y = menu
             .y
-            .min((self.viewport_h - self.s(110.0) - 12.0).max(8.0))
-            .max(8.0);
+            .min((self.viewport_h - self.s(110.0) - 12.0).max(min_top))
+            .max(min_top);
 
         let card = div()
             .id("fctx_card")

@@ -231,6 +231,15 @@ pub(super) struct FolderContextMenu {
 }
 
 #[derive(Debug, Clone)]
+pub(super) struct ArtistContextMenu {
+    pub(super) artist_id: String,
+    pub(super) artist_name: String,
+    pub(super) cover_url: Option<String>,
+    pub(super) x: f32,
+    pub(super) y: f32,
+}
+
+#[derive(Debug, Clone)]
 pub(super) enum InputModal {
     RenameLibraryItem {
         key: String,

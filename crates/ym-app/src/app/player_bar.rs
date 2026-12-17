@@ -350,6 +350,13 @@ impl YmApp {
                 .flex()
                 .items_center()
                 .gap_2p5()
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|this, ev: &gpui::MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        this.open_current_track_menu(ev.position, cx);
+                    }),
+                )
                 .child(
                     div()
                         .id(eid("pb_cover_fs"))

@@ -2,7 +2,9 @@ use super::types::{Page, SearchTab};
 use super::YmApp;
 use crate::icons::{Icon, icon};
 use crate::theme;
-use gpui::{Context, FontWeight, Hsla, SharedString, div, prelude::*, px, relative, rgba};
+use gpui::{
+    Context, FontWeight, Hsla, MouseButton, SharedString, div, prelude::*, px, relative, rgba,
+};
 use ym_core::{ListeningStatsReport, TopArtistStat, TopTrackStat};
 
 fn format_listening_duration(hours: f64) -> String {
@@ -306,7 +308,12 @@ impl YmApp {
         } else {
             for (i, t) in tracks.iter().take(10).enumerate() {
                 let share = (t.plays as f32 / max_plays).clamp(0.06, 1.0);
-                let (tid, title_q, artist_q) = (t.track_id.clone(), t.title.clone(), t.artist.clone());
+                let (tid, tid_rmb, title_q, artist_q) = (
+                    t.track_id.clone(),
+                    t.track_id.clone(),
+                    t.title.clone(),
+                    t.artist.clone(),
+                );
                 list = list.child(
                     self.render_ranked_row(RankedRowArgs {
                         id: format!("stats_top_track_{i}"),
@@ -317,6 +324,15 @@ impl YmApp {
                         plays: t.plays,
                         share,
                     })
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                            if let Some(track) = this.find_local_track(&tid_rmb) {
+                                cx.stop_propagation();
+                                this.open_track_context_menu(track, i, None, ev.position, cx);
+                            }
+                        }),
+                    )
                     .on_click(cx.listener(move |this, _, _, cx| this.play_or_search_stat_track(&tid, &title_q, &artist_q, cx))),
                 );
             }
@@ -369,7 +385,13 @@ impl YmApp {
         let mut list = div().w_full().min_w_0().flex().flex_col().gap_1();
 
         for (i, t) in skipped.iter().enumerate() {
-            let (tid_row, title_q, artist_q, tid_block) = (t.track_id.clone(), t.title.clone(), t.artist.clone(), t.track_id.clone());
+            let (tid_row, tid_rmb, title_q, artist_q, tid_block) = (
+                t.track_id.clone(),
+                t.track_id.clone(),
+                t.title.clone(),
+                t.artist.clone(),
+                t.track_id.clone(),
+            );
             let can_block = trashbin_enabled && !t.track_id.is_empty();
             let already_blocked = blocked.iter().any(|id| id == &t.track_id);
 
@@ -377,6 +399,15 @@ impl YmApp {
                 div().id(SharedString::from(format!("stats_skipped_{i}")))
                     .w_full().min_w_0().px_3().py_2().rounded(px(8.))
                     .hover(|s| s.bg(theme::bg_row_hover())).cursor_pointer().flex().items_center().gap_3()
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                            if let Some(track) = this.find_local_track(&tid_rmb) {
+                                cx.stop_propagation();
+                                this.open_track_context_menu(track, i, None, ev.position, cx);
+                            }
+                        }),
+                    )
                     .on_click(cx.listener(move |this, _, _, cx| this.play_or_search_stat_track(&tid_row, &title_q, &artist_q, cx)))
                     .child(div().w(self.spx(24.)).flex_shrink_0().text_xs().font_weight(FontWeight::BOLD).text_color(theme::text_muted()).whitespace_nowrap().child(format!("#{}", i + 1)))
                     .child(
@@ -419,17 +450,22 @@ impl YmApp {
         stats_section_card(Icon::Next, theme::danger_red(), "Чаще всего пропускаемые", Some(format!("{} треков", skipped.len())), list)
     }
 
-    fn play_or_search_stat_track(&mut self, track_id: &str, title: &str, artist: &str, cx: &mut Context<Self>) {
-        let found = (!track_id.is_empty()).then(|| {
-            self.ui.liked_tracks.iter()
-                .chain(self.ui.history_tracks.iter())
-                .chain(self.ui.queue.iter())
-                .chain(self.ui.offline_tracks.iter().map(|(tr, _)| tr))
-                .find(|tr| tr.id == track_id)
-                .cloned()
-        });
+    fn find_local_track(&self, track_id: &str) -> Option<ym_api::Track> {
+        if track_id.is_empty() {
+            return None;
+        }
+        self.ui
+            .liked_tracks
+            .iter()
+            .chain(self.ui.history_tracks.iter())
+            .chain(self.ui.queue.iter())
+            .chain(self.ui.offline_tracks.iter().map(|(tr, _)| tr))
+            .find(|tr| tr.id == track_id)
+            .cloned()
+    }
 
-        if let Some(track) = found.flatten() {
+    fn play_or_search_stat_track(&mut self, track_id: &str, title: &str, artist: &str, cx: &mut Context<Self>) {
+        if let Some(track) = self.find_local_track(track_id) {
             self.play_list(vec![track], 0, cx);
         } else {
             let query = format!("{} {}", title.trim(), artist.trim()).trim().to_string();

@@ -117,6 +117,7 @@ pub struct YmApp {
     sidebar_filter: SidebarFilter,
     context_menu: Option<TrackContextMenu>,
     lib_context_menu: Option<LibraryContextMenu>,
+    artist_context_menu: Option<ArtistContextMenu>,
     folder_popover: Option<FolderPopover>,
     folder_context_menu: Option<FolderContextMenu>,
     input_modal: Option<InputModal>,
@@ -350,6 +351,7 @@ impl YmApp {
             sidebar_filter: SidebarFilter::Playlists,
             context_menu: None,
             lib_context_menu: None,
+            artist_context_menu: None,
             folder_popover: None,
             folder_context_menu: None,
             input_modal: None,
@@ -1322,6 +1324,7 @@ impl YmApp {
         // 4. Overlay / popover / context menu / modal fade-in
         let has_overlay = self.context_menu.is_some()
             || self.lib_context_menu.is_some()
+            || self.artist_context_menu.is_some()
             || self.folder_context_menu.is_some()
             || self.folder_popover.is_some()
             || self.playlist_picker_track.is_some()
@@ -1833,11 +1836,15 @@ impl Render for YmApp {
         }
 
         let overlay_fade = 0.20 + 0.80 * theme::smoothstep(self.overlay_anim);
-        let elem = out
-            .when(self.fullscreen || self.fs_anim > 0.01, |d| {
+        let elem = self.with_garland(
+            out.when(self.fullscreen || self.fs_anim > 0.01, |d| {
                 d.child(self.render_fullscreen(cx))
             })
-            .when_some(self.fireworks.elapsed(), |d, t| d.child(crate::fireworks::render(t)))
+            .when_some(self.fireworks.elapsed(), |d, t| {
+                d.child(crate::fireworks::render(t))
+            }),
+            cx,
+        )
             .when_some(self.toast_text.clone(), |d, msg| {
                 d.child(
                     div()
@@ -1901,6 +1908,15 @@ impl Render for YmApp {
                         .child(self.render_lib_context_menu(&menu, cx)),
                 )
             })
+            .when_some(self.artist_context_menu.clone(), |d, menu| {
+                d.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .opacity(overlay_fade)
+                        .child(self.render_artist_context_menu(&menu, cx)),
+                )
+            })
             .when_some(self.context_menu.clone(), |d, menu| {
                 d.child(
                     div()
@@ -1934,7 +1950,7 @@ impl Render for YmApp {
 
         // Kick off fetching for any newly rendered uncached covers immediately!
         self.flush_pending_covers();
-        self.with_garland(elem, cx)
+        elem
     }
 }
 

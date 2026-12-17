@@ -171,6 +171,9 @@ impl YmApp {
                     let mut grid = div().flex().flex_wrap().gap_4();
                     for (i, a) in ab.results.iter().take(6).enumerate() {
                         let aid = a.id.clone();
+                        let rmb_id = a.id.clone();
+                        let rmb_name = a.name.clone();
+                        let rmb_cov = a.cover_url(300);
                         grid = grid.child(
                             div()
                                 .id(SharedString::from(format!("sart_{i}")))
@@ -186,6 +189,19 @@ impl YmApp {
                                 .flex_col()
                                 .items_center()
                                 .gap_2()
+                                .on_mouse_down(
+                                    MouseButton::Right,
+                                    cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                                        cx.stop_propagation();
+                                        this.open_artist_context_menu(
+                                            rmb_id.clone(),
+                                            rmb_name.clone(),
+                                            rmb_cov.clone(),
+                                            ev.position,
+                                            cx,
+                                        );
+                                    }),
+                                )
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.navigate(Page::Artist(aid.clone()), cx);
                                 }))
@@ -231,6 +247,10 @@ impl YmApp {
                     let mut grid = div().flex().flex_wrap().gap_4();
                     for (i, alb) in albs.results.iter().take(8).enumerate() {
                         let aid = alb.id.clone();
+                        let rmb_key = album_key(&alb.id);
+                        let rmb_orig = alb.title.clone();
+                        let rmb_cov = alb.cover_url(300);
+                        let wave_seed = format!("album:{}", alb.id);
                         grid = grid.child(
                             div()
                                 .id(SharedString::from(format!("salb_{i}")))
@@ -245,6 +265,24 @@ impl YmApp {
                                 .flex()
                                 .flex_col()
                                 .gap_2()
+                                .on_mouse_down(
+                                    MouseButton::Right,
+                                    cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                                        cx.stop_propagation();
+                                        this.open_lib_context_menu(
+                                            LibraryContextMenu {
+                                                key: rmb_key.clone(),
+                                                original_title: rmb_orig.clone(),
+                                                cover_url: rmb_cov.clone(),
+                                                is_album: true,
+                                                wave_seed: wave_seed.clone(),
+                                                x: f32::from(ev.position.x),
+                                                y: f32::from(ev.position.y),
+                                            },
+                                            cx,
+                                        );
+                                    }),
+                                )
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.navigate(Page::Album(aid.clone()), cx);
                                 }))
@@ -282,6 +320,10 @@ impl YmApp {
                     for (i, pl) in pls.results.iter().take(8).enumerate() {
                         let owner = pl.owner_uid();
                         let kind = pl.kind;
+                        let rmb_key = playlist_key(owner, kind);
+                        let rmb_orig = pl.title.clone();
+                        let rmb_cov = pl.cover_url(300);
+                        let wave_seed = format!("playlist:{owner}_{kind}");
                         grid = grid.child(
                             div()
                                 .id(SharedString::from(format!("spl_{i}")))
@@ -296,6 +338,24 @@ impl YmApp {
                                 .flex()
                                 .flex_col()
                                 .gap_2()
+                                .on_mouse_down(
+                                    MouseButton::Right,
+                                    cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                                        cx.stop_propagation();
+                                        this.open_lib_context_menu(
+                                            LibraryContextMenu {
+                                                key: rmb_key.clone(),
+                                                original_title: rmb_orig.clone(),
+                                                cover_url: rmb_cov.clone(),
+                                                is_album: false,
+                                                wave_seed: wave_seed.clone(),
+                                                x: f32::from(ev.position.x),
+                                                y: f32::from(ev.position.y),
+                                            },
+                                            cx,
+                                        );
+                                    }),
+                                )
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.navigate(
                                         Page::Playlist {
@@ -546,6 +606,9 @@ impl YmApp {
                 let mut grid = div().flex().flex_wrap().gap_5();
                 for (i, a) in self.ui.liked_artists.iter().enumerate() {
                     let aid = a.id.clone();
+                    let rmb_id = a.id.clone();
+                    let rmb_name = a.name.clone();
+                    let rmb_cov = a.cover_url(300);
                     grid = grid.child(
                         div()
                             .id(SharedString::from(format!("coll_art_{i}")))
@@ -560,6 +623,19 @@ impl YmApp {
                             .flex_col()
                             .items_center()
                             .gap_2p5()
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    this.open_artist_context_menu(
+                                        rmb_id.clone(),
+                                        rmb_name.clone(),
+                                        rmb_cov.clone(),
+                                        ev.position,
+                                        cx,
+                                    );
+                                }),
+                            )
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.navigate(Page::Artist(aid.clone()), cx);
                             }))

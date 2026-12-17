@@ -7,7 +7,7 @@ use crate::widgets::{
 };
 use gpui::{
     div, linear_color_stop, linear_gradient, prelude::*, px, rgb, rgba,
-    Context, FontWeight,
+    Context, FontWeight, MouseButton,
 };
 
 impl YmApp {
@@ -304,6 +304,13 @@ impl YmApp {
                     .bg(rgba(0x00000052))
                     .border_1()
                     .border_color(rgba(0xffffff16))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(|this, ev: &gpui::MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            this.open_current_track_menu(ev.position, cx);
+                        }),
+                    )
                     .child(self.cover_img(tr.cover_url(100), 42.0, 8.0))
                     .child(
                         div()
@@ -433,6 +440,13 @@ impl YmApp {
                     .justify_center()
                     .gap_3()
                     .px_6()
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(|this, ev: &gpui::MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            this.open_current_track_menu(ev.position, cx);
+                        }),
+                    )
                     .child(
                         // Relative artwork stage; when radial style is active, concentric rays hug the cover cleanly
                         div()

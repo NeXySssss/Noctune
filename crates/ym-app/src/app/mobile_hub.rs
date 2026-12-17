@@ -324,6 +324,13 @@ impl YmApp {
                 .cursor_pointer()
                 .hover(|s| s.opacity(0.92))
                 .active(|s| s.opacity(0.8))
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|this, ev: &gpui::MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        this.open_current_track_menu(ev.position, cx);
+                    }),
+                )
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.fullscreen = !this.fullscreen;
                     if this.fullscreen {
@@ -393,12 +400,20 @@ impl YmApp {
                     .gap_2()
                     .child(
                         div()
+                            .id("mp_track_meta")
                             .flex_1()
                             .min_w_0()
                             .overflow_hidden()
                             .flex()
                             .flex_col()
                             .gap_0p5()
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(|this, ev: &gpui::MouseDownEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    this.open_current_track_menu(ev.position, cx);
+                                }),
+                            )
                             .child(
                                 div()
                                     .flex()
@@ -1245,6 +1260,13 @@ impl YmApp {
                                     .flex()
                                     .items_center()
                                     .gap_2()
+                                    .on_mouse_down(
+                                        MouseButton::Right,
+                                        cx.listener(|this, ev: &gpui::MouseDownEvent, _, cx| {
+                                            cx.stop_propagation();
+                                            this.open_current_track_menu(ev.position, cx);
+                                        }),
+                                    )
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.right_tab = RightTab::NowPlaying;
                                         this.right_tab_anim = 0.0;

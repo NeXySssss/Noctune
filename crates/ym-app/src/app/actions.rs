@@ -57,6 +57,68 @@ impl YmApp {
         }
     }
 
+    pub(super) fn open_track_context_menu(
+        &mut self,
+        track: Track,
+        index: usize,
+        removable_playlist_kind: Option<u64>,
+        pos: gpui::Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_all_popovers();
+        self.context_menu = Some(TrackContextMenu {
+            track,
+            index,
+            removable_playlist_kind,
+            x: f32::from(pos.x),
+            y: f32::from(pos.y),
+        });
+        cx.notify();
+    }
+
+    pub(super) fn open_current_track_menu(
+        &mut self,
+        pos: gpui::Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(track) = self.ui.current_track.clone() {
+            let idx = self.ui.queue_index;
+            self.open_track_context_menu(track, idx, None, pos, cx);
+        }
+    }
+
+    pub(super) fn open_lib_context_menu(
+        &mut self,
+        menu: LibraryContextMenu,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_all_popovers();
+        self.lib_context_menu = Some(menu);
+        cx.notify();
+    }
+
+    pub(super) fn open_artist_context_menu(
+        &mut self,
+        artist_id: String,
+        artist_name: String,
+        cover_url: Option<String>,
+        pos: gpui::Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        if artist_id.is_empty() {
+            return;
+        }
+        self.close_all_popovers();
+        self.artist_context_menu = Some(ArtistContextMenu {
+            artist_id,
+            artist_name,
+            cover_url,
+            x: f32::from(pos.x),
+            y: f32::from(pos.y),
+        });
+        cx.notify();
+    }
+
     pub(super) fn open_track_menu_from_source(
         &mut self,
         source: TrackSource,
@@ -66,14 +128,7 @@ impl YmApp {
         cx: &mut Context<Self>,
     ) {
         if let Some(track) = self.track_at_source(source, idx) {
-            self.context_menu = Some(TrackContextMenu {
-                track,
-                index: idx,
-                removable_playlist_kind,
-                x: f32::from(pos.x),
-                y: f32::from(pos.y),
-            });
-            cx.notify();
+            self.open_track_context_menu(track, idx, removable_playlist_kind, pos, cx);
         }
     }
 
@@ -415,7 +470,7 @@ impl YmApp {
     }
 
     pub(super) fn navigate(&mut self, target: Page, cx: &mut Context<Self>) {
-        self.context_menu = None;
+        self.close_all_popovers();
         self.confirm_delete_playlist = None;
         self.confirm_logout = false;
         self.fullscreen = false;
@@ -550,6 +605,7 @@ impl YmApp {
     pub(super) fn close_all_popovers(&mut self) {
         self.context_menu = None;
         self.lib_context_menu = None;
+        self.artist_context_menu = None;
         self.folder_popover = None;
         self.folder_context_menu = None;
     }

@@ -5,7 +5,7 @@ use crate::theme::{self};
 use crate::widgets::soft_card_shadow;
 use gpui::{
     div, prelude::*, px, rgb, rgba,
-    Context, FontWeight, SharedString,
+    Context, FontWeight, MouseButton, SharedString,
 };
 use ym_api::Track;
 
@@ -115,6 +115,10 @@ impl YmApp {
         let mut albs = div().flex().flex_wrap().gap_4().px_6();
         for (i, alb) in info.albums.iter().take(12).enumerate() {
             let aid = alb.id.clone();
+            let rmb_key = album_key(&alb.id);
+            let rmb_orig = alb.title.clone();
+            let rmb_cov = alb.cover_url(300);
+            let wave_seed = format!("album:{}", alb.id);
             albs = albs.child(
                 div()
                     .id(SharedString::from(format!("art_alb_{i}")))
@@ -129,6 +133,24 @@ impl YmApp {
                     .flex()
                     .flex_col()
                     .gap_2()
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            this.open_lib_context_menu(
+                                LibraryContextMenu {
+                                    key: rmb_key.clone(),
+                                    original_title: rmb_orig.clone(),
+                                    cover_url: rmb_cov.clone(),
+                                    is_album: true,
+                                    wave_seed: wave_seed.clone(),
+                                    x: f32::from(ev.position.x),
+                                    y: f32::from(ev.position.y),
+                                },
+                                cx,
+                            );
+                        }),
+                    )
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.navigate(Page::Album(aid.clone()), cx);
                     }))

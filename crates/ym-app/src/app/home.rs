@@ -238,6 +238,10 @@ impl YmApp {
             let owner = pl.owner_uid();
             let kind = pl.kind;
             let grp = SharedString::from(format!("qt_pl_{idx}"));
+            let rmb_key = playlist_key(owner, kind);
+            let rmb_orig = pl.title.clone();
+            let rmb_cover = pl.cover_url(300);
+            let wave_seed = format!("playlist:{owner}_{kind}");
             quick_tiles.push(
                 div()
                     .id(SharedString::from(format!("qtile_pl_{idx}")))
@@ -254,6 +258,24 @@ impl YmApp {
                     .items_center()
                     .gap_3()
                     .pr_3()
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            this.open_lib_context_menu(
+                                LibraryContextMenu {
+                                    key: rmb_key.clone(),
+                                    original_title: rmb_orig.clone(),
+                                    cover_url: rmb_cover.clone(),
+                                    is_album: false,
+                                    wave_seed: wave_seed.clone(),
+                                    x: f32::from(ev.position.x),
+                                    y: f32::from(ev.position.y),
+                                },
+                                cx,
+                            );
+                        }),
+                    )
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.navigate(
                             Page::Playlist {
@@ -516,6 +538,8 @@ impl YmApp {
                 let art_name = artist.name.clone();
                 let art_cover = artist.cover_url.clone();
                 let rmb_id = artist.artist_id.clone();
+                let rmb_name = artist.name.clone();
+                let rmb_cover = artist.cover_url.clone();
 
                 let body_el = if artist.cover_url.is_some() {
                     self.cover_img(artist.cover_url.clone(), inner, inner * 0.5)
@@ -576,10 +600,16 @@ impl YmApp {
                         }))
                         .on_mouse_down(
                             MouseButton::Right,
-                            cx.listener(move |this, _, _, cx| {
+                            cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
                                 if !rmb_id.is_empty() {
                                     cx.stop_propagation();
-                                    this.navigate(Page::Artist(rmb_id.clone()), cx);
+                                    this.open_artist_context_menu(
+                                        rmb_id.clone(),
+                                        rmb_name.clone(),
+                                        rmb_cover.clone(),
+                                        ev.position,
+                                        cx,
+                                    );
                                 }
                             }),
                         )
@@ -792,6 +822,10 @@ impl YmApp {
                     let owner = pl.owner_uid();
                     let kind = pl.kind;
                     let grp = SharedString::from(format!("card_pl_{bi}_{ei}"));
+                    let rmb_key = playlist_key(owner, kind);
+                    let rmb_orig = pl.title.clone();
+                    let rmb_cover = pl.cover_url(300);
+                    let wave_seed = format!("playlist:{owner}_{kind}");
                     shelf = shelf.child(
                         div()
                             .id(SharedString::from(format!("c_pl_{bi}_{ei}")))
@@ -806,6 +840,24 @@ impl YmApp {
                             .flex()
                             .flex_col()
                             .gap_2p5()
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    this.open_lib_context_menu(
+                                        LibraryContextMenu {
+                                            key: rmb_key.clone(),
+                                            original_title: rmb_orig.clone(),
+                                            cover_url: rmb_cover.clone(),
+                                            is_album: false,
+                                            wave_seed: wave_seed.clone(),
+                                            x: f32::from(ev.position.x),
+                                            y: f32::from(ev.position.y),
+                                        },
+                                        cx,
+                                    );
+                                }),
+                            )
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.navigate(
                                     Page::Playlist {
@@ -887,6 +939,10 @@ impl YmApp {
                 for (ei, alb) in items.iter().take(10).enumerate() {
                     let aid = alb.id.clone();
                     let grp = SharedString::from(format!("card_nr_{bi}_{ei}"));
+                    let rmb_key = album_key(&alb.id);
+                    let rmb_orig = alb.title.clone();
+                    let rmb_cover = alb.cover_url(300);
+                    let wave_seed = format!("album:{}", alb.id);
                     shelf = shelf.child(
                         div()
                             .id(SharedString::from(format!("c_nr_{bi}_{ei}")))
@@ -901,6 +957,24 @@ impl YmApp {
                             .flex()
                             .flex_col()
                             .gap_2p5()
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    this.open_lib_context_menu(
+                                        LibraryContextMenu {
+                                            key: rmb_key.clone(),
+                                            original_title: rmb_orig.clone(),
+                                            cover_url: rmb_cover.clone(),
+                                            is_album: true,
+                                            wave_seed: wave_seed.clone(),
+                                            x: f32::from(ev.position.x),
+                                            y: f32::from(ev.position.y),
+                                        },
+                                        cx,
+                                    );
+                                }),
+                            )
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.navigate(Page::Album(aid.clone()), cx);
                             }))

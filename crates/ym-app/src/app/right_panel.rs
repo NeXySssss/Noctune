@@ -505,6 +505,13 @@ impl YmApp {
                                     .id("np_cover_fs")
                                     .cursor_pointer()
                                     .shadow(soft_card_shadow())
+                                    .on_mouse_down(
+                                        MouseButton::Right,
+                                        cx.listener(|this, ev: &gpui::MouseDownEvent, _, cx| {
+                                            cx.stop_propagation();
+                                            this.open_current_track_menu(ev.position, cx);
+                                        }),
+                                    )
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.fullscreen = true;
                                         this.ensure_lyrics_for_current();
@@ -520,12 +527,20 @@ impl YmApp {
                                     .gap_2()
                                     .child(
                                         div()
+                                            .id("np_track_meta")
                                             .flex_1()
                                             .min_w_0()
                                             .overflow_hidden()
                                             .flex()
                                             .flex_col()
                                             .gap_0p5()
+                                            .on_mouse_down(
+                                                MouseButton::Right,
+                                                cx.listener(|this, ev: &gpui::MouseDownEvent, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.open_current_track_menu(ev.position, cx);
+                                                }),
+                                            )
                                             .child(
                                                 div()
                                                     .id("np_track_title")
@@ -1728,14 +1743,7 @@ impl YmApp {
                                 cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
                                     cx.stop_propagation();
                                     if let Some(t) = this.ui.queue.get(i).cloned() {
-                                        this.context_menu = Some(TrackContextMenu {
-                                            track: t,
-                                            index: i,
-                                            removable_playlist_kind: None,
-                                            x: f32::from(ev.position.x),
-                                            y: f32::from(ev.position.y),
-                                        });
-                                        cx.notify();
+                                        this.open_track_context_menu(t, i, None, ev.position, cx);
                                     }
                                 }),
                             )
