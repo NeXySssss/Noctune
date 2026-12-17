@@ -19,14 +19,21 @@ struct Wire {
     width: f32,
     bulbs: usize,
     spans: usize,
+    bounce_px: f32,
 }
 
 impl Wire {
+    #[cfg(test)]
     fn new(width: f32, bulbs: usize) -> Self {
+        Self::with_bounce(width, bulbs, 0.0)
+    }
+
+    fn with_bounce(width: f32, bulbs: usize, bounce_px: f32) -> Self {
         Self {
             width,
             bulbs,
             spans: (bulbs + 2) / 5,
+            bounce_px: bounce_px.clamp(0.0, 2.2),
         }
     }
 
@@ -38,7 +45,7 @@ impl Wire {
     fn sag(self, span: usize) -> f32 {
         let length = self.pin_x(span + 1) - self.pin_x(span);
         let slack = [0.061, 0.072, 0.057, 0.068][span % 4];
-        (length * slack).min(16.)
+        ((length * slack).min(16.) + self.bounce_px).min(18.)
     }
 
     fn socket(self, index: usize) -> (f32, f32) {
@@ -106,8 +113,8 @@ fn light_color(hue: f32, index: usize, time: f32, intensity: f32) -> Hsla {
     let offset = turns - 0.095 * (TAU * turns).sin();
     gpui::hsla(
         (hue + offset).rem_euclid(1.0),
-        0.90,
-        0.55 + intensity * 0.13,
+        0.86 + intensity * 0.12,
+        0.42 + intensity * 0.30,
         1.0,
     )
 }
@@ -408,9 +415,256 @@ impl Blink {
     }
 }
 
+#[derive(Clone, Copy)]
+struct LightPulse {
+    /// Normalized wire origin (`0.0` left, `0.5` center, `1.0` right).
+    origin: f32,
+    /// When true, expands outward both left and right from `origin`.
+    bidirectional: bool,
+    /// Distance travelled in normalized wire units (`0.0..=1.15`).
+    travel: f32,
+    strength: f32,
+    hue_shift: f32,
+}
+
+impl LightPulse {
+    fn sample(self, u: f32) -> f32 {
+        let dist = if self.bidirectional {
+            (u - self.origin).abs() - self.travel
+        } else if self.origin <= 0.5 {
+            (u - self.origin) - self.travel
+        } else {
+            (self.origin - u) - self.travel
+        };
+        let width = 0.085;
+        let wave = (-(dist * dist) / (2.0 * width * width)).exp();
+        let life = (1.0 - (self.travel / 1.15)).clamp(0.0, 1.0);
+        wave * self.strength * life
+    }
+}
+
+#[derive(Default)]
+struct AudioReact {
+    bands: [f32; 32],
+    bass_avg: f32,
+    mid_avg: f32,
+    high_avg: f32,
+    bass_hit: f32,
+    mid_energy: f32,
+    high_energy: f32,
+    kick_cooldown: f32,
+    sparkle_cooldown: f32,
+    pulse_pattern: u8,
+    pulses: Vec<LightPulse>,
+    sparkles: Vec<f32>,
+    wire_bounce: f32,
+    wire_vel: f32,
+    sparkle_seed: u64,
+}
+
+impl AudioReact {
+    fn reset(&mut self) {
+        self.bands = [0.0; 32];
+        self.bass_avg = 0.0;
+        self.mid_avg = 0.0;
+        self.high_avg = 0.0;
+        self.bass_hit = 0.0;
+        self.mid_energy = 0.0;
+        self.high_energy = 0.0;
+        self.kick_cooldown = 0.0;
+        self.sparkle_cooldown = 0.0;
+        self.pulses.clear();
+        self.sparkles.fill(0.0);
+        self.wire_bounce = 0.0;
+        self.wire_vel = 0.0;
+    }
+
+    fn next_rand(&mut self) -> usize {
+        if self.sparkle_seed == 0 {
+            self.sparkle_seed = 0x9e37_79b9_7f4a_7c15;
+        }
+        let mut x = self.sparkle_seed;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.sparkle_seed = x;
+        x as usize
+    }
+
+    fn spawn_pulse(&mut self, strength: f32) {
+        let (origin, bidirectional, hue_shift) = match self.pulse_pattern % 4 {
+            0 => (0.5, true, 0.055),
+            1 => (0.0, false, -0.065),
+            2 => (0.5, true, 0.085),
+            _ => (1.0, false, -0.045),
+        };
+        self.pulse_pattern = self.pulse_pattern.wrapping_add(1);
+        if self.pulses.len() >= 6 {
+            self.pulses.remove(0);
+        }
+        self.pulses.push(LightPulse {
+            origin,
+            bidirectional,
+            travel: 0.0,
+            strength: strength.clamp(0.45, 1.0),
+            hue_shift,
+        });
+    }
+
+    fn step(
+        &mut self,
+        dt: f32,
+        bulb_count: usize,
+        spectrum: Option<&[f32; 32]>,
+        beat_triggered: bool,
+        rms: f32,
+    ) {
+        if self.sparkles.len() != bulb_count {
+            self.sparkles.resize(bulb_count, 0.0);
+        }
+
+        // Advance active shockwaves & sparkles
+        for p in &mut self.pulses {
+            p.travel += dt * 1.65;
+        }
+        self.pulses.retain(|p| p.travel < 1.15);
+        for s in &mut self.sparkles {
+            *s = (*s - dt * 6.8).max(0.0);
+        }
+        self.kick_cooldown = (self.kick_cooldown - dt).max(0.0);
+        self.sparkle_cooldown = (self.sparkle_cooldown - dt).max(0.0);
+
+        let Some(raw) = spectrum else {
+            // Smoothly decay when no spectrum is supplied (e.g. paused or scalar-only tests)
+            for b in &mut self.bands {
+                *b = theme::damp(*b, 0.0, 9.0, dt);
+            }
+            self.bass_hit = theme::damp(self.bass_hit, 0.0, 11.0, dt);
+            self.mid_energy = theme::damp(self.mid_energy, 0.0, 8.0, dt);
+            self.high_energy = theme::damp(self.high_energy, 0.0, 10.0, dt);
+            if beat_triggered && rms > 0.008 {
+                self.bass_hit = 0.82;
+                self.wire_vel += 18.0;
+                self.spawn_pulse(0.82);
+            }
+            self.step_wire_spring(dt);
+            return;
+        };
+
+        // Fast-attack, snappy-release 32-band ballistics
+        for (dst, &src) in self.bands.iter_mut().zip(raw.iter()) {
+            let v = if src.is_finite() {
+                src.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let rate = if v > *dst { 44.0 } else { 10.5 };
+            *dst = theme::damp(*dst, v, rate, dt);
+        }
+
+        let avg_slice = |slice: &[f32]| -> f32 {
+            if slice.is_empty() {
+                0.0
+            } else {
+                slice.iter().copied().sum::<f32>() / slice.len() as f32
+            }
+        };
+        let bass = avg_slice(&self.bands[0..5]).max(self.bands[1].max(self.bands[2]) * 0.88);
+        let mid = avg_slice(&self.bands[8..20]);
+        let high = avg_slice(&self.bands[22..32]);
+
+        let bass_flux = (bass - self.bass_avg).max(0.0);
+        let high_flux = (high - self.high_avg).max(0.0);
+
+        self.bass_avg = theme::damp(self.bass_avg, bass, 2.4, dt);
+        self.mid_avg = theme::damp(self.mid_avg, mid, 1.8, dt);
+        self.high_avg = theme::damp(self.high_avg, high, 3.0, dt);
+        self.mid_energy = theme::damp(self.mid_energy, mid, 14.0, dt);
+        self.high_energy = theme::damp(self.high_energy, high, 20.0, dt);
+
+        // Kick / 808 detection via spectral bass flux OR DJ beat grid
+        let flux_kick = bass > 0.24 && bass_flux > 0.085;
+        let kick_strength = if flux_kick {
+            (bass_flux * 3.8 + bass * 0.45).clamp(0.50, 1.0)
+        } else if beat_triggered && (bass > 0.14 || rms > 0.01) {
+            (0.55 + bass * 0.45).clamp(0.55, 1.0)
+        } else {
+            0.0
+        };
+
+        if kick_strength > 0.0 && self.kick_cooldown <= 0.0 {
+            self.kick_cooldown = 0.135;
+            self.bass_hit = self.bass_hit.max(kick_strength);
+            self.wire_vel += kick_strength * 26.0;
+            self.spawn_pulse(kick_strength);
+        } else {
+            self.bass_hit = theme::damp(self.bass_hit, (bass * 0.25).min(0.25), 11.5, dt);
+        }
+
+        // Crisp snare / hi-hat starlight sparkles across 2..4 bulbs
+        if high > 0.20 && high_flux > 0.075 && self.sparkle_cooldown <= 0.0 && bulb_count > 0 {
+            self.sparkle_cooldown = 0.075;
+            let count = if high_flux > 0.16 { 4 } else { 2 };
+            let amp = (0.55 + high_flux * 2.8).clamp(0.55, 1.0);
+            for _ in 0..count {
+                let idx = self.next_rand() % bulb_count;
+                self.sparkles[idx] = self.sparkles[idx].max(amp);
+            }
+        }
+
+        self.step_wire_spring(dt);
+    }
+
+    fn step_wire_spring(&mut self, dt: f32) {
+        let clamped_dt = dt.min(0.05);
+        // Critically-underdamped spring for subtle tactile bass cord thump (max 2.2px sag)
+        let stiffness = 175.0;
+        let damping = 16.0;
+        let accel = -stiffness * self.wire_bounce - damping * self.wire_vel;
+        self.wire_vel += accel * clamped_dt;
+        self.wire_bounce = (self.wire_bounce + self.wire_vel * clamped_dt).clamp(0.0, 2.2);
+        if self.wire_bounce < 0.01 && self.wire_vel.abs() < 0.05 {
+            self.wire_bounce = 0.0;
+            self.wire_vel = 0.0;
+        }
+    }
+
+    /// Sample mirrored live frequency energy at normalized wire position `u` (`0.0..=1.0`).
+    /// Center bulbs ride deep bass/kick, mid-span bulbs follow vocals/guitars, edges shimmer on highs.
+    fn band_at(&self, u: f32) -> f32 {
+        let center_dist = ((u - 0.5).abs() * 2.0).clamp(0.0, 1.0);
+        let pos = center_dist * 26.0;
+        let lo = (pos.floor() as usize).min(30);
+        let frac = pos - lo as f32;
+        self.bands[lo] * (1.0 - frac) + self.bands[lo + 1] * frac
+    }
+
+    /// Combined traveling shockwave brightness & subtle harmonic hue shift at `u`.
+    fn pulse_at(&self, u: f32) -> (f32, f32) {
+        let mut amp = 0.0f32;
+        let mut hue = 0.0f32;
+        for p in &self.pulses {
+            let s = p.sample(u);
+            if s > 0.005 {
+                amp += s;
+                hue += s * p.hue_shift;
+            }
+        }
+        (amp.min(1.0), hue.clamp(-0.10, 0.10))
+    }
+
+    fn has_active_energy(&self) -> bool {
+        !self.pulses.is_empty()
+            || self.bass_hit > 0.01
+            || self.wire_bounce > 0.01
+            || self.sparkles.iter().any(|&s| s > 0.01)
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Garland {
     blink: Blink,
+    audio: AudioReact,
     bulbs: Vec<Bulb>,
     cat: RepairCat,
     hovered: Option<usize>,
@@ -418,6 +672,23 @@ pub(crate) struct Garland {
     color: Option<Hsla>,
     power: f32,
     clock: f32,
+}
+
+pub(crate) struct GarlandInput<'a> {
+    pub(crate) width: f32,
+    pub(crate) dt: f32,
+    pub(crate) ambient: Option<Hsla>,
+    pub(crate) rms: Option<f32>,
+    pub(crate) spectrum: Option<&'a [f32; 32]>,
+    pub(crate) beat_phase: Option<f64>,
+    pub(crate) cat_enabled: bool,
+}
+
+#[derive(Clone, Copy)]
+struct BulbGlow {
+    power: f32,
+    flare: f32,
+    pop: f32,
 }
 
 impl Garland {
@@ -430,7 +701,8 @@ impl Garland {
         }
     }
 
-    /// None means playback stopped. Quiet portions of a playing song still have power.
+    /// Test convenience wrapper for scalar-only ticks.
+    #[cfg(test)]
     pub(crate) fn step(
         &mut self,
         width: f32,
@@ -440,6 +712,28 @@ impl Garland {
         beat_phase: Option<f64>,
         cat_enabled: bool,
     ) -> bool {
+        self.step_audio(GarlandInput {
+            width,
+            dt,
+            ambient,
+            rms,
+            spectrum: None,
+            beat_phase,
+            cat_enabled,
+        })
+    }
+
+    /// Live 32-band spectral + beat-reactive step locked to monitor VSync while audio plays.
+    pub(crate) fn step_audio(&mut self, input: GarlandInput<'_>) -> bool {
+        let GarlandInput {
+            width,
+            dt,
+            ambient,
+            rms,
+            spectrum,
+            beat_phase,
+            cat_enabled,
+        } = input;
         let playing = rms.is_some();
         let fading = theme::advance(
             &mut self.power,
@@ -447,15 +741,25 @@ impl Garland {
             dt,
             if playing { 0.36 } else { 0.52 },
         );
-        if let Some(level) = rms {
-            self.clock = (self.clock + dt) % 12.;
-            self.blink.step(dt, level, beat_phase);
-        } else if self.power == 0. {
-            self.blink = Blink::default();
-        }
         let count = (width / 49.0).round().clamp(6.0, 120.0) as usize;
         self.bulbs.resize(count, Bulb::default());
-        let wire = Wire::new(width, count);
+        if let Some(level) = rms {
+            let prev_group = self.blink.group;
+            let prev_age = self.blink.age;
+            self.blink.step(dt, level, beat_phase);
+            let beat_fired = self.blink.group != prev_group
+                || (prev_age.is_none() && self.blink.age.is_some());
+            self.audio.step(dt, count, spectrum, beat_fired, level);
+            // Travelling light wave glides gently on verses and speeds up during drops.
+            let tempo_boost = 1.0 + self.audio.mid_energy * 0.85 + self.audio.bass_hit * 0.75;
+            self.clock = (self.clock + dt * tempo_boost) % 12.;
+        } else if self.power == 0. {
+            self.blink = Blink::default();
+            self.audio.reset();
+        } else {
+            self.audio.step(dt, count, None, false, 0.0);
+        }
+        let wire = Wire::with_bounce(width, count, self.audio.wire_bounce * self.power);
         let target = ambient
             .filter(|c| c.s > 0.09)
             .unwrap_or_else(theme::accent_gold);
@@ -472,8 +776,10 @@ impl Garland {
         let level = (rms.unwrap_or_default() * 4.2).clamp(0.0, 1.0);
         let speed = if level > self.level { 24.0 } else { 6.0 };
         self.level = theme::damp(self.level, level, speed, dt);
-        let mut moving =
-            fading || changing || (self.power > 0.0 && (self.level - level).abs() > 0.002);
+        let mut moving = fading
+            || changing
+            || (self.power > 0.0 && (self.level - level).abs() > 0.002)
+            || (self.power > 0.0 && self.audio.has_active_energy());
         for (i, bulb) in self.bulbs.iter_mut().enumerate() {
             moving |= bulb.step(dt, self.hovered == Some(i));
         }
@@ -483,6 +789,7 @@ impl Garland {
 
     pub(crate) fn has_interactive_motion(&self) -> bool {
         (self.power > 0.001 && self.power < 0.999)
+            || (self.power > 0.001 && self.audio.has_active_energy())
             || self.bulbs.iter().enumerate().any(|(i, b)| {
                 let target_hover = if self.hovered == Some(i) { 1.0 } else { 0.0 };
                 b.age.is_some() || (b.hover - target_hover).abs() > 0.001
@@ -500,13 +807,15 @@ impl Garland {
         state: fn(&mut T) -> &mut Self,
         cx: &mut Context<T>,
     ) -> impl IntoElement {
-        let wire = Wire::new(width, self.bulbs.len());
-        let clock = self.clock;
         let master = theme::smoothstep(self.power);
+        let wire = Wire::with_bounce(width, self.bulbs.len(), self.audio.wire_bounce * master);
+        let clock = self.clock;
         let beat = self
             .blink
             .age
             .map_or(0., |age| 1. - theme::smoothstep(age / 0.20));
+        let bass_hit = self.audio.bass_hit * master;
+        let count_f = self.bulbs.len().max(1) as f32;
         let mut strip = div()
             .absolute()
             .top_0()
@@ -524,16 +833,39 @@ impl Garland {
         let base = self.color.unwrap_or_else(theme::accent_gold);
         for (i, &bulb) in self.bulbs.iter().enumerate() {
             let (x, y) = wire.socket(i);
+            let u = (i as f32 + 0.5) / count_f;
+            let spec = self.audio.band_at(u);
+            let (pulse, pulse_hue) = self.audio.pulse_at(u);
+            let sparkle = self.audio.sparkles.get(i).copied().unwrap_or(0.0);
             let power = master * self.blink.power(i) * if bulb.broken { 0.12 } else { 1.0 };
             let shape = Shape::at(i);
             let wave = 0.5 + 0.5 * (clock * TAU / 3.0 - i as f32 * 0.83).cos();
-            let intensity =
-                (0.26 + 0.29 * wave + 0.38 * self.level + 0.16 * beat + bulb.hover * 0.22).min(1.0);
-            let color = theme::lerp_hsla(
-                rgb(0x282932).into(),
-                light_color(base.h, i, clock, intensity),
-                power,
-            );
+            // Rich dynamic contrast: moody cozy glow in quiet intros, explosive full-wattage bloom on drops!
+            let spectral_drive = spec.powf(1.15) * 0.58 + self.level * 0.16;
+            let intensity = (0.14
+                + 0.14 * wave
+                + spectral_drive
+                + 0.56 * pulse
+                + 0.20 * bass_hit
+                + 0.14 * beat
+                + 0.60 * sparkle
+                + bulb.hover * 0.22)
+                .clamp(0.0, 1.0);
+            let flare = (pulse * 0.82 + sparkle * 0.95 + bass_hit * 0.42 + spec * 0.28)
+                .clamp(0.0, 1.0)
+                * power;
+            let audio_pop = if bulb.broken {
+                0.0
+            } else {
+                (spec * 0.08 + pulse * 0.13 + bass_hit * 0.06 + sparkle * 0.07).min(0.18) * master
+            };
+            let raw_color = light_color(base.h + pulse_hue, i, clock, intensity);
+            let vivid_color = if sparkle > 0.15 {
+                theme::lerp_hsla(raw_color, theme::white(), (sparkle * 0.55).min(0.55))
+            } else {
+                raw_color
+            };
+            let color = theme::lerp_hsla(rgb(0x282932).into(), vivid_color, power);
             strip = strip.child(
                 div()
                     .id(("holiday-light", i))
@@ -564,7 +896,12 @@ impl Garland {
                         canvas(
                             |_, _, _| (),
                             move |bounds, _, window, _| {
-                                paint_bulb(window, bounds, bulb, shape, color, intensity * power);
+                                let glow = BulbGlow {
+                                    power: intensity * power,
+                                    flare,
+                                    pop: audio_pop,
+                                };
+                                paint_bulb(window, bounds, bulb, shape, color, glow);
                             },
                         )
                         .size_full(),
@@ -614,7 +951,9 @@ impl Garland {
                     .child(
                         canvas(
                             |_, _, _| (),
-                            move |bounds, _, window, _| paint_cat(window, bounds, cat, socket_y),
+                            move |bounds, _, window, _| {
+                                paint_cat(window, bounds, cat, socket_y, bass_hit)
+                            },
                         )
                         .size_full(),
                     ),
@@ -630,8 +969,13 @@ fn paint_bulb(
     bulb: Bulb,
     shape: Shape,
     color: Hsla,
-    power: f32,
+    glow: BulbGlow,
 ) {
+    let BulbGlow {
+        power,
+        flare,
+        pop: audio_pop,
+    } = glow;
     let rect = |x, y, w, h| Bounds::new(bounds.origin + point(px(x), px(y)), size(px(w), px(h)));
     let dot = |x: f32, y: f32, r: f32, c: Hsla| {
         fill(rect(x - r, y - r, 2. * r, 2. * r), c).corner_radii(px(r))
@@ -653,7 +997,7 @@ fn paint_bulb(
             ));
         }
     }
-    let scale = bulb.scale();
+    let scale = (bulb.scale() * (1.0 + audio_pop)).min(1.24);
     if scale < 0.01 {
         return;
     }
@@ -661,18 +1005,24 @@ fn paint_bulb(
     let half = 0.5 * width * scale;
     let glass = rect(15. - half, 6., 2. * half, height * scale);
     let radius = px(half);
-    let halo = |blur, spread, alpha| BoxShadow {
-        color: theme::with_alpha(color, alpha * power * scale),
+    let halo = |blur: f32, spread: f32, alpha: f32| BoxShadow {
+        color: theme::with_alpha(color, (alpha * (power + flare * 0.45) * scale).min(0.98)),
         offset: point(px(0.), px(1.)),
         blur_radius: px(blur),
         spread_radius: px(spread),
         inset: false,
     };
     if power > 0.0 && !bulb.broken {
+        let outer_blur = 16.0 + flare * 16.0;
+        let outer_spread = 4.0 + flare * 7.0;
+        let inner_blur = 6.0 + flare * 5.0;
         window.paint_drop_shadows(
             glass,
             radius.into(),
-            &[halo(18., 6., 0.50), halo(7., 1., 0.92)],
+            &[
+                halo(outer_blur, outer_spread, 0.44 + flare * 0.28),
+                halo(inner_blur, 1.0 + flare * 2.0, 0.85),
+            ],
         );
     }
     let color = if bulb.broken {
@@ -680,7 +1030,7 @@ fn paint_bulb(
     } else {
         color
     };
-    let shine = theme::lerp_hsla(color, white, 0.10 + 0.64 * power);
+    let shine = theme::lerp_hsla(color, white, (0.10 + 0.58 * power + 0.28 * flare).min(0.96));
     let gradient = linear_gradient(
         155.,
         linear_color_stop(color, 0.),
@@ -713,6 +1063,17 @@ fn paint_bulb(
             }
         }
     }
+    // Hot incandescent filament core that ignites on beats and chorus peaks
+    if !bulb.broken && power > 0.35 {
+        let core_alpha = ((power - 0.35) * 0.95 + flare * 0.55).clamp(0.0, 0.92);
+        let core_r = (1.6 + flare * 1.4) * scale;
+        window.paint_quad(dot(
+            15.0,
+            6.0 + height * scale * 0.42,
+            core_r,
+            theme::with_alpha(white, core_alpha),
+        ));
+    }
     let reflection = theme::with_alpha(white, (0.25 + 1.5 * power).min(1.0));
     window.paint_quad(dot(
         15. - half * 0.33,
@@ -720,6 +1081,22 @@ fn paint_bulb(
         1.35 * scale,
         reflection,
     ));
+    // Crisp 4-point optical star-glint cross on kick shockwaves & hi-hat sparkles
+    if !bulb.broken && flare > 0.42 {
+        let glint_t = ((flare - 0.42) / 0.58).clamp(0.0, 1.0);
+        let arm = (3.5 + glint_t * 6.5) * scale;
+        let thick = 1.2;
+        let cy = 6.0 + height * scale * 0.42;
+        let glint_col = theme::with_alpha(white, glint_t * 0.88);
+        window.paint_quad(
+            fill(rect(15.0 - arm, cy - thick * 0.5, arm * 2.0, thick), glint_col)
+                .corner_radii(px(thick * 0.5)),
+        );
+        window.paint_quad(
+            fill(rect(15.0 - thick * 0.5, cy - arm * 0.85, thick, arm * 1.7), glint_col)
+                .corner_radii(px(thick * 0.5)),
+        );
+    }
     if bulb.broken {
         let at = |x: f32, y: f32| bounds.origin + point(px(x), px(y));
         let mut crack = PathBuilder::stroke(px(1.1));
@@ -760,7 +1137,13 @@ fn paint_fish(window: &mut Window, bounds: Bounds<Pixels>, remaining: f32, from_
     window.paint_quad(dot(1., -1., 0.8, 0xc3f8ff));
 }
 
-fn paint_cat(window: &mut Window, bounds: Bounds<Pixels>, cat: RepairCat, socket_y: f32) {
+fn paint_cat(
+    window: &mut Window,
+    bounds: Bounds<Pixels>,
+    cat: RepairCat,
+    socket_y: f32,
+    bass_hit: f32,
+) {
     // All coordinates are local to the cat, facing right, with its feet at y=44.
     let at = |x: f32, y: f32| bounds.origin + point(px(30. + cat.facing * x), px(y));
     let oval = |x: f32, y: f32, w: f32, h: f32, color| {
@@ -782,7 +1165,7 @@ fn paint_cat(window: &mut Window, bounds: Bounds<Pixels>, cat: RepairCat, socket
     let bounce = run * (stride * 2.).cos() * 1.15;
     let y = 33. + bounce - 9. * leap - lift * 1.7;
     let bite = cat.bite();
-    let head_y = y - 6. - lift * 2.5 + run * (stride * 2. - 0.55).sin() * 0.6 + bite * 6.;
+    let head_y = y - 6. - lift * 2.5 + run * (stride * 2. - 0.55).sin() * 0.6 + bite * 6. + bass_hit * 1.8;
     let [fur, cream, stripe, tail_color, paw, eye] = match cat.coat {
         CatCoat::Grey => [0x9caec9, 0xe9f3ff, 0x586783, 0x7f91ae, 0xb9c9df, 0x202137],
         CatCoat::White => [0xfaf5eb, 0xffffff, 0xcabfd4, 0xe1dced, 0xe7dfea, 0x354c6a],
@@ -1072,5 +1455,62 @@ mod tests {
             lights.step(width, 1. / 60., None, None, None, true);
         }
         assert!(!lights.bulbs[0].broken);
+    }
+
+    #[test]
+    fn spectral_kick_launches_traveling_shockwave_and_cord_bounce() {
+        let mut lights = Garland::default();
+        let quiet = [0.04f32; 32];
+        for _ in 0..30 {
+            lights.step_audio(GarlandInput {
+                width: 1000.0,
+                dt: 1.0 / 60.0,
+                ambient: None,
+                rms: Some(0.05),
+                spectrum: Some(&quiet),
+                beat_phase: None,
+                cat_enabled: false,
+            });
+        }
+        assert!(lights.audio.pulses.is_empty());
+
+        let mut kick = [0.08f32; 32];
+        for b in &mut kick[0..5] {
+            *b = 0.92;
+        }
+        for b in &mut kick[24..32] {
+            *b = 0.85;
+        }
+        lights.step_audio(GarlandInput {
+            width: 1000.0,
+            dt: 1.0 / 60.0,
+            ambient: None,
+            rms: Some(0.32),
+            spectrum: Some(&kick),
+            beat_phase: None,
+            cat_enabled: false,
+        });
+        assert!(!lights.audio.pulses.is_empty(), "kick should spawn a traveling pulse");
+        assert!(lights.audio.bass_hit > 0.5);
+        assert!(lights.audio.wire_bounce > 0.0 && lights.audio.wire_bounce <= 2.2);
+        assert!(
+            lights.audio.sparkles.iter().any(|&s| s > 0.4),
+            "high-frequency burst should spawn sparkles"
+        );
+        // Center pulse should sample strongly at center right after spawning
+        assert!(lights.audio.pulse_at(0.5).0 > 0.4);
+        // After playback stops and fades out, interactive motion settles to false (0% CPU idle)
+        for _ in 0..120 {
+            lights.step_audio(GarlandInput {
+                width: 1000.0,
+                dt: 1.0 / 60.0,
+                ambient: None,
+                rms: None,
+                spectrum: None,
+                beat_phase: None,
+                cat_enabled: false,
+            });
+        }
+        assert!(!lights.has_interactive_motion());
     }
 }

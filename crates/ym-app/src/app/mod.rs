@@ -1679,24 +1679,30 @@ impl YmApp {
         }
 
         if self.lights_visible {
-            let rms = (self.ui.current_track.is_some() && self.ui.is_playing && !self.ui.is_buffering)
-                .then(|| self.core.signal_level());
-            let beat_phase = self.ui.current_track.as_ref()
+            let playing_lights =
+                self.ui.current_track.is_some() && self.ui.is_playing && !self.ui.is_buffering;
+            let rms = playing_lights.then(|| self.core.signal_level());
+            let spec = playing_lights.then(|| self.core.spectrum());
+            let beat_phase = self
+                .ui
+                .current_track
+                .as_ref()
                 .and_then(|track| self.ui.dj_analyses.get(&track.id))
                 .filter(|a| a.bpm > 0.0)
                 .map(|a| (self.live_pos_secs - a.beat_offset_secs) * f64::from(a.bpm) / 60.0);
             self.garland.set_cat_coat(self.ui.settings.holiday_cat_coat);
-            let _ = self.garland.step(
-                self.lights_width(),
+            let _ = self.garland.step_audio(crate::garland::GarlandInput {
+                width: self.lights_width(),
                 dt,
-                self.current_ambient(),
+                ambient: self.current_ambient(),
                 rms,
+                spectrum: spec.as_ref(),
                 beat_phase,
-                self.ui.settings.holiday_cat_repairs,
-            );
-            // Keep passive color/beat updates on the lightweight tick. Only fades,
-            // bulb pops, hovers, and the repair cat request full-rate animation.
-            animating |= self.garland.has_interactive_motion();
+                cat_enabled: self.ui.settings.holiday_cat_repairs,
+            });
+            // Drive live spectral shockwaves, sparkles & wire bounce at native monitor VSync while
+            // playing, and settle cleanly back to 0% CPU when playback pauses.
+            animating |= playing_lights || self.garland.has_interactive_motion();
         }
 
         // 9. Toast fade-in / fade-out
