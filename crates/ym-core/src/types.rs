@@ -5,9 +5,9 @@ use crate::updater;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use ym_api::{
-    AccountStatus, Album, AlbumWithTracks, Artist, ArtistBriefInfo, LandingResponse, Playlist,
-    RotorLastWave, RotorStationItem, RotorTrackParameters, SearchResponse, Track, TrackCreditItem,
-    TrackLyrics, WaveSettingsResponse, YnisonSnapshot,
+    AccountStatus, Album, AlbumWithTracks, Artist, ArtistBriefInfo, LandingResponse, MultivibeRoom,
+    Playlist, RotorLastWave, RotorStationItem, RotorTrackParameters, SearchResponse, Track,
+    TrackCreditItem, TrackLyrics, WaveSettingsResponse, YnisonSnapshot,
 };
 use ym_audio::{DjSetMode, DjTransitionStyle, TrackDjAnalysis};
 use ym_cache::{AppSettings, RepeatMode};
@@ -34,6 +34,8 @@ pub enum CoreNotification {
         energy_level: u8,
     },
     LastWaveUpdated(Option<RotorLastWave>),
+    MultivibeRoomsLoaded(Vec<MultivibeRoom>),
+    MultivibeRoomCreated(MultivibeRoom),
     AiPlaylistGenerated(GeneratedAiPlaylist),
     AiPlaylistFailed(String),
     AiPlaylistSaved { title: String, track_count: usize },
@@ -108,6 +110,7 @@ pub struct PlayerUiState {
     pub wave_ai_reduced: bool,
     pub wave_generative_active: bool,
     pub wave_track_params: HashMap<String, RotorTrackParameters>,
+    pub multivibe_rooms: Vec<MultivibeRoom>,
     pub liked_ids: HashSet<String>,
     pub disliked_ids: HashSet<String>,
     pub liked_tracks: Vec<Track>,

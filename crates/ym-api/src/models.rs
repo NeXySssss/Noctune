@@ -977,9 +977,211 @@ pub struct TrackCreditsResponse {
     pub credits: Vec<TrackCreditItem>,
 }
 
+// ─────────────────────────── Multivibe ("Моя волна на двоих") ───────────────────────────
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct MultivibeCover {
+    #[serde(default)]
+    pub uri: Option<String>,
+}
+
+impl MultivibeCover {
+    pub fn avatar_url(&self, size: u32) -> Option<String> {
+        self.uri
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(|u| format_cover_url(u, size))
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct MultivibeMember {
+    #[serde(default)]
+    pub uid: Option<u64>,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub cover: Option<MultivibeCover>,
+    #[serde(default)]
+    pub status: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct MultivibeWave {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default, rename = "type")]
+    pub wave_type: String,
+    #[serde(default)]
+    pub seeds: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct MultivibeRoom {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub owner: Option<MultivibeMember>,
+    #[serde(default)]
+    pub members: Vec<MultivibeMember>,
+    #[serde(default)]
+    pub wave: Option<MultivibeWave>,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub timestamp: Option<String>,
+}
+
+impl MultivibeRoom {
+    pub fn display_name(&self) -> String {
+        if let Some(w) = self.wave.as_ref().filter(|w| !w.name.trim().is_empty()) {
+            return w.name.clone();
+        }
+        if !self.name.trim().is_empty() {
+            return self.name.clone();
+        }
+        let names: Vec<&str> = self
+            .members
+            .iter()
+            .map(|m| m.name.trim())
+            .filter(|n| !n.is_empty())
+            .collect();
+        if !names.is_empty() {
+            names.join(" × ")
+        } else {
+            "Моя волна на двоих".to_string()
+        }
+    }
+
+    pub fn invite_url(&self) -> String {
+        format!("https://music.yandex.ru/multivibe/{}", self.id)
+    }
+
+    pub fn seeds(&self) -> &[String] {
+        self.wave
+            .as_ref()
+            .map(|w| w.seeds.as_slice())
+            .unwrap_or(&[])
+    }
+
+    pub fn is_ready(&self) -> bool {
+        self.seeds().len() >= 2 && self.status.eq_ignore_ascii_case("ENABLED")
+    }
+
+    pub fn avatar_urls(&self, size: u32) -> Vec<String> {
+        let mut urls: Vec<String> = self
+            .members
+            .iter()
+            .filter_map(|m| m.cover.as_ref().and_then(|c| c.avatar_url(size)))
+            .collect();
+        if urls.is_empty()
+            && let Some(owner_av) = self
+                .owner
+                .as_ref()
+                .and_then(|o| o.cover.as_ref())
+                .and_then(|c| c.avatar_url(size))
+        {
+            urls.push(owner_av);
+        }
+        urls.truncate(2);
+        urls
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MultivibeEnterResult {
+    Joined(Box<MultivibeRoom>),
+    Duplicate { existing_room_id: String },
+}
+
+/// Extracts a clean Multivibe room UUID from either a full Yandex Music link
+/// (`https://music.yandex.ru/multivibe/<uuid>?...`) or a raw UUID string.
+pub fn parse_multivibe_room_id(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let candidate = if let Some(idx) = trimmed.find("multivibe/") {
+        &trimmed[idx + "multivibe/".len()..]
+    } else {
+        trimmed
+    };
+    let segment = candidate
+        .split(['?', '#', '/', ' ', '\n', '\r', '\t'])
+        .next()
+        .unwrap_or("")
+        .trim();
+    if segment.len() < 8
+        || !segment
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return None;
+    }
+    Some(segment.to_string())
+}
+
 #[cfg(test)]
 mod tests {
-    use super::Track;
+    use super::{parse_multivibe_room_id, MultivibeRoom, Track};
+
+    #[test]
+    fn multivibe_room_deserializes_live_payload_and_parses_links() {
+        let raw = r#"[{
+            "id": "4fd504fb-3d97-4d26-84a1-722f874233b6",
+            "name": "Alice x Bob",
+            "owner": {
+                "name": "Alice",
+                "cover": {"uri": "https://avatars.mds.yandex.net/get-yapic/1/a/%%"},
+                "status": "ACTIVE"
+            },
+            "members": [
+                {"name": "Alice", "cover": {"uri": "https://avatars.mds.yandex.net/get-yapic/1/a/%%"}, "status": "ACTIVE"},
+                {"uid": 42, "name": "Bob", "cover": {"uri": "https://avatars.mds.yandex.net/get-yapic/2/b/%%"}, "status": "ACTIVE"}
+            ],
+            "wave": {
+                "name": "Alice x Bob",
+                "description": "Моя волна на двоих",
+                "type": "multivibe",
+                "seeds": ["multivibe:aaa", "multivibe:bbb"]
+            },
+            "status": "ENABLED",
+            "timestamp": "2026-11-14T12:03:57Z"
+        }]"#;
+        let rooms: Vec<MultivibeRoom> = serde_json::from_str(raw).unwrap();
+        assert_eq!(rooms.len(), 1);
+        let r = &rooms[0];
+        assert_eq!(r.display_name(), "Alice x Bob");
+        assert!(r.is_ready());
+        assert_eq!(
+            r.invite_url(),
+            "https://music.yandex.ru/multivibe/4fd504fb-3d97-4d26-84a1-722f874233b6"
+        );
+        assert_eq!(r.avatar_urls(100).len(), 2);
+        assert!(r.avatar_urls(100)[0].ends_with("/100x100"));
+
+        assert_eq!(
+            parse_multivibe_room_id(
+                "https://music.yandex.ru/multivibe/4fd504fb-3d97-4d26-84a1-722f874233b6?utm_source=share"
+            )
+            .as_deref(),
+            Some("4fd504fb-3d97-4d26-84a1-722f874233b6")
+        );
+        assert_eq!(
+            parse_multivibe_room_id("  4fd504fb-3d97-4d26-84a1-722f874233b6  ").as_deref(),
+            Some("4fd504fb-3d97-4d26-84a1-722f874233b6")
+        );
+        assert!(parse_multivibe_room_id("   ").is_none());
+        assert!(parse_multivibe_room_id("https://music.yandex.ru/multivibe/").is_none());
+    }
 
     #[test]
     fn track_explicit_clean_and_substituted_helpers() {

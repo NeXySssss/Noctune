@@ -251,6 +251,9 @@ pub(super) enum InputModal {
     RenameWavePreset {
         preset_id: String,
     },
+    RenameMultivibeRoom {
+        room_id: String,
+    },
     SaveQueueAsPlaylist,
     AddTrackTag {
         track_id: String,
@@ -289,6 +292,7 @@ pub(super) enum ActiveField {
     Search,
     LikesFilter,
     WaveStationSearch,
+    MultivibeJoin,
     AiPlaylistPrompt,
     AiPlaylistGenreSearch,
     AiPlaylistTitle,

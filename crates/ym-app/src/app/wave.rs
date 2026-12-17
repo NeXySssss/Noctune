@@ -553,6 +553,9 @@ impl YmApp {
                 .child(xy_card)
         };
 
+        // ── 02b. Official "My Wave for Two" (Multivibe /wave/rooms) ──
+        let multivibe_block = self.render_wave_multivibe_block(accent, surface, surface_2, cx);
+
         // ── 03. Unified Presets & Recents Strip (2px Underline Tabs) ──
         let presets_block = self.render_wave_presets_block(accent, surface, surface_2, cx);
 
@@ -573,6 +576,7 @@ impl YmApp {
                     .px_7()
                     .pt_1()
                     .child(bento_row)
+                    .child(multivibe_block)
                     .child(presets_block)
                     .child(catalog_block),
             )
@@ -2176,5 +2180,482 @@ impl YmApp {
                     .child(div().w_full().h(px(1.)).bg(rgba(0xffffff0d))),
             )
             .child(body)
+    }
+
+    /// Official Yandex Music "Моя волна на двоих" (`GET/POST/PUT /wave/rooms`).
+    fn render_wave_multivibe_block(
+        &self,
+        accent: Hsla,
+        surface: Hsla,
+        surface_2: Hsla,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let ink = theme::text_on_accent();
+        let accent_hover = theme::accent_gold_hover();
+        let rooms = &self.ui.multivibe_rooms;
+
+        let header = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_0p5()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_base()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme::white())
+                                    .child("Моя волна на двоих"),
+                            )
+                            .when(!rooms.is_empty(), |d| {
+                                d.child(
+                                    div()
+                                        .px_1p5()
+                                        .py(px(1.))
+                                        .rounded(px(5.))
+                                        .bg(theme::with_alpha(accent, 0.16))
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(accent)
+                                        .child(rooms.len().to_string()),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme::text_muted())
+                            .child("Официальное объединение вкусов с другом — ссылки работают и в Яндекс Музыке"),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .id("mv_create_btn")
+                            .h(px(30.))
+                            .px_3()
+                            .rounded(px(7.))
+                            .bg(accent)
+                            .hover(move |s| s.bg(accent_hover))
+                            .active(|s| s.opacity(0.78))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.show_toast("Создаю волну на двоих…");
+                                let c = this.core.clone();
+                                this.rt.spawn(async move { c.create_multivibe_room().await });
+                                cx.notify();
+                            }))
+                            .child(icon(Icon::Plus, 13.0, ink))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(ink)
+                                    .whitespace_nowrap()
+                                    .child("Создать на двоих"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("mv_refresh_btn")
+                            .size(px(30.))
+                            .rounded(px(7.))
+                            .bg(surface_2)
+                            .hover(|s| s.bg(theme::bg_chip_hover()))
+                            .active(|s| s.opacity(0.75))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let c = this.core.clone();
+                                this.rt.spawn(async move { c.refresh_multivibe_rooms().await });
+                                cx.notify();
+                            }))
+                            .child(icon(Icon::Repeat, 13.0, theme::text_secondary())),
+                    ),
+            );
+
+        // Join by friend's invite link (`https://music.yandex.ru/multivibe/<uuid>`)
+        let join_focused = self.active_field == ActiveField::MultivibeJoin;
+        let join_row = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .child(
+                div()
+                    .id("mv_join_input")
+                    .flex_1()
+                    .min_w(px(220.))
+                    .h(px(32.))
+                    .px_3()
+                    .rounded(px(7.))
+                    .bg(theme::bg_input())
+                    .border_1()
+                    .border_color(if join_focused {
+                        accent
+                    } else {
+                        theme::hairline()
+                    })
+                    .cursor_text()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.active_field = ActiveField::MultivibeJoin;
+                        this.focus_handle.focus(window, cx);
+                        cx.notify();
+                    }))
+                    .child(icon(Icon::Link, 13.0, theme::text_muted()))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_xs()
+                            .text_color(if self.multivibe_join_input.is_empty() {
+                                theme::text_muted()
+                            } else {
+                                theme::white()
+                            })
+                            .child(if self.multivibe_join_input.is_empty() {
+                                "Вставь ссылку друга: https://music.yandex.ru/multivibe/…".to_string()
+                            } else {
+                                format!(
+                                    "{}{}",
+                                    self.multivibe_join_input,
+                                    if join_focused { "|" } else { "" }
+                                )
+                            }),
+                    )
+                    .when(!self.multivibe_join_input.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .id("mv_join_clear")
+                                .p_0p5()
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.multivibe_join_input.clear();
+                                    cx.notify();
+                                }))
+                                .child(icon(Icon::Close, 11.0, theme::text_muted())),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .id("mv_join_btn")
+                    .h(px(32.))
+                    .px_3()
+                    .rounded(px(7.))
+                    .bg(surface_2)
+                    .hover(|s| s.bg(theme::bg_chip_hover()))
+                    .active(|s| s.opacity(0.75))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let link = this.multivibe_join_input.trim().to_string();
+                        if link.is_empty() {
+                            this.show_toast("Вставь ссылку вида https://music.yandex.ru/multivibe/…");
+                            cx.notify();
+                            return;
+                        }
+                        this.multivibe_join_input.clear();
+                        this.active_field = ActiveField::None;
+                        let c = this.core.clone();
+                        this.rt.spawn(async move { c.enter_multivibe_room(link).await });
+                        cx.notify();
+                    }))
+                    .child(icon(Icon::Wave, 13.0, accent))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::white())
+                            .whitespace_nowrap()
+                            .child("Объединить"),
+                    ),
+            );
+
+        let rooms_body = if rooms.is_empty() {
+            div()
+                .py_2()
+                .text_xs()
+                .text_color(theme::text_muted())
+                .child(if !self.rotor_catalog_loaded {
+                    "Загружаю совместные волны…"
+                } else {
+                    "Пока нет совместных волн — нажми «Создать на двоих» и отправь ссылку другу."
+                })
+        } else {
+            let mut grid = div().flex().flex_wrap().gap_2p5();
+            for (ri, room) in rooms.iter().enumerate() {
+                let title = room.display_name();
+                let ready = room.is_ready();
+                let seeds = room.seeds().to_vec();
+                let is_playing_this = self.ui.wave_active
+                    && !self.ui.wave_generative_active
+                    && self.ui.is_playing
+                    && !seeds.is_empty()
+                    && self.active_wave_seeds.len() == seeds.len()
+                    && seeds.iter().all(|s| self.active_wave_seeds.contains(s));
+                let avatars = room.avatar_urls(100);
+                let first_av = avatars.first().cloned();
+                let second_av = avatars.get(1).cloned();
+                let status_txt = if is_playing_this {
+                    "Сейчас играет".to_string()
+                } else if ready {
+                    "Волна на двоих · готова".to_string()
+                } else {
+                    "Ожидает друга — отправь ссылку".to_string()
+                };
+
+                let av_stack = div()
+                    .flex()
+                    .items_center()
+                    .flex_shrink_0()
+                    .child(
+                        div()
+                            .size(px(36.))
+                            .rounded_full()
+                            .overflow_hidden()
+                            .border_2()
+                            .border_color(surface)
+                            .bg(theme::with_alpha(accent, 0.16))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(if first_av.is_some() {
+                                self.cover_img(first_av.clone(), 34.0, 17.0).into_any_element()
+                            } else {
+                                icon(Icon::Artist, 15.0, accent).into_any_element()
+                            }),
+                    )
+                    .child(
+                        div()
+                            .ml(px(-10.))
+                            .size(px(36.))
+                            .rounded_full()
+                            .overflow_hidden()
+                            .border_2()
+                            .border_color(surface)
+                            .bg(theme::bg_chip())
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(if second_av.is_some() {
+                                self.cover_img(second_av, 34.0, 17.0).into_any_element()
+                            } else {
+                                icon(Icon::Plus, 13.0, theme::text_muted()).into_any_element()
+                            }),
+                    );
+
+                let invite_url = room.invite_url();
+                let room_id_rename = room.id.clone();
+                let room_title_rename = title.clone();
+                let room_id_exit = room.id.clone();
+                let play_title = title.clone();
+                let play_seeds = seeds.clone();
+                let play_cov = first_av;
+
+                let mut card_actions = div().flex().items_center().gap_1p5().flex_shrink_0();
+                if ready {
+                    card_actions = card_actions.child(
+                        div()
+                            .id(SharedString::from(format!("mv_play_{ri}")))
+                            .h(px(28.))
+                            .px_2p5()
+                            .rounded(px(7.))
+                            .bg(accent)
+                            .hover(move |s| s.bg(accent_hover))
+                            .active(|s| s.opacity(0.78))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if is_playing_this {
+                                    this.core.toggle_play_pause();
+                                    cx.notify();
+                                } else {
+                                    this.start_wave_full(
+                                        play_seeds.clone(),
+                                        play_title.clone(),
+                                        Some("Моя волна на двоих".into()),
+                                        play_cov.clone(),
+                                        cx,
+                                    );
+                                }
+                            }))
+                            .child(icon(
+                                if is_playing_this { Icon::Pause } else { Icon::Play },
+                                11.0,
+                                ink,
+                            ))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(ink)
+                                    .whitespace_nowrap()
+                                    .child(if is_playing_this { "Пауза" } else { "Слушать" }),
+                            ),
+                    );
+                }
+
+                card_actions = card_actions
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("mv_copy_{ri}")))
+                            .size(px(28.))
+                            .rounded(px(7.))
+                            .bg(surface_2)
+                            .hover(|s| s.bg(theme::bg_chip_hover()))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                    invite_url.clone(),
+                                ));
+                                this.show_toast("Ссылка на волну скопирована");
+                                cx.notify();
+                            }))
+                            .child(icon(Icon::Link, 12.5, theme::text_secondary())),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("mv_ren_{ri}")))
+                            .size(px(28.))
+                            .rounded(px(7.))
+                            .bg(surface_2)
+                            .hover(|s| s.bg(theme::bg_chip_hover()))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_input_modal(
+                                    InputModal::RenameMultivibeRoom {
+                                        room_id: room_id_rename.clone(),
+                                    },
+                                    room_title_rename.clone(),
+                                    window,
+                                    cx,
+                                );
+                            }))
+                            .child(icon(Icon::Edit, 12.5, theme::text_secondary())),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("mv_exit_{ri}")))
+                            .size(px(28.))
+                            .rounded(px(7.))
+                            .bg(theme::with_alpha(theme::danger_red(), 0.14))
+                            .hover(|s| s.bg(theme::with_alpha(theme::danger_red(), 0.28)))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let c = this.core.clone();
+                                let rid = room_id_exit.clone();
+                                this.rt.spawn(async move { c.exit_multivibe_room(rid).await });
+                                cx.notify();
+                            }))
+                            .child(icon(Icon::Trash, 12.0, theme::white())),
+                    );
+
+                grid = grid.child(
+                    div()
+                        .id(SharedString::from(format!("mv_card_{ri}")))
+                        .flex_1()
+                        .min_w(px(300.))
+                        .p_3()
+                        .rounded(px(10.))
+                        .bg(theme::bg_recessed())
+                        .border_1()
+                        .border_color(if is_playing_this {
+                            theme::with_alpha(accent, 0.45)
+                        } else {
+                            theme::hairline()
+                        })
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .gap_2p5()
+                                .child(av_stack)
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_0p5()
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .text_sm()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme::white())
+                                                .child(title),
+                                        )
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .text_xs()
+                                                .text_color(if is_playing_this {
+                                                    accent
+                                                } else {
+                                                    theme::text_muted()
+                                                })
+                                                .child(status_txt),
+                                        ),
+                                ),
+                        )
+                        .child(card_actions),
+                );
+            }
+            grid
+        };
+
+        div()
+            .p_5()
+            .rounded(px(12.))
+            .bg(surface)
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(header)
+            .child(join_row)
+            .child(rooms_body)
     }
 }

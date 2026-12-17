@@ -568,31 +568,40 @@ impl PlayerCore {
     }
 
     /// Load all 700 official Rotor stations, personal dashboard, cross-device last wave,
-    /// and the current 2D Mood/Energy (1..4) levels for `user:onyourwave`.
+    /// current 2D Mood/Energy (1..4) levels for `user:onyourwave`, and "My Wave for Two" rooms.
     pub async fn load_rotor_catalog(self: &Arc<Self>) {
         let Some(cli) = self.client() else { return };
-        let (stations_res, dash_res, last_res, info_res) = tokio::join!(
+        let (stations_res, dash_res, last_res, info_res, mv_res) = tokio::join!(
             cli.rotor_stations_list(),
             cli.rotor_stations_dashboard(),
             cli.rotor_wave_last(),
             cli.rotor_station_info("user:onyourwave"),
+            cli.get_multivibe_rooms(),
         );
         let stations = stations_res.unwrap_or_default();
         let dashboard = dash_res.map(|d| d.stations).unwrap_or_default();
         let last_wave = last_res.ok().flatten();
+        let mv_rooms = mv_res.ok();
         let (mood_lvl, energy_lvl) = {
             let mut st = self.state.write();
             if let Ok(Some(info)) = info_res
-                && let Some(ref s) = info.settings {
-                    if let Some(m) = s.mood {
-                        st.settings.wave_mood_level = m.clamp(1, 4);
-                    }
-                    if let Some(e) = s.energy {
-                        st.settings.wave_energy_level = e.clamp(1, 4);
-                    }
+                && let Some(ref s) = info.settings
+            {
+                if let Some(m) = s.mood {
+                    st.settings.wave_mood_level = m.clamp(1, 4);
                 }
+                if let Some(e) = s.energy {
+                    st.settings.wave_energy_level = e.clamp(1, 4);
+                }
+            }
+            if let Some(ref rooms) = mv_rooms {
+                st.multivibe_rooms = rooms.clone();
+            }
             (st.settings.wave_mood_level, st.settings.wave_energy_level)
         };
+        if let Some(rooms) = mv_rooms {
+            self.emit(CoreNotification::MultivibeRoomsLoaded(rooms));
+        }
         self.emit(CoreNotification::RotorCatalogLoaded {
             stations,
             dashboard,
@@ -809,6 +818,147 @@ impl PlayerCore {
             Err(e) => {
                 self.emit(CoreNotification::Toast(format!(
                     "Ошибка создания плейлиста: {e}"
+                )));
+            }
+        }
+    }
+
+    // ─────────────────────────── Multivibe ("Моя волна на двоих") ───────────────────────────
+
+    pub async fn refresh_multivibe_rooms(self: &Arc<Self>) {
+        let Some(cli) = self.client() else { return };
+        match cli.get_multivibe_rooms().await {
+            Ok(rooms) => {
+                self.state.write().multivibe_rooms = rooms.clone();
+                self.emit(CoreNotification::MultivibeRoomsLoaded(rooms));
+            }
+            Err(e) => {
+                tracing::warn!("refresh_multivibe_rooms failed: {e}");
+                self.emit(CoreNotification::Toast(format!(
+                    "Не удалось загрузить совместные волны: {e}"
+                )));
+            }
+        }
+    }
+
+    pub async fn create_multivibe_room(self: &Arc<Self>) {
+        let Some(cli) = self.client() else {
+            self.emit(CoreNotification::Toast("Сначала войди в аккаунт".into()));
+            return;
+        };
+        match cli.create_multivibe_room().await {
+            Ok(room) => {
+                let rooms = cli.get_multivibe_rooms().await.unwrap_or_else(|_| {
+                    let mut list = self.state.read().multivibe_rooms.clone();
+                    if !list.iter().any(|r| r.id == room.id) {
+                        list.insert(0, room.clone());
+                    }
+                    list
+                });
+                self.state.write().multivibe_rooms = rooms.clone();
+                self.emit(CoreNotification::MultivibeRoomsLoaded(rooms));
+                self.emit(CoreNotification::MultivibeRoomCreated(room));
+            }
+            Err(e) => {
+                self.emit(CoreNotification::Toast(format!(
+                    "Не удалось создать волну на двоих: {e}"
+                )));
+            }
+        }
+    }
+
+    pub async fn enter_multivibe_room(self: &Arc<Self>, raw_input: String) {
+        let Some(cli) = self.client() else {
+            self.emit(CoreNotification::Toast("Сначала войди в аккаунт".into()));
+            return;
+        };
+        let Some(room_id) = ym_api::parse_multivibe_room_id(&raw_input) else {
+            self.emit(CoreNotification::Toast(
+                "Вставь ссылку вида https://music.yandex.ru/multivibe/... или UUID комнаты".into(),
+            ));
+            return;
+        };
+        match cli.enter_multivibe_room(&room_id).await {
+            Ok(ym_api::MultivibeEnterResult::Joined(room)) => {
+                let room = *room;
+                let name = room.display_name();
+                let rooms = cli.get_multivibe_rooms().await.unwrap_or_else(|_| {
+                    let mut list = self.state.read().multivibe_rooms.clone();
+                    list.retain(|r| r.id != room.id);
+                    list.insert(0, room.clone());
+                    list
+                });
+                self.state.write().multivibe_rooms = rooms.clone();
+                self.emit(CoreNotification::MultivibeRoomsLoaded(rooms));
+                self.emit(CoreNotification::Toast(format!(
+                    "Волны объединены: «{name}»!"
+                )));
+            }
+            Ok(ym_api::MultivibeEnterResult::Duplicate { existing_room_id }) => {
+                let rooms = cli.get_multivibe_rooms().await.unwrap_or_default();
+                let existing_name = rooms
+                    .iter()
+                    .find(|r| r.id == existing_room_id)
+                    .map(|r| r.display_name());
+                self.state.write().multivibe_rooms = rooms.clone();
+                self.emit(CoreNotification::MultivibeRoomsLoaded(rooms));
+                let msg = match existing_name {
+                    Some(n) => format!("У вас уже есть совместная волна «{n}»"),
+                    None => "Вы уже объединили волны с этим другом".to_string(),
+                };
+                self.emit(CoreNotification::Toast(msg));
+            }
+            Err(e) => {
+                self.emit(CoreNotification::Toast(format!(
+                    "Не удалось объединить волны: {e}"
+                )));
+            }
+        }
+    }
+
+    pub async fn rename_multivibe_room(self: &Arc<Self>, room_id: String, new_name: String) {
+        let Some(cli) = self.client() else { return };
+        let clean = new_name.trim().to_string();
+        if clean.is_empty() {
+            return;
+        }
+        match cli.rename_multivibe_room(&room_id, &clean).await {
+            Ok(updated) => {
+                let rooms = {
+                    let mut st = self.state.write();
+                    if let Some(slot) = st.multivibe_rooms.iter_mut().find(|r| r.id == room_id) {
+                        *slot = updated;
+                    }
+                    st.multivibe_rooms.clone()
+                };
+                self.emit(CoreNotification::MultivibeRoomsLoaded(rooms));
+                self.emit(CoreNotification::Toast(format!(
+                    "Совместная волна переименована в «{clean}»"
+                )));
+            }
+            Err(e) => {
+                self.emit(CoreNotification::Toast(format!(
+                    "Не удалось переименовать волну: {e}"
+                )));
+            }
+        }
+    }
+
+    pub async fn exit_multivibe_room(self: &Arc<Self>, room_id: String) {
+        let Some(cli) = self.client() else { return };
+        match cli.exit_multivibe_room(&room_id).await {
+            Ok(()) => {
+                let rooms = {
+                    let mut st = self.state.write();
+                    st.multivibe_rooms.retain(|r| r.id != room_id);
+                    st.multivibe_rooms.clone()
+                };
+                self.emit(CoreNotification::MultivibeRoomsLoaded(rooms));
+                self.emit(CoreNotification::Toast("Вы вышли из совместной волны".into()));
+            }
+            Err(e) => {
+                self.emit(CoreNotification::Toast(format!(
+                    "Не удалось выйти из комнаты: {e}"
                 )));
             }
         }

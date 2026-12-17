@@ -9,6 +9,19 @@ use std::time::Duration;
 
 pub const API_BASE: &str = "https://api.music.yandex.net";
 
+/// Deserializes either a bare JSON payload or a `{"result": ...}` envelope.
+fn parse_maybe_wrapped_json<T: DeserializeOwned>(text: &str) -> Result<T> {
+    if let Ok(parsed) = serde_json::from_str::<T>(text) {
+        return Ok(parsed);
+    }
+    let val: serde_json::Value = serde_json::from_str(text)
+        .with_context(|| format!("Invalid JSON from Yandex API: {}", &text[..text.len().min(200)]))?;
+    if let Some(inner) = val.get("result") {
+        return Ok(serde_json::from_value(inner.clone())?);
+    }
+    Ok(serde_json::from_value(val)?)
+}
+
 #[derive(Clone)]
 pub struct YmClient {
     http: Client,
@@ -69,16 +82,7 @@ impl YmClient {
         if !status.is_success() {
             anyhow::bail!("Yandex API HTTP {}: {}", status.as_u16(), &text[..text.len().min(300)]);
         }
-        // Some endpoints occasionally wrap in {"result": ...} even with header; handle both.
-        if let Ok(parsed) = serde_json::from_str::<T>(&text) {
-            return Ok(parsed);
-        }
-        let val: serde_json::Value = serde_json::from_str(&text)
-            .with_context(|| format!("Invalid JSON from Yandex API: {}", &text[..text.len().min(200)]))?;
-        if let Some(inner) = val.get("result") {
-            return Ok(serde_json::from_value(inner.clone())?);
-        }
-        Ok(serde_json::from_value(val)?)
+        parse_maybe_wrapped_json(&text)
     }
 
     pub async fn account_status(&self) -> Result<AccountStatus> {
@@ -557,6 +561,114 @@ impl YmClient {
         let _: serde_json::Value = self
             .send_json(self.request(Method::POST, &path).json(&body))
             .await?;
+        Ok(())
+    }
+
+    // ─────────────────────────── Multivibe ("Моя волна на двоих") ───────────────────────────
+
+    fn multivibe_request(&self, method: Method, path: &str) -> RequestBuilder {
+        self.request(method, path)
+            .header("X-Yandex-Music-Without-Invocation-Info", "true")
+    }
+
+    /// List all "My Wave for Two" rooms (`GET /wave/rooms`).
+    pub async fn get_multivibe_rooms(&self) -> Result<Vec<MultivibeRoom>> {
+        self.send_json(self.multivibe_request(Method::GET, "wave/rooms"))
+            .await
+    }
+
+    /// Fetch details for a single "My Wave for Two" room (`GET /wave/rooms/{roomId}`).
+    pub async fn get_multivibe_room(&self, room_id: &str) -> Result<MultivibeRoom> {
+        let path = format!("wave/rooms/{room_id}");
+        self.send_json(self.multivibe_request(Method::GET, &path))
+            .await
+    }
+
+    /// Create a new "My Wave for Two" invite room (`POST /wave/rooms`).
+    pub async fn create_multivibe_room(&self) -> Result<MultivibeRoom> {
+        let resp = self
+            .multivibe_request(Method::POST, "wave/rooms")
+            .send()
+            .await?;
+        let status = resp.status();
+        let text = resp.text().await?;
+        if !status.is_success() {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&text)
+                && val.get("name").and_then(|v| v.as_str()) == Some("ROOM_LIMIT_EXCEEDED")
+            {
+                anyhow::bail!(
+                    "Достигнут лимит совместных волн в Яндекс Музыке — удали лишнюю комнату"
+                );
+            }
+            anyhow::bail!(
+                "Yandex API HTTP {}: {}",
+                status.as_u16(),
+                &text[..text.len().min(300)]
+            );
+        }
+        parse_maybe_wrapped_json(&text)
+    }
+
+    /// Accept a friend's invite link and merge waves (`PUT /wave/rooms/{roomId}/enter`).
+    pub async fn enter_multivibe_room(&self, room_id: &str) -> Result<MultivibeEnterResult> {
+        let path = format!("wave/rooms/{room_id}/enter");
+        let resp = self.multivibe_request(Method::PUT, &path).send().await?;
+        let status = resp.status();
+        let text = resp.text().await?;
+        if !status.is_success() {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) {
+                match val.get("name").and_then(|v| v.as_str()) {
+                    Some("ROOM_DUPLICATION") => {
+                        let existing_room_id = val
+                            .pointer("/details/correctRoomId")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or(room_id)
+                            .to_string();
+                        return Ok(MultivibeEnterResult::Duplicate { existing_room_id });
+                    }
+                    Some("ROOM_LIMIT_EXCEEDED") => {
+                        anyhow::bail!(
+                            "Достигнут лимит совместных волн в Яндекс Музыке — удали лишнюю комнату"
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            anyhow::bail!(
+                "Yandex API HTTP {}: {}",
+                status.as_u16(),
+                &text[..text.len().min(300)]
+            );
+        }
+        let room: MultivibeRoom = parse_maybe_wrapped_json(&text)?;
+        Ok(MultivibeEnterResult::Joined(Box::new(room)))
+    }
+
+    /// Rename a "My Wave for Two" room (`PUT /wave/rooms/{roomId}`).
+    pub async fn rename_multivibe_room(
+        &self,
+        room_id: &str,
+        new_name: &str,
+    ) -> Result<MultivibeRoom> {
+        let path = format!("wave/rooms/{room_id}");
+        let body = json!({ "name": new_name });
+        self.send_json(self.multivibe_request(Method::PUT, &path).json(&body))
+            .await
+    }
+
+    /// Leave / remove a "My Wave for Two" room (`PUT /wave/rooms/{roomId}/exit`).
+    pub async fn exit_multivibe_room(&self, room_id: &str) -> Result<()> {
+        let path = format!("wave/rooms/{room_id}/exit");
+        let resp = self.multivibe_request(Method::PUT, &path).send().await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let text = resp.text().await.unwrap_or_default();
+            anyhow::bail!(
+                "Yandex API HTTP {}: {}",
+                status.as_u16(),
+                &text[..text.len().min(300)]
+            );
+        }
         Ok(())
     }
 

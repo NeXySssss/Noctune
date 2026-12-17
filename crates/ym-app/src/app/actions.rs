@@ -180,6 +180,19 @@ impl YmApp {
             CoreNotification::LastWaveUpdated(last) => {
                 self.rotor_last_wave = last;
             }
+            CoreNotification::MultivibeRoomsLoaded(rooms) => {
+                for r in &rooms {
+                    for av in r.avatar_urls(100) {
+                        self.request_cover(Some(av));
+                    }
+                }
+                self.ui.multivibe_rooms = rooms;
+            }
+            CoreNotification::MultivibeRoomCreated(room) => {
+                let url = room.invite_url();
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(url));
+                self.show_toast("Ссылка «Моя волна на двоих» скопирована — отправь другу!");
+            }
             CoreNotification::AiPlaylistGenerated(gen_pl) => {
                 self.ai_pl_generating = false;
                 self.ai_pl_saving = false;
@@ -632,6 +645,13 @@ impl YmApp {
                         }
                     });
                     self.show_toast(format!("Пресет переименован в «{value}»"));
+                }
+            }
+            InputModal::RenameMultivibeRoom { room_id } => {
+                if !value.is_empty() {
+                    let c = self.core.clone();
+                    self.rt
+                        .spawn(async move { c.rename_multivibe_room(room_id, value).await });
                 }
             }
             InputModal::SaveQueueAsPlaylist => {
@@ -1238,6 +1258,16 @@ impl YmApp {
                         }
                     }
                     ActiveField::ModalInput => self.submit_input_modal(cx),
+                    ActiveField::MultivibeJoin => {
+                        let link = self.multivibe_join_input.trim().to_string();
+                        if !link.is_empty() {
+                            self.multivibe_join_input.clear();
+                            self.active_field = ActiveField::None;
+                            let c = self.core.clone();
+                            self.rt.spawn(async move { c.enter_multivibe_room(link).await });
+                            cx.notify();
+                        }
+                    }
                     ActiveField::AiPlaylistPrompt => self.trigger_ai_playlist_generate(cx),
                     ActiveField::AiPlaylistGenreSearch => {
                         self.active_field = ActiveField::None;
@@ -1373,6 +1403,7 @@ impl YmApp {
             ActiveField::Search => &mut self.search_query,
             ActiveField::LikesFilter => &mut self.likes_filter,
             ActiveField::WaveStationSearch => &mut self.wave_station_search,
+            ActiveField::MultivibeJoin => &mut self.multivibe_join_input,
             ActiveField::AiPlaylistPrompt => &mut self.ai_pl_prompt,
             ActiveField::AiPlaylistGenreSearch => &mut self.ai_pl_genre_query,
             ActiveField::AiPlaylistTitle => &mut self.ai_pl_title_input,

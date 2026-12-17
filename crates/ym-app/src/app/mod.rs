@@ -87,6 +87,7 @@ pub struct YmApp {
     wave_presets_tab: WavePresetsTab,
     wave_catalog_tab: WaveCatalogTab,
     wave_station_search: String,
+    multivibe_join_input: String,
     wave_base_seed: Option<(String, String)>,
     selected_wave_seeds: HashSet<String>,
     // Native AI Playlist Studio
@@ -304,6 +305,7 @@ impl YmApp {
             wave_presets_tab: WavePresetsTab::Saved,
             wave_catalog_tab: WaveCatalogTab::Dashboard,
             wave_station_search: String::new(),
+            multivibe_join_input: String::new(),
             wave_base_seed: None,
             selected_wave_seeds: HashSet::new(),
             ai_pl_prompt: String::new(),
@@ -625,6 +627,9 @@ impl YmApp {
                         }
                         if snap.wave_session_id != this.ui.wave_session_id {
                             this.ui.wave_session_id = snap.wave_session_id.clone();
+                        }
+                        if snap.multivibe_rooms != this.ui.multivibe_rooms {
+                            this.ui.multivibe_rooms = snap.multivibe_rooms.clone();
                         }
                         this.ui.queue_index = snap.queue_index;
                         if snap.quality_badge != this.ui.quality_badge {
