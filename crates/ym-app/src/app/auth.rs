@@ -4,11 +4,23 @@ use ym_api::{
     discover_external_token, encode_qr_matrix, oauth_authorize_url, parse_token_input,
     DeviceCodeResponse,
 };
-use ym_core::DeviceLoginPoll;
+use ym_core::{DeviceLoginPoll, MagicQrLoginPoll};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum AuthTab {
+    #[default]
+    Qr,
+    DeviceCode,
+    Token,
+}
+
+pub(super) struct MagicQrUiState {
+    pub qr: Option<(usize, Vec<bool>)>,
+    pub expires_at: Instant,
+}
 
 pub(super) struct DeviceAuthState {
     pub code: DeviceCodeResponse,
-    pub qr: Option<(usize, Vec<bool>)>,
     pub expires_at: Instant,
     pub code_copied: bool,
 }
@@ -34,7 +46,7 @@ fn render_qr_canvas(side: usize, modules: Arc<Vec<bool>>) -> impl IntoElement {
             }
             let avail_w = f32::from(bounds.size.width);
             let avail_h = f32::from(bounds.size.height);
-            let cell = (avail_w.min(avail_h) / side as f32).floor().max(2.0);
+            let cell = (avail_w.min(avail_h) / side as f32).floor().max(1.0);
             let total = cell * side as f32;
             let origin_x = f32::from(bounds.origin.x) + ((avail_w - total) * 0.5).floor();
             let origin_y = f32::from(bounds.origin.y) + ((avail_h - total) * 0.5).floor();
@@ -48,14 +60,16 @@ fn render_qr_canvas(side: usize, modules: Arc<Vec<bool>>) -> impl IntoElement {
                         x += 1;
                         continue;
                     }
-                    // Coalesce adjacent dark modules on the same row into one quad for fewer draws.
                     let start_x = x;
                     while x < side && modules[row + x] {
                         x += 1;
                     }
                     let run = (x - start_x) as f32;
                     let rect = Bounds::new(
-                        point(px(origin_x + start_x as f32 * cell), px(origin_y + y as f32 * cell)),
+                        point(
+                            px(origin_x + start_x as f32 * cell),
+                            px(origin_y + y as f32 * cell),
+                        ),
                         size(px(run * cell), px(cell)),
                     );
                     window.paint_quad(fill(rect, ink));
@@ -67,74 +81,58 @@ fn render_qr_canvas(side: usize, modules: Arc<Vec<bool>>) -> impl IntoElement {
 }
 
 impl YmApp {
-    pub(super) fn cancel_device_auth(&mut self) {
+    pub(super) fn cancel_auth_flows(&mut self) {
         self.auth_epoch = self.auth_epoch.wrapping_add(1);
+        self.auth_qr = None;
         self.auth_device = None;
-        self.auth_device_loading = false;
+        self.auth_flow_loading = false;
     }
 
-    pub(super) fn start_device_auth(&mut self, clear_error: bool, cx: &mut Context<Self>) {
-        self.auth_epoch = self.auth_epoch.wrapping_add(1);
-        let epoch = self.auth_epoch;
-        self.auth_device = None;
-        self.auth_device_loading = true;
-        if clear_error {
-            self.auth_error = None;
+    pub(super) fn set_auth_tab(&mut self, tab: AuthTab, cx: &mut Context<Self>) {
+        if self.auth_tab == tab {
+            return;
         }
+        self.auth_tab = tab;
+        self.auth_error = None;
+        self.active_field = if tab == AuthTab::Token {
+            ActiveField::AuthToken
+        } else {
+            ActiveField::None
+        };
+        match tab {
+            AuthTab::Qr => self.start_magic_qr_auth(true, cx),
+            AuthTab::DeviceCode => self.start_device_auth(true, cx),
+            AuthTab::Token => {
+                self.cancel_auth_flows();
+                cx.notify();
+            }
+        }
+    }
 
-        let core = self.core.clone();
-        let rt = self.rt.clone();
-        cx.spawn(async move |this, cx| {
-            let res = rt.spawn(async move { core.start_device_login().await }).await;
-            let _ = this.update(cx, |this, cx| {
-                if this.auth_epoch != epoch || !this.auth_required {
-                    return;
-                }
-                this.auth_device_loading = false;
-                match res {
-                    Ok(Ok(code)) => {
-                        let url = code.verification_url_complete();
-                        let qr = encode_qr_matrix(&url);
-                        let expires_at = Instant::now() + Duration::from_secs(code.expires_in_secs);
-                        this.auth_device = Some(DeviceAuthState {
-                            code,
-                            qr,
-                            expires_at,
-                            code_copied: false,
-                        });
-                        this.spawn_device_auth_poller(epoch, cx);
-                    }
-                    Ok(Err(e)) => {
-                        this.auth_error = Some(format!("Не удалось получить код Яндекс ID: {e}"));
-                    }
-                    Err(e) => {
-                        this.auth_error = Some(format!("Ошибка запроса кода: {e}"));
-                    }
+    pub(super) fn start_active_auth_flow(&mut self, clear_error: bool, cx: &mut Context<Self>) {
+        match self.auth_tab {
+            AuthTab::Qr => self.start_magic_qr_auth(clear_error, cx),
+            AuthTab::DeviceCode => self.start_device_auth(clear_error, cx),
+            AuthTab::Token => {
+                self.cancel_auth_flows();
+                if clear_error {
+                    self.auth_error = None;
                 }
                 cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
+            }
+        }
     }
 
-    fn spawn_device_auth_poller(&mut self, epoch: u64, cx: &mut Context<Self>) {
-        let Some(ref dev) = self.auth_device else {
-            return;
-        };
-        let device_code = dev.code.device_code.clone();
-        let mut interval_secs = dev.code.interval_secs.max(2);
-        let expires_at = dev.expires_at;
-        let core = self.core.clone();
-        let rt = self.rt.clone();
-
-        // 1-second UI countdown ticker while device code is displayed.
+    fn spawn_countdown_ticker(&self, epoch: u64, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_secs(1)).await;
                 let keep_going = this
                     .update(cx, |this, cx| {
-                        if this.auth_epoch != epoch || !this.auth_required || this.auth_device.is_none() {
+                        if this.auth_epoch != epoch
+                            || !this.auth_required
+                            || (this.auth_qr.is_none() && this.auth_device.is_none())
+                        {
                             return false;
                         }
                         cx.notify();
@@ -147,8 +145,210 @@ impl YmApp {
             }
         })
         .detach();
+    }
 
-        // OAuth Device Flow poller.
+    pub(super) fn start_magic_qr_auth(&mut self, clear_error: bool, cx: &mut Context<Self>) {
+        self.auth_epoch = self.auth_epoch.wrapping_add(1);
+        let epoch = self.auth_epoch;
+        self.auth_qr = None;
+        self.auth_device = None;
+        self.auth_flow_loading = true;
+        if clear_error {
+            self.auth_error = None;
+        }
+
+        let core = self.core.clone();
+        let rt = self.rt.clone();
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn(async move { core.start_magic_qr_login().await })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.auth_epoch != epoch || !this.auth_required || this.auth_tab != AuthTab::Qr {
+                    return;
+                }
+                this.auth_flow_loading = false;
+                match res {
+                    Ok(Ok(session)) => {
+                        let qr = encode_qr_matrix(&session.qr_link);
+                        let expires_at = Instant::now() + Duration::from_secs(180);
+                        this.auth_qr = Some(MagicQrUiState { qr, expires_at });
+                        this.spawn_countdown_ticker(epoch, cx);
+                        this.spawn_magic_qr_poller(epoch, session, expires_at, cx);
+                    }
+                    Ok(Err(e)) => {
+                        this.auth_error = Some(format!("Не удалось получить QR: {e}"));
+                    }
+                    Err(e) => {
+                        this.auth_error = Some(format!("Ошибка запроса QR: {e}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn spawn_magic_qr_poller(
+        &self,
+        epoch: u64,
+        mut session: ym_api::MagicQrSession,
+        expires_at: Instant,
+        cx: &mut Context<Self>,
+    ) {
+        let core = self.core.clone();
+        let rt = self.rt.clone();
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(2)).await;
+
+                let still_active = this
+                    .update(cx, |this, _| {
+                        this.auth_epoch == epoch
+                            && this.auth_required
+                            && this.auth_tab == AuthTab::Qr
+                            && this.auth_qr.is_some()
+                    })
+                    .unwrap_or(false);
+                if !still_active {
+                    break;
+                }
+
+                if Instant::now() >= expires_at {
+                    let _ = this.update(cx, |this, cx| {
+                        if this.auth_epoch == epoch {
+                            this.auth_qr = None;
+                            this.auth_error =
+                                Some("QR-код устарел — нажми «Обновить QR»".into());
+                            cx.notify();
+                        }
+                    });
+                    break;
+                }
+
+                let c = core.clone();
+                let (poll, updated_session) = match rt
+                    .spawn(async move {
+                        let res = c.poll_magic_qr_login(&mut session).await;
+                        (res, session)
+                    })
+                    .await
+                {
+                    Ok(pair) => pair,
+                    Err(_) => break,
+                };
+                session = updated_session;
+
+                match poll {
+                    MagicQrLoginPoll::Pending => {}
+                    MagicQrLoginPoll::Authorized(_) => {
+                        let _ = this.update(cx, |this, cx| {
+                            if this.auth_epoch == epoch {
+                                this.cancel_auth_flows();
+                                this.auth_required = false;
+                                this.auth_busy = false;
+                                this.auth_error = None;
+                                this.show_toast("Вход выполнен по QR Яндекс ID");
+                                cx.notify();
+                            }
+                        });
+                        break;
+                    }
+                    MagicQrLoginPoll::Expired => {
+                        let _ = this.update(cx, |this, cx| {
+                            if this.auth_epoch == epoch {
+                                this.auth_qr = None;
+                                this.auth_error =
+                                    Some("QR-код устарел — нажми «Обновить QR»".into());
+                                cx.notify();
+                            }
+                        });
+                        break;
+                    }
+                    MagicQrLoginPoll::Denied => {
+                        let _ = this.update(cx, |this, cx| {
+                            if this.auth_epoch == epoch {
+                                this.auth_qr = None;
+                                this.auth_error = Some("Вход отклонён на телефоне".into());
+                                cx.notify();
+                            }
+                        });
+                        break;
+                    }
+                    MagicQrLoginPoll::Error(msg) => {
+                        let _ = this.update(cx, |this, cx| {
+                            if this.auth_epoch == epoch {
+                                this.auth_qr = None;
+                                this.auth_error = Some(msg);
+                                cx.notify();
+                            }
+                        });
+                        break;
+                    }
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub(super) fn start_device_auth(&mut self, clear_error: bool, cx: &mut Context<Self>) {
+        self.auth_epoch = self.auth_epoch.wrapping_add(1);
+        let epoch = self.auth_epoch;
+        self.auth_qr = None;
+        self.auth_device = None;
+        self.auth_flow_loading = true;
+        if clear_error {
+            self.auth_error = None;
+        }
+
+        let core = self.core.clone();
+        let rt = self.rt.clone();
+        cx.spawn(async move |this, cx| {
+            let res = rt.spawn(async move { core.start_device_login().await }).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.auth_epoch != epoch
+                    || !this.auth_required
+                    || this.auth_tab != AuthTab::DeviceCode
+                {
+                    return;
+                }
+                this.auth_flow_loading = false;
+                match res {
+                    Ok(Ok(code)) => {
+                        let expires_at = Instant::now() + Duration::from_secs(code.expires_in_secs);
+                        this.auth_device = Some(DeviceAuthState {
+                            code,
+                            expires_at,
+                            code_copied: false,
+                        });
+                        this.spawn_countdown_ticker(epoch, cx);
+                        this.spawn_device_auth_poller(epoch, cx);
+                    }
+                    Ok(Err(e)) => {
+                        this.auth_error = Some(format!("Не удалось получить код: {e}"));
+                    }
+                    Err(e) => {
+                        this.auth_error = Some(format!("Ошибка запроса кода: {e}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn spawn_device_auth_poller(&self, epoch: u64, cx: &mut Context<Self>) {
+        let Some(ref dev) = self.auth_device else {
+            return;
+        };
+        let device_code = dev.code.device_code.clone();
+        let mut interval_secs = dev.code.interval_secs.max(2);
+        let expires_at = dev.expires_at;
+        let core = self.core.clone();
+        let rt = self.rt.clone();
+
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
@@ -157,7 +357,10 @@ impl YmApp {
 
                 let still_active = this
                     .update(cx, |this, _| {
-                        this.auth_epoch == epoch && this.auth_required && this.auth_device.is_some()
+                        this.auth_epoch == epoch
+                            && this.auth_required
+                            && this.auth_tab == AuthTab::DeviceCode
+                            && this.auth_device.is_some()
                     })
                     .unwrap_or(false);
                 if !still_active {
@@ -169,7 +372,7 @@ impl YmApp {
                         if this.auth_epoch == epoch {
                             this.auth_device = None;
                             this.auth_error =
-                                Some("Срок действия кода истёк — нажми «Обновить код»".into());
+                                Some("Срок действия кода истёк — нажми «Новый код»".into());
                             cx.notify();
                         }
                     });
@@ -191,7 +394,7 @@ impl YmApp {
                     DeviceLoginPoll::Authorized(_) => {
                         let _ = this.update(cx, |this, cx| {
                             if this.auth_epoch == epoch {
-                                this.cancel_device_auth();
+                                this.cancel_auth_flows();
                                 this.auth_required = false;
                                 this.auth_busy = false;
                                 this.auth_error = None;
@@ -205,9 +408,8 @@ impl YmApp {
                         let _ = this.update(cx, |this, cx| {
                             if this.auth_epoch == epoch {
                                 this.auth_device = None;
-                                this.auth_error = Some(
-                                    "Срок действия кода истёк — нажми «Обновить код»".into(),
-                                );
+                                this.auth_error =
+                                    Some("Срок действия кода истёк — нажми «Новый код»".into());
                                 cx.notify();
                             }
                         });
@@ -239,374 +441,537 @@ impl YmApp {
         .detach();
     }
 
+    fn render_auth_tab_pill(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        tab: AuthTab,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let active = self.auth_tab == tab;
+        div()
+            .id(id)
+            .flex_1()
+            .h_full()
+            .rounded_full()
+            .bg(if active {
+                theme::accent_gold()
+            } else {
+                rgba(0x00000000).into()
+            })
+            .text_xs()
+            .font_weight(if active {
+                FontWeight::BOLD
+            } else {
+                FontWeight::MEDIUM
+            })
+            .text_color(if active {
+                theme::text_on_accent()
+            } else {
+                theme::text_secondary()
+            })
+            .hover(move |s| {
+                if active {
+                    s
+                } else {
+                    s.text_color(theme::white())
+                }
+            })
+            .cursor_pointer()
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_click(cx.listener(move |this, _, _, cx| this.set_auth_tab(tab, cx)))
+            .child(label)
+    }
+
     pub(super) fn render_auth(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let segmented = div()
+            .w_full()
+            .h(px(36.))
+            .p(px(3.))
+            .rounded_full()
+            .bg(theme::bg_outer())
+            .border_1()
+            .border_color(theme::hairline())
+            .flex()
+            .items_center()
+            .gap(px(3.))
+            .child(self.render_auth_tab_pill("auth_tab_qr", "QR-код", AuthTab::Qr, cx))
+            .child(self.render_auth_tab_pill(
+                "auth_tab_code",
+                "Через код",
+                AuthTab::DeviceCode,
+                cx,
+            ))
+            .child(self.render_auth_tab_pill("auth_tab_tok", "Токен", AuthTab::Token, cx));
+
         let mut card = div()
-            .w(px(520.))
-            .p_7()
-            .rounded(px(16.))
+            .w(px(384.))
+            .p(px(28.))
+            .rounded(px(20.))
             .bg(theme::bg_island())
             .border_1()
             .border_color(theme::hairline())
             .shadow(soft_card_shadow())
             .flex()
             .flex_col()
-            .gap_4()
+            .items_center()
+            .gap(px(18.))
             .child(
                 div()
+                    .w_full()
                     .flex()
+                    .flex_col()
                     .items_center()
-                    .justify_between()
+                    .gap_1()
                     .child(
                         div()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .text_2xl()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(theme::white())
-                                    .child("Noctune"),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme::text_secondary())
-                                    .child("Вход в Яндекс Музыку • без WebView и копирования токена"),
-                            ),
+                            .text_2xl()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(theme::white())
+                            .child("Noctune"),
                     )
                     .child(
                         div()
-                            .px_2p5()
-                            .py_1()
-                            .rounded_full()
-                            .bg(theme::bg_chip())
                             .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme::accent_gold())
-                            .child("Яндекс ID"),
+                            .text_color(theme::text_secondary())
+                            .child("Вход в Яндекс Музыку"),
                     ),
-            );
+            )
+            .child(segmented);
 
-        // Primary Device Flow block (QR + prefilled 1-click browser + copyable code)
-        if let Some(ref dev) = self.auth_device {
-            let rem_secs = dev
-                .expires_at
-                .saturating_duration_since(Instant::now())
-                .as_secs();
-            let countdown = format!("{:02}:{:02}", rem_secs / 60, rem_secs % 60);
-            let pretty_code = format_user_code(&dev.code.user_code);
-            let raw_code_open = dev.code.user_code.clone();
-            let raw_code_copy = dev.code.user_code.clone();
-            let verify_url = dev.code.verification_url_complete();
-            let copied = dev.code_copied;
+        // Active tab body
+        match self.auth_tab {
+            AuthTab::Qr => {
+                if let Some(ref qr_state) = self.auth_qr {
+                    let rem = qr_state
+                        .expires_at
+                        .saturating_duration_since(Instant::now())
+                        .as_secs();
+                    let countdown = format!("{:02}:{:02}", rem / 60, rem % 60);
 
-            let qr_box = if let Some((side, ref modules)) = dev.qr {
-                div()
-                    .w(px(156.))
-                    .h(px(156.))
-                    .flex_shrink_0()
-                    .p(px(10.))
-                    .rounded(px(12.))
-                    .bg(rgb(0xffffff))
-                    .child(render_qr_canvas(side, Arc::new(modules.clone())))
-            } else {
-                div()
-                    .w(px(156.))
-                    .h(px(156.))
-                    .flex_shrink_0()
-                    .rounded(px(12.))
-                    .bg(theme::bg_card())
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_xs()
-                    .text_color(theme::text_muted())
-                    .child("QR недоступен")
-            };
+                    let qr_box = if let Some((side, ref modules)) = qr_state.qr {
+                        div()
+                            .w(px(224.))
+                            .h(px(224.))
+                            .p(px(14.))
+                            .rounded(px(16.))
+                            .bg(rgb(0xffffff))
+                            .child(render_qr_canvas(side, Arc::new(modules.clone())))
+                    } else {
+                        div()
+                            .w(px(224.))
+                            .h(px(224.))
+                            .rounded(px(16.))
+                            .bg(theme::bg_outer())
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_xs()
+                            .text_color(theme::text_muted())
+                            .child("QR недоступен")
+                    };
 
-            card = card.child(
-                div()
-                    .p_4()
-                    .rounded(px(12.))
-                    .bg(theme::bg_card())
-                    .border_1()
-                    .border_color(theme::hairline())
-                    .flex()
-                    .gap_4()
-                    .items_center()
+                    card = card
+                        .child(qr_box)
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .text_center()
+                                        .text_sm()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme::white())
+                                        .child("Наведи камеру телефона"),
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .text_center()
+                                        .text_xs()
+                                        .text_color(theme::text_secondary())
+                                        .child("Откроется приложение Яндекс — нажми «Войти»"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme::text_muted())
+                                        .child(format!("Ожидание • {countdown}")),
+                                )
+                                .child(
+                                    div()
+                                        .id("auth_refresh_qr")
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme::accent_gold())
+                                        .hover(|s| s.text_color(theme::accent_gold_hover()))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.start_magic_qr_auth(true, cx);
+                                        }))
+                                        .child("Обновить QR"),
+                                ),
+                        );
+                } else if self.auth_flow_loading || self.auth_busy {
+                    card = card.child(
+                        div()
+                            .w(px(224.))
+                            .h(px(224.))
+                            .rounded(px(16.))
+                            .bg(theme::bg_outer())
+                            .border_1()
+                            .border_color(theme::hairline())
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_xs()
+                            .text_color(theme::text_secondary())
+                            .child(if self.auth_busy {
+                                "Проверяю сессию..."
+                            } else {
+                                "Генерирую QR-код..."
+                            }),
+                    );
+                } else {
+                    card = card.child(
+                        div()
+                            .id("auth_retry_qr")
+                            .w_full()
+                            .h(px(42.))
+                            .rounded_full()
+                            .bg(theme::accent_gold())
+                            .hover(|s| s.bg(theme::accent_gold_hover()))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_sm()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(theme::text_on_accent())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.start_magic_qr_auth(true, cx);
+                            }))
+                            .child("Получить QR-код"),
+                    );
+                }
+            }
+
+            AuthTab::DeviceCode => {
+                if let Some(ref dev) = self.auth_device {
+                    let rem = dev
+                        .expires_at
+                        .saturating_duration_since(Instant::now())
+                        .as_secs();
+                    let countdown = format!("{:02}:{:02}", rem / 60, rem % 60);
+                    let pretty_code = format_user_code(&dev.code.user_code);
+                    let raw_copy = dev.code.user_code.clone();
+                    let raw_open = dev.code.user_code.clone();
+                    let verify_url = dev.code.verification_url.clone();
+                    let copied = dev.code_copied;
+
+                    card = card
+                        .child(
+                            div()
+                                .w_full()
+                                .text_center()
+                                .text_xs()
+                                .text_color(theme::text_secondary())
+                                .child("Введи этот код на ya.ru/device в браузере"),
+                        )
+                        .child(
+                            div()
+                                .id("auth_copy_code")
+                                .w_full()
+                                .h(px(60.))
+                                .px_4()
+                                .rounded(px(12.))
+                                .bg(theme::bg_outer())
+                                .border_1()
+                                .border_color(if copied {
+                                    theme::accent_gold()
+                                } else {
+                                    theme::hairline()
+                                })
+                                .hover(|s| s.border_color(theme::accent_gold()))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        raw_copy.clone(),
+                                    ));
+                                    if let Some(ref mut d) = this.auth_device {
+                                        d.code_copied = true;
+                                    }
+                                    this.show_toast("Код скопирован в буфер");
+                                    cx.notify();
+                                }))
+                                .child(
+                                    div()
+                                        .text_2xl()
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(theme::white())
+                                        .child(pretty_code),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(if copied {
+                                            theme::accent_gold()
+                                        } else {
+                                            theme::text_muted()
+                                        })
+                                        .child(if copied { "✓ Скопирован" } else { "Копировать" }),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("auth_open_device")
+                                .w_full()
+                                .h(px(42.))
+                                .rounded_full()
+                                .bg(theme::accent_gold())
+                                .hover(|s| s.bg(theme::accent_gold_hover()))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_sm()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(theme::text_on_accent())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        raw_open.clone(),
+                                    ));
+                                    if let Some(ref mut d) = this.auth_device {
+                                        d.code_copied = true;
+                                    }
+                                    let _ = open::that(&verify_url);
+                                    this.show_toast("Код скопирован — вставь (Ctrl+V) на ya.ru/device");
+                                    cx.notify();
+                                }))
+                                .child("Открыть ya.ru/device"),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme::text_muted())
+                                        .child(format!("Ожидание • {countdown}")),
+                                )
+                                .child(
+                                    div()
+                                        .id("auth_refresh_code")
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme::accent_gold())
+                                        .hover(|s| s.text_color(theme::accent_gold_hover()))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.start_device_auth(true, cx);
+                                        }))
+                                        .child("Новый код"),
+                                ),
+                        );
+                } else if self.auth_flow_loading || self.auth_busy {
+                    card = card.child(
+                        div()
+                            .w_full()
+                            .h(px(96.))
+                            .rounded(px(12.))
+                            .bg(theme::bg_outer())
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_xs()
+                            .text_color(theme::text_secondary())
+                            .child("Запрашиваю код у Яндекс ID..."),
+                    );
+                } else {
+                    card = card.child(
+                        div()
+                            .id("auth_retry_device")
+                            .w_full()
+                            .h(px(42.))
+                            .rounded_full()
+                            .bg(theme::accent_gold())
+                            .hover(|s| s.bg(theme::accent_gold_hover()))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_sm()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(theme::text_on_accent())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.start_device_auth(true, cx);
+                            }))
+                            .child("Получить код"),
+                    );
+                }
+            }
+
+            AuthTab::Token => {
+                card = card
+                    .child(div().w_full().child(self.render_input_box(
+                        "auth_tok_in",
+                        ActiveField::AuthToken,
+                        &self.token_input,
+                        "Токен y0_... или URL с #access_token=",
+                        cx,
+                    )))
                     .child(
                         div()
+                            .id("auth_submit")
+                            .w_full()
+                            .h(px(42.))
+                            .rounded_full()
+                            .bg(theme::accent_gold())
+                            .hover(|s| s.bg(theme::accent_gold_hover()))
+                            .cursor_pointer()
                             .flex()
-                            .flex_col()
                             .items_center()
-                            .gap_1p5()
-                            .child(qr_box)
-                            .child(
-                                div()
-                                    .text_size(px(10.5))
-                                    .text_color(theme::text_muted())
-                                    .child("Сканируй телефоном"),
-                            ),
+                            .justify_center()
+                            .text_sm()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(theme::text_on_accent())
+                            .on_click(cx.listener(|this, _, _, cx| this.submit_token(cx)))
+                            .child(if self.auth_busy { "Вход..." } else { "Войти" }),
                     )
                     .child(
                         div()
-                            .flex_1()
-                            .min_w_0()
+                            .w_full()
                             .flex()
-                            .flex_col()
-                            .gap_2p5()
+                            .gap_2()
                             .child(
                                 div()
-                                    .text_xs()
-                                    .text_color(theme::text_secondary())
-                                    .child("Открой Яндекс ID по кнопке ниже — код подставится сам, останется нажать «Войти»:"),
-                            )
-                            .child(
-                                div()
-                                    .id("auth_copy_code")
-                                    .px_3()
-                                    .py_2()
-                                    .rounded(px(10.))
-                                    .bg(theme::bg_outer())
-                                    .border_1()
-                                    .border_color(if copied {
-                                        theme::accent_gold()
-                                    } else {
-                                        theme::hairline()
-                                    })
-                                    .hover(|s| s.border_color(theme::accent_gold()))
-                                    .cursor_pointer()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        cx.write_to_clipboard(ClipboardItem::new_string(
-                                            raw_code_copy.clone(),
-                                        ));
-                                        if let Some(ref mut d) = this.auth_device {
-                                            d.code_copied = true;
-                                        }
-                                        this.show_toast("Код входа скопирован");
-                                        cx.notify();
-                                    }))
-                                    .child(
-                                        div()
-                                            .text_xl()
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(theme::white())
-                                            .child(pretty_code),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(if copied {
-                                                theme::accent_gold()
-                                            } else {
-                                                theme::text_muted()
-                                            })
-                                            .child(if copied { "✓" } else { "Копировать" }),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .id("auth_open_device")
-                                    .h(px(40.))
-                                    .px_3()
+                                    .id("auth_paste_clip")
+                                    .flex_1()
+                                    .h(px(36.))
                                     .rounded_full()
-                                    .bg(theme::accent_gold())
-                                    .hover(|s| s.bg(theme::accent_gold_hover()))
+                                    .bg(theme::bg_chip())
+                                    .hover(|s| s.bg(theme::bg_chip_hover()))
                                     .cursor_pointer()
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .text_sm()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(theme::text_on_accent())
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        cx.write_to_clipboard(ClipboardItem::new_string(
-                                            raw_code_open.clone(),
-                                        ));
-                                        if let Some(ref mut d) = this.auth_device {
-                                            d.code_copied = true;
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme::text_primary())
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if let Some(text) =
+                                            cx.read_from_clipboard().and_then(|c| c.text())
+                                            && let Some(tok) = parse_token_input(&text)
+                                        {
+                                            this.token_input = tok;
+                                            this.submit_token(cx);
+                                        } else {
+                                            this.auth_error = Some(
+                                                "В буфере не найден токен y0_... или access_token="
+                                                    .into(),
+                                            );
+                                            cx.notify();
                                         }
-                                        let _ = open::that(&verify_url);
-                                        this.show_toast(
-                                            "Открыл ya.ru/device — код уже подставлен и скопирован",
-                                        );
-                                        cx.notify();
                                     }))
-                                    .child("Войти через Яндекс ID"),
+                                    .child("Из буфера"),
                             )
                             .child(
                                 div()
+                                    .id("auth_open_br")
+                                    .flex_1()
+                                    .h(px(36.))
+                                    .rounded_full()
+                                    .bg(theme::bg_chip())
+                                    .hover(|s| s.bg(theme::bg_chip_hover()))
+                                    .cursor_pointer()
                                     .flex()
                                     .items_center()
-                                    .justify_between()
-                                    .text_size(px(11.))
-                                    .text_color(theme::text_muted())
-                                    .child(format!("Жду подтверждения • {countdown}"))
-                                    .child("ya.ru/device"),
-                            ),
-                    ),
-            );
-        } else if self.auth_device_loading || self.auth_busy {
-            card = card.child(
-                div()
-                    .p_6()
-                    .rounded(px(12.))
-                    .bg(theme::bg_card())
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_sm()
-                    .text_color(theme::text_secondary())
-                    .child(if self.auth_busy {
-                        "Проверяю сессию Яндекс Музыки..."
-                    } else {
-                        "Запрашиваю код входа у Яндекс ID..."
-                    }),
-            );
-        } else {
-            card = card.child(
-                div()
-                    .id("auth_retry_device")
-                    .h(px(42.))
-                    .rounded_full()
-                    .bg(theme::accent_gold())
-                    .hover(|s| s.bg(theme::accent_gold_hover()))
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_sm()
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(theme::text_on_accent())
-                    .on_click(cx.listener(|this, _, _, cx| this.start_device_auth(true, cx)))
-                    .child("Получить код входа Яндекс ID"),
-            );
-        }
-
-        // Secondary actions bar: refresh code, auto-import from PC, toggle manual token fallback
-        card = card.child(
-            div()
-                .flex()
-                .flex_wrap()
-                .gap_2()
-                .items_center()
-                .child(self.action_chip(
-                    "auth_refresh_code",
-                    "Обновить код",
-                    cx.listener(|this, _, _, cx| this.start_device_auth(true, cx)),
-                ))
-                .child(self.action_chip(
-                    "auth_auto",
-                    "Автоимпорт с ПК",
-                    cx.listener(|this, _, _, cx| {
-                        if let Some(tok) = discover_external_token() {
-                            this.token_input = tok;
-                            this.submit_token(cx);
-                        } else {
-                            this.auth_error = Some(
-                                "Сессия официального приложения Яндекс Музыки на ПК не найдена"
-                                    .into(),
-                            );
-                            cx.notify();
-                        }
-                    }),
-                ))
-                .child(self.action_chip(
-                    "auth_toggle_token",
-                    if self.auth_token_fallback_open {
-                        "Скрыть вход по токену ▴"
-                    } else {
-                        "Войти по токену ▾"
-                    },
-                    cx.listener(|this, _, _, cx| {
-                        this.auth_token_fallback_open = !this.auth_token_fallback_open;
-                        this.active_field = if this.auth_token_fallback_open {
-                            ActiveField::AuthToken
-                        } else {
-                            ActiveField::None
-                        };
-                        cx.notify();
-                    }),
-                )),
-        );
-
-        // Collapsible manual OAuth token / URL fallback (power-user escape hatch)
-        if self.auth_token_fallback_open {
-            card = card.child(
-                div()
-                    .p_3p5()
-                    .rounded(px(10.))
-                    .bg(theme::bg_card())
-                    .border_1()
-                    .border_color(theme::hairline())
-                    .flex()
-                    .flex_col()
-                    .gap_2p5()
-                    .child(self.render_input_box(
-                        "auth_tok_in",
-                        ActiveField::AuthToken,
-                        &self.token_input,
-                        "Вставь токен y0_... или URL с #access_token= (Ctrl+V, Enter)...",
-                        cx,
-                    ))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .gap_2()
-                            .child(self.action_chip(
-                                "auth_submit",
-                                if self.auth_busy { "Вход..." } else { "Войти" },
-                                cx.listener(|this, _, _, cx| this.submit_token(cx)),
-                            ))
-                            .child(self.action_chip(
-                                "auth_paste_clip",
-                                "Вставить из буфера",
-                                cx.listener(|this, _, _, cx| {
-                                    if let Some(text) =
-                                        cx.read_from_clipboard().and_then(|c| c.text())
-                                        && let Some(tok) = parse_token_input(&text)
-                                    {
-                                        this.token_input = tok;
-                                        this.submit_token(cx);
-                                    } else {
-                                        this.auth_error = Some(
-                                            "В буфере обмена не найден токен y0_... или ссылка с access_token="
-                                                .into(),
-                                        );
+                                    .justify_center()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme::text_primary())
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        let _ = open::that(oauth_authorize_url());
+                                        this.show_toast("Открыл OAuth в браузере");
                                         cx.notify();
-                                    }
-                                }),
-                            ))
-                            .child(self.action_chip(
-                                "auth_open_br",
-                                "Классический OAuth",
-                                cx.listener(|this, _, _, cx| {
-                                    let _ = open::that(oauth_authorize_url());
-                                    this.show_toast("Открыл классический OAuth в браузере");
-                                    cx.notify();
-                                }),
-                            )),
-                    ),
-            );
+                                    }))
+                                    .child("Открыть OAuth"),
+                            ),
+                    );
+            }
         }
 
         if let Some(ref e) = self.auth_error {
             card = card.child(
                 div()
+                    .w_full()
                     .px_3()
                     .py_2()
-                    .rounded(px(8.))
+                    .rounded(px(10.))
                     .bg(rgba(0xff4d6d18))
                     .text_xs()
                     .text_color(theme::danger_red())
                     .child(e.clone()),
             );
         }
+
+        // Single clean bottom action: auto-import from installed official Yandex Music app
+        card = card.child(
+            div()
+                .w_full()
+                .pt_2()
+                .border_t_1()
+                .border_color(theme::hairline())
+                .child(
+                    div()
+                        .id("auth_auto")
+                        .w_full()
+                        .h(px(36.))
+                        .rounded_full()
+                        .bg(theme::bg_chip())
+                        .hover(|s| s.bg(theme::bg_chip_hover()))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme::text_secondary())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if let Some(tok) = discover_external_token() {
+                                this.token_input = tok;
+                                this.submit_token(cx);
+                            } else {
+                                this.auth_error = Some(
+                                    "Сессия официального приложения на ПК не найдена".into(),
+                                );
+                                cx.notify();
+                            }
+                        }))
+                        .child("Автоимпорт из Я.Музыки на ПК"),
+                ),
+        );
 
         div()
             .size_full()

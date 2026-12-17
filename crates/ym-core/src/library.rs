@@ -4,10 +4,11 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use ym_api::{
-    clear_auth, decode_hex_key, decrypt_encraw_in_place, discover_external_token, load_saved_auth,
-    poll_device_token, refresh_oauth_token, request_device_code, revoke_oauth_token, save_auth,
-    stable_device_id, AccountStatus, DeviceCodeResponse, DevicePollResult, OAuthTokenResponse,
-    StoredAuth, Track, YmClient, YnisonClient,
+    clear_auth, decode_hex_key, decrypt_encraw_in_place, discover_external_token,
+    exchange_x_token_for_music_token, load_saved_auth, poll_device_token, poll_magic_qr,
+    refresh_oauth_token, request_device_code, revoke_oauth_token, save_auth, stable_device_id,
+    start_magic_qr, AccountStatus, DeviceCodeResponse, DevicePollResult, MagicQrPollResult,
+    MagicQrSession, OAuthTokenResponse, StoredAuth, Track, YmClient, YnisonClient,
 };
 use ym_audio::AudioCommand;
 
@@ -21,11 +22,21 @@ pub enum DeviceLoginPoll {
     Error(String),
 }
 
+#[derive(Debug, Clone)]
+pub enum MagicQrLoginPoll {
+    Pending,
+    Authorized(AccountStatus),
+    Expired,
+    Denied,
+    Error(String),
+}
+
 impl PlayerCore {
     async fn finish_login(
         self: &Arc<Self>,
         token: String,
         refresh_token: Option<String>,
+        x_token: Option<String>,
         expires_at: Option<u64>,
         device_id: Option<String>,
     ) -> Result<AccountStatus> {
@@ -42,6 +53,7 @@ impl PlayerCore {
             uid,
             login: status.account.login.clone(),
             refresh_token,
+            x_token,
             expires_at,
             device_id,
         });
@@ -74,7 +86,7 @@ impl PlayerCore {
 
     /// Authenticate with a raw Yandex OAuth token, validate against `account/status`, persist, and sync library.
     pub async fn login_with_token(self: &Arc<Self>, token: String) -> Result<AccountStatus> {
-        self.finish_login(token, None, None, None).await
+        self.finish_login(token, None, None, None, None).await
     }
 
     /// Authenticate with an OAuth Device Flow / refresh response (persists `refresh_token`,
@@ -87,30 +99,69 @@ impl PlayerCore {
         self.finish_login(
             oauth.access_token,
             oauth.refresh_token,
+            None,
             expires_at,
             Some(stable_device_id()),
         )
         .await
     }
 
+    /// Authenticate with a native Magic QR result (`oauth` + long-lived Passport `x_token`).
+    pub async fn login_with_magic_qr(
+        self: &Arc<Self>,
+        oauth: OAuthTokenResponse,
+        x_token: String,
+    ) -> Result<AccountStatus> {
+        let expires_at = oauth.expires_at_unix();
+        self.finish_login(
+            oauth.access_token,
+            oauth.refresh_token,
+            Some(x_token),
+            expires_at,
+            None,
+        )
+        .await
+    }
+
+    async fn renew_saved_session(
+        self: &Arc<Self>,
+        refresh_token: Option<&str>,
+        x_token: Option<&str>,
+    ) -> Option<AccountStatus> {
+        if let Some(rt) = refresh_token
+            && let Ok(fresh) = refresh_oauth_token(rt).await
+            && let Ok(status) = self.login_with_oauth(fresh).await
+        {
+            return Some(status);
+        }
+        if let Some(xt) = x_token
+            && let Ok(fresh) = exchange_x_token_for_music_token(xt).await
+            && let Ok(status) = self.login_with_magic_qr(fresh, xt.to_string()).await
+        {
+            return Some(status);
+        }
+        None
+    }
+
     /// Restore a saved session on startup, silently renewing expiring/expired tokens via
-    /// `refresh_token`, or falling back to discovering a token from official Yandex Music / cider-ctl.
+    /// `refresh_token` or `x_token`, or falling back to discovering a token from official Yandex Music.
     pub async fn try_restore_saved_auth(self: &Arc<Self>) -> Result<Option<AccountStatus>> {
         if let Some(saved) = load_saved_auth() {
-            // Proactively refresh within 24h of expiry if we hold a refresh_token.
             if saved.is_expiring_soon(86_400)
-                && let Some(ref rt) = saved.refresh_token
-                && let Ok(fresh) = refresh_oauth_token(rt).await
-                && let Ok(status) = self.login_with_oauth(fresh).await
+                && let Some(status) = self
+                    .renew_saved_session(saved.refresh_token.as_deref(), saved.x_token.as_deref())
+                    .await
             {
                 return Ok(Some(status));
             }
 
             let saved_refresh = saved.refresh_token.clone();
+            let saved_x = saved.x_token.clone();
             match self
                 .finish_login(
                     saved.token,
                     saved.refresh_token,
+                    saved.x_token,
                     saved.expires_at,
                     saved.device_id,
                 )
@@ -118,10 +169,10 @@ impl PlayerCore {
             {
                 Ok(status) => return Ok(Some(status)),
                 Err(first_err) => {
-                    if let Some(ref rt) = saved_refresh
-                        && let Ok(fresh) = refresh_oauth_token(rt).await
+                    if let Some(status) = self
+                        .renew_saved_session(saved_refresh.as_deref(), saved_x.as_deref())
+                        .await
                     {
-                        let status = self.login_with_oauth(fresh).await?;
                         return Ok(Some(status));
                     }
                     return Err(first_err);
@@ -136,6 +187,30 @@ impl PlayerCore {
         }
 
         Ok(None)
+    }
+
+    /// Start native Yandex Passport Magic QR sign-in (`qrsecure` deep link for Yandex mobile apps).
+    pub async fn start_magic_qr_login(&self) -> Result<MagicQrSession> {
+        start_magic_qr().await
+    }
+
+    /// Poll a native Magic QR session once; automatically signs in and saves the session on approval.
+    pub async fn poll_magic_qr_login(
+        self: &Arc<Self>,
+        session: &mut MagicQrSession,
+    ) -> MagicQrLoginPoll {
+        match poll_magic_qr(session).await {
+            MagicQrPollResult::Pending => MagicQrLoginPoll::Pending,
+            MagicQrPollResult::Expired => MagicQrLoginPoll::Expired,
+            MagicQrPollResult::Denied => MagicQrLoginPoll::Denied,
+            MagicQrPollResult::Error(msg) => MagicQrLoginPoll::Error(msg),
+            MagicQrPollResult::Authorized { oauth, x_token } => {
+                match self.login_with_magic_qr(oauth, x_token).await {
+                    Ok(status) => MagicQrLoginPoll::Authorized(status),
+                    Err(e) => MagicQrLoginPoll::Error(e.to_string()),
+                }
+            }
+        }
     }
 
     /// Start OAuth Device Flow (`POST https://oauth.yandex.ru/device/code`).

@@ -88,21 +88,21 @@ impl YmApp {
     pub(super) fn handle_notification(&mut self, n: CoreNotification, cx: &mut Context<Self>) {
         match n {
             CoreNotification::AuthReady(_) => {
-                self.cancel_device_auth();
+                self.cancel_auth_flows();
                 self.auth_required = false;
                 self.auth_busy = false;
                 self.auth_error = None;
-                self.auth_token_fallback_open = false;
                 self.active_field = ActiveField::None;
             }
             CoreNotification::AuthRequired(err) => {
                 self.auth_required = true;
                 self.auth_busy = false;
                 self.auth_error = err;
-                if self.auth_device.is_none() && !self.auth_device_loading {
-                    self.start_device_auth(false, cx);
+                if self.auth_qr.is_none() && self.auth_device.is_none() && !self.auth_flow_loading
+                {
+                    self.start_active_auth_flow(false, cx);
                 }
-                self.active_field = if self.auth_token_fallback_open {
+                self.active_field = if self.auth_tab == super::auth::AuthTab::Token {
                     ActiveField::AuthToken
                 } else {
                     ActiveField::None
@@ -1096,7 +1096,7 @@ impl YmApp {
 
     pub(super) fn submit_token(&mut self, cx: &mut Context<Self>) {
         if let Some(tok) = parse_token_input(&self.token_input) {
-            self.cancel_device_auth();
+            self.cancel_auth_flows();
             self.auth_busy = true;
             self.auth_error = None;
             let c = self.core.clone();

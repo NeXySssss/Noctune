@@ -12,10 +12,20 @@ pub fn set_auth_root(root: PathBuf) {
 }
 
 pub const OAUTH_BASE_URL: &str = "https://oauth.yandex.ru";
+const PASSPORT_PWL_URL: &str = "https://passport.yandex.ru/pwl-yandex";
+const MOBILEPROXY_TOKEN_URL: &str =
+    "https://mobileproxy.passport.yandex.net/1/bundle/oauth/token_by_sessionid";
+const MOBILE_OAUTH_TOKEN_URL: &str = "https://oauth.mobile.yandex.net/1/token";
+const PASSPORT_UA: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
 /// Public OAuth client credentials of the official Yandex Music mobile app (supports Device Flow,
-/// refresh_token, revoke_token, and implicit fallback).
+/// x-token exchange, refresh_token, revoke_token, and implicit fallback).
 pub const OAUTH_CLIENT_ID: &str = "23cabbbdc6cd418abb4b39c32c41195d";
 pub const OAUTH_CLIENT_SECRET: &str = "53bc75238f0c4d08a118e51fe9203300";
+/// Public Yandex Passport mobile client credentials used to exchange a Passport `Session_id`
+/// cookie for an `x_token` (which is then exchanged for a Yandex Music OAuth token).
+const X_TOKEN_CLIENT_ID: &str = "c0ebe342af7d48fbbbfcf2d2eedb8f9e";
+const X_TOKEN_CLIENT_SECRET: &str = "ad0a908f0aa341a182a37ecd75bc319e";
 const OAUTH_SCOPE: &str = "music:content music:read music:write";
 
 #[cfg(target_os = "windows")]
@@ -30,6 +40,8 @@ pub struct StoredAuth {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refresh_token: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub x_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device_id: Option<String>,
@@ -41,6 +53,7 @@ impl std::fmt::Debug for StoredAuth {
             .field("uid", &self.uid)
             .field("login", &self.login)
             .field("has_refresh", &self.refresh_token.is_some())
+            .field("has_x_token", &self.x_token.is_some())
             .field("expires_at", &self.expires_at)
             .field("has_device_id", &self.device_id.is_some())
             .finish_non_exhaustive()
@@ -112,6 +125,39 @@ pub enum DevicePollResult {
     Error(String),
 }
 
+/// Active native Yandex Passport Magic QR session (`https://passport.yandex.ru/am/push/qrsecure?...`).
+/// Scanning `qr_link` with a phone camera opens the Yandex / Yandex Music / Yandex Key app directly
+/// with a single "Confirm sign-in" button — zero code typing.
+#[derive(Clone)]
+pub struct MagicQrSession {
+    pub qr_link: String,
+    track_id: String,
+    csrf_token: String,
+    submit_payload: serde_json::Value,
+    cookies: std::collections::BTreeMap<String, String>,
+}
+
+impl std::fmt::Debug for MagicQrSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MagicQrSession")
+            .field("qr_link_len", &self.qr_link.len())
+            .field("cookie_count", &self.cookies.len())
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum MagicQrPollResult {
+    Pending,
+    Authorized {
+        oauth: OAuthTokenResponse,
+        x_token: String,
+    },
+    Expired,
+    Denied,
+    Error(String),
+}
+
 fn unix_now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -133,8 +179,10 @@ pub fn oauth_authorize_url() -> String {
 }
 
 /// Encode `data` into a square QR code matrix `(side, dark_modules)` (without quiet zone).
+/// Uses `EcLevel::L` to keep module count minimal and blocks large & easy to scan on phones.
 pub fn encode_qr_matrix(data: &str) -> Option<(usize, Vec<bool>)> {
-    let code = qrcode::QrCode::with_error_correction_level(data.as_bytes(), qrcode::EcLevel::M).ok()?;
+    let code =
+        qrcode::QrCode::with_error_correction_level(data.as_bytes(), qrcode::EcLevel::L).ok()?;
     let side = code.width();
     let modules = code
         .to_colors()
@@ -407,6 +455,261 @@ pub async fn revoke_oauth_token(access_token: &str) -> anyhow::Result<()> {
             .and_then(|v| v.as_str())
             .unwrap_or("Не удалось отозвать токен на сервере");
         anyhow::bail!("{desc}");
+    }
+}
+
+fn absorb_set_cookies(
+    headers: &reqwest::header::HeaderMap,
+    jar: &mut std::collections::BTreeMap<String, String>,
+) {
+    for value in headers.get_all(reqwest::header::SET_COOKIE) {
+        let Ok(raw) = value.to_str() else { continue };
+        let first = raw.split(';').next().unwrap_or("");
+        if let Some((name, val)) = first.split_once('=') {
+            let name = name.trim();
+            let val = val.trim();
+            if name.is_empty() {
+                continue;
+            }
+            if val.is_empty() || raw.to_ascii_lowercase().contains("max-age=0") {
+                jar.remove(name);
+            } else {
+                jar.insert(name.to_string(), val.to_string());
+            }
+        }
+    }
+}
+
+fn cookie_header_string(jar: &std::collections::BTreeMap<String, String>) -> String {
+    jar.iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+fn extract_pwl_csrf(html: &str) -> Option<String> {
+    let idx = html.find("__CSRF__")?;
+    let rest = &html[idx + "__CSRF__".len()..];
+    let q1 = rest.find('"')?;
+    let after = &rest[q1 + 1..];
+    let q2 = after.find('"')?;
+    let tok = after[..q2].trim();
+    (!tok.is_empty()).then(|| tok.to_string())
+}
+
+/// Start a native Yandex Passport Magic QR sign-in session (`qrsecure`).
+/// Scanning the returned `qr_link` opens the Yandex / Yandex Music app directly on mobile
+/// for 1-tap approval without typing any code.
+pub async fn start_magic_qr() -> anyhow::Result<MagicQrSession> {
+    let client = oauth_http_client()?;
+    let mut cookies = std::collections::BTreeMap::new();
+
+    // 1. Bootstrap Passport pwl-yandex session + CSRF token
+    let r1 = client
+        .get(PASSPORT_PWL_URL)
+        .header(reqwest::header::USER_AGENT, PASSPORT_UA)
+        .send()
+        .await?;
+    if !r1.status().is_success() {
+        anyhow::bail!("Яндекс Паспорт вернул HTTP {}", r1.status().as_u16());
+    }
+    absorb_set_cookies(r1.headers(), &mut cookies);
+    let html = r1.text().await?;
+    let csrf_token = extract_pwl_csrf(&html)
+        .ok_or_else(|| anyhow::anyhow!("Не удалось получить CSRF-токен Яндекс Паспорта"))?;
+
+    // 2. Create auth track
+    let r2 = client
+        .post(format!("{PASSPORT_PWL_URL}/api/passport/auth/password/submit"))
+        .header(reqwest::header::USER_AGENT, PASSPORT_UA)
+        .header(reqwest::header::COOKIE, cookie_header_string(&cookies))
+        .header("X-CSRF-Token", &csrf_token)
+        .header(reqwest::header::ORIGIN, "https://passport.yandex.ru")
+        .header(reqwest::header::REFERER, PASSPORT_PWL_URL)
+        .json(&serde_json::json!({ "retpath": "https://passport.yandex.ru/" }))
+        .send()
+        .await?;
+    if !r2.status().is_success() {
+        anyhow::bail!("Ошибка создания сессии QR (HTTP {})", r2.status().as_u16());
+    }
+    absorb_set_cookies(r2.headers(), &mut cookies);
+    let submit_payload: serde_json::Value = r2.json().await?;
+    let track_id = submit_payload
+        .get("track_id")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("Яндекс Паспорт не вернул track_id"))?
+        .to_string();
+
+    // 3. Request Magic QR deep link (`https://passport.yandex.ru/am/push/qrsecure?...`)
+    let r3 = client
+        .post(format!("{PASSPORT_PWL_URL}/api/passport/auth/magic/code"))
+        .header(reqwest::header::USER_AGENT, PASSPORT_UA)
+        .header(reqwest::header::COOKIE, cookie_header_string(&cookies))
+        .header("X-CSRF-Token", &csrf_token)
+        .header(reqwest::header::ORIGIN, "https://passport.yandex.ru")
+        .header(reqwest::header::REFERER, PASSPORT_PWL_URL)
+        .form(&[
+            ("location_id", "0"),
+            ("magic_track_id", track_id.as_str()),
+            ("track_id", ""),
+        ])
+        .send()
+        .await?;
+    if !r3.status().is_success() {
+        anyhow::bail!("Ошибка генерации QR-кода (HTTP {})", r3.status().as_u16());
+    }
+    absorb_set_cookies(r3.headers(), &mut cookies);
+    let j3: serde_json::Value = r3.json().await?;
+    let qr_link = j3
+        .get("link")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("Яндекс Паспорт не вернул QR-ссылку"))?
+        .to_string();
+
+    Ok(MagicQrSession {
+        qr_link,
+        track_id,
+        csrf_token,
+        submit_payload,
+        cookies,
+    })
+}
+
+/// Exchange a Passport `x_token` for a full Yandex Music OAuth token.
+pub async fn exchange_x_token_for_music_token(x_token: &str) -> anyhow::Result<OAuthTokenResponse> {
+    let client = oauth_http_client()?;
+    let resp = client
+        .post(MOBILE_OAUTH_TOKEN_URL)
+        .form(&[
+            ("client_id", OAUTH_CLIENT_ID),
+            ("client_secret", OAUTH_CLIENT_SECRET),
+            ("grant_type", "x-token"),
+            ("access_token", x_token),
+        ])
+        .send()
+        .await?;
+    let text = resp.text().await?;
+    let val: serde_json::Value = serde_json::from_str(&text)
+        .map_err(|_| anyhow::anyhow!("Некорректный ответ обмена x-token"))?;
+    parse_oauth_token(&val).ok_or_else(|| {
+        let desc = val
+            .get("error_description")
+            .or_else(|| val.get("error"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("Не удалось обменять x-token на токен Яндекс Музыки");
+        anyhow::anyhow!("{desc}")
+    })
+}
+
+/// Poll an active native Magic QR session once. Once approved on the phone, exchanges the
+/// Passport `Session_id` cookies -> `x_token` -> Yandex Music OAuth token automatically.
+pub async fn poll_magic_qr(session: &mut MagicQrSession) -> MagicQrPollResult {
+    let Ok(client) = oauth_http_client() else {
+        return MagicQrPollResult::Pending;
+    };
+    let resp = match client
+        .post(format!("{PASSPORT_PWL_URL}/api/passport/auth/magic/code/status"))
+        .header(reqwest::header::USER_AGENT, PASSPORT_UA)
+        .header(reqwest::header::COOKIE, cookie_header_string(&session.cookies))
+        .header("X-CSRF-Token", &session.csrf_token)
+        .header(reqwest::header::ORIGIN, "https://passport.yandex.ru")
+        .header(reqwest::header::REFERER, PASSPORT_PWL_URL)
+        .json(&session.submit_payload)
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(_) => return MagicQrPollResult::Pending,
+    };
+    absorb_set_cookies(resp.headers(), &mut session.cookies);
+    let Ok(val) = resp.json::<serde_json::Value>().await else {
+        return MagicQrPollResult::Pending;
+    };
+
+    let state = val.get("state").and_then(|v| v.as_str()).unwrap_or("");
+    if state == "otp_auth_finished" {
+        let finish_track = val
+            .get("trackId")
+            .or_else(|| val.get("track_id"))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&session.track_id)
+            .to_string();
+
+        // Finalize Passport session cookies (`Session_id`, `sessionid2`, ...)
+        let r_sess = match client
+            .post(format!("{PASSPORT_PWL_URL}/api/passport/sessions/get_session"))
+            .header(reqwest::header::USER_AGENT, PASSPORT_UA)
+            .header(reqwest::header::COOKIE, cookie_header_string(&session.cookies))
+            .header("X-CSRF-Token", &session.csrf_token)
+            .header(reqwest::header::ORIGIN, "https://passport.yandex.ru")
+            .header(reqwest::header::REFERER, PASSPORT_PWL_URL)
+            .form(&[("track_id", finish_track.as_str())])
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => return MagicQrPollResult::Error(format!("Ошибка получения сессии: {e}")),
+        };
+        absorb_set_cookies(r_sess.headers(), &mut session.cookies);
+        let _ = r_sess.bytes().await;
+
+        let cookie_str = cookie_header_string(&session.cookies);
+        // Exchange Passport Session_id cookies -> x_token
+        let r_xtok = match client
+            .post(MOBILEPROXY_TOKEN_URL)
+            .header("Ya-Client-Host", "passport.yandex.ru")
+            .header("Ya-Client-Cookie", cookie_str)
+            .form(&[
+                ("client_id", X_TOKEN_CLIENT_ID),
+                ("client_secret", X_TOKEN_CLIENT_SECRET),
+            ])
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => return MagicQrPollResult::Error(format!("Ошибка обмена сессии: {e}")),
+        };
+        let Ok(j_xtok) = r_xtok.json::<serde_json::Value>().await else {
+            return MagicQrPollResult::Error("Некорректный ответ token_by_sessionid".into());
+        };
+        let Some(x_token) = j_xtok
+            .get("access_token")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+        else {
+            let err = j_xtok
+                .get("errors")
+                .and_then(|v| v.as_array())
+                .and_then(|a| a.first())
+                .and_then(|v| v.as_str())
+                .unwrap_or("Не удалось получить x-token из сессии Яндекса");
+            return MagicQrPollResult::Error(err.to_string());
+        };
+
+        // Exchange x_token -> full Yandex Music OAuth token
+        match exchange_x_token_for_music_token(&x_token).await {
+            Ok(oauth) => MagicQrPollResult::Authorized { oauth, x_token },
+            Err(e) => MagicQrPollResult::Error(e.to_string()),
+        }
+    } else if matches!(state, "otp_auth_rejected" | "declined" | "canceled" | "cancelled") {
+        MagicQrPollResult::Denied
+    } else if state.contains("expired")
+        || val
+            .get("errors")
+            .and_then(|v| v.as_array())
+            .is_some_and(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str())
+                    .any(|e| e.contains("track") || e.contains("expired"))
+            })
+    {
+        MagicQrPollResult::Expired
+    } else {
+        MagicQrPollResult::Pending
     }
 }
 
@@ -752,6 +1055,27 @@ mod tests {
         assert!(
             matches!(poll, DevicePollResult::Pending | DevicePollResult::SlowDown),
             "expected Pending before user approves, got {poll:?}"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn live_yandex_magic_qr_start_and_poll_pending() {
+        let mut session = start_magic_qr()
+            .await
+            .expect("Yandex Passport Magic QR start must succeed");
+        assert!(
+            session.qr_link.contains("passport.yandex.ru/am/push/qrsecure"),
+            "unexpected QR link: {}",
+            session.qr_link
+        );
+        let (side, modules) =
+            encode_qr_matrix(&session.qr_link).expect("QR must encode qrsecure deep link");
+        assert!(side >= 33 && modules.len() == side * side);
+        let poll = poll_magic_qr(&mut session).await;
+        assert!(
+            matches!(poll, MagicQrPollResult::Pending),
+            "expected Pending before phone scan, got {poll:?}"
         );
     }
 }

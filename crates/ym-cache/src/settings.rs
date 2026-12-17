@@ -219,35 +219,35 @@ impl ModulesConfig {
 impl Default for ModulesConfig {
     fn default() -> Self {
         Self {
-            power_bar: true,
-            visualizer: true,
+            power_bar: false,
+            visualizer: false,
             visualizer_style: "bars".to_string(),
-            listening_stats: true,
-            speed_pitch: true,
-            ab_loop: true,
-            sleep_timer: true,
-            playlist_tools: true,
-            tagify: true,
-            queue_time: true,
-            trashbin: true,
-            pip_lyrics: true,
-            lyrics_plus: true,
+            listening_stats: false,
+            speed_pitch: false,
+            ab_loop: false,
+            sleep_timer: false,
+            playlist_tools: false,
+            tagify: false,
+            queue_time: false,
+            trashbin: false,
+            pip_lyrics: false,
+            lyrics_plus: false,
             lyrics_translate_lang: "ru".to_string(),
-            dj_info_credits: true,
+            dj_info_credits: false,
             cat_jam: false,
-            bookmarks_enabled: true,
+            bookmarks_enabled: false,
             dynamic_lights: false,
             wled_url: String::new(),
             ha_url: String::new(),
             ha_token: String::new(),
             ha_entity: String::new(),
-            jam_enabled: true,
+            jam_enabled: false,
             jam_port: 47470,
             jam_last_url: String::new(),
             blocked_artists: Vec::new(),
             blocked_tracks: Vec::new(),
             bookmarks: Vec::new(),
-            prefer_original_tracks: true,
+            prefer_original_tracks: false,
             uncensor_manifest_url: String::new(),
             uncensor_manifest_urls: Vec::new(),
             uncensor_external_warn_acked: false,
@@ -702,35 +702,35 @@ mod tests {
         assert_eq!(settings.theme_accent, "cyan");
 
         let m = &settings.modules;
-        assert!(m.power_bar);
-        assert!(m.visualizer);
+        assert!(!m.power_bar);
+        assert!(!m.visualizer);
         assert_eq!(m.visualizer_style, "bars");
-        assert!(m.listening_stats);
-        assert!(m.speed_pitch);
-        assert!(m.ab_loop);
-        assert!(m.sleep_timer);
-        assert!(m.playlist_tools);
-        assert!(m.tagify);
-        assert!(m.queue_time);
-        assert!(m.trashbin);
-        assert!(m.pip_lyrics);
-        assert!(m.lyrics_plus);
+        assert!(!m.listening_stats);
+        assert!(!m.speed_pitch);
+        assert!(!m.ab_loop);
+        assert!(!m.sleep_timer);
+        assert!(!m.playlist_tools);
+        assert!(!m.tagify);
+        assert!(!m.queue_time);
+        assert!(!m.trashbin);
+        assert!(!m.pip_lyrics);
+        assert!(!m.lyrics_plus);
         assert_eq!(m.lyrics_translate_lang, "ru");
-        assert!(m.dj_info_credits);
+        assert!(!m.dj_info_credits);
         assert!(!m.cat_jam);
-        assert!(m.bookmarks_enabled);
+        assert!(!m.bookmarks_enabled);
         assert!(!m.dynamic_lights);
         assert!(m.wled_url.is_empty());
         assert!(m.ha_url.is_empty());
         assert!(m.ha_token.is_empty());
         assert!(m.ha_entity.is_empty());
-        assert!(m.jam_enabled);
+        assert!(!m.jam_enabled);
         assert_eq!(m.jam_port, 47470);
         assert!(m.jam_last_url.is_empty());
         assert!(m.blocked_artists.is_empty());
         assert!(m.blocked_tracks.is_empty());
         assert!(m.bookmarks.is_empty());
-        assert!(m.prefer_original_tracks);
+        assert!(!m.prefer_original_tracks);
         assert!(m.local_audio_overrides.is_empty());
 
         // Partial `modules` object fills missing keys from defaults
@@ -738,7 +738,7 @@ mod tests {
         let partial: AppSettings = serde_json::from_str(partial_json).unwrap();
         assert!(partial.modules.cat_jam);
         assert_eq!(partial.modules.jam_port, 55555);
-        assert!(partial.modules.power_bar);
+        assert!(!partial.modules.power_bar);
         assert_eq!(partial.modules.visualizer_style, "bars");
         assert_eq!(partial.modules.lyrics_translate_lang, "ru");
         assert_eq!(ModulesConfig::default().jam_port, 47470);

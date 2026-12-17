@@ -54,15 +54,16 @@ pub struct YmApp {
     ui: PlayerUiState,
     focus_handle: FocusHandle,
 
-    // Auth (OAuth Device Flow + QR + token fallback)
+    // Auth (Native Yandex Magic QR + Device Flow + token fallback)
     auth_required: bool,
     auth_busy: bool,
     token_input: String,
     auth_error: Option<String>,
+    auth_tab: auth::AuthTab,
+    auth_qr: Option<auth::MagicQrUiState>,
     auth_device: Option<auth::DeviceAuthState>,
-    auth_device_loading: bool,
+    auth_flow_loading: bool,
     auth_epoch: u64,
-    auth_token_fallback_open: bool,
 
     // Navigation & Layout (Spotify 3-pane Bento)
     page: Page,
@@ -285,10 +286,11 @@ impl YmApp {
             auth_busy: true,
             token_input: String::new(),
             auth_error: None,
+            auth_tab: auth::AuthTab::Qr,
+            auth_qr: None,
             auth_device: None,
-            auth_device_loading: false,
+            auth_flow_loading: false,
             auth_epoch: 0,
-            auth_token_fallback_open: false,
             page: Page::Home,
             back_stack: Vec::new(),
             forward_stack: Vec::new(),
