@@ -4,11 +4,11 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use ym_api::{
-    clear_auth, decode_hex_key, decrypt_encraw_in_place, discover_external_token,
-    exchange_x_token_for_music_token, load_saved_auth, poll_device_token, poll_magic_qr,
-    refresh_oauth_token, request_device_code, revoke_oauth_token, save_auth, stable_device_id,
-    start_magic_qr, AccountStatus, DeviceCodeResponse, DevicePollResult, MagicQrPollResult,
-    MagicQrSession, OAuthTokenResponse, StoredAuth, Track, YmClient, YnisonClient,
+    clear_auth, decode_hex_key, decrypt_encraw_in_place, exchange_x_token_for_music_token,
+    load_saved_auth, poll_device_token, poll_magic_qr, refresh_oauth_token, request_device_code,
+    revoke_oauth_token, save_auth, stable_device_id, start_magic_qr, AccountStatus,
+    DeviceCodeResponse, DevicePollResult, MagicQrPollResult, MagicQrSession, OAuthTokenResponse,
+    StoredAuth, Track, YmClient, YnisonClient,
 };
 use ym_audio::AudioCommand;
 
@@ -143,50 +143,43 @@ impl PlayerCore {
         None
     }
 
-    /// Restore a saved session on startup, silently renewing expiring/expired tokens via
-    /// `refresh_token` or `x_token`, or falling back to discovering a token from official Yandex Music.
+    /// Restore Noctune's own saved session on startup, silently renewing expiring/expired tokens
+    /// via `refresh_token` or `x_token`. Never reads external apps automatically (opt-in via button).
     pub async fn try_restore_saved_auth(self: &Arc<Self>) -> Result<Option<AccountStatus>> {
-        if let Some(saved) = load_saved_auth() {
-            if saved.is_expiring_soon(86_400)
-                && let Some(status) = self
-                    .renew_saved_session(saved.refresh_token.as_deref(), saved.x_token.as_deref())
-                    .await
-            {
-                return Ok(Some(status));
-            }
-
-            let saved_refresh = saved.refresh_token.clone();
-            let saved_x = saved.x_token.clone();
-            match self
-                .finish_login(
-                    saved.token,
-                    saved.refresh_token,
-                    saved.x_token,
-                    saved.expires_at,
-                    saved.device_id,
-                )
+        let Some(saved) = load_saved_auth() else {
+            return Ok(None);
+        };
+        if saved.is_expiring_soon(86_400)
+            && let Some(status) = self
+                .renew_saved_session(saved.refresh_token.as_deref(), saved.x_token.as_deref())
                 .await
-            {
-                Ok(status) => return Ok(Some(status)),
-                Err(first_err) => {
-                    if let Some(status) = self
-                        .renew_saved_session(saved_refresh.as_deref(), saved_x.as_deref())
-                        .await
-                    {
-                        return Ok(Some(status));
-                    }
-                    return Err(first_err);
-                }
-            }
-        }
-
-        if let Some(ext_tok) = discover_external_token()
-            && let Ok(status) = self.login_with_token(ext_tok).await
         {
             return Ok(Some(status));
         }
 
-        Ok(None)
+        let saved_refresh = saved.refresh_token.clone();
+        let saved_x = saved.x_token.clone();
+        match self
+            .finish_login(
+                saved.token,
+                saved.refresh_token,
+                saved.x_token,
+                saved.expires_at,
+                saved.device_id,
+            )
+            .await
+        {
+            Ok(status) => Ok(Some(status)),
+            Err(first_err) => {
+                if let Some(status) = self
+                    .renew_saved_session(saved_refresh.as_deref(), saved_x.as_deref())
+                    .await
+                {
+                    return Ok(Some(status));
+                }
+                Err(first_err)
+            }
+        }
     }
 
     /// Start native Yandex Passport Magic QR sign-in (`qrsecure` deep link for Yandex mobile apps).
