@@ -184,7 +184,7 @@ impl YmApp {
         let (sb_w, _, _) = self.effective_pane_widths();
         let lib_island = self.render_library_panel(false, cx);
 
-        let snow = self.ui.settings.snow_effect;
+        let snow = self.snow_visible;
         div()
             .w(px(sb_w))
             .flex_shrink_0()

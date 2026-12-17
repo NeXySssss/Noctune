@@ -45,7 +45,7 @@ use ym_api::{
 };
 use ym_core::{
     updater, BpmBand, CombineMode, CoreNotification, EnergyArc, GeneratedAiPlaylist,
-    ListeningStatsReport, PlayerCore, PlayerUiState,
+    HolidayTreeArtist, ListeningStatsReport, PlayerCore, PlayerUiState,
 };
 
 /// Snow updates belong to the window, outside the cached player subtree.
@@ -76,7 +76,7 @@ impl Render for PlayerWindow {
         // The bulbs and cat occlude the drag area where they are interactive.
         #[cfg(windows)]
         let root = root.child(crate::desktop::drag_area(top));
-        let root = if player.ui.settings.snow_effect {
+        let root = if player.snow_visible {
             root.child(self.player.clone().cached(gpui::StyleRefinement::default().size_full()))
                 .when(window.is_visible(), |d| {
                     d.child(crate::snow::render_snowfall(self.snow_start, top))
@@ -203,6 +203,12 @@ pub struct YmApp {
     garland: crate::garland::Garland,
     fireworks: crate::fireworks::Fireworks,
     lights_visible: bool,
+    snow_visible: bool,
+    tree_visible: bool,
+    holiday_tree_artists: Vec<HolidayTreeArtist>,
+    holiday_tree_loaded: bool,
+    holiday_tree_synced_after_auth: bool,
+    holiday_tree_hover: Option<crate::holiday_tree::TreeHover>,
     live_pos_secs: f64,
     playback_clock: crate::karaoke::PlaybackClock,
     lyrics_layouts: [crate::karaoke::Layout; 2],
@@ -310,7 +316,10 @@ impl YmApp {
         let restored_wave_seeds = ui.wave_seeds.clone();
         let restored_wave_title = ui.wave_title.clone();
 
-        let lights_visible = ui.settings.show_holiday_lights(chrono::Local::now().date_naive());
+        let today = chrono::Local::now().date_naive();
+        let lights_visible = ui.settings.show_holiday_lights(today);
+        let snow_visible = ui.settings.show_holiday_snow(today);
+        let tree_visible = ui.settings.show_holiday_tree(today);
         let init_wled = ui.settings.modules.wled_url.clone();
         let init_ha_url = ui.settings.modules.ha_url.clone();
         let init_ha_token = ui.settings.modules.ha_token.clone();
@@ -419,6 +428,12 @@ impl YmApp {
             garland: Default::default(),
             fireworks: Default::default(),
             lights_visible,
+            snow_visible,
+            tree_visible,
+            holiday_tree_artists: Vec::new(),
+            holiday_tree_loaded: false,
+            holiday_tree_synced_after_auth: false,
+            holiday_tree_hover: None,
             live_pos_secs: restored_pos,
             playback_clock: Default::default(),
             lyrics_layouts: Default::default(),
@@ -496,6 +511,10 @@ impl YmApp {
         if app.ui.settings.stream_widget_enabled {
             app.set_stream_widget_enabled(true, cx);
         }
+        if app.tree_visible {
+            app.core
+                .load_holiday_tree_artists(crate::holiday_tree::MAX_ORNAMENTS);
+        }
 
         // Covers are fetched lazily on demand by `cover_img()` for only what is actually visible.
         // Kick off auto-login (with silent refresh_token renewal) on our dedicated Tokio runtime!
@@ -550,7 +569,7 @@ impl YmApp {
                     let mut dirty = !notifs.is_empty();
                     if now.duration_since(last_calendar_check) >= Duration::from_secs(1) {
                         last_calendar_check = now;
-                        dirty |= this.refresh_holiday_lights();
+                        dirty |= this.refresh_holiday_event();
                     }
                     let mut library_notif = false;
                     for n in notifs {
@@ -736,11 +755,14 @@ impl YmApp {
                         this.track_credits_id = None;
                     }
 
-                    // Passive seekbar/clock tick when VSync animations are idle (~4 Hz while playing, ~12.5 Hz if lights).
+                    // Passive seekbar/clock tick when VSync animations are idle (~4 Hz while playing, ~12.5 Hz if lights, ~3 Hz on Home tree).
                     if !this.frame_pending {
                         passive_tick_count = passive_tick_count.wrapping_add(1);
-                        if this.ui.is_playing
-                            && (this.lights_visible || passive_tick_count.is_multiple_of(3))
+                        if (this.ui.is_playing
+                            && (this.lights_visible || passive_tick_count.is_multiple_of(3)))
+                            || (this.tree_visible
+                                && this.page == Page::Home
+                                && passive_tick_count.is_multiple_of(4))
                         {
                             dirty = true;
                         }
@@ -1129,19 +1151,40 @@ impl YmApp {
 
     // ─────────────────────────── Settings View ───────────────────────────
 
-    fn refresh_holiday_lights(&mut self) -> bool {
+    fn refresh_holiday_event(&mut self) -> bool {
         let today = chrono::Local::now().date_naive();
-        let visible = self.ui.settings.show_holiday_lights(today);
-        if let Some(year) = self.fireworks.check(today, visible, self.ui.settings.last_fireworks_year) {
+        let lights = self.ui.settings.show_holiday_lights(today);
+        let snow = self.ui.settings.show_holiday_snow(today);
+        let tree = self.ui.settings.show_holiday_tree(today);
+        if let Some(year) = self
+            .fireworks
+            .check(today, lights, self.ui.settings.last_fireworks_year)
+        {
             self.ui.settings.last_fireworks_year = Some(year);
-            self.core.mutate_settings(|settings| settings.last_fireworks_year = Some(year));
+            self.core
+                .mutate_settings(|settings| settings.last_fireworks_year = Some(year));
         }
-        if self.lights_visible == visible {
-            return self.fireworks.elapsed().is_some();
+        let mut changed = self.fireworks.elapsed().is_some();
+        if self.lights_visible != lights {
+            self.lights_visible = lights;
+            self.garland = Default::default();
+            changed = true;
         }
-        self.lights_visible = visible;
-        self.garland = Default::default();
-        true
+        if self.snow_visible != snow {
+            self.snow_visible = snow;
+            changed = true;
+        }
+        if self.tree_visible != tree {
+            self.tree_visible = tree;
+            if !tree {
+                self.holiday_tree_hover = None;
+            } else if !self.holiday_tree_loaded {
+                self.core
+                    .load_holiday_tree_artists(crate::holiday_tree::MAX_ORNAMENTS);
+            }
+            changed = true;
+        }
+        changed
     }
 
     fn top_inset(&self) -> f32 {
@@ -1219,6 +1262,7 @@ impl YmApp {
         let dt = if self.frame_pending
             || self.ui.is_playing
             || self.lights_visible
+            || (self.tree_visible && self.page == Page::Home)
             || self.visualizer_state.is_settling()
         {
             (now - self.last_frame_at).as_secs_f32().clamp(0.0, 0.25)
@@ -1250,7 +1294,7 @@ impl YmApp {
             self.ui.playback_speed,
         );
 
-        if self.ui.is_playing || animating {
+        if self.ui.is_playing || animating || (self.tree_visible && self.page == Page::Home) {
             self.anim_clock = (self.anim_clock + dt) % 628.3185;
         }
 
@@ -1579,7 +1623,7 @@ impl Render for YmApp {
                                 .child(div().opacity(page_ease).child(center_body)),
                         ),
                 )
-                .when(self.ui.settings.snow_effect, |d| {
+                .when(self.snow_visible, |d| {
                     d.child(crate::snow::render_snow_cap(11, 8.5, 10.0))
                 });
 

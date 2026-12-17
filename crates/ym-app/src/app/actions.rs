@@ -93,6 +93,7 @@ impl YmApp {
                 self.auth_busy = false;
                 self.auth_error = None;
                 self.active_field = ActiveField::None;
+                self.holiday_tree_synced_after_auth = false;
             }
             CoreNotification::AuthRequired(err) => {
                 self.auth_required = true;
@@ -110,6 +111,11 @@ impl YmApp {
             }
             CoreNotification::LibraryUpdated => {
                 // Covers load lazily on demand via `cover_img()` to keep RAM lean.
+                if self.tree_visible && !self.holiday_tree_synced_after_auth {
+                    self.holiday_tree_synced_after_auth = true;
+                    self.core
+                        .load_holiday_tree_artists(crate::holiday_tree::MAX_ORNAMENTS);
+                }
             }
             CoreNotification::LandingLoaded(l) => {
                 let mut parsed = Vec::new();
@@ -319,6 +325,17 @@ impl YmApp {
             CoreNotification::ListeningStatsLoaded(report) => {
                 self.stats_loading = false;
                 self.stats_report = Some(report);
+                if self.tree_visible {
+                    self.core
+                        .load_holiday_tree_artists(crate::holiday_tree::MAX_ORNAMENTS);
+                }
+            }
+            CoreNotification::HolidayTreeArtistsLoaded(artists) => {
+                for artist in &artists {
+                    self.request_cover(artist.cover_url.clone());
+                }
+                self.holiday_tree_artists = artists;
+                self.holiday_tree_loaded = true;
             }
             CoreNotification::JamUpdated(snap) => {
                 self.ui.jam = snap;

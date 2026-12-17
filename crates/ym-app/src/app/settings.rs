@@ -180,7 +180,7 @@ impl YmApp {
                                 let enabled = !this.ui.settings.holiday_lights;
                                 this.ui.settings.holiday_lights = enabled;
                                 this.core.mutate_settings(|settings| settings.holiday_lights = enabled);
-                                this.refresh_holiday_lights();
+                                this.refresh_holiday_event();
                                 cx.notify();
                             }))
                             .child(
@@ -192,58 +192,98 @@ impl YmApp {
                             )
                             .child(macos_toggle("set_lights_tog", s.holiday_lights)),
                     )
+                    .when(s.holiday_lights, |d| {
+                        d.child(
+                            div()
+                                .id("set_holiday_cat")
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_4()
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let enabled = !this.ui.settings.holiday_cat_repairs;
+                                    this.ui.settings.holiday_cat_repairs = enabled;
+                                    this.core.mutate_settings(|settings| settings.holiday_cat_repairs = enabled);
+                                    cx.notify();
+                                }))
+                                .child(
+                                    div().flex_1().min_w_0().flex().flex_col().gap_1()
+                                        .child(div().text_sm().font_weight(FontWeight::SEMIBOLD)
+                                            .child("Кот-ремонтник"))
+                                        .child(div().text_xs().text_color(theme::text_muted())
+                                            .child("Кот чинит разбитые лампочки. Нажми на него, чтобы прогнать, а потом на рыбку, чтобы позвать обратно.")),
+                                )
+                                .child(macos_toggle("set_cat_tog", s.holiday_cat_repairs)),
+                        )
+                        .when(s.holiday_cat_repairs, |d| {
+                            use ym_cache::settings::CatCoat::*;
+                            let coats = [
+                                (Ginger, "Рыжий", 0xf49a48),
+                                (Grey, "Серый", 0x9caec9),
+                                (White, "Белый", 0xfaf5eb),
+                                (Black, "Чёрный", 0x383748),
+                                (Random, "Случайный", 0x91e4cd),
+                            ];
+                            d.child(div().flex().flex_col().gap_2()
+                                .child(div().text_sm().text_color(theme::text_secondary()).child("Окрас кота"))
+                                .child(div().flex().flex_wrap().gap_2().children(
+                                    coats.into_iter().enumerate().map(|(i, (coat, label, swatch))| {
+                                        let selected = s.holiday_cat_coat == coat;
+                                        div().id(("cat-coat", i)).flex().items_center().gap_2()
+                                            .px_3().py_2().rounded_full().bg(theme::bg_chip())
+                                            .border_1().border_color(if selected { theme::accent_gold() } else { theme::bg_chip() })
+                                            .cursor_pointer().text_xs()
+                                            .child(div().size(px(13.)).rounded_full().bg(rgb(swatch))
+                                                .border_1().border_color(rgba(0xffffff45)))
+                                            .child(label)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.ui.settings.holiday_cat_coat = coat;
+                                                this.core.mutate_settings(|settings| settings.holiday_cat_coat = coat);
+                                                cx.notify();
+                                            }))
+                                    })
+                                )))
+                        })
+                    })
                     .child(
                         div()
-                            .id("set_holiday_cat")
+                            .id("set_holiday_tree")
                             .flex()
                             .items_center()
                             .justify_between()
                             .gap_4()
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, _, cx| {
-                                let enabled = !this.ui.settings.holiday_cat_repairs;
-                                this.ui.settings.holiday_cat_repairs = enabled;
-                                this.core.mutate_settings(|settings| settings.holiday_cat_repairs = enabled);
+                                let enabled = !this.ui.settings.holiday_tree;
+                                this.ui.settings.holiday_tree = enabled;
+                                this.core
+                                    .mutate_settings(|settings| settings.holiday_tree = enabled);
+                                this.refresh_holiday_event();
                                 cx.notify();
                             }))
                             .child(
-                                div().flex_1().min_w_0().flex().flex_col().gap_1()
-                                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD)
-                                        .child("Кот-ремонтник"))
-                                    .child(div().text_xs().text_color(theme::text_muted())
-                                        .child("Кот чинит разбитые лампочки. Нажми на него, чтобы прогнать, а потом на рыбку, чтобы позвать обратно.")),
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child("Новогодняя ёлка на главной"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme::text_muted())
+                                            .child("С 15 декабря по 15 января. На звезде — «Моя волна», а на ветках висят твои частые исполнители (клик запускает Волну по артисту)."),
+                                    ),
                             )
-                            .child(macos_toggle("set_cat_tog", s.holiday_cat_repairs)),
+                            .child(macos_toggle("set_tree_tog", s.holiday_tree)),
                     )
-                    .when(s.holiday_cat_repairs, |d| {
-                        use ym_cache::settings::CatCoat::*;
-                        let coats = [
-                            (Ginger, "Рыжий", 0xf49a48),
-                            (Grey, "Серый", 0x9caec9),
-                            (White, "Белый", 0xfaf5eb),
-                            (Black, "Чёрный", 0x383748),
-                            (Random, "Случайный", 0x91e4cd),
-                        ];
-                        d.child(div().flex().flex_col().gap_2()
-                            .child(div().text_sm().text_color(theme::text_secondary()).child("Окрас кота"))
-                            .child(div().flex().flex_wrap().gap_2().children(
-                                coats.into_iter().enumerate().map(|(i, (coat, label, swatch))| {
-                                    let selected = s.holiday_cat_coat == coat;
-                                    div().id(("cat-coat", i)).flex().items_center().gap_2()
-                                        .px_3().py_2().rounded_full().bg(theme::bg_chip())
-                                        .border_1().border_color(if selected { theme::accent_gold() } else { theme::bg_chip() })
-                                        .cursor_pointer().text_xs()
-                                        .child(div().size(px(13.)).rounded_full().bg(rgb(swatch))
-                                            .border_1().border_color(rgba(0xffffff45)))
-                                        .child(label)
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.ui.settings.holiday_cat_coat = coat;
-                                            this.core.mutate_settings(|settings| settings.holiday_cat_coat = coat);
-                                            cx.notify();
-                                        }))
-                                })
-                            )))
-                    })
                     .child(
                         div()
                             .id("set_snow_effect")
@@ -257,6 +297,7 @@ impl YmApp {
                                 this.ui.settings.snow_effect = enabled;
                                 this.core
                                     .mutate_settings(|settings| settings.snow_effect = enabled);
+                                this.refresh_holiday_event();
                                 cx.notify();
                             }))
                             .child(
@@ -276,7 +317,7 @@ impl YmApp {
                                         div()
                                             .text_xs()
                                             .text_color(theme::text_muted())
-                                            .child("Снег идёт и на паузе, и когда ты работаешь в другом окне."),
+                                            .child("С 15 декабря по 15 января. Снег идёт и на паузе, и когда ты работаешь в другом окне."),
                                     ),
                             )
                             .child(macos_toggle("set_snow_tog", s.snow_effect)),

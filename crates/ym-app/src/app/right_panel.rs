@@ -2251,7 +2251,7 @@ impl YmApp {
             && self.right_tab != RightTab::NowPlaying;
         let show_mobile_tabs = mode == ym_cache::LayoutMode::MobileHub;
 
-        let snow = self.ui.settings.snow_effect;
+        let snow = self.snow_visible;
         div()
             .relative()
             .w(px(width))

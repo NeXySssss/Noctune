@@ -1307,7 +1307,7 @@ impl YmApp {
             .items_center()
             .justify_between()
             .gap_3()
-            .when(self.ui.settings.snow_effect, |d| {
+            .when(self.snow_visible, |d| {
                 d.child(crate::snow::render_snow_cap(23, 10.5, 12.0))
             })
             .child(left_slot)

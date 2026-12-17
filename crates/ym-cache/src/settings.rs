@@ -318,6 +318,7 @@ pub struct AppSettings {
     pub holiday_lights: bool,
     pub holiday_cat_repairs: bool,
     pub holiday_cat_coat: CatCoat,
+    pub holiday_tree: bool,
     pub snow_effect: bool,
     pub last_fireworks_year: Option<i32>,
     pub sidebar_width: f32,
@@ -371,6 +372,7 @@ impl Default for AppSettings {
             holiday_lights: true,
             holiday_cat_repairs: true,
             holiday_cat_coat: CatCoat::default(),
+            holiday_tree: true,
             snow_effect: true,
             last_fireworks_year: None,
             sidebar_width: 274.0,
@@ -403,10 +405,23 @@ pub struct WavePresetDraft {
 }
 
 impl AppSettings {
+    /// Local calendar dates for the New Year holiday event (Dec 15 – Jan 15 inclusive).
+    pub fn is_holiday_event(date: chrono::NaiveDate) -> bool {
+        use chrono::Datelike;
+        matches!((date.month(), date.day()), (12, 15..=31) | (1, 1..=15))
+    }
+
     /// Local calendar dates, including both ends of the holiday season.
     pub fn show_holiday_lights(&self, date: chrono::NaiveDate) -> bool {
-        use chrono::Datelike;
-        self.holiday_lights && matches!((date.month(), date.day()), (12, 15..=31) | (1, 1..=15))
+        self.holiday_lights && Self::is_holiday_event(date)
+    }
+
+    pub fn show_holiday_snow(&self, date: chrono::NaiveDate) -> bool {
+        self.snow_effect && Self::is_holiday_event(date)
+    }
+
+    pub fn show_holiday_tree(&self, date: chrono::NaiveDate) -> bool {
+        self.holiday_tree && Self::is_holiday_event(date)
     }
 
     pub fn is_pinned(&self, key: &str) -> bool {
@@ -664,6 +679,8 @@ mod tests {
     fn holiday_lights_follow_local_calendar_and_saved_preference() {
         let mut settings: AppSettings = serde_json::from_str("{}").unwrap();
         assert!(settings.holiday_cat_repairs);
+        assert!(settings.holiday_tree);
+        assert!(settings.snow_effect);
         assert!(!settings.stream_widget_enabled);
         assert!(settings.stream_widget_show_cover);
         assert!(settings.stream_widget_show_progress);
@@ -675,14 +692,22 @@ mod tests {
             date(2027, 1, 15),
         ] {
             assert!(settings.show_holiday_lights(day), "{day}");
+            assert!(settings.show_holiday_snow(day), "{day}");
+            assert!(settings.show_holiday_tree(day), "{day}");
         }
         for day in [date(2026, 12, 14), date(2027, 1, 16), date(2027, 7, 1)] {
             assert!(!settings.show_holiday_lights(day), "{day}");
+            assert!(!settings.show_holiday_snow(day), "{day}");
+            assert!(!settings.show_holiday_tree(day), "{day}");
         }
         settings.holiday_lights = false;
+        settings.snow_effect = false;
+        settings.holiday_tree = false;
         let saved = serde_json::to_string(&settings).unwrap();
         let restored: AppSettings = serde_json::from_str(&saved).unwrap();
         assert!(!restored.show_holiday_lights(date(2027, 12, 25)));
+        assert!(!restored.show_holiday_snow(date(2027, 12, 25)));
+        assert!(!restored.show_holiday_tree(date(2027, 12, 25)));
     }
 
     #[test]

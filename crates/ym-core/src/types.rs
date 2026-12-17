@@ -19,6 +19,15 @@ pub enum CombineMode {
     Difference,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HolidayTreeArtist {
+    pub artist_id: String,
+    pub name: String,
+    pub cover_url: Option<String>,
+    pub plays: u32,
+    pub from_history: bool,
+}
+
 #[derive(Debug, Clone)]
 pub enum CoreNotification {
     AuthReady(AccountStatus),
@@ -56,6 +65,7 @@ pub enum CoreNotification {
     },
     LyricsTranslationFailed,
     ListeningStatsLoaded(ListeningStatsReport),
+    HolidayTreeArtistsLoaded(Vec<HolidayTreeArtist>),
     JamUpdated(JamSnapshot),
     CoverReady { url: String, path: PathBuf },
     DownloadProgress { track_id: String, done: bool, error: Option<String> },

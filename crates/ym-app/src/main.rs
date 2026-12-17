@@ -9,6 +9,7 @@ mod cat_jam;
 mod desktop;
 mod fireworks;
 mod garland;
+mod holiday_tree;
 mod icons;
 mod karaoke;
 mod lyrics_pip;
