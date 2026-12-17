@@ -20,10 +20,84 @@ struct TrackRowArgs<'a> {
 }
 
 impl YmApp {
+    pub(super) fn matches_track_filter(&self, t: &Track, raw_q: &str, match_tags: bool) -> bool {
+        let q = raw_q.trim().to_lowercase();
+        if q.is_empty() {
+            return true;
+        }
+        if t.display_title().to_lowercase().contains(&q)
+            || t.artist_names().to_lowercase().contains(&q)
+            || t.album_title().to_lowercase().contains(&q)
+        {
+            return true;
+        }
+        if match_tags {
+            let tag_q = q.strip_prefix('#').unwrap_or(&q);
+            if !tag_q.is_empty()
+                && self
+                    .ui
+                    .track_tags
+                    .get(&t.id)
+                    .is_some_and(|tags| tags.iter().any(|tg| tg.to_lowercase().contains(tag_q)))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn filtered_tracks_for_source(&self, source: TrackSource) -> Vec<Track> {
+        match source {
+            TrackSource::LikedFiltered => self
+                .ui
+                .liked_tracks
+                .iter()
+                .filter(|t| self.matches_track_filter(t, &self.likes_filter, true))
+                .cloned()
+                .collect(),
+            TrackSource::Playlist => self
+                .playlist_detail
+                .as_ref()
+                .map(|p| {
+                    p.tracks
+                        .iter()
+                        .filter_map(|e| e.track.as_ref())
+                        .filter(|t| self.matches_track_filter(t, &self.playlist_filter, true))
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default(),
+            TrackSource::Offline => self
+                .ui
+                .offline_tracks
+                .iter()
+                .map(|(t, _)| t)
+                .filter(|t| self.matches_track_filter(t, &self.offline_filter, false))
+                .cloned()
+                .collect(),
+            _ => self.tracks_for_source(source),
+        }
+    }
+
+    fn track_from_source_or_id(
+        &self,
+        source: TrackSource,
+        idx: usize,
+        track_id: &str,
+    ) -> Option<Track> {
+        if let Some(t) = self.track_at_source(source, idx)
+            && t.id == track_id
+        {
+            return Some(t);
+        }
+        self.filtered_tracks_for_source(source)
+            .into_iter()
+            .find(|t| t.id == track_id)
+    }
+
     pub(super) fn has_active_track_view_transform(&self) -> bool {
-        let sort_enabled =
-            self.ui.settings.modules.playlist_tools || self.ui.settings.modules.tagify;
-        let sort_active = sort_enabled && self.track_sort != TrackSortMode::Default;
+        let sort_active = self.track_sort != TrackSortMode::Default
+            && (self.track_sort != TrackSortMode::Rating || self.ui.settings.modules.tagify);
         let tag_active = self.ui.settings.modules.tagify && self.track_tag_filter.is_some();
         sort_active || tag_active
     }
@@ -64,13 +138,15 @@ impl YmApp {
             })
             .collect();
 
-        let sort_enabled =
-            self.ui.settings.modules.playlist_tools || self.ui.settings.modules.tagify;
-        if !sort_enabled {
-            return items;
-        }
+        let effective_sort = if self.track_sort == TrackSortMode::Rating
+            && !self.ui.settings.modules.tagify
+        {
+            TrackSortMode::Default
+        } else {
+            self.track_sort
+        };
 
-        match self.track_sort {
+        match effective_sort {
             TrackSortMode::Default => {}
             TrackSortMode::Title => {
                 items.sort_by(|(ia, a), (ib, b)| {
@@ -79,6 +155,9 @@ impl YmApp {
                         .cmp(&b.display_title().to_lowercase())
                         .then_with(|| ia.cmp(ib))
                 });
+                if !self.track_sort_asc {
+                    items.reverse();
+                }
             }
             TrackSortMode::Artist => {
                 items.sort_by(|(ia, a), (ib, b)| {
@@ -92,11 +171,17 @@ impl YmApp {
                         })
                         .then_with(|| ia.cmp(ib))
                 });
+                if !self.track_sort_asc {
+                    items.reverse();
+                }
             }
             TrackSortMode::Duration => {
                 items.sort_by(|(ia, a), (ib, b)| {
                     a.duration_ms.cmp(&b.duration_ms).then_with(|| ia.cmp(ib))
                 });
+                if !self.track_sort_asc {
+                    items.reverse();
+                }
             }
             TrackSortMode::Bpm => {
                 items.sort_by(|(ia, a), (ib, b)| {
@@ -113,10 +198,15 @@ impl YmApp {
                         .map(|d| d.bpm)
                         .filter(|v| *v > 0.0);
                     match (ba, bb) {
-                        (Some(x), Some(y)) => x
-                            .partial_cmp(&y)
-                            .unwrap_or(std::cmp::Ordering::Equal)
-                            .then_with(|| ia.cmp(ib)),
+                        (Some(x), Some(y)) => {
+                            let ord = x.partial_cmp(&y).unwrap_or(std::cmp::Ordering::Equal);
+                            let ord = if self.track_sort_asc {
+                                ord
+                            } else {
+                                ord.reverse()
+                            };
+                            ord.then_with(|| ia.cmp(ib))
+                        }
                         (Some(_), None) => std::cmp::Ordering::Less,
                         (None, Some(_)) => std::cmp::Ordering::Greater,
                         (None, None) => ia.cmp(ib),
@@ -127,7 +217,19 @@ impl YmApp {
                 items.sort_by(|(ia, a), (ib, b)| {
                     let ra = self.ui.track_ratings.get(&a.id).copied().unwrap_or(0);
                     let rb = self.ui.track_ratings.get(&b.id).copied().unwrap_or(0);
-                    rb.cmp(&ra).then_with(|| ia.cmp(ib))
+                    match (ra > 0, rb > 0) {
+                        (true, true) => {
+                            let ord = if self.track_sort_asc {
+                                ra.cmp(&rb)
+                            } else {
+                                rb.cmp(&ra)
+                            };
+                            ord.then_with(|| ia.cmp(ib))
+                        }
+                        (true, false) => std::cmp::Ordering::Less,
+                        (false, true) => std::cmp::Ordering::Greater,
+                        (false, false) => ia.cmp(ib),
+                    }
                 });
             }
         }
@@ -141,16 +243,17 @@ impl YmApp {
         shuffle: bool,
         cx: &mut Context<Self>,
     ) {
-        if !self.has_active_track_view_transform() {
-            self.play_source(source, start_index, shuffle, cx);
-            return;
-        }
-        let base = self.tracks_for_source(source);
-        let tracks: Vec<Track> = self
-            .apply_track_sort_and_tag_filter(&base)
-            .into_iter()
-            .map(|(_, t)| t)
-            .collect();
+        let base = self.filtered_tracks_for_source(source);
+        let tracks: Vec<Track> = if self.has_active_track_view_transform()
+            && matches!(source, TrackSource::LikedFiltered | TrackSource::Playlist)
+        {
+            self.apply_track_sort_and_tag_filter(&base)
+                .into_iter()
+                .map(|(_, t)| t)
+                .collect()
+        } else {
+            base
+        };
         if tracks.is_empty() {
             return;
         }
@@ -169,6 +272,24 @@ impl YmApp {
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let accent = theme::accent_gold();
+        let modes: &[TrackSortMode] = if self.ui.settings.modules.tagify {
+            &[
+                TrackSortMode::Default,
+                TrackSortMode::Title,
+                TrackSortMode::Artist,
+                TrackSortMode::Duration,
+                TrackSortMode::Bpm,
+                TrackSortMode::Rating,
+            ]
+        } else {
+            &[
+                TrackSortMode::Default,
+                TrackSortMode::Title,
+                TrackSortMode::Artist,
+                TrackSortMode::Duration,
+                TrackSortMode::Bpm,
+            ]
+        };
         let mut sort_row = div()
             .w_full()
             .border_b_1()
@@ -180,18 +301,14 @@ impl YmApp {
             .gap_4()
             .child({
                 let mut tabs = div().min_w_0().flex().flex_wrap().items_center().gap_4();
-                for (si, mode) in [
-                    TrackSortMode::Default,
-                    TrackSortMode::Title,
-                    TrackSortMode::Artist,
-                    TrackSortMode::Duration,
-                    TrackSortMode::Bpm,
-                    TrackSortMode::Rating,
-                ]
-                .into_iter()
-                .enumerate()
-                {
+                for (si, &mode) in modes.iter().enumerate() {
                     let active = self.track_sort == mode;
+                    let label: SharedString = if active && mode != TrackSortMode::Default {
+                        let arrow = if self.track_sort_asc { "↑" } else { "↓" };
+                        format!("{} {arrow}", mode.label()).into()
+                    } else {
+                        mode.label().into()
+                    };
                     tabs = tabs.child(
                         div()
                             .id(SharedString::from(format!("{id_prefix}_sort_{si}")))
@@ -218,13 +335,20 @@ impl YmApp {
                             .hover(|s| s.text_color(theme::white()))
                             .whitespace_nowrap()
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                if this.track_sort != mode {
+                                if this.track_sort == mode {
+                                    if mode != TrackSortMode::Default {
+                                        this.track_sort_asc = !this.track_sort_asc;
+                                        this.center_scroll.reset();
+                                        cx.notify();
+                                    }
+                                } else {
                                     this.track_sort = mode;
+                                    this.track_sort_asc = mode != TrackSortMode::Rating;
                                     this.center_scroll.reset();
                                     cx.notify();
                                 }
                             }))
-                            .child(mode.label()),
+                            .child(label),
                     );
                 }
                 tabs
@@ -294,6 +418,7 @@ impl YmApp {
                     .child("Все теги"),
             );
 
+            let total_unique_tags = unique_tags.len();
             let mut visible_tags: Vec<String> = unique_tags.into_iter().take(12).collect();
             if let Some(ref active_tag) = self.track_tag_filter
                 && !visible_tags.iter().any(|t| t == active_tag)
@@ -303,6 +428,7 @@ impl YmApp {
                 }
                 visible_tags.push(active_tag.clone());
             }
+            let hidden_tag_count = total_unique_tags.saturating_sub(visible_tags.len());
 
             for (ti, tag) in visible_tags.into_iter().enumerate() {
                 let active = self.track_tag_filter.as_deref() == Some(tag.as_str());
@@ -342,6 +468,20 @@ impl YmApp {
                             cx.notify();
                         }))
                         .child(format!("#{tag}")),
+                );
+            }
+            if hidden_tag_count > 0 {
+                tag_strip = tag_strip.child(
+                    div()
+                        .px_2()
+                        .py_0p5()
+                        .rounded(px(6.))
+                        .bg(rgba(0xffffff08))
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme::text_muted())
+                        .whitespace_nowrap()
+                        .child(format!("+{hidden_tag_count}")),
                 );
             }
             sort_row = sort_row.child(tag_strip);
@@ -431,6 +571,23 @@ impl YmApp {
             .child("Заблокирован")
     }
 
+    fn hidden_trashbin_badge(&self) -> gpui::Div {
+        div()
+            .flex_shrink_0()
+            .px_1p5()
+            .py(px(1.))
+            .rounded(px(4.))
+            .bg(rgba(0xffffff10))
+            .border_1()
+            .border_color(theme::hairline())
+            .text_size(self.spx(10.0))
+            .line_height(self.spx(12.0))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(theme::text_muted())
+            .whitespace_nowrap()
+            .child("Скрыт")
+    }
+
     pub(super) fn render_track_row(
         &self,
         track: &Track,
@@ -479,6 +636,9 @@ impl YmApp {
             .map(|t| t.id == track.id)
             .unwrap_or(false);
         let is_blocked_ym = self.is_track_blocked_by_ym(track);
+        let is_hidden_trashbin = self.ui.settings.modules.trashbin
+            && ym_core::PlayerCore::is_track_blocked_in_state(&self.ui, track);
+        let is_disliked = !is_blocked_ym && self.ui.disliked_ids.contains(&track.id);
         let red = theme::danger_red();
         let liked = self.ui.liked_ids.contains(&track.id);
         let menu_open = self
@@ -486,6 +646,9 @@ impl YmApp {
             .as_ref()
             .map(|m| m.track.id == track.id && m.index == orig_idx)
             .unwrap_or(false);
+        let track_id_rmb = track.id.clone();
+        let track_id_like = track.id.clone();
+        let track_id_menu = track.id.clone();
 
         let dj_pill = if self.ui.settings.modules.dj_info_credits {
             self.ui.dj_analyses.get(&track.id).and_then(|a| {
@@ -525,14 +688,18 @@ impl YmApp {
             None
         };
 
-        let row_tags: Vec<String> = if self.ui.settings.modules.tagify {
+        let (row_tags, extra_tag_count): (Vec<String>, usize) = if self.ui.settings.modules.tagify {
             self.ui
                 .track_tags
                 .get(&track.id)
-                .map(|tags| tags.iter().take(2).cloned().collect())
+                .map(|tags| {
+                    let shown: Vec<String> = tags.iter().take(2).cloned().collect();
+                    let extra = tags.len().saturating_sub(2);
+                    (shown, extra)
+                })
                 .unwrap_or_default()
         } else {
-            Vec::new()
+            (Vec::new(), 0)
         };
 
         let row_alb_id = track
@@ -613,6 +780,22 @@ impl YmApp {
                     .child(format!("#{tag}")),
             );
         }
+        if extra_tag_count > 0 {
+            sub_row = sub_row.child(
+                div()
+                    .flex_shrink_0()
+                    .px_1p5()
+                    .py(px(1.))
+                    .rounded(px(4.))
+                    .bg(rgba(0xffffff08))
+                    .text_size(self.spx(10.0))
+                    .line_height(self.spx(12.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme::text_muted())
+                    .whitespace_nowrap()
+                    .child(format!("+{extra_tag_count}")),
+            );
+        }
 
         div()
             .id(SharedString::from(format!("tr_{}_{}", track.id, display_idx)))
@@ -624,6 +807,7 @@ impl YmApp {
             .gap_3()
             .px_4()
             .rounded(px(6.))
+            .when(is_hidden_trashbin, |d| d.opacity(0.45))
             .when(is_blocked_ym, |d| {
                 d.bg(theme::with_alpha(red, 0.11))
                     .border_1()
@@ -644,18 +828,25 @@ impl YmApp {
                 MouseButton::Right,
                 cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
                     cx.stop_propagation();
-                    this.open_track_menu_from_source(
-                        source,
-                        orig_idx,
-                        removable_playlist_kind,
-                        ev.position,
-                        cx,
-                    );
+                    if let Some(tr) = this.track_from_source_or_id(source, orig_idx, &track_id_rmb) {
+                        this.open_track_context_menu(
+                            tr,
+                            orig_idx,
+                            removable_playlist_kind,
+                            ev.position,
+                            cx,
+                        );
+                    }
                 }),
             )
             .on_click(cx.listener(move |this, _, _, cx| {
                 if use_transformed_play {
                     this.play_transformed_source(source, display_idx, false, cx);
+                } else if matches!(
+                    source,
+                    TrackSource::LikedFiltered | TrackSource::Playlist | TrackSource::Offline
+                ) {
+                    this.play_transformed_source(source, orig_idx, false, cx);
                 } else {
                     this.play_source(source, orig_idx, false, cx);
                 }
@@ -724,7 +915,11 @@ impl YmApp {
                                     })
                                     .child(track.display_title()),
                             )
-                            .when(is_blocked_ym, |d| d.child(self.blocked_track_badge())),
+                            .when(is_blocked_ym, |d| d.child(self.blocked_track_badge()))
+                            .when(is_hidden_trashbin, |d| d.child(self.hidden_trashbin_badge()))
+                            .when(is_disliked && !is_hidden_trashbin, |d| {
+                                d.child(icon(Icon::Dislike, self.s(13.0), theme::text_muted()))
+                            }),
                     )
                     .child(sub_row),
             )
@@ -786,7 +981,12 @@ impl YmApp {
                             .hover(|s| s.bg(theme::bg_chip()))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
-                                this.toggle_like_from_source(source, orig_idx);
+                                if let Some(tr) =
+                                    this.track_from_source_or_id(source, orig_idx, &track_id_like)
+                                {
+                                    let c = this.core.clone();
+                                    this.rt.spawn(async move { c.toggle_like_track(tr).await });
+                                }
                             }))
                             .child(icon(
                                 if liked {
@@ -827,13 +1027,19 @@ impl YmApp {
                                 MouseButton::Left,
                                 cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
                                     cx.stop_propagation();
-                                    this.open_track_menu_from_source(
+                                    if let Some(tr) = this.track_from_source_or_id(
                                         source,
                                         orig_idx,
-                                        removable_playlist_kind,
-                                        ev.position,
-                                        cx,
-                                    );
+                                        &track_id_menu,
+                                    ) {
+                                        this.open_track_context_menu(
+                                            tr,
+                                            orig_idx,
+                                            removable_playlist_kind,
+                                            ev.position,
+                                            cx,
+                                        );
+                                    }
                                 }),
                             )
                             .child(icon(
@@ -908,8 +1114,9 @@ impl YmApp {
         }
 
         if total == 0 {
-            let empty_msg = if source == TrackSource::LikedFiltered
-                && !self.likes_filter.trim().is_empty()
+            let empty_msg = if (source == TrackSource::LikedFiltered
+                && !self.likes_filter.trim().is_empty())
+                || (source == TrackSource::Playlist && !self.playlist_filter.trim().is_empty())
             {
                 "Ничего не найдено по фильтру"
             } else {

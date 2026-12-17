@@ -7,7 +7,7 @@ use gpui::{
     div, prelude::*, px,
     Context, FontWeight, MouseButton, SharedString,
 };
-use ym_api::Track;
+use ym_api::{Album, Track};
 
 impl YmApp {
     // ─────────────────────────── Detail Views (Artist / Album / Playlist) ───────────────────────────
@@ -93,6 +93,8 @@ impl YmApp {
 
         let art_id = info.artist.id.clone();
         let art_name = info.artist.name.clone();
+        let art_liked = self.ui.liked_artists.iter().any(|a| a.id == info.artist.id);
+        let artist_for_like = info.artist.clone();
 
         let header = div()
             .flex()
@@ -146,6 +148,65 @@ impl YmApp {
                         this.play_source(TrackSource::ArtistPopular, 0, false, cx);
                     }))
                     .child(icon(Icon::Play, self.s(22.0), theme::text_on_accent())),
+            )
+            .child(
+                div()
+                    .id("art_like_btn")
+                    .px_4()
+                    .h(self.spx(36.))
+                    .rounded_full()
+                    .bg(if art_liked {
+                        theme::with_alpha(theme::heart_red(), 0.16)
+                    } else {
+                        theme::bg_chip()
+                    })
+                    .border_1()
+                    .border_color(if art_liked {
+                        theme::with_alpha(theme::heart_red(), 0.40)
+                    } else {
+                        theme::hairline()
+                    })
+                    .hover(move |s| {
+                        s.bg(if art_liked {
+                            theme::with_alpha(theme::heart_red(), 0.24)
+                        } else {
+                            theme::bg_chip_hover()
+                        })
+                    })
+                    .active(|s| s.opacity(0.78))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .text_sm()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme::white())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let c = this.core.clone();
+                        let art = artist_for_like.clone();
+                        this.rt.spawn(async move {
+                            c.toggle_like_artist(art).await;
+                        });
+                        cx.notify();
+                    }))
+                    .child(icon(
+                        if art_liked {
+                            Icon::HeartFilled
+                        } else {
+                            Icon::HeartOutline
+                        },
+                        self.s(15.0),
+                        if art_liked {
+                            theme::heart_red()
+                        } else {
+                            theme::text_secondary()
+                        },
+                    ))
+                    .child(if art_liked {
+                        "В избранном"
+                    } else {
+                        "В избранное"
+                    }),
             )
             .child(
                 div()
@@ -308,6 +369,18 @@ impl YmApp {
             return div().px_6().text_sm().text_color(theme::text_muted()).child("Альбом не найден");
         };
         let tracks = alb.all_tracks();
+        let alb_liked = self.ui.liked_albums.iter().any(|a| a.id == alb.id);
+        let album_for_like = Album {
+            id: alb.id.clone(),
+            title: alb.title.clone(),
+            year: alb.year,
+            genre: alb.genre.clone(),
+            track_count: Some(tracks.len() as u32),
+            cover_uri: alb.cover_uri.clone(),
+            og_image: None,
+            artists: alb.artists.clone(),
+            content_warning: None,
+        };
         let alb_key = album_key(&alb.id);
         let alb_display = self.item_display_name(&alb_key, &alb.title);
         let alb_pinned = self.ui.settings.is_pinned(&alb_key);
@@ -422,6 +495,78 @@ impl YmApp {
             )
             .child(
                 div()
+                    .id("alb_shuf")
+                    .p_2p5()
+                    .rounded_full()
+                    .hover(|s| s.bg(theme::bg_row_hover()))
+                    .active(|s| s.opacity(0.75))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.play_source(TrackSource::Album, 0, true, cx);
+                    }))
+                    .child(icon(Icon::Shuffle, self.s(20.0), theme::text_secondary())),
+            )
+            .child(
+                div()
+                    .id("alb_like_btn")
+                    .px_3p5()
+                    .h(self.spx(36.))
+                    .rounded_full()
+                    .bg(if alb_liked {
+                        theme::with_alpha(theme::heart_red(), 0.16)
+                    } else {
+                        theme::bg_chip()
+                    })
+                    .border_1()
+                    .border_color(if alb_liked {
+                        theme::with_alpha(theme::heart_red(), 0.40)
+                    } else {
+                        theme::hairline()
+                    })
+                    .hover(move |s| {
+                        s.bg(if alb_liked {
+                            theme::with_alpha(theme::heart_red(), 0.24)
+                        } else {
+                            theme::bg_chip_hover()
+                        })
+                    })
+                    .active(|s| s.opacity(0.78))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme::white())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let c = this.core.clone();
+                        let a = album_for_like.clone();
+                        this.rt.spawn(async move {
+                            c.toggle_like_album(a).await;
+                        });
+                        cx.notify();
+                    }))
+                    .child(icon(
+                        if alb_liked {
+                            Icon::HeartFilled
+                        } else {
+                            Icon::HeartOutline
+                        },
+                        self.s(14.0),
+                        if alb_liked {
+                            theme::heart_red()
+                        } else {
+                            theme::text_secondary()
+                        },
+                    ))
+                    .child(if alb_liked {
+                        "В медиатеке"
+                    } else {
+                        "Сохранить"
+                    }),
+            )
+            .child(
+                div()
                     .id("alb_smart_shuf")
                     .px_3p5()
                     .h(self.spx(36.))
@@ -470,7 +615,7 @@ impl YmApp {
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.play_source_dj_mix(TrackSource::Album, cx);
                     }))
-                    .child(icon(Icon::Eq, self.s(13.0), theme::accent_gold()))
+                    .child(icon(Icon::Sparkles, self.s(13.0), theme::accent_gold()))
                     .child("DJ-микс"),
             )
             .child(
@@ -641,9 +786,12 @@ impl YmApp {
             return div().px_6().text_sm().text_color(theme::text_muted()).child("Плейлист не найден");
         };
         let track_refs: Vec<&Track> = pl.tracks.iter().filter_map(|e| e.track.as_ref()).collect();
-        let show_toolbar =
-            self.ui.settings.modules.playlist_tools || self.ui.settings.modules.tagify;
-        let display_items = self.apply_track_sort_and_tag_filter_refs(&track_refs);
+        let filtered_refs: Vec<&Track> = track_refs
+            .iter()
+            .copied()
+            .filter(|t| self.matches_track_filter(t, &self.playlist_filter, true))
+            .collect();
+        let display_items = self.apply_track_sort_and_tag_filter_refs(&filtered_refs);
         let use_transformed = self.has_active_track_view_transform();
         let total_n = track_refs.len();
         let count_label = if display_items.len() != total_n {
@@ -668,6 +816,12 @@ impl YmApp {
             .unwrap_or(false);
         let owner_uid = pl.owner_uid();
         let kind = pl.kind;
+        let pl_liked = self
+            .ui
+            .playlists
+            .iter()
+            .any(|p| p.owner_uid() == owner_uid && p.kind == kind);
+        let pl_for_like = pl.clone();
         let pl_key = playlist_key(owner_uid, kind);
         let pl_display = self.item_display_name(&pl_key, &pl.title);
         let pl_pinned = self.ui.settings.is_pinned(&pl_key);
@@ -798,7 +952,7 @@ impl YmApp {
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.play_source_dj_mix(TrackSource::Playlist, cx);
                     }))
-                    .child(icon(Icon::Eq, self.s(13.0), theme::accent_gold()))
+                    .child(icon(Icon::Sparkles, self.s(13.0), theme::accent_gold()))
                     .child("DJ-микс"),
             )
             .child(
@@ -827,6 +981,67 @@ impl YmApp {
                     .child(icon(Icon::Wave, self.s(14.0), theme::white()))
                     .child("Волна"),
             )
+            .when(!is_mine, |d| {
+                d.child(
+                    div()
+                        .id("pl_like_btn")
+                        .px_3p5()
+                        .h(self.spx(36.))
+                        .rounded_full()
+                        .bg(if pl_liked {
+                            theme::with_alpha(theme::heart_red(), 0.16)
+                        } else {
+                            theme::bg_chip()
+                        })
+                        .border_1()
+                        .border_color(if pl_liked {
+                            theme::with_alpha(theme::heart_red(), 0.40)
+                        } else {
+                            theme::hairline()
+                        })
+                        .hover(move |s| {
+                            s.bg(if pl_liked {
+                                theme::with_alpha(theme::heart_red(), 0.24)
+                            } else {
+                                theme::bg_chip_hover()
+                            })
+                        })
+                        .active(|s| s.opacity(0.78))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme::white())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let c = this.core.clone();
+                            let p = pl_for_like.clone();
+                            this.rt.spawn(async move {
+                                c.toggle_like_playlist(p).await;
+                            });
+                            cx.notify();
+                        }))
+                        .child(icon(
+                            if pl_liked {
+                                Icon::HeartFilled
+                            } else {
+                                Icon::HeartOutline
+                            },
+                            self.s(14.0),
+                            if pl_liked {
+                                theme::heart_red()
+                            } else {
+                                theme::text_secondary()
+                            },
+                        ))
+                        .child(if pl_liked {
+                            "В медиатеке"
+                        } else {
+                            "Сохранить"
+                        }),
+                )
+            })
             .when(self.ui.settings.modules.playlist_tools, |d| {
                 d.child(
                     div()
@@ -964,14 +1179,83 @@ impl YmApp {
             );
 
         if is_mine && kind != 3 {
+            if self.ui.settings.modules.playlist_tools {
+                actions = actions.child(
+                    div()
+                        .id("pl_dedup_btn")
+                        .px_3p5()
+                        .h(self.spx(36.))
+                        .rounded_full()
+                        .bg(theme::bg_chip())
+                        .hover(|s| s.bg(theme::bg_chip_hover()))
+                        .active(|s| s.opacity(0.75))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme::white())
+                        .whitespace_nowrap()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let c = this.core.clone();
+                            this.rt.spawn(async move {
+                                c.deduplicate_playlist(kind).await;
+                            });
+                            cx.notify();
+                        }))
+                        .child(icon(Icon::Copy, self.s(13.0), theme::accent_gold()))
+                        .child("Убрать дубликаты"),
+                );
+            }
             actions = actions
-                .child(div().w(self.spx(210.)).child(self.render_input_box(
-                    "pl_ren_in",
-                    ActiveField::RenamePlaylist,
-                    &self.playlist_rename_input,
-                    "Переименовать (Enter)...",
-                    cx,
-                )))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(div().w(self.spx(200.)).child(self.render_input_box(
+                            "pl_ren_in",
+                            ActiveField::RenamePlaylist,
+                            &self.playlist_rename_input,
+                            "Новое название...",
+                            cx,
+                        )))
+                        .child(
+                            div()
+                                .id("pl_ren_save")
+                                .px_3p5()
+                                .h(self.spx(36.))
+                                .rounded_full()
+                                .bg(theme::accent_gold())
+                                .hover(|s| s.bg(theme::accent_gold_hover()))
+                                .active(|s| s.opacity(0.78))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .text_xs()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(theme::text_on_accent())
+                                .whitespace_nowrap()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let new_title =
+                                        this.playlist_rename_input.trim().to_string();
+                                    if new_title.is_empty() {
+                                        this.show_toast("Введи название плейлиста");
+                                    } else {
+                                        this.active_field = ActiveField::None;
+                                        let c = this.core.clone();
+                                        this.rt.spawn(async move {
+                                            c.rename_playlist(kind, new_title).await;
+                                        });
+                                    }
+                                    cx.notify();
+                                }))
+                                .child(icon(Icon::Check, self.s(13.0), theme::text_on_accent()))
+                                .child("Сохранить"),
+                        ),
+                )
                 .child({
                     let confirming = self.confirm_delete_playlist == Some((owner_uid, kind));
                     div()
@@ -1013,6 +1297,7 @@ impl YmApp {
                                 this.rt.spawn(async move { c.delete_playlist(kind).await });
                             } else {
                                 this.confirm_delete_playlist = Some((owner_uid, kind));
+                                this.show_toast("Нажми ещё раз, чтобы удалить плейлист");
                                 cx.notify();
                             }
                         }))
@@ -1020,13 +1305,27 @@ impl YmApp {
                 });
         }
 
+        let filter_row = div()
+            .px_6()
+            .pb_3()
+            .flex()
+            .items_center()
+            .justify_end()
+            .child(div().w(self.spx(280.)).child(self.render_input_box(
+                "pl_filter_in",
+                ActiveField::PlaylistFilter,
+                &self.playlist_filter,
+                "Фильтр по названию, артисту, альбому или #тегу...",
+                cx,
+            )));
+
         let rem_kind = if is_mine && kind != 3 { Some(kind) } else { None };
         let list = self.render_virtual_tracks_transformed(
             &display_items,
             TrackSource::Playlist,
             use_transformed,
             rem_kind,
-            if show_toolbar { 366.0 } else { 310.0 },
+            414.0,
             cx,
         );
 
@@ -1035,9 +1334,8 @@ impl YmApp {
             .flex_col()
             .child(header)
             .child(actions)
-            .when(show_toolbar, |d| {
-                d.child(self.render_sort_tag_toolbar("pl", &track_refs, cx))
-            })
+            .child(filter_row)
+            .child(self.render_sort_tag_toolbar("pl", &filtered_refs, cx))
             .child(list)
     }
 

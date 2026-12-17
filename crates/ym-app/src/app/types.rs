@@ -65,7 +65,7 @@ pub enum CollectionTab {
     Offline,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RightTab {
     Menu,
     Library,
@@ -73,6 +73,35 @@ pub enum RightTab {
     Queue,
     Lyrics,
     Eq,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct HistoryEntry {
+    pub(super) page: Page,
+    pub(super) scroll_y: f32,
+    pub(super) search_tab: SearchTab,
+    pub(super) track_tag_filter: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub(super) enum ToastUndoAction {
+    Dislike {
+        track: Track,
+        was_liked: bool,
+    },
+    Unlike {
+        track: Track,
+    },
+    ClearQueue {
+        upcoming: Vec<Track>,
+    },
+    RemoveQueueTrack {
+        track: Track,
+    },
+    AiPlaylistRemove {
+        track: ym_core::AiPlaylistTrack,
+        index: usize,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -142,6 +171,8 @@ pub(super) struct TrackContextMenu {
     pub(super) track: Track,
     pub(super) index: usize,
     pub(super) removable_playlist_kind: Option<u64>,
+    pub(super) queue_index: Option<usize>,
+    pub(super) queue_revision: Option<u64>,
     pub(super) x: f32,
     pub(super) y: f32,
 }
@@ -301,6 +332,9 @@ pub(super) enum ActiveField {
     None,
     Search,
     LikesFilter,
+    PlaylistFilter,
+    OfflineFilter,
+    PlaylistPickerNew,
     WaveStationSearch,
     MultivibeJoin,
     AiPlaylistPrompt,
@@ -379,6 +413,19 @@ impl SmoothScroll {
         self.target_y = 0.0;
         self.active_y = false;
         self.handle.set_offset(point(px(0.), px(0.)));
+    }
+
+    pub(super) fn set_y(&mut self, y: f32) {
+        let clamped = y.min(0.0);
+        self.target_y = clamped;
+        self.active_y = false;
+        self.handle.set_offset(point(px(0.), px(clamped)));
+    }
+
+    pub(super) fn scroll_to_smooth(&mut self, y: f32) {
+        let cur_y = f32::from(self.handle.offset().y);
+        self.target_y = y.min(0.0);
+        self.active_y = (self.target_y - cur_y).abs() > 0.5;
     }
 }
 

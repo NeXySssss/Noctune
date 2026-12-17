@@ -30,7 +30,16 @@ impl YmApp {
                 .cursor_pointer()
                 .when(active, |d| d.bg(theme::bg_row_active()))
                 .hover(|s| s.bg(theme::bg_row_hover()))
-                .on_click(cx.listener(move |this, _, _, cx| this.navigate(target.clone(), cx)))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    let is_search = target == Page::Search;
+                    this.navigate(target.clone(), cx);
+                    if is_search {
+                        this.active_field = ActiveField::Search;
+                        this.input_select_all = !this.search_query.is_empty();
+                        this.focus_handle.focus(window, cx);
+                        cx.notify();
+                    }
+                }))
                 .child(icon(
                     ic,
                     19.0,
@@ -182,7 +191,7 @@ impl YmApp {
             .when(self.ui.settings.modules.listening_stats, |d| {
                 d.child(nav_item(
                     "nav_stats",
-                    Icon::Eq,
+                    Icon::ChartBar,
                     "Статистика",
                     Page::Stats,
                     self.page == Page::Stats,
@@ -541,6 +550,13 @@ impl YmApp {
             SidebarFilter::Playlists | SidebarFilter::Albums
         ) && !self.ui.settings.folders.is_empty()
         {
+            let valid_keys: std::collections::HashSet<String> = self
+                .ui
+                .playlists
+                .iter()
+                .map(|pl| playlist_key(pl.owner_uid(), pl.kind))
+                .chain(self.ui.liked_albums.iter().map(|alb| album_key(&alb.id)))
+                .collect();
             for (fi, folder) in self.ui.settings.folders.iter().enumerate() {
                 let fid = folder.id.clone();
                 let fid_click = fid.clone();
@@ -548,7 +564,11 @@ impl YmApp {
                 let fid_drop = fid.clone();
                 let fname = folder.name.clone();
                 let fname_drop = fname.clone();
-                let item_count = folder.items.len();
+                let item_count = folder
+                    .items
+                    .iter()
+                    .filter(|k| valid_keys.contains(k.as_str()))
+                    .count();
                 let is_open = self
                     .folder_popover
                     .as_ref()
@@ -1036,7 +1056,7 @@ impl YmApp {
                             .gap_2()
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.navigate(Page::Collection(CollectionTab::Artists), cx);
+                                this.navigate(Page::Collection(CollectionTab::Playlists), cx);
                             }))
                             .when(!embedded_in_hub, |d| {
                                 d.child(icon(Icon::Library, 18.0, theme::text_secondary()))
@@ -1071,7 +1091,7 @@ impl YmApp {
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.navigate(Page::Collection(CollectionTab::Albums), cx);
                                     }))
-                                    .child(icon(Icon::Playlist, 15.0, theme::text_secondary())),
+                                    .child(icon(Icon::Disc, 15.0, theme::text_secondary())),
                             )
                             .child(
                                 div()
@@ -1126,14 +1146,77 @@ impl YmApp {
             .child(filter_row);
 
         if self.creating_playlist {
+            let can_create = !self.new_playlist_name.trim().is_empty();
             lib_island = lib_island.child(
-                div().px_2().child(self.render_input_box(
-                    "new_pl_input",
-                    ActiveField::NewPlaylist,
-                    &self.new_playlist_name,
-                    "Название плейлиста (Enter)...",
-                    cx,
-                )),
+                div()
+                    .px_2()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(self.render_input_box(
+                                "new_pl_input",
+                                ActiveField::NewPlaylist,
+                                &self.new_playlist_name,
+                                "Название плейлиста...",
+                                cx,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .id("btn_new_pl_submit")
+                            .flex_shrink_0()
+                            .h(self.spx(36.))
+                            .px_3()
+                            .rounded_full()
+                            .bg(if can_create {
+                                theme::accent_gold()
+                            } else {
+                                theme::bg_chip()
+                            })
+                            .hover(move |s| {
+                                if can_create {
+                                    s.bg(theme::accent_gold_hover())
+                                } else {
+                                    s.bg(theme::bg_chip_hover())
+                                }
+                            })
+                            .active(|s| s.opacity(0.75))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_xs()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(if can_create {
+                                theme::text_on_accent()
+                            } else {
+                                theme::text_muted()
+                            })
+                            .whitespace_nowrap()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                let name = this.new_playlist_name.trim().to_string();
+                                if name.is_empty() {
+                                    this.focus_handle.focus(window, cx);
+                                    this.active_field = ActiveField::NewPlaylist;
+                                    this.show_toast("Введи название плейлиста");
+                                    cx.notify();
+                                    return;
+                                }
+                                this.creating_playlist = false;
+                                this.new_playlist_name.clear();
+                                this.active_field = ActiveField::None;
+                                this.input_select_all = false;
+                                let c = this.core.clone();
+                                this.rt.spawn(async move { c.create_playlist(name).await });
+                                cx.notify();
+                            }))
+                            .child("Создать"),
+                    ),
             );
         }
 
@@ -1151,14 +1234,7 @@ impl YmApp {
     // ─────────────────────────── Top Bar inside Center Island ───────────────────────────
 
     pub(super) fn render_center_topbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let login = self
-            .ui
-            .account
-            .as_ref()
-            .map(|a| a.account.login.clone())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "Яндекс".into());
-
+        let is_mobile_hub = self.layout_mode() == ym_cache::LayoutMode::MobileHub;
         let narrow_top = self.center_w() < self.s(480.0);
         div()
             .flex()
@@ -1270,94 +1346,110 @@ impl YmApp {
                                 .text_color(theme::text_on_accent())
                                 .whitespace_nowrap()
                                 .on_click(cx.listener(|this, _, _, cx| {
+                                    let already = this.page == Page::Settings;
                                     this.navigate(Page::Settings, cx);
+                                    if already {
+                                        this.center_scroll.scroll_to_smooth(-1400.0);
+                                    } else {
+                                        this.center_scroll.set_y(-1400.0);
+                                    }
+                                    cx.notify();
                                 }))
                                 .child(label),
                         )
                     })
-                    .child({
+                    .when(!is_mobile_hub, |d| {
+                        let login = self
+                            .ui
+                            .account
+                            .as_ref()
+                            .map(|a| a.account.login.clone())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| "Яндекс".into());
                         let profile_active = self.page == Page::Profile;
                         let settings_active = self.page == Page::Settings;
-                        div()
-                            .flex()
-                            .items_center()
-                            .h(self.spx(34.))
-                            .rounded_full()
-                            .bg(rgba(0x00000075))
-                            .border_1()
-                            .border_color(if profile_active || settings_active {
-                                theme::with_alpha(theme::accent_gold(), 0.36)
-                            } else {
-                                rgba(0xffffff10).into()
-                            })
-                            .overflow_hidden()
-                            .child(
-                                div()
-                                    .id("top_profile_btn")
-                                    .h_full()
-                                    .rounded_l_full()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .pl(px(4.0))
-                                    .pr(px(if narrow_top { 7.0 } else { 10.0 }))
-                                    .when(profile_active, |d| {
-                                        d.bg(theme::with_alpha(theme::accent_gold(), 0.16))
-                                    })
-                                    .hover(|s| s.bg(rgba(0xffffff16)))
-                                    .active(|s| s.opacity(0.78))
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.navigate(Page::Profile, cx);
-                                    }))
-                                    .child(self.user_avatar_el(24.0))
-                                    .when(!narrow_top, |d| {
-                                        d.child(
-                                            div()
-                                                .max_w(self.spx(130.))
-                                                .truncate()
-                                                .text_xs()
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(if profile_active {
-                                                    theme::accent_gold()
-                                                } else {
-                                                    theme::white()
-                                                })
-                                                .whitespace_nowrap()
-                                                .child(login),
-                                        )
-                                    }),
-                            )
-                            .child(div().w(px(1.)).h(self.spx(16.)).bg(rgba(0xffffff18)))
-                            .child(
-                                div()
-                                    .id("top_settings_btn")
-                                    .h_full()
-                                    .rounded_r_full()
-                                    .pl(px(8.0))
-                                    .pr(px(10.0))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .when(settings_active, |d| {
-                                        d.bg(theme::with_alpha(theme::accent_gold(), 0.16))
-                                    })
-                                    .hover(|s| s.bg(rgba(0xffffff16)))
-                                    .active(|s| s.opacity(0.78))
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.navigate(Page::Settings, cx);
-                                    }))
-                                    .child(icon(
-                                        Icon::Settings,
-                                        self.s(15.0),
-                                        if settings_active {
-                                            theme::accent_gold()
-                                        } else {
-                                            theme::text_secondary()
-                                        },
-                                    )),
-                            )
+                        d.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .h(self.spx(34.))
+                                .rounded_full()
+                                .bg(rgba(0x00000075))
+                                .border_1()
+                                .border_color(if profile_active || settings_active {
+                                    theme::with_alpha(theme::accent_gold(), 0.36)
+                                } else {
+                                    rgba(0xffffff10).into()
+                                })
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .id("top_profile_btn")
+                                        .h_full()
+                                        .rounded_l_full()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .pl(px(4.0))
+                                        .pr(px(if narrow_top { 7.0 } else { 10.0 }))
+                                        .when(profile_active, |d| {
+                                            d.bg(theme::with_alpha(theme::accent_gold(), 0.16))
+                                        })
+                                        .hover(|s| s.bg(rgba(0xffffff16)))
+                                        .active(|s| s.opacity(0.78))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.navigate(Page::Profile, cx);
+                                        }))
+                                        .child(self.user_avatar_el(24.0))
+                                        .when(!narrow_top, |d| {
+                                            d.child(
+                                                div()
+                                                    .max_w(self.spx(130.))
+                                                    .truncate()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(if profile_active {
+                                                        theme::accent_gold()
+                                                    } else {
+                                                        theme::white()
+                                                    })
+                                                    .whitespace_nowrap()
+                                                    .child(login),
+                                            )
+                                        }),
+                                )
+                                .child(div().w(px(1.)).h(self.spx(16.)).bg(rgba(0xffffff18)))
+                                .child(
+                                    div()
+                                        .id("top_settings_btn")
+                                        .h_full()
+                                        .rounded_r_full()
+                                        .pl(px(8.0))
+                                        .pr(px(10.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .when(settings_active, |d| {
+                                            d.bg(theme::with_alpha(theme::accent_gold(), 0.16))
+                                        })
+                                        .hover(|s| s.bg(rgba(0xffffff16)))
+                                        .active(|s| s.opacity(0.78))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.navigate(Page::Settings, cx);
+                                        }))
+                                        .child(icon(
+                                            Icon::Settings,
+                                            self.s(15.0),
+                                            if settings_active {
+                                                theme::accent_gold()
+                                            } else {
+                                                theme::text_secondary()
+                                            },
+                                        )),
+                                ),
+                        )
                     })
                     .when(
                         self.layout_mode() != ym_cache::LayoutMode::Classic && !self.right_open,
@@ -1415,9 +1507,7 @@ impl YmApp {
                                             .hover(|s| s.opacity(0.82))
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.right_open = true;
-                                                this.right_tab = RightTab::NowPlaying;
-                                                this.right_tab_anim = 0.0;
-                                                cx.notify();
+                                                this.switch_right_tab(RightTab::NowPlaying, cx);
                                             }))
                                             .text_xs()
                                             .font_weight(FontWeight::SEMIBOLD)
@@ -1428,42 +1518,44 @@ impl YmApp {
                             )
                         },
                     )
-                    .child(
-                        div()
-                            .id("top_toggle_dock")
-                            .size(self.spx(34.))
-                            .rounded(px(8.))
-                            .bg(if self.right_open {
-                                theme::with_alpha(theme::accent_gold(), 0.16)
-                            } else {
-                                rgba(0x00000075).into()
-                            })
-                            .border_1()
-                            .border_color(if self.right_open {
-                                theme::with_alpha(theme::accent_gold(), 0.36)
-                            } else {
-                                theme::hairline()
-                            })
-                            .hover(|s| s.bg(theme::bg_chip_hover()))
-                            .active(|s| s.opacity(0.72))
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.right_open = !this.right_open;
-                                cx.notify();
-                            }))
-                            .child(icon(
-                                Icon::PanelRight,
-                                self.s(15.0),
-                                if self.right_open {
-                                    theme::accent_gold()
+                    .when(!is_mobile_hub, |d| {
+                        d.child(
+                            div()
+                                .id("top_toggle_dock")
+                                .size(self.spx(34.))
+                                .rounded(px(8.))
+                                .bg(if self.right_open {
+                                    theme::with_alpha(theme::accent_gold(), 0.16)
                                 } else {
-                                    theme::text_secondary()
-                                },
-                            )),
-                    ),
+                                    rgba(0x00000075).into()
+                                })
+                                .border_1()
+                                .border_color(if self.right_open {
+                                    theme::with_alpha(theme::accent_gold(), 0.36)
+                                } else {
+                                    theme::hairline()
+                                })
+                                .hover(|s| s.bg(theme::bg_chip_hover()))
+                                .active(|s| s.opacity(0.72))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.right_open = !this.right_open;
+                                    cx.notify();
+                                }))
+                                .child(icon(
+                                    Icon::PanelRight,
+                                    self.s(15.0),
+                                    if self.right_open {
+                                        theme::accent_gold()
+                                    } else {
+                                        theme::text_secondary()
+                                    },
+                                )),
+                        )
+                    }),
             )
     }
 

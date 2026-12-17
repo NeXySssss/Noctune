@@ -110,10 +110,11 @@ pub struct YmApp {
 
     // Navigation & Layout (Spotify 3-pane Bento)
     page: Page,
-    back_stack: Vec<Page>,
-    forward_stack: Vec<Page>,
+    back_stack: Vec<HistoryEntry>,
+    forward_stack: Vec<HistoryEntry>,
     right_open: bool,
     right_tab: RightTab,
+    right_scroll_offsets: HashMap<RightTab, f32>,
     fullscreen: bool,
     sidebar_filter: SidebarFilter,
     context_menu: Option<TrackContextMenu>,
@@ -154,8 +155,13 @@ pub struct YmApp {
     ai_pl_anchor_current: bool,
     ai_pl_generating: bool,
     ai_pl_saving: bool,
+    ai_pl_title_dirty: bool,
+    ai_pl_params_dirty: bool,
+    ai_pl_saved_playlist: Option<(u64, u64)>,
+    ai_pl_pinned_track_ids: HashSet<String>,
     ai_pl_error: Option<String>,
     ai_pl_result: Option<GeneratedAiPlaylist>,
+    active_wave_preset_id: Option<String>,
     active_wave_seeds: Vec<String>,
     active_wave_title: String,
     active_wave_subtitle: String,
@@ -175,6 +181,9 @@ pub struct YmApp {
 
     // Collection
     likes_filter: String,
+    playlist_filter: String,
+    offline_filter: String,
+    playlist_picker_new_name: String,
     creating_playlist: bool,
     new_playlist_name: String,
 
@@ -240,6 +249,7 @@ pub struct YmApp {
     modal_scroll: SmoothScroll,
     lyrics_user_cooldown: f32,
     toast_text: Option<String>,
+    toast_undo: Option<ToastUndoAction>,
     toast_ttl_secs: f32,
     toast_anim: f32,
 
@@ -255,6 +265,7 @@ pub struct YmApp {
     stats_days: Option<i64>,
     stats_report: Option<ListeningStatsReport>,
     stats_loading: bool,
+    stats_resolved_tracks: HashMap<String, Track>,
     track_credits_id: Option<String>,
     track_credits: Vec<TrackCreditItem>,
     lyrics_translate_enabled: bool,
@@ -264,6 +275,7 @@ pub struct YmApp {
     pip_snapshot: Arc<std::sync::RwLock<crate::lyrics_pip::PipLyricsSnapshot>>,
     pip_window: Option<gpui::WindowHandle<crate::lyrics_pip::PipLyricsView>>,
     track_sort: TrackSortMode,
+    track_sort_asc: bool,
     track_tag_filter: Option<String>,
     module_wled_input: String,
     module_ha_url_input: String,
@@ -286,8 +298,12 @@ pub struct YmApp {
     confirm_delete_playlist: Option<(u64, u64)>,
     confirm_delete_preset: Option<String>,
     confirm_exit_multivibe: Option<String>,
+    confirm_delete_folder: Option<String>,
+    confirm_reset_eq: bool,
+    confirm_clear_offline: bool,
     confirm_import_backup: bool,
     confirm_logout: bool,
+    holiday_section_open: bool,
     input_select_all: bool,
     profile_refreshing: bool,
     track_credits_loading: bool,
@@ -306,10 +322,12 @@ impl YmApp {
         let mut ui = core.state.read().clone();
         theme::apply_theme(&ui.settings.theme_accent, &ui.settings.theme_bg);
         let init_vol = if ui.muted { 0.0 } else { ui.volume };
+        let saved_auth = load_saved_auth();
+        let start_auth_required = ui.account.is_none() && saved_auth.is_none();
         if ui.account.is_none()
-            && let Some(saved) = load_saved_auth() {
+            && let Some(saved) = saved_auth {
                 ui.auth_method = if saved.x_token.is_some() {
-                    "Magic QR (Passport)"
+                    "QR-код (Яндекс ID)"
                 } else if saved.refresh_token.is_some() {
                     "OAuth (автообновление)"
                 } else {
@@ -323,8 +341,9 @@ impl YmApp {
                         login: saved.login,
                         ..Default::default()
                     },
+                    // Wait for real API reply before claiming Plus is active.
                     plus: PlusInfo {
-                        has_plus: true,
+                        has_plus: false,
                         ..Default::default()
                     },
                     avatar_id: saved.avatar_id,
@@ -355,8 +374,8 @@ impl YmApp {
             rt: rt.clone(),
             ui,
             focus_handle,
-            auth_required: false,
-            auth_busy: true,
+            auth_required: start_auth_required,
+            auth_busy: !start_auth_required,
             token_input: String::new(),
             auth_error: None,
             auth_tab: auth::AuthTab::Qr,
@@ -369,6 +388,7 @@ impl YmApp {
             forward_stack: Vec::new(),
             right_open: true,
             right_tab: RightTab::NowPlaying,
+            right_scroll_offsets: HashMap::new(),
             fullscreen: false,
             sidebar_filter: SidebarFilter::Playlists,
             context_menu: None,
@@ -406,8 +426,13 @@ impl YmApp {
             ai_pl_anchor_current: false,
             ai_pl_generating: false,
             ai_pl_saving: false,
+            ai_pl_title_dirty: false,
+            ai_pl_params_dirty: false,
+            ai_pl_saved_playlist: None,
+            ai_pl_pinned_track_ids: HashSet::new(),
             ai_pl_error: None,
             ai_pl_result: None,
+            active_wave_preset_id: None,
             active_wave_seeds: restored_wave_seeds,
             active_wave_title: restored_wave_title,
             active_wave_subtitle: String::new(),
@@ -425,6 +450,9 @@ impl YmApp {
             detail_error: None,
             landing_error: None,
             likes_filter: String::new(),
+            playlist_filter: String::new(),
+            offline_filter: String::new(),
+            playlist_picker_new_name: String::new(),
             creating_playlist: false,
             new_playlist_name: String::new(),
             lyrics: None,
@@ -487,6 +515,7 @@ impl YmApp {
             modal_scroll: SmoothScroll::new(),
             lyrics_user_cooldown: 0.0,
             toast_text: None,
+            toast_undo: None,
             toast_ttl_secs: 0.0,
             toast_anim: 0.0,
             available_update: None,
@@ -499,6 +528,7 @@ impl YmApp {
             stats_days: Some(30),
             stats_report: None,
             stats_loading: false,
+            stats_resolved_tracks: HashMap::new(),
             track_credits_id: None,
             track_credits: Vec::new(),
             lyrics_translate_enabled: false,
@@ -510,6 +540,7 @@ impl YmApp {
             )),
             pip_window: None,
             track_sort: TrackSortMode::Default,
+            track_sort_asc: true,
             track_tag_filter: None,
             module_wled_input: init_wled,
             module_ha_url_input: init_ha_url,
@@ -532,8 +563,12 @@ impl YmApp {
             confirm_delete_playlist: None,
             confirm_delete_preset: None,
             confirm_exit_multivibe: None,
+            confirm_delete_folder: None,
+            confirm_reset_eq: false,
+            confirm_clear_offline: false,
             confirm_import_backup: false,
             confirm_logout: false,
+            holiday_section_open: false,
             input_select_all: false,
             profile_refreshing: false,
             track_credits_loading: false,
@@ -546,6 +581,10 @@ impl YmApp {
         if app.tree_visible {
             app.core
                 .load_holiday_tree_artists(crate::holiday_tree::MAX_ORNAMENTS);
+        }
+
+        if app.auth_required {
+            app.start_active_auth_flow(false, cx);
         }
 
         // Covers are fetched lazily on demand by `cover_img()` for only what is actually visible.
@@ -628,9 +667,13 @@ impl YmApp {
                     let track_changed = cur_id != last_track_id;
                     let library_changed = library_notif
                         || snap.liked_ids.len() != this.ui.liked_ids.len()
+                        || snap.disliked_ids.len() != this.ui.disliked_ids.len()
                         || snap.liked_tracks.len() != this.ui.liked_tracks.len()
+                        || snap.liked_albums.len() != this.ui.liked_albums.len()
+                        || snap.liked_artists.len() != this.ui.liked_artists.len()
                         || snap.playlists.len() != this.ui.playlists.len()
                         || snap.offline_ids.len() != this.ui.offline_ids.len()
+                        || snap.unavailable_track_ids.len() != this.ui.unavailable_track_ids.len()
                         || snap.history_tracks.len() != this.ui.history_tracks.len();
                     let queue_changed = qlen != last_queue_len
                         || qrev != last_queue_rev
@@ -824,12 +867,34 @@ impl YmApp {
                         }
                     }
                     if this.pip_window.is_some() {
-                        let pip_closed = this.pip_snapshot.read().is_ok_and(|s| s.closed);
+                        let (pip_closed, req_tr, req_fs) = {
+                            if let Ok(mut s) = this.pip_snapshot.write() {
+                                let closed = s.closed;
+                                let tr = std::mem::take(&mut s.request_toggle_translate);
+                                let fs = std::mem::take(&mut s.request_open_fullscreen);
+                                (closed, tr, fs)
+                            } else {
+                                (false, false, false)
+                            }
+                        };
                         if pip_closed {
                             this.pip_window = None;
                             dirty = true;
-                        } else if track_changed || dirty {
-                            this.sync_pip_snapshot();
+                        } else {
+                            if req_tr && this.ui.settings.modules.lyrics_plus {
+                                this.request_lyrics_translation(cx);
+                                dirty = true;
+                            }
+                            if req_fs {
+                                this.fullscreen = true;
+                                this.karaoke_focus = true;
+                                this.ensure_lyrics_for_current();
+                                cx.activate(true);
+                                dirty = true;
+                            }
+                            if track_changed || dirty {
+                                this.sync_pip_snapshot();
+                            }
                         }
                     }
 
@@ -958,7 +1023,47 @@ impl YmApp {
 
     fn show_toast(&mut self, msg: impl Into<String>) {
         self.toast_text = Some(msg.into());
+        self.toast_undo = None;
         self.toast_ttl_secs = 2.8;
+    }
+
+    fn show_toast_with_undo(&mut self, msg: impl Into<String>, undo: ToastUndoAction) {
+        self.toast_text = Some(msg.into());
+        self.toast_undo = Some(undo);
+        self.toast_ttl_secs = 5.0;
+    }
+
+    pub(super) fn switch_right_tab(&mut self, tab: RightTab, cx: &mut Context<Self>) {
+        if self.right_tab == tab {
+            // Re-clicking active tab smoothly scrolls back to top (or current track in Queue).
+            if tab == RightTab::Queue {
+                let row_h = self.s(54.0);
+                let target = -((self.ui.queue_index.saturating_sub(1)) as f32 * row_h);
+                self.right_scroll.scroll_to_smooth(target);
+            } else {
+                self.right_scroll.scroll_to_smooth(0.0);
+            }
+            cx.notify();
+            return;
+        }
+        let cur_y = f32::from(self.right_scroll.offset().y);
+        self.right_scroll_offsets.insert(self.right_tab, cur_y);
+        self.right_tab = tab;
+        self.right_tab_anim = 0.0;
+        if tab == RightTab::Queue {
+            let row_h = self.s(54.0);
+            let target = -((self.ui.queue_index.saturating_sub(1)) as f32 * row_h);
+            self.right_scroll.set_y(target);
+        } else {
+            let saved_y = self.right_scroll_offsets.get(&tab).copied().unwrap_or(0.0);
+            self.right_scroll.set_y(saved_y);
+        }
+        if tab == RightTab::Lyrics {
+            self.ensure_lyrics_for_current();
+        } else if tab == RightTab::NowPlaying {
+            self.ensure_credits_for_current();
+        }
+        cx.notify();
     }
 
     /// Computes active line index and smoothly damp-scrolls the visible Karaoke ScrollHandle
@@ -1604,6 +1709,7 @@ impl YmApp {
                 animating = true;
             } else {
                 self.toast_text = None;
+                self.toast_undo = None;
             }
         }
 
@@ -1623,7 +1729,8 @@ impl YmApp {
                 || (!self.fullscreen
                     && self.right_open
                     && (self.right_tab == RightTab::Eq
-                        || (self.right_tab == RightTab::NowPlaying
+                        || (self.visualizer_dock_open
+                            && self.right_tab == RightTab::NowPlaying
                             && self.layout_mode() != ym_cache::LayoutMode::Classic)))
                 || self.page == Page::Eq
                 || (self.page == Page::Modules
@@ -1763,12 +1870,13 @@ impl Render for YmApp {
             .relative();
 
         let toast_ease = theme::smoothstep(self.toast_anim);
-        let render_toast_banner = |bottom_px: f32, msg: String| {
+        let has_toast_undo = self.toast_undo.is_some();
+        let render_toast_banner = |bottom_px: f32, msg: String, cx: &mut Context<Self>| {
             div()
                 .absolute()
                 .bottom(px(bottom_px))
                 .right(px(24.))
-                .max_w(px(440.))
+                .max_w(px(460.))
                 .opacity(toast_ease)
                 .px_4()
                 .py_2p5()
@@ -1796,6 +1904,27 @@ impl Render for YmApp {
                         .text_color(theme::white())
                         .child(msg),
                 )
+                .when(has_toast_undo, |d| {
+                    d.child(
+                        div()
+                            .id("toast_undo_btn")
+                            .flex_shrink_0()
+                            .px_2p5()
+                            .py_1()
+                            .rounded(px(6.))
+                            .bg(theme::with_alpha(theme::accent_gold(), 0.20))
+                            .hover(|s| s.bg(theme::with_alpha(theme::accent_gold(), 0.34)))
+                            .cursor_pointer()
+                            .text_xs()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(theme::accent_gold())
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.perform_toast_undo(cx);
+                            }))
+                            .child("Отменить"),
+                    )
+                })
         };
 
         if self.auth_required {
@@ -1810,7 +1939,7 @@ impl Render for YmApp {
                 )
                 .when_some(self.toast_text.clone(), |d, msg| {
                     let b = 24.0 - (1.0 - toast_ease) * 16.0;
-                    d.child(render_toast_banner(b, msg))
+                    d.child(render_toast_banner(b, msg, cx))
                 });
             return auth;
         }
@@ -1818,8 +1947,16 @@ impl Render for YmApp {
         let fully_fullscreen = self.fullscreen && self.fs_anim >= 1.0;
 
         let layout_mode = self.layout_mode();
+        // In MobileHub the right dock holds all primary navigation & playback — never allow stranding.
+        if layout_mode == ym_cache::LayoutMode::MobileHub && !self.right_open {
+            self.right_open = true;
+            self.right_width_anim = 1.0;
+        }
         let show_left_sidebar = layout_mode != ym_cache::LayoutMode::MobileHub;
-        let show_bottom_player = layout_mode == ym_cache::LayoutMode::Classic;
+        // In RightPlayer, if the user collapses the right dock, automatically restore the bottom player bar
+        // so seek/volume/prev/next/shuffle/repeat are never lost.
+        let show_bottom_player = layout_mode == ym_cache::LayoutMode::Classic
+            || (layout_mode == ym_cache::LayoutMode::RightPlayer && !self.right_open);
         let viz_dock_h = if show_bottom_player
             && self.ui.settings.modules.visualizer
             && self.visualizer_dock_open
@@ -2183,7 +2320,7 @@ impl Render for YmApp {
                 d.child(self.render_power_bar(cx))
             })
             .when_some(self.toast_text.clone(), |d, msg| {
-                d.child(render_toast_banner(toast_bottom, msg))
+                d.child(render_toast_banner(toast_bottom, msg, cx))
             });
 
         // Kick off fetching for any newly rendered uncached covers immediately!

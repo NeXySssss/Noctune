@@ -200,8 +200,12 @@ impl PlayerCore {
             st.wave_feedback_count = hist_len;
             st.wave_incognito = incognito;
             st.wave_ai_reduced = ai_reduced;
+            st.shuffle = false;
+            st.smart_shuffle = false;
         }
-        if let Some(cli) = self.client() {
+        if let Some(cli) = self.client()
+            && !incognito
+        {
             self.rt_handle.spawn(async move {
                 let _ = cli
                     .rotor_session_feedbacks_batch(&sid, std::slice::from_ref(&started_event))
@@ -210,6 +214,7 @@ impl PlayerCore {
         }
 
         self.play_queue(tracks, 0, true).await;
+        self.broadcast_jam_state_if_host();
     }
 
     /// Start Rotor v2 ("My Vibe" or Vibe by arbitrary multi-seed combinations).
@@ -592,6 +597,12 @@ impl PlayerCore {
     ) {
         if track_id.starts_with("generative:") {
             return;
+        }
+        {
+            let st = self.state.read();
+            if st.wave_incognito || st.settings.wave_incognito {
+                return;
+            }
         }
         let Some(cli) = self.client() else { return };
         let (sid, payload, hist_len) = {
@@ -1090,8 +1101,8 @@ impl PlayerCore {
                 self.state.write().multivibe_rooms = rooms.clone();
                 self.emit(CoreNotification::MultivibeRoomsLoaded(rooms));
                 let msg = match existing_name {
-                    Some(n) => format!("У вас уже есть совместная волна «{n}»"),
-                    None => "Вы уже объединили волны с этим другом".to_string(),
+                    Some(n) => format!("У тебя уже есть совместная волна «{n}»"),
+                    None => "Ты уже объединил волны с этим другом".to_string(),
                 };
                 self.emit(CoreNotification::Toast(msg));
             }
@@ -1141,7 +1152,7 @@ impl PlayerCore {
                     st.multivibe_rooms.clone()
                 };
                 self.emit(CoreNotification::MultivibeRoomsLoaded(rooms));
-                self.emit(CoreNotification::Toast("Вы вышли из совместной волны".into()));
+                self.emit(CoreNotification::Toast("Ты вышел из совместной волны".into()));
             }
             Err(e) => {
                 self.emit(CoreNotification::Toast(format!(

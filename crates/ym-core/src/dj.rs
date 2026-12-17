@@ -241,6 +241,20 @@ impl PlayerCore {
 
     /// Fire a Club DJ transition IMMEDIATELY into the next track (Pioneer CDJ "Drop Now" button!).
     pub async fn trigger_dj_mix_now(self: &Arc<Self>) {
+        let was_repeat_track = {
+            let mut st = self.state.write();
+            if st.repeat == RepeatMode::Track {
+                st.repeat = RepeatMode::None;
+                st.settings.repeat = RepeatMode::None;
+                let _ = st.settings.save();
+                true
+            } else {
+                false
+            }
+        };
+        if was_repeat_track {
+            self.clear_preload_sync();
+        }
         let (cur_track, next_track) = {
             let st = self.state.read();
             let cur = st.current_track.clone();
@@ -417,7 +431,7 @@ impl PlayerCore {
 
         if ordered_count >= 2 {
             self.emit(CoreNotification::Toast(format!(
-                "AI DJ: {ordered_count} треков выстроены по BPM и Camelot-тональности"
+                "AI DJ: {ordered_count} треков выстроены по темпу и гармонии"
             )));
         }
     }
@@ -434,7 +448,7 @@ impl PlayerCore {
         // Preserve the user's saved DJ set_mode, style, duration, and beatmatch settings!
         self.set_dj_config(true, style, set_mode, secs, beatmatch)
             .await;
-        self.play_queue(tracks, start_index, false).await;
+        self.play_queue_no_smart_shuffle(tracks, start_index).await;
         let me = self.clone();
         self.rt_handle.spawn(async move {
             me.sort_queue_for_dj_mix().await;

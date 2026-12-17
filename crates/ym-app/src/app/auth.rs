@@ -171,10 +171,13 @@ impl YmApp {
                 match res {
                     Ok(Ok(session)) => {
                         let qr = encode_qr_matrix(&session.qr_link);
+                        let has_qr = qr.is_some();
                         let expires_at = Instant::now() + Duration::from_secs(180);
                         this.auth_qr = Some(MagicQrUiState { qr, expires_at });
-                        this.spawn_countdown_ticker(epoch, cx);
-                        this.spawn_magic_qr_poller(epoch, session, expires_at, cx);
+                        if has_qr {
+                            this.spawn_countdown_ticker(epoch, cx);
+                            this.spawn_magic_qr_poller(epoch, session, expires_at, cx);
+                        }
                     }
                     Ok(Err(e)) => {
                         this.auth_error = Some(format!("Не удалось получить QR: {e}"));
@@ -547,87 +550,166 @@ impl YmApp {
         match self.auth_tab {
             AuthTab::Qr => {
                 if let Some(ref qr_state) = self.auth_qr {
-                    let rem = qr_state
-                        .expires_at
-                        .saturating_duration_since(Instant::now())
-                        .as_secs();
-                    let countdown = format!("{:02}:{:02}", rem / 60, rem % 60);
+                    if let Some((side, ref modules)) = qr_state.qr {
+                        let rem = qr_state
+                            .expires_at
+                            .saturating_duration_since(Instant::now())
+                            .as_secs();
+                        let countdown = format!("{:02}:{:02}", rem / 60, rem % 60);
 
-                    let qr_box = if let Some((side, ref modules)) = qr_state.qr {
-                        div()
+                        let qr_box = div()
                             .w(px(224.))
                             .h(px(224.))
                             .p(px(14.))
                             .rounded(px(16.))
                             .bg(rgb(0xffffff))
-                            .child(render_qr_canvas(side, Arc::new(modules.clone())))
-                    } else {
-                        div()
-                            .w(px(224.))
-                            .h(px(224.))
-                            .rounded(px(16.))
-                            .bg(theme::bg_outer())
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_xs()
-                            .text_color(theme::text_muted())
-                            .child("QR недоступен")
-                    };
+                            .child(render_qr_canvas(side, Arc::new(modules.clone())));
 
-                    card = card
-                        .child(qr_box)
-                        .child(
-                            div()
-                                .w_full()
-                                .flex()
-                                .flex_col()
-                                .items_center()
-                                .gap_1()
-                                .child(
-                                    div()
-                                        .w_full()
-                                        .text_center()
-                                        .text_sm()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(theme::white())
-                                        .child("Наведи камеру телефона"),
-                                )
-                                .child(
-                                    div()
-                                        .w_full()
-                                        .text_center()
-                                        .text_xs()
-                                        .text_color(theme::text_secondary())
-                                        .child("Откроется приложение Яндекс — нажми «Войти»"),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .w_full()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(theme::text_muted())
-                                        .child(format!("Ожидание • {countdown}")),
-                                )
-                                .child(
-                                    div()
-                                        .id("auth_refresh_qr")
-                                        .text_xs()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(theme::accent_gold())
-                                        .hover(|s| s.text_color(theme::accent_gold_hover()))
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.start_magic_qr_auth(true, cx);
-                                        }))
-                                        .child("Обновить QR"),
-                                ),
-                        );
+                        card = card
+                            .child(qr_box)
+                            .child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .flex_col()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .text_center()
+                                            .text_sm()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme::white())
+                                            .child("Наведи камеру телефона"),
+                                    )
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .text_center()
+                                            .text_xs()
+                                            .text_color(theme::text_secondary())
+                                            .child("Откроется приложение Яндекс — нажми «Войти»"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("auth_qr_to_code_hint")
+                                            .w_full()
+                                            .pt_0p5()
+                                            .text_center()
+                                            .text_xs()
+                                            .text_color(theme::text_muted())
+                                            .hover(|s| s.text_color(theme::text_secondary()))
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.set_auth_tab(AuthTab::DeviceCode, cx);
+                                            }))
+                                            .child("Нужно мобильное приложение Яндекс · нет под рукой? Перейди на «Код»"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme::text_muted())
+                                            .child(format!("Ожидание • {countdown}")),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("auth_refresh_qr")
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme::accent_gold())
+                                            .hover(|s| s.text_color(theme::accent_gold_hover()))
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.start_magic_qr_auth(true, cx);
+                                            }))
+                                            .child("Обновить QR"),
+                                    ),
+                            );
+                    } else {
+                        card = card
+                            .child(
+                                div()
+                                    .w_full()
+                                    .p_4()
+                                    .rounded(px(14.))
+                                    .bg(theme::bg_outer())
+                                    .border_1()
+                                    .border_color(theme::hairline())
+                                    .flex()
+                                    .flex_col()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme::white())
+                                            .text_center()
+                                            .child("QR-код недоступен"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme::text_secondary())
+                                            .text_center()
+                                            .child("Не удалось сгенерировать матрицу QR — попробуй обновить или войди через код в браузере."),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .id("auth_qr_fallback_code")
+                                            .flex_1()
+                                            .h(px(40.))
+                                            .rounded_full()
+                                            .bg(theme::accent_gold())
+                                            .hover(|s| s.bg(theme::accent_gold_hover()))
+                                            .cursor_pointer()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_sm()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(theme::text_on_accent())
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.set_auth_tab(AuthTab::DeviceCode, cx);
+                                            }))
+                                            .child("Через код"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("auth_refresh_qr_err")
+                                            .px_4()
+                                            .h(px(40.))
+                                            .rounded_full()
+                                            .bg(theme::bg_chip())
+                                            .hover(|s| s.bg(theme::bg_chip_hover()))
+                                            .cursor_pointer()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme::white())
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.start_magic_qr_auth(true, cx);
+                                            }))
+                                            .child("Обновить QR"),
+                                    ),
+                            );
+                    }
                 } else if self.auth_flow_loading || self.auth_busy {
                     card = card.child(
                         div()
@@ -682,7 +764,12 @@ impl YmApp {
                     let pretty_code = format_user_code(&dev.code.user_code);
                     let raw_copy = dev.code.user_code.clone();
                     let raw_open = dev.code.user_code.clone();
-                    let verify_url = dev.code.verification_url.clone();
+                    let complete_url = dev.code.verification_url_complete();
+                    let verify_url = if complete_url.trim().is_empty() {
+                        dev.code.verification_url.clone()
+                    } else {
+                        complete_url
+                    };
                     let copied = dev.code_copied;
 
                     card = card
@@ -764,8 +851,23 @@ impl YmApp {
                                     if let Some(ref mut d) = this.auth_device {
                                         d.code_copied = true;
                                     }
-                                    let _ = open::that(&verify_url);
-                                    this.show_toast("Код скопирован — вставь (Ctrl+V) на ya.ru/device");
+                                    let paste_key = if cfg!(target_os = "macos") {
+                                        "⌘V"
+                                    } else {
+                                        "Ctrl+V"
+                                    };
+                                    match open::that(&verify_url) {
+                                        Ok(()) => {
+                                            this.show_toast(format!(
+                                                "Код скопирован — подтверди вход в браузере (или вставь {paste_key} на ya.ru/device)"
+                                            ));
+                                        }
+                                        Err(e) => {
+                                            this.show_toast(format!(
+                                                "Не удалось открыть браузер ({e}) — код скопирован, вставь {paste_key} на ya.ru/device"
+                                            ));
+                                        }
+                                    }
                                     cx.notify();
                                 }))
                                 .child("Открыть ya.ru/device"),
@@ -840,13 +942,27 @@ impl YmApp {
 
             AuthTab::Token => {
                 card = card
-                    .child(div().w_full().child(self.render_input_box(
-                        "auth_tok_in",
-                        ActiveField::AuthToken,
-                        &self.token_input,
-                        "Токен y0_... или URL с #access_token=",
-                        cx,
-                    )))
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .gap_1p5()
+                            .child(self.render_input_box(
+                                "auth_tok_in",
+                                ActiveField::AuthToken,
+                                &self.token_input,
+                                "Токен y0_... или URL с #access_token=",
+                                cx,
+                            ))
+                            .child(
+                                div()
+                                    .w_full()
+                                    .text_xs()
+                                    .text_color(theme::text_muted())
+                                    .child("После входа в браузере скопируй адрес страницы (с #access_token=...) и нажми «Из буфера»"),
+                            ),
+                    )
                     .child(
                         div()
                             .id("auth_submit")
@@ -893,9 +1009,23 @@ impl YmApp {
                                         if this.auth_busy {
                                             return;
                                         }
-                                        if let Some(text) =
-                                            cx.read_from_clipboard().and_then(|c| c.text())
-                                            && let Some(tok) = parse_token_input(&text)
+                                        let raw = cx
+                                            .read_from_clipboard()
+                                            .and_then(|c| c.text());
+                                        let safe_candidate = raw
+                                            .as_deref()
+                                            .map(str::trim)
+                                            .filter(|t| {
+                                                let stripped = t
+                                                    .strip_prefix("OAuth ")
+                                                    .or_else(|| t.strip_prefix("Bearer "))
+                                                    .unwrap_or(t)
+                                                    .trim();
+                                                t.contains("access_token=")
+                                                    || stripped.starts_with("y0_")
+                                            });
+                                        if let Some(text) = safe_candidate
+                                            && let Some(tok) = parse_token_input(text)
                                         {
                                             this.token_input = tok;
                                             this.submit_token(cx);
@@ -925,8 +1055,12 @@ impl YmApp {
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(theme::text_primary())
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        let _ = open::that(oauth_authorize_url());
-                                        this.show_toast("Открыл OAuth в браузере");
+                                        match open::that(oauth_authorize_url()) {
+                                            Ok(()) => this.show_toast("Открыл OAuth в браузере"),
+                                            Err(e) => this.show_toast(format!(
+                                                "Не удалось открыть браузер: {e}"
+                                            )),
+                                        }
                                         cx.notify();
                                     }))
                                     .child("Открыть OAuth"),
@@ -990,7 +1124,9 @@ impl YmApp {
                                         return;
                                     }
                                     this.auth_busy = false;
-                                    if let Some(tok) = found {
+                                    if let Some(tok) =
+                                        found.as_deref().and_then(parse_token_input)
+                                    {
                                         this.token_input = tok;
                                         this.submit_token(cx);
                                     } else {
@@ -1004,7 +1140,11 @@ impl YmApp {
                             .detach();
                             cx.notify();
                         }))
-                        .child("Автоимпорт из Я.Музыки на ПК"),
+                        .child(if self.auth_busy {
+                            "Ищу сессию…"
+                        } else {
+                            "Автоимпорт из Я.Музыки на ПК"
+                        }),
                 ),
         );
 

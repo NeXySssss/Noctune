@@ -178,7 +178,7 @@ impl JamController {
             peer_count: 0,
             relay_count: 0,
             p2p_peers: 0,
-            status: "Подключение к Nostr + запуск P2P…".to_string(),
+            status: "Запуск комнаты синхронизации…".to_string(),
         };
 
         let (bcast_tx, bcast_rx) = broadcast::channel::<JamWireMessage>(BROADCAST_CAPACITY);
@@ -330,7 +330,7 @@ impl JamController {
             peer_count: 0,
             relay_count: 0,
             p2p_peers: 0,
-            status: format!("Поиск комнаты {canonical} через Nostr…"),
+            status: format!("Поиск комнаты {canonical}…"),
         };
 
         let (bcast_tx, outgoing_rx) = broadcast::channel::<JamWireMessage>(BROADCAST_CAPACITY);
@@ -1112,13 +1112,12 @@ fn update_guest_nostr_snapshot(ctx: &HybridGuestCtx, relays: usize, host_seen: b
     if ctx.session_id.load(Ordering::SeqCst) != ctx.my_session {
         return;
     }
-    let total = ctx.mesh.total_relays();
     let status = if host_seen {
-        format!("Nostr E2E ({relays}/{total} релеев)")
+        "Подключено (облачная синхронизация)".to_string()
     } else if relays > 0 {
-        format!("Жду хоста {} ({relays}/{total} релеев)…", ctx.room_code)
+        format!("Жду хоста {}…", ctx.room_code)
     } else {
-        "Подключение к релеям Nostr…".to_string()
+        "Подключение к серверу синхронизации…".to_string()
     };
     let maybe_updated = {
         let mut st = ctx.snapshot.write();

@@ -75,6 +75,10 @@ impl PlaybackSession {
         let _ = std::fs::rename(&tmp, &p);
         Ok(())
     }
+
+    pub fn clear() {
+        let _ = std::fs::remove_file(session_path());
+    }
 }
 
 /// User-created folder holding pinned/grouped albums and playlists (`"alb:<id>"` or `"pl:<owner>:<kind>"`).
@@ -192,6 +196,9 @@ pub struct ModulesConfig {
     pub jam_last_url: String,
     pub blocked_artists: Vec<String>,
     pub blocked_tracks: Vec<String>,
+    /// Human-readable `"Artist — Title"` labels for Trashbin-blocked track IDs.
+    #[serde(default)]
+    pub blocked_track_labels: HashMap<String, String>,
     pub bookmarks: Vec<TrackBookmark>,
     pub prefer_original_tracks: bool,
     pub uncensor_manifest_url: String,
@@ -249,6 +256,7 @@ impl Default for ModulesConfig {
             jam_last_url: String::new(),
             blocked_artists: Vec::new(),
             blocked_tracks: Vec::new(),
+            blocked_track_labels: HashMap::new(),
             bookmarks: Vec::new(),
             prefer_original_tracks: false,
             uncensor_manifest_url: String::new(),

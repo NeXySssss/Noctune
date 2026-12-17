@@ -4535,7 +4535,7 @@ impl App {
                     self.studio.busy = false;
                     self.studio.status = error;
                 }
-                CoreNotification::AiPlaylistSaved { title, track_count } => {
+                CoreNotification::AiPlaylistSaved { title, track_count, .. } => {
                     self.studio.saving = false;
                     self.studio.status = format!("Сохранено в «{title}» · {track_count}");
                 }

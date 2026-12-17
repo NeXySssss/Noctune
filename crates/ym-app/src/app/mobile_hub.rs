@@ -60,7 +60,10 @@ impl YmApp {
                     .set_ui_layout(self.ui_scale, self.sidebar_width, self.right_panel_width);
             }
         }
-        if mode != LayoutMode::MobileHub && matches!(self.right_tab, RightTab::Menu | RightTab::Library)
+        if mode == LayoutMode::MobileHub && self.right_tab == RightTab::NowPlaying {
+            self.right_tab = RightTab::Menu;
+        } else if mode != LayoutMode::MobileHub
+            && matches!(self.right_tab, RightTab::Menu | RightTab::Library)
         {
             self.right_tab = RightTab::NowPlaying;
         }
@@ -168,10 +171,109 @@ impl YmApp {
             }
         });
 
+        let jam_active = self.ui.jam.role != ym_core::jam::JamRole::Off;
+        let is_jam_guest = self.ui.jam.role == ym_core::jam::JamRole::Guest;
+        let render_jam_pill =
+            |id_prefix: &'static str, cx: &mut Context<Self>| -> Option<gpui::Stateful<gpui::Div>> {
+            if !jam_active {
+                return None;
+            }
+            let role = self.ui.jam.role;
+            let peers = self.ui.jam.peer_count;
+            let role_lbl = match role {
+                ym_core::jam::JamRole::Host => {
+                    if peers > 0 {
+                        format!("Jam Хост · {peers}")
+                    } else {
+                        "Jam Хост".to_string()
+                    }
+                }
+                ym_core::jam::JamRole::Guest => {
+                    if peers > 0 {
+                        format!("Jam Гость · {peers}")
+                    } else {
+                        "Jam Гость".to_string()
+                    }
+                }
+                ym_core::jam::JamRole::Off => return None,
+            };
+            let jam_col = if role == ym_core::jam::JamRole::Host {
+                accent
+            } else {
+                theme::badge_green()
+            };
+            let share_code = if !self.ui.jam.room_url.is_empty() {
+                self.ui.jam.room_url.clone()
+            } else {
+                self.ui.jam.room_code.clone()
+            };
+            Some(
+                div()
+                    .id(SharedString::from(format!("{id_prefix}_jam")))
+                    .h(px(24.))
+                    .pl_2()
+                    .pr_1()
+                    .rounded(px(6.))
+                    .bg(theme::with_alpha(jam_col, 0.14))
+                    .border_1()
+                    .border_color(theme::with_alpha(jam_col, 0.34))
+                    .hover(move |s| s.bg(theme::with_alpha(jam_col, 0.24)))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if role == ym_core::jam::JamRole::Guest {
+                            this.navigate(Page::Wave, cx);
+                        } else if !share_code.is_empty() {
+                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                share_code.clone(),
+                            ));
+                            this.show_toast("Код комнаты Jam скопирован");
+                            cx.notify();
+                        } else {
+                            this.modules_tab = ModulesTab::Sync;
+                            this.expanded_module = Some("jam");
+                            this.navigate(Page::Modules, cx);
+                        }
+                    }))
+                    .child(icon(Icon::Link, 11.0, jam_col))
+                    .child(
+                        div()
+                            .whitespace_nowrap()
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(jam_col)
+                            .child(role_lbl),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("{id_prefix}_jam_stop")))
+                            .size(px(16.))
+                            .rounded_full()
+                            .hover(|s| s.bg(rgba(0xffffff22)))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.core.stop_jam();
+                                this.show_toast("Jam-комната отключена");
+                                cx.notify();
+                            }))
+                            .child(icon(Icon::Close, 9.5, jam_col)),
+                    ),
+            )
+        };
+        let sleep_mod_on = self.ui.settings.modules.sleep_timer;
+
         let mut col = div().flex().flex_col().gap_3();
 
-        // Optional compact utility header inside MobileHub player tab (FLAC + DJ + EQ + Fullscreen)
+        // Optional compact utility header inside MobileHub player tab (FLAC + Jam + Sleep + DJ + EQ + Fullscreen)
         if hub_mode {
+            let eq_highlighted = self.page == Page::Eq || self.ui.settings.eq.enabled;
             col = col.child(
                 div()
                     .flex()
@@ -204,6 +306,7 @@ impl YmApp {
                                         .child(self.ui.quality_badge.clone()),
                                 )
                             })
+                            .when_some(render_jam_pill("mp_top", cx), |d, pill| d.child(pill))
                             .when_some(sleep_label.clone(), |d, lbl| {
                                 d.child(
                                     div()
@@ -222,6 +325,7 @@ impl YmApp {
                                         .text_color(accent)
                                         .whitespace_nowrap()
                                         .on_click(cx.listener(|this, _, _, cx| {
+                                            this.modules_tab = ModulesTab::Audio;
                                             this.expanded_module = Some("sleep_timer");
                                             this.navigate(Page::Modules, cx);
                                         }))
@@ -238,6 +342,36 @@ impl YmApp {
                                         )
                                         .child(icon(Icon::History, 11.0, accent))
                                         .child(lbl),
+                                )
+                            })
+                            .when(sleep_mod_on && sleep_label.is_none(), |d| {
+                                d.child(
+                                    div()
+                                        .id("mp_sleep_quick_top")
+                                        .h(px(24.))
+                                        .px_2()
+                                        .rounded(px(6.))
+                                        .bg(theme::bg_chip())
+                                        .border_1()
+                                        .border_color(theme::hairline())
+                                        .hover(|s| {
+                                            s.bg(theme::bg_chip_hover()).text_color(theme::white())
+                                        })
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme::text_secondary())
+                                        .whitespace_nowrap()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.modules_tab = ModulesTab::Audio;
+                                            this.expanded_module = Some("sleep_timer");
+                                            this.navigate(Page::Modules, cx);
+                                        }))
+                                        .child(icon(Icon::History, 11.0, theme::text_secondary()))
+                                        .child("Сон"),
                                 )
                             }),
                     )
@@ -262,7 +396,7 @@ impl YmApp {
                                 sq_btn(HubSqBtn {
                                     id: "mp_top_eq",
                                     ic: Icon::Eq,
-                                    ic_col: if self.ui.settings.eq.enabled {
+                                    ic_col: if eq_highlighted {
                                         accent
                                     } else {
                                         theme::text_secondary()
@@ -270,23 +404,20 @@ impl YmApp {
                                     sz: 26.0,
                                     ic_sz: 13.5,
                                     radius: 7.0,
-                                    bg: if self.ui.settings.eq.enabled {
+                                    bg: if eq_highlighted {
                                         theme::with_alpha(accent, 0.14)
                                     } else {
                                         theme::bg_chip()
                                     },
                                     hover_bg: theme::bg_chip_hover(),
-                                    border: Some(if self.ui.settings.eq.enabled {
+                                    border: Some(if eq_highlighted {
                                         theme::with_alpha(accent, 0.34)
                                     } else {
                                         theme::hairline()
                                     }),
                                 })
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.right_tab = RightTab::Eq;
-                                    this.right_tab_anim = 0.0;
-                                    this.right_scroll.reset();
-                                    cx.notify();
+                                    this.navigate(Page::Eq, cx);
                                 })),
                             )
                             .child(
@@ -351,12 +482,41 @@ impl YmApp {
         // 2. Title + Artist + 3 rounded-square action buttons (Лайк / Дизлайк / Волна)
         if let Some(tr) = cur {
             let liked = self.ui.liked_ids.contains(&tr.id);
+            let disliked = self.ui.disliked_ids.contains(&tr.id);
             let tr_like = tr.clone();
             let tr_dis = tr.clone();
             let is_wave = self.ui.wave_active && !self.ui.wave_generative_active;
             let is_gen = self.ui.wave_generative_active;
-            let first_art = tr.artists.first().map(|a| a.id.clone()).filter(|s| !s.is_empty());
             let first_alb = tr.albums.first().map(|a| a.id.clone()).filter(|s| !s.is_empty());
+
+            let mut mp_artists_row = div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .text_xs()
+                .text_color(theme::text_secondary());
+            if tr.artists.is_empty() {
+                mp_artists_row = mp_artists_row.child(tr.artist_names());
+            } else {
+                for (ai, art) in tr.artists.iter().enumerate() {
+                    if ai > 0 {
+                        mp_artists_row = mp_artists_row.child(div().mr_1().child(","));
+                    }
+                    let aid = art.id.clone();
+                    mp_artists_row = mp_artists_row.child(
+                        div()
+                            .id(SharedString::from(format!("mp_art_{ai}")))
+                            .when(!aid.is_empty(), |d| {
+                                d.cursor_pointer()
+                                    .hover(|s| s.text_color(theme::white()).underline())
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.navigate(Page::Artist(aid.clone()), cx);
+                                    }))
+                            })
+                            .child(art.name.clone()),
+                    );
+                }
+            }
 
             let wave_sq = if is_wave {
                 sq_btn(HubSqBtn {
@@ -471,21 +631,7 @@ impl YmApp {
                                         },
                                     ),
                             )
-                            .child(
-                                div()
-                                    .id("mp_artist")
-                                    .truncate()
-                                    .text_xs()
-                                    .text_color(theme::text_secondary())
-                                    .when_some(first_art, |d, aid| {
-                                        d.cursor_pointer()
-                                            .hover(|s| s.text_color(theme::white()).underline())
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.navigate(Page::Artist(aid.clone()), cx);
-                                            }))
-                                    })
-                                    .child(tr.artist_names()),
-                            ),
+                            .child(mp_artists_row),
                     )
                     .child(
                         div()
@@ -535,13 +681,29 @@ impl YmApp {
                                 sq_btn(HubSqBtn {
                                     id: "mp_dislike",
                                     ic: Icon::Dislike,
-                                    ic_col: theme::text_secondary(),
+                                    ic_col: if disliked {
+                                        theme::danger_red()
+                                    } else {
+                                        theme::text_secondary()
+                                    },
                                     sz: 30.0,
                                     ic_sz: 14.0,
                                     radius: 8.0,
-                                    bg: theme::bg_chip(),
-                                    hover_bg: theme::with_alpha(theme::danger_red(), 0.18),
-                                    border: Some(theme::hairline()),
+                                    bg: if disliked {
+                                        theme::with_alpha(theme::danger_red(), 0.18)
+                                    } else {
+                                        theme::bg_chip()
+                                    },
+                                    hover_bg: if disliked {
+                                        theme::with_alpha(theme::danger_red(), 0.28)
+                                    } else {
+                                        theme::with_alpha(theme::danger_red(), 0.18)
+                                    },
+                                    border: Some(if disliked {
+                                        theme::with_alpha(theme::danger_red(), 0.42)
+                                    } else {
+                                        theme::hairline()
+                                    }),
                                 })
                                 .on_click(cx.listener(move |this, _, _, _| {
                                     let c = this.core.clone();
@@ -748,6 +910,7 @@ impl YmApp {
             div()
                 .w_full()
                 .px_1()
+                .when(is_jam_guest, |d| d.opacity(0.72))
                 .flex()
                 .items_center()
                 .justify_between()
@@ -956,7 +1119,7 @@ impl YmApp {
         );
 
         // 6. Live embedded Acoustic Stage visualizer strip (click cycles bars -> wave -> radial)
-        if self.ui.settings.modules.visualizer {
+        if self.ui.settings.modules.visualizer && self.visualizer_dock_open {
             let cur_style = self.ui.settings.modules.visualizer_style.clone();
             col = col.child(
                 div()
@@ -1028,7 +1191,8 @@ impl YmApp {
                                 )
                             })
                             .child(self.render_mobile_dj_cluster(dj_on, dj_mixing, &dj_label, cx))
-                            .when_some(sleep_label, |d, lbl| {
+                            .when_some(render_jam_pill("mp_rp", cx), |d, pill| d.child(pill))
+                            .when_some(sleep_label.clone(), |d, lbl| {
                                 d.child(
                                     div()
                                         .id("mp_sleep_rp")
@@ -1046,6 +1210,7 @@ impl YmApp {
                                         .text_color(accent)
                                         .whitespace_nowrap()
                                         .on_click(cx.listener(|this, _, _, cx| {
+                                            this.modules_tab = ModulesTab::Audio;
                                             this.expanded_module = Some("sleep_timer");
                                             this.navigate(Page::Modules, cx);
                                         }))
@@ -1062,6 +1227,36 @@ impl YmApp {
                                         )
                                         .child(icon(Icon::History, 11.0, accent))
                                         .child(lbl),
+                                )
+                            })
+                            .when(sleep_mod_on && sleep_label.is_none(), |d| {
+                                d.child(
+                                    div()
+                                        .id("mp_sleep_quick_rp")
+                                        .h(px(26.))
+                                        .px_2()
+                                        .rounded(px(7.))
+                                        .bg(theme::bg_chip())
+                                        .border_1()
+                                        .border_color(theme::hairline())
+                                        .hover(|s| {
+                                            s.bg(theme::bg_chip_hover()).text_color(theme::white())
+                                        })
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme::text_secondary())
+                                        .whitespace_nowrap()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.modules_tab = ModulesTab::Audio;
+                                            this.expanded_module = Some("sleep_timer");
+                                            this.navigate(Page::Modules, cx);
+                                        }))
+                                        .child(icon(Icon::History, 11.0, theme::text_secondary()))
+                                        .child("Сон"),
                                 )
                             }),
                     )
@@ -1153,6 +1348,7 @@ impl YmApp {
                     .cursor_pointer()
                     .flex()
                     .items_center()
+                    .gap_1()
                     .text_size(px(10.5))
                     .font_weight(FontWeight::BOLD)
                     .text_color(if dj_mixing {
@@ -1173,6 +1369,10 @@ impl YmApp {
                             this.ui.dj_transition_secs,
                             this.ui.dj_beatmatch,
                         );
+                        if next {
+                            this.right_open = true;
+                            this.switch_right_tab(RightTab::Queue, cx);
+                        }
                         this.rt
                             .spawn(async move { c.set_dj_config(next, st, sm, sc, bm).await });
                         this.show_toast(if next {
@@ -1182,6 +1382,17 @@ impl YmApp {
                         });
                         cx.notify();
                     }))
+                    .child(icon(
+                        Icon::Sparkles,
+                        11.5,
+                        if dj_mixing {
+                            theme::text_on_accent()
+                        } else if dj_on {
+                            accent
+                        } else {
+                            theme::text_secondary()
+                        },
+                    ))
                     .child(dj_label.to_string()),
             )
             .when(dj_on && !dj_mixing, |row| {
@@ -1244,6 +1455,7 @@ impl YmApp {
             .pb_2()
             .child(
                 div()
+                    .id("mini_pl_card")
                     .w_full()
                     .rounded(px(10.))
                     .bg(theme::bg_card())
@@ -1252,11 +1464,27 @@ impl YmApp {
                     .overflow_hidden()
                     .flex()
                     .flex_col()
+                    .on_scroll(cx.listener(|this, ev: &gpui::ScrollEvent, _, cx| {
+                        let dy = match ev.delta {
+                            gpui::ScrollDelta::Lines(d) => d.y,
+                            gpui::ScrollDelta::Pixels(p) => f32::from(p.y) / 36.0,
+                        };
+                        if dy.abs() > 0.01 {
+                            cx.stop_propagation();
+                            let step = if this.ui.volume <= 0.12 { 0.01 } else { 0.03 };
+                            let next = (this.ui.volume + dy.signum() * step).clamp(0.0, 1.0);
+                            this.core.set_volume(next);
+                            this.ui.volume = next;
+                            this.ui.muted = false;
+                            cx.notify();
+                        }
+                    }))
                     .child(
                         div()
                             .w_full()
                             .px_2()
-                            .py_1p5()
+                            .pt_1p5()
+                            .pb_0p5()
                             .flex()
                             .items_center()
                             .gap_2()
@@ -1278,10 +1506,7 @@ impl YmApp {
                                         }),
                                     )
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.right_tab = RightTab::NowPlaying;
-                                        this.right_tab_anim = 0.0;
-                                        this.right_scroll.reset();
-                                        cx.notify();
+                                        this.switch_right_tab(RightTab::NowPlaying, cx);
                                     }))
                                     .child(self.cover_img(cover_url, 38.0, 6.0))
                                     .child(
@@ -1396,17 +1621,30 @@ impl YmApp {
                     .child(
                         div()
                             .w_full()
-                            .h(px(2.5))
+                            .px_2()
+                            .pb_0p5()
                             .rounded_b(px(10.))
-                            .bg(rgba(0xffffff16))
-                            .child(
-                                div()
-                                    .h_full()
-                                    .w(relative(prog))
-                                    .when(prog >= 0.99, |d| d.rounded_b(px(10.)))
-                                    .when(prog < 0.99, |d| d.rounded_bl(px(10.)))
-                                    .bg(accent),
-                            ),
+                            .flex()
+                            .items_center()
+                            .child(bar_slider(
+                                "mh_mini_seek",
+                                prog,
+                                16.0,
+                                accent,
+                                rgba(0xffffff1a).into(),
+                                None,
+                                cx.listener(move |this, &ratio: &f32, _, cx| {
+                                    if this.ui.duration_secs > 0.0 {
+                                        let target = ratio as f64 * this.ui.duration_secs;
+                                        this.ui.position_secs = target;
+                                        this.live_pos_secs = target;
+                                        this.lyrics_user_cooldown = 0.0;
+                                        let c = this.core.clone();
+                                        this.rt.spawn(async move { c.seek_secs(target).await });
+                                        cx.notify();
+                                    }
+                                }),
+                            )),
                     ),
             )
     }
@@ -1447,7 +1685,7 @@ impl YmApp {
             .map(|a| a.account.login.clone())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "Яндекс".into());
-        let plus_lbl = if self.ui.account.as_ref().is_some_and(|a| a.plus.has_plus) {
+        let plus_lbl = if self.ui.account.as_ref().is_some_and(|a| a.has_active_plus()) {
             format!("Яндекс Плюс · v{}", ym_core::updater::CURRENT_VERSION)
         } else {
             format!("Noctune v{}", ym_core::updater::CURRENT_VERSION)
@@ -1511,22 +1749,6 @@ impl YmApp {
                     .flex()
                     .items_center()
                     .gap_1p5()
-                    .child(
-                        sq_btn(HubSqBtn {
-                            id: "mh_menu_search",
-                            ic: Icon::Search,
-                            ic_col: theme::text_secondary(),
-                            sz: 30.0,
-                            ic_sz: 14.0,
-                            radius: 8.0,
-                            bg: theme::bg_chip(),
-                            hover_bg: theme::bg_chip_hover(),
-                            border: Some(theme::hairline()),
-                        })
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.open_mobile_search_or_power_bar(window, cx);
-                        })),
-                    )
                     .child(
                         sq_btn(HubSqBtn {
                             id: "mh_menu_settings",
@@ -1728,25 +1950,14 @@ impl YmApp {
                 )
         };
 
-        let tile4 = if stats_on {
-            nav_tile(
-                "mh_tile_stats",
-                Icon::History,
-                "Статистика",
-                "История и топы".into(),
-                Page::Stats,
-                cx,
-            )
-        } else {
-            nav_tile(
-                "mh_tile_offline",
-                Icon::Offline,
-                "Офлайн",
-                format!("{} треков", self.ui.offline_tracks.len()),
-                Page::Collection(CollectionTab::Offline),
-                cx,
-            )
-        };
+        let tile4 = nav_tile(
+            "mh_tile_offline",
+            Icon::Offline,
+            "Офлайн",
+            format!("{} треков", self.ui.offline_tracks.len()),
+            Page::Collection(CollectionTab::Offline),
+            cx,
+        );
 
         let nav_grid = div()
             .w_full()
@@ -1791,7 +2002,12 @@ impl YmApp {
                     .child(tile4),
             );
 
-        // Quick Tools row (EQ + Search / Power Bar)
+        // Quick Tools row (EQ + Search / Power Bar + optional Stats)
+        let search_tool_label = if self.ui.settings.modules.power_bar {
+            "Команды · Ctrl+K"
+        } else {
+            "Поиск музыки"
+        };
         let tools_row = div()
             .w_full()
             .flex()
@@ -1854,9 +2070,59 @@ impl YmApp {
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme::text_secondary())
                             .whitespace_nowrap()
-                            .child("Поиск · Ctrl+K"),
+                            .child(search_tool_label),
                     ),
-            );
+            )
+            .when(stats_on, |d| {
+                let stats_active = self.page == Page::Stats;
+                d.child(
+                    div()
+                        .id("mh_tool_stats")
+                        .flex_1()
+                        .h(px(34.))
+                        .px_2p5()
+                        .rounded(px(9.))
+                        .bg(if stats_active {
+                            theme::bg_card_hover()
+                        } else {
+                            theme::bg_card()
+                        })
+                        .border_1()
+                        .border_color(if stats_active {
+                            theme::with_alpha(accent, 0.36)
+                        } else {
+                            theme::hairline()
+                        })
+                        .hover(|s| s.bg(theme::bg_card_hover()))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .gap_1p5()
+                        .on_click(cx.listener(|this, _, _, cx| this.navigate(Page::Stats, cx)))
+                        .child(icon(
+                            Icon::ChartBar,
+                            13.5,
+                            if stats_active {
+                                accent
+                            } else {
+                                theme::text_secondary()
+                            },
+                        ))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(if stats_active {
+                                    accent
+                                } else {
+                                    theme::white()
+                                })
+                                .whitespace_nowrap()
+                                .child("Статистика"),
+                        ),
+                )
+            });
 
         // Quick Waves (saved wave_presets + recent_waves)
         let mut quick_waves: Vec<ym_cache::WavePreset> =
@@ -1928,6 +2194,8 @@ impl YmApp {
                     "Сохранённый пресет".to_string()
                 };
                 let cov = preset.cover_url.clone();
+                let is_active_wave =
+                    self.active_wave_preset_id.as_deref() == Some(preset.id.as_str());
                 let p_click = preset.clone();
                 waves_section = waves_section.child(
                     div()
@@ -1936,16 +2204,19 @@ impl YmApp {
                         .p_2()
                         .rounded(px(9.))
                         .bg(theme::bg_card())
+                        .border_1()
+                        .border_color(if is_active_wave {
+                            theme::with_alpha(accent, 0.42)
+                        } else {
+                            rgba(0x00000000).into()
+                        })
                         .hover(|s| s.bg(theme::bg_card_hover()))
                         .cursor_pointer()
                         .flex()
                         .items_center()
                         .gap_2p5()
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            let c = this.core.clone();
-                            let p = p_click.clone();
-                            this.rt.spawn(async move { c.start_wave_preset(p).await });
-                            cx.notify();
+                            this.launch_wave_preset(p_click.clone(), cx);
                         }))
                         .child(self.cover_img(cov, 36.0, 6.0))
                         .child(
@@ -2070,15 +2341,7 @@ impl YmApp {
                     .items_center()
                     .gap(px(2.5))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        if this.right_tab != target {
-                            this.right_tab = target;
-                            this.right_tab_anim = 0.0;
-                            this.right_scroll.reset();
-                        }
-                        if target == RightTab::Lyrics {
-                            this.ensure_lyrics_for_current();
-                        }
-                        cx.notify();
+                        this.switch_right_tab(target, cx);
                     }))
                     .child(
                         div()

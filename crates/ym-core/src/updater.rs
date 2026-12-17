@@ -240,7 +240,7 @@ fn apply_archive_and_relaunch(archive_path: &Path, tmp_dir: &Path) -> Result<()>
     let staged = exe_dir.join(format!(".noctune.update.{}", std::process::id()));
     std::fs::copy(&new_bin, &staged).with_context(|| {
         format!(
-            "Нет прав на запись в {} (установите обновление вручную)",
+            "Нет прав на запись в {} (установи обновление вручную)",
             exe_dir.display()
         )
     })?;
@@ -345,7 +345,7 @@ fn apply_archive_and_relaunch(archive_path: &Path, tmp_dir: &Path) -> Result<()>
         let old_app = cur_app.with_extension("app.old");
         let _ = std::fs::remove_dir_all(&old_app);
         std::fs::rename(&cur_app, &old_app)
-            .context("Нет прав на замену Noctune.app (переместите в /Applications)")?;
+            .context("Нет прав на замену Noctune.app (перемести в /Applications)")?;
         if let Err(e) = std::fs::rename(&new_app, &cur_app) {
             let _ = std::fs::rename(&old_app, &cur_app);
             return Err(e.into());

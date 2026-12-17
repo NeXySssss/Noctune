@@ -1182,11 +1182,13 @@ fn decoder_loop(
             }
         }
 
-        // 2. Fallback: engage Dual-Deck DSP Club AI DJ / Crossfade transition if neural isn't armed
+        // 2. Fallback: engage Dual-Deck DSP Club AI DJ / Crossfade transition if neural isn't armed.
+        // Never self-mix a track into itself (e.g. Repeat One) — let it gapless-loop cleanly.
         if active_neural.is_none()
             && dj_proc.is_none()
             && (dj_cfg.enabled || crossfade_secs > 0.5 || manual_mix_now)
-            && let Some(ref mut next_dec) = preloaded {
+            && let Some(ref mut next_dec) = preloaded
+            && (dec.req.track_id != next_dec.req.track_id || manual_mix_now) {
                 let dur_a = dec.req.duration_ms as f64 / 1000.0;
                 let use_dj = dj_cfg.enabled || manual_mix_now;
                 let t_secs = if use_dj {
@@ -1273,11 +1275,15 @@ fn decoder_loop(
                     let fx_name = proc.fx_label.to_string();
                     let next_tid = next_dec.req.track_id.clone();
                     dj_proc = Some(proc);
-                    let mut t = telemetry.lock();
-                    t.dj_mixing = true;
-                    t.dj_mix_progress = 0.0;
-                    t.dj_active_fx = fx_name;
-                    t.dj_next_track_id = Some(next_tid);
+                    // Only surface the "⚡ AI DJ" HUD banner when AI DJ is actually enabled;
+                    // plain crossfade blends smoothly without claiming to be AI DJ.
+                    if use_dj {
+                        let mut t = telemetry.lock();
+                        t.dj_mixing = true;
+                        t.dj_mix_progress = 0.0;
+                        t.dj_active_fx = fx_name;
+                        t.dj_next_track_id = Some(next_tid);
+                    }
                 }
             }
 

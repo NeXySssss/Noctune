@@ -22,19 +22,19 @@ const MODULES: &[ModRow] = &[
     (ModulesTab::Audio, "sleep_timer", "mod_sw_sleep_timer", Icon::History,
      "Таймер сна", "Плавное затухание громкости и автоматическая пауза по таймеру", true),
     (ModulesTab::Audio, "uncensor", "mod_sw_uncensor", Icon::Note,
-     "Оригинальные и Explicit версии", "Поиск оригинальных двойников в каталоге Яндекса и локальные аудиофайлы", true),
+     "Оригинальные и Explicit версии", "Поиск оригинальных версий без цензуры в каталоге Яндекса и локальные аудиофайлы", true),
     (ModulesTab::Visual, "power_bar", "mod_sw_power_bar", Icon::Search,
      "Power Bar (Ctrl+K)", "Мгновенный поиск треков, плейлистов, страниц и команд с клавиатуры", true),
     (ModulesTab::Visual, "visualizer", "mod_sw_visualizer", Icon::Visualizer,
-     "Аудио-визуализатор", "32-полосный FFT-спектр на GPU в частоту монитора", true),
+     "Аудио-визуализатор", "32-полосный спектр в реальном времени", true),
     (ModulesTab::Visual, "pip_lyrics", "mod_sw_pip_lyrics", Icon::Lyrics,
      "PiP мини-окно текста", "Отдельное компактное окно поверх других окон с караоке-текстом", true),
     (ModulesTab::Visual, "lyrics_plus", "mod_sw_lyrics_plus", Icon::Lyrics,
      "Текст+ и перевод", "Построчный перевод текста песни рядом с оригиналом", true),
     (ModulesTab::Visual, "cat_jam", "mod_sw_cat_jam", Icon::Note,
      "Cat Jam (Бит-индикатор)", "Синхронизированный с BPM трека анимированный бит-индикатор", false),
-    (ModulesTab::Library, "listening_stats", "mod_sw_listening_stats", Icon::Eq,
-     "Статистика прослушиваний", "Локальный учёт в SQLite: топ треков, артистов и активность по часам", true),
+    (ModulesTab::Library, "listening_stats", "mod_sw_listening_stats", Icon::ChartBar,
+     "Статистика прослушиваний", "Локальная история на устройстве: топ треков, артистов и активность по часам", true),
     (ModulesTab::Library, "tagify", "mod_sw_tagify", Icon::Star,
      "Теги и рейтинг ★ (Tagify)", "Пользовательские теги и оценка 1–5 ★ с фильтрацией в коллекции", false),
     (ModulesTab::Library, "queue_time", "mod_sw_queue_time", Icon::Queue,
@@ -42,17 +42,17 @@ const MODULES: &[ModRow] = &[
     (ModulesTab::Library, "dj_info_credits", "mod_sw_dj_info_credits", Icon::Artist,
      "DJ-инфо и авторы трека", "Авторы и продюсеры из Яндекс API, тональность Camelot и BPM", false),
     (ModulesTab::Library, "playlist_tools", "mod_sw_playlist_tools", Icon::Playlist,
-     "Инструменты плейлистов и комбинатор", "Дедупликация, сортировка и объединение любых двух плейлистов", true),
-    (ModulesTab::Library, "bookmarks", "mod_sw_bookmarks", Icon::Pin,
+     "Инструменты плейлистов и комбинатор", "Удаление дубликатов на странице плейлиста и объединение любых двух плейлистов", true),
+    (ModulesTab::Library, "bookmarks", "mod_sw_bookmarks", Icon::Bookmark,
      "Закладки таймкодов", "Сохранение точных моментов внутри треков с переходом в один клик", true),
     (ModulesTab::Library, "trashbin", "mod_sw_trashbin", Icon::Dislike,
      "Чёрный список (Trashbin)", "Автоматический пропуск заблокированных артистов и треков", true),
     (ModulesTab::Sync, "jam", "mod_sw_jam", Icon::Link,
-     "Noctune Jam (Совместная комната)", "Бесплатные комнаты по короткому коду (Nostr E2E + прямой P2P QUIC) или LAN", true),
+     "Noctune Jam (Совместная комната)", "Комната по коду (через интернет) или в локальной сети", true),
     (ModulesTab::Sync, "dynamic_lights", "mod_sw_dynamic_lights", Icon::StarFilled,
      "Динамическая подсветка (WLED / Home Assistant)", "Цвет обложки текущего трека на LED-ленты и светильники", true),
     (ModulesTab::Sync, "backup", "", Icon::Offline,
-     "Резервная копия (Backup)", "Переносимый JSON-снимок настроек, модулей, папок, тегов и оценок", true),
+     "Резервная копия (Backup)", "Сохранение и перенос настроек, модулей, папок, тегов и оценок", true),
 ];
 
 fn mod_flag<'a>(m: &'a mut ModulesConfig, k: &str) -> Option<&'a mut bool> {
@@ -266,6 +266,11 @@ impl YmApp {
     }
 
     fn open_power_bar_from_modules(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.ui.settings.modules.power_bar {
+            self.ui.settings.modules.power_bar = true;
+            self.core.mutate_modules(|c| c.power_bar = true);
+            self.show_toast("Модуль «Поиск команд» включён — теперь работает Ctrl+K");
+        }
         self.power_bar_open = true;
         self.power_bar_query.clear();
         self.power_bar_selected = 0;
@@ -279,13 +284,21 @@ impl YmApp {
         cx.notify();
     }
     fn track_lbl(&self, tid: &str) -> String {
+        if let Some(saved) = self.ui.settings.modules.blocked_track_labels.get(tid)
+            && !saved.trim().is_empty()
+        {
+            return saved.clone();
+        }
         if let Some(c) = self.ui.current_track.as_ref().filter(|t| t.id == tid) {
-            return format!("{} — {}", c.display_title(), c.artist_names());
+            return format!("{} — {}", c.artist_names(), c.display_title());
         }
         for list in [&self.ui.queue, &self.ui.liked_tracks, &self.ui.history_tracks] {
             if let Some(t) = list.iter().find(|t| t.id == tid) {
-                return format!("{} — {}", t.display_title(), t.artist_names());
+                return format!("{} — {}", t.artist_names(), t.display_title());
             }
+        }
+        if let Some((t, _)) = self.ui.offline_tracks.iter().find(|(t, _)| t.id == tid) {
+            return format!("{} — {}", t.artist_names(), t.display_title());
         }
         format!("ID {tid}")
     }
@@ -319,6 +332,26 @@ impl YmApp {
             if let Some(s) = mod_flag(c, k) { *s = next; }
         });
         if next {
+            let configurable = MODULES.iter().find(|s| s.1 == k).is_some_and(|s| s.6);
+            if configurable {
+                self.expanded_module = Some(k);
+            } else {
+                match k {
+                    "tagify" => {
+                        self.show_toast("Теги и ★ появились в меню ⋯ треков и в Лайках");
+                    }
+                    "dj_info_credits" => {
+                        self.show_toast("Кредиты и темп появились в Правой панели → Трек");
+                    }
+                    "queue_time" => {
+                        self.show_toast("Таймер длительности очереди появился в Правой панели → Очередь");
+                    }
+                    "cat_jam" => {
+                        self.show_toast("Кот-диджей появился в плеере");
+                    }
+                    _ => {}
+                }
+            }
             if k == "visualizer" {
                 self.visualizer_dock_open = true;
             }
@@ -477,6 +510,36 @@ impl YmApp {
         .detach();
     }
 
+    fn pick_backup_file(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Выбери файл бэкапа Noctune (.json)".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(res) = rx.await {
+                let _ = this.update(cx, |this, cx| {
+                    match res {
+                        Ok(Some(paths)) => {
+                            if let Some(p) = paths.into_iter().next() {
+                                this.module_backup_path_input = p.display().to_string();
+                                this.confirm_import_backup = false;
+                                this.show_toast("Файл бэкапа выбран — нажми «Импортировать»");
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(e) => {
+                            this.show_toast(format!("Не удалось открыть выбор файла: {e}"));
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
     pub(super) fn save_lights(&mut self) {
         let (w, u, t, e) = (
             self.module_wled_input.trim().to_string(),
@@ -485,8 +548,10 @@ impl YmApp {
             self.module_ha_entity_input.trim().to_string(),
         );
         let m = &mut self.ui.settings.modules;
+        m.dynamic_lights = true;
         (m.wled_url, m.ha_url, m.ha_token, m.ha_entity) = (w.clone(), u.clone(), t.clone(), e.clone());
         self.core.mutate_modules(move |c| {
+            c.dynamic_lights = true;
             (c.wled_url, c.ha_url, c.ha_token, c.ha_entity) = (w, u, t, e);
         });
     }
@@ -551,7 +616,7 @@ impl YmApp {
         let pt = self.ui.pitch_semitones;
         match key {
             "speed_pitch" if m.speed_pitch || (sp - 1.0).abs() > 0.01 || pt.abs() > 0.05 => {
-                let p = if pt.abs() < 0.05 { "0 st".into() } else { format!("{pt:+.0} st") };
+                let p = if pt.abs() < 0.05 { "0 пт".into() } else { format!("{pt:+.0} пт") };
                 format!("{sp:.2}× · {p}")
             }
             "ab_loop" => match (self.ui.ab_loop_a, self.ui.ab_loop_b) {
@@ -578,7 +643,7 @@ impl YmApp {
             }
             "power_bar" if m.power_bar => "Ctrl+K".into(),
             "visualizer" if m.visualizer => match m.visualizer_style.as_str() {
-                "wave" => "Волна", "radial" => "Радиальный", _ => "Столбцы",
+                "wave" => "Волна", "radial" => "Кольцо", _ => "Спектр",
             }.into(),
             "pip_lyrics" if self.pip_window.is_some() => "Открыто".into(),
             "lyrics_plus" if m.lyrics_plus => m.lyrics_translate_lang.to_uppercase(),
@@ -592,15 +657,15 @@ impl YmApp {
             }
             "jam" => match self.ui.jam.role {
                 JamRole::Host => match self.ui.jam.transport {
-                    JamTransport::HybridP2p => format!("P2P · {} · {}", self.ui.jam.room_code, self.ui.jam.peer_count),
-                    JamTransport::HybridNostr => format!("{} · {}", self.ui.jam.room_code, self.ui.jam.peer_count),
-                    JamTransport::LanWs => format!("LAN :{} · {}", m.jam_port, self.ui.jam.peer_count),
+                    JamTransport::HybridP2p | JamTransport::HybridNostr => {
+                        format!("{} · {}", self.ui.jam.room_code, self.ui.jam.peer_count)
+                    }
+                    JamTransport::LanWs => format!("Сеть :{} · {}", m.jam_port, self.ui.jam.peer_count),
                     JamTransport::Off => String::new(),
                 },
                 JamRole::Guest => match self.ui.jam.transport {
-                    JamTransport::HybridP2p => format!("P2P · {}", self.ui.jam.room_code),
-                    JamTransport::HybridNostr => format!("Nostr · {}", self.ui.jam.room_code),
-                    JamTransport::LanWs => format!("LAN · {}", self.ui.jam.peer_count),
+                    JamTransport::HybridP2p | JamTransport::HybridNostr => self.ui.jam.room_code.clone(),
+                    JamTransport::LanWs => format!("Сеть · {}", self.ui.jam.peer_count),
                     JamTransport::Off => String::new(),
                 },
                 JamRole::Off => String::new(),
@@ -707,9 +772,21 @@ impl YmApp {
                 t.open_power_bar_from_modules(w, cx);
             })))),
             "visualizer" => Some(self.drawer_visualizer(cx)),
-            "pip_lyrics" => Some(simp(if self.pip_window.is_some() { "Мини-окно текста сейчас открыто" } else { "Мини-окно скрыто" }, "mod_pip_toggle", "Открыть / скрыть окно", Icon::Fullscreen, Box::new(cx.listener(|t, _, _, cx| t.toggle_pip_lyrics(cx))))),
+            "pip_lyrics" => Some(simp(
+                if self.pip_window.is_some() { "Мини-окно текста сейчас открыто" } else { "Мини-окно скрыто" },
+                "mod_pip_toggle",
+                "Открыть / скрыть окно",
+                Icon::Fullscreen,
+                Box::new(cx.listener(|t, _, _, cx| {
+                    if t.pip_window.is_none() && !t.ui.settings.modules.pip_lyrics {
+                        t.ui.settings.modules.pip_lyrics = true;
+                        t.core.mutate_modules(|c| c.pip_lyrics = true);
+                    }
+                    t.toggle_pip_lyrics(cx);
+                })),
+            )),
             "lyrics_plus" => Some(self.drawer_seg("Язык перевода", &[("mod_lyr_ru", "ru", "RU"), ("mod_lyr_en", "en", "EN"), ("mod_lyr_uk", "uk", "UK"), ("mod_lyr_de", "de", "DE"), ("mod_lyr_es", "es", "ES")], &self.ui.settings.modules.lyrics_translate_lang, |c, v| c.lyrics_translate_lang = v.into(), cx)),
-            "listening_stats" => Some(simp("Топ треков, артистов и активность по часам из локальной истории", "mod_open_stats", "Открыть статистику", Icon::Eq, Box::new(cx.listener(|t, _, _, cx| t.navigate(Page::Stats, cx))))),
+            "listening_stats" => Some(simp("Топ треков, артистов и активность по часам из локальной истории", "mod_open_stats", "Открыть статистику", Icon::ChartBar, Box::new(cx.listener(|t, _, _, cx| t.navigate(Page::Stats, cx))))),
             "playlist_tools" => Some(self.drawer_playlist_tools(wide, cx)),
             "bookmarks" => Some(self.drawer_bookmarks(cx)),
             "trashbin" => Some(self.drawer_trashbin(cx)),
@@ -734,9 +811,9 @@ impl YmApp {
         let dock_on = self.visualizer_dock_open;
         let mut r = row(6.).flex_wrap();
         for &(id, val, l) in &[
-            ("mod_vis_bars", "bars", "Столбцы"),
+            ("mod_vis_bars", "bars", "Спектр"),
             ("mod_vis_wave", "wave", "Волна"),
-            ("mod_vis_radial", "radial", "Радиальный"),
+            ("mod_vis_radial", "radial", "Кольцо"),
         ] {
             let cb = cx.listener(move |t, _, _, cx| {
                 t.ui.settings.modules.visualizer_style = val.into();
@@ -787,8 +864,23 @@ impl YmApp {
         let pt = self.ui.pitch_semitones;
         let modf = (sp - 1.0).abs() > 0.01 || pt.abs() > 0.05;
 
+        let mut presets = row(6.).flex_wrap().child(div().w(self.spx(72.)).flex_shrink_0().child(mut_t("Пресеты")));
+        for (id, l, p_sp, p_pt) in [
+            ("mod_sp_pre_slowed", "Slowed 0.85×", 0.85f32, 0.0f32),
+            ("mod_sp_pre_norm", "Норма 1.0×", 1.0f32, 0.0f32),
+            ("mod_sp_pre_nc", "Nightcore 1.2× +2 пт", 1.2f32, 2.0f32),
+        ] {
+            let active = (sp - p_sp).abs() < 0.015 && (pt - p_pt).abs() < 0.15;
+            presets = presets.child(self.seg(
+                id,
+                l,
+                active,
+                cx.listener(move |t, _, _, cx| t.set_sp(p_sp, p_pt, cx)),
+            ));
+        }
+
         let mut sr = row(6.).flex_wrap().child(div().w(self.spx(72.)).flex_shrink_0().child(mut_t("Скорость")));
-        for (id, l, v) in [("mod_sp_080", "0.8× Slowed", 0.80), ("mod_sp_085", "0.85×", 0.85), ("mod_sp_100", "1.0×", 1.00), ("mod_sp_115", "1.15×", 1.15), ("mod_sp_125", "1.25× Nightcore", 1.25)] {
+        for (id, l, v) in [("mod_sp_080", "0.8×", 0.80), ("mod_sp_085", "0.85×", 0.85), ("mod_sp_100", "1.0×", 1.00), ("mod_sp_115", "1.15×", 1.15), ("mod_sp_120", "1.2×", 1.20)] {
             sr = sr.child(self.seg(id, l, (sp - v).abs() < 0.015, cx.listener(move |t, _, _, cx| t.set_sp(v, t.ui.pitch_semitones, cx))));
         }
         for (id, l, d) in [("mod_sp_dec", "−", -0.05f32), ("mod_sp_inc", "+", 0.05f32)] {
@@ -799,7 +891,7 @@ impl YmApp {
         }
 
         let mut pr = row(6.).flex_wrap().child(div().w(self.spx(72.)).flex_shrink_0().child(mut_t("Тон")));
-        for (id, l, st) in [("mod_pt_m2", "-2 st", -2.0), ("mod_pt_m1", "-1 st", -1.0), ("mod_pt_0", "0", 0.0), ("mod_pt_p1", "+1 st", 1.0), ("mod_pt_p2", "+2 st", 2.0)] {
+        for (id, l, st) in [("mod_pt_m2", "−2 пт", -2.0), ("mod_pt_m1", "−1 пт", -1.0), ("mod_pt_0", "0", 0.0), ("mod_pt_p1", "+1 пт", 1.0), ("mod_pt_p2", "+2 пт", 2.0)] {
             pr = pr.child(self.seg(id, l, (pt - st).abs() < 0.25, cx.listener(move |t, _, _, cx| {
                 t.set_sp(if t.ui.playback_speed > 0.1 { t.ui.playback_speed } else { 1.0 }, st, cx);
             })));
@@ -811,7 +903,7 @@ impl YmApp {
             })));
         }
         if modf { pr = pr.child(self.chip("mod_sp_reset", "Сброс", None, cx.listener(|t, _, _, cx| t.set_sp(1.0, 0.0, cx)))); }
-        drawer().child(sr).child(pr)
+        drawer().child(presets).child(sr).child(pr)
     }
 
     fn drawer_ab_loop(&self, cx: &mut Context<Self>) -> gpui::Div {
@@ -902,7 +994,7 @@ impl YmApp {
             .map(|b| format!(" · Сейчас: {b}"))
             .unwrap_or_default();
         let desc = format!(
-            "Проверяет track.substituted, официальных Explicit-двойников, подключённые листы и локальные FLAC/MP3.{badge_txt}"
+            "Автоматически ищет оригинальные версии без цензуры в каталоге Яндекса, подключённых базах и локальных аудиофайлах.{badge_txt}"
         );
 
         let warn_banner = div()
@@ -917,8 +1009,8 @@ impl YmApp {
             .text_color(rgba(0xfde68aff))
             .child(
                 "Внимание: внешние базы поддерживаются сторонними людьми, а не Noctune. \
-                 Аудиофайлы по этим ссылкам не проверяются — внутри может быть мат/uncensored-версии, \
-                 перезаливы, шум или левое аудио, а зеркала могут отвалиться в любой момент. Подключайте на свой риск.",
+                 Аудиофайлы по этим ссылкам не проверяются — внутри могут быть версии с матом, \
+                 перезаливы, шум или постороннее аудио, а зеркала могут отвалиться в любой момент. Подключай на свой риск.",
             );
 
         let mut presets_row = row(6.).w_full().flex_wrap();
@@ -1113,7 +1205,7 @@ impl YmApp {
                 label: "",
                 field: ActiveField::ModuleUncensorManifest,
                 val: &self.module_uncensor_manifest_input,
-                ph: "Свой URL или путь к list_v2.json / list.json",
+                ph: "Ссылка или путь к своему файлу подмен (.json)",
                 secret: false,
             },
             |t| t.module_uncensor_manifest_input.clear(),
@@ -1210,26 +1302,72 @@ impl YmApp {
                 label: "",
                 field: ActiveField::ModuleCombineTitle,
                 val: &self.combine_title_input,
-                ph: "Название (необязательно — иначе в очередь)",
+                ph: "Название нового плейлиста (иначе «Микс: A + B»)",
                 secret: false,
             },
             |t| t.combine_title_input.clear(),
             cx,
         );
-        let run = cx.listener(|t, _, _, cx| {
+        let play_cb = cx.listener(|t, _, _, cx| {
             let (Some((oa, ka)), Some((ob, kb))) = t.combine_pair() else {
                 t.show_toast("Выбери два плейлиста для комбинатора");
                 return cx.notify();
             };
-            let (mode, title, c) = (t.combine_mode, t.combine_title_input.trim().to_string(), t.core.clone());
-            t.show_toast("Собираю плейлисты…");
-            t.rt.spawn(async move { c.combine_playlists(oa, ka, ob, kb, mode, (!title.is_empty()).then_some(title)).await });
+            let (mode, c) = (t.combine_mode, t.core.clone());
+            t.show_toast("Собираю плейлисты в очередь…");
+            t.rt.spawn(async move { c.combine_playlists(oa, ka, ob, kb, mode, None).await });
+            cx.notify();
+        });
+        let save_cb = cx.listener(|t, _, _, cx| {
+            let (Some((oa, ka)), Some((ob, kb))) = t.combine_pair() else {
+                t.show_toast("Выбери два плейлиста для комбинатора");
+                return cx.notify();
+            };
+            let custom = t.combine_title_input.trim().to_string();
+            let save_title = if !custom.is_empty() {
+                custom
+            } else {
+                let name_a = t
+                    .ui
+                    .playlists
+                    .iter()
+                    .find(|p| p.owner_uid() == oa && p.kind == ka)
+                    .map(|p| truncate(&p.title, 24))
+                    .unwrap_or_else(|| "A".into());
+                let name_b = t
+                    .ui
+                    .playlists
+                    .iter()
+                    .find(|p| p.owner_uid() == ob && p.kind == kb)
+                    .map(|p| truncate(&p.title, 24))
+                    .unwrap_or_else(|| "B".into());
+                format!("Микс: {name_a} + {name_b}")
+            };
+            t.combine_title_input.clear();
+            let (mode, c) = (t.combine_mode, t.core.clone());
+            t.show_toast(format!("Сохраняю плейлист «{save_title}»…"));
+            t.rt.spawn(async move {
+                c.combine_playlists(oa, ka, ob, kb, mode, Some(save_title))
+                    .await
+            });
             cx.notify();
         });
         drawer()
             .child(pick)
             .child(btw().child(mut_t("Операция")).child(ms))
-            .child(row(8.).w_full().flex_wrap().child(tin).child(self.pri("mod_comb_run", "Собрать и включить", Some(Icon::Play), run)))
+            .child(
+                row(8.)
+                    .w_full()
+                    .flex_wrap()
+                    .child(tin)
+                    .child(self.pri("mod_comb_play", "Слушать результат", Some(Icon::Play), play_cb))
+                    .child(self.chip(
+                        "mod_comb_save",
+                        "Сохранить как плейлист",
+                        Some(Icon::Playlist),
+                        save_cb,
+                    )),
+            )
     }
 
     fn drawer_bookmarks(&self, cx: &mut Context<Self>) -> gpui::Div {
@@ -1316,9 +1454,9 @@ impl YmApp {
             JamRole::Guest => format!("Гость · участников: {}", jam.peer_count),
         };
         let badge: Option<(&'static str, Hsla)> = match jam.transport {
-            JamTransport::HybridP2p => Some(("P2P QUIC", theme::badge_green())),
-            JamTransport::HybridNostr => Some(("Nostr E2E", theme::accent_gold())),
-            JamTransport::LanWs => Some(("LAN WebSocket", theme::text_secondary())),
+            JamTransport::HybridP2p => Some(("Прямая связь", theme::badge_green())),
+            JamTransport::HybridNostr => Some(("По коду", theme::accent_gold())),
+            JamTransport::LanWs => Some(("Локальная сеть", theme::text_secondary())),
             JamTransport::Off => None,
         };
 
@@ -1404,20 +1542,28 @@ impl YmApp {
         let ctrl = match jam.role {
             JamRole::Off => {
                 let h_cb = cx.listener(|t, _, _, cx| {
+                    t.ui.settings.modules.jam_enabled = true;
                     if let Some(code) = t.core.start_jam_host() {
                         cx.write_to_clipboard(gpui::ClipboardItem::new_string(code.clone()));
                         t.show_toast(format!(
-                            "Jam-комната {code} создана и скопирована (Nostr E2E + P2P)"
+                            "Комната {code} создана и скопирована — отправь другу"
                         ));
                     }
                     cx.notify();
                 });
                 let lan_cb = cx.listener(|t, _, _, cx| {
+                    t.ui.settings.modules.jam_enabled = true;
                     t.core.start_jam_lan_host();
                     cx.notify();
                 });
                 let j_cb = cx.listener(|t, _, _, cx| {
-                    t.core.join_jam_room(t.module_jam_url_input.trim().to_string());
+                    let raw = t.module_jam_url_input.trim().to_string();
+                    if raw.is_empty() {
+                        t.show_toast("Вставь код комнаты (NOCT-XXXX-XXXX) или адрес локальной сети");
+                        return cx.notify();
+                    }
+                    t.ui.settings.modules.jam_enabled = true;
+                    t.core.join_jam_room(raw);
                     cx.notify();
                 });
                 let u_in = self.inp(
@@ -1426,7 +1572,7 @@ impl YmApp {
                         label: "",
                         field: ActiveField::ModuleJamUrl,
                         val: &self.module_jam_url_input,
-                        ph: "NOCT-7K4M-9P2X — код комнаты или ws://...",
+                        ph: "NOCT-7K4M-9P2X — код комнаты или адрес в сети",
                         secret: false,
                     },
                     |t| t.module_jam_url_input.clear(),
@@ -1445,11 +1591,11 @@ impl YmApp {
                     .child(
                         btw()
                             .child(mut_t(
-                                "Бесплатно без VPN: мгновенный старт через Nostr E2E + авто-апгрейд в прямой P2P QUIC",
+                                "Комната по коду (через интернет) — бесплатно и без VPN",
                             ))
                             .child(self.chip(
                                 "mod_jam_lan_host",
-                                "Локальная сеть (LAN)",
+                                "Локальная сеть",
                                 Some(Icon::Link),
                                 lan_cb,
                             )),
@@ -1512,10 +1658,10 @@ impl YmApp {
     }
 
     fn drawer_dynamic_lights(&self, wide: bool, cx: &mut Context<Self>) -> gpui::Div {
-        let wled = self.inp(ModInputSpec { id: "mod_wled_in", label: "WLED URL", field: ActiveField::ModuleWledUrl, val: &self.module_wled_input, ph: "http://192.168.1.50", secret: false }, |t| t.module_wled_input.clear(), cx);
-        let ha_u = self.inp(ModInputSpec { id: "mod_ha_url_in", label: "Home Assistant URL", field: ActiveField::ModuleHaUrl, val: &self.module_ha_url_input, ph: "http://homeassistant.local:8123", secret: false }, |t| t.module_ha_url_input.clear(), cx);
-        let ha_t = self.inp(ModInputSpec { id: "mod_ha_tok_in", label: "Home Assistant Token", field: ActiveField::ModuleHaToken, val: &self.module_ha_token_input, ph: "Long-Lived Access Token", secret: true }, |t| t.module_ha_token_input.clear(), cx);
-        let ha_e = self.inp(ModInputSpec { id: "mod_ha_ent_in", label: "Home Assistant Entity", field: ActiveField::ModuleHaEntity, val: &self.module_ha_entity_input, ph: "light.desk_strip", secret: false }, |t| t.module_ha_entity_input.clear(), cx);
+        let wled = self.inp(ModInputSpec { id: "mod_wled_in", label: "Адрес WLED", field: ActiveField::ModuleWledUrl, val: &self.module_wled_input, ph: "http://192.168.1.50", secret: false }, |t| t.module_wled_input.clear(), cx);
+        let ha_u = self.inp(ModInputSpec { id: "mod_ha_url_in", label: "Адрес Home Assistant", field: ActiveField::ModuleHaUrl, val: &self.module_ha_url_input, ph: "http://homeassistant.local:8123", secret: false }, |t| t.module_ha_url_input.clear(), cx);
+        let ha_t = self.inp(ModInputSpec { id: "mod_ha_tok_in", label: "Токен доступа HA", field: ActiveField::ModuleHaToken, val: &self.module_ha_token_input, ph: "Долгоживущий токен доступа", secret: true }, |t| t.module_ha_token_input.clear(), cx);
+        let ha_e = self.inp(ModInputSpec { id: "mod_ha_ent_in", label: "Лампа (entity_id)", field: ActiveField::ModuleHaEntity, val: &self.module_ha_entity_input, ph: "light.desk_strip", secret: false }, |t| t.module_ha_entity_input.clear(), cx);
         let s_cb = cx.listener(|t, _, _, cx| { t.save_lights(); t.show_toast("Настройки подсветки сохранены"); cx.notify(); });
         let t_cb = cx.listener(|t, _, _, cx| {
             t.save_lights();
@@ -1536,7 +1682,7 @@ impl YmApp {
                 label: "",
                 field: ActiveField::ModuleBackupPath,
                 val: &self.module_backup_path_input,
-                ph: "Путь к файлу noctune-backup-*.json",
+                ph: "Путь к файлу резервной копии (.json)",
                 secret: false,
             },
             |t| {
@@ -1545,6 +1691,7 @@ impl YmApp {
             },
             cx,
         );
+        let pick_cb = cx.listener(|t, _, _, cx| t.pick_backup_file(cx));
         let imp_cb = cx.listener(|t, _, _, cx| t.import_backup(cx));
         let imp_btn = if self.confirm_import_backup {
             let r = theme::danger_red();
@@ -1556,11 +1703,23 @@ impl YmApp {
                 imp_cb,
             )
         } else {
-            self.chip("mod_bak_import", "Импортировать JSON", Some(Icon::Folder), imp_cb)
+            self.chip("mod_bak_import", "Импортировать", Some(Icon::Folder), imp_cb)
         };
         drawer()
-            .child(row(8.).flex_wrap().child(self.pri("mod_bak_export", "Экспортировать в Загрузки", Some(Icon::Offline), cx.listener(|t, _, _, cx| t.export_backup(cx)))))
-            .child(row(8.).w_full().flex_wrap().child(p_in).child(imp_btn))
+            .child(
+                row(10.)
+                    .flex_wrap()
+                    .child(self.pri("mod_bak_export", "Экспортировать в Загрузки", Some(Icon::Offline), cx.listener(|t, _, _, cx| t.export_backup(cx))))
+                    .child(mut_t("Токены умного дома в бэкап не выгружаются")),
+            )
+            .child(
+                row(8.)
+                    .w_full()
+                    .flex_wrap()
+                    .child(p_in)
+                    .child(self.chip("mod_bak_pick", "Выбрать файл…", Some(Icon::Folder), pick_cb))
+                    .child(imp_btn),
+            )
     }
 
     fn render_group(&self, tab: ModulesTab, title: &'static str, show_title: bool, wide: bool, cx: &mut Context<Self>) -> gpui::Div {

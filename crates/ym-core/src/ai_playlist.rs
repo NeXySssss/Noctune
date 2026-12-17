@@ -622,6 +622,34 @@ impl PlayerCore {
             want_novel + (want_novel / 3).max(12)
         };
 
+        let trashbin_check = {
+            let st = self.state.read();
+            (
+                st.settings.modules.trashbin,
+                st.settings.modules.blocked_tracks.clone(),
+                st.settings
+                    .modules
+                    .blocked_artists
+                    .iter()
+                    .map(|a| a.trim().to_lowercase())
+                    .filter(|a| !a.is_empty())
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let is_trashbin_blocked = |tr: &Track| -> bool {
+            let (enabled, ref btracks, ref bartists) = trashbin_check;
+            if !enabled {
+                return false;
+            }
+            if btracks.iter().any(|id| id == &tr.id) {
+                return true;
+            }
+            tr.artists.iter().any(|a| {
+                let low = a.name.trim().to_lowercase();
+                !low.is_empty() && bartists.iter().any(|b| b == &low)
+            })
+        };
+
         if let Ok(first_resp) = sess_res {
             let sid = first_resp.radio_session_id.clone();
             let mut queue_ids: Vec<String> = Vec::new();
@@ -633,7 +661,7 @@ impl PlayerCore {
                 let mut added = 0usize;
                 for item in seq {
                     let tr = item.track;
-                    if !tr.available || disliked_ids.contains(&tr.id) {
+                    if !tr.available || disliked_ids.contains(&tr.id) || is_trashbin_blocked(&tr) {
                         continue;
                     }
                     qids.push(tr.id.clone());
@@ -707,7 +735,7 @@ impl PlayerCore {
             .find_map(|s| s.strip_prefix("track:"))
             && let Ok(sim) = cli.get_similar_tracks(tid).await {
                 for tr in sim {
-                    if !tr.available || disliked_ids.contains(&tr.id) {
+                    if !tr.available || disliked_ids.contains(&tr.id) || is_trashbin_blocked(&tr) {
                         continue;
                     }
                     let key = track_dedup_key(&tr);
@@ -770,7 +798,11 @@ impl PlayerCore {
             .collect();
 
         for tr in liked_tracks {
-            if !tr.available || disliked_ids.contains(&tr.id) || !lib_seen.insert(tr.id.clone()) {
+            if !tr.available
+                || disliked_ids.contains(&tr.id)
+                || is_trashbin_blocked(&tr)
+                || !lib_seen.insert(tr.id.clone())
+            {
                 continue;
             }
             if !req.allow_explicit && is_explicit_track(&tr) {
@@ -916,6 +948,8 @@ impl PlayerCore {
                 if inserted > 0 {
                     self.sync_library().await;
                     self.emit(CoreNotification::AiPlaylistSaved {
+                        owner_uid: pl.owner_uid(),
+                        kind: pl.kind,
                         title: clean.clone(),
                         track_count: inserted,
                     });

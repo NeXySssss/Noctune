@@ -88,6 +88,7 @@ pub struct PlayerCore {
     uncensor_cache: Arc<RwLock<HashMap<String, Option<Track>>>>,
     uncensor_manifest: Arc<RwLock<Option<uncensor::ReplacementManifest>>>,
     sleep_fade_orig_vol: Arc<RwLock<Option<f32>>>,
+    unshuffled_queue: Arc<RwLock<Option<Vec<Track>>>>,
 }
 
 
@@ -260,6 +261,7 @@ impl PlayerCore {
             uncensor_cache: Arc::new(RwLock::new(HashMap::new())),
             uncensor_manifest: Arc::new(RwLock::new(None)),
             sleep_fade_orig_vol: Arc::new(RwLock::new(None)),
+            unshuffled_queue: Arc::new(RwLock::new(None)),
         });
 
         // Background task 0b: Preload user-configured replacement manifests if enabled

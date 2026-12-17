@@ -276,11 +276,14 @@ impl PlayerCore {
     pub fn logout(&self) {
         // Only revoke on Yandex's server if Noctune itself issued this device-bound token
         // (never revoke tokens auto-imported from the official Yandex Music desktop app).
+        let cache = self.cache.clone();
         self.rt_handle.spawn(async move {
             let revoke_tok = load_saved_auth()
                 .filter(|a| a.device_id.is_some())
                 .map(|a| a.token);
             clear_auth();
+            ym_cache::PlaybackSession::clear();
+            let _ = cache.clear_account_data();
             if let Some(tok) = revoke_tok
                 && let Err(e) = revoke_oauth_token(&tok).await
             {
@@ -288,13 +291,42 @@ impl PlayerCore {
             }
         });
         *self.client.write() = None;
+        *self.rotor.write() = None;
+        *self.liked_revision.write() = 0;
+        *self.unshuffled_queue.write() = None;
         self.clear_preload_sync();
         self.audio.send(AudioCommand::Stop);
-        let mut st = self.state.write();
-        st.account = None;
-        st.current_track = None;
-        st.discord_played_track = None;
-        st.is_playing = false;
+        {
+            let mut st = self.state.write();
+            st.account = None;
+            st.current_track = None;
+            st.discord_played_track = None;
+            st.is_playing = false;
+            st.is_buffering = false;
+            st.position_secs = 0.0;
+            st.duration_secs = 0.0;
+            st.queue.clear();
+            st.queue_index = 0;
+            st.queue_revision = st.queue_revision.wrapping_add(1);
+            st.liked_tracks.clear();
+            st.liked_ids.clear();
+            st.disliked_ids.clear();
+            st.playlists.clear();
+            st.liked_albums.clear();
+            st.liked_artists.clear();
+            st.history_tracks.clear();
+            st.multivibe_rooms.clear();
+            st.ynison = None;
+            st.wave_active = false;
+            st.wave_generative_active = false;
+            st.wave_title.clear();
+            st.wave_seeds.clear();
+            st.wave_session_id = None;
+            st.wave_feedback_count = 0;
+            st.ai_injected_ids.clear();
+            st.unavailable_track_ids.clear();
+            st.last_error = None;
+        }
         self.emit(CoreNotification::AuthRequired(None));
     }
 
@@ -441,6 +473,36 @@ impl PlayerCore {
         }
     }
 
+    pub async fn play_album_by_id(self: &Arc<Self>, album_id: String) {
+        let Some(cli) = self.client() else { return };
+        match cli.get_album_with_tracks(&album_id).await {
+            Ok(alb) => {
+                let tracks = alb.all_tracks();
+                if tracks.is_empty() {
+                    self.emit(CoreNotification::Toast("В альбоме нет доступных треков".into()));
+                } else {
+                    self.play_queue(tracks, 0, false).await;
+                }
+            }
+            Err(e) => self.emit(CoreNotification::Toast(format!("Ошибка альбома: {e}"))),
+        }
+    }
+
+    pub async fn play_playlist_by_id(self: &Arc<Self>, owner_uid: u64, kind: u64) {
+        let Some(cli) = self.client() else { return };
+        match cli.get_playlist(owner_uid, kind).await {
+            Ok(pl) => {
+                let tracks: Vec<Track> = pl.tracks.into_iter().filter_map(|e| e.track).collect();
+                if tracks.is_empty() {
+                    self.emit(CoreNotification::Toast("В плейлисте нет треков".into()));
+                } else {
+                    self.play_queue(tracks, 0, false).await;
+                }
+            }
+            Err(e) => self.emit(CoreNotification::Toast(format!("Ошибка плейлиста: {e}"))),
+        }
+    }
+
     pub async fn load_playlist(self: &Arc<Self>, owner_uid: u64, kind: u64) {
         let Some(cli) = self.client() else {
             self.emit(CoreNotification::PlaylistLoadFailed {
@@ -494,10 +556,51 @@ impl PlayerCore {
         }
     }
 
+    pub async fn create_playlist_with_track(self: &Arc<Self>, title: String, track: Track) {
+        let Some(cli) = self.client() else { return };
+        let clean = title.trim();
+        if clean.is_empty() {
+            return;
+        }
+        match cli.create_playlist(clean, "private").await {
+            Ok(pl) => match cli
+                .playlist_add_track(pl.kind, pl.revision, &track.id, track.album_id())
+                .await
+            {
+                Ok(updated) => {
+                    self.emit(CoreNotification::Toast(format!(
+                        "Создан «{}» и добавлен трек",
+                        updated.title
+                    )));
+                    self.emit(CoreNotification::PlaylistLoaded(updated));
+                    self.sync_library().await;
+                }
+                Err(e) => {
+                    self.emit(CoreNotification::Toast(format!(
+                        "Плейлист создан, но трек не добавился: {e}"
+                    )));
+                    self.sync_library().await;
+                }
+            },
+            Err(e) => self.emit(CoreNotification::Toast(format!(
+                "Не удалось создать плейлист: {e}"
+            ))),
+        }
+    }
+
     pub async fn rename_playlist(self: &Arc<Self>, kind: u64, new_title: String) {
         let Some(cli) = self.client() else { return };
+        let uid = cli.uid();
         match cli.rename_playlist(kind, new_title.trim()).await {
             Ok(pl) => {
+                // Remove any stale local alias so the new Yandex Music title is reflected everywhere.
+                {
+                    let mut st = self.state.write();
+                    let pl_key = format!("pl:{uid}:{kind}");
+                    if st.settings.custom_names.remove(&pl_key).is_some() {
+                        let _ = st.settings.save();
+                    }
+                }
                 self.emit(CoreNotification::Toast(format!("Переименовано в «{}»", pl.title)));
                 self.sync_library().await;
                 self.emit(CoreNotification::PlaylistLoaded(pl));
@@ -508,8 +611,21 @@ impl PlayerCore {
 
     pub async fn delete_playlist(self: &Arc<Self>, kind: u64) {
         let Some(cli) = self.client() else { return };
+        let uid = cli.uid();
         match cli.delete_playlist(kind).await {
             Ok(()) => {
+                {
+                    let mut st = self.state.write();
+                    let pl_key = format!("pl:{uid}:{kind}");
+                    st.settings.custom_names.remove(&pl_key);
+                    st.settings.pinned_items.retain(|k| k != &pl_key);
+                    st.settings.remove_item_from_folders(&pl_key);
+                    let _ = st.settings.save();
+                }
+                self.emit(CoreNotification::PlaylistDeleted {
+                    owner_uid: uid,
+                    kind,
+                });
                 self.emit(CoreNotification::Toast("Плейлист удалён".into()));
                 self.sync_library().await;
             }
@@ -522,6 +638,16 @@ impl PlayerCore {
         let owner_uid = cli.uid();
         match cli.get_playlist(owner_uid, kind).await {
             Ok(pl) => {
+                let already_present = pl.tracks.iter().any(|e| {
+                    e.id == track.id || e.track.as_ref().is_some_and(|t| t.id == track.id)
+                });
+                if already_present {
+                    self.emit(CoreNotification::Toast(format!(
+                        "Трек уже есть в «{}»",
+                        pl.title
+                    )));
+                    return;
+                }
                 match cli
                     .playlist_add_track(kind, pl.revision, &track.id, track.album_id())
                     .await
@@ -538,6 +664,53 @@ impl PlayerCore {
                 }
             }
             Err(e) => self.emit(CoreNotification::Toast(format!("Ошибка плейлиста: {e}"))),
+        }
+    }
+
+    pub async fn deduplicate_playlist(self: &Arc<Self>, kind: u64) {
+        let Some(cli) = self.client() else { return };
+        let owner_uid = cli.uid();
+        let Ok(mut pl) = cli.get_playlist(owner_uid, kind).await else {
+            self.emit(CoreNotification::Toast("Не удалось загрузить плейлист".into()));
+            return;
+        };
+        let mut seen = HashSet::new();
+        let mut dup_indices = Vec::new();
+        for (i, item) in pl.tracks.iter().enumerate() {
+            let tid = item
+                .track
+                .as_ref()
+                .map(|t| t.id.as_str())
+                .unwrap_or(item.id.as_str());
+            if !seen.insert(tid.to_string()) {
+                dup_indices.push(i);
+            }
+        }
+        if dup_indices.is_empty() {
+            self.emit(CoreNotification::Toast("Дубликатов не найдено".into()));
+            return;
+        }
+        let mut removed = 0usize;
+        for idx in dup_indices.into_iter().rev() {
+            match cli.playlist_remove_track(kind, pl.revision, idx).await {
+                Ok(updated) => {
+                    pl = updated;
+                    removed += 1;
+                }
+                Err(e) => {
+                    self.emit(CoreNotification::Toast(format!(
+                        "Удалено {removed} дубл., затем ошибка: {e}"
+                    )));
+                    break;
+                }
+            }
+        }
+        if removed > 0 {
+            self.emit(CoreNotification::Toast(format!(
+                "Удалено дубликатов: {removed}"
+            )));
+            self.emit(CoreNotification::PlaylistLoaded(pl));
+            self.sync_library().await;
         }
     }
 
@@ -611,54 +784,312 @@ impl PlayerCore {
                 self.send_rotor_feedback(if already { "unlike" } else { "like" }, &track.id, None);
                 self.sync_mobile_browse_tree();
                 self.emit(CoreNotification::LibraryUpdated);
+                if already {
+                    self.emit(CoreNotification::UnlikedTrack { track });
+                }
             }
             Err(e) => self.emit(CoreNotification::Toast(format!("Ошибка лайка: {e}"))),
         }
     }
 
+    pub async fn toggle_like_artist(self: &Arc<Self>, artist: ym_api::Artist) {
+        let Some(cli) = self.client() else { return };
+        let already = self
+            .state
+            .read()
+            .liked_artists
+            .iter()
+            .any(|a| a.id == artist.id);
+        let res = if already {
+            cli.unlike_artist(&artist.id).await
+        } else {
+            cli.like_artist(&artist.id).await
+        };
+        match res {
+            Ok(()) => {
+                {
+                    let mut st = self.state.write();
+                    if already {
+                        st.liked_artists.retain(|a| a.id != artist.id);
+                    } else if !st.liked_artists.iter().any(|a| a.id == artist.id) {
+                        st.liked_artists.insert(0, artist.clone());
+                    }
+                }
+                self.emit(CoreNotification::LibraryUpdated);
+                self.emit(CoreNotification::Toast(if already {
+                    format!("«{}» убран из любимых артистов", artist.name)
+                } else {
+                    format!("«{}» добавлен в любимые артисты", artist.name)
+                }));
+            }
+            Err(e) => self.emit(CoreNotification::Toast(format!("Ошибка артиста: {e}"))),
+        }
+    }
+
+    pub async fn toggle_like_album(self: &Arc<Self>, album: ym_api::Album) {
+        let Some(cli) = self.client() else { return };
+        let already = self
+            .state
+            .read()
+            .liked_albums
+            .iter()
+            .any(|a| a.id == album.id);
+        let res = if already {
+            cli.unlike_album(&album.id).await
+        } else {
+            cli.like_album(&album.id).await
+        };
+        match res {
+            Ok(()) => {
+                {
+                    let mut st = self.state.write();
+                    if already {
+                        st.liked_albums.retain(|a| a.id != album.id);
+                        let key = format!("alb:{}", album.id);
+                        st.settings.pinned_items.retain(|k| k != &key);
+                        st.settings.remove_item_from_folders(&key);
+                        let _ = st.settings.save();
+                    } else if !st.liked_albums.iter().any(|a| a.id == album.id) {
+                        st.liked_albums.insert(0, album.clone());
+                    }
+                }
+                self.emit(CoreNotification::LibraryUpdated);
+                self.emit(CoreNotification::Toast(if already {
+                    format!("Альбом «{}» убран из медиатеки", album.title)
+                } else {
+                    format!("Альбом «{}» сохранён в медиатеку", album.title)
+                }));
+            }
+            Err(e) => self.emit(CoreNotification::Toast(format!("Ошибка альбома: {e}"))),
+        }
+    }
+
+    pub async fn ensure_album_liked(self: &Arc<Self>, album: ym_api::Album) {
+        let already = self
+            .state
+            .read()
+            .liked_albums
+            .iter()
+            .any(|a| a.id == album.id);
+        if !already {
+            self.toggle_like_album(album).await;
+        }
+    }
+
+    pub async fn toggle_like_playlist(self: &Arc<Self>, playlist: ym_api::Playlist) {
+        let Some(cli) = self.client() else { return };
+        let owner_uid = playlist.owner_uid();
+        let kind = playlist.kind;
+        if owner_uid == cli.uid() {
+            return;
+        }
+        let already = self
+            .state
+            .read()
+            .playlists
+            .iter()
+            .any(|p| p.owner_uid() == owner_uid && p.kind == kind);
+        let res = if already {
+            cli.unlike_playlist(owner_uid, kind).await
+        } else {
+            cli.like_playlist(owner_uid, kind).await
+        };
+        match res {
+            Ok(()) => {
+                {
+                    let mut st = self.state.write();
+                    if already {
+                        st.playlists
+                            .retain(|p| !(p.owner_uid() == owner_uid && p.kind == kind));
+                        let key = format!("pl:{owner_uid}:{kind}");
+                        st.settings.pinned_items.retain(|k| k != &key);
+                        st.settings.remove_item_from_folders(&key);
+                        let _ = st.settings.save();
+                    } else if !st
+                        .playlists
+                        .iter()
+                        .any(|p| p.owner_uid() == owner_uid && p.kind == kind)
+                    {
+                        st.playlists.push(playlist.clone());
+                    }
+                }
+                self.emit(CoreNotification::LibraryUpdated);
+                self.emit(CoreNotification::Toast(if already {
+                    format!("Плейлист «{}» убран из медиатеки", playlist.title)
+                } else {
+                    format!("Плейлист «{}» сохранён в медиатеку", playlist.title)
+                }));
+            }
+            Err(e) => self.emit(CoreNotification::Toast(format!("Ошибка плейлиста: {e}"))),
+        }
+    }
+
+    pub async fn ensure_playlist_liked(self: &Arc<Self>, playlist: ym_api::Playlist) {
+        let already = self
+            .state
+            .read()
+            .playlists
+            .iter()
+            .any(|p| p.owner_uid() == playlist.owner_uid() && p.kind == playlist.kind);
+        if !already {
+            self.toggle_like_playlist(playlist).await;
+        }
+    }
+
+    pub async fn fetch_tracks_by_ids(self: &Arc<Self>, ids: Vec<String>) {
+        let Some(cli) = self.client() else { return };
+        if ids.is_empty() {
+            return;
+        }
+        if let Ok(tracks) = cli.get_tracks(&ids).await
+            && !tracks.is_empty()
+        {
+            self.emit(CoreNotification::StatsTracksResolved(tracks));
+        }
+    }
+
+    pub async fn clear_all_offline_tracks(self: &Arc<Self>) {
+        let cache = self.cache.clone();
+        match tokio::task::spawn_blocking(move || cache.clear_all_offline_tracks()).await {
+            Ok(Ok(count)) => {
+                {
+                    let mut st = self.state.write();
+                    st.offline_ids.clear();
+                    st.offline_tracks.clear();
+                }
+                self.emit(CoreNotification::LibraryUpdated);
+                self.emit(CoreNotification::Toast(if count == 0 {
+                    "Офлайн-кеш уже пуст".into()
+                } else {
+                    format!("Удалено офлайн-треков: {count}")
+                }));
+            }
+            Ok(Err(e)) => {
+                self.emit(CoreNotification::Toast(format!(
+                    "Ошибка очистки офлайн-кеша: {e}"
+                )));
+            }
+            Err(e) => {
+                self.emit(CoreNotification::Toast(format!(
+                    "Ошибка очистки офлайн-кеша: {e}"
+                )));
+            }
+        }
+    }
+
     pub async fn dislike_track(self: &Arc<Self>, track: Track) {
         let Some(cli) = self.client() else { return };
-        let already = self.state.read().disliked_ids.contains(&track.id);
+        let (already, was_liked) = {
+            let st = self.state.read();
+            (
+                st.disliked_ids.contains(&track.id),
+                st.liked_ids.contains(&track.id),
+            )
+        };
         let res = if already {
             cli.undislike_track(&track.id).await
         } else {
             cli.dislike_track(&track.id).await
         };
-        if res.is_ok() {
-            {
-                let mut st = self.state.write();
+        match res {
+            Ok(()) => {
+                let mut next_changed = false;
+                {
+                    let mut st = self.state.write();
+                    if already {
+                        st.disliked_ids.remove(&track.id);
+                    } else {
+                        st.disliked_ids.insert(track.id.clone());
+                        st.liked_ids.remove(&track.id);
+                        st.liked_tracks.retain(|t| t.id != track.id);
+                        // Drop upcoming copies of this disliked track from the queue so it won't play.
+                        let start = (st.queue_index + 1).min(st.queue.len());
+                        if start < st.queue.len() {
+                            let old_next = st.queue.get(start).map(|t| t.id.clone());
+                            let tail: Vec<Track> = st
+                                .queue
+                                .drain(start..)
+                                .filter(|t| t.id != track.id)
+                                .collect();
+                            st.queue.extend(tail);
+                            let new_next = st.queue.get(start).map(|t| t.id.clone());
+                            next_changed = old_next != new_next;
+                            st.queue_revision = st.queue_revision.wrapping_add(1);
+                        }
+                    }
+                }
+                if !already {
+                    let rev = *self.liked_revision.read();
+                    let likes_copy = self.state.read().liked_tracks.clone();
+                    let _ = self.cache.save_liked_tracks(rev, &likes_copy);
+                }
+                self.emit(CoreNotification::LibraryUpdated);
+                self.send_rotor_feedback(
+                    if already { "undislike" } else { "dislike" },
+                    &track.id,
+                    None,
+                );
                 if already {
-                    st.disliked_ids.remove(&track.id);
+                    self.emit(CoreNotification::Toast("Дизлайк снят".into()));
                 } else {
-                    st.disliked_ids.insert(track.id.clone());
-                    st.liked_ids.remove(&track.id);
-                    st.liked_tracks.retain(|t| t.id != track.id);
+                    self.emit(CoreNotification::DislikedTrack {
+                        track: track.clone(),
+                        was_liked,
+                    });
+                    let is_cur = self
+                        .state
+                        .read()
+                        .current_track
+                        .as_ref()
+                        .map(|t| t.id == track.id)
+                        .unwrap_or(false);
+                    if is_cur {
+                        self.next_track().await;
+                    } else if next_changed {
+                        self.clear_preload_sync();
+                        self.maybe_preload_next().await;
+                    }
                 }
             }
-            if !already {
-                let rev = *self.liked_revision.read();
-                let likes_copy = self.state.read().liked_tracks.clone();
-                let _ = self.cache.save_liked_tracks(rev, &likes_copy);
-                self.emit(CoreNotification::LibraryUpdated);
+            Err(e) => {
+                self.emit(CoreNotification::Toast(format!("Ошибка дизлайка: {e}")));
             }
-            self.send_rotor_feedback(
-                if already { "undislike" } else { "dislike" },
-                &track.id,
-                None,
-            );
-            if !already {
-                let is_cur = self
-                    .state
-                    .read()
-                    .current_track
-                    .as_ref()
-                    .map(|t| t.id == track.id)
-                    .unwrap_or(false);
-                if is_cur {
-                    self.next_track().await;
+        }
+    }
+
+    pub async fn undo_dislike_track(self: &Arc<Self>, track: Track, restore_like: bool) {
+        let Some(cli) = self.client() else { return };
+        if let Err(e) = cli.undislike_track(&track.id).await {
+            self.emit(CoreNotification::Toast(format!(
+                "Не удалось отменить дизлайк: {e}"
+            )));
+            return;
+        }
+        if restore_like {
+            let _ = cli.like_track(&track.id).await;
+        }
+        {
+            let mut st = self.state.write();
+            st.disliked_ids.remove(&track.id);
+            if restore_like {
+                st.liked_ids.insert(track.id.clone());
+                if !st.liked_tracks.iter().any(|t| t.id == track.id) {
+                    st.liked_tracks.insert(0, track.clone());
                 }
             }
         }
+        if restore_like {
+            let rev = *self.liked_revision.read();
+            let likes_copy = self.state.read().liked_tracks.clone();
+            let _ = self.cache.save_liked_tracks(rev, &likes_copy);
+        }
+        self.send_rotor_feedback("undislike", &track.id, None);
+        self.emit(CoreNotification::LibraryUpdated);
+        self.emit(CoreNotification::Toast(if restore_like {
+            format!("«{}» возвращён в любимые", track.title)
+        } else {
+            "Дизлайк отменён".into()
+        }));
     }
 
     /// Download & decrypt a track for offline playback.

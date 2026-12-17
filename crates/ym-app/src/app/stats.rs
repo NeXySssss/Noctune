@@ -149,9 +149,9 @@ impl YmApp {
 
     fn render_stats_loading(&self) -> gpui::Div {
         card_shell().p_8().flex().flex_col().items_center().justify_center().gap_2p5()
-            .child(icon(Icon::History, 22.0, theme::accent_gold()))
-            .child(div().text_base().font_weight(FontWeight::BOLD).text_color(theme::white()).child("Загружаем статистику…"))
-            .child(div().text_xs().text_color(theme::text_secondary()).child("Читаем локальную историю прослушиваний из SQLite"))
+            .child(icon(Icon::ChartBar, 22.0, theme::accent_gold()))
+            .child(div().text_base().font_weight(FontWeight::BOLD).text_color(theme::white()).child("Загрузка статистики…"))
+            .child(div().text_xs().text_color(theme::text_secondary()).child("Чтение локальной истории прослушиваний"))
     }
 
     fn render_stats_empty(&self, has_report: bool, cx: &mut Context<Self>) -> gpui::Div {
@@ -255,11 +255,69 @@ impl YmApp {
     }
 
     fn render_stats_body(&self, rep: &ListeningStatsReport, cx: &mut Context<Self>) -> gpui::Div {
+        let stats_enabled = self.ui.settings.modules.listening_stats;
         let rankings = div().w_full().min_w_0().flex().flex_wrap().gap_4()
             .child(self.render_stats_top_tracks(&rep.top_tracks, cx))
             .child(self.render_stats_top_artists(&rep.top_artists, cx));
 
         div().w_full().min_w_0().flex().flex_col().gap_4()
+            .when(!stats_enabled, |d| {
+                d.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .px_4()
+                        .py_3()
+                        .rounded(px(10.))
+                        .bg(theme::with_alpha(theme::accent_gold(), 0.12))
+                        .border_1()
+                        .border_color(theme::with_alpha(theme::accent_gold(), 0.35))
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(icon(Icon::ChartBar, 15.0, theme::accent_gold()).flex_shrink_0())
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme::white())
+                                        .child("Запись статистики сейчас выключена — показана старая история"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("stats_body_enable_btn")
+                                .flex_shrink_0()
+                                .px_3p5()
+                                .py_1p5()
+                                .rounded_full()
+                                .bg(theme::accent_gold())
+                                .hover(|s| s.bg(theme::accent_gold_hover()))
+                                .active(|s| s.opacity(0.75))
+                                .cursor_pointer()
+                                .text_xs()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(theme::text_on_accent())
+                                .whitespace_nowrap()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.ui.settings.modules.listening_stats = true;
+                                    this.core.mutate_modules(|m| m.listening_stats = true);
+                                    this.show_toast("Запись статистики включена");
+                                    this.reload_stats(this.stats_days, cx);
+                                }))
+                                .child("Включить запись"),
+                        ),
+                )
+            })
             .child(self.render_stats_kpi_strip(rep))
             .child(self.render_stats_hourly_chart(rep))
             .child(rankings)
@@ -443,7 +501,9 @@ impl YmApp {
                             }
                         }),
                     )
-                    .on_click(cx.listener(move |this, _, _, cx| this.play_or_search_stat_track(&tid, &title_q, &artist_q, cx))),
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.play_or_search_stat_track(&tid, &title_q, &artist_q, false, cx)
+                    })),
                 );
             }
         }
@@ -476,10 +536,14 @@ impl YmApp {
                         .on_click(cx.listener(move |this, _, _, cx| {
                             let q = artist_click.trim().to_string();
                             if !q.is_empty() {
-                                this.search_query = q;
-                                this.search_tab = SearchTab::Artists;
-                                this.navigate(Page::Search, cx);
-                                this.submit_search(cx);
+                                if let Some(artist_id) = this.find_local_artist_id(&q) {
+                                    this.navigate(Page::Artist(artist_id), cx);
+                                } else {
+                                    this.search_query = q;
+                                    this.search_tab = SearchTab::Artists;
+                                    this.navigate(Page::Search, cx);
+                                    this.submit_search(cx);
+                                }
                             }
                         })),
                 );
@@ -504,6 +568,7 @@ impl YmApp {
                 t.artist.clone(),
                 t.track_id.clone(),
             );
+            let block_label = format!("{} — {}", t.artist, t.title);
             let can_block = trashbin_enabled && !t.track_id.is_empty();
             let already_blocked = blocked.iter().any(|id| id == &t.track_id);
 
@@ -520,7 +585,9 @@ impl YmApp {
                             }
                         }),
                     )
-                    .on_click(cx.listener(move |this, _, _, cx| this.play_or_search_stat_track(&tid_row, &title_q, &artist_q, cx)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.play_or_search_stat_track(&tid_row, &title_q, &artist_q, true, cx)
+                    }))
                     .child(div().w(self.spx(24.)).flex_shrink_0().text_xs().font_weight(FontWeight::BOLD).text_color(theme::text_muted()).whitespace_nowrap().child(format!("#{}", i + 1)))
                     .child(
                         div().flex_1().min_w_0().flex().flex_col()
@@ -545,7 +612,10 @@ impl YmApp {
                                             .text_xs().font_weight(FontWeight::MEDIUM).text_color(theme::text_secondary()).whitespace_nowrap()
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 cx.stop_propagation();
-                                                this.core.block_track(tid_block.clone());
+                                                this.core.block_track(
+                                                    tid_block.clone(),
+                                                    Some(block_label.clone()),
+                                                );
                                                 if !this.ui.settings.modules.blocked_tracks.iter().any(|id| id == &tid_block) {
                                                     this.ui.settings.modules.blocked_tracks.push(tid_block.clone());
                                                 }
@@ -566,6 +636,9 @@ impl YmApp {
         if track_id.is_empty() {
             return None;
         }
+        if let Some(tr) = self.stats_resolved_tracks.get(track_id) {
+            return Some(tr.clone());
+        }
         self.ui
             .liked_tracks
             .iter()
@@ -576,9 +649,61 @@ impl YmApp {
             .cloned()
     }
 
-    fn play_or_search_stat_track(&mut self, track_id: &str, title: &str, artist: &str, cx: &mut Context<Self>) {
-        if let Some(track) = self.find_local_track(track_id) {
-            self.play_list(vec![track], 0, cx);
+    fn find_local_artist_id(&self, artist_name: &str) -> Option<String> {
+        let target = artist_name.trim().to_lowercase();
+        if target.is_empty() {
+            return None;
+        }
+        if let Some(artist) = self
+            .ui
+            .liked_artists
+            .iter()
+            .find(|a| !a.id.is_empty() && a.name.trim().to_lowercase() == target)
+        {
+            return Some(artist.id.clone());
+        }
+        self.stats_resolved_tracks
+            .values()
+            .chain(self.ui.liked_tracks.iter())
+            .chain(self.ui.history_tracks.iter())
+            .flat_map(|t| t.artists.iter())
+            .find(|a| !a.id.is_empty() && a.name.trim().to_lowercase() == target)
+            .map(|a| a.id.clone())
+    }
+
+    fn play_or_search_stat_track(
+        &mut self,
+        track_id: &str,
+        title: &str,
+        artist: &str,
+        from_skipped: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(clicked_track) = self.find_local_track(track_id) {
+            let mut resolved_list: Vec<ym_api::Track> = Vec::new();
+            let mut clicked_pos: Option<usize> = None;
+            if let Some(ref rep) = self.stats_report {
+                let source = if from_skipped {
+                    &rep.most_skipped[..]
+                } else {
+                    &rep.top_tracks[..]
+                };
+                for stat in source {
+                    if let Some(tr) = self.find_local_track(&stat.track_id) {
+                        if tr.id == clicked_track.id && clicked_pos.is_none() {
+                            clicked_pos = Some(resolved_list.len());
+                        }
+                        if !resolved_list.iter().any(|existing| existing.id == tr.id) {
+                            resolved_list.push(tr);
+                        }
+                    }
+                }
+            }
+            if let Some(pos) = clicked_pos {
+                self.play_list(resolved_list, pos, cx);
+            } else {
+                self.play_list(vec![clicked_track], 0, cx);
+            }
         } else {
             let query = format!("{} {}", title.trim(), artist.trim()).trim().to_string();
             if !query.is_empty() {

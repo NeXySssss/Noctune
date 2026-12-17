@@ -209,6 +209,74 @@ impl YmClient {
         Ok(())
     }
 
+    pub async fn like_artist(&self, artist_id: &str) -> Result<()> {
+        let path = format!("users/{}/likes/artists/add-multiple", self.uid);
+        let _: serde_json::Value = self
+            .send_json(
+                self.request(Method::POST, &path)
+                    .form(&[("artist-ids", artist_id)]),
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn unlike_artist(&self, artist_id: &str) -> Result<()> {
+        let path = format!("users/{}/likes/artists/remove", self.uid);
+        let _: serde_json::Value = self
+            .send_json(
+                self.request(Method::POST, &path)
+                    .form(&[("artist-ids", artist_id)]),
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn like_album(&self, album_id: &str) -> Result<()> {
+        let path = format!("users/{}/likes/albums/add-multiple", self.uid);
+        let _: serde_json::Value = self
+            .send_json(
+                self.request(Method::POST, &path)
+                    .form(&[("album-ids", album_id)]),
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn unlike_album(&self, album_id: &str) -> Result<()> {
+        let path = format!("users/{}/likes/albums/remove", self.uid);
+        let _: serde_json::Value = self
+            .send_json(
+                self.request(Method::POST, &path)
+                    .form(&[("album-ids", album_id)]),
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn like_playlist(&self, owner_uid: u64, kind: u64) -> Result<()> {
+        let path = format!("users/{}/likes/playlists/add-multiple", self.uid);
+        let pid = format!("{owner_uid}:{kind}");
+        let _: serde_json::Value = self
+            .send_json(
+                self.request(Method::POST, &path)
+                    .form(&[("playlist-ids", pid.as_str())]),
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn unlike_playlist(&self, owner_uid: u64, kind: u64) -> Result<()> {
+        let path = format!("users/{}/likes/playlists/remove", self.uid);
+        let pid = format!("{owner_uid}:{kind}");
+        let _: serde_json::Value = self
+            .send_json(
+                self.request(Method::POST, &path)
+                    .form(&[("playlist-ids", pid.as_str())]),
+            )
+            .await?;
+        Ok(())
+    }
+
     pub async fn get_liked_albums(&self) -> Result<Vec<Album>> {
         let path = format!("users/{}/likes/albums", self.uid);
         let entries: Vec<LikedAlbumEntry> = self

@@ -138,6 +138,15 @@ fn vendor_label(vendor: &str) -> String {
     }
 }
 
+fn humanize_auth_method(raw: &str) -> &str {
+    match raw.trim() {
+        "" | "OAuth-токен" => "Вход по токену",
+        "Magic QR (Passport)" => "QR-код (Яндекс ID)",
+        "OAuth (автообновление)" => "Яндекс ID (автообновление)",
+        other => other,
+    }
+}
+
 struct SubscriptionCardData {
     headline: String,
     subtext: Option<String>,
@@ -219,7 +228,7 @@ impl YmApp {
             .as_deref()
             .filter(|s| !s.trim().is_empty())
             .map(|s| s.to_uppercase());
-        let has_plus = acc.plus.has_plus || acc.has_music_subscription == Some(true);
+        let has_plus = acc.has_active_plus();
         let is_family_member = acc.account.non_owner_family_member;
         let summary = acc.subscription_summary();
         let now = Utc::now();
@@ -240,11 +249,7 @@ impl YmApp {
             None
         };
 
-        let auth_method = if self.ui.auth_method.is_empty() {
-            "OAuth-токен"
-        } else {
-            self.ui.auth_method.as_str()
-        };
+        let auth_method = humanize_auth_method(&self.ui.auth_method);
         let token_expires = self
             .ui
             .token_expires_at
@@ -540,7 +545,7 @@ impl YmApp {
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.navigate(Page::Stats, cx);
                                 }))
-                                .child(icon(Icon::Eq, self.s(13.0), theme::text_secondary()))
+                                .child(icon(Icon::ChartBar, self.s(13.0), theme::text_secondary()))
                                 .child("Статистика"),
                         )
                     })
@@ -1057,7 +1062,7 @@ impl YmApp {
             ))
             .child(stat_card(
                 "prof_stat_alb",
-                Icon::Library,
+                Icon::Disc,
                 "Альбомы",
                 self.ui.liked_albums.len(),
                 CollectionTab::Albums,

@@ -50,8 +50,25 @@ pub enum CoreNotification {
     MultivibeRoomCreated(MultivibeRoom),
     AiPlaylistGenerated(GeneratedAiPlaylist),
     AiPlaylistFailed(String),
-    AiPlaylistSaved { title: String, track_count: usize },
+    AiPlaylistSaved {
+        owner_uid: u64,
+        kind: u64,
+        title: String,
+        track_count: usize,
+    },
     AiPlaylistSaveFailed(String),
+    PlaylistDeleted {
+        owner_uid: u64,
+        kind: u64,
+    },
+    DislikedTrack {
+        track: Track,
+        was_liked: bool,
+    },
+    UnlikedTrack {
+        track: Track,
+    },
+    StatsTracksResolved(Vec<Track>),
     SearchLoaded(SearchResponse),
     SearchFailed(String),
     ArtistLoaded(ArtistBriefInfo),

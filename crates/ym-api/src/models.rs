@@ -307,6 +307,10 @@ pub fn normalize_avatar_id(raw: Option<&str>) -> Option<String> {
 }
 
 impl AccountStatus {
+    pub fn has_active_plus(&self) -> bool {
+        self.plus.has_plus || self.has_music_subscription == Some(true)
+    }
+
     pub fn merge_about(&mut self, about: AccountAbout) {
         if let Some(id) = normalize_avatar_id(about.avatar_id.as_deref()) {
             self.avatar_id = Some(id);

@@ -70,6 +70,29 @@ impl YmApp {
             track,
             index,
             removable_playlist_kind,
+            queue_index: None,
+            queue_revision: None,
+            x: f32::from(pos.x),
+            y: f32::from(pos.y),
+        });
+        cx.notify();
+    }
+
+    pub(super) fn open_queue_track_context_menu(
+        &mut self,
+        track: Track,
+        queue_index: usize,
+        queue_revision: u64,
+        pos: gpui::Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_all_popovers();
+        self.context_menu = Some(TrackContextMenu {
+            track,
+            index: queue_index,
+            removable_playlist_kind: None,
+            queue_index: Some(queue_index),
+            queue_revision: Some(queue_revision),
             x: f32::from(pos.x),
             y: f32::from(pos.y),
         });
@@ -147,6 +170,7 @@ impl YmApp {
                 self.auth_required = false;
                 self.auth_busy = false;
                 self.auth_error = None;
+                self.token_input.clear();
                 self.profile_refreshing = false;
                 self.active_field = ActiveField::None;
                 self.holiday_tree_synced_after_auth = false;
@@ -162,9 +186,35 @@ impl YmApp {
                 self.show_toast(format!("Не удалось обновить профиль: {err}"));
             }
             CoreNotification::AuthRequired(err) => {
+                // Wipe previous account's UI state so switching accounts never leaks old pages/data.
                 self.auth_required = true;
                 self.auth_busy = false;
                 self.auth_error = err;
+                self.token_input.clear();
+                self.page = Page::Home;
+                self.back_stack.clear();
+                self.forward_stack.clear();
+                self.landing_blocks.clear();
+                self.landing_loaded = false;
+                self.landing_error = None;
+                self.artist_detail = None;
+                self.album_detail = None;
+                self.playlist_detail = None;
+                self.detail_loading = false;
+                self.detail_error = None;
+                self.search_result = None;
+                self.search_error = None;
+                self.search_query.clear();
+                self.stats_report = None;
+                self.stats_resolved_tracks.clear();
+                self.ai_pl_result = None;
+                self.ai_pl_saved_playlist = None;
+                self.lyrics = None;
+                self.lyrics_track_id = None;
+                self.lyrics_error = None;
+                self.fullscreen = false;
+                self.power_bar_open = false;
+                self.close_all_popovers();
                 if self.auth_qr.is_none() && self.auth_device.is_none() && !self.auth_flow_loading
                 {
                     self.start_active_auth_flow(false, cx);
@@ -279,11 +329,41 @@ impl YmApp {
                 cx.write_to_clipboard(gpui::ClipboardItem::new_string(url));
                 self.show_toast("Ссылка «Моя волна на двоих» скопирована — отправь другу!");
             }
-            CoreNotification::AiPlaylistGenerated(gen_pl) => {
+            CoreNotification::AiPlaylistGenerated(mut gen_pl) => {
                 self.ai_pl_generating = false;
                 self.ai_pl_saving = false;
+                self.ai_pl_params_dirty = false;
+                self.ai_pl_saved_playlist = None;
                 self.ai_pl_error = None;
-                self.ai_pl_title_input = gen_pl.title.clone();
+                if !self.ai_pl_title_dirty || self.ai_pl_title_input.trim().is_empty() {
+                    self.ai_pl_title_input = gen_pl.title.clone();
+                    self.ai_pl_title_dirty = false;
+                }
+                // Preserve any user-pinned tracks from the previous result at the top without duplicates.
+                if !self.ai_pl_pinned_track_ids.is_empty()
+                    && let Some(ref prev) = self.ai_pl_result
+                {
+                    let mut kept: Vec<_> = prev
+                        .tracks
+                        .iter()
+                        .filter(|t| self.ai_pl_pinned_track_ids.contains(&t.track.id))
+                        .cloned()
+                        .collect();
+                    if !kept.is_empty() {
+                        let kept_ids: std::collections::HashSet<String> =
+                            kept.iter().map(|t| t.track.id.clone()).collect();
+                        let limit = gen_pl.tracks.len().max(kept.len());
+                        for t in gen_pl.tracks.drain(..) {
+                            if kept.len() >= limit {
+                                break;
+                            }
+                            if !kept_ids.contains(&t.track.id) {
+                                kept.push(t);
+                            }
+                        }
+                        gen_pl.tracks = kept;
+                    }
+                }
                 let trs: Vec<Track> = gen_pl.tracks.iter().map(|t| t.track.clone()).collect();
                 self.prefetch_tracks(&trs, 24);
                 self.ai_pl_result = Some(gen_pl);
@@ -292,12 +372,63 @@ impl YmApp {
                 self.ai_pl_generating = false;
                 self.ai_pl_error = Some(err);
             }
-            CoreNotification::AiPlaylistSaved { .. } => {
+            CoreNotification::AiPlaylistSaved {
+                owner_uid, kind, ..
+            } => {
                 self.ai_pl_saving = false;
+                self.ai_pl_saved_playlist = Some((owner_uid, kind));
             }
             CoreNotification::AiPlaylistSaveFailed(err) => {
                 self.ai_pl_saving = false;
                 self.show_toast(err);
+            }
+            CoreNotification::PlaylistDeleted { owner_uid, kind } => {
+                if self
+                    .playlist_detail
+                    .as_ref()
+                    .is_some_and(|p| p.owner_uid() == owner_uid && p.kind == kind)
+                {
+                    self.playlist_detail = None;
+                }
+                let is_deleted = |e: &HistoryEntry| {
+                    matches!(
+                        e.page,
+                        Page::Playlist {
+                            owner_uid: o,
+                            kind: k
+                        } if o == owner_uid && k == kind
+                    )
+                };
+                self.back_stack.retain(|e| !is_deleted(e));
+                self.forward_stack.retain(|e| !is_deleted(e));
+                if matches!(
+                    self.page,
+                    Page::Playlist {
+                        owner_uid: o,
+                        kind: k
+                    } if o == owner_uid && k == kind
+                ) {
+                    self.page = Page::Collection(CollectionTab::Playlists);
+                    self.activate_page(false, false, cx);
+                }
+            }
+            CoreNotification::DislikedTrack { track, was_liked } => {
+                let msg = if was_liked {
+                    format!("«{}» скрыт и убран из любимых", track.display_title())
+                } else {
+                    format!("«{}» скрыт из рекомендаций", track.display_title())
+                };
+                self.show_toast_with_undo(msg, ToastUndoAction::Dislike { track, was_liked });
+            }
+            CoreNotification::UnlikedTrack { track } => {
+                let msg = format!("«{}» убран из любимых", track.display_title());
+                self.show_toast_with_undo(msg, ToastUndoAction::Unlike { track });
+            }
+            CoreNotification::StatsTracksResolved(tracks) => {
+                self.prefetch_tracks(&tracks, 24);
+                for tr in tracks {
+                    self.stats_resolved_tracks.insert(tr.id.clone(), tr);
+                }
             }
             CoreNotification::SearchLoaded(sr) => {
                 self.search_loading = false;
@@ -432,10 +563,33 @@ impl YmApp {
             }
             CoreNotification::LyricsTranslationFailed => {
                 self.lyrics_translating = false;
-                self.lyrics_translate_enabled = false;
             }
             CoreNotification::ListeningStatsLoaded(report) => {
                 self.stats_loading = false;
+                // Batch-resolve any Top / Most-Skipped track IDs not already in local lists so
+                // clicking or right-clicking any track in Stats always works reliably.
+                let mut missing_ids = Vec::new();
+                for id in report
+                    .top_tracks
+                    .iter()
+                    .map(|t| &t.track_id)
+                    .chain(report.most_skipped.iter().map(|t| &t.track_id))
+                {
+                    let have_local = self.stats_resolved_tracks.contains_key(id)
+                        || self.ui.liked_tracks.iter().any(|t| &t.id == id)
+                        || self.ui.history_tracks.iter().any(|t| &t.id == id)
+                        || self.ui.queue.iter().any(|t| &t.id == id)
+                        || self.ui.offline_tracks.iter().any(|(t, _)| &t.id == id);
+                    if !have_local && !missing_ids.iter().any(|x| x == id) {
+                        missing_ids.push(id.clone());
+                    }
+                }
+                if !missing_ids.is_empty() {
+                    let c = self.core.clone();
+                    self.rt.spawn(async move {
+                        c.fetch_tracks_by_ids(missing_ids).await;
+                    });
+                }
                 self.stats_report = Some(report);
                 if self.tree_visible {
                     self.core
@@ -498,7 +652,7 @@ impl YmApp {
                     "Установлена актуальная версия v{}",
                     updater::CURRENT_VERSION
                 ));
-                self.show_toast("У вас последняя версия");
+                self.show_toast("У тебя последняя версия");
             }
             CoreNotification::UpdateProgress(frac) => {
                 self.update_progress = Some(frac);
@@ -526,17 +680,33 @@ impl YmApp {
         }
     }
 
-    fn activate_page(&mut self, force_reload: bool, cx: &mut Context<Self>) {
+    fn activate_page(
+        &mut self,
+        force_reload: bool,
+        preserve_tag_filter: bool,
+        cx: &mut Context<Self>,
+    ) {
         self.close_all_popovers();
         self.active_field = ActiveField::None;
         self.input_select_all = false;
+        self.creating_playlist = false;
+        self.new_playlist_name.clear();
         self.confirm_delete_playlist = None;
         self.confirm_delete_preset = None;
         self.confirm_exit_multivibe = None;
+        self.confirm_delete_folder = None;
+        self.confirm_reset_eq = false;
+        self.confirm_clear_offline = false;
         self.confirm_import_backup = false;
         self.confirm_logout = false;
         self.fullscreen = false;
-        self.track_tag_filter = None;
+        self.track_sort = TrackSortMode::Default;
+        self.track_sort_asc = true;
+        self.playlist_filter.clear();
+        self.offline_filter.clear();
+        if !preserve_tag_filter {
+            self.track_tag_filter = None;
+        }
         if self.page != Page::Settings {
             self.cache_scan = None;
         }
@@ -548,7 +718,10 @@ impl YmApp {
                         .artist_detail
                         .as_ref()
                         .is_some_and(|a| a.artist.id == id);
-                if !already {
+                if already {
+                    self.detail_loading = false;
+                    self.detail_error = None;
+                } else {
                     self.detail_loading = true;
                     self.detail_error = None;
                     self.artist_detail = None;
@@ -558,7 +731,10 @@ impl YmApp {
             Page::Album(id) => {
                 let already = !force_reload
                     && self.album_detail.as_ref().is_some_and(|a| a.id == id);
-                if !already {
+                if already {
+                    self.detail_loading = false;
+                    self.detail_error = None;
+                } else {
                     self.detail_loading = true;
                     self.detail_error = None;
                     self.album_detail = None;
@@ -571,7 +747,10 @@ impl YmApp {
                         .playlist_detail
                         .as_ref()
                         .is_some_and(|p| p.owner_uid() == owner_uid && p.kind == kind);
-                if !already {
+                if already {
+                    self.detail_loading = false;
+                    self.detail_error = None;
+                } else {
                     self.detail_loading = true;
                     self.detail_error = None;
                     self.playlist_detail = None;
@@ -616,10 +795,27 @@ impl YmApp {
                 self.prefetch_tracks(&hist, 24);
             }
             Page::Stats => {
-                self.stats_loading = true;
-                self.core.load_listening_stats(self.stats_days);
+                if force_reload || self.stats_report.is_none() {
+                    self.stats_loading = true;
+                    self.core.load_listening_stats(self.stats_days);
+                }
             }
             Page::Modules => {
+                if let Some(exp) = self.expanded_module {
+                    let needed_tab = match exp {
+                        "speed_pitch" | "ab_loop" | "sleep_timer" | "uncensor" => ModulesTab::Audio,
+                        "power_bar" | "visualizer" | "pip_lyrics" | "lyrics_plus" | "cat_jam" => {
+                            ModulesTab::Visual
+                        }
+                        "listening_stats" | "tagify" | "queue_time" | "dj_info_credits"
+                        | "playlist_tools" | "bookmarks" | "trashbin" => ModulesTab::Library,
+                        "jam" | "dynamic_lights" | "backup" => ModulesTab::Sync,
+                        _ => ModulesTab::All,
+                    };
+                    if self.modules_tab != ModulesTab::All && self.modules_tab != needed_tab {
+                        self.modules_tab = needed_tab;
+                    }
+                }
                 let m = &self.ui.settings.modules;
                 if self.module_wled_input.is_empty() && !m.wled_url.is_empty() {
                     self.module_wled_input = m.wled_url.clone();
@@ -642,14 +838,24 @@ impl YmApp {
         cx.notify();
     }
 
+    fn snapshot_history_entry(&self) -> HistoryEntry {
+        HistoryEntry {
+            page: self.page.clone(),
+            scroll_y: f32::from(self.center_scroll.offset().y),
+            search_tab: self.search_tab,
+            track_tag_filter: self.track_tag_filter.clone(),
+        }
+    }
+
     pub(super) fn reload_current_page(&mut self, cx: &mut Context<Self>) {
-        self.activate_page(true, cx);
+        self.activate_page(true, true, cx);
     }
 
     pub(super) fn navigate(&mut self, target: Page, cx: &mut Context<Self>) {
         let changed = self.page != target;
         if changed {
-            self.back_stack.push(self.page.clone());
+            let entry = self.snapshot_history_entry();
+            self.back_stack.push(entry);
             if self.back_stack.len() > 30 {
                 self.back_stack.remove(0);
             }
@@ -657,27 +863,39 @@ impl YmApp {
             self.page = target;
             self.page_anim = 0.0;
             self.center_scroll.reset();
+            self.activate_page(false, false, cx);
+        } else {
+            // Re-clicking active nav item smoothly glides back to top without losing filters/state.
+            self.close_all_popovers();
+            self.fullscreen = false;
+            self.center_scroll.scroll_to_smooth(0.0);
+            cx.notify();
         }
-        self.activate_page(false, cx);
     }
 
     pub(super) fn go_back(&mut self, cx: &mut Context<Self>) {
         if let Some(prev) = self.back_stack.pop() {
-            self.forward_stack.push(self.page.clone());
-            self.page = prev;
+            let cur = self.snapshot_history_entry();
+            self.forward_stack.push(cur);
+            self.page = prev.page;
+            self.search_tab = prev.search_tab;
+            self.track_tag_filter = prev.track_tag_filter;
             self.page_anim = 0.0;
-            self.center_scroll.reset();
-            self.activate_page(false, cx);
+            self.center_scroll.set_y(prev.scroll_y);
+            self.activate_page(false, true, cx);
         }
     }
 
     pub(super) fn go_forward(&mut self, cx: &mut Context<Self>) {
         if let Some(next) = self.forward_stack.pop() {
-            self.back_stack.push(self.page.clone());
-            self.page = next;
+            let cur = self.snapshot_history_entry();
+            self.back_stack.push(cur);
+            self.page = next.page;
+            self.search_tab = next.search_tab;
+            self.track_tag_filter = next.track_tag_filter;
             self.page_anim = 0.0;
-            self.center_scroll.reset();
-            self.activate_page(false, cx);
+            self.center_scroll.set_y(next.scroll_y);
+            self.activate_page(false, true, cx);
         }
     }
 
@@ -694,16 +912,57 @@ impl YmApp {
             return;
         }
         if self.page != Page::Search {
-            self.back_stack.push(self.page.clone());
-            self.page = Page::Search;
-            self.page_anim = 0.0;
-            self.center_scroll.reset();
+            self.navigate(Page::Search, cx);
         }
         self.search_loading = true;
         self.search_error = None;
         let kind = self.search_tab.api_type().to_string();
         let c = self.core.clone();
         self.rt.spawn(async move { c.search(q, kind).await });
+        cx.notify();
+    }
+
+    /// Submit a fresh query from the topbar Search box (resets `search_tab` to `All` so an
+    /// earlier `Stats → Artist` jump never silently narrows subsequent searches).
+    pub(super) fn submit_search_from_topbar(&mut self, cx: &mut Context<Self>) {
+        self.search_tab = SearchTab::All;
+        self.submit_search(cx);
+    }
+
+    pub(super) fn perform_toast_undo(&mut self, cx: &mut Context<Self>) {
+        let Some(action) = self.toast_undo.take() else {
+            return;
+        };
+        self.toast_text = None;
+        self.toast_ttl_secs = 0.0;
+        match action {
+            ToastUndoAction::Dislike { track, was_liked } => {
+                let c = self.core.clone();
+                self.rt
+                    .spawn(async move { c.undo_dislike_track(track, was_liked).await });
+            }
+            ToastUndoAction::Unlike { track } => {
+                let c = self.core.clone();
+                self.rt.spawn(async move { c.toggle_like_track(track).await });
+                self.show_toast("Трек возвращён в любимые");
+            }
+            ToastUndoAction::ClearQueue { upcoming } => {
+                self.core.restore_upcoming_queue(upcoming);
+                self.show_toast("Очередь восстановлена");
+            }
+            ToastUndoAction::RemoveQueueTrack { track } => {
+                self.core.restore_upcoming_queue(vec![track]);
+                self.show_toast("Трек возвращён в очередь");
+            }
+            ToastUndoAction::AiPlaylistRemove { track, index } => {
+                if let Some(ref mut gen_pl) = self.ai_pl_result {
+                    let pos = index.min(gen_pl.tracks.len());
+                    gen_pl.tracks.insert(pos, track);
+                    self.ai_pl_saved_playlist = None;
+                    self.show_toast("Трек возвращён в подборку");
+                }
+            }
+        }
         cx.notify();
     }
 
@@ -748,7 +1007,22 @@ impl YmApp {
                 key,
                 original_title,
             } => {
-                if value.is_empty() || value == original_title {
+                // If renaming an owned playlist, rename directly on Yandex Music (clearing any old local alias).
+                let my_uid = self.ui.account.as_ref().map(|a| a.account.uid);
+                let own_pl_kind = key
+                    .strip_prefix("pl:")
+                    .and_then(|rest| rest.split_once(':'))
+                    .and_then(|(u, k)| {
+                        let uid: u64 = u.parse().ok()?;
+                        let kind: u64 = k.parse().ok()?;
+                        (Some(uid) == my_uid).then_some(kind)
+                    });
+                if let Some(kind) = own_pl_kind {
+                    if !value.is_empty() && value != original_title {
+                        let c = self.core.clone();
+                        self.rt.spawn(async move { c.rename_playlist(kind, value).await });
+                    }
+                } else if value.is_empty() || value == original_title {
                     self.core.mutate_settings(|s| {
                         s.custom_names.remove(&key);
                     });
@@ -934,6 +1208,12 @@ impl YmApp {
         snap.is_playing = self.ui.is_playing;
         snap.playback_speed = self.ui.playback_speed;
         snap.lyrics = self.lyrics.clone();
+        snap.lyrics_loading = self.ui.current_track.is_some()
+            && self.lyrics.is_none()
+            && self.lyrics_error.is_none();
+        snap.lyrics_error = self.lyrics_error.clone();
+        snap.can_translate = self.ui.settings.modules.lyrics_plus;
+        snap.translate_enabled = self.lyrics_translate_enabled;
         snap.translations = if self.lyrics_translate_enabled
             && self.lyrics_translations_track_id.as_deref() == self.lyrics_track_id.as_deref()
         {
@@ -968,6 +1248,7 @@ impl YmApp {
     pub(super) fn request_lyrics_translation(&mut self, cx: &mut Context<Self>) {
         if self.lyrics_translate_enabled {
             self.lyrics_translate_enabled = false;
+            self.lyrics_translating = false;
             self.lyrics_layouts = Default::default();
             if self.pip_window.is_some() {
                 self.sync_pip_snapshot();
@@ -1107,6 +1388,7 @@ impl YmApp {
     ) {
         self.close_all_popovers();
         let sub = subtitle.unwrap_or_else(|| self.describe_wave_seeds(&seeds));
+        self.active_wave_preset_id = None;
         self.active_wave_seeds = seeds.clone();
         self.active_wave_title = title.clone();
         self.active_wave_subtitle = sub.clone();
@@ -1121,6 +1403,30 @@ impl YmApp {
         self.show_toast(format!("Запускаю «{title}»..."));
         let c = self.core.clone();
         self.rt.spawn(async move { c.start_wave(seeds, title).await });
+        cx.notify();
+    }
+
+    /// Unified launcher for saved `WavePreset`s across Home, Wave, and MobileHub: preserves
+    /// warmed-up `session_id`, `saved_feedbacks`, `incognito`, and `ai_content_reduced`, AND
+    /// keeps active UI metadata + active highlight in sync everywhere.
+    pub(super) fn launch_wave_preset(
+        &mut self,
+        preset: ym_cache::WavePreset,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_all_popovers();
+        self.active_wave_preset_id = Some(preset.id.clone());
+        self.active_wave_seeds = preset.seeds.clone();
+        self.active_wave_title = preset.name.clone();
+        self.active_wave_subtitle = if preset.subtitle.is_empty() {
+            self.describe_wave_seeds(&preset.seeds)
+        } else {
+            preset.subtitle.clone()
+        };
+        self.active_wave_cover = preset.cover_url.clone();
+        self.show_toast(format!("Запускаю пресет «{}»...", preset.name));
+        let c = self.core.clone();
+        self.rt.spawn(async move { c.start_wave_preset(preset).await });
         cx.notify();
     }
 
@@ -1168,18 +1474,34 @@ impl YmApp {
                             t.display_title().to_lowercase().contains(&q)
                                 || t.artist_names().to_lowercase().contains(&q)
                                 || t.album_title().to_lowercase().contains(&q)
+                                || self
+                                    .ui
+                                    .track_tags
+                                    .get(&t.id)
+                                    .is_some_and(|tags| {
+                                        tags.iter().any(|tg| tg.to_lowercase().contains(&q))
+                                    })
                         })
                         .cloned()
                         .collect()
                 }
             }
             TrackSource::History => self.ui.history_tracks.clone(),
-            TrackSource::Offline => self
-                .ui
-                .offline_tracks
-                .iter()
-                .map(|(t, _)| t.clone())
-                .collect(),
+            TrackSource::Offline => {
+                let q = self.offline_filter.trim().to_lowercase();
+                self.ui
+                    .offline_tracks
+                    .iter()
+                    .map(|(t, _)| t)
+                    .filter(|t| {
+                        q.is_empty()
+                            || t.display_title().to_lowercase().contains(&q)
+                            || t.artist_names().to_lowercase().contains(&q)
+                            || t.album_title().to_lowercase().contains(&q)
+                    })
+                    .cloned()
+                    .collect()
+            }
             TrackSource::Search => self
                 .search_result
                 .as_ref()
@@ -1196,11 +1518,28 @@ impl YmApp {
                 .as_ref()
                 .map(|a| a.all_tracks())
                 .unwrap_or_default(),
-            TrackSource::Playlist => self
-                .playlist_detail
-                .as_ref()
-                .map(|p| p.tracks.iter().filter_map(|e| e.track.clone()).collect())
-                .unwrap_or_default(),
+            TrackSource::Playlist => {
+                let q = self.playlist_filter.trim().to_lowercase();
+                self.playlist_detail
+                    .as_ref()
+                    .map(|p| {
+                        p.tracks
+                            .iter()
+                            .filter_map(|e| e.track.as_ref())
+                            .filter(|t| {
+                                q.is_empty()
+                                    || t.display_title().to_lowercase().contains(&q)
+                                    || t.artist_names().to_lowercase().contains(&q)
+                                    || t.album_title().to_lowercase().contains(&q)
+                                    || self.ui.track_tags.get(&t.id).is_some_and(|tags| {
+                                        tags.iter().any(|tg| tg.to_lowercase().contains(&q))
+                                    })
+                            })
+                            .cloned()
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            }
             TrackSource::HomeChart(bi) => match self.landing_blocks.get(bi) {
                 Some(HomeBlock::Chart { tracks, .. }) => tracks.clone(),
                 _ => Vec::new(),
@@ -1285,21 +1624,14 @@ impl YmApp {
         cx.notify();
     }
 
-    pub(super) fn play_shuffled(&mut self, mut tracks: Vec<Track>, cx: &mut Context<Self>) {
-        if tracks.len() > 1 {
-            let mut x = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos() as u64)
-                .unwrap_or(1);
-            for i in (1..tracks.len()).rev() {
-                x ^= x << 13;
-                x ^= x >> 7;
-                x ^= x << 17;
-                let j = (x as usize) % (i + 1);
-                tracks.swap(i, j);
-            }
+    pub(super) fn play_shuffled(&mut self, tracks: Vec<Track>, cx: &mut Context<Self>) {
+        if tracks.is_empty() {
+            return;
         }
-        self.play_list(tracks, 0, cx);
+        let c = self.core.clone();
+        self.rt
+            .spawn(async move { c.play_queue_shuffled(tracks).await });
+        cx.notify();
     }
 
     pub(super) fn submit_token(&mut self, cx: &mut Context<Self>) {
@@ -1440,6 +1772,10 @@ impl YmApp {
                 self.active_field = ActiveField::None;
             } else if self.playlist_picker_track.is_some() {
                 self.playlist_picker_track = None;
+                self.playlist_picker_new_name.clear();
+                if self.active_field == ActiveField::PlaylistPickerNew {
+                    self.active_field = ActiveField::None;
+                }
             } else if self.context_menu.is_some()
                 || self.lib_context_menu.is_some()
                 || self.artist_context_menu.is_some()
@@ -1494,12 +1830,7 @@ impl YmApp {
                             cx.write_to_clipboard(gpui::ClipboardItem::new_string(txt));
                             self.active_text_mut().clear();
                             self.input_select_all = false;
-                            if self.active_field == ActiveField::PowerBar {
-                                self.power_bar_selected = 0;
-                                self.power_bar_scroll.scroll_to_item(0);
-                            } else if self.active_field == ActiveField::LikesFilter {
-                                self.center_scroll.reset();
-                            }
+                            self.on_active_input_edited();
                             cx.notify();
                         }
                         return;
@@ -1518,12 +1849,7 @@ impl YmApp {
                                 self.input_select_all = false;
                             }
                             self.active_text_mut().push_str(&clean);
-                            if self.active_field == ActiveField::PowerBar {
-                                self.power_bar_selected = 0;
-                                self.power_bar_scroll.scroll_to_item(0);
-                            } else if self.active_field == ActiveField::LikesFilter {
-                                self.center_scroll.reset();
-                            }
+                            self.on_active_input_edited();
                             cx.notify();
                         }
                         return;
@@ -1544,12 +1870,7 @@ impl YmApp {
                                 s.pop();
                             }
                         }
-                        if self.active_field == ActiveField::PowerBar {
-                            self.power_bar_selected = 0;
-                            self.power_bar_scroll.scroll_to_item(0);
-                        } else if self.active_field == ActiveField::LikesFilter {
-                            self.center_scroll.reset();
-                        }
+                        self.on_active_input_edited();
                         cx.notify();
                         return;
                     }
@@ -1570,20 +1891,28 @@ impl YmApp {
                     } else {
                         self.active_text_mut().pop();
                     }
-                    if self.active_field == ActiveField::PowerBar {
-                        self.power_bar_selected = 0;
-                        self.power_bar_scroll.scroll_to_item(0);
-                    }
-                    if self.active_field == ActiveField::LikesFilter {
-                        self.center_scroll.reset();
-                    }
+                    self.on_active_input_edited();
                     cx.notify();
                 }
                 "enter" => {
                     self.input_select_all = false;
                     match self.active_field {
                         ActiveField::PowerBar => self.power_bar_confirm(cx),
-                        ActiveField::Search => self.submit_search(cx),
+                        ActiveField::Search => self.submit_search_from_topbar(cx),
+                        ActiveField::PlaylistPickerNew => {
+                            let name = self.playlist_picker_new_name.trim().to_string();
+                            if !name.is_empty()
+                                && let Some(tr) = self.playlist_picker_track.take()
+                            {
+                                self.playlist_picker_new_name.clear();
+                                self.active_field = ActiveField::None;
+                                let c = self.core.clone();
+                                self.rt.spawn(async move {
+                                    c.create_playlist_with_track(name, tr).await
+                                });
+                                cx.notify();
+                            }
+                        }
                         ActiveField::AuthToken => self.submit_token(cx),
                         ActiveField::NewPlaylist => {
                             let name = self.new_playlist_name.trim().to_string();
@@ -1705,7 +2034,15 @@ impl YmApp {
                             self.power_bar_selected = 0;
                             self.power_bar_scroll.scroll_to_item(0);
                         }
-                        if self.active_field == ActiveField::LikesFilter {
+                        if self.active_field == ActiveField::AiPlaylistTitle {
+                            self.ai_pl_title_dirty = true;
+                        }
+                        if matches!(
+                            self.active_field,
+                            ActiveField::LikesFilter
+                                | ActiveField::PlaylistFilter
+                                | ActiveField::OfflineFilter
+                        ) {
                             self.center_scroll.reset();
                         }
                         cx.notify();
@@ -1726,8 +2063,12 @@ impl YmApp {
         if !self.auth_required && !cmd && !ks.modifiers.alt && !modal_blocking {
             match key {
                 "space" => {
-                    self.core.toggle_play_pause();
-                    cx.notify();
+                    if self.ui.current_track.is_some() {
+                        self.core.toggle_play_pause();
+                        cx.notify();
+                    } else {
+                        self.start_default_wave(cx);
+                    }
                 }
                 "k" | "л" => {
                     if self.fullscreen {
@@ -1737,20 +2078,30 @@ impl YmApp {
                     }
                 }
                 "right" => {
-                    let target = if self.ui.duration_secs > 0.0 {
-                        (self.live_pos_secs + 5.0).min(self.ui.duration_secs)
-                    } else {
-                        self.live_pos_secs + 5.0
-                    };
-                    self.live_pos_secs = target;
-                    let c = self.core.clone();
-                    self.rt.spawn(async move { c.seek_secs(target).await });
+                    if self.ui.current_track.is_some() {
+                        let target = if self.ui.duration_secs > 0.0 {
+                            (self.live_pos_secs + 5.0).min(self.ui.duration_secs)
+                        } else {
+                            self.live_pos_secs + 5.0
+                        };
+                        self.live_pos_secs = target;
+                        self.ui.position_secs = target;
+                        self.lyrics_user_cooldown = 0.0;
+                        let c = self.core.clone();
+                        self.rt.spawn(async move { c.seek_secs(target).await });
+                        cx.notify();
+                    }
                 }
                 "left" => {
-                    let target = (self.live_pos_secs - 5.0).max(0.0);
-                    self.live_pos_secs = target;
-                    let c = self.core.clone();
-                    self.rt.spawn(async move { c.seek_secs(target).await });
+                    if self.ui.current_track.is_some() {
+                        let target = (self.live_pos_secs - 5.0).max(0.0);
+                        self.live_pos_secs = target;
+                        self.ui.position_secs = target;
+                        self.lyrics_user_cooldown = 0.0;
+                        let c = self.core.clone();
+                        self.rt.spawn(async move { c.seek_secs(target).await });
+                        cx.notify();
+                    }
                 }
                 "m" | "ь" => {
                     self.core.toggle_mute();
@@ -1767,10 +2118,30 @@ impl YmApp {
         }
     }
 
+    fn on_active_input_edited(&mut self) {
+        match self.active_field {
+            ActiveField::PowerBar => {
+                self.power_bar_selected = 0;
+                self.power_bar_scroll.scroll_to_item(0);
+            }
+            ActiveField::LikesFilter | ActiveField::PlaylistFilter | ActiveField::OfflineFilter => {
+                self.center_scroll.reset();
+            }
+            ActiveField::AiPlaylistTitle => {
+                self.ai_pl_title_dirty = true;
+                self.ai_pl_saved_playlist = None;
+            }
+            _ => {}
+        }
+    }
+
     pub(super) fn active_text_mut(&mut self) -> &mut String {
         match self.active_field {
             ActiveField::Search => &mut self.search_query,
             ActiveField::LikesFilter => &mut self.likes_filter,
+            ActiveField::PlaylistFilter => &mut self.playlist_filter,
+            ActiveField::OfflineFilter => &mut self.offline_filter,
+            ActiveField::PlaylistPickerNew => &mut self.playlist_picker_new_name,
             ActiveField::WaveStationSearch => &mut self.wave_station_search,
             ActiveField::MultivibeJoin => &mut self.multivibe_join_input,
             ActiveField::AiPlaylistPrompt => &mut self.ai_pl_prompt,

@@ -200,13 +200,24 @@ impl PlayerCore {
         self.emit(CoreNotification::LibraryUpdated);
     }
 
-    pub fn block_track(self: &Arc<Self>, track_id: String) {
+    pub fn block_track(self: &Arc<Self>, track_id: String, label: Option<String>) {
         let trimmed = track_id.trim().to_string();
         if trimmed.is_empty() {
             return;
         }
         let (added, cur_blocked) = {
             let mut st = self.state.write();
+            let resolved_label = label
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    st.current_track
+                        .iter()
+                        .chain(st.queue.iter())
+                        .chain(st.liked_tracks.iter())
+                        .chain(st.history_tracks.iter())
+                        .find(|t| t.id == trimmed)
+                        .map(|t| format!("{} — {}", t.artist_names(), t.display_title()))
+                });
             let added = if !st
                 .settings
                 .modules
@@ -214,7 +225,13 @@ impl PlayerCore {
                 .iter()
                 .any(|id| id == &trimmed)
             {
-                st.settings.modules.blocked_tracks.push(trimmed);
+                st.settings.modules.blocked_tracks.push(trimmed.clone());
+                if let Some(lbl) = resolved_label {
+                    st.settings
+                        .modules
+                        .blocked_track_labels
+                        .insert(trimmed, lbl);
+                }
                 let _ = st.settings.save();
                 true
             } else {
@@ -254,9 +271,13 @@ impl PlayerCore {
                 .modules
                 .blocked_tracks
                 .retain(|id| id != trimmed);
+            st.settings.modules.blocked_track_labels.remove(trimmed);
             let _ = st.settings.save();
         }
         self.emit(CoreNotification::LibraryUpdated);
+        self.emit(CoreNotification::Toast(
+            "Трек возвращён из чёрного списка".into(),
+        ));
     }
 
     pub fn add_track_tag(&self, track_id: &str, tag: &str) {
@@ -408,6 +429,7 @@ impl PlayerCore {
 
     pub async fn translate_lyrics(&self, track_id: String, lines: Vec<String>) {
         let Some(cli) = self.client() else {
+            self.emit(CoreNotification::LyricsTranslationFailed);
             self.emit(CoreNotification::Toast("Сначала войди в аккаунт".into()));
             return;
         };
@@ -790,14 +812,14 @@ impl PlayerCore {
         }
     }
 
-    /// Starts the default global free Hybrid room (Nostr E2E + lazy `iroh` P2P QUIC),
-    /// returning the generated room code (`NOCT-XXXX-XXXX`) on success.
+    /// Starts the default global free Hybrid room, returning `NOCT-XXXX-XXXX` on success.
     pub fn start_jam_host(self: &Arc<Self>) -> Option<String> {
-        if !self.state.read().settings.modules.jam_enabled {
-            self.emit(CoreNotification::Toast(
-                "Сначала включи модуль «Noctune Jam»".into(),
-            ));
-            return None;
+        {
+            let mut st = self.state.write();
+            if !st.settings.modules.jam_enabled {
+                st.settings.modules.jam_enabled = true;
+                let _ = st.settings.save();
+            }
         }
         let initial = self.build_jam_sync_msg();
         match self
@@ -819,18 +841,16 @@ impl PlayerCore {
         }
     }
 
-    /// Starts a LAN-only WebSocket host on the configured `jam_port`.
+    /// Starts a local-network Jam host on the configured `jam_port`.
     pub fn start_jam_lan_host(self: &Arc<Self>) {
-        let (jam_on, port) = {
-            let st = self.state.read();
-            (st.settings.modules.jam_enabled, st.settings.modules.jam_port)
+        let port = {
+            let mut st = self.state.write();
+            if !st.settings.modules.jam_enabled {
+                st.settings.modules.jam_enabled = true;
+                let _ = st.settings.save();
+            }
+            st.settings.modules.jam_port
         };
-        if !jam_on {
-            self.emit(CoreNotification::Toast(
-                "Сначала включи модуль «Noctune Jam»".into(),
-            ));
-            return;
-        }
         let initial = self.build_jam_sync_msg();
         match self
             .jam
@@ -840,34 +860,29 @@ impl PlayerCore {
                 self.state.write().jam = snap.clone();
                 self.emit(CoreNotification::JamUpdated(snap.clone()));
                 self.emit(CoreNotification::Toast(format!(
-                    "LAN Jam запущен: {}",
+                    "Локальный Jam запущен: {}",
                     snap.room_url
                 )));
             }
             Err(e) => {
                 self.emit(CoreNotification::Toast(format!(
-                    "Не удалось запустить LAN Jam: {e}"
+                    "Не удалось запустить локальный Jam: {e}"
                 )));
             }
         }
     }
 
     pub fn join_jam_room(self: &Arc<Self>, url_or_code: String) {
-        if !self.state.read().settings.modules.jam_enabled {
-            self.emit(CoreNotification::Toast(
-                "Сначала включи модуль «Noctune Jam»".into(),
-            ));
-            return;
-        }
         let trimmed = url_or_code.trim().to_string();
         if trimmed.is_empty() {
             self.emit(CoreNotification::Toast(
-                "Введи код комнаты (NOCT-XXXX-XXXX) или ws:// адрес".into(),
+                "Введи код комнаты (NOCT-XXXX-XXXX) или адрес локальной комнаты".into(),
             ));
             return;
         }
         {
             let mut st = self.state.write();
+            st.settings.modules.jam_enabled = true;
             st.settings.modules.jam_last_url = trimmed.clone();
             let _ = st.settings.save();
         }
@@ -965,7 +980,7 @@ impl PlayerCore {
                         if is_playing {
                             let elapsed = synced_at.elapsed().as_secs_f64();
                             if elapsed >= 0.45 {
-                                self.seek_secs(position_secs + elapsed).await;
+                                self.seek_secs_internal(position_secs + elapsed).await;
                             }
                         }
                     } else {
@@ -999,12 +1014,12 @@ impl PlayerCore {
                         self.maybe_preload_next().await;
                     }
                     if is_playing && !cur_playing {
-                        self.play();
+                        self.play_internal();
                     } else if !is_playing && cur_playing {
-                        self.pause();
+                        self.pause_internal();
                     }
                     if (cur_pos - position_secs).abs() >= 0.9 {
-                        self.seek_secs(position_secs).await;
+                        self.seek_secs_internal(position_secs).await;
                     }
                 }
             }
@@ -1063,58 +1078,59 @@ impl PlayerCore {
         }
 
         let count = combined.len();
-        self.play_queue(combined.clone(), 0, false).await;
+        let save_clean = save_title
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty());
 
-        if let Some(title) = save_title {
-            let clean = title.trim().to_string();
-            if !clean.is_empty() {
-                match cli.create_playlist(&clean, "private").await {
-                    Ok(mut pl) => {
-                        let mut inserted = 0usize;
-                        for chunk in combined.chunks(50) {
-                            let refs: Vec<(&str, Option<&str>)> = chunk
-                                .iter()
-                                .map(|t| (t.id.as_str(), t.album_id()))
-                                .collect();
-                            match cli
-                                .playlist_add_tracks_batch(pl.kind, pl.revision, &refs, inserted)
-                                .await
-                            {
-                                Ok(updated) => {
-                                    pl = updated;
-                                    inserted += chunk.len();
-                                }
-                                Err(e) => {
-                                    self.emit(CoreNotification::Toast(format!(
-                                        "Сохранено {inserted} треков, затем ошибка: {e}"
-                                    )));
-                                    break;
-                                }
+        if let Some(clean) = save_clean {
+            match cli.create_playlist(&clean, "private").await {
+                Ok(mut pl) => {
+                    let mut inserted = 0usize;
+                    for chunk in combined.chunks(50) {
+                        let refs: Vec<(&str, Option<&str>)> = chunk
+                            .iter()
+                            .map(|t| (t.id.as_str(), t.album_id()))
+                            .collect();
+                        match cli
+                            .playlist_add_tracks_batch(pl.kind, pl.revision, &refs, inserted)
+                            .await
+                        {
+                            Ok(updated) => {
+                                pl = updated;
+                                inserted += chunk.len();
+                            }
+                            Err(e) => {
+                                self.emit(CoreNotification::Toast(format!(
+                                    "Сохранено {inserted} треков, затем ошибка: {e}"
+                                )));
+                                break;
                             }
                         }
-                        self.sync_library().await;
-                        self.emit(CoreNotification::Toast(format!(
-                            "Плейлист «{clean}» сохранён ({inserted} треков)"
-                        )));
-                        return;
                     }
-                    Err(e) => {
-                        self.emit(CoreNotification::Toast(format!(
-                            "Очередь запущена ({count} треков), но не удалось создать плейлист: {e}"
-                        )));
-                        return;
-                    }
+                    self.sync_library().await;
+                    self.emit(CoreNotification::PlaylistLoaded(pl));
+                    self.emit(CoreNotification::Toast(format!(
+                        "Плейлист «{clean}» сохранён ({inserted} треков)"
+                    )));
+                    return;
+                }
+                Err(e) => {
+                    self.emit(CoreNotification::Toast(format!(
+                        "Не удалось создать плейлист: {e}"
+                    )));
+                    return;
                 }
             }
         }
 
+        self.play_queue(combined, 0, false).await;
         self.emit(CoreNotification::Toast(format!(
-            "Объединено треков: {count}"
+            "Запущено объединённых треков: {count}"
         )));
     }
 
     pub fn export_backup_to_downloads(&self) -> Result<PathBuf> {
-        let (settings, track_tags, track_ratings) = {
+        let (mut settings, track_tags, track_ratings) = {
             let st = self.state.read();
             (
                 st.settings.clone(),
@@ -1122,6 +1138,8 @@ impl PlayerCore {
                 st.track_ratings.clone(),
             )
         };
+        // Never write Home Assistant access tokens in plaintext to a portable Downloads backup.
+        settings.modules.ha_token.clear();
         let backup = NoctuneBackup {
             version: 1,
             exported_at: Utc::now().timestamp(),

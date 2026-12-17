@@ -1,15 +1,16 @@
 use crate::icons::{icon, Icon};
 use crate::theme;
+use crate::widgets::bar_slider;
 use gpui::{
-    div, prelude::*, px, relative, size, App, Bounds, Context, FontWeight, Hsla, Task,
-    TitlebarOptions, Window, WindowBounds, WindowHandle, WindowKind, WindowOptions,
+    div, prelude::*, px, size, App, Bounds, Context, FontWeight, Hsla, Task, TitlebarOptions,
+    Window, WindowBounds, WindowHandle, WindowKind, WindowOptions,
 };
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 use ym_api::TrackLyrics;
 use ym_core::PlayerCore;
 
-const FALLBACK_LYRIC_TEXT: &str = "Нет синхронизированного текста";
+const FALLBACK_LYRIC_TEXT: &str = "Нет текста для этого трека";
 
 #[derive(Debug, Clone, Default)]
 pub struct PipLyricsSnapshot {
@@ -20,7 +21,13 @@ pub struct PipLyricsSnapshot {
     pub is_playing: bool,
     pub playback_speed: f32,
     pub lyrics: Option<TrackLyrics>,
+    pub lyrics_loading: bool,
+    pub lyrics_error: Option<String>,
     pub translations: Option<Vec<String>>,
+    pub can_translate: bool,
+    pub translate_enabled: bool,
+    pub request_toggle_translate: bool,
+    pub request_open_fullscreen: bool,
     pub closed: bool,
 }
 
@@ -122,13 +129,16 @@ impl Render for PipLyricsView {
 
         let core_snap = {
             let st = self.core.state.read();
+            let cur_track = st.current_track.clone();
+            let cur_liked = cur_track
+                .as_ref()
+                .is_some_and(|t| st.liked_ids.contains(&t.id));
             (
                 st.is_playing,
                 st.playback_speed,
                 st.duration_secs,
-                st.current_track
-                    .as_ref()
-                    .map(|t| (t.display_title(), t.artist_names())),
+                cur_track,
+                cur_liked,
             )
         };
         let is_playing = core_snap.0;
@@ -142,6 +152,8 @@ impl Render for PipLyricsView {
         } else {
             snap.duration_secs
         };
+        let cur_track = core_snap.3;
+        let cur_liked = core_snap.4;
         self.last_playing = is_playing;
 
         let raw_pos = self.core.live_position_secs();
@@ -153,8 +165,8 @@ impl Render for PipLyricsView {
             self.last_frame_at = None;
         }
 
-        let (title, artist) = if let Some((t, a)) = core_snap.3 {
-            (t, a)
+        let (title, artist) = if let Some(ref tr) = cur_track {
+            (tr.display_title(), tr.artist_names())
         } else {
             (snap.track_title.clone(), snap.track_artist.clone())
         };
@@ -165,53 +177,95 @@ impl Render for PipLyricsView {
             (true, true) => "Noctune".to_string(),
         };
 
-        let (current_line, translated, next_line) = if let Some(ref lyr) = snap.lyrics {
-            let focus = crate::karaoke::Focus::at(lyr, live_pos);
-            if let Some(idx) = focus.index {
-                let cur = lyr
-                    .lines
-                    .get(idx)
-                    .map(|l| l.text.trim().to_string())
-                    .unwrap_or_default();
-                let tr = snap
-                    .translations
-                    .as_ref()
-                    .and_then(|vec| vec.get(idx))
-                    .map(|t| t.trim().to_string())
-                    .filter(|t| !t.is_empty() && *t != cur);
-                let nxt = lyr
-                    .lines
-                    .get(idx + 1..)
-                    .and_then(|rest| rest.iter().find(|l| !l.text.trim().is_empty()))
-                    .map(|l| l.text.trim().to_string())
-                    .unwrap_or_default();
-                (cur, tr, nxt)
-            } else {
-                let first = lyr
-                    .lines
-                    .iter()
-                    .find(|l| !l.text.trim().is_empty())
-                    .map(|l| l.text.trim().to_string())
-                    .unwrap_or_default();
-                (first, None, String::new())
-            }
-        } else {
-            (String::new(), None, String::new())
-        };
-
-        let has_current = !current_line.is_empty();
-        let active_line = if has_current {
-            current_line
-        } else {
-            FALLBACK_LYRIC_TEXT.to_string()
-        };
-        let next_line = (!next_line.is_empty()).then_some(next_line);
-
         let progress = if duration_secs > 0.5 {
             (live_pos / duration_secs).clamp(0.0, 1.0) as f32
         } else {
             0.0
         };
+
+        let (current_line, translated, next_line, is_status_placeholder) =
+            if let Some(ref lyr) = snap.lyrics {
+                if lyr.lines.is_empty() {
+                    (FALLBACK_LYRIC_TEXT.to_string(), None, String::new(), true)
+                } else if lyr.synced {
+                    let focus = crate::karaoke::Focus::at(lyr, live_pos);
+                    if let Some(idx) = focus.index {
+                        let cur = lyr
+                            .lines
+                            .get(idx)
+                            .map(|l| l.text.trim().to_string())
+                            .unwrap_or_default();
+                        let tr = snap
+                            .translations
+                            .as_ref()
+                            .and_then(|vec| vec.get(idx))
+                            .map(|t| t.trim().to_string())
+                            .filter(|t| !t.is_empty() && *t != cur);
+                        let nxt = lyr
+                            .lines
+                            .get(idx + 1..)
+                            .and_then(|rest| rest.iter().find(|l| !l.text.trim().is_empty()))
+                            .map(|l| l.text.trim().to_string())
+                            .unwrap_or_default();
+                        (cur, tr, nxt, false)
+                    } else {
+                        // Synced instrumental intro before first timestamp
+                        let first = lyr
+                            .lines
+                            .iter()
+                            .find(|l| !l.text.trim().is_empty())
+                            .map(|l| l.text.trim().to_string())
+                            .unwrap_or_default();
+                        ("♪ Вступление…".to_string(), None, first, true)
+                    }
+                } else {
+                    // Unsynced lyrics: glide smoothly through non-empty lines by track progress
+                    let non_empty: Vec<(usize, &str)> = lyr
+                        .lines
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, l)| {
+                            let t = l.text.trim();
+                            (!t.is_empty()).then_some((i, t))
+                        })
+                        .collect();
+                    if non_empty.is_empty() {
+                        (FALLBACK_LYRIC_TEXT.to_string(), None, String::new(), true)
+                    } else {
+                        let slot = ((progress * (non_empty.len().saturating_sub(1)) as f32).round()
+                            as usize)
+                            .min(non_empty.len() - 1);
+                        let (orig_idx, cur_str) = non_empty[slot];
+                        let tr = snap
+                            .translations
+                            .as_ref()
+                            .and_then(|vec| vec.get(orig_idx))
+                            .map(|t| t.trim().to_string())
+                            .filter(|t| !t.is_empty() && t != cur_str);
+                        let nxt = non_empty
+                            .get(slot + 1)
+                            .map(|(_, s)| (*s).to_string())
+                            .unwrap_or_default();
+                        (cur_str.to_string(), tr, nxt, false)
+                    }
+                }
+            } else if snap.lyrics_loading {
+                ("Загружаю текст…".to_string(), None, String::new(), true)
+            } else if let Some(ref err) = snap.lyrics_error {
+                (err.clone(), None, String::new(), true)
+            } else if cur_track.is_none() {
+                ("Включи трек, чтобы видеть текст".to_string(), None, String::new(), true)
+            } else {
+                (FALLBACK_LYRIC_TEXT.to_string(), None, String::new(), true)
+            };
+
+        let has_current = !current_line.is_empty() && !is_status_placeholder;
+        let active_line = if !current_line.is_empty() {
+            current_line
+        } else {
+            FALLBACK_LYRIC_TEXT.to_string()
+        };
+        let next_line = (!next_line.is_empty()).then_some(next_line);
 
         let top_row = div()
             .w_full()
@@ -319,6 +373,92 @@ impl Render for PipLyricsView {
                             }))
                             .child(icon(Icon::Next, 13.0, theme::text_secondary())),
                     )
+                    .when_some(cur_track.clone(), |d, tr_like| {
+                        d.child(
+                            div()
+                                .id("pip_like")
+                                .size(px(26.))
+                                .rounded_full()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .hover(|s| s.bg(theme::bg_row_hover()))
+                                .active(|s| s.opacity(0.7))
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let c = this.core.clone();
+                                    let t = tr_like.clone();
+                                    this.rt.spawn(async move { c.toggle_like_track(t).await });
+                                    cx.notify();
+                                }))
+                                .child(icon(
+                                    if cur_liked {
+                                        Icon::HeartFilled
+                                    } else {
+                                        Icon::HeartOutline
+                                    },
+                                    13.0,
+                                    if cur_liked {
+                                        theme::heart_red()
+                                    } else {
+                                        theme::text_secondary()
+                                    },
+                                )),
+                        )
+                    })
+                    .when(snap.can_translate, |d| {
+                        let tr_on = snap.translate_enabled;
+                        d.child(
+                            div()
+                                .id("pip_translate")
+                                .px_1p5()
+                                .h(px(22.))
+                                .rounded(px(5.))
+                                .bg(if tr_on {
+                                    theme::with_alpha(theme::accent_gold(), 0.2)
+                                } else {
+                                    theme::bg_chip()
+                                })
+                                .hover(|s| s.bg(theme::bg_chip_hover()))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(if tr_on {
+                                    theme::accent_gold()
+                                } else {
+                                    theme::text_secondary()
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if let Ok(mut guard) = this.snapshot.write() {
+                                        guard.request_toggle_translate = true;
+                                    }
+                                    cx.notify();
+                                }))
+                                .child("А→Я"),
+                        )
+                    })
+                    .child(
+                        div()
+                            .id("pip_fullscreen")
+                            .size(px(26.))
+                            .rounded_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .hover(|s| s.bg(theme::bg_row_hover()))
+                            .active(|s| s.opacity(0.7))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Ok(mut guard) = this.snapshot.write() {
+                                    guard.request_open_fullscreen = true;
+                                }
+                                cx.notify();
+                            }))
+                            .child(icon(Icon::Fullscreen, 12.0, theme::text_muted())),
+                    )
                     .child(div().w(px(1.)).h(px(12.)).mx(px(2.)).bg(theme::hairline()))
                     .child(
                         div()
@@ -385,20 +525,22 @@ impl Render for PipLyricsView {
                 )
             });
 
-        let progress_bar = div()
-            .w_full()
-            .h(px(2.))
-            .flex_shrink_0()
-            .rounded_full()
-            .bg(theme::hairline())
-            .overflow_hidden()
-            .child(
-                div()
-                    .h_full()
-                    .w(relative(progress))
-                    .rounded_full()
-                    .bg(theme::accent_gold()),
-            );
+        let progress_bar = div().w_full().flex_shrink_0().child(bar_slider(
+            "pip_seek_bar",
+            progress,
+            4.0,
+            theme::accent_gold(),
+            theme::hairline(),
+            None,
+            cx.listener(move |this, frac: &f32, _, cx| {
+                if duration_secs > 0.5 {
+                    let target = (*frac as f64) * duration_secs;
+                    let c = this.core.clone();
+                    this.rt.spawn(async move { c.seek_secs(target).await });
+                    cx.notify();
+                }
+            }),
+        ));
 
         div()
             .size_full()

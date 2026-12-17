@@ -76,10 +76,10 @@ pub fn describe_conn_path(conn: &Connection) -> (bool, Option<u64>) {
 pub fn format_p2p_status(conn: &Connection) -> String {
     let (direct, rtt) = describe_conn_path(conn);
     match (direct, rtt) {
-        (true, Some(ms)) if ms > 0 => format!("P2P QUIC · напрямую · {ms} мс"),
-        (true, _) => "P2P QUIC · напрямую".to_string(),
-        (false, Some(ms)) if ms > 0 => format!("P2P QUIC · релей iroh · {ms} мс"),
-        (false, _) => "P2P QUIC · релей iroh".to_string(),
+        (true, Some(ms)) if ms > 0 => format!("Прямое соединение · {ms} мс"),
+        (true, _) => "Прямое соединение".to_string(),
+        (false, Some(ms)) if ms > 0 => format!("Через сервер · {ms} мс"),
+        (false, _) => "Через сервер".to_string(),
     }
 }
 

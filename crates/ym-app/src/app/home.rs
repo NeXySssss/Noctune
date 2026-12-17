@@ -132,7 +132,9 @@ impl YmApp {
                 .items_center()
                 .gap_3()
                 .pr_3()
-                .on_click(cx.listener(|this, _, _, cx| this.start_default_wave(cx)))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.navigate(Page::Wave, cx);
+                }))
                 .child(
                     div()
                         .size(self.spx(58.))
@@ -160,14 +162,24 @@ impl YmApp {
                 )
                 .child(
                     div()
+                        .id("qtile_wave_play")
                         .flex_shrink_0()
                         .size(self.spx(34.))
                         .rounded_full()
                         .bg(theme::accent_gold())
+                        .hover(|s| s.bg(theme::accent_gold_hover()))
+                        .active(|s| s.opacity(0.8))
                         .shadow(soft_card_shadow())
+                        .opacity(if default_wave_playing { 1.0 } else { 0.0 })
+                        .group_hover("qt_wave", |s| s.opacity(1.0))
+                        .cursor_pointer()
                         .flex()
                         .items_center()
                         .justify_center()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.start_default_wave(cx);
+                        }))
                         .child(icon(
                             if default_wave_playing {
                                 Icon::Pause
@@ -246,7 +258,7 @@ impl YmApp {
             quick_tiles.push(
                 div()
                     .id(SharedString::from(format!("qtile_pl_{idx}")))
-                    .group(grp)
+                    .group(grp.clone())
                     .flex_1()
                     .min_w_0()
                     .h(self.spx(58.))
@@ -297,6 +309,31 @@ impl YmApp {
                             .text_color(theme::white())
                             .child(display_title),
                     )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("qtile_pl_play_{idx}")))
+                            .flex_shrink_0()
+                            .size(self.spx(34.))
+                            .rounded_full()
+                            .bg(theme::accent_gold())
+                            .hover(|s| s.bg(theme::accent_gold_hover()))
+                            .active(|s| s.opacity(0.8))
+                            .opacity(0.0)
+                            .group_hover(grp, |s| s.opacity(1.0))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                let c = this.core.clone();
+                                this.rt.spawn(async move {
+                                    c.play_playlist_by_id(owner, kind).await;
+                                });
+                                cx.notify();
+                            }))
+                            .child(icon(Icon::Play, self.s(14.0), theme::text_on_accent())),
+                    )
                     .into_any_element(),
             );
         }
@@ -313,13 +350,68 @@ impl YmApp {
             quick_grid = quick_grid.child(row);
         }
 
-        let mut body = div()
-            .flex()
-            .flex_col()
-            .gap_6()
-            .px_6()
-            .pb_8()
-            .child(mood_bar);
+        let show_no_plus_banner =
+            !self.auth_busy && self.ui.account.as_ref().is_some_and(|a| !a.has_active_plus());
+
+        let mut body = div().flex().flex_col().gap_6().px_6().pb_8();
+        if show_no_plus_banner {
+            body = body.child(
+                div()
+                    .px_4()
+                    .py_2p5()
+                    .rounded(px(10.))
+                    .bg(theme::with_alpha(theme::accent_gold(), 0.10))
+                    .border_1()
+                    .border_color(theme::with_alpha(theme::accent_gold(), 0.28))
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(icon(Icon::Star, self.s(15.0), theme::accent_gold()))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme::text_primary())
+                                    .child(
+                                        "Подписка Яндекс Плюс неактивна — часть треков и Lossless могут быть недоступны",
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("home_plus_profile_btn")
+                            .flex_shrink_0()
+                            .px_3()
+                            .h(self.spx(28.))
+                            .rounded_full()
+                            .bg(theme::with_alpha(theme::accent_gold(), 0.20))
+                            .hover(|s| s.bg(theme::with_alpha(theme::accent_gold(), 0.32)))
+                            .active(|s| s.opacity(0.8))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .text_xs()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(theme::accent_gold())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.navigate(Page::Profile, cx);
+                            }))
+                            .child("Профиль"),
+                    ),
+            );
+        }
+        body = body.child(mood_bar);
 
         // Saved user Wave Presets strip right on Home for 1-click launch!
         if !self.ui.settings.wave_presets.is_empty() {
@@ -337,11 +429,11 @@ impl YmApp {
                         .child("МОИ ПРЕСЕТЫ:"),
                 );
             for (pi, pr) in self.ui.settings.wave_presets.iter().enumerate() {
-                let seeds = pr.seeds.clone();
-                let name = pr.name.clone();
-                let sub = pr.subtitle.clone();
-                let cov = pr.cover_url.clone();
-                let active_now = self.ui.wave_active && self.active_wave_seeds == pr.seeds;
+                let pr_clone = pr.clone();
+                let active_now = self.ui.wave_active
+                    && (self.active_wave_preset_id.as_deref() == Some(pr.id.as_str())
+                        || (self.active_wave_preset_id.is_none()
+                            && self.active_wave_seeds == pr.seeds));
                 preset_row = preset_row.child(
                     div()
                         .id(SharedString::from(format!("home_wp_{pi}")))
@@ -365,13 +457,7 @@ impl YmApp {
                         .hover(|s| s.bg(theme::with_alpha(theme::accent_gold(), 0.17)))
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.start_wave_full(
-                                seeds.clone(),
-                                name.clone(),
-                                Some(sub.clone()),
-                                cov.clone(),
-                                cx,
-                            );
+                            this.launch_wave_preset(pr_clone.clone(), cx);
                         }))
                         .child(icon(Icon::StarFilled, self.s(12.0), theme::accent_gold()))
                         .child(
@@ -948,18 +1034,30 @@ impl YmApp {
                                     .child(self.cover_img(pl.cover_url(300), 158.0, 7.0))
                                     .child(
                                         div()
+                                            .id(SharedString::from(format!("c_pl_play_{bi}_{ei}")))
                                             .absolute()
                                             .right_2()
                                             .bottom_2()
                                             .size(self.spx(42.))
                                             .rounded_full()
                                             .bg(theme::accent_gold())
+                                            .hover(|s| s.bg(theme::accent_gold_hover()))
+                                            .active(|s| s.opacity(0.8))
                                             .shadow(soft_card_shadow())
                                             .opacity(0.0)
                                             .group_hover(grp, |s| s.opacity(1.0))
+                                            .cursor_pointer()
                                             .flex()
                                             .items_center()
                                             .justify_center()
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                let c = this.core.clone();
+                                                this.rt.spawn(async move {
+                                                    c.play_playlist_by_id(owner, kind).await;
+                                                });
+                                                cx.notify();
+                                            }))
                                             .child(icon(
                                                 Icon::Play,
                                                 self.s(18.0),
@@ -1017,6 +1115,7 @@ impl YmApp {
                     .pb_2();
                 for (ei, alb) in items.iter().take(10).enumerate() {
                     let aid = alb.id.clone();
+                    let alb_id_play = alb.id.clone();
                     let grp = SharedString::from(format!("card_nr_{bi}_{ei}"));
                     let rmb_key = album_key(&alb.id);
                     let display_title = self.item_display_name(&rmb_key, &alb.title);
@@ -1067,18 +1166,31 @@ impl YmApp {
                                     .child(self.cover_img(alb.cover_url(300), 158.0, 7.0))
                                     .child(
                                         div()
+                                            .id(SharedString::from(format!("c_nr_play_{bi}_{ei}")))
                                             .absolute()
                                             .right_2()
                                             .bottom_2()
                                             .size(self.spx(42.))
                                             .rounded_full()
                                             .bg(theme::accent_gold())
+                                            .hover(|s| s.bg(theme::accent_gold_hover()))
+                                            .active(|s| s.opacity(0.8))
                                             .shadow(soft_card_shadow())
                                             .opacity(0.0)
                                             .group_hover(grp, |s| s.opacity(1.0))
+                                            .cursor_pointer()
                                             .flex()
                                             .items_center()
                                             .justify_center()
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                let c = this.core.clone();
+                                                let alb_id = alb_id_play.clone();
+                                                this.rt.spawn(async move {
+                                                    c.play_album_by_id(alb_id).await;
+                                                });
+                                                cx.notify();
+                                            }))
                                             .child(icon(
                                                 Icon::Play,
                                                 self.s(18.0),
@@ -1226,6 +1338,10 @@ impl YmApp {
 
         let is_blocked_ym = self.is_track_blocked_by_ym(track);
         let red = theme::danger_red();
+        let menu_open = self
+            .context_menu
+            .as_ref()
+            .is_some_and(|m| m.track.id == track.id && m.index == idx);
 
         div()
             .id(SharedString::from(format!("hchart_{bi}_{idx}")))
@@ -1242,7 +1358,9 @@ impl YmApp {
                     .border_1()
                     .border_color(theme::with_alpha(red, 0.36))
             })
-            .when(!is_blocked_ym && is_cur, |d| d.bg(theme::bg_row_active()))
+            .when(!is_blocked_ym && (is_cur || menu_open), |d| {
+                d.bg(theme::bg_row_active())
+            })
             .hover(move |s| {
                 if is_blocked_ym {
                     s.bg(theme::with_alpha(red, 0.19))
@@ -1359,6 +1477,31 @@ impl YmApp {
                     .text_xs()
                     .text_color(theme::text_muted())
                     .child(format_mmss(track.duration_secs())),
+            )
+            .child(
+                div()
+                    .id(SharedString::from(format!("hchart_menu_{bi}_{idx}")))
+                    .flex_shrink_0()
+                    .p_1()
+                    .rounded_full()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme::bg_chip()))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            this.open_track_menu_from_source(source, idx, None, ev.position, cx);
+                        }),
+                    )
+                    .child(icon(
+                        Icon::More,
+                        self.s(15.0),
+                        if menu_open {
+                            theme::white()
+                        } else {
+                            theme::text_muted()
+                        },
+                    )),
             )
     }
 

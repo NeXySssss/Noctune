@@ -271,6 +271,7 @@ impl YmApp {
                         .active(|s| s.opacity(0.8))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.live_pos_secs = ts;
+                            this.ui.position_secs = ts;
                             this.lyrics_user_cooldown = 0.0;
                             let c = this.core.clone();
                             this.rt.spawn(async move { c.seek_secs(ts).await });
