@@ -17,7 +17,7 @@ mod wave;
 pub use ai_playlist::{
     AiPlaylistRequest, AiPlaylistTrack, BpmBand, EnergyArc, GeneratedAiPlaylist,
 };
-pub use jam::{JamIncomingEvent, JamRole, JamSnapshot, JamWireMessage};
+pub use jam::{JamIncomingEvent, JamRole, JamSnapshot, JamTransport, JamWireMessage};
 pub use stats::{ListeningStatsReport, TopArtistStat, TopTrackStat};
 pub use types::{CombineMode, CoreNotification, PlayerUiState};
 

@@ -161,7 +161,7 @@ impl YmApp {
             (m.pip_lyrics, Some(8), "PiP текст", "PiP текст", "pip текст лирика мини окно плавающий текст lyrics", "Плавающее мини-окно с текстом песни".into(), Icon::Lyrics, PowerAction::TogglePipLyrics),
             (m.ab_loop, None, "A–B петля", "A–B петля", "a–b петля a-b ab loop повтор отрезок цикл фрагмент", ab_sub, Icon::Repeat, PowerAction::ToggleCycleAbLoop),
             (true, Some(9), "Бэкап", "Сохранить бэкап", "бэкап backup экспорт сохранить резервная копия json", "Экспорт настроек, тегов и оценок в JSON".into(), Icon::Offline, PowerAction::ExportBackup),
-            (m.jam_enabled, Some(10), "Jam комната", "Создать Jam-комнату", "jam комната джем совместное прослушивание хост сеть", "Совместное прослушивание в реальном времени".into(), Icon::Link, PowerAction::StartJamHost),
+            (m.jam_enabled, Some(10), "Jam комната", "Создать Jam-комнату", "jam комната джем совместное прослушивание хост сеть nostr p2p quic", "Бесплатная комната по коду (Nostr E2E + P2P QUIC)".into(), Icon::Link, PowerAction::StartJamHost),
         ];
 
         if query.is_empty() {

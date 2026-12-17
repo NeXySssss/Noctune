@@ -9,7 +9,7 @@ use gpui::{
 };
 use std::path::PathBuf;
 use ym_cache::ModulesConfig;
-use ym_core::{CombineMode, JamRole};
+use ym_core::{CombineMode, JamRole, JamTransport};
 
 const TOTAL_MODULES: usize = 19;
 
@@ -50,7 +50,7 @@ const MODULES: &[ModRow] = &[
     (ModulesTab::Library, "trashbin", "mod_sw_trashbin", Icon::Dislike,
      "Чёрный список (Trashbin)", "Автоматический пропуск заблокированных артистов и треков", true),
     (ModulesTab::Sync, "jam", "mod_sw_jam", Icon::Link,
-     "Noctune Jam (Совместная комната)", "Синхронное прослушивание по локальной сети или VPN через WebSocket", true),
+     "Noctune Jam (Совместная комната)", "Бесплатные комнаты по короткому коду (Nostr E2E + прямой P2P QUIC) или LAN", true),
     (ModulesTab::Sync, "dynamic_lights", "mod_sw_dynamic_lights", Icon::StarFilled,
      "Динамическая подсветка (WLED / Home Assistant)", "Цвет обложки текущего трека на LED-ленты и светильники", true),
     (ModulesTab::Sync, "backup", "", Icon::Offline,
@@ -383,8 +383,18 @@ impl YmApp {
                 format!("{} скрыто", m.blocked_artists.len() + m.blocked_tracks.len())
             }
             "jam" => match self.ui.jam.role {
-                JamRole::Host => format!("Host :{}", m.jam_port),
-                JamRole::Guest => format!("Гость · {}", self.ui.jam.peer_count),
+                JamRole::Host => match self.ui.jam.transport {
+                    JamTransport::HybridP2p => format!("P2P · {} · {}", self.ui.jam.room_code, self.ui.jam.peer_count),
+                    JamTransport::HybridNostr => format!("{} · {}", self.ui.jam.room_code, self.ui.jam.peer_count),
+                    JamTransport::LanWs => format!("LAN :{} · {}", m.jam_port, self.ui.jam.peer_count),
+                    JamTransport::Off => String::new(),
+                },
+                JamRole::Guest => match self.ui.jam.transport {
+                    JamTransport::HybridP2p => format!("P2P · {}", self.ui.jam.room_code),
+                    JamTransport::HybridNostr => format!("Nostr · {}", self.ui.jam.room_code),
+                    JamTransport::LanWs => format!("LAN · {}", self.ui.jam.peer_count),
+                    JamTransport::Off => String::new(),
+                },
                 JamRole::Off => String::new(),
             },
             "dynamic_lights" if m.dynamic_lights && (!m.wled_url.trim().is_empty() || !m.ha_url.trim().is_empty()) => {
@@ -1047,50 +1057,193 @@ impl YmApp {
             JamRole::Host => format!("Хост · участников: {}", jam.peer_count),
             JamRole::Guest => format!("Гость · участников: {}", jam.peer_count),
         };
-        let st_s = if jam.status.is_empty() { role } else { format!("{role} · {}", jam.status) };
-        let mut sh = drawer().child(sec_t(st_s));
-        if !jam.room_url.is_empty() {
-            sh = sh.child(box_lbl(jam.room_url.clone()));
+        let badge: Option<(&'static str, Hsla)> = match jam.transport {
+            JamTransport::HybridP2p => Some(("P2P QUIC", theme::badge_green())),
+            JamTransport::HybridNostr => Some(("Nostr E2E", theme::accent_gold())),
+            JamTransport::LanWs => Some(("LAN WebSocket", theme::text_secondary())),
+            JamTransport::Off => None,
+        };
+
+        let mut hdr = btw().child(
+            row(8.)
+                .child(lbl(role, theme::white(), FontWeight::SEMIBOLD))
+                .when_some(badge, |r, (b_lbl, b_col)| {
+                    r.child(
+                        div()
+                            .h(px(20.))
+                            .px_2()
+                            .rounded(px(6.))
+                            .bg(theme::with_alpha(b_col, 0.16))
+                            .border_1()
+                            .border_color(theme::with_alpha(b_col, 0.36))
+                            .flex()
+                            .items_center()
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(b_col)
+                            .whitespace_nowrap()
+                            .child(b_lbl),
+                    )
+                }),
+        );
+        if !jam.status.is_empty() {
+            hdr = hdr.child(mut_t(jam.status.clone()));
         }
+
+        let mut sh = drawer().child(hdr);
+
+        if jam.role != JamRole::Off && !jam.room_url.is_empty() {
+            let share_val = jam.room_url.clone();
+            let is_code = !jam.room_code.is_empty();
+            let copy_val = share_val.clone();
+            let copy_toast = if is_code {
+                "Код комнаты скопирован"
+            } else {
+                "Ссылка Jam-комнаты скопирована"
+            };
+            sh = sh.child(
+                div()
+                    .id("mod_jam_code_box")
+                    .w_full()
+                    .px_3()
+                    .py_2()
+                    .rounded(px(8.))
+                    .bg(theme::bg_input())
+                    .border_1()
+                    .border_color(theme::hairline())
+                    .hover(|s| s.border_color(theme::with_alpha(theme::accent_gold(), 0.45)))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .on_click(cx.listener(move |t, _, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(copy_val.clone()));
+                        t.show_toast(copy_toast);
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .when(is_code, |d| {
+                                d.text_sm()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(theme::accent_gold())
+                            })
+                            .when(!is_code, |d| {
+                                d.text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme::white())
+                            })
+                            .child(share_val),
+                    )
+                    .child(mut_t("Нажми, чтобы скопировать")),
+            );
+        }
+
         let ctrl = match jam.role {
             JamRole::Off => {
-                let h_cb = cx.listener(|t, _, _, cx| { t.core.start_jam_host(); cx.notify(); });
-                let j_cb = cx.listener(|t, _, _, cx| { t.core.join_jam_room(t.module_jam_url_input.trim().to_string()); cx.notify(); });
+                let h_cb = cx.listener(|t, _, _, cx| {
+                    t.core.start_jam_host();
+                    cx.notify();
+                });
+                let lan_cb = cx.listener(|t, _, _, cx| {
+                    t.core.start_jam_lan_host();
+                    cx.notify();
+                });
+                let j_cb = cx.listener(|t, _, _, cx| {
+                    t.core.join_jam_room(t.module_jam_url_input.trim().to_string());
+                    cx.notify();
+                });
                 let u_in = self.inp(
                     ModInputSpec {
                         id: "mod_jam_url_in",
                         label: "",
                         field: ActiveField::ModuleJamUrl,
                         val: &self.module_jam_url_input,
-                        ph: "ws://192.168.1.10:47470 — адрес комнаты",
+                        ph: "NOCT-7K4M-9P2X — код комнаты или ws://...",
                         secret: false,
                     },
                     |t| t.module_jam_url_input.clear(),
                     cx,
                 );
-                row(8.).w_full().flex_wrap()
-                    .child(pri("mod_jam_host", "Создать комнату", Some(Icon::Wave), h_cb))
-                    .child(u_in)
-                    .child(chip("mod_jam_join", "Подключиться", Some(Icon::Link), j_cb))
+                col(8.)
+                    .w_full()
+                    .child(
+                        row(8.)
+                            .w_full()
+                            .flex_wrap()
+                            .child(pri("mod_jam_host", "Создать комнату", Some(Icon::Wave), h_cb))
+                            .child(u_in)
+                            .child(chip("mod_jam_join", "Войти", Some(Icon::Link), j_cb)),
+                    )
+                    .child(
+                        btw()
+                            .child(mut_t(
+                                "Бесплатно без VPN: мгновенный старт через Nostr E2E + авто-апгрейд в прямой P2P QUIC",
+                            ))
+                            .child(chip(
+                                "mod_jam_lan_host",
+                                "Локальная сеть (LAN)",
+                                Some(Icon::Link),
+                                lan_cb,
+                            )),
+                    )
             }
             JamRole::Host => {
                 let url = jam.room_url.clone();
+                let is_code = !jam.room_code.is_empty();
+                let btn_lbl = if is_code { "Копировать код" } else { "Копировать ссылку" };
+                let toast = if is_code {
+                    "Код комнаты скопирован"
+                } else {
+                    "Ссылка Jam-комнаты скопирована"
+                };
                 let c_cb = cx.listener(move |t, _, _, cx| {
                     if !url.is_empty() {
                         cx.write_to_clipboard(ClipboardItem::new_string(url.clone()));
-                        t.show_toast("Ссылка Jam-комнаты скопирована");
+                        t.show_toast(toast);
                         cx.notify();
                     }
                 });
-                let s_cb = cx.listener(|t, _, _, cx| { t.core.stop_jam(); cx.notify(); });
+                let s_cb = cx.listener(|t, _, _, cx| {
+                    t.core.stop_jam();
+                    cx.notify();
+                });
                 row(8.)
-                    .child(pri("mod_jam_copy", "Копировать ссылку", Some(Icon::Link), c_cb))
+                    .child(pri("mod_jam_copy", btn_lbl, Some(Icon::Link), c_cb))
                     .child(dng("mod_jam_stop", "Остановить", Icon::Close, s_cb))
             }
-            JamRole::Guest => row(8.).child(dng(
-                "mod_jam_stop", "Отключиться", Icon::Close,
-                cx.listener(|t, _, _, cx| { t.core.stop_jam(); cx.notify(); }),
-            )),
+            JamRole::Guest => {
+                let url = jam.room_url.clone();
+                let is_code = !jam.room_code.is_empty();
+                let c_cb = cx.listener(move |t, _, _, cx| {
+                    if !url.is_empty() {
+                        cx.write_to_clipboard(ClipboardItem::new_string(url.clone()));
+                        t.show_toast(if is_code {
+                            "Код комнаты скопирован"
+                        } else {
+                            "Ссылка Jam-комнаты скопирована"
+                        });
+                        cx.notify();
+                    }
+                });
+                row(8.)
+                    .when(!jam.room_url.is_empty(), |r| {
+                        r.child(chip("mod_jam_guest_copy", "Копировать код", Some(Icon::Link), c_cb))
+                    })
+                    .child(dng(
+                        "mod_jam_stop",
+                        "Отключиться",
+                        Icon::Close,
+                        cx.listener(|t, _, _, cx| {
+                            t.core.stop_jam();
+                            cx.notify();
+                        }),
+                    ))
+            }
         };
         sh.child(ctrl)
     }

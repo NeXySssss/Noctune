@@ -664,17 +664,48 @@ impl PlayerCore {
             is_playing: st.is_playing,
             queue: st.queue.clone(),
             queue_index: st.queue_index,
+            sent_at_ms: chrono::Utc::now().timestamp_millis(),
         }
     }
 
+    /// Starts the default global free Hybrid room (Nostr E2E + lazy `iroh` P2P QUIC).
     pub fn start_jam_host(self: &Arc<Self>) {
+        if !self.state.read().settings.modules.jam_enabled {
+            self.emit(CoreNotification::Toast(
+                "Сначала включи модуль «Noctune Jam»".into(),
+            ));
+            return;
+        }
+        let initial = self.build_jam_sync_msg();
+        match self
+            .jam
+            .start_hybrid_host(&self.rt_handle, initial, self.jam_event_tx.clone())
+        {
+            Ok(snap) => {
+                self.state.write().jam = snap.clone();
+                self.emit(CoreNotification::JamUpdated(snap.clone()));
+                self.emit(CoreNotification::Toast(format!(
+                    "Комната создана: {} (Nostr E2E + P2P)",
+                    snap.room_code
+                )));
+            }
+            Err(e) => {
+                self.emit(CoreNotification::Toast(format!(
+                    "Не удалось создать Jam-комнату: {e}"
+                )));
+            }
+        }
+    }
+
+    /// Starts a LAN-only WebSocket host on the configured `jam_port`.
+    pub fn start_jam_lan_host(self: &Arc<Self>) {
         let (jam_on, port) = {
             let st = self.state.read();
             (st.settings.modules.jam_enabled, st.settings.modules.jam_port)
         };
         if !jam_on {
             self.emit(CoreNotification::Toast(
-                "Сначала включи модуль «Совместное прослушивание (Jam)»".into(),
+                "Сначала включи модуль «Noctune Jam»".into(),
             ));
             return;
         }
@@ -687,28 +718,30 @@ impl PlayerCore {
                 self.state.write().jam = snap.clone();
                 self.emit(CoreNotification::JamUpdated(snap.clone()));
                 self.emit(CoreNotification::Toast(format!(
-                    "Jam-комната запущена: {}",
+                    "LAN Jam запущен: {}",
                     snap.room_url
                 )));
             }
             Err(e) => {
                 self.emit(CoreNotification::Toast(format!(
-                    "Не удалось запустить Jam: {e}"
+                    "Не удалось запустить LAN Jam: {e}"
                 )));
             }
         }
     }
 
-    pub fn join_jam_room(self: &Arc<Self>, url: String) {
+    pub fn join_jam_room(self: &Arc<Self>, url_or_code: String) {
         if !self.state.read().settings.modules.jam_enabled {
             self.emit(CoreNotification::Toast(
-                "Сначала включи модуль «Совместное прослушивание (Jam)»".into(),
+                "Сначала включи модуль «Noctune Jam»".into(),
             ));
             return;
         }
-        let trimmed = url.trim().to_string();
+        let trimmed = url_or_code.trim().to_string();
         if trimmed.is_empty() {
-            self.emit(CoreNotification::Toast("Укажи адрес Jam-комнаты".into()));
+            self.emit(CoreNotification::Toast(
+                "Введи код комнаты (NOCT-XXXX-XXXX) или ws:// адрес".into(),
+            ));
             return;
         }
         {
