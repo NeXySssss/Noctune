@@ -5,6 +5,7 @@ use gpui::{
     linear_color_stop, linear_gradient, point, prelude::*, px, rgb, size,
 };
 use std::f32::consts::TAU;
+use ym_audio::AudioBeatSnapshot;
 use ym_cache::settings::CatCoat;
 
 pub(crate) const HEIGHT: f32 = 48.0;
@@ -113,8 +114,8 @@ fn light_color(hue: f32, index: usize, time: f32, intensity: f32) -> Hsla {
     let offset = turns - 0.095 * (TAU * turns).sin();
     gpui::hsla(
         (hue + offset).rem_euclid(1.0),
-        0.86 + intensity * 0.12,
-        0.42 + intensity * 0.30,
+        0.84 + intensity * 0.15,
+        0.24 + intensity * 0.52,
         1.0,
     )
 }
@@ -423,8 +424,11 @@ struct LightPulse {
     bidirectional: bool,
     /// Distance travelled in normalized wire units (`0.0..=1.15`).
     travel: f32,
+    speed: f32,
+    width: f32,
     strength: f32,
     hue_shift: f32,
+    is_snare: bool,
 }
 
 impl LightPulse {
@@ -436,8 +440,7 @@ impl LightPulse {
         } else {
             (self.origin - u) - self.travel
         };
-        let width = 0.085;
-        let wave = (-(dist * dist) / (2.0 * width * width)).exp();
+        let wave = (-(dist * dist) / (2.0 * self.width * self.width)).exp();
         let life = (1.0 - (self.travel / 1.15)).clamp(0.0, 1.0);
         wave * self.strength * life
     }
@@ -446,15 +449,21 @@ impl LightPulse {
 #[derive(Default)]
 struct AudioReact {
     bands: [f32; 32],
+    band_floor: [f32; 32],
+    band_excess: [f32; 32],
+    dyn_bands: [f32; 3],
     bass_avg: f32,
-    mid_avg: f32,
     high_avg: f32,
+    kick_flash: f32,
+    snare_flash: f32,
     bass_hit: f32,
     mid_energy: f32,
-    high_energy: f32,
+    kick_parity: usize,
     kick_cooldown: f32,
     sparkle_cooldown: f32,
     pulse_pattern: u8,
+    last_kick_seq: Option<u32>,
+    last_snare_seq: Option<u32>,
     pulses: Vec<LightPulse>,
     sparkles: Vec<f32>,
     wire_bounce: f32,
@@ -465,18 +474,22 @@ struct AudioReact {
 impl AudioReact {
     fn reset(&mut self) {
         self.bands = [0.0; 32];
+        self.band_floor = [0.0; 32];
+        self.band_excess = [0.0; 32];
+        self.dyn_bands = [0.0; 3];
         self.bass_avg = 0.0;
-        self.mid_avg = 0.0;
         self.high_avg = 0.0;
+        self.kick_flash = 0.0;
+        self.snare_flash = 0.0;
         self.bass_hit = 0.0;
         self.mid_energy = 0.0;
-        self.high_energy = 0.0;
         self.kick_cooldown = 0.0;
         self.sparkle_cooldown = 0.0;
         self.pulses.clear();
         self.sparkles.fill(0.0);
         self.wire_bounce = 0.0;
         self.wire_vel = 0.0;
+        // Preserve monotonic last_kick_seq / last_snare_seq so the first beat after resume fires.
     }
 
     fn next_rand(&mut self) -> usize {
@@ -491,24 +504,65 @@ impl AudioReact {
         x as usize
     }
 
-    fn spawn_pulse(&mut self, strength: f32) {
-        let (origin, bidirectional, hue_shift) = match self.pulse_pattern % 4 {
-            0 => (0.5, true, 0.055),
-            1 => (0.0, false, -0.065),
-            2 => (0.5, true, 0.085),
-            _ => (1.0, false, -0.045),
+    fn spawn_pulse(&mut self, strength: f32, is_snare: bool) {
+        let (origin, bidirectional, hue_shift, speed, width) = if is_snare {
+            let from_left = self.pulse_pattern.is_multiple_of(2);
+            (
+                if from_left { 0.0 } else { 1.0 },
+                false,
+                if from_left { 0.09 } else { -0.09 },
+                2.85,
+                0.075,
+            )
+        } else {
+            let pat = match self.pulse_pattern % 4 {
+                0 => (0.5, true, 0.065, 2.45, 0.095),
+                1 => (0.0, false, -0.075, 2.55, 0.090),
+                2 => (0.5, true, 0.090, 2.45, 0.095),
+                _ => (1.0, false, -0.055, 2.55, 0.090),
+            };
+            self.pulse_pattern = self.pulse_pattern.wrapping_add(1);
+            pat
         };
-        self.pulse_pattern = self.pulse_pattern.wrapping_add(1);
-        if self.pulses.len() >= 6 {
+        if self.pulses.len() >= 8 {
             self.pulses.remove(0);
         }
         self.pulses.push(LightPulse {
             origin,
             bidirectional,
             travel: 0.0,
+            speed,
+            width,
             strength: strength.clamp(0.45, 1.0),
             hue_shift,
+            is_snare,
         });
+    }
+
+    fn trigger_kick(&mut self, strength: f32) {
+        let s = strength.clamp(0.50, 1.0);
+        self.kick_parity ^= 1;
+        self.kick_flash = self.kick_flash.max(s);
+        self.bass_hit = self.bass_hit.max(s);
+        self.wire_vel += s * 30.0;
+        self.spawn_pulse(s, false);
+    }
+
+    fn trigger_snare(&mut self, strength: f32, bulb_count: usize) {
+        let s = strength.clamp(0.45, 1.0);
+        self.snare_flash = self.snare_flash.max(s);
+        self.spawn_pulse(s * 0.92, true);
+        if bulb_count > 0 {
+            let count = if s > 0.75 { 6 } else { 4 };
+            let target_parity = self.kick_parity ^ 1;
+            for _ in 0..count {
+                let mut idx = self.next_rand() % bulb_count;
+                if bulb_count > 1 && idx % 2 != target_parity {
+                    idx = (idx + 1) % bulb_count;
+                }
+                self.sparkles[idx] = self.sparkles[idx].max(s);
+            }
+        }
     }
 
     fn step(
@@ -516,6 +570,7 @@ impl AudioReact {
         dt: f32,
         bulb_count: usize,
         spectrum: Option<&[f32; 32]>,
+        beat: Option<AudioBeatSnapshot>,
         beat_triggered: bool,
         rms: f32,
     ) {
@@ -525,43 +580,124 @@ impl AudioReact {
 
         // Advance active shockwaves & sparkles
         for p in &mut self.pulses {
-            p.travel += dt * 1.65;
+            p.travel += dt * p.speed;
         }
         self.pulses.retain(|p| p.travel < 1.15);
         for s in &mut self.sparkles {
-            *s = (*s - dt * 6.8).max(0.0);
+            *s = (*s - dt * 8.2).max(0.0);
         }
         self.kick_cooldown = (self.kick_cooldown - dt).max(0.0);
         self.sparkle_cooldown = (self.sparkle_cooldown - dt).max(0.0);
 
-        let Some(raw) = spectrum else {
-            // Smoothly decay when no spectrum is supplied (e.g. paused or scalar-only tests)
-            for b in &mut self.bands {
-                *b = theme::damp(*b, 0.0, 9.0, dt);
+        // Snappy punch decay so fast double-kicks (120..180 ms) dip visibly between hits!
+        self.kick_flash = theme::damp(self.kick_flash, 0.0, 15.0, dt);
+        if self.kick_flash < 0.004 {
+            self.kick_flash = 0.0;
+        }
+        self.snare_flash = theme::damp(self.snare_flash, 0.0, 19.0, dt);
+        if self.snare_flash < 0.004 {
+            self.snare_flash = 0.0;
+        }
+        self.bass_hit = theme::damp(self.bass_hit, 0.0, 12.0, dt);
+        if self.bass_hit < 0.004 {
+            self.bass_hit = 0.0;
+        }
+
+        // Update 32-band per-band excess above each band's rolling floor so mastered tracks
+        // don't pin the whole strip at 0.85 constant brightness.
+        if let Some(raw) = spectrum {
+            for i in 0..32 {
+                let v = if raw[i].is_finite() {
+                    raw[i].clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let rate = if v > self.bands[i] { 48.0 } else { 11.5 };
+                self.bands[i] = theme::damp(self.bands[i], v, rate, dt);
+                let floor_rate = if v < self.band_floor[i] { 5.5 } else { 1.4 };
+                self.band_floor[i] = theme::damp(self.band_floor[i], v, floor_rate, dt);
+                let excess = ((v - self.band_floor[i]).max(0.0) * 3.8).clamp(0.0, 1.0);
+                let ex_rate = if excess > self.band_excess[i] {
+                    52.0
+                } else {
+                    13.0
+                };
+                self.band_excess[i] = theme::damp(self.band_excess[i], excess, ex_rate, dt);
             }
-            self.bass_hit = theme::damp(self.bass_hit, 0.0, 11.0, dt);
+        } else {
+            for i in 0..32 {
+                self.bands[i] = theme::damp(self.bands[i], 0.0, 10.0, dt);
+                self.band_floor[i] = theme::damp(self.band_floor[i], 0.0, 6.0, dt);
+                self.band_excess[i] = theme::damp(self.band_excess[i], 0.0, 12.0, dt);
+            }
+        }
+
+        // Primary path: lock-free audio-thread 3-band linear PCM onset detector (zero swallowed beats!)
+        if let Some(snap) = beat {
+            for (dst, &src) in self.dyn_bands.iter_mut().zip(snap.bands.iter()) {
+                let v = if src.is_finite() {
+                    src.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let rate = if v > *dst { 55.0 } else { 14.0 };
+                *dst = theme::damp(*dst, v, rate, dt);
+            }
+            self.mid_energy = theme::damp(self.mid_energy, self.dyn_bands[1], 14.0, dt);
+
+            let kick_event = match self.last_kick_seq {
+                Some(prev) if prev != snap.kick_seq => {
+                    self.last_kick_seq = Some(snap.kick_seq);
+                    true
+                }
+                None => {
+                    self.last_kick_seq = Some(snap.kick_seq);
+                    false
+                }
+                _ => false,
+            };
+            let snare_event = match self.last_snare_seq {
+                Some(prev) if prev != snap.snare_seq => {
+                    self.last_snare_seq = Some(snap.snare_seq);
+                    true
+                }
+                None => {
+                    self.last_snare_seq = Some(snap.snare_seq);
+                    false
+                }
+                _ => false,
+            };
+
+            if kick_event {
+                self.kick_cooldown = 0.075;
+                self.trigger_kick(snap.kick_strength);
+            } else if beat_triggered && self.kick_cooldown <= 0.0 && rms > 0.01 {
+                self.kick_cooldown = 0.085;
+                self.trigger_kick((0.58 + self.dyn_bands[0] * 0.35).clamp(0.58, 0.95));
+            }
+            if snare_event {
+                self.trigger_snare(snap.snare_strength, bulb_count);
+            }
+
+            self.step_wire_spring(dt);
+            return;
+        }
+
+        // Decay linear band envelopes when no beat telemetry is attached
+        for dst in &mut self.dyn_bands {
+            *dst = theme::damp(*dst, 0.0, 12.0, dt);
+        }
+
+        let Some(_) = spectrum else {
             self.mid_energy = theme::damp(self.mid_energy, 0.0, 8.0, dt);
-            self.high_energy = theme::damp(self.high_energy, 0.0, 10.0, dt);
             if beat_triggered && rms > 0.008 {
-                self.bass_hit = 0.82;
-                self.wire_vel += 18.0;
-                self.spawn_pulse(0.82);
+                self.trigger_kick(0.82);
             }
             self.step_wire_spring(dt);
             return;
         };
 
-        // Fast-attack, snappy-release 32-band ballistics
-        for (dst, &src) in self.bands.iter_mut().zip(raw.iter()) {
-            let v = if src.is_finite() {
-                src.clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-            let rate = if v > *dst { 44.0 } else { 10.5 };
-            *dst = theme::damp(*dst, v, rate, dt);
-        }
-
+        // Fallback spectral-flux path when only FFT spectrum is provided (e.g. unit tests)
         let avg_slice = |slice: &[f32]| -> f32 {
             if slice.is_empty() {
                 0.0
@@ -577,12 +713,9 @@ impl AudioReact {
         let high_flux = (high - self.high_avg).max(0.0);
 
         self.bass_avg = theme::damp(self.bass_avg, bass, 2.4, dt);
-        self.mid_avg = theme::damp(self.mid_avg, mid, 1.8, dt);
         self.high_avg = theme::damp(self.high_avg, high, 3.0, dt);
         self.mid_energy = theme::damp(self.mid_energy, mid, 14.0, dt);
-        self.high_energy = theme::damp(self.high_energy, high, 20.0, dt);
 
-        // Kick / 808 detection via spectral bass flux OR DJ beat grid
         let flux_kick = bass > 0.24 && bass_flux > 0.085;
         let kick_strength = if flux_kick {
             (bass_flux * 3.8 + bass * 0.45).clamp(0.50, 1.0)
@@ -593,23 +726,14 @@ impl AudioReact {
         };
 
         if kick_strength > 0.0 && self.kick_cooldown <= 0.0 {
-            self.kick_cooldown = 0.135;
-            self.bass_hit = self.bass_hit.max(kick_strength);
-            self.wire_vel += kick_strength * 26.0;
-            self.spawn_pulse(kick_strength);
-        } else {
-            self.bass_hit = theme::damp(self.bass_hit, (bass * 0.25).min(0.25), 11.5, dt);
+            self.kick_cooldown = 0.085;
+            self.trigger_kick(kick_strength);
         }
 
-        // Crisp snare / hi-hat starlight sparkles across 2..4 bulbs
         if high > 0.20 && high_flux > 0.075 && self.sparkle_cooldown <= 0.0 && bulb_count > 0 {
             self.sparkle_cooldown = 0.075;
-            let count = if high_flux > 0.16 { 4 } else { 2 };
             let amp = (0.55 + high_flux * 2.8).clamp(0.55, 1.0);
-            for _ in 0..count {
-                let idx = self.next_rand() % bulb_count;
-                self.sparkles[idx] = self.sparkles[idx].max(amp);
-            }
+            self.trigger_snare(amp, bulb_count);
         }
 
         self.step_wire_spring(dt);
@@ -617,9 +741,9 @@ impl AudioReact {
 
     fn step_wire_spring(&mut self, dt: f32) {
         let clamped_dt = dt.min(0.05);
-        // Critically-underdamped spring for subtle tactile bass cord thump (max 2.2px sag)
-        let stiffness = 175.0;
-        let damping = 16.0;
+        // Critically-underdamped spring for crisp tactile bass cord thump (max 2.2px sag)
+        let stiffness = 210.0;
+        let damping = 18.0;
         let accel = -stiffness * self.wire_bounce - damping * self.wire_vel;
         self.wire_vel += accel * clamped_dt;
         self.wire_bounce = (self.wire_bounce + self.wire_vel * clamped_dt).clamp(0.0, 2.2);
@@ -629,32 +753,51 @@ impl AudioReact {
         }
     }
 
-    /// Sample mirrored live frequency energy at normalized wire position `u` (`0.0..=1.0`).
-    /// Center bulbs ride deep bass/kick, mid-span bulbs follow vocals/guitars, edges shimmer on highs.
-    fn band_at(&self, u: f32) -> f32 {
+    /// Sample mirrored local spectral excess above rolling floor at normalized wire position `u`.
+    fn band_excess_at(&self, u: f32) -> f32 {
         let center_dist = ((u - 0.5).abs() * 2.0).clamp(0.0, 1.0);
         let pos = center_dist * 26.0;
         let lo = (pos.floor() as usize).min(30);
         let frac = pos - lo as f32;
-        self.bands[lo] * (1.0 - frac) + self.bands[lo + 1] * frac
+        self.band_excess[lo] * (1.0 - frac) + self.band_excess[lo + 1] * frac
     }
 
-    /// Combined traveling shockwave brightness & subtle harmonic hue shift at `u`.
-    fn pulse_at(&self, u: f32) -> (f32, f32) {
-        let mut amp = 0.0f32;
+    /// Sample mirrored linear 3-band dynamic energy squared (center = bass, mid = vocals, edge = highs).
+    fn linear_band_at(&self, u: f32) -> f32 {
+        let d = ((u - 0.5).abs() * 2.0).clamp(0.0, 1.0);
+        let raw = if d < 0.5 {
+            let t = d * 2.0;
+            self.dyn_bands[0] * (1.0 - t) + self.dyn_bands[1] * t
+        } else {
+            let t = (d - 0.5) * 2.0;
+            self.dyn_bands[1] * (1.0 - t) + self.dyn_bands[2] * t
+        };
+        raw * raw
+    }
+
+    /// Combined traveling kick & snare shockwave amplitudes + harmonic hue shift at `u`.
+    fn pulse_at(&self, u: f32) -> (f32, f32, f32) {
+        let mut kick_amp = 0.0f32;
+        let mut snare_amp = 0.0f32;
         let mut hue = 0.0f32;
         for p in &self.pulses {
             let s = p.sample(u);
             if s > 0.005 {
-                amp += s;
+                if p.is_snare {
+                    snare_amp += s;
+                } else {
+                    kick_amp += s;
+                }
                 hue += s * p.hue_shift;
             }
         }
-        (amp.min(1.0), hue.clamp(-0.10, 0.10))
+        (kick_amp.min(1.0), snare_amp.min(1.0), hue.clamp(-0.12, 0.12))
     }
 
     fn has_active_energy(&self) -> bool {
         !self.pulses.is_empty()
+            || self.kick_flash > 0.01
+            || self.snare_flash > 0.01
             || self.bass_hit > 0.01
             || self.wire_bounce > 0.01
             || self.sparkles.iter().any(|&s| s > 0.01)
@@ -672,6 +815,7 @@ pub(crate) struct Garland {
     color: Option<Hsla>,
     power: f32,
     clock: f32,
+    using_audio_beats: bool,
 }
 
 pub(crate) struct GarlandInput<'a> {
@@ -680,6 +824,7 @@ pub(crate) struct GarlandInput<'a> {
     pub(crate) ambient: Option<Hsla>,
     pub(crate) rms: Option<f32>,
     pub(crate) spectrum: Option<&'a [f32; 32]>,
+    pub(crate) beat: Option<AudioBeatSnapshot>,
     pub(crate) beat_phase: Option<f64>,
     pub(crate) cat_enabled: bool,
 }
@@ -718,12 +863,13 @@ impl Garland {
             ambient,
             rms,
             spectrum: None,
+            beat: None,
             beat_phase,
             cat_enabled,
         })
     }
 
-    /// Live 32-band spectral + beat-reactive step locked to monitor VSync while audio plays.
+    /// Live 32-band spectral + audio-thread onset step locked to monitor VSync while audio plays.
     pub(crate) fn step_audio(&mut self, input: GarlandInput<'_>) -> bool {
         let GarlandInput {
             width,
@@ -731,6 +877,7 @@ impl Garland {
             ambient,
             rms,
             spectrum,
+            beat,
             beat_phase,
             cat_enabled,
         } = input;
@@ -743,21 +890,23 @@ impl Garland {
         );
         let count = (width / 49.0).round().clamp(6.0, 120.0) as usize;
         self.bulbs.resize(count, Bulb::default());
+        self.using_audio_beats = beat.is_some() && beat_phase.is_none();
         if let Some(level) = rms {
             let prev_group = self.blink.group;
             let prev_age = self.blink.age;
             self.blink.step(dt, level, beat_phase);
             let beat_fired = self.blink.group != prev_group
                 || (prev_age.is_none() && self.blink.age.is_some());
-            self.audio.step(dt, count, spectrum, beat_fired, level);
-            // Travelling light wave glides gently on verses and speeds up during drops.
-            let tempo_boost = 1.0 + self.audio.mid_energy * 0.85 + self.audio.bass_hit * 0.75;
+            self.audio
+                .step(dt, count, spectrum, beat, beat_fired, level);
+            // Travelling light wave glides gently on verses and speeds up on kicks & choruses.
+            let tempo_boost = 1.0 + self.audio.mid_energy * 0.90 + self.audio.kick_flash * 1.15;
             self.clock = (self.clock + dt * tempo_boost) % 12.;
         } else if self.power == 0. {
             self.blink = Blink::default();
             self.audio.reset();
         } else {
-            self.audio.step(dt, count, None, false, 0.0);
+            self.audio.step(dt, count, None, None, false, 0.0);
         }
         let wire = Wire::with_bounce(width, count, self.audio.wire_bounce * self.power);
         let target = ambient
@@ -785,6 +934,53 @@ impl Garland {
         }
         moving |= self.cat.step(width, dt, wire, &mut self.bulbs, cat_enabled);
         moving
+    }
+
+    /// Compute per-bulb intensity, bloom flare, white-hot tint, scale pop, and hue shift.
+    /// Keeps inter-beat floor moody (`~0.16..0.28`) so every kick and snare slams cleanly to `1.00`.
+    fn bulb_visual(&self, index: usize, bulb: Bulb, master: f32, beat: f32) -> (f32, f32, f32, f32, f32) {
+        let count_f = self.bulbs.len().max(1) as f32;
+        let u = (index as f32 + 0.5) / count_f;
+        let spec_excess = self.audio.band_excess_at(u);
+        let dyn_band = self.audio.linear_band_at(u);
+        let (kick_pulse, snare_pulse, pulse_hue) = self.audio.pulse_at(u);
+        let sparkle = self.audio.sparkles.get(index).copied().unwrap_or(0.0);
+        let wave = 0.5 + 0.5 * (self.clock * TAU / 3.0 - index as f32 * 0.83).cos();
+
+        let is_kick_group = index % 2 == self.audio.kick_parity;
+        let center_weight = 1.0 - ((u - 0.5).abs() * 2.0) * 0.28;
+        let kick_group = if is_kick_group { 1.0 } else { 0.34 };
+        let snare_group = if !is_kick_group { 1.0 } else { 0.28 };
+
+        let kick_punch =
+            self.audio.kick_flash * 0.74 * kick_group * center_weight + kick_pulse * 0.76;
+        let snare_punch =
+            self.audio.snare_flash * 0.72 * snare_group + snare_pulse * 0.68 + sparkle * 0.80;
+
+        // Resting idle between beats stays moody (~0.14..0.28) so beat hits create huge visual contrast.
+        let rest_floor = 0.11 + 0.08 * wave + spec_excess * 0.24 + dyn_band * 0.16;
+        let intensity = (rest_floor
+            + kick_punch
+            + snare_punch
+            + if self.using_audio_beats { 0.0 } else { 0.18 * beat }
+            + bulb.hover * 0.22)
+            .clamp(0.0, 1.0);
+
+        let flare = (kick_punch * 0.92 + snare_punch * 0.98 + spec_excess * 0.25).clamp(0.0, 1.0);
+        let white_mix = (snare_punch * 0.52 + kick_pulse * 0.22).clamp(0.0, 0.62);
+        let audio_pop = if bulb.broken {
+            0.0
+        } else {
+            (kick_punch * 0.20 + snare_punch * 0.16 + spec_excess * 0.06).min(0.26) * master
+        };
+        (intensity, flare, white_mix, audio_pop, pulse_hue)
+    }
+
+    #[cfg(test)]
+    fn bulb_intensity_at(&self, index: usize) -> f32 {
+        let master = theme::smoothstep(self.power);
+        let bulb = self.bulbs.get(index).copied().unwrap_or_default();
+        self.bulb_visual(index, bulb, master, 0.0).0 * master
     }
 
     pub(crate) fn has_interactive_motion(&self) -> bool {
@@ -815,7 +1011,6 @@ impl Garland {
             .age
             .map_or(0., |age| 1. - theme::smoothstep(age / 0.20));
         let bass_hit = self.audio.bass_hit * master;
-        let count_f = self.bulbs.len().max(1) as f32;
         let mut strip = div()
             .absolute()
             .top_0()
@@ -833,35 +1028,19 @@ impl Garland {
         let base = self.color.unwrap_or_else(theme::accent_gold);
         for (i, &bulb) in self.bulbs.iter().enumerate() {
             let (x, y) = wire.socket(i);
-            let u = (i as f32 + 0.5) / count_f;
-            let spec = self.audio.band_at(u);
-            let (pulse, pulse_hue) = self.audio.pulse_at(u);
-            let sparkle = self.audio.sparkles.get(i).copied().unwrap_or(0.0);
-            let power = master * self.blink.power(i) * if bulb.broken { 0.12 } else { 1.0 };
-            let shape = Shape::at(i);
-            let wave = 0.5 + 0.5 * (clock * TAU / 3.0 - i as f32 * 0.83).cos();
-            // Rich dynamic contrast: moody cozy glow in quiet intros, explosive full-wattage bloom on drops!
-            let spectral_drive = spec.powf(1.15) * 0.58 + self.level * 0.16;
-            let intensity = (0.14
-                + 0.14 * wave
-                + spectral_drive
-                + 0.56 * pulse
-                + 0.20 * bass_hit
-                + 0.14 * beat
-                + 0.60 * sparkle
-                + bulb.hover * 0.22)
-                .clamp(0.0, 1.0);
-            let flare = (pulse * 0.82 + sparkle * 0.95 + bass_hit * 0.42 + spec * 0.28)
-                .clamp(0.0, 1.0)
-                * power;
-            let audio_pop = if bulb.broken {
-                0.0
+            let blink_mask = if self.using_audio_beats {
+                1.0
             } else {
-                (spec * 0.08 + pulse * 0.13 + bass_hit * 0.06 + sparkle * 0.07).min(0.18) * master
+                self.blink.power(i)
             };
+            let power = master * blink_mask * if bulb.broken { 0.12 } else { 1.0 };
+            let shape = Shape::at(i);
+            let (intensity, raw_flare, white_mix, audio_pop, pulse_hue) =
+                self.bulb_visual(i, bulb, master, beat);
+            let flare = raw_flare * power;
             let raw_color = light_color(base.h + pulse_hue, i, clock, intensity);
-            let vivid_color = if sparkle > 0.15 {
-                theme::lerp_hsla(raw_color, theme::white(), (sparkle * 0.55).min(0.55))
+            let vivid_color = if white_mix > 0.05 {
+                theme::lerp_hsla(raw_color, theme::white(), white_mix)
             } else {
                 raw_color
             };
@@ -997,7 +1176,7 @@ fn paint_bulb(
             ));
         }
     }
-    let scale = (bulb.scale() * (1.0 + audio_pop)).min(1.24);
+    let scale = (bulb.scale() * (0.94 + audio_pop)).min(1.24);
     if scale < 0.01 {
         return;
     }
@@ -1006,22 +1185,22 @@ fn paint_bulb(
     let glass = rect(15. - half, 6., 2. * half, height * scale);
     let radius = px(half);
     let halo = |blur: f32, spread: f32, alpha: f32| BoxShadow {
-        color: theme::with_alpha(color, (alpha * (power + flare * 0.45) * scale).min(0.98)),
+        color: theme::with_alpha(color, (alpha * (power * 0.72 + flare * 0.68) * scale).min(0.98)),
         offset: point(px(0.), px(1.)),
         blur_radius: px(blur),
         spread_radius: px(spread),
         inset: false,
     };
     if power > 0.0 && !bulb.broken {
-        let outer_blur = 16.0 + flare * 16.0;
-        let outer_spread = 4.0 + flare * 7.0;
-        let inner_blur = 6.0 + flare * 5.0;
+        let outer_blur = 12.0 + flare * 24.0;
+        let outer_spread = 2.0 + flare * 10.0;
+        let inner_blur = 5.0 + flare * 7.0;
         window.paint_drop_shadows(
             glass,
             radius.into(),
             &[
-                halo(outer_blur, outer_spread, 0.44 + flare * 0.28),
-                halo(inner_blur, 1.0 + flare * 2.0, 0.85),
+                halo(outer_blur, outer_spread, 0.36 + flare * 0.46),
+                halo(inner_blur, 0.5 + flare * 3.0, 0.85),
             ],
         );
     }
@@ -1468,6 +1647,7 @@ mod tests {
                 ambient: None,
                 rms: Some(0.05),
                 spectrum: Some(&quiet),
+                beat: None,
                 beat_phase: None,
                 cat_enabled: false,
             });
@@ -1487,6 +1667,7 @@ mod tests {
             ambient: None,
             rms: Some(0.32),
             spectrum: Some(&kick),
+            beat: None,
             beat_phase: None,
             cat_enabled: false,
         });
@@ -1507,10 +1688,131 @@ mod tests {
                 ambient: None,
                 rms: None,
                 spectrum: None,
+                beat: None,
                 beat_phase: None,
                 cat_enabled: false,
             });
         }
         assert!(!lights.has_interactive_motion());
+    }
+
+    #[test]
+    fn mastered_pcm_pipeline_captures_every_beat_with_high_visual_contrast() {
+        use std::f32::consts::PI;
+        use ym_audio::sink::OutputShared;
+        use ym_audio::OUTPUT_SAMPLE_RATE;
+
+        let sr = OUTPUT_SAMPLE_RATE as f32;
+        let shared = OutputShared::new(1.0);
+        let mut lights = Garland::default();
+
+        // Warm up Garland power to 1.0 with continuous loud 808 + synth pad
+        let kick_times = [0.50f32, 0.96, 1.12, 1.58, 2.04];
+        let snare_times = [0.73f32, 1.35, 1.81];
+        let total_secs = 2.40f32;
+        let frame_dt = 1.0 / 60.0;
+        let frames_per_ui = (sr * frame_dt).round() as usize;
+        let mut noise_state = 0x9e37_79b9u32;
+
+        let mut sample_idx = 0usize;
+        let mut kick_peaks = vec![0.0f32; kick_times.len()];
+        let mut snare_peaks = vec![0.0f32; snare_times.len()];
+        let mut between_beat_samples = Vec::new();
+
+        let ui_steps = (total_secs / frame_dt).round() as usize;
+        for step in 0..ui_steps {
+            let mut pcm = Vec::with_capacity(frames_per_ui * 2);
+            let mut power_sum = 0.0f32;
+            for _ in 0..frames_per_ui {
+                let t = sample_idx as f32 / sr;
+                let mut s = 0.24 * (2.0 * PI * 60.0 * t).sin()
+                    + 0.11 * (2.0 * PI * 330.0 * t).sin();
+                for &kt in &kick_times {
+                    let dt = t - kt;
+                    if (0.0..0.085).contains(&dt) {
+                        let env = (-dt * 34.0).exp();
+                        let freq = 52.0 + 110.0 * (-dt * 45.0).exp();
+                        s += 0.68 * env * (2.0 * PI * freq * dt).sin();
+                    }
+                }
+                for &st in &snare_times {
+                    let dt = t - st;
+                    if (0.0..0.075).contains(&dt) {
+                        noise_state = noise_state.wrapping_mul(1664525).wrapping_add(1013904223);
+                        let white = ((noise_state >> 9) as f32 / (1u32 << 23) as f32) * 2.0 - 1.0;
+                        s += 0.55 * (-dt * 42.0).exp() * white;
+                    }
+                }
+                let limited = (s * 1.35).tanh() * 0.92;
+                power_sum += limited * limited;
+                pcm.push(limited);
+                pcm.push(limited);
+                sample_idx += 1;
+            }
+            shared.update_spectrum(&pcm);
+            let rms = (power_sum / frames_per_ui as f32).sqrt();
+            let spec = shared.spectrum();
+            let beat = shared.audio_beat();
+
+            lights.step_audio(GarlandInput {
+                width: 1000.0,
+                dt: frame_dt,
+                ambient: None,
+                rms: Some(rms),
+                spectrum: Some(&spec),
+                beat: Some(beat),
+                beat_phase: None,
+                cat_enabled: false,
+            });
+
+            let t_now = (step + 1) as f32 * frame_dt;
+            let max_bulb = (0..lights.bulbs.len())
+                .map(|i| lights.bulb_intensity_at(i))
+                .fold(0.0f32, f32::max);
+            let avg_bulb = (0..lights.bulbs.len())
+                .map(|i| lights.bulb_intensity_at(i))
+                .sum::<f32>()
+                / lights.bulbs.len().max(1) as f32;
+
+            for (idx, &kt) in kick_times.iter().enumerate() {
+                if t_now >= kt && t_now <= kt + 0.08 {
+                    kick_peaks[idx] = kick_peaks[idx].max(max_bulb);
+                }
+            }
+            for (idx, &st) in snare_times.iter().enumerate() {
+                if t_now >= st && t_now <= st + 0.08 {
+                    snare_peaks[idx] = snare_peaks[idx].max(max_bulb);
+                }
+            }
+            // Measure resting floor between beats (e.g. 0.36..0.46s before first kick,
+            // and mid-groove gaps at least 140ms away from any beat)
+            if t_now > 0.36
+                && kick_times.iter().all(|&kt| (t_now - kt).abs() > 0.14)
+                && snare_times.iter().all(|&st| (t_now - st).abs() > 0.14)
+            {
+                between_beat_samples.push(avg_bulb);
+            }
+        }
+
+        let rest_avg = between_beat_samples.iter().sum::<f32>()
+            / between_beat_samples.len().max(1) as f32;
+        for (idx, &peak) in kick_peaks.iter().enumerate() {
+            assert!(
+                peak > 0.85,
+                "kick #{idx} at {:.2}s was swallowed! peak={peak:.3}, rest={rest_avg:.3}",
+                kick_times[idx]
+            );
+            assert!(
+                peak - rest_avg > 0.55,
+                "kick #{idx} contrast too flat! peak={peak:.3}, rest={rest_avg:.3}"
+            );
+        }
+        for (idx, &peak) in snare_peaks.iter().enumerate() {
+            assert!(
+                peak > 0.85,
+                "snare #{idx} at {:.2}s was swallowed! peak={peak:.3}, rest={rest_avg:.3}",
+                snare_times[idx]
+            );
+        }
     }
 }

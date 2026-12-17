@@ -383,6 +383,11 @@ impl AudioEngine {
         self.shared.spectrum()
     }
 
+    /// Lock-free audio-thread beat onset counters and adaptive linear `[bass, mid, high]` bands.
+    pub fn audio_beat(&self) -> crate::sink::AudioBeatSnapshot {
+        self.shared.audio_beat()
+    }
+
     pub fn snapshot(&self) -> AudioTelemetry {
         let mut snap = self.telemetry.lock().clone();
         let total_frames =

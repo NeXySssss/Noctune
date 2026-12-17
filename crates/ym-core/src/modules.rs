@@ -18,6 +18,11 @@ impl PlayerCore {
         self.audio.spectrum()
     }
 
+    /// Lock-free audio-thread beat onset counters and adaptive linear `[bass, mid, high]` energy.
+    pub fn audio_beat(&self) -> ym_audio::AudioBeatSnapshot {
+        self.audio.audio_beat()
+    }
+
     /// Mutate and persist `settings.modules` atomically, notifying listeners.
     pub fn mutate_modules(&self, f: impl FnOnce(&mut ModulesConfig)) {
         {

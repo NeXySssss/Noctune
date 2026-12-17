@@ -1683,6 +1683,7 @@ impl YmApp {
                 self.ui.current_track.is_some() && self.ui.is_playing && !self.ui.is_buffering;
             let rms = playing_lights.then(|| self.core.signal_level());
             let spec = playing_lights.then(|| self.core.spectrum());
+            let beat = playing_lights.then(|| self.core.audio_beat());
             let beat_phase = self
                 .ui
                 .current_track
@@ -1697,6 +1698,7 @@ impl YmApp {
                 ambient: self.current_ambient(),
                 rms,
                 spectrum: spec.as_ref(),
+                beat,
                 beat_phase,
                 cat_enabled: self.ui.settings.holiday_cat_repairs,
             });
