@@ -15,18 +15,23 @@ impl YmApp {
     // ─────────────────────────── Right Island (Spotify Now Playing / Queue / Lyrics / EQ) ───────────────────────────
 
     pub(super) fn render_right_island(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let tab_btn = |id: &'static str, label: &'static str, t: RightTab, cx: &mut Context<Self>| {
+        let mode = self.layout_mode();
+        let tab_btn = |id: &'static str, label: &'static str, t: RightTab, seg: bool, cx: &mut Context<Self>| {
             let active = self.right_tab == t;
             div()
                 .id(id)
-                .px_2p5()
-                .py_1()
-                .rounded_full()
+                .when(seg, |d| d.flex_1().h(px(26.)).rounded(px(7.)))
+                .when(!seg, |d| d.px_2p5().py_1().rounded_full())
+                .flex()
+                .items_center()
+                .justify_center()
                 .cursor_pointer()
                 .text_xs()
                 .font_weight(FontWeight::SEMIBOLD)
                 .bg(if active {
                     theme::white()
+                } else if seg {
+                    rgba(0x00000000).into()
                 } else {
                     theme::bg_chip()
                 })
@@ -49,42 +54,120 @@ impl YmApp {
                 .child(label)
         };
 
-        let header = div()
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap_2()
-            .px_4()
-            .pt_4()
-            .pb_3()
-            .child(
+        let header: Option<gpui::Div> = match mode {
+            ym_cache::LayoutMode::Classic => Some(
                 div()
-                    .flex_1()
-                    .min_w_0()
                     .flex()
-                    .flex_wrap()
                     .items_center()
-                    .gap_1p5()
-                    .child(tab_btn("rt_np", "Трек", RightTab::NowPlaying, cx))
-                    .child(tab_btn("rt_q", "Очередь", RightTab::Queue, cx))
-                    .child(tab_btn("rt_l", "Текст", RightTab::Lyrics, cx))
-                    .child(tab_btn("rt_eq", "EQ", RightTab::Eq, cx)),
-            )
-            .child(
+                    .justify_between()
+                    .gap_2()
+                    .px_4()
+                    .pt_4()
+                    .pb_3()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_1p5()
+                            .child(tab_btn("rt_np", "Трек", RightTab::NowPlaying, false, cx))
+                            .child(tab_btn("rt_q", "Очередь", RightTab::Queue, false, cx))
+                            .child(tab_btn("rt_l", "Текст", RightTab::Lyrics, false, cx))
+                            .child(tab_btn("rt_eq", "EQ", RightTab::Eq, false, cx)),
+                    )
+                    .child(
+                        div()
+                            .id("rt_close")
+                            .p_1()
+                            .rounded_full()
+                            .hover(|s| s.bg(theme::bg_row_hover()))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.right_open = false;
+                                cx.notify();
+                            }))
+                            .child(icon(Icon::Close, 14.0, theme::text_secondary())),
+                    ),
+            ),
+            ym_cache::LayoutMode::RightPlayer => Some(
                 div()
-                    .id("rt_close")
-                    .p_1()
-                    .rounded_full()
-                    .hover(|s| s.bg(theme::bg_row_hover()))
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.right_open = false;
-                        cx.notify();
-                    }))
-                    .child(icon(Icon::Close, 14.0, theme::text_secondary())),
-            );
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .px_3()
+                    .pt_3()
+                    .pb_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .p(px(3.))
+                            .rounded(px(9.))
+                            .bg(theme::bg_recessed())
+                            .border_1()
+                            .border_color(theme::hairline())
+                            .flex()
+                            .items_center()
+                            .gap_0p5()
+                            .child(tab_btn("rt_np", "Плеер", RightTab::NowPlaying, true, cx))
+                            .child(tab_btn("rt_q", "Очередь", RightTab::Queue, true, cx))
+                            .child(tab_btn("rt_l", "Текст", RightTab::Lyrics, true, cx))
+                            .child(tab_btn("rt_eq", "EQ", RightTab::Eq, true, cx)),
+                    ),
+            ),
+            ym_cache::LayoutMode::MobileHub => match self.right_tab {
+                RightTab::Menu | RightTab::Library | RightTab::NowPlaying => None,
+                RightTab::Queue => Some(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .px_4()
+                        .pt_4()
+                        .pb_2()
+                        .child(
+                            div()
+                                .text_base()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(theme::white())
+                                .child("Очередь"),
+                        ),
+                ),
+                RightTab::Lyrics | RightTab::Eq => Some(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .px_3()
+                        .pt_3()
+                        .pb_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .p(px(3.))
+                                .rounded(px(9.))
+                                .bg(theme::bg_recessed())
+                                .border_1()
+                                .border_color(theme::hairline())
+                                .flex()
+                                .items_center()
+                                .gap_0p5()
+                                .child(tab_btn("rt_l", "Текст", RightTab::Lyrics, true, cx))
+                                .child(tab_btn("rt_eq", "Эквалайзер", RightTab::Eq, true, cx)),
+                        ),
+                ),
+            },
+        };
 
         let content: gpui::Div = match self.right_tab {
+            RightTab::Menu => self.render_mobile_menu_tab(cx),
+            RightTab::Library => div(),
             RightTab::NowPlaying => {
                 let speed_pitch_card = if self.ui.settings.modules.speed_pitch {
                     let cur_speed = if self.ui.playback_speed > 0.0 {
@@ -364,120 +447,138 @@ impl YmApp {
                     None
                 };
 
-                let mut col = div().flex().flex_col().gap_4().px_4().pb_4();
+                let mut col = div()
+                    .flex()
+                    .flex_col()
+                    .gap_4()
+                    .px_4()
+                    .when(mode == ym_cache::LayoutMode::MobileHub, |d| d.pt_3())
+                    .pb_4();
+                if mode != ym_cache::LayoutMode::Classic {
+                    col = col.child(self.render_mobile_player_section(
+                        mode == ym_cache::LayoutMode::MobileHub,
+                        cx,
+                    ));
+                }
                 if let Some(ref cur) = self.ui.current_track {
-                    let liked = self.ui.liked_ids.contains(&cur.id);
-                    let tr_like = cur.clone();
-                    let (_, _, eff_rp_w) = self.effective_pane_widths();
-                    let np_cover = ((eff_rp_w / self.ui_scale) - 34.0).clamp(140.0, 480.0);
-                    let np_album_id = cur
-                        .albums
-                        .first()
-                        .map(|a| a.id.clone())
-                        .filter(|s| !s.is_empty());
-                    let mut np_artists_row = div()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .text_sm()
-                        .text_color(theme::text_secondary());
-                    if cur.artists.is_empty() {
-                        np_artists_row = np_artists_row.child(cur.artist_names());
-                    } else {
-                        for (ai, art) in cur.artists.iter().enumerate() {
-                            if ai > 0 {
-                                np_artists_row = np_artists_row.child(div().mr_1().child(","));
+                    if mode == ym_cache::LayoutMode::Classic {
+                        let liked = self.ui.liked_ids.contains(&cur.id);
+                        let tr_like = cur.clone();
+                        let (_, _, eff_rp_w) = self.effective_pane_widths();
+                        let np_cover = ((eff_rp_w / self.ui_scale) - 34.0).clamp(140.0, 480.0);
+                        let np_album_id = cur
+                            .albums
+                            .first()
+                            .map(|a| a.id.clone())
+                            .filter(|s| !s.is_empty());
+                        let mut np_artists_row = div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .text_sm()
+                            .text_color(theme::text_secondary());
+                        if cur.artists.is_empty() {
+                            np_artists_row = np_artists_row.child(cur.artist_names());
+                        } else {
+                            for (ai, art) in cur.artists.iter().enumerate() {
+                                if ai > 0 {
+                                    np_artists_row = np_artists_row.child(div().mr_1().child(","));
+                                }
+                                let aid = art.id.clone();
+                                np_artists_row = np_artists_row.child(
+                                    div()
+                                        .id(SharedString::from(format!("np_art_{ai}")))
+                                        .when(!aid.is_empty(), |d| {
+                                            d.cursor_pointer()
+                                                .hover(|s| s.text_color(theme::white()).underline())
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.navigate(Page::Artist(aid.clone()), cx);
+                                                }))
+                                        })
+                                        .child(art.name.clone()),
+                                );
                             }
-                            let aid = art.id.clone();
-                            np_artists_row = np_artists_row.child(
-                                div()
-                                    .id(SharedString::from(format!("np_art_{ai}")))
-                                    .when(!aid.is_empty(), |d| {
-                                        d.cursor_pointer()
-                                            .hover(|s| s.text_color(theme::white()).underline())
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.navigate(Page::Artist(aid.clone()), cx);
-                                            }))
-                                    })
-                                    .child(art.name.clone()),
-                            );
                         }
+                        col = col
+                            .child(
+                                div()
+                                    .id("np_cover_fs")
+                                    .cursor_pointer()
+                                    .shadow(soft_card_shadow())
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.fullscreen = true;
+                                        this.ensure_lyrics_for_current();
+                                        cx.notify();
+                                    }))
+                                    .child(self.cover_img(cur.cover_url(300), np_cover, 10.0)),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_0p5()
+                                            .child(
+                                                div()
+                                                    .id("np_track_title")
+                                                    .truncate()
+                                                    .text_lg()
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(theme::white())
+                                                    .when_some(np_album_id, |d, aid| {
+                                                        d.cursor_pointer()
+                                                            .hover(|s| s.underline())
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    this.navigate(
+                                                                        Page::Album(aid.clone()),
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            ))
+                                                    })
+                                                    .child(cur.display_title()),
+                                            )
+                                            .child(np_artists_row),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("np_like")
+                                            .p_2()
+                                            .rounded_full()
+                                            .hover(|s| s.bg(theme::bg_row_hover()))
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(move |this, _, _, _| {
+                                                let c = this.core.clone();
+                                                let t = tr_like.clone();
+                                                this.rt.spawn(async move {
+                                                    c.toggle_like_track(t).await
+                                                });
+                                            }))
+                                            .child(icon(
+                                                if liked {
+                                                    Icon::HeartFilled
+                                                } else {
+                                                    Icon::HeartOutline
+                                                },
+                                                18.0,
+                                                if liked {
+                                                    theme::heart_red()
+                                                } else {
+                                                    theme::text_secondary()
+                                                },
+                                            )),
+                                    ),
+                            );
                     }
-                    col = col
-                        .child(
-                            div()
-                                .id("np_cover_fs")
-                                .cursor_pointer()
-                                .shadow(soft_card_shadow())
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.fullscreen = true;
-                                    this.ensure_lyrics_for_current();
-                                    cx.notify();
-                                }))
-                                .child(self.cover_img(cur.cover_url(300), np_cover, 10.0)),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .overflow_hidden()
-                                        .flex()
-                                        .flex_col()
-                                        .gap_0p5()
-                                        .child(
-                                            div()
-                                                .id("np_track_title")
-                                                .truncate()
-                                                .text_lg()
-                                                .font_weight(FontWeight::BOLD)
-                                                .text_color(theme::white())
-                                                .when_some(np_album_id, |d, aid| {
-                                                    d.cursor_pointer()
-                                                        .hover(|s| s.underline())
-                                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                                            this.navigate(
-                                                                Page::Album(aid.clone()),
-                                                                cx,
-                                                            );
-                                                        }))
-                                                })
-                                                .child(cur.display_title()),
-                                        )
-                                        .child(np_artists_row),
-                                )
-                                .child(
-                                    div()
-                                        .id("np_like")
-                                        .p_2()
-                                        .rounded_full()
-                                        .hover(|s| s.bg(theme::bg_row_hover()))
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(move |this, _, _, _| {
-                                            let c = this.core.clone();
-                                            let t = tr_like.clone();
-                                            this.rt.spawn(async move { c.toggle_like_track(t).await });
-                                        }))
-                                        .child(icon(
-                                            if liked {
-                                                Icon::HeartFilled
-                                            } else {
-                                                Icon::HeartOutline
-                                            },
-                                            18.0,
-                                            if liked {
-                                                theme::heart_red()
-                                            } else {
-                                                theme::text_secondary()
-                                            },
-                                        )),
-                                ),
-                        );
 
                     // Live Wave 999% control card right in Now Playing (Save warm session / Clone / Seamless continue)
                     if self.ui.wave_active && !self.ui.wave_generative_active {
@@ -1013,26 +1114,28 @@ impl YmApp {
                         );
                     }
                 } else {
-                    col = col.child(
-                        div()
-                            .py_12()
-                            .flex()
-                            .flex_col()
-                            .items_center()
-                            .gap_3()
-                            .child(self.cover_img(None, 160.0, 12.0))
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .text_color(theme::text_secondary())
-                                    .child("Ничего не играет"),
-                            )
-                            .child(self.action_chip(
-                                "np_wave_go",
-                                "Включить Мою волну",
-                                cx.listener(|this, _, _, cx| this.start_default_wave(cx)),
-                            )),
-                    );
+                    if mode == ym_cache::LayoutMode::Classic {
+                        col = col.child(
+                            div()
+                                .py_12()
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .gap_3()
+                                .child(self.cover_img(None, 160.0, 12.0))
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .text_color(theme::text_secondary())
+                                        .child("Ничего не играет"),
+                                )
+                                .child(self.action_chip(
+                                    "np_wave_go",
+                                    "Включить Мою волну",
+                                    cx.listener(|this, _, _, cx| this.start_default_wave(cx)),
+                                )),
+                        );
+                    }
                     if let Some(sp_card) = speed_pitch_card {
                         col = col.child(sp_card);
                     }
@@ -2014,7 +2117,9 @@ impl YmApp {
         let tab_fade = 0.45 + 0.55 * theme::smoothstep(self.right_tab_anim);
         let (_, _, width) = self.effective_pane_widths();
 
-        let body: gpui::AnyElement = if self.right_tab == RightTab::Lyrics {
+        let body: gpui::AnyElement = if self.right_tab == RightTab::Library {
+            self.render_library_panel(true, cx).into_any_element()
+        } else if self.right_tab == RightTab::Lyrics {
             let show_translate = self.ui.settings.modules.lyrics_plus;
             let show_pip = self.ui.settings.modules.pip_lyrics;
             let translate_active = self.lyrics_translate_enabled || self.lyrics_translating;
@@ -2124,10 +2229,15 @@ impl YmApp {
                     }
                 }))
                 .flex_1()
+                .min_h_0()
                 .overflow_y_scroll()
                 .child(div().opacity(tab_fade).child(content))
                 .into_any_element()
         };
+
+        let show_mini_player = mode != ym_cache::LayoutMode::Classic
+            && self.right_tab != RightTab::NowPlaying;
+        let show_mobile_tabs = mode == ym_cache::LayoutMode::MobileHub;
 
         let snow = self.ui.settings.snow_effect;
         div()
@@ -2144,8 +2254,14 @@ impl YmApp {
                     .flex()
                     .flex_col()
                     .overflow_hidden()
-                    .child(header)
-                    .child(body),
+                    .when_some(header, |d, h| d.child(h))
+                    .child(body)
+                    .when(show_mini_player, |d| {
+                        d.child(self.render_mobile_mini_player(cx))
+                    })
+                    .when(show_mobile_tabs, |d| {
+                        d.child(self.render_mobile_bottom_tabs(cx))
+                    }),
             )
             .when(snow && slide > 0.15, |d| {
                 d.child(crate::snow::render_snow_cap(71, 8.5, 10.0))

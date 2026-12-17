@@ -66,6 +66,8 @@ pub enum CollectionTab {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RightTab {
+    Menu,
+    Library,
     NowPlaying,
     Queue,
     Lyrics,

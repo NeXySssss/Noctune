@@ -105,6 +105,15 @@ pub struct WavePreset {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum LayoutMode {
+    #[default]
+    Classic,
+    RightPlayer,
+    MobileHub,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum RepeatMode {
     #[default]
@@ -287,6 +296,8 @@ pub struct AppSettings {
     pub ui_scale: f32,
     pub theme_accent: String,
     pub theme_bg: String,
+    #[serde(default)]
+    pub layout_mode: LayoutMode,
     pub holiday_lights: bool,
     pub snow_effect: bool,
     pub last_fireworks_year: Option<i32>,
@@ -334,6 +345,7 @@ impl Default for AppSettings {
             ui_scale: 1.0,
             theme_accent: "gold".to_string(),
             theme_bg: "obsidian".to_string(),
+            layout_mode: LayoutMode::Classic,
             holiday_lights: true,
             snow_effect: true,
             last_fireworks_year: None,
@@ -618,7 +630,7 @@ impl AppSettings {
 
 #[cfg(test)]
 mod tests {
-    use super::{AppSettings, ModulesConfig, NoctuneBackup, TrackBookmark, WavePresetDraft};
+    use super::{AppSettings, LayoutMode, ModulesConfig, NoctuneBackup, TrackBookmark, WavePresetDraft};
     use chrono::NaiveDate;
     use std::collections::HashMap;
     use ym_api::Track;
@@ -827,5 +839,18 @@ mod tests {
         assert_eq!(super::resolve_app_dir(fresh_base.clone()), fresh_base.join("noctune"));
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn layout_mode_roundtrip_and_backwards_compat() {
+        let legacy: AppSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(legacy.layout_mode, LayoutMode::Classic);
+
+        for mode in [LayoutMode::Classic, LayoutMode::RightPlayer, LayoutMode::MobileHub] {
+            let s = AppSettings { layout_mode: mode, ..Default::default() };
+            let raw = serde_json::to_string(&s).unwrap();
+            let parsed: AppSettings = serde_json::from_str(&raw).unwrap();
+            assert_eq!(parsed.layout_mode, mode);
+        }
     }
 }

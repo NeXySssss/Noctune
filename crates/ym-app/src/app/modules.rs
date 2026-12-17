@@ -70,6 +70,10 @@ fn mod_flag<'a>(m: &'a mut ModulesConfig, k: &str) -> Option<&'a mut bool> {
     })
 }
 
+pub(super) fn active_modules_count(m: &ModulesConfig) -> (usize, usize) {
+    (MODULES.iter().filter(|s| is_mod_on(m, s.1)).count(), TOTAL_MODULES)
+}
+
 fn is_mod_on(m: &ModulesConfig, k: &str) -> bool {
     match k {
         "speed_pitch" => m.speed_pitch, "ab_loop" => m.ab_loop, "sleep_timer" => m.sleep_timer,

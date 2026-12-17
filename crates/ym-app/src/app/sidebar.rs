@@ -180,30 +180,78 @@ impl YmApp {
                 ))
             });
 
-        // Library island (Spotify style: pinned Liked Songs + real 48x48 covers!)
+        let (sb_w, _, _) = self.effective_pane_widths();
+        let lib_island = self.render_library_panel(false, cx);
+
+        let snow = self.ui.settings.snow_effect;
+        div()
+            .w(px(sb_w))
+            .flex_shrink_0()
+            .h_full()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .relative()
+                    .w_full()
+                    .child(top_island)
+                    .when(snow, |d| d.child(crate::snow::render_snow_cap(37, 8.0, 10.0))),
+            )
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .child(lib_island)
+                    .when(snow, |d| d.child(crate::snow::render_snow_cap(53, 8.5, 10.0))),
+            )
+    }
+
+    pub(super) fn render_library_panel(
+        &self,
+        embedded_in_hub: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        // Library island (Spotify style: pinned Liked Songs + real covers!)
         let filter_pill = |id: &'static str, label: &'static str, f: SidebarFilter, cx: &mut Context<Self>| {
             let active = self.sidebar_filter == f;
             div()
                 .id(id)
-                .px_3()
-                .py_1()
-                .rounded_full()
+                .when(embedded_in_hub, |d| d.flex_1().h(px(28.)).rounded(px(7.)))
+                .when(!embedded_in_hub, |d| d.px_3().py_1().rounded_full())
+                .flex()
+                .items_center()
+                .justify_center()
                 .cursor_pointer()
                 .text_xs()
-                .font_weight(FontWeight::MEDIUM)
+                .font_weight(if active {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::MEDIUM
+                })
                 .bg(if active {
                     theme::white()
+                } else if embedded_in_hub {
+                    rgba(0x00000000).into()
                 } else {
                     theme::bg_chip()
                 })
                 .text_color(if active {
                     theme::text_dark()
+                } else if embedded_in_hub {
+                    theme::text_secondary()
                 } else {
                     theme::text_primary()
                 })
                 .hover(|s| {
                     s.bg(if active {
                         theme::white()
+                    } else if embedded_in_hub {
+                        rgba(0xffffff0c).into()
                     } else {
                         theme::bg_chip_hover()
                     })
@@ -240,105 +288,229 @@ impl YmApp {
                 }
             }))
             .flex_1()
+            .min_h_0()
             .flex()
             .flex_col()
             .gap_1()
             .overflow_y_scroll()
             .pr_1();
 
-        // Pinned "Мне нравится" card with gradient cover (just like Spotify!)
         let likes_active = self.page == Page::Collection(CollectionTab::Likes);
-        lib_list = lib_list.child(
-            div()
-                .id("lib_likes_row")
-                .flex()
-                .items_center()
-                .gap_3()
-                .p_2()
-                .rounded(px(8.))
-                .cursor_pointer()
-                .when(likes_active, |d| d.bg(theme::bg_row_active()))
-                .hover(|s| s.bg(theme::bg_row_hover()))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.navigate(Page::Collection(CollectionTab::Likes), cx);
-                }))
-                .child(self.liked_gradient_cover(46.0, 7.0))
-                .child(
-                    div()
-                        .flex_1()
-                        .overflow_hidden()
-                        .flex()
-                        .flex_col()
-                        .child(
-                            div()
-                                .text_sm()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(if likes_active {
-                                    theme::accent_gold()
-                                } else {
-                                    theme::text_primary()
-                                })
-                                .child("Мне нравится"),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(theme::text_secondary())
-                                .child(format!("Плейлист • {} треков", self.ui.liked_tracks.len())),
-                        ),
-                ),
-        );
-
-        // Pinned "Офлайн" quick entry if user has offline tracks (or always accessible)
         let off_active = self.page == Page::Collection(CollectionTab::Offline);
-        lib_list = lib_list.child(
-            div()
-                .id("lib_offline_row")
-                .flex()
-                .items_center()
-                .gap_3()
-                .p_2()
-                .rounded(px(8.))
-                .cursor_pointer()
-                .when(off_active, |d| d.bg(theme::bg_row_active()))
-                .hover(|s| s.bg(theme::bg_row_hover()))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.navigate(Page::Collection(CollectionTab::Offline), cx);
-                }))
-                .child(
-                    div()
-                        .size(px(46.))
-                        .flex_shrink_0()
-                        .rounded(px(7.))
-                        .bg(rgb(0x163826))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(icon(Icon::Offline, 20.0, theme::badge_green())),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .overflow_hidden()
-                        .flex()
-                        .flex_col()
-                        .child(
-                            div()
-                                .text_sm()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme::text_primary())
-                                .child("Офлайн"),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(theme::text_secondary())
-                                .child(format!("Скачано • {}", self.ui.offline_tracks.len())),
-                        ),
-                ),
-        );
+        if embedded_in_hub {
+            // Mobile Hub: compact side-by-side pinned Liked + Offline pair
+            lib_list = lib_list.child(
+                div()
+                    .w_full()
+                    .pb_1()
+                    .flex()
+                    .gap_2()
+                    .child(
+                        div()
+                            .id("lib_likes_row")
+                            .flex_1()
+                            .min_w_0()
+                            .p_2()
+                            .rounded(px(10.))
+                            .bg(if likes_active {
+                                theme::bg_card_hover()
+                            } else {
+                                theme::bg_card()
+                            })
+                            .border_1()
+                            .border_color(if likes_active {
+                                theme::with_alpha(theme::accent_gold(), 0.42)
+                            } else {
+                                theme::hairline()
+                            })
+                            .hover(|s| s.bg(theme::bg_card_hover()))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.navigate(Page::Collection(CollectionTab::Likes), cx);
+                            }))
+                            .child(self.liked_gradient_cover(32.0, 7.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme::white())
+                                            .child("Мне нравится"),
+                                    )
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_size(px(10.5))
+                                            .text_color(theme::text_secondary())
+                                            .child(format!("{} треков", self.ui.liked_tracks.len())),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("lib_offline_row")
+                            .flex_1()
+                            .min_w_0()
+                            .p_2()
+                            .rounded(px(10.))
+                            .bg(if off_active {
+                                theme::bg_card_hover()
+                            } else {
+                                theme::bg_card()
+                            })
+                            .border_1()
+                            .border_color(if off_active {
+                                theme::with_alpha(theme::badge_green(), 0.42)
+                            } else {
+                                theme::hairline()
+                            })
+                            .hover(|s| s.bg(theme::bg_card_hover()))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.navigate(Page::Collection(CollectionTab::Offline), cx);
+                            }))
+                            .child(
+                                div()
+                                    .size(px(32.))
+                                    .flex_shrink_0()
+                                    .rounded(px(7.))
+                                    .bg(rgb(0x163826))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(icon(Icon::Offline, 15.0, theme::badge_green())),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme::white())
+                                            .child("Офлайн"),
+                                    )
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_size(px(10.5))
+                                            .text_color(theme::text_secondary())
+                                            .child(format!("{} треков", self.ui.offline_tracks.len())),
+                                    ),
+                            ),
+                    ),
+            );
+        } else {
+            // Classic / RightPlayer sidebar: full-row pinned cards
+            lib_list = lib_list.child(
+                div()
+                    .id("lib_likes_row")
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .p_2()
+                    .rounded(px(8.))
+                    .cursor_pointer()
+                    .when(likes_active, |d| d.bg(theme::bg_row_active()))
+                    .hover(|s| s.bg(theme::bg_row_hover()))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.navigate(Page::Collection(CollectionTab::Likes), cx);
+                    }))
+                    .child(self.liked_gradient_cover(46.0, 7.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .overflow_hidden()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(if likes_active {
+                                        theme::accent_gold()
+                                    } else {
+                                        theme::text_primary()
+                                    })
+                                    .child("Мне нравится"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme::text_secondary())
+                                    .child(format!("Плейлист • {} треков", self.ui.liked_tracks.len())),
+                            ),
+                    ),
+            );
 
-        let (sb_w, _, _) = self.effective_pane_widths();
+            lib_list = lib_list.child(
+                div()
+                    .id("lib_offline_row")
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .p_2()
+                    .rounded(px(8.))
+                    .cursor_pointer()
+                    .when(off_active, |d| d.bg(theme::bg_row_active()))
+                    .hover(|s| s.bg(theme::bg_row_hover()))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.navigate(Page::Collection(CollectionTab::Offline), cx);
+                    }))
+                    .child(
+                        div()
+                            .size(px(46.))
+                            .flex_shrink_0()
+                            .rounded(px(7.))
+                            .bg(rgb(0x163826))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(icon(Icon::Offline, 20.0, theme::badge_green())),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .overflow_hidden()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme::text_primary())
+                                    .child("Офлайн"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme::text_secondary())
+                                    .child(format!("Скачано • {}", self.ui.offline_tracks.len())),
+                            ),
+                    ),
+            );
+        }
+
+        let (sb_w_raw, _, rp_w_raw) = self.effective_pane_widths();
+        let sb_w = if embedded_in_hub { rp_w_raw } else { sb_w_raw };
 
         // Folders (visible in Playlists & Albums views; click opens floating popover, drop moves item in!)
         if matches!(
@@ -758,14 +930,44 @@ impl YmApp {
             }
         }
 
+        let filter_row = if embedded_in_hub {
+            div().px_2().child(
+                div()
+                    .w_full()
+                    .p(px(3.))
+                    .rounded(px(9.))
+                    .bg(theme::bg_recessed())
+                    .border_1()
+                    .border_color(theme::hairline())
+                    .flex()
+                    .items_center()
+                    .gap_0p5()
+                    .child(filter_pill("sf_pl", "Плейлисты", SidebarFilter::Playlists, cx))
+                    .child(filter_pill("sf_alb", "Альбомы", SidebarFilter::Albums, cx))
+                    .child(filter_pill("sf_art", "Артисты", SidebarFilter::Artists, cx)),
+            )
+        } else {
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_1p5()
+                .px_2()
+                .child(filter_pill("sf_pl", "Плейлисты", SidebarFilter::Playlists, cx))
+                .child(filter_pill("sf_alb", "Альбомы", SidebarFilter::Albums, cx))
+                .child(filter_pill("sf_art", "Артисты", SidebarFilter::Artists, cx))
+        };
+
         let mut lib_island = div()
             .flex_1()
+            .min_h_0()
             .flex()
             .flex_col()
             .gap_2()
-            .p_2()
-            .rounded(px(10.))
-            .bg(theme::bg_island())
+            .when(embedded_in_hub, |d| d.px_2().pt_3().pb_1())
+            .when(!embedded_in_hub, |d| {
+                d.p_2().rounded(px(10.)).bg(theme::bg_island())
+            })
             .overflow_hidden()
             .child(
                 div()
@@ -784,12 +986,18 @@ impl YmApp {
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.navigate(Page::Collection(CollectionTab::Artists), cx);
                             }))
-                            .child(icon(Icon::Library, 18.0, theme::text_secondary()))
+                            .when(!embedded_in_hub, |d| {
+                                d.child(icon(Icon::Library, 18.0, theme::text_secondary()))
+                            })
                             .child(
                                 div()
-                                    .text_sm()
+                                    .when(embedded_in_hub, |d| {
+                                        d.text_base().text_color(theme::white())
+                                    })
+                                    .when(!embedded_in_hub, |d| {
+                                        d.text_sm().text_color(theme::text_secondary())
+                                    })
                                     .font_weight(FontWeight::BOLD)
-                                    .text_color(theme::text_secondary())
                                     .child("Медиатека"),
                             ),
                     )
@@ -860,17 +1068,7 @@ impl YmApp {
                             ),
                     ),
             )
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_1p5()
-                    .px_2()
-                    .child(filter_pill("sf_pl", "Плейлисты", SidebarFilter::Playlists, cx))
-                    .child(filter_pill("sf_alb", "Альбомы", SidebarFilter::Albums, cx))
-                    .child(filter_pill("sf_art", "Артисты", SidebarFilter::Artists, cx)),
-            );
+            .child(filter_row);
 
         if self.creating_playlist {
             lib_island = lib_island.child(
@@ -884,34 +1082,7 @@ impl YmApp {
             );
         }
 
-        lib_island = lib_island.child(lib_list);
-
-        let snow = self.ui.settings.snow_effect;
-        div()
-            .w(px(sb_w))
-            .flex_shrink_0()
-            .h_full()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(
-                div()
-                    .relative()
-                    .w_full()
-                    .child(top_island)
-                    .when(snow, |d| d.child(crate::snow::render_snow_cap(37, 8.0, 10.0))),
-            )
-            .child(
-                div()
-                    .relative()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .flex()
-                    .flex_col()
-                    .child(lib_island)
-                    .when(snow, |d| d.child(crate::snow::render_snow_cap(53, 8.5, 10.0))),
-            )
+        lib_island.child(lib_list)
     }
 
     // ─────────────────────────── Top Bar inside Center Island ───────────────────────────
@@ -1077,6 +1248,111 @@ impl YmApp {
                                 )
                             })
                             .child(icon(Icon::Settings, self.s(15.0), theme::text_secondary())),
+                    )
+                    .when(
+                        self.layout_mode() != ym_cache::LayoutMode::Classic && !self.right_open,
+                        |d| {
+                            let playing = self.ui.is_playing;
+                            let has_tr = self.ui.current_track.is_some();
+                            let title = self
+                                .ui
+                                .current_track
+                                .as_ref()
+                                .map(|t| truncate(&t.display_title(), 18))
+                                .unwrap_or_else(|| "Плеер".to_string());
+                            d.child(
+                                div()
+                                    .h(self.spx(34.))
+                                    .pl_1()
+                                    .pr_2p5()
+                                    .rounded_full()
+                                    .bg(theme::with_alpha(theme::accent_gold(), 0.16))
+                                    .border_1()
+                                    .border_color(theme::with_alpha(theme::accent_gold(), 0.36))
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(
+                                        div()
+                                            .id("top_collapsed_play")
+                                            .size(self.spx(26.))
+                                            .rounded_full()
+                                            .bg(theme::accent_gold())
+                                            .hover(|s| s.bg(theme::accent_gold_hover()))
+                                            .active(|s| s.opacity(0.75))
+                                            .cursor_pointer()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if has_tr {
+                                                    this.core.toggle_play_pause();
+                                                    cx.notify();
+                                                } else {
+                                                    this.start_default_wave(cx);
+                                                }
+                                            }))
+                                            .child(icon(
+                                                if playing { Icon::Pause } else { Icon::Play },
+                                                self.s(11.0),
+                                                theme::text_on_accent(),
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("top_collapsed_open")
+                                            .cursor_pointer()
+                                            .hover(|s| s.opacity(0.82))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.right_open = true;
+                                                this.right_tab = RightTab::NowPlaying;
+                                                this.right_tab_anim = 0.0;
+                                                cx.notify();
+                                            }))
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme::white())
+                                            .whitespace_nowrap()
+                                            .child(title),
+                                    ),
+                            )
+                        },
+                    )
+                    .child(
+                        div()
+                            .id("top_toggle_dock")
+                            .size(self.spx(34.))
+                            .rounded(px(8.))
+                            .bg(if self.right_open {
+                                theme::with_alpha(theme::accent_gold(), 0.16)
+                            } else {
+                                rgba(0x00000075).into()
+                            })
+                            .border_1()
+                            .border_color(if self.right_open {
+                                theme::with_alpha(theme::accent_gold(), 0.36)
+                            } else {
+                                theme::hairline()
+                            })
+                            .hover(|s| s.bg(theme::bg_chip_hover()))
+                            .active(|s| s.opacity(0.72))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.right_open = !this.right_open;
+                                cx.notify();
+                            }))
+                            .child(icon(
+                                Icon::PanelRight,
+                                self.s(15.0),
+                                if self.right_open {
+                                    theme::accent_gold()
+                                } else {
+                                    theme::text_secondary()
+                                },
+                            )),
                     ),
             )
     }

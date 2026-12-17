@@ -311,6 +311,202 @@ impl YmApp {
                                             .text_sm()
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(theme::text_primary())
+                                            .child("Компоновка интерфейса"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme::text_muted())
+                                            .child("Выбери один из 3 режимов расположения панелей — применяется мгновенно"),
+                                    ),
+                            )
+                            .child({
+                                let cur_mode = self.layout_mode();
+                                let accent = theme::accent_gold();
+                                let modes: [(&'static str, ym_cache::LayoutMode, &'static str, &'static str); 3] = [
+                                    (
+                                        "layout_mode_classic",
+                                        ym_cache::LayoutMode::Classic,
+                                        "Классика",
+                                        "Левый сайдбар + нижний бар плеера",
+                                    ),
+                                    (
+                                        "layout_mode_right_player",
+                                        ym_cache::LayoutMode::RightPlayer,
+                                        "Правый плеер",
+                                        "Без нижнего бара, мобильный плеер справа",
+                                    ),
+                                    (
+                                        "layout_mode_mobile_hub",
+                                        ym_cache::LayoutMode::MobileHub,
+                                        "Мобильный хаб",
+                                        "Без сайдбара и низа, всё в правом меню",
+                                    ),
+                                ];
+                                let mut row = div().flex().flex_wrap().gap_2p5();
+                                for (id, mode, title, desc) in modes {
+                                    let active = cur_mode == mode;
+                                    let hi = if active {
+                                        accent
+                                    } else {
+                                        theme::text_muted()
+                                    };
+                                    let hi_soft = if active {
+                                        theme::with_alpha(accent, 0.24)
+                                    } else {
+                                        rgba(0xffffff16).into()
+                                    };
+                                    let preview = match mode {
+                                        ym_cache::LayoutMode::Classic => div()
+                                            .w(px(86.))
+                                            .h(px(52.))
+                                            .p(px(3.))
+                                            .rounded(px(6.))
+                                            .bg(theme::bg_recessed())
+                                            .border_1()
+                                            .border_color(theme::hairline())
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(2.))
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .flex()
+                                                    .gap(px(2.))
+                                                    .child(div().w(px(16.)).h_full().rounded(px(2.)).bg(hi_soft))
+                                                    .child(div().flex_1().h_full().rounded(px(2.)).bg(rgba(0xffffff0e)))
+                                                    .child(div().w(px(18.)).h_full().rounded(px(2.)).bg(rgba(0xffffff12))),
+                                            )
+                                            .child(div().w_full().h(px(9.)).rounded(px(2.)).bg(hi)),
+                                        ym_cache::LayoutMode::RightPlayer => div()
+                                            .w(px(86.))
+                                            .h(px(52.))
+                                            .p(px(3.))
+                                            .rounded(px(6.))
+                                            .bg(theme::bg_recessed())
+                                            .border_1()
+                                            .border_color(theme::hairline())
+                                            .flex()
+                                            .gap(px(2.))
+                                            .child(div().w(px(16.)).h_full().rounded(px(2.)).bg(rgba(0xffffff12)))
+                                            .child(div().flex_1().h_full().rounded(px(2.)).bg(rgba(0xffffff0e)))
+                                            .child(
+                                                div()
+                                                    .w(px(24.))
+                                                    .h_full()
+                                                    .p(px(2.))
+                                                    .rounded(px(2.))
+                                                    .bg(hi_soft)
+                                                    .border_1()
+                                                    .border_color(hi)
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap(px(2.))
+                                                    .child(div().w_full().h(px(16.)).rounded(px(2.)).bg(hi))
+                                                    .child(div().w_full().h(px(3.)).rounded_full().bg(rgba(0xffffff38))),
+                                            ),
+                                        ym_cache::LayoutMode::MobileHub => div()
+                                            .w(px(86.))
+                                            .h(px(52.))
+                                            .p(px(3.))
+                                            .rounded(px(6.))
+                                            .bg(theme::bg_recessed())
+                                            .border_1()
+                                            .border_color(theme::hairline())
+                                            .flex()
+                                            .gap(px(2.))
+                                            .child(div().flex_1().h_full().rounded(px(2.)).bg(rgba(0xffffff0e)))
+                                            .child(
+                                                div()
+                                                    .w(px(26.))
+                                                    .h_full()
+                                                    .p(px(2.))
+                                                    .rounded(px(2.))
+                                                    .bg(hi_soft)
+                                                    .border_1()
+                                                    .border_color(hi)
+                                                    .flex()
+                                                    .flex_col()
+                                                    .justify_between()
+                                                    .child(div().w_full().h(px(18.)).rounded(px(2.)).bg(rgba(0xffffff20)))
+                                                    .child(div().w_full().h(px(7.)).rounded(px(2.)).bg(hi)),
+                                            ),
+                                    };
+                                    row = row.child(
+                                        div()
+                                            .id(id)
+                                            .flex_1()
+                                            .min_w(px(195.))
+                                            .p_3()
+                                            .rounded(px(10.))
+                                            .bg(if active {
+                                                theme::bg_chip_hover()
+                                            } else {
+                                                theme::bg_chip()
+                                            })
+                                            .border_1()
+                                            .border_color(if active {
+                                                accent
+                                            } else {
+                                                rgba(0xffffff14).into()
+                                            })
+                                            .hover(|s| s.bg(theme::bg_chip_hover()))
+                                            .cursor_pointer()
+                                            .flex()
+                                            .items_center()
+                                            .gap_3()
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.apply_layout_mode(mode, cx);
+                                            }))
+                                            .child(preview)
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap_0p5()
+                                                    .child(
+                                                        div()
+                                                            .text_sm()
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(if active {
+                                                                theme::white()
+                                                            } else {
+                                                                theme::text_primary()
+                                                            })
+                                                            .child(title),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(theme::text_muted())
+                                                            .child(desc),
+                                                    ),
+                                            ),
+                                    );
+                                }
+                                row
+                            }),
+                    )
+                    .child(
+                        div()
+                            .pt_2()
+                            .border_t_1()
+                            .border_color(theme::hairline())
+                            .flex()
+                            .flex_col()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme::text_primary())
                                             .child("Цветовая гамма"),
                                     )
                                     .child(
@@ -460,7 +656,12 @@ impl YmApp {
                                 "Сбросить панели",
                                 cx.listener(|this, _, _, cx| {
                                     this.sidebar_width = 274.0;
-                                    this.right_panel_width = 302.0;
+                                    this.right_panel_width =
+                                        if this.layout_mode() == ym_cache::LayoutMode::Classic {
+                                            302.0
+                                        } else {
+                                            356.0
+                                        };
                                     this.core.set_ui_layout(
                                         this.ui_scale,
                                         this.sidebar_width,

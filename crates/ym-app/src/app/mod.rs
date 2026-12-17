@@ -7,6 +7,7 @@ mod home;
 mod image_cache;
 mod library;
 mod lyrics;
+mod mobile_hub;
 mod modules;
 mod overlays;
 mod player_bar;
@@ -753,22 +754,34 @@ impl YmApp {
         px(v * self.ui_scale)
     }
 
-    /// Compute responsive sidebar & right-panel widths so all 3 panes ALWAYS fit inside
+    /// Compute responsive sidebar & right-panel widths so all visible panes ALWAYS fit inside
     /// `self.viewport_w` and the center island never gets crushed below 360px.
     fn effective_pane_widths(&self) -> (f32, f32, f32) {
         let vw = self.viewport_w.max(640.0);
         let right_slide = theme::smoothstep(self.right_width_anim);
-        let mut sb = self.s(self.sidebar_width);
-        let mut rp = self.s(self.right_panel_width) * right_slide;
-        let gutters = 24.0 + 8.0 * right_slide;
+        let show_left = self.layout_mode() != ym_cache::LayoutMode::MobileHub;
+        let mut sb = if show_left {
+            self.s(self.sidebar_width)
+        } else {
+            0.0
+        };
+        let min_rp_unscaled = if self.layout_mode() == ym_cache::LayoutMode::Classic {
+            240.0
+        } else {
+            290.0
+        };
+        let mut rp = self.s(self.right_panel_width.max(min_rp_unscaled)) * right_slide;
+        let gutters = if show_left { 24.0 } else { 16.0 } + 8.0 * right_slide;
         let min_center = 360.0;
         let budget = (vw - min_center - gutters).max(160.0);
 
         if sb + rp > budget {
             let ratio = budget / (sb + rp).max(1.0);
-            sb = (sb * ratio).max(150.0);
+            if show_left {
+                sb = (sb * ratio).max(150.0);
+            }
             rp = (rp * ratio).max(if right_slide > 0.01 { 180.0 * right_slide } else { 0.0 });
-            if sb + rp > budget && right_slide > 0.01 {
+            if show_left && sb + rp > budget && right_slide > 0.01 {
                 sb = (budget - rp).max(130.0);
             }
         }
@@ -1379,8 +1392,12 @@ impl YmApp {
         let playing_audio = self.ui.is_playing && !self.ui.is_buffering;
         let viz_visible = self.ui.settings.modules.visualizer
             && (self.fullscreen
-                || self.visualizer_dock_open
-                || (!self.fullscreen && self.right_open && self.right_tab == RightTab::Eq)
+                || (self.visualizer_dock_open && self.layout_mode() == ym_cache::LayoutMode::Classic)
+                || (!self.fullscreen
+                    && self.right_open
+                    && (self.right_tab == RightTab::Eq
+                        || (self.right_tab == RightTab::NowPlaying
+                            && self.layout_mode() != ym_cache::LayoutMode::Classic)))
                 || self.page == Page::Eq
                 || (self.page == Page::Modules
                     && self.expanded_module == Some("visualizer")));
@@ -1452,8 +1469,13 @@ impl Render for YmApp {
                                 this.sidebar_width = (drag.start_width + dx).clamp(190.0, 440.0);
                             }
                             ResizeEdge::Right => {
+                                let min_rp = if this.layout_mode() == ym_cache::LayoutMode::Classic {
+                                    240.0
+                                } else {
+                                    290.0
+                                };
                                 this.right_panel_width =
-                                    (drag.start_width - dx).clamp(240.0, 540.0);
+                                    (drag.start_width - dx).clamp(min_rp, 540.0);
                             }
                         }
                         cx.notify();
@@ -1513,8 +1535,12 @@ impl Render for YmApp {
         }
         let fully_fullscreen = self.fullscreen && self.fs_anim >= 1.0;
 
+        let layout_mode = self.layout_mode();
+        let show_left_sidebar = layout_mode != ym_cache::LayoutMode::MobileHub;
+        let show_bottom_player = layout_mode == ym_cache::LayoutMode::Classic;
+
         let toast_ease = theme::smoothstep(self.toast_anim);
-        let toast_bottom = 90.0 - (1.0 - toast_ease) * 16.0;
+        let toast_bottom = (if show_bottom_player { 90.0 } else { 20.0 }) - (1.0 - toast_ease) * 16.0;
 
         let mut out = root_div.flex().flex_col();
         if !fully_fullscreen {
@@ -1619,9 +1645,13 @@ impl Render for YmApp {
                 .flex()
                 .px_2()
                 .pt_2()
-                .child(self.render_sidebar(cx))
-                .child(left_handle)
-                .child(center_island);
+                .when(!show_bottom_player, |d| d.pb_2());
+            if show_left_sidebar {
+                workspace = workspace
+                    .child(self.render_sidebar(cx))
+                    .child(left_handle);
+            }
+            workspace = workspace.child(center_island);
 
             if self.right_open || self.right_width_anim > 0.01 {
                 let right_handle = div()
@@ -1668,7 +1698,10 @@ impl Render for YmApp {
             }
 
             let mut main_col = out.child(workspace);
-            if self.ui.settings.modules.visualizer && self.visualizer_dock_open && !self.fullscreen
+            if show_bottom_player
+                && self.ui.settings.modules.visualizer
+                && self.visualizer_dock_open
+                && !self.fullscreen
             {
                 let cur_style = self.ui.settings.modules.visualizer_style.clone();
                 let mode_pill = |id: &'static str, key: &'static str, label: &'static str| {
@@ -1760,7 +1793,11 @@ impl Render for YmApp {
                         ),
                 );
             }
-            out = main_col.child(self.render_player_bar("main", false, cx));
+            out = if show_bottom_player {
+                main_col.child(self.render_player_bar("main", false, cx))
+            } else {
+                main_col
+            };
         }
 
         let overlay_fade = 0.20 + 0.80 * theme::smoothstep(self.overlay_anim);
