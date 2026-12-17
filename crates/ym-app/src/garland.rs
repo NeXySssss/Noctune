@@ -416,36 +416,6 @@ impl Blink {
     }
 }
 
-#[derive(Clone, Copy)]
-struct LightPulse {
-    /// Normalized wire origin (`0.0` left, `0.5` center, `1.0` right).
-    origin: f32,
-    /// When true, expands outward both left and right from `origin`.
-    bidirectional: bool,
-    /// Distance travelled in normalized wire units (`0.0..=1.15`).
-    travel: f32,
-    speed: f32,
-    width: f32,
-    strength: f32,
-    hue_shift: f32,
-    is_snare: bool,
-}
-
-impl LightPulse {
-    fn sample(self, u: f32) -> f32 {
-        let dist = if self.bidirectional {
-            (u - self.origin).abs() - self.travel
-        } else if self.origin <= 0.5 {
-            (u - self.origin) - self.travel
-        } else {
-            (self.origin - u) - self.travel
-        };
-        let wave = (-(dist * dist) / (2.0 * self.width * self.width)).exp();
-        let life = (1.0 - (self.travel / 1.15)).clamp(0.0, 1.0);
-        wave * self.strength * life
-    }
-}
-
 #[derive(Default)]
 struct AudioReact {
     bands: [f32; 32],
@@ -461,10 +431,8 @@ struct AudioReact {
     kick_parity: usize,
     kick_cooldown: f32,
     sparkle_cooldown: f32,
-    pulse_pattern: u8,
     last_kick_seq: Option<u32>,
     last_snare_seq: Option<u32>,
-    pulses: Vec<LightPulse>,
     sparkles: Vec<f32>,
     wire_bounce: f32,
     wire_vel: f32,
@@ -485,7 +453,6 @@ impl AudioReact {
         self.mid_energy = 0.0;
         self.kick_cooldown = 0.0;
         self.sparkle_cooldown = 0.0;
-        self.pulses.clear();
         self.sparkles.fill(0.0);
         self.wire_bounce = 0.0;
         self.wire_vel = 0.0;
@@ -504,56 +471,19 @@ impl AudioReact {
         x as usize
     }
 
-    fn spawn_pulse(&mut self, strength: f32, is_snare: bool) {
-        let (origin, bidirectional, hue_shift, speed, width) = if is_snare {
-            let from_left = self.pulse_pattern.is_multiple_of(2);
-            (
-                if from_left { 0.0 } else { 1.0 },
-                false,
-                if from_left { 0.09 } else { -0.09 },
-                2.85,
-                0.075,
-            )
-        } else {
-            let pat = match self.pulse_pattern % 4 {
-                0 => (0.5, true, 0.065, 2.45, 0.095),
-                1 => (0.0, false, -0.075, 2.55, 0.090),
-                2 => (0.5, true, 0.090, 2.45, 0.095),
-                _ => (1.0, false, -0.055, 2.55, 0.090),
-            };
-            self.pulse_pattern = self.pulse_pattern.wrapping_add(1);
-            pat
-        };
-        if self.pulses.len() >= 8 {
-            self.pulses.remove(0);
-        }
-        self.pulses.push(LightPulse {
-            origin,
-            bidirectional,
-            travel: 0.0,
-            speed,
-            width,
-            strength: strength.clamp(0.45, 1.0),
-            hue_shift,
-            is_snare,
-        });
-    }
-
     fn trigger_kick(&mut self, strength: f32) {
         let s = strength.clamp(0.50, 1.0);
         self.kick_parity ^= 1;
         self.kick_flash = self.kick_flash.max(s);
         self.bass_hit = self.bass_hit.max(s);
         self.wire_vel += s * 30.0;
-        self.spawn_pulse(s, false);
     }
 
     fn trigger_snare(&mut self, strength: f32, bulb_count: usize) {
         let s = strength.clamp(0.45, 1.0);
         self.snare_flash = self.snare_flash.max(s);
-        self.spawn_pulse(s * 0.92, true);
         if bulb_count > 0 {
-            let count = if s > 0.75 { 6 } else { 4 };
+            let count = if s > 0.75 { 5 } else { 3 };
             let target_parity = self.kick_parity ^ 1;
             for _ in 0..count {
                 let mut idx = self.next_rand() % bulb_count;
@@ -578,13 +508,8 @@ impl AudioReact {
             self.sparkles.resize(bulb_count, 0.0);
         }
 
-        // Advance active shockwaves & sparkles
-        for p in &mut self.pulses {
-            p.travel += dt * p.speed;
-        }
-        self.pulses.retain(|p| p.travel < 1.15);
         for s in &mut self.sparkles {
-            *s = (*s - dt * 8.2).max(0.0);
+            *s = (*s - dt * 8.5).max(0.0);
         }
         self.kick_cooldown = (self.kick_cooldown - dt).max(0.0);
         self.sparkle_cooldown = (self.sparkle_cooldown - dt).max(0.0);
@@ -775,28 +700,8 @@ impl AudioReact {
         raw * raw
     }
 
-    /// Combined traveling kick & snare shockwave amplitudes + harmonic hue shift at `u`.
-    fn pulse_at(&self, u: f32) -> (f32, f32, f32) {
-        let mut kick_amp = 0.0f32;
-        let mut snare_amp = 0.0f32;
-        let mut hue = 0.0f32;
-        for p in &self.pulses {
-            let s = p.sample(u);
-            if s > 0.005 {
-                if p.is_snare {
-                    snare_amp += s;
-                } else {
-                    kick_amp += s;
-                }
-                hue += s * p.hue_shift;
-            }
-        }
-        (kick_amp.min(1.0), snare_amp.min(1.0), hue.clamp(-0.12, 0.12))
-    }
-
     fn has_active_energy(&self) -> bool {
-        !self.pulses.is_empty()
-            || self.kick_flash > 0.01
+        self.kick_flash > 0.01
             || self.snare_flash > 0.01
             || self.bass_hit > 0.01
             || self.wire_bounce > 0.01
@@ -937,28 +842,34 @@ impl Garland {
     }
 
     /// Compute per-bulb intensity, bloom flare, white-hot tint, scale pop, and hue shift.
-    /// Keeps inter-beat floor moody (`~0.16..0.28`) so every kick and snare slams cleanly to `1.00`.
+    /// Instantaneous symmetrical beat-locked groove (no lagging directional snakes):
+    /// moody resting glow (`~0.16..0.28`) slams straight to `1.00` right on every kick and snare.
     fn bulb_visual(&self, index: usize, bulb: Bulb, master: f32, beat: f32) -> (f32, f32, f32, f32, f32) {
         let count_f = self.bulbs.len().max(1) as f32;
         let u = (index as f32 + 0.5) / count_f;
+        let edge_dist = ((u - 0.5).abs() * 2.0).clamp(0.0, 1.0);
         let spec_excess = self.audio.band_excess_at(u);
         let dyn_band = self.audio.linear_band_at(u);
-        let (kick_pulse, snare_pulse, pulse_hue) = self.audio.pulse_at(u);
         let sparkle = self.audio.sparkles.get(index).copied().unwrap_or(0.0);
         let wave = 0.5 + 0.5 * (self.clock * TAU / 3.0 - index as f32 * 0.83).cos();
 
         let is_kick_group = index % 2 == self.audio.kick_parity;
-        let center_weight = 1.0 - ((u - 0.5).abs() * 2.0) * 0.28;
-        let kick_group = if is_kick_group { 1.0 } else { 0.34 };
-        let snare_group = if !is_kick_group { 1.0 } else { 0.28 };
+        let kick_group = if is_kick_group {
+            0.86 - 0.14 * edge_dist
+        } else {
+            0.24
+        };
+        let snare_group = if !is_kick_group {
+            0.76 + 0.12 * edge_dist
+        } else {
+            0.20
+        };
 
-        let kick_punch =
-            self.audio.kick_flash * 0.74 * kick_group * center_weight + kick_pulse * 0.76;
-        let snare_punch =
-            self.audio.snare_flash * 0.72 * snare_group + snare_pulse * 0.68 + sparkle * 0.80;
+        let kick_punch = self.audio.kick_flash * kick_group;
+        let snare_punch = self.audio.snare_flash * snare_group + sparkle * 0.78;
 
-        // Resting idle between beats stays moody (~0.14..0.28) so beat hits create huge visual contrast.
-        let rest_floor = 0.11 + 0.08 * wave + spec_excess * 0.24 + dyn_band * 0.16;
+        // Resting idle between beats stays moody (~0.15..0.28) so every hit pops cleanly.
+        let rest_floor = 0.11 + 0.08 * wave + spec_excess * 0.28 + dyn_band * 0.18;
         let intensity = (rest_floor
             + kick_punch
             + snare_punch
@@ -966,14 +877,15 @@ impl Garland {
             + bulb.hover * 0.22)
             .clamp(0.0, 1.0);
 
-        let flare = (kick_punch * 0.92 + snare_punch * 0.98 + spec_excess * 0.25).clamp(0.0, 1.0);
-        let white_mix = (snare_punch * 0.52 + kick_pulse * 0.22).clamp(0.0, 0.62);
+        let flare = (kick_punch * 0.95 + snare_punch * 0.98 + spec_excess * 0.28).clamp(0.0, 1.0);
+        let white_mix = (snare_punch * 0.50 + kick_punch * 0.18).clamp(0.0, 0.60);
+        let beat_hue = self.audio.kick_flash * 0.035 - self.audio.snare_flash * 0.025;
         let audio_pop = if bulb.broken {
             0.0
         } else {
-            (kick_punch * 0.20 + snare_punch * 0.16 + spec_excess * 0.06).min(0.26) * master
+            (kick_punch * 0.20 + snare_punch * 0.15 + spec_excess * 0.06).min(0.25) * master
         };
-        (intensity, flare, white_mix, audio_pop, pulse_hue)
+        (intensity, flare, white_mix, audio_pop, beat_hue)
     }
 
     #[cfg(test)]
@@ -1637,7 +1549,7 @@ mod tests {
     }
 
     #[test]
-    fn spectral_kick_launches_traveling_shockwave_and_cord_bounce() {
+    fn spectral_kick_triggers_instant_beat_punch_sparkles_and_cord_bounce() {
         let mut lights = Garland::default();
         let quiet = [0.04f32; 32];
         for _ in 0..30 {
@@ -1652,7 +1564,7 @@ mod tests {
                 cat_enabled: false,
             });
         }
-        assert!(lights.audio.pulses.is_empty());
+        assert!(lights.audio.kick_flash < 0.01);
 
         let mut kick = [0.08f32; 32];
         for b in &mut kick[0..5] {
@@ -1671,15 +1583,13 @@ mod tests {
             beat_phase: None,
             cat_enabled: false,
         });
-        assert!(!lights.audio.pulses.is_empty(), "kick should spawn a traveling pulse");
+        assert!(lights.audio.kick_flash > 0.5, "kick should trigger instant punch");
         assert!(lights.audio.bass_hit > 0.5);
         assert!(lights.audio.wire_bounce > 0.0 && lights.audio.wire_bounce <= 2.2);
         assert!(
             lights.audio.sparkles.iter().any(|&s| s > 0.4),
             "high-frequency burst should spawn sparkles"
         );
-        // Center pulse should sample strongly at center right after spawning
-        assert!(lights.audio.pulse_at(0.5).0 > 0.4);
         // After playback stops and fades out, interactive motion settles to false (0% CPU idle)
         for _ in 0..120 {
             lights.step_audio(GarlandInput {
