@@ -154,6 +154,7 @@ impl YmApp {
             (true, Some(3), "AI-плейлист", "AI-плейлист", "ai-плейлист ai playlist ии генерация плейлист студия", "Генерация плейлиста по текстовому описанию".into(), Icon::Star, PowerAction::Navigate(Page::AiPlaylist)),
             (true, Some(1), "Модули", "Модули", "модули modules плагины расширения spicetify", "Настройка расширений и функций Noctune".into(), Icon::Sliders, PowerAction::Navigate(Page::Modules)),
             (m.listening_stats, Some(2), "Статистика", "Статистика", "статистика stats аналитика история топ прослушивания", "История и аналитика прослушиваний".into(), Icon::History, PowerAction::Navigate(Page::Stats)),
+            (true, None, "Профиль", "Профиль и Яндекс Плюс", "профиль аккаунт плюс подписка profile plus subscription аватар", "Статус Яндекс Плюса, срок действия, опции и медиатека".into(), Icon::Artist, PowerAction::Navigate(Page::Profile)),
             (true, Some(5), "Настройки", "Настройки", "настройки settings параметры тема кэш качество звук", "Звук, тема оформления, кэш и аккаунт".into(), Icon::Settings, PowerAction::Navigate(Page::Settings)),
             (true, Some(4), "Эквалайзер", "Эквалайзер", "эквалайзер eq equalizer звук частоты бас пресеты", "10-полосный параметрический EQ".into(), Icon::Eq, PowerAction::Navigate(Page::Eq)),
             (true, Some(6), play_title, play_title, "пауза воспроизвести играть стоп play pause toggle", play_sub, play_icon, PowerAction::TogglePlayPause),

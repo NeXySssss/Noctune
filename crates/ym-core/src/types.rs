@@ -31,6 +31,8 @@ pub struct HolidayTreeArtist {
 #[derive(Debug, Clone)]
 pub enum CoreNotification {
     AuthReady(AccountStatus),
+    AccountUpdated(AccountStatus),
+    AccountUpdateFailed(String),
     AuthRequired(Option<String>),
     LibraryUpdated,
     LandingLoaded(LandingResponse),
@@ -132,6 +134,8 @@ pub struct PlayerUiState {
     pub offline_tracks: Vec<(Track, u64)>,
     pub settings: AppSettings,
     pub account: Option<AccountStatus>,
+    pub auth_method: String,
+    pub token_expires_at: Option<u64>,
     pub ynison: Option<YnisonSnapshot>,
     pub last_error: Option<String>,
     pub playback_speed: f32,

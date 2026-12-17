@@ -1229,43 +1229,86 @@ impl YmApp {
                                 .child(label),
                         )
                     })
-                    .child(
+                    .child({
+                        let profile_active = self.page == Page::Profile;
+                        let settings_active = self.page == Page::Settings;
                         div()
-                            .id("top_settings_btn")
                             .flex()
                             .items_center()
-                            .gap_2()
-                            .px(px(if narrow_top { 8.0 } else { 12.0 }))
                             .h(self.spx(34.))
                             .rounded_full()
                             .bg(rgba(0x00000075))
-                            .hover(|s| s.bg(rgba(0x000000b8)))
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.navigate(Page::Settings, cx);
-                            }))
-                            .when(!narrow_top, |d| {
-                                d.child(
-                                    div()
-                                        .size(self.spx(22.))
-                                        .rounded_full()
-                                        .bg(theme::accent_gold())
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .child(icon(Icon::Note, self.s(12.0), theme::text_on_accent())),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(theme::white())
-                                        .whitespace_nowrap()
-                                        .child(login),
-                                )
+                            .border_1()
+                            .border_color(if profile_active || settings_active {
+                                theme::with_alpha(theme::accent_gold(), 0.36)
+                            } else {
+                                rgba(0xffffff10).into()
                             })
-                            .child(icon(Icon::Settings, self.s(15.0), theme::text_secondary())),
-                    )
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .id("top_profile_btn")
+                                    .h_full()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .pl(px(5.0))
+                                    .pr(px(if narrow_top { 6.0 } else { 10.0 }))
+                                    .when(profile_active, |d| {
+                                        d.bg(theme::with_alpha(theme::accent_gold(), 0.16))
+                                    })
+                                    .hover(|s| s.bg(rgba(0xffffff16)))
+                                    .active(|s| s.opacity(0.78))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.navigate(Page::Profile, cx);
+                                    }))
+                                    .child(self.user_avatar_el(24.0))
+                                    .when(!narrow_top, |d| {
+                                        d.child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(if profile_active {
+                                                    theme::accent_gold()
+                                                } else {
+                                                    theme::white()
+                                                })
+                                                .whitespace_nowrap()
+                                                .child(login),
+                                        )
+                                    }),
+                            )
+                            .child(div().w(px(1.)).h(self.spx(16.)).bg(rgba(0xffffff18)))
+                            .child(
+                                div()
+                                    .id("top_settings_btn")
+                                    .h_full()
+                                    .pl(px(8.0))
+                                    .pr(px(10.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .when(settings_active, |d| {
+                                        d.bg(theme::with_alpha(theme::accent_gold(), 0.16))
+                                    })
+                                    .hover(|s| s.bg(rgba(0xffffff16)))
+                                    .active(|s| s.opacity(0.78))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.navigate(Page::Settings, cx);
+                                    }))
+                                    .child(icon(
+                                        Icon::Settings,
+                                        self.s(15.0),
+                                        if settings_active {
+                                            theme::accent_gold()
+                                        } else {
+                                            theme::text_secondary()
+                                        },
+                                    )),
+                            )
+                    })
                     .when(
                         self.layout_mode() != ym_cache::LayoutMode::Classic && !self.right_open,
                         |d| {

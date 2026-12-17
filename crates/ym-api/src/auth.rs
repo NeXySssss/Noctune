@@ -45,6 +45,8 @@ pub struct StoredAuth {
     pub expires_at: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar_id: Option<String>,
 }
 
 impl std::fmt::Debug for StoredAuth {
@@ -56,6 +58,7 @@ impl std::fmt::Debug for StoredAuth {
             .field("has_x_token", &self.x_token.is_some())
             .field("expires_at", &self.expires_at)
             .field("has_device_id", &self.device_id.is_some())
+            .field("has_avatar_id", &self.avatar_id.is_some())
             .finish_non_exhaustive()
     }
 }

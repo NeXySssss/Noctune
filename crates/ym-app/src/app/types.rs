@@ -17,6 +17,7 @@ pub enum Page {
     Modules,
     Stats,
     Eq,
+    Profile,
     Settings,
 }
 

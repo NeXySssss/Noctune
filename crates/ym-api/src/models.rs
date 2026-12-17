@@ -88,6 +88,23 @@ pub struct AccountStatus {
     pub account: UserAccount,
     #[serde(default)]
     pub plus: PlusInfo,
+    #[serde(default)]
+    pub subscription: SubscriptionInfo,
+    #[serde(default)]
+    pub permissions: AccountPermissions,
+    #[serde(default)]
+    pub has_options: Vec<String>,
+    #[serde(default)]
+    pub default_email: Option<String>,
+    #[serde(default)]
+    pub pretrial_active: bool,
+    /// Populated by merging `GET /account/about` (or Passport `/info` fallback).
+    #[serde(default)]
+    pub avatar_id: Option<String>,
+    #[serde(default)]
+    pub public_name: Option<String>,
+    #[serde(default)]
+    pub has_music_subscription: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -101,6 +118,22 @@ pub struct UserAccount {
     pub display_name: Option<String>,
     #[serde(default)]
     pub full_name: Option<String>,
+    #[serde(default)]
+    pub first_name: Option<String>,
+    #[serde(default)]
+    pub second_name: Option<String>,
+    #[serde(default)]
+    pub region: Option<u32>,
+    #[serde(default)]
+    pub region_code: Option<String>,
+    #[serde(default)]
+    pub service_available: Option<bool>,
+    #[serde(default)]
+    pub hosted_user: bool,
+    #[serde(default)]
+    pub child: bool,
+    #[serde(default)]
+    pub non_owner_family_member: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -108,6 +141,296 @@ pub struct UserAccount {
 pub struct PlusInfo {
     #[serde(default)]
     pub has_plus: bool,
+    #[serde(default)]
+    pub is_tutorial_completed: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountPermissions {
+    #[serde(default)]
+    pub until: Option<String>,
+    #[serde(default)]
+    pub values: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct SubscriptionInfo {
+    #[serde(default)]
+    pub auto_renewable: Vec<AutoRenewableSub>,
+    #[serde(default)]
+    pub family_auto_renewable: Vec<AutoRenewableSub>,
+    #[serde(default)]
+    pub non_auto_renewable: Option<NonAutoRenewableSub>,
+    #[serde(default)]
+    pub non_auto_renewable_remainder: Option<NonAutoRenewableRemainder>,
+    #[serde(default)]
+    pub had_any_subscription: bool,
+    #[serde(default)]
+    pub can_start_trial: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct AutoRenewableSub {
+    #[serde(default)]
+    pub expires: Option<String>,
+    #[serde(default)]
+    pub vendor: Option<String>,
+    #[serde(default)]
+    pub product_id: Option<String>,
+    #[serde(default)]
+    pub product: Option<SubProduct>,
+    #[serde(default)]
+    pub finished: bool,
+    #[serde(default)]
+    pub order_id: Option<u64>,
+}
+
+impl AutoRenewableSub {
+    /// Yandex synthesizes a 7-day rolling `falllback_id` stub for family members whose billing is
+    /// managed by the family group owner.
+    pub fn is_synthetic_fallback(&self) -> bool {
+        let is_fb = |id: &str| {
+            id.eq_ignore_ascii_case("falllback_id") || id.eq_ignore_ascii_case("fallback_id")
+        };
+        self.product_id.as_deref().is_some_and(is_fb)
+            || self
+                .product
+                .as_ref()
+                .and_then(|p| p.product_id.as_deref())
+                .is_some_and(is_fb)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct SubProduct {
+    #[serde(default)]
+    pub product_id: Option<String>,
+    #[serde(default, rename = "type")]
+    pub product_type: Option<String>,
+    #[serde(default)]
+    pub duration: Option<u32>,
+    #[serde(default)]
+    pub trial_duration: Option<u32>,
+    #[serde(default)]
+    pub price: Option<SubPrice>,
+    #[serde(default)]
+    pub plus: bool,
+    #[serde(default)]
+    pub feature: Option<String>,
+    #[serde(default)]
+    pub features: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct SubPrice {
+    #[serde(default)]
+    pub amount: f64,
+    #[serde(default)]
+    pub currency: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct NonAutoRenewableSub {
+    #[serde(default)]
+    pub start: Option<String>,
+    #[serde(default)]
+    pub end: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct NonAutoRenewableRemainder {
+    #[serde(default)]
+    pub days: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountAbout {
+    #[serde(default)]
+    pub avatar_id: Option<String>,
+    #[serde(default)]
+    pub geo_region_iso: Option<String>,
+    #[serde(default)]
+    pub has_plus: Option<bool>,
+    #[serde(default)]
+    pub has_music_subscription: Option<bool>,
+    #[serde(default)]
+    pub is_child: Option<bool>,
+    #[serde(default)]
+    pub login: Option<String>,
+    #[serde(default)]
+    pub public_name: Option<String>,
+    #[serde(default)]
+    pub email: Option<String>,
+    #[serde(default)]
+    pub options: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum SubscriptionSummary {
+    AutoRenewable {
+        expires: Option<String>,
+        finished: bool,
+        vendor: Option<String>,
+        price_amount: Option<f64>,
+        price_currency: Option<String>,
+        duration_days: Option<u32>,
+        is_family: bool,
+    },
+    FamilyMember {
+        access_confirmed_until: Option<String>,
+    },
+    NonAutoRenewable {
+        end: Option<String>,
+        remainder_days: Option<u32>,
+    },
+    ActiveUnknownExpiry,
+    Inactive {
+        can_start_trial: bool,
+        had_any_subscription: bool,
+    },
+}
+
+pub fn normalize_avatar_id(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() || trimmed == "0/0-0" {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+impl AccountStatus {
+    pub fn merge_about(&mut self, about: AccountAbout) {
+        if let Some(id) = normalize_avatar_id(about.avatar_id.as_deref()) {
+            self.avatar_id = Some(id);
+        }
+        if let Some(name) = about.public_name.filter(|s| !s.trim().is_empty()) {
+            self.public_name = Some(name);
+        }
+        if self.default_email.as_deref().unwrap_or_default().is_empty()
+            && let Some(email) = about.email.filter(|s| !s.trim().is_empty())
+        {
+            self.default_email = Some(email);
+        }
+        if self.account.region_code.as_deref().unwrap_or_default().is_empty()
+            && let Some(iso) = about.geo_region_iso.filter(|s| !s.trim().is_empty())
+        {
+            self.account.region_code = Some(iso);
+        }
+        if let Some(has_music) = about.has_music_subscription {
+            self.has_music_subscription = Some(has_music);
+        }
+        if about.has_plus == Some(true) {
+            self.plus.has_plus = true;
+        }
+        if about.is_child == Some(true) {
+            self.account.child = true;
+        }
+        for opt in about.options {
+            if !opt.is_empty() && !self.has_options.iter().any(|x| x.eq_ignore_ascii_case(&opt)) {
+                self.has_options.push(opt);
+            }
+        }
+    }
+
+    /// Public HTTPS Yandex Passport avatar URL (`islands-200`, ~16 KB JPEG, crisp at 24–100 px).
+    pub fn avatar_url(&self) -> Option<String> {
+        let id = normalize_avatar_id(self.avatar_id.as_deref())?;
+        Some(format!("https://avatars.yandex.net/get-yapic/{id}/islands-200"))
+    }
+
+    pub fn best_display_name(&self) -> String {
+        self.public_name
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| self.account.display_name.as_deref().filter(|s| !s.trim().is_empty()))
+            .or_else(|| self.account.full_name.as_deref().filter(|s| !s.trim().is_empty()))
+            .or_else(|| (!self.account.login.trim().is_empty()).then_some(self.account.login.as_str()))
+            .unwrap_or("Яндекс")
+            .trim()
+            .to_string()
+    }
+
+    pub fn subscription_summary(&self) -> SubscriptionSummary {
+        fn pick_real(list: &[AutoRenewableSub]) -> Option<&AutoRenewableSub> {
+            list.iter()
+                .filter(|s| !s.is_synthetic_fallback())
+                .max_by(|a, b| a.expires.cmp(&b.expires))
+        }
+
+        if let Some(sub) = pick_real(&self.subscription.family_auto_renewable) {
+            return SubscriptionSummary::AutoRenewable {
+                expires: sub.expires.clone(),
+                finished: sub.finished,
+                vendor: sub.vendor.clone(),
+                price_amount: sub.product.as_ref().and_then(|p| p.price.as_ref()).map(|p| p.amount),
+                price_currency: sub.product.as_ref().and_then(|p| p.price.as_ref()).map(|p| p.currency.clone()),
+                duration_days: sub.product.as_ref().and_then(|p| p.duration),
+                is_family: true,
+            };
+        }
+
+        if let Some(sub) = pick_real(&self.subscription.auto_renewable) {
+            return SubscriptionSummary::AutoRenewable {
+                expires: sub.expires.clone(),
+                finished: sub.finished,
+                vendor: sub.vendor.clone(),
+                price_amount: sub.product.as_ref().and_then(|p| p.price.as_ref()).map(|p| p.amount),
+                price_currency: sub.product.as_ref().and_then(|p| p.price.as_ref()).map(|p| p.currency.clone()),
+                duration_days: sub.product.as_ref().and_then(|p| p.duration),
+                is_family: false,
+            };
+        }
+
+        if let Some(ref non_auto) = self.subscription.non_auto_renewable
+            && non_auto.end.as_deref().is_some_and(|s| !s.is_empty())
+        {
+            return SubscriptionSummary::NonAutoRenewable {
+                end: non_auto.end.clone(),
+                remainder_days: self.subscription.non_auto_renewable_remainder.as_ref().map(|r| r.days),
+            };
+        }
+
+        if let Some(ref rem) = self.subscription.non_auto_renewable_remainder
+            && rem.days > 0
+        {
+            return SubscriptionSummary::NonAutoRenewable {
+                end: None,
+                remainder_days: Some(rem.days),
+            };
+        }
+
+        let has_active = self.plus.has_plus || self.has_music_subscription == Some(true);
+        if has_active && self.account.non_owner_family_member {
+            let confirmed_until = self
+                .subscription
+                .auto_renewable
+                .iter()
+                .chain(self.subscription.family_auto_renewable.iter())
+                .filter_map(|s| s.expires.clone())
+                .max()
+                .or_else(|| self.permissions.until.clone());
+            return SubscriptionSummary::FamilyMember {
+                access_confirmed_until: confirmed_until,
+            };
+        }
+
+        if has_active {
+            return SubscriptionSummary::ActiveUnknownExpiry;
+        }
+
+        SubscriptionSummary::Inactive {
+            can_start_trial: self.subscription.can_start_trial,
+            had_any_subscription: self.subscription.had_any_subscription,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
@@ -1230,5 +1553,112 @@ mod tests {
             ..Default::default()
         };
         assert!(censored.is_clean_version());
+    }
+
+    #[test]
+    fn account_status_subscription_summary_and_avatar_merge() {
+        // 1. Family member with synthetic falllback_id must report FamilyMember, not misleading 7-day expiry.
+        let family_json = r#"{
+            "account": {
+                "uid": 101,
+                "login": "nexyxdd",
+                "displayName": "nexyxdd",
+                "regionCode": "ru",
+                "nonOwnerFamilyMember": true
+            },
+            "subscription": {
+                "autoRenewable": [{
+                    "expires": "2026-12-24T23:13:36+03:00",
+                    "vendor": "Yandex",
+                    "productId": "falllback_id",
+                    "product": { "productId": "falllback_id", "duration": 1 },
+                    "orderId": 0,
+                    "finished": false
+                }],
+                "hadAnySubscription": true,
+                "canStartTrial": false
+            },
+            "plus": { "hasPlus": true, "isTutorialCompleted": true },
+            "hasOptions": ["bookmate"]
+        }"#;
+        let mut status: super::AccountStatus = serde_json::from_str(family_json).unwrap();
+        assert_eq!(
+            status.subscription_summary(),
+            super::SubscriptionSummary::FamilyMember {
+                access_confirmed_until: Some("2026-12-24T23:13:36+03:00".into()),
+            }
+        );
+
+        let about: super::AccountAbout = serde_json::from_str(
+            r#"{
+                "avatarId": "31078/abc-1",
+                "hasPlus": true,
+                "hasMusicSubscription": true,
+                "publicName": "NeXyS",
+                "options": ["bookmate", "lumen"]
+            }"#,
+        )
+        .unwrap();
+        status.merge_about(about);
+        assert_eq!(
+            status.avatar_url().as_deref(),
+            Some("https://avatars.yandex.net/get-yapic/31078/abc-1/islands-200")
+        );
+        assert_eq!(status.best_display_name(), "NeXyS");
+        assert_eq!(status.has_options, vec!["bookmate", "lumen"]);
+
+        // Empty Yandex default placeholder avatar "0/0-0" must be ignored.
+        assert!(super::normalize_avatar_id(Some("0/0-0")).is_none());
+
+        // 2. Real auto-renewable subscription reports exact expiry, price, and duration.
+        let personal_json = r#"{
+            "account": { "uid": 202, "login": "owner" },
+            "subscription": {
+                "autoRenewable": [{
+                    "expires": "2027-01-18T12:00:00+03:00",
+                    "vendor": "Yandex",
+                    "productId": "ru.yandex.plus.monthly",
+                    "product": {
+                        "productId": "ru.yandex.plus.monthly",
+                        "duration": 30,
+                        "price": { "amount": 399.0, "currency": "RUB" },
+                        "plus": true
+                    },
+                    "finished": false
+                }]
+            },
+            "plus": { "hasPlus": true }
+        }"#;
+        let personal: super::AccountStatus = serde_json::from_str(personal_json).unwrap();
+        assert_eq!(
+            personal.subscription_summary(),
+            super::SubscriptionSummary::AutoRenewable {
+                expires: Some("2027-01-18T12:00:00+03:00".into()),
+                finished: false,
+                vendor: Some("Yandex".into()),
+                price_amount: Some(399.0),
+                price_currency: Some("RUB".into()),
+                duration_days: Some(30),
+                is_family: false,
+            }
+        );
+
+        // 3. Prepaid non-auto-renewable subscription.
+        let prepaid_json = r#"{
+            "account": { "uid": 303, "login": "prepaid" },
+            "subscription": {
+                "nonAutoRenewable": { "start": "2026-01-01T00:00:00+00:00", "end": "2027-06-01T00:00:00+00:00" },
+                "nonAutoRenewableRemainder": { "days": 165 }
+            },
+            "plus": { "hasPlus": true }
+        }"#;
+        let prepaid: super::AccountStatus = serde_json::from_str(prepaid_json).unwrap();
+        assert_eq!(
+            prepaid.subscription_summary(),
+            super::SubscriptionSummary::NonAutoRenewable {
+                end: Some("2027-06-01T00:00:00+00:00".into()),
+                remainder_days: Some(165),
+            }
+        );
     }
 }

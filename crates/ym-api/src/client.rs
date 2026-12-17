@@ -89,6 +89,51 @@ impl YmClient {
         self.send_json(self.request(Method::GET, "account/status")).await
     }
 
+    pub async fn account_about(&self) -> Result<AccountAbout> {
+        self.send_json(self.request(Method::GET, "account/about")).await
+    }
+
+    /// Fallback Passport lookup for accounts where `/account/about` does not include `avatarId`.
+    async fn passport_avatar_id(&self) -> Option<String> {
+        #[derive(serde::Deserialize)]
+        struct PassportInfo {
+            #[serde(default)]
+            default_avatar_id: Option<String>,
+            #[serde(default)]
+            is_avatar_empty: bool,
+        }
+        let resp = self
+            .http
+            .get("https://login.yandex.ru/info?format=json")
+            .header("Authorization", format!("OAuth {}", self.token))
+            .send()
+            .await
+            .ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let info: PassportInfo = resp.json().await.ok()?;
+        if info.is_avatar_empty {
+            return None;
+        }
+        normalize_avatar_id(info.default_avatar_id.as_deref())
+    }
+
+    /// Fetch `account/status` and `account/about` in parallel and merge avatar/Plus metadata.
+    pub async fn account_status_full(&self) -> Result<AccountStatus> {
+        let (status_res, about_res) = tokio::join!(self.account_status(), self.account_about());
+        let mut status = status_res?;
+        if let Ok(about) = about_res {
+            status.merge_about(about);
+        }
+        if status.avatar_id.is_none()
+            && let Some(id) = self.passport_avatar_id().await
+        {
+            status.avatar_id = Some(id);
+        }
+        Ok(status)
+    }
+
     /// Fetch signed `encraw` download info for a track at the requested quality.
     pub async fn get_file_info(&self, track_id: &str, quality: AudioQuality) -> Result<DownloadFileInfo> {
         let ts = Utc::now().timestamp();

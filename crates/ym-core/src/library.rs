@@ -16,7 +16,7 @@ use ym_audio::AudioCommand;
 pub enum DeviceLoginPoll {
     Pending,
     SlowDown,
-    Authorized(AccountStatus),
+    Authorized(Box<AccountStatus>),
     Expired,
     Denied,
     Error(String),
@@ -25,7 +25,7 @@ pub enum DeviceLoginPoll {
 #[derive(Debug, Clone)]
 pub enum MagicQrLoginPoll {
     Pending,
-    Authorized(AccountStatus),
+    Authorized(Box<AccountStatus>),
     Expired,
     Denied,
     Error(String),
@@ -41,13 +41,21 @@ impl PlayerCore {
         device_id: Option<String>,
     ) -> Result<AccountStatus> {
         let tmp = YmClient::new(token.clone(), 0)?;
-        let status = tmp.account_status().await?;
+        let status = tmp.account_status_full().await?;
         let uid = status.account.uid;
         if uid == 0 {
             anyhow::bail!("Токен недействителен (uid = 0)");
         }
         let client = tmp.with_uid(uid);
         *self.client.write() = Some(client);
+        let auth_method = if x_token.is_some() {
+            "Magic QR (Passport)"
+        } else if refresh_token.is_some() {
+            "OAuth (автообновление)"
+        } else {
+            "OAuth-токен"
+        }
+        .to_string();
         let _ = save_auth(&StoredAuth {
             token,
             uid,
@@ -56,8 +64,17 @@ impl PlayerCore {
             x_token,
             expires_at,
             device_id,
+            avatar_id: status.avatar_id.clone(),
         });
-        self.state.write().account = Some(status.clone());
+        if let Some(av_url) = status.avatar_url() {
+            self.request_cover(av_url);
+        }
+        {
+            let mut st = self.state.write();
+            st.account = Some(status.clone());
+            st.auth_method = auth_method;
+            st.token_expires_at = expires_at;
+        }
         self.emit(CoreNotification::AuthReady(status.clone()));
 
         // Kick off landing, wave settings, library & Ynison IN PARALLEL so Home renders in <300ms!
@@ -87,6 +104,36 @@ impl PlayerCore {
     /// Authenticate with a raw Yandex OAuth token, validate against `account/status`, persist, and sync library.
     pub async fn login_with_token(self: &Arc<Self>, token: String) -> Result<AccountStatus> {
         self.finish_login(token, None, None, None, None).await
+    }
+
+    /// Re-fetch full account status (Plus subscription, expiry, options, avatar) from Yandex API.
+    pub async fn refresh_account_status(self: &Arc<Self>) -> Result<AccountStatus> {
+        let Some(client) = self.client.read().clone() else {
+            let msg = "Не авторизован".to_string();
+            self.emit(CoreNotification::AccountUpdateFailed(msg.clone()));
+            anyhow::bail!("{msg}");
+        };
+        let status = match client.account_status_full().await {
+            Ok(s) => s,
+            Err(e) => {
+                self.emit(CoreNotification::AccountUpdateFailed(format!("{e}")));
+                return Err(e);
+            }
+        };
+        if let Some(mut saved) = load_saved_auth()
+            && saved.uid == status.account.uid
+            && (saved.avatar_id != status.avatar_id || saved.login != status.account.login)
+        {
+            saved.login = status.account.login.clone();
+            saved.avatar_id = status.avatar_id.clone();
+            let _ = save_auth(&saved);
+        }
+        if let Some(av_url) = status.avatar_url() {
+            self.request_cover(av_url);
+        }
+        self.state.write().account = Some(status.clone());
+        self.emit(CoreNotification::AccountUpdated(status.clone()));
+        Ok(status)
     }
 
     /// Authenticate with an OAuth Device Flow / refresh response (persists `refresh_token`,
@@ -199,7 +246,7 @@ impl PlayerCore {
             MagicQrPollResult::Error(msg) => MagicQrLoginPoll::Error(msg),
             MagicQrPollResult::Authorized { oauth, x_token } => {
                 match self.login_with_magic_qr(oauth, x_token).await {
-                    Ok(status) => MagicQrLoginPoll::Authorized(status),
+                    Ok(status) => MagicQrLoginPoll::Authorized(Box::new(status)),
                     Err(e) => MagicQrLoginPoll::Error(e.to_string()),
                 }
             }
@@ -220,7 +267,7 @@ impl PlayerCore {
             DevicePollResult::Denied => DeviceLoginPoll::Denied,
             DevicePollResult::Error(msg) => DeviceLoginPoll::Error(msg),
             DevicePollResult::Authorized(oauth) => match self.login_with_oauth(oauth).await {
-                Ok(status) => DeviceLoginPoll::Authorized(status),
+                Ok(status) => DeviceLoginPoll::Authorized(Box::new(status)),
                 Err(e) => DeviceLoginPoll::Error(e.to_string()),
             },
         }

@@ -1403,11 +1403,6 @@ impl YmApp {
             .map(|a| a.account.login.clone())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "Яндекс".into());
-        let initial = login
-            .chars()
-            .next()
-            .map(|c| c.to_uppercase().to_string())
-            .unwrap_or_else(|| "N".into());
         let plus_lbl = if self.ui.account.as_ref().is_some_and(|a| a.plus.has_plus) {
             format!("Яндекс Плюс · v{}", ym_core::updater::CURRENT_VERSION)
         } else {
@@ -1424,25 +1419,21 @@ impl YmApp {
             .gap_2()
             .child(
                 div()
+                    .id("mh_menu_profile")
                     .flex_1()
                     .min_w_0()
+                    .p_1()
+                    .rounded(px(10.))
+                    .when(self.page == Page::Profile, |d| d.bg(theme::bg_row_active()))
+                    .hover(|s| s.bg(theme::bg_row_hover()))
+                    .cursor_pointer()
                     .flex()
                     .items_center()
                     .gap_2p5()
-                    .child(
-                        div()
-                            .size(px(32.))
-                            .flex_shrink_0()
-                            .rounded_full()
-                            .bg(accent)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_sm()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(theme::text_on_accent())
-                            .child(initial),
-                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.navigate(Page::Profile, cx);
+                    }))
+                    .child(self.user_avatar_el(32.0))
                     .child(
                         div()
                             .flex_1()
@@ -1454,7 +1445,11 @@ impl YmApp {
                                     .truncate()
                                     .text_sm()
                                     .font_weight(FontWeight::BOLD)
-                                    .text_color(theme::white())
+                                    .text_color(if self.page == Page::Profile {
+                                        accent
+                                    } else {
+                                        theme::white()
+                                    })
                                     .child(login),
                             )
                             .child(

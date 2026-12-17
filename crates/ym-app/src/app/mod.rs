@@ -13,6 +13,7 @@ mod modules;
 mod overlays;
 mod player_bar;
 mod power_bar;
+mod profile;
 mod right_panel;
 mod settings;
 mod sidebar;
@@ -281,6 +282,7 @@ pub struct YmApp {
     power_bar_scroll: gpui::ScrollHandle,
     confirm_delete_playlist: Option<(u64, u64)>,
     confirm_logout: bool,
+    profile_refreshing: bool,
     track_credits_loading: bool,
     stream_widget: Option<crate::stream_widget::StreamWidget>,
 }
@@ -299,14 +301,27 @@ impl YmApp {
         let init_vol = if ui.muted { 0.0 } else { ui.volume };
         if ui.account.is_none()
             && let Some(saved) = load_saved_auth() {
+                ui.auth_method = if saved.x_token.is_some() {
+                    "Magic QR (Passport)"
+                } else if saved.refresh_token.is_some() {
+                    "OAuth (автообновление)"
+                } else {
+                    "OAuth-токен"
+                }
+                .to_string();
+                ui.token_expires_at = saved.expires_at;
                 ui.account = Some(AccountStatus {
                     account: UserAccount {
                         uid: saved.uid,
                         login: saved.login,
-                        display_name: None,
-                        full_name: None,
+                        ..Default::default()
                     },
-                    plus: PlusInfo { has_plus: true },
+                    plus: PlusInfo {
+                        has_plus: true,
+                        ..Default::default()
+                    },
+                    avatar_id: saved.avatar_id,
+                    ..Default::default()
                 });
             }
 
@@ -506,6 +521,7 @@ impl YmApp {
             power_bar_scroll: gpui::ScrollHandle::new(),
             confirm_delete_playlist: None,
             confirm_logout: false,
+            profile_refreshing: false,
             track_credits_loading: false,
             stream_widget: None,
         };
@@ -579,6 +595,7 @@ impl YmApp {
                             n,
                             CoreNotification::LibraryUpdated
                                 | CoreNotification::AuthReady(_)
+                                | CoreNotification::AccountUpdated(_)
                                 | CoreNotification::YnisonUpdated(_)
                         ) {
                             library_notif = true;
@@ -1063,6 +1080,49 @@ impl YmApp {
         ))
     }
 
+    fn user_avatar_el(&self, size_px: f32) -> gpui::Div {
+        let sz = self.s(size_px);
+        let rad = sz * 0.5;
+        let url = self.ui.account.as_ref().and_then(|a| a.avatar_url());
+        let initial = self
+            .ui
+            .account
+            .as_ref()
+            .map(|a| a.best_display_name())
+            .and_then(|s| s.chars().next())
+            .map(|c| c.to_uppercase().to_string())
+            .unwrap_or_else(|| "Я".into());
+
+        let base = div()
+            .size(px(sz))
+            .flex_shrink_0()
+            .rounded_full()
+            .overflow_hidden()
+            .flex()
+            .items_center()
+            .justify_center();
+
+        if let Some(ref u) = url {
+            if let Some(path) = self.cover_paths.get(u) {
+                return base.bg(theme::bg_card_hover()).child(
+                    img(path.clone())
+                        .size(px(sz))
+                        .rounded(px(rad))
+                        .object_fit(ObjectFit::Cover),
+                );
+            }
+            if self.requested_covers.borrow_mut().insert(u.clone()) {
+                self.pending_covers.borrow_mut().push(u.clone());
+            }
+        }
+
+        base.bg(theme::accent_gold())
+            .text_size(px((sz * 0.44).clamp(10.0, 38.0)))
+            .font_weight(FontWeight::BOLD)
+            .text_color(theme::text_on_accent())
+            .child(initial)
+    }
+
     fn liked_gradient_cover(&self, size_px: f32, radius_px: f32) -> gpui::Div {
         let sz = self.s(size_px);
         let rad = self.s(radius_px);
@@ -1258,6 +1318,13 @@ impl YmApp {
                 .and_then(|u| self.cover_ambients.get(&u).copied())
                 .unwrap_or_else(|| rgb(0x2a2520).into()),
             Page::Eq => rgb(0x2a2414).into(),
+            Page::Profile => self
+                .ui
+                .account
+                .as_ref()
+                .and_then(|a| a.avatar_url())
+                .and_then(|u| self.cover_ambients.get(&u).copied())
+                .unwrap_or_else(|| rgb(0x2a2316).into()),
             _ => rgb(0x1b1b20).into(),
         }
     }
@@ -1591,6 +1658,7 @@ impl Render for YmApp {
                 Page::Modules => self.render_modules_page(cx).into_any_element(),
                 Page::Stats => self.render_stats_page(cx).into_any_element(),
                 Page::Eq => self.render_eq_studio(cx).into_any_element(),
+                Page::Profile => self.render_profile(cx).into_any_element(),
                 Page::Settings => self.render_settings(cx).into_any_element(),
             };
 

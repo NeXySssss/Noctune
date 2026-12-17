@@ -1155,27 +1155,49 @@ impl YmApp {
                     .child(
                         div()
                             .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(div().text_base().font_weight(FontWeight::BOLD).child("Кеш и аккаунт"))
+                            .items_center()
+                            .gap_3()
+                            .child(self.user_avatar_el(36.0))
                             .child(
                                 div()
-                                    .text_xs()
-                                    .text_color(theme::text_secondary())
-                                    .child(format!(
-                                        "{usage} • {}",
-                                        self.ui
-                                            .account
-                                            .as_ref()
-                                            .map(|a| format!("{} (UID {})", a.account.login, a.account.uid))
-                                            .unwrap_or_default()
-                                    )),
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_base()
+                                            .font_weight(FontWeight::BOLD)
+                                            .child("Кеш и аккаунт"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme::text_secondary())
+                                            .child(format!(
+                                                "{usage} • {}",
+                                                self.ui
+                                                    .account
+                                                    .as_ref()
+                                                    .map(|a| format!(
+                                                        "{} (UID {})",
+                                                        a.account.login, a.account.uid
+                                                    ))
+                                                    .unwrap_or_default()
+                                            )),
+                                    ),
                             ),
                     )
                     .child(
                         div()
                             .flex()
                             .gap_2()
+                            .child(self.action_chip(
+                                "open_prof_from_set",
+                                "Профиль и Плюс",
+                                cx.listener(|this, _, _, cx| {
+                                    this.navigate(Page::Profile, cx);
+                                }),
+                            ))
                             .child(self.action_chip(
                                 "clear_cov",
                                 "Очистить обложки",

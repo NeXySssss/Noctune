@@ -142,13 +142,24 @@ impl YmApp {
 
     pub(super) fn handle_notification(&mut self, n: CoreNotification, cx: &mut Context<Self>) {
         match n {
-            CoreNotification::AuthReady(_) => {
+            CoreNotification::AuthReady(acc) => {
                 self.cancel_auth_flows();
                 self.auth_required = false;
                 self.auth_busy = false;
                 self.auth_error = None;
+                self.profile_refreshing = false;
                 self.active_field = ActiveField::None;
                 self.holiday_tree_synced_after_auth = false;
+                self.request_cover(acc.avatar_url());
+            }
+            CoreNotification::AccountUpdated(acc) => {
+                self.profile_refreshing = false;
+                self.request_cover(acc.avatar_url());
+                self.show_toast("Данные аккаунта и Плюса обновлены");
+            }
+            CoreNotification::AccountUpdateFailed(err) => {
+                self.profile_refreshing = false;
+                self.show_toast(format!("Не удалось обновить профиль: {err}"));
             }
             CoreNotification::AuthRequired(err) => {
                 self.auth_required = true;
