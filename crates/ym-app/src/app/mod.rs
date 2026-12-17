@@ -48,6 +48,48 @@ use ym_core::{
     ListeningStatsReport, PlayerCore, PlayerUiState,
 };
 
+/// Snow updates belong to the window, outside the cached player subtree.
+/// A player notification still invalidates its own controls and animations.
+pub struct PlayerWindow {
+    player: gpui::Entity<YmApp>,
+    snow_start: Instant,
+}
+
+impl PlayerWindow {
+    pub fn new(player: gpui::Entity<YmApp>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        cx.observe_window_visibility(window, |_, _, _, cx| cx.notify())
+            .detach();
+        Self {
+            player,
+            snow_start: Instant::now(),
+        }
+    }
+}
+
+impl Render for PlayerWindow {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let player = self.player.read(cx);
+        let top = player.top_inset();
+        let root = div().relative().size_full();
+        // GPUI replays ordinary hitboxes from a cached view, but it registers
+        // native window controls only during paint. Keep them outside the cache.
+        // The bulbs and cat occlude the drag area where they are interactive.
+        #[cfg(windows)]
+        let root = root.child(crate::desktop::drag_area(top));
+        let root = if player.ui.settings.snow_effect {
+            root.child(self.player.clone().cached(gpui::StyleRefinement::default().size_full()))
+                .when(window.is_visible(), |d| {
+                    d.child(crate::snow::render_snowfall(self.snow_start, top))
+                })
+        } else {
+            root.child(self.player.clone())
+        };
+        #[cfg(windows)]
+        let root = root.child(crate::desktop::window_buttons(window.is_maximized()));
+        root
+    }
+}
+
 pub struct YmApp {
     core: Arc<PlayerCore>,
     rt: Arc<tokio::runtime::Runtime>,
@@ -155,7 +197,6 @@ pub struct YmApp {
     // Native Monitor-Refresh-Rate VSync Animation & Karaoke Engine (ZERO FPS cap!)
     last_frame_at: Instant,
     anim_clock: f32,
-    snow_clock: f32,
     frame_pending: bool,
     cache_usage: Option<(u64, u64)>,
     cache_scan: Option<gpui::Task<()>>,
@@ -196,7 +237,6 @@ pub struct YmApp {
     update_checking: bool,
     update_progress: Option<f32>,
     update_status_msg: Option<String>,
-
     // Spicetify-inspired Noctune Modules Pack (19 modules)
     power_bar_open: bool,
     power_bar_query: String,
@@ -235,6 +275,7 @@ pub struct YmApp {
     confirm_delete_playlist: Option<(u64, u64)>,
     confirm_logout: bool,
     track_credits_loading: bool,
+    stream_widget: Option<crate::stream_widget::StreamWidget>,
 }
 
 
@@ -277,7 +318,7 @@ impl YmApp {
         let init_jam_url = ui.settings.modules.jam_last_url.clone();
         let init_viz_dock = ui.settings.modules.visualizer;
         let cover_cache = image_cache::LruImageCache::new(cx);
-        let app = Self {
+        let mut app = Self {
             core: core.clone(),
             rt: rt.clone(),
             ui,
@@ -372,7 +413,6 @@ impl YmApp {
             dragging_resize: None,
             last_frame_at: Instant::now(),
             anim_clock: 0.0,
-            snow_clock: 0.0,
             frame_pending: false,
             cache_usage: None,
             cache_scan: None,
@@ -450,7 +490,12 @@ impl YmApp {
             confirm_delete_playlist: None,
             confirm_logout: false,
             track_credits_loading: false,
+            stream_widget: None,
         };
+
+        if app.ui.settings.stream_widget_enabled {
+            app.set_stream_widget_enabled(true, cx);
+        }
 
         // Covers are fetched lazily on demand by `cover_img()` for only what is actually visible.
         // Kick off auto-login (with silent refresh_token renewal) on our dedicated Tokio runtime!
@@ -694,9 +739,8 @@ impl YmApp {
                     // Passive seekbar/clock tick when VSync animations are idle (~4 Hz while playing, ~12.5 Hz if lights).
                     if !this.frame_pending {
                         passive_tick_count = passive_tick_count.wrapping_add(1);
-                        if this.ui.settings.snow_effect
-                            || (this.ui.is_playing
-                                && (this.lights_visible || passive_tick_count.is_multiple_of(3)))
+                        if this.ui.is_playing
+                            && (this.lights_visible || passive_tick_count.is_multiple_of(3))
                         {
                             dirty = true;
                         }
@@ -756,6 +800,23 @@ impl YmApp {
         .detach();
 
         app
+    }
+
+    fn set_stream_widget_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if enabled && self.stream_widget.is_none() {
+            match crate::stream_widget::StreamWidget::start(&self.rt, self.core.clone()) {
+                Ok(widget) => self.stream_widget = Some(widget),
+                Err(err) => self.show_toast(format!("Не удалось запустить виджет OBS. {err}")),
+            }
+        } else if !enabled {
+            self.stream_widget = None;
+        }
+        let running = self.stream_widget.is_some();
+        if self.ui.settings.stream_widget_enabled != running {
+            self.ui.settings.stream_widget_enabled = running;
+            self.core.mutate_settings(|settings| settings.stream_widget_enabled = running);
+        }
+        cx.notify();
     }
 
     #[inline]
@@ -1101,10 +1162,7 @@ impl YmApp {
         (self.viewport_w - controls).max(0.0)
     }
 
-    fn with_titlebar(&self, root: gpui::Div, _window: &Window, cx: &mut Context<Self>) -> gpui::Div {
-        #[cfg(windows)]
-        let root = root.child(crate::desktop::titlebar(_window.is_maximized(), self.top_inset()));
-
+    fn with_garland(&self, root: gpui::Div, cx: &mut Context<Self>) -> gpui::Div {
         root.when(self.lights_visible, |d| {
             d.child(self.garland.render(self.lights_width(), |app| &mut app.garland, cx))
         })
@@ -1157,10 +1215,9 @@ impl YmApp {
     /// (60 / 120 / 144 / 165 / 240 / 360 Hz — zero artificial FPS cap, 0% CPU when idle!).
     fn step_vsync_frame(&mut self, window: &mut Window) {
         let now = Instant::now();
-        // Advance smoothly both on native VSync frames and passive playback/snow ticks.
+        // Advance on native VSync frames and passive playback ticks.
         let dt = if self.frame_pending
             || self.ui.is_playing
-            || self.ui.settings.snow_effect
             || self.lights_visible
             || self.visualizer_state.is_settling()
         {
@@ -1169,17 +1226,11 @@ impl YmApp {
             0.0
         };
         self.last_frame_at = now;
-        if self.ui.settings.snow_effect {
-            self.snow_clock = (self.snow_clock + dt) % 3600.0;
-        }
 
         // Only engage full monitor VSync when smooth motion is actually visible.
         let high_fps_playback = self.ui.is_playing
             && (self.fullscreen || (self.right_open && self.right_tab == RightTab::Lyrics));
-        let mut animating = high_fps_playback
-            || self.ui.is_buffering
-            || self.ui.dj_mixing
-            || self.ui.settings.snow_effect;
+        let mut animating = high_fps_playback || self.ui.is_buffering || self.ui.dj_mixing;
 
         // 1. Live lock-free audio clock for monitor-Hz seekbar & Karaoke sweep
         let live_pos = if self.ui.is_playing && !self.ui.is_buffering {
@@ -1288,10 +1339,18 @@ impl YmApp {
                 .and_then(|track| self.ui.dj_analyses.get(&track.id))
                 .filter(|a| a.bpm > 0.0)
                 .map(|a| (self.live_pos_secs - a.beat_offset_secs) * f64::from(a.bpm) / 60.0);
-            let moving = self.garland.step(
-                self.lights_width(), dt, self.current_ambient(), rms, beat_phase,
+            self.garland.set_cat_coat(self.ui.settings.holiday_cat_coat);
+            let _ = self.garland.step(
+                self.lights_width(),
+                dt,
+                self.current_ambient(),
+                rms,
+                beat_phase,
+                self.ui.settings.holiday_cat_repairs,
             );
-            animating |= self.ui.is_playing || moving || self.garland.has_interactive_motion();
+            // Keep passive color/beat updates on the lightweight tick. Only fades,
+            // bulb pops, hovers, and the repair cat request full-rate animation.
+            animating |= self.garland.has_interactive_motion();
         }
 
         // 9. Toast fade-in / fade-out
@@ -1446,11 +1505,8 @@ impl Render for YmApp {
         if self.auth_required {
             let auth = root_div
                 .child(self.render_auth(cx))
-                .when(self.ui.settings.snow_effect, |d| {
-                    d.child(crate::snow::render_snowfall(self.snow_clock))
-                })
                 .when_some(self.fireworks.elapsed(), |d, t| d.child(crate::fireworks::render(t)));
-            return self.with_titlebar(auth, window, cx);
+            return self.with_garland(auth, cx);
         }
 
         if self.page == Page::Settings {
@@ -1732,9 +1788,6 @@ impl Render for YmApp {
             .when(self.fullscreen || self.fs_anim > 0.01, |d| {
                 d.child(self.render_fullscreen(cx))
             })
-            .when(self.ui.settings.snow_effect, |d| {
-                d.child(crate::snow::render_snowfall(self.snow_clock))
-            })
             .when_some(self.fireworks.elapsed(), |d, t| d.child(crate::fireworks::render(t)))
             .when_some(self.toast_text.clone(), |d, msg| {
                 d.child(
@@ -1832,7 +1885,7 @@ impl Render for YmApp {
 
         // Kick off fetching for any newly rendered uncached covers immediately!
         self.flush_pending_covers();
-        self.with_titlebar(elem, window, cx)
+        self.with_garland(elem, cx)
     }
 }
 

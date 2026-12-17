@@ -52,7 +52,7 @@ impl YmApp {
                         div()
                             .flex()
                             .items_center()
-                            .child(eq_bars(self.anim_clock, true, theme::text_on_accent(), 14.0))
+                            .child(eq_bars(true, theme::text_on_accent(), 14.0))
                     } else {
                         div().child(icon(Icon::Play, 15.0, theme::text_on_accent()))
                     })
@@ -692,7 +692,7 @@ impl YmApp {
                     .child(if is_blocked_ym {
                         icon(Icon::Dislike, self.s(14.0), red).into_any_element()
                     } else if is_cur && self.ui.is_playing {
-                        eq_bars(self.anim_clock, true, theme::accent_gold(), self.s(14.0))
+                        eq_bars(true, theme::accent_gold(), self.s(14.0))
                             .into_any_element()
                     } else {
                         div()

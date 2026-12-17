@@ -120,31 +120,51 @@ where
         )
 }
 
-/// Live animated 3-bar equalizer indicator (dances smoothly at monitor VSync when playing, settles when paused).
-pub fn eq_bars(phase: f32, playing: bool, color: Hsla, height_px: f32) -> gpui::Div {
-    let (h1, h2, h3) = if playing {
-        let a = 0.25 + 0.75 * (0.5 + 0.5 * (phase * 5.4).sin());
-        let b = 0.22 + 0.78 * (0.5 + 0.5 * (phase * 7.1 + 1.5).sin());
-        let c = 0.25 + 0.75 * (0.5 + 0.5 * (phase * 4.7 + 3.1).sin());
-        (a, b, c)
-    } else {
-        (0.28, 0.44, 0.24)
+/// GPUI advances these sprites at presentation time, even while the rest
+/// of the player is cached between playback updates.
+pub fn eq_bars(playing: bool, color: Hsla, height_px: f32) -> gpui::Div {
+    use gpui::{Easing, TimedTransformation, Transformation, point, size, svg};
+    use std::time::Duration;
+
+    const BAR: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16">
+        <rect x="6.5" width="3" height="16" rx="1.5" fill="white"/>
+    </svg>"#;
+    // Scale around the sprite's center and compensate by half the difference
+    // so the baseline stays fixed, including between frames and at high DPI.
+    let pose = |fraction: f32| {
+        let height = (height_px * fraction).max(3.0);
+        Transformation::scale(size(1.0, height / 16.0))
+            .with_translation(point(px(0.), px((16.0 - height) * 0.5)))
     };
-    let bar = |frac: f32| {
-        div()
-            .w(px(2.6))
-            .h(px((height_px * frac).max(3.0)))
-            .rounded_full()
-            .bg(color)
+    let bar = |x: f32, from, to, period_ms, rest| {
+        let sprite = svg()
+            .data(BAR)
+            .absolute()
+            .left(px(x - 8.0))
+            .bottom_0()
+            .size(px(16.0))
+            .text_color(color);
+        if playing {
+            sprite.with_timed_transformation(
+                TimedTransformation::new(Duration::from_millis(period_ms))
+                    .from(pose(from))
+                    .to(pose(to))
+                    .alternate()
+                    .with_easing(Easing::EaseInOut)
+                    .with_max_fps(60.0),
+            )
+        } else {
+            sprite.with_transformation(pose(rest))
+        }
     };
     div()
+        .relative()
+        .flex_none()
+        .w(px(14.0))
         .h(px(height_px))
-        .flex()
-        .items_end()
-        .gap(px(2.0))
-        .child(bar(h1))
-        .child(bar(h2))
-        .child(bar(h3))
+        .child(bar(2.0, 0.30, 0.91, 920, 0.28))
+        .child(bar(7.0, 1.00, 0.26, 740, 0.44))
+        .child(bar(12.0, 0.23, 0.84, 1070, 0.24))
 }
 
 /// Apple Music-style 3 pulsing dots for instrumental intros / pauses in Karaoke mode.

@@ -13,11 +13,12 @@ mod icons;
 mod karaoke;
 mod lyrics_pip;
 mod snow;
+mod stream_widget;
 mod theme;
 mod visualizer;
 mod widgets;
 
-use app::YmApp;
+use app::{PlayerWindow, YmApp};
 use gpui::{
     actions, px, size, App, AppContext, Bounds, KeyBinding, Menu, MenuItem, TitlebarOptions,
     WindowBounds, WindowOptions,
@@ -154,7 +155,8 @@ fn main() -> anyhow::Result<()> {
                 if enable_tray && let Err(error) = desktop::install_tray(window, cx, core_clone.clone()) {
                     tracing::warn!("Не удалось создать значок в трее: {error:#}");
                 }
-                cx.new(|cx| YmApp::new(core_clone, rt_clone, rx, window, cx))
+                let player = cx.new(|cx| YmApp::new(core_clone, rt_clone, rx, window, cx));
+                cx.new(|cx| PlayerWindow::new(player, window, cx))
             },
         );
         cx.spawn(async move |_| {

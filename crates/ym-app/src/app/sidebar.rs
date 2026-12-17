@@ -107,7 +107,7 @@ impl YmApp {
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .child(eq_bars(self.anim_clock, true, theme::accent_gold(), 15.0))
+                                    .child(eq_bars(true, theme::accent_gold(), 15.0))
                             } else {
                                 div().child(icon(
                                     Icon::Wave,

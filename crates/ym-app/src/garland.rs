@@ -5,6 +5,7 @@ use gpui::{
     linear_color_stop, linear_gradient, point, prelude::*, px, rgb, size,
 };
 use std::f32::consts::TAU;
+use ym_cache::settings::CatCoat;
 
 pub(crate) const HEIGHT: f32 = 48.0;
 const PIN_Y: f32 = 3.0;
@@ -115,20 +116,33 @@ fn light_color(hue: f32, index: usize, time: f32, intensity: f32) -> Hsla {
 struct Bulb {
     age: Option<f32>,
     hover: f32,
+    broken: bool,
 }
 
 impl Bulb {
     fn scale(self) -> f32 {
+        if self.broken {
+            return 0.62;
+        }
         let growth = self.age.map_or(1.0, |age| {
             let t = ((age - RELIGHT) / (RESTORED - RELIGHT)).clamp(0.0, 1.0);
-            1.0 + 2.4 * (t - 1.0).powi(3) + 1.4 * (t - 1.0).powi(2)
+            // Start the rebound at the exact size of the broken glass.
+            1.0 + 1.04 * (t - 1.0).powi(3) + 0.66 * (t - 1.0).powi(2)
         });
         growth * (1.0 + self.hover * 0.22)
     }
 
     fn pop(&mut self) {
-        if self.age.is_none() {
+        if !self.broken && self.age.is_none() {
+            self.broken = true;
             self.age = Some(0.0);
+        }
+    }
+
+    fn repair(&mut self) {
+        if self.broken {
+            self.broken = false;
+            self.age = Some(RELIGHT);
         }
     }
 
@@ -138,8 +152,214 @@ impl Bulb {
         if (self.hover - target).abs() < 0.005 {
             self.hover = target;
         }
-        self.age = self.age.map(|age| age + dt).filter(|age| *age < RESTORED);
+        self.age = self.age.and_then(|age| {
+            let age = age + dt;
+            let limit = if self.broken { BURST } else { RESTORED };
+            (age < limit).then_some(age)
+        });
         self.age.is_some() || self.hover != target
+    }
+}
+
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+enum CatPhase {
+    #[default]
+    Hidden,
+    FetchingFish,
+    Eating,
+    Walking,
+    Repairing,
+    Startled,
+    Leaving,
+}
+
+#[derive(Default, Clone, Copy)]
+struct RepairCat {
+    phase: CatPhase,
+    x: f32,
+    target: Option<usize>,
+    elapsed: f32,
+    stride: f32,
+    speed: f32,
+    facing: f32,
+    work_side: f32,
+    scared: bool,
+    enabled: bool,
+    fish_left: bool,
+    coat_mode: CatCoat,
+    coat: CatCoat,
+}
+
+const REACH: f32 = 25.0;
+const FIX_TIME: f32 = 1.08;
+const MEAL: f32 = 0.92;
+
+impl RepairCat {
+    fn choose_coat(&mut self) {
+        use CatCoat::*;
+        self.coat = match self.coat_mode {
+            Random => [Ginger, Grey, White, Black][fastrand::usize(0..4)],
+            fixed => fixed,
+        };
+    }
+
+    fn enter(&mut self, width: f32, from_left: bool) {
+        self.x = if from_left { -32. } else { width + 32. };
+        self.facing = if from_left { 1. } else { -1. };
+        self.speed = 0.;
+        self.stride = 0.;
+        self.choose_coat();
+    }
+
+    fn can_lure(&self) -> bool {
+        self.enabled && self.scared && !self.visible()
+    }
+
+    fn lure(&mut self, width: f32) {
+        if self.can_lure() {
+            self.scared = false;
+            self.enter(width, self.fish_left);
+            self.transition(CatPhase::FetchingFish);
+        }
+    }
+
+    fn fish_x(&self, wire: Wire) -> f32 {
+        // Two bulb spacings from the edge puts the fish between two sockets.
+        let inset = wire.width * 2. / wire.bulbs as f32;
+        if self.fish_left { inset } else { wire.width - inset }
+    }
+
+    fn bite(&self) -> f32 {
+        if self.phase != CatPhase::Eating { return 0.; }
+        let t = self.elapsed / MEAL;
+        let nod = 0.5 - 0.5 * (TAU * 3. * t).cos();
+        theme::smoothstep(t * 6.) * theme::smoothstep((1. - t) * 6.) * (0.50 + 0.50 * nod)
+    }
+
+    fn visible(&self) -> bool {
+        self.phase != CatPhase::Hidden
+    }
+
+    fn transition(&mut self, phase: CatPhase) {
+        self.phase = phase;
+        self.elapsed = 0.;
+    }
+
+    fn scare(&mut self) {
+        if self.visible() && !self.scared {
+            self.scared = true;
+            self.target = None;
+            self.speed = 0.;
+            self.transition(CatPhase::Startled);
+        }
+    }
+
+    fn next_job(&mut self, wire: Wire, bulbs: &[Bulb]) {
+        self.target = bulbs.iter().enumerate()
+            .filter(|(_, bulb)| bulb.broken)
+            .min_by(|(a, _), (b, _)| {
+                let distance = |i| (wire.socket(i).0 - self.x).abs();
+                distance(*a).total_cmp(&distance(*b))
+            })
+            .map(|(i, _)| i);
+        if let Some(i) = self.target {
+            let socket = wire.socket(i).0;
+            // Keep the cat inside the window even at the outermost sockets.
+            self.work_side = if socket < 2. * REACH { -1. }
+                else if socket > wire.width - 2. * REACH { 1. }
+                else if socket < self.x { -1. } else { 1. };
+            self.facing = self.work_side;
+            self.transition(CatPhase::Walking);
+        } else {
+            self.transition(CatPhase::Leaving);
+        }
+    }
+
+    fn walk(&mut self, dx: f32, speed: f32, dt: f32) {
+        self.speed = theme::damp(self.speed, speed, 14., dt);
+        let travel = (dt * self.speed).min(dx.abs());
+        self.x += travel * dx.signum();
+        self.stride = (self.stride + travel * TAU / 45.) % TAU;
+        if dx.abs() > 0.1 {
+            self.facing = dx.signum();
+        }
+    }
+
+    fn step(&mut self, width: f32, dt: f32, wire: Wire, bulbs: &mut [Bulb], enabled: bool) -> bool {
+        if enabled && !self.enabled {
+            self.scared = false;
+        }
+        self.enabled = enabled;
+        self.elapsed += dt;
+        if !enabled && matches!(self.phase, CatPhase::Walking | CatPhase::Repairing
+            | CatPhase::FetchingFish | CatPhase::Eating) {
+            self.transition(CatPhase::Leaving);
+        }
+        match self.phase {
+            CatPhase::Hidden => {
+                if enabled && !self.scared && let Some(i) = bulbs.iter().position(|b| b.broken) {
+                    self.enter(width, wire.socket(i).0 < width * 0.5);
+                    self.next_job(wire, bulbs);
+                }
+            }
+            CatPhase::FetchingFish | CatPhase::Eating => {
+                let direction = if self.fish_left { 1. } else { -1. };
+                let stop = self.fish_x(wire) - 16. * direction;
+                let dx = stop - self.x;
+                if dx.abs() > 1. {
+                    self.transition(CatPhase::FetchingFish);
+                    self.walk(dx, (dx.abs() * 9.).clamp(34., 215.), dt);
+                } else if self.phase == CatPhase::FetchingFish {
+                    self.x = stop;
+                    self.speed = 0.;
+                    self.facing = direction;
+                    self.transition(CatPhase::Eating);
+                } else if self.elapsed >= MEAL {
+                    self.next_job(wire, bulbs);
+                }
+            }
+            CatPhase::Walking | CatPhase::Repairing => {
+                let Some(i) = self.target.filter(|&i| bulbs.get(i).is_some_and(|b| b.broken)) else {
+                    self.next_job(wire, bulbs);
+                    return true;
+                };
+                let socket = wire.socket(i).0;
+                let side = if socket < 2. * REACH { -1. }
+                    else if socket > width - 2. * REACH { 1. }
+                    else { self.work_side };
+                self.work_side = side;
+                let dx = socket - side * REACH - self.x;
+                if dx.abs() > 1. {
+                    if self.phase != CatPhase::Walking {
+                        self.transition(CatPhase::Walking);
+                    }
+                    self.walk(dx, (dx.abs() * 8.).clamp(34., 208.), dt);
+                } else if self.phase == CatPhase::Walking {
+                    self.x = socket - side * REACH;
+                    self.facing = side;
+                    self.speed = 0.;
+                    self.transition(CatPhase::Repairing);
+                } else if self.elapsed >= FIX_TIME {
+                    bulbs[i].repair();
+                    self.next_job(wire, bulbs);
+                }
+            }
+            CatPhase::Startled => {
+                if self.elapsed >= 0.32 {
+                    self.transition(CatPhase::Leaving);
+                }
+            }
+            CatPhase::Leaving => {
+                let dest = if self.x < width * 0.5 { -34. } else { width + 34. };
+                self.walk(dest - self.x, if self.scared { 440. } else { 210. }, dt);
+                if (dest - self.x).abs() < 0.1 {
+                    self.fish_left = dest < 0.;
+                    self.transition(CatPhase::Hidden);
+                    self.target = None;
+                }
+            }
+        }
+        self.visible()
     }
 }
 
@@ -192,6 +412,7 @@ impl Blink {
 pub(crate) struct Garland {
     blink: Blink,
     bulbs: Vec<Bulb>,
+    cat: RepairCat,
     hovered: Option<usize>,
     level: f32,
     color: Option<Hsla>,
@@ -200,6 +421,15 @@ pub(crate) struct Garland {
 }
 
 impl Garland {
+    pub(crate) fn set_cat_coat(&mut self, mode: CatCoat) {
+        if mode != self.cat.coat_mode {
+            self.cat.coat_mode = mode;
+            if self.cat.visible() {
+                self.cat.choose_coat();
+            }
+        }
+    }
+
     /// None means playback stopped. Quiet portions of a playing song still have power.
     pub(crate) fn step(
         &mut self,
@@ -208,6 +438,7 @@ impl Garland {
         ambient: Option<Hsla>,
         rms: Option<f32>,
         beat_phase: Option<f64>,
+        cat_enabled: bool,
     ) -> bool {
         let playing = rms.is_some();
         let fading = theme::advance(
@@ -224,6 +455,7 @@ impl Garland {
         }
         let count = (width / 49.0).round().clamp(6.0, 120.0) as usize;
         self.bulbs.resize(count, Bulb::default());
+        let wire = Wire::new(width, count);
         let target = ambient
             .filter(|c| c.s > 0.09)
             .unwrap_or_else(theme::accent_gold);
@@ -245,6 +477,7 @@ impl Garland {
         for (i, bulb) in self.bulbs.iter_mut().enumerate() {
             moving |= bulb.step(dt, self.hovered == Some(i));
         }
+        moving |= self.cat.step(width, dt, wire, &mut self.bulbs, cat_enabled);
         moving
     }
 
@@ -254,6 +487,11 @@ impl Garland {
                 let target_hover = if self.hovered == Some(i) { 1.0 } else { 0.0 };
                 b.age.is_some() || (b.hover - target_hover).abs() > 0.001
             })
+            || self.cat.visible()
+    }
+
+    fn scare_cat(&mut self) {
+        self.cat.scare();
     }
 
     pub(crate) fn render<T: 'static>(
@@ -275,6 +513,7 @@ impl Garland {
             .left_0()
             .w(px(width))
             .h(px(HEIGHT))
+            .overflow_hidden()
             .child(
                 canvas(
                     |_, _, _| (),
@@ -285,7 +524,7 @@ impl Garland {
         let base = self.color.unwrap_or_else(theme::accent_gold);
         for (i, &bulb) in self.bulbs.iter().enumerate() {
             let (x, y) = wire.socket(i);
-            let power = master * self.blink.power(i);
+            let power = master * self.blink.power(i) * if bulb.broken { 0.12 } else { 1.0 };
             let shape = Shape::at(i);
             let wave = 0.5 + 0.5 * (clock * TAU / 3.0 - i as f32 * 0.83).cos();
             let intensity =
@@ -327,6 +566,55 @@ impl Garland {
                             move |bounds, _, window, _| {
                                 paint_bulb(window, bounds, bulb, shape, color, intensity * power);
                             },
+                        )
+                        .size_full(),
+                    ),
+            );
+        }
+        let cat = self.cat;
+        if cat.can_lure() || matches!(cat.phase, CatPhase::FetchingFish | CatPhase::Eating) {
+            let ready = cat.can_lure();
+            let remaining = if cat.phase == CatPhase::Eating {
+                1. - theme::smoothstep((cat.elapsed / MEAL - 0.1) / 0.75)
+            } else { 1. };
+            let fish = div().id("holiday-cat-fish").absolute()
+                .left(px(cat.fish_x(wire) - 17.)).top(px(18.)).w(px(34.)).h(px(28.))
+                .rounded_full()
+                .when(ready, |d| d.occlude().cursor_pointer()
+                    .bg(rgb(0x133846))
+                    .hover(|style| style.bg(rgb(0x20556a)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        state(this).cat.lure(width);
+                        cx.stop_propagation();
+                        cx.notify();
+                    })))
+                .child(canvas(|_, _, _| (), move |bounds, _, window, _| {
+                    paint_fish(window, bounds, remaining, cat.fish_left);
+                }).size_full());
+            strip = strip.child(fish);
+        }
+        if cat.visible() {
+            let socket_y = cat.target.filter(|&i| i < wire.bulbs)
+                .map_or(16., |i| wire.socket(i).1 + 8.);
+            strip = strip.child(
+                div()
+                    .id("holiday-repair-cat")
+                    .absolute()
+                    .left(px(cat.x - 30.))
+                    .top_0()
+                    .w(px(60.))
+                    .h(px(HEIGHT))
+                    .occlude()
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        state(this).scare_cat();
+                        cx.stop_propagation();
+                        cx.notify();
+                    }))
+                    .child(
+                        canvas(
+                            |_, _, _| (),
+                            move |bounds, _, window, _| paint_cat(window, bounds, cat, socket_y),
                         )
                         .size_full(),
                     ),
@@ -380,13 +668,18 @@ fn paint_bulb(
         spread_radius: px(spread),
         inset: false,
     };
-    if power > 0.0 {
+    if power > 0.0 && !bulb.broken {
         window.paint_drop_shadows(
             glass,
             radius.into(),
             &[halo(18., 6., 0.50), halo(7., 1., 0.92)],
         );
     }
+    let color = if bulb.broken {
+        theme::lerp_hsla(rgb(0x484650).into(), color, 0.12)
+    } else {
+        color
+    };
     let shine = theme::lerp_hsla(color, white, 0.10 + 0.64 * power);
     let gradient = linear_gradient(
         155.,
@@ -427,6 +720,145 @@ fn paint_bulb(
         1.35 * scale,
         reflection,
     ));
+    if bulb.broken {
+        let at = |x: f32, y: f32| bounds.origin + point(px(x), px(y));
+        let mut crack = PathBuilder::stroke(px(1.1));
+        crack.move_to(at(15.0, 8.0));
+        crack.line_to(at(13.2, 10.2));
+        crack.line_to(at(15.7, 11.6));
+        crack.line_to(at(13.5, 14.0));
+        if let Ok(path) = crack.build() {
+            window.paint_path(path, rgb(0x24232a));
+        }
+    }
+}
+
+fn paint_fish(window: &mut Window, bounds: Bounds<Pixels>, remaining: f32, from_left: bool) {
+    if remaining < 0.02 { return; }
+    let scale = remaining.sqrt();
+    let dir = if from_left { 1. } else { -1. };
+    let center = bounds.origin + point(px(17. - dir * (1. - scale) * 3.), px(14. + (1. - scale) * 5.));
+    let at = |x: f32, y: f32| center + point(px(dir * x * scale), px(y * scale));
+    let mut fish = PathBuilder::fill();
+    fish.move_to(at(-12., 0.));
+    fish.curve_to(at(6., -1.6), at(-4., -10.));
+    fish.line_to(at(12., -6.));
+    fish.line_to(at(10., 0.));
+    fish.line_to(at(12., 6.));
+    fish.line_to(at(6., 1.6));
+    fish.curve_to(at(-12., 0.), at(-4., 10.));
+    fish.close();
+    if let Ok(path) = fish.build() {
+        window.paint_path(path, rgb(0x69ddf1));
+    }
+    let dot = |x, y, r: f32, color| {
+        let r = px(r * scale);
+        fill(Bounds::new(at(x, y) - point(r, r), size(r + r, r + r)), rgb(color)).corner_radii(r)
+    };
+    window.paint_quad(dot(-7., -0.5, 1.35, 0x11283a));
+    window.paint_quad(dot(-2., -2., 1., 0xc3f8ff));
+    window.paint_quad(dot(1., -1., 0.8, 0xc3f8ff));
+}
+
+fn paint_cat(window: &mut Window, bounds: Bounds<Pixels>, cat: RepairCat, socket_y: f32) {
+    // All coordinates are local to the cat, facing right, with its feet at y=44.
+    let at = |x: f32, y: f32| bounds.origin + point(px(30. + cat.facing * x), px(y));
+    let oval = |x: f32, y: f32, w: f32, h: f32, color| {
+        let origin = at(x, y) - point(px(w * 0.5), px(h * 0.5));
+        fill(Bounds::new(origin, size(px(w), px(h))), rgb(color))
+            .corner_radii(px(w.min(h) * 0.5))
+    };
+    let run = (cat.speed / 150.).clamp(0., 1.);
+    let fixing = cat.phase == CatPhase::Repairing;
+    let startled = cat.phase == CatPhase::Startled;
+    let t = cat.elapsed;
+    let leap = if startled { (t / 0.32 * TAU * 0.5).sin().max(0.) } else { 0. };
+    let lift = if fixing {
+        theme::smoothstep(t / 0.28) * theme::smoothstep((FIX_TIME - t) / 0.19)
+    } else { 0. };
+    let taps = ((t - 0.32) * TAU / 0.32).cos() * 0.5 + 0.5;
+    let reach = lift * (0.65 + 0.35 * taps);
+    let stride = cat.stride;
+    let bounce = run * (stride * 2.).cos() * 1.15;
+    let y = 33. + bounce - 9. * leap - lift * 1.7;
+    let bite = cat.bite();
+    let head_y = y - 6. - lift * 2.5 + run * (stride * 2. - 0.55).sin() * 0.6 + bite * 6.;
+    let [fur, cream, stripe, tail_color, paw, eye] = match cat.coat {
+        CatCoat::Grey => [0x9caec9, 0xe9f3ff, 0x586783, 0x7f91ae, 0xb9c9df, 0x202137],
+        CatCoat::White => [0xfaf5eb, 0xffffff, 0xcabfd4, 0xe1dced, 0xe7dfea, 0x354c6a],
+        CatCoat::Black => [0x48475a, 0xeee6da, 0x252431, 0x56556a, 0xaaa7bb, 0xffd752],
+        CatCoat::Ginger | CatCoat::Random => [0xf49a48, 0xffe6ba, 0xbc592b, 0xdf7935, 0xe7aa71, 0x392234],
+    };
+    let swing = 3.8 * (stride - 0.8).sin() * run + 2. * lift * taps + 3. * bite;
+    let tip = (-22. + swing, y - 13. + 2. * run * stride.cos() + 4. * leap);
+    let mut tail = PathBuilder::stroke(px(5.));
+    tail.move_to(at(-9., y + 1.));
+    tail.curve_to(at(-21., y - 5.), at(-19., y + 2.));
+    tail.curve_to(at(tip.0, tip.1), at(-21. + swing * 0.4, y - 13.));
+    if let Ok(path) = tail.build() {
+        window.paint_path(path, rgb(tail_color));
+    }
+    window.paint_quad(oval(tip.0, tip.1, 5.3, 5.3, cream));
+
+    // Diagonal paws swing together. The planted pair travels backwards under the body.
+    for (offset, phase, far) in [(-8., 0., true), (7., 0.5, true), (-8., 0.5, false), (7., 0., false)] {
+        if !far && offset > 0. && lift > 0. {
+            continue;
+        }
+        let angle = stride + phase * TAU;
+        let x = offset + angle.cos() * run * 4.8 + leap * offset * 0.4;
+        let foot = 42. - (-angle.sin()).max(0.) * 4. * run - leap * 11.;
+        window.paint_quad(oval(x, (foot + y) * 0.5, 4.5, (foot - y).max(3.) + 2., if far { stripe } else { fur }));
+        window.paint_quad(oval(x + 0.6, foot, 5.8, 4., if far { paw } else { cream }));
+    }
+    window.paint_quad(oval(-1., y, 27. + run * 1.5, 14. + leap * 2., fur));
+    for x in [-8., -3.] {
+        window.paint_quad(oval(x, y - 4.8, 2.4, 4.6, stripe));
+    }
+    window.paint_quad(oval(3., y + 3.6, 13., 6., cream));
+    window.paint_quad(oval(8., y - 0.5, 13., 4.3, 0xd62947));
+    window.paint_quad(oval(11., y + 2., 3., 3., 0xffdb53));
+
+    // Ears flatten at the top of the startled jump.
+    for side in [-1., 1.] {
+        let x = 11. + side * 6.;
+        let mut ear = PathBuilder::fill();
+        ear.move_to(at(x - 4., head_y - 3.));
+        ear.line_to(at(x + side * (2. + 3. * leap), head_y - 12. + 4. * leap));
+        ear.line_to(at(x + 4., head_y - 3.));
+        ear.close();
+        if let Ok(path) = ear.build() { window.paint_path(path, rgb(fur)); }
+        window.paint_quad(oval(x + side, head_y - 6. + leap * 2., 2.6, 4., 0xf47868));
+    }
+    window.paint_quad(oval(11., head_y, 20., 15., fur));
+    window.paint_quad(oval(11., head_y - 5.6, 2.3, 4., stripe));
+    window.paint_quad(oval(13., head_y + 3.5, 11., 6., cream));
+    let blink = if fixing { theme::smoothstep((taps - 0.78) / 0.22) * lift } else { bite };
+    for x in [9., 17.] {
+        let eye_y = head_y - 0.6 - lift * 1.3;
+        window.paint_quad(oval(x, eye_y, 2.6 + leap, 3.6 + leap * 1.8 - blink * 2.7, eye));
+        if blink < 0.5 { window.paint_quad(oval(x + 0.35, eye_y - 0.8, 0.95, 0.95, 0xffffff)); }
+    }
+    window.paint_quad(oval(13., head_y + 2., 2.7, 1.8, 0x392234));
+
+    if lift > 0. {
+        let paw_x = 8. + (REACH - 8.) * reach;
+        let paw_y = 42. + (socket_y - 42.) * reach;
+        let mut arm = PathBuilder::stroke(px(4.6));
+        arm.move_to(at(7., y + 2.));
+        arm.curve_to(at(paw_x, paw_y), at(paw_x, y + 8.));
+        if let Ok(path) = arm.build() { window.paint_path(path, rgb(tail_color)); }
+        window.paint_quad(oval(paw_x, paw_y, 6., 5.6, cream));
+        if reach > 0.91 {
+            let r = 3.5 * (reach - 0.91) / 0.09;
+            window.paint_quad(oval(REACH, socket_y - 4., 1.8, 2. * r, 0xffdd65));
+            window.paint_quad(oval(REACH, socket_y - 4., 2. * r, 1.8, 0xfff1ab));
+        }
+    }
+    if startled {
+        window.paint_quad(oval(25., head_y - 6., 2.6, 7., 0xffdc5b));
+        window.paint_quad(oval(25., head_y, 2.6, 2.6, 0xffdc5b));
+    }
 }
 
 #[cfg(test)]
@@ -512,49 +944,133 @@ mod tests {
         let mut lights = Garland::default();
         let blue = rgb(0x3377ee).into();
         let red = rgb(0xee3344).into();
-        lights.step(1000., 0.0, Some(blue), Some(0.0), None);
+        lights.step(1000., 0.0, Some(blue), Some(0.0), None, false);
         let before = lights.color.unwrap();
-        assert!(lights.step(1000., 0.016, Some(red), Some(0.22), None));
+        assert!(lights.step(1000., 0.016, Some(red), Some(0.22), None, false));
         let first = lights.color.unwrap();
         assert!(theme::color_dist(before, first) < 0.1);
         assert!(lights.level > 0.0 && lights.level < 0.92);
         for _ in 0..180 {
-            lights.step(1000., 1.0 / 60.0, Some(red), Some(0.0), None);
+            lights.step(1000., 1.0 / 60.0, Some(red), Some(0.0), None, false);
         }
         assert!(theme::color_dist(first, lights.color.unwrap()) > 0.5);
         assert!(lights.level < 0.001);
-        assert!(!lights.step(1000., 0.016, Some(red), Some(0.0), None));
+        assert!(!lights.step(1000., 0.016, Some(red), Some(0.0), None, false));
     }
 
     #[test]
     fn lamps_fade_on_pause_and_resume_without_flickering_in_quiet_passages() {
         let mut lights = Garland::default();
-        assert!(!lights.step(1000., 0., None, None, None));
+        assert!(!lights.step(1000., 0., None, None, None, false));
         assert_eq!(lights.power, 0.);
-        lights.step(1000., 0.4, None, Some(0.), None);
+        lights.step(1000., 0.4, None, Some(0.), None, false);
         assert_eq!(lights.power, 1.);
         let phase = lights.clock;
-        assert!(lights.step(1000., 0.26, None, None, None));
+        assert!(lights.step(1000., 0.26, None, None, None, false));
         assert_eq!(lights.power, 0.5);
-        assert!(!lights.step(1000., 0.3, None, None, None));
+        assert!(!lights.step(1000., 0.3, None, None, None, false));
         assert_eq!(lights.power, 0.);
         assert_eq!(lights.clock, phase);
-        assert!(lights.step(1000., 0.18, None, Some(0.2), None));
+        assert!(lights.step(1000., 0.18, None, Some(0.2), None, false));
         assert_eq!(lights.power, 0.5);
     }
 
     #[test]
-    fn simultaneous_pops_recover_independently() {
+    fn broken_bulbs_stay_dark_until_the_cat_repairs_them() {
         let mut lights = Garland::default();
-        lights.step(1000., 0.0, None, None, None);
+        let width = 300.0;
+        lights.step(width, 0.0, None, None, None, true);
         lights.bulbs[0].pop();
-        assert!(lights.step(1000., 0.6, None, None, None));
-        lights.bulbs[0].pop();
-        lights.bulbs[1].pop();
-        lights.step(1000., 1.5, None, None, None);
+        for _ in 0..360 {
+            lights.step(width, 1. / 60., None, None, None, true);
+        }
+        assert!(!lights.bulbs[0].broken);
+        assert!(lights.bulbs[0].age.is_none());
         assert_eq!(lights.bulbs[0].scale(), 1.0);
-        assert!(lights.bulbs[1].scale() < 0.01);
-        assert!(!lights.step(1000., 0.7, None, None, None));
-        assert_eq!(lights.bulbs[1].scale(), 1.0);
+    }
+
+    #[test]
+    fn a_popped_bulb_stays_broken_after_its_burst_animation() {
+        let mut bulb = Bulb::default();
+        bulb.pop();
+        for _ in 0..60 {
+            bulb.step(1. / 60., false);
+        }
+        assert!(bulb.broken);
+        assert!(bulb.age.is_none());
+        assert!(bulb.scale() < 1.0);
+        bulb.repair();
+        for _ in 0..60 {
+            bulb.step(1. / 60., false);
+        }
+        assert!(!bulb.broken);
+        assert_eq!(bulb.scale(), 1.0);
+    }
+
+    #[test]
+    fn fish_brings_cat_back_from_either_edge_before_repairing() {
+        let width = 980.;
+        let wire = Wire::new(width, 20);
+        for i in [0, 19] {
+            let mut lights = Garland::default();
+            lights.set_cat_coat(CatCoat::Random);
+            let tick = |g: &mut Garland| g.step(width, 1. / 60., None, None, None, true);
+            tick(&mut lights);
+            lights.bulbs[i].pop();
+            let broken_size = lights.bulbs[i].scale();
+            assert!(broken_size > 0. && broken_size < 1.);
+            tick(&mut lights);
+            assert_eq!(lights.cat.x < 0., i == 0);
+            for _ in 0..30 { tick(&mut lights); }
+            assert_eq!(lights.bulbs[i].scale(), broken_size);
+            lights.scare_cat();
+            for _ in 0..100 { tick(&mut lights); }
+            assert!(lights.cat.can_lure());
+            assert!(lights.bulbs[i].broken);
+            lights.cat.lure(width);
+            let coat = lights.cat.coat;
+            assert!(coat != CatCoat::Random);
+            let mut ate = false;
+            let mut touched = false;
+            for _ in 0..300 {
+                tick(&mut lights);
+                assert_eq!(lights.cat.coat, coat);
+                if lights.cat.phase == CatPhase::Eating {
+                    let mouth = lights.cat.x + lights.cat.facing * 16.;
+                    assert!((mouth - lights.cat.fish_x(wire)).abs() < 1.);
+                    assert!(lights.bulbs[i].broken);
+                    ate |= lights.cat.bite() > 0.9;
+                }
+                if lights.cat.phase == CatPhase::Repairing {
+                    assert!(ate);
+                    let paw = lights.cat.x + lights.cat.facing * REACH;
+                    assert!((paw - wire.socket(i).0).abs() < 1.);
+                    touched = true;
+                }
+            }
+            assert!(touched && !lights.bulbs[i].broken && !lights.cat.visible());
+        }
+    }
+
+    #[test]
+    fn scaring_the_cat_leaves_broken_bulbs_unrepaired_until_reenabled() {
+        let mut lights = Garland::default();
+        let width = 300.0;
+        lights.step(width, 0.0, None, None, None, true);
+        lights.bulbs[0].pop();
+        for _ in 0..4 {
+            lights.step(width, 1. / 60., None, None, None, true);
+        }
+        lights.scare_cat();
+        for _ in 0..300 {
+            lights.step(width, 1. / 60., None, None, None, true);
+        }
+        assert!(lights.bulbs[0].broken);
+        assert!(lights.cat.scared);
+        lights.step(width, 1. / 60., None, None, None, false);
+        for _ in 0..360 {
+            lights.step(width, 1. / 60., None, None, None, true);
+        }
+        assert!(!lights.bulbs[0].broken);
     }
 }

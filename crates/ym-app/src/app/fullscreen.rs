@@ -95,7 +95,6 @@ impl YmApp {
                     .rounded_full()
                     .bg(rgba(0x00000045))
                     .child(eq_bars(
-                        self.anim_clock,
                         self.ui.is_playing,
                         theme::accent_gold(),
                         14.0,

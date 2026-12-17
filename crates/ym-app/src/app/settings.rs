@@ -1,13 +1,8 @@
-use super::types::*;
 use super::YmApp;
+use super::types::*;
 use crate::theme::{self};
-use crate::widgets::{
-    bar_slider, macos_toggle,
-};
-use gpui::{
-    div, prelude::*, px, relative, rgb, rgba,
-    Context, FontWeight, SharedString,
-};
+use crate::widgets::{bar_slider, macos_toggle};
+use gpui::{Context, FontWeight, SharedString, div, prelude::*, px, relative, rgb, rgba};
 use ym_api::AudioQuality;
 use ym_core::updater;
 
@@ -31,7 +26,8 @@ impl YmApp {
             .on_click(cx.listener(move |this, _, _, cx| {
                 let next = !*option(&mut this.ui.settings);
                 *option(&mut this.ui.settings) = next;
-                this.core.mutate_settings(|settings| *option(settings) = next);
+                this.core
+                    .mutate_settings(|settings| *option(settings) = next);
                 cx.notify();
             }))
             .child(div().text_sm().text_color(theme::text_secondary()).child(label))
@@ -42,8 +38,13 @@ impl YmApp {
         let s = &self.ui.settings;
         let usage = self.cache_usage.map_or_else(
             || "Подсчёт размера кеша…".to_string(),
-            |(covers, offline)| format!("Обложки: {:.1} МБ • Офлайн: {:.1} МБ",
-                covers as f64 / 1048576.0, offline as f64 / 1048576.0),
+            |(covers, offline)| {
+                format!(
+                    "Обложки: {:.1} МБ • Офлайн: {:.1} МБ",
+                    covers as f64 / 1048576.0,
+                    offline as f64 / 1048576.0
+                )
+            },
         );
 
         let q_btn = |q: AudioQuality, active: AudioQuality, cx: &mut Context<Self>| {
@@ -193,6 +194,58 @@ impl YmApp {
                     )
                     .child(
                         div()
+                            .id("set_holiday_cat")
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_4()
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let enabled = !this.ui.settings.holiday_cat_repairs;
+                                this.ui.settings.holiday_cat_repairs = enabled;
+                                this.core.mutate_settings(|settings| settings.holiday_cat_repairs = enabled);
+                                cx.notify();
+                            }))
+                            .child(
+                                div().flex_1().min_w_0().flex().flex_col().gap_1()
+                                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD)
+                                        .child("Кот-ремонтник"))
+                                    .child(div().text_xs().text_color(theme::text_muted())
+                                        .child("Кот чинит разбитые лампочки. Нажми на него, чтобы прогнать, а потом на рыбку, чтобы позвать обратно.")),
+                            )
+                            .child(macos_toggle("set_cat_tog", s.holiday_cat_repairs)),
+                    )
+                    .when(s.holiday_cat_repairs, |d| {
+                        use ym_cache::settings::CatCoat::*;
+                        let coats = [
+                            (Ginger, "Рыжий", 0xf49a48),
+                            (Grey, "Серый", 0x9caec9),
+                            (White, "Белый", 0xfaf5eb),
+                            (Black, "Чёрный", 0x383748),
+                            (Random, "Случайный", 0x91e4cd),
+                        ];
+                        d.child(div().flex().flex_col().gap_2()
+                            .child(div().text_sm().text_color(theme::text_secondary()).child("Окрас кота"))
+                            .child(div().flex().flex_wrap().gap_2().children(
+                                coats.into_iter().enumerate().map(|(i, (coat, label, swatch))| {
+                                    let selected = s.holiday_cat_coat == coat;
+                                    div().id(("cat-coat", i)).flex().items_center().gap_2()
+                                        .px_3().py_2().rounded_full().bg(theme::bg_chip())
+                                        .border_1().border_color(if selected { theme::accent_gold() } else { theme::bg_chip() })
+                                        .cursor_pointer().text_xs()
+                                        .child(div().size(px(13.)).rounded_full().bg(rgb(swatch))
+                                            .border_1().border_color(rgba(0xffffff45)))
+                                        .child(label)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.ui.settings.holiday_cat_coat = coat;
+                                            this.core.mutate_settings(|settings| settings.holiday_cat_coat = coat);
+                                            cx.notify();
+                                        }))
+                                })
+                            )))
+                    })
+                    .child(
+                        div()
                             .id("set_snow_effect")
                             .flex()
                             .items_center()
@@ -223,7 +276,7 @@ impl YmApp {
                                         div()
                                             .text_xs()
                                             .text_color(theme::text_muted())
-                                            .child("Мягкий падающий снег по всему интерфейсу и волнистые снежные шапки на панелях и плеере."),
+                                            .child("Снег идёт и на паузе, и когда ты работаешь в другом окне."),
                                     ),
                             )
                             .child(macos_toggle("set_snow_tog", s.snow_effect)),
@@ -767,6 +820,128 @@ impl YmApp {
                     })
                     .child(
                         div()
+                            .id("set_stream_widget")
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let enabled = !this.ui.settings.stream_widget_enabled;
+                                this.set_stream_widget_enabled(enabled, cx);
+                            }))
+                            .child(
+                                div().flex_1().min_w_0().flex().flex_col().gap_1()
+                                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD)
+                                        .child("Виджет «Сейчас играет» для OBS"))
+                                    .child(div().text_xs().text_color(theme::text_muted())
+                                        .child("В OBS добавь источник «Браузер» и вставь ссылку. Размер 360 × 120. Работает на этом компьютере.")),
+                            )
+                            .child(macos_toggle("set_stream_widget_tog", s.stream_widget_enabled)),
+                    )
+                    .when(s.stream_widget_enabled, |d| {
+                        d.child(
+                            div().id("copy-obs-url").mx_2().px_3().py_2()
+                                .rounded(px(10.)).bg(theme::bg_chip())
+                                .flex().flex_wrap().items_center().justify_between().gap_2()
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                        crate::stream_widget::url(),
+                                    ));
+                                    this.show_toast("Ссылка для OBS скопирована");
+                                    cx.notify();
+                                }))
+                                .child(div().text_xs().text_color(theme::text_secondary())
+                                    .child(crate::stream_widget::url()))
+                                .child(div().text_sm().font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme::accent_gold()).child("Скопировать ссылку для OBS")),
+                        )
+                        .child(
+                            div()
+                                .id("set_stream_widget_cover")
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_3()
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let enabled = !this.ui.settings.stream_widget_show_cover;
+                                    this.ui.settings.stream_widget_show_cover = enabled;
+                                    this.core.mutate_settings(|settings| {
+                                        settings.stream_widget_show_cover = enabled
+                                    });
+                                    cx.notify();
+                                }))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .child("Показывать обложку"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme::text_muted())
+                                                .child("Показывать обложку рядом с названием трека."),
+                                        ),
+                                )
+                                .child(macos_toggle(
+                                    "set_stream_widget_cover_tog",
+                                    s.stream_widget_show_cover,
+                                )),
+                        )
+                        .child(
+                            div()
+                                .id("set_stream_widget_progress")
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_3()
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let enabled = !this.ui.settings.stream_widget_show_progress;
+                                    this.ui.settings.stream_widget_show_progress = enabled;
+                                    this.core.mutate_settings(|settings| {
+                                        settings.stream_widget_show_progress = enabled
+                                    });
+                                    cx.notify();
+                                }))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .child("Показывать прогресс и время"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme::text_muted())
+                                                .child("Показывать шкалу и длительность трека."),
+                                        ),
+                                )
+                                .child(macos_toggle(
+                                    "set_stream_widget_progress_tog",
+                                    s.stream_widget_show_progress,
+                                )),
+                        )
+                    })
+                    .child(
+                        div()
                             .id("set_yn")
                             .flex()
                             .items_center()
@@ -1002,5 +1177,4 @@ impl YmApp {
                     ),
             )
     }
-
 }

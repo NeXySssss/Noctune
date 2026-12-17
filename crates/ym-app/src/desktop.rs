@@ -13,8 +13,18 @@ const BUTTON_WIDTH: f32 = 46.0;
 const TOOLTIP: &str = "Noctune";
 pub(crate) const CONTROLS_WIDTH: f32 = 3.0 * BUTTON_WIDTH;
 
-pub(crate) fn titlebar(maximized: bool, height: f32) -> impl IntoElement {
-    use WindowControlArea::{Close, Drag, Max, Min};
+pub(crate) fn drag_area(height: f32) -> impl IntoElement {
+    div()
+        .absolute()
+        .left_0()
+        .right(px(CONTROLS_WIDTH))
+        .top_0()
+        .h(px(height))
+        .window_control_area(WindowControlArea::Drag)
+}
+
+pub(crate) fn window_buttons(maximized: bool) -> impl IntoElement {
+    use WindowControlArea::{Close, Max, Min};
     let button = |area, glyph: &'static str, color| {
         div()
             .window_control_area(area)
@@ -32,13 +42,12 @@ pub(crate) fn titlebar(maximized: bool, height: f32) -> impl IntoElement {
 
     div()
         .absolute()
-        .left_0()
+        .right_0()
         .top_0()
-        .w_full()
-        .h(px(height))
+        .w(px(CONTROLS_WIDTH))
+        .h(px(32.))
         .occlude()
         .flex()
-        .child(div().flex_1().h_full().window_control_area(Drag))
         .child(button(Min, "\u{e921}", rgba(0xffffff21)))
         .child(button(
             Max,

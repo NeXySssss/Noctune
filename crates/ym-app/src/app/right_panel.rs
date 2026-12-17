@@ -1820,7 +1820,6 @@ impl YmApp {
                                     div()
                                         .pr_1()
                                         .child(eq_bars(
-                                            self.anim_clock,
                                             true,
                                             theme::accent_gold(),
                                             14.0,

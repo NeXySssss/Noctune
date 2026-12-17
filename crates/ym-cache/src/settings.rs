@@ -46,7 +46,10 @@ impl PlaybackSession {
         // playlists save in <1ms and stay compact on disk.
         const MAX_SAVED: usize = 200;
         let (window_queue, adj_index) = if self.queue.len() <= MAX_SAVED {
-            (self.queue.clone(), self.queue_index.min(self.queue.len() - 1))
+            (
+                self.queue.clone(),
+                self.queue_index.min(self.queue.len() - 1),
+            )
         } else {
             let idx = self.queue_index.min(self.queue.len() - 1);
             let start = idx.saturating_sub(40);
@@ -268,6 +271,17 @@ pub struct NoctuneBackup {
     pub track_ratings: HashMap<String, u8>,
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CatCoat {
+    #[default]
+    Ginger,
+    Grey,
+    White,
+    Black,
+    Random,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
@@ -288,6 +302,9 @@ pub struct AppSettings {
     pub max_cache_mb: u64,
     pub minimize_to_tray: bool,
     pub macos_menubar_widget: bool,
+    pub stream_widget_enabled: bool,
+    pub stream_widget_show_cover: bool,
+    pub stream_widget_show_progress: bool,
     pub ynison_enabled: bool,
     pub discord_rpc_enabled: bool,
     pub discord_show_paused: bool,
@@ -299,6 +316,8 @@ pub struct AppSettings {
     #[serde(default)]
     pub layout_mode: LayoutMode,
     pub holiday_lights: bool,
+    pub holiday_cat_repairs: bool,
+    pub holiday_cat_coat: CatCoat,
     pub snow_effect: bool,
     pub last_fireworks_year: Option<i32>,
     pub sidebar_width: f32,
@@ -337,6 +356,9 @@ impl Default for AppSettings {
             max_cache_mb: 1024,
             minimize_to_tray: true,
             macos_menubar_widget: true,
+            stream_widget_enabled: false,
+            stream_widget_show_cover: true,
+            stream_widget_show_progress: true,
             ynison_enabled: true,
             discord_rpc_enabled: true,
             discord_show_paused: true,
@@ -347,6 +369,8 @@ impl Default for AppSettings {
             theme_bg: "obsidian".to_string(),
             layout_mode: LayoutMode::Classic,
             holiday_lights: true,
+            holiday_cat_repairs: true,
+            holiday_cat_coat: CatCoat::default(),
             snow_effect: true,
             last_fireworks_year: None,
             sidebar_width: 274.0,
@@ -412,7 +436,8 @@ impl AppSettings {
         if trimmed.is_empty() {
             self.custom_names.remove(key);
         } else {
-            self.custom_names.insert(key.to_string(), trimmed.to_string());
+            self.custom_names
+                .insert(key.to_string(), trimmed.to_string());
         }
     }
 
@@ -638,8 +663,17 @@ mod tests {
     #[test]
     fn holiday_lights_follow_local_calendar_and_saved_preference() {
         let mut settings: AppSettings = serde_json::from_str("{}").unwrap();
+        assert!(settings.holiday_cat_repairs);
+        assert!(!settings.stream_widget_enabled);
+        assert!(settings.stream_widget_show_cover);
+        assert!(settings.stream_widget_show_progress);
         let date = |y, m, d| NaiveDate::from_ymd_opt(y, m, d).unwrap();
-        for day in [date(2026, 12, 15), date(2026, 12, 31), date(2027, 1, 1), date(2027, 1, 15)] {
+        for day in [
+            date(2026, 12, 15),
+            date(2026, 12, 31),
+            date(2027, 1, 1),
+            date(2027, 1, 15),
+        ] {
             assert!(settings.show_holiday_lights(day), "{day}");
         }
         for day in [date(2026, 12, 14), date(2027, 1, 16), date(2027, 7, 1)] {

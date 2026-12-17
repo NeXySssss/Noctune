@@ -651,7 +651,7 @@ impl YmApp {
                     .child(if is_blocked_ym {
                         icon(Icon::Dislike, self.s(15.0), red).into_any_element()
                     } else if is_cur && self.ui.is_playing {
-                        eq_bars(self.anim_clock, true, theme::accent_gold(), self.s(15.0))
+                        eq_bars(true, theme::accent_gold(), self.s(15.0))
                             .into_any_element()
                     } else {
                         div()

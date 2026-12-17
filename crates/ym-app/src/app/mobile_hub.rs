@@ -1544,7 +1544,7 @@ impl YmApp {
                             .items_center()
                             .justify_center()
                             .child(if wave_playing {
-                                eq_bars(self.anim_clock, true, accent, 16.0).into_any_element()
+                                eq_bars(true, accent, 16.0).into_any_element()
                             } else {
                                 icon(Icon::Wave, 18.0, accent).into_any_element()
                             }),
