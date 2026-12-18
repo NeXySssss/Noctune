@@ -600,12 +600,24 @@ impl YmApp {
             });
         }
 
-        // Silent background check for GitHub Releases updates 4s after launch
+        // Silent background GitHub Releases update loop: checks 4s after launch, retries up to
+        // 3 times after 90s on transient network/403/pending-build states, then checks every 3h.
         {
             let c_upd = core.clone();
             rt.spawn(async move {
                 tokio::time::sleep(Duration::from_secs(4)).await;
-                c_upd.check_for_updates(true).await;
+                let mut quick_retries = 0u8;
+                loop {
+                    let retry_soon = c_upd.check_for_updates(true).await;
+                    let delay = if retry_soon && quick_retries < 3 {
+                        quick_retries += 1;
+                        Duration::from_secs(90)
+                    } else {
+                        quick_retries = 0;
+                        Duration::from_secs(3 * 60 * 60)
+                    };
+                    tokio::time::sleep(delay).await;
+                }
             });
         }
 

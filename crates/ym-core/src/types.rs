@@ -95,6 +95,7 @@ pub enum CoreNotification {
     DownloadProgress { track_id: String, done: bool, error: Option<String> },
     YnisonUpdated(YnisonSnapshot),
     UpdateAvailable(updater::UpdateInfo),
+    UpdatePendingBuild(String),
     UpdateUpToDate,
     UpdateProgress(f32),
     UpdateFailed(String),

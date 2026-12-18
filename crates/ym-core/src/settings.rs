@@ -101,22 +101,37 @@ impl PlayerCore {
         self.emit(CoreNotification::LibraryUpdated);
     }
 
-    pub async fn check_for_updates(self: &Arc<Self>, silent: bool) {
+    /// Check for a newer Noctune release. Returns `true` when the caller should retry soon
+    /// (transient network/API error or a newer release whose platform asset is still building).
+    pub async fn check_for_updates(self: &Arc<Self>, silent: bool) -> bool {
         match updater::check_for_update().await {
-            Ok(Some(info)) => {
+            Ok(updater::UpdateCheckOutcome::Available(info)) => {
                 self.emit(CoreNotification::UpdateAvailable(info));
+                false
             }
-            Ok(None) => {
+            Ok(updater::UpdateCheckOutcome::UpToDate) => {
                 if !silent {
                     self.emit(CoreNotification::UpdateUpToDate);
                 }
+                false
+            }
+            Ok(updater::UpdateCheckOutcome::PendingPlatformAsset { version }) => {
+                if !silent {
+                    self.emit(CoreNotification::UpdatePendingBuild(version));
+                } else {
+                    tracing::info!(
+                        "Release v{version} exists on GitHub, but asset for this OS is not ready yet"
+                    );
+                }
+                true
             }
             Err(e) => {
                 if !silent {
                     self.emit(CoreNotification::UpdateFailed(e.to_string()));
                 } else {
-                    tracing::debug!("Silent update check failed: {e:#}");
+                    tracing::warn!("Silent update check failed: {e:#}");
                 }
+                true
             }
         }
     }

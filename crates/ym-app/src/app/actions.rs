@@ -646,6 +646,14 @@ impl YmApp {
                 self.show_toast(format!("Доступно обновление v{}", info.version));
                 self.available_update = Some(info);
             }
+            CoreNotification::UpdatePendingBuild(ver) => {
+                self.update_checking = false;
+                let msg = format!(
+                    "Вышла v{ver}, но сборка для этой ОС ещё готовится — попробуй чуть позже"
+                );
+                self.update_status_msg = Some(msg.clone());
+                self.show_toast(msg);
+            }
             CoreNotification::UpdateUpToDate => {
                 self.update_checking = false;
                 self.update_status_msg = Some(format!(

@@ -1,8 +1,33 @@
-use crate::{CoreNotification, PlayerCore};
+use crate::{CoreNotification, PlayerCore, PlayerUiState};
+use parking_lot::RwLock;
 use std::collections::HashSet;
 use std::sync::Arc;
 use ym_api::Track;
 use ym_audio::AudioCommand;
+
+fn apply_enqueue_next(state: &RwLock<PlayerUiState>, track: Track) -> bool {
+    let mut st = state.write();
+    let moved = if st.queue.is_empty() {
+        st.queue.push(track);
+        st.queue_index = 0;
+        false
+    } else {
+        let start = (st.queue_index + 1).min(st.queue.len());
+        let existing = st.queue[start..].iter().position(|t| t.id == track.id);
+        if let Some(rel) = existing {
+            let abs = start + rel;
+            let item = st.queue.remove(abs);
+            let pos = (st.queue_index + 1).min(st.queue.len());
+            st.queue.insert(pos, item);
+            true
+        } else {
+            st.queue.insert(start, track);
+            false
+        }
+    };
+    st.queue_revision = st.queue_revision.wrapping_add(1);
+    moved
+}
 
 impl PlayerCore {
     /// Play a list of tracks starting at `start_index`.
@@ -89,28 +114,7 @@ impl PlayerCore {
             ));
             return;
         }
-        let moved = {
-            let mut st = self.state.write();
-            if st.queue.is_empty() {
-                st.queue.push(track);
-                st.queue_index = 0;
-                false
-            } else {
-                let start = (st.queue_index + 1).min(st.queue.len());
-                let existing = st.queue[start..].iter().position(|t| t.id == track.id);
-                if let Some(rel) = existing {
-                    let abs = start + rel;
-                    let item = st.queue.remove(abs);
-                    let pos = (st.queue_index + 1).min(st.queue.len());
-                    st.queue.insert(pos, item);
-                    true
-                } else {
-                    st.queue.insert(start, track);
-                    false
-                }
-            }
-        };
-        self.state.write().queue_revision = self.state.read().queue_revision.wrapping_add(1);
+        let moved = apply_enqueue_next(&self.state, track);
         self.clear_preload_sync();
         self.broadcast_jam_state_if_host();
         self.maybe_preload_next().await;
@@ -336,16 +340,20 @@ impl PlayerCore {
 
         match next_mode {
             1 => {
-                {
+                let snapshot_for_restore = {
                     let mut st = self.state.write();
-                    if self.unshuffled_queue.read().is_none() && !st.queue.is_empty() {
-                        *self.unshuffled_queue.write() = Some(st.queue.clone());
-                    }
                     st.shuffle = true;
                     st.smart_shuffle = false;
                     st.settings.shuffle = true;
                     st.settings.smart_shuffle = false;
                     let _ = st.settings.save();
+                    (!st.queue.is_empty()).then(|| st.queue.clone())
+                };
+                if let Some(orig) = snapshot_for_restore {
+                    let mut guard = self.unshuffled_queue.write();
+                    if guard.is_none() {
+                        *guard = Some(orig);
+                    }
                 }
                 self.shuffle_upcoming_queue();
                 self.clear_preload_sync();
@@ -354,16 +362,20 @@ impl PlayerCore {
                 self.emit(CoreNotification::Toast("Перемешивание включено".into()));
             }
             2 => {
-                {
+                let snapshot_for_restore = {
                     let mut st = self.state.write();
-                    if self.unshuffled_queue.read().is_none() && !st.queue.is_empty() {
-                        *self.unshuffled_queue.write() = Some(st.queue.clone());
-                    }
                     st.shuffle = true;
                     st.smart_shuffle = true;
                     st.settings.shuffle = true;
                     st.settings.smart_shuffle = true;
                     let _ = st.settings.save();
+                    (!st.queue.is_empty()).then(|| st.queue.clone())
+                };
+                if let Some(orig) = snapshot_for_restore {
+                    let mut guard = self.unshuffled_queue.write();
+                    if guard.is_none() {
+                        *guard = Some(orig);
+                    }
                 }
                 self.emit(CoreNotification::Toast(
                     "Умный шафл ✦ — подбираю подходящие треки...".into(),
@@ -788,5 +800,52 @@ impl PlayerCore {
             });
         }
     }
+}
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dummy_track(id: &str) -> Track {
+        Track {
+            id: id.to_string(),
+            title: format!("Track {id}"),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn enqueue_next_updates_queue_and_revision_without_rwlock_self_deadlock() {
+        let state = RwLock::new(PlayerUiState::default());
+
+        // 1. Empty queue inserts at index 0 and bumps queue_revision
+        assert!(!apply_enqueue_next(&state, dummy_track("a")));
+        {
+            let st = state.read();
+            assert_eq!(st.queue.len(), 1);
+            assert_eq!(st.queue[0].id, "a");
+            assert_eq!(st.queue_index, 0);
+            assert_eq!(st.queue_revision, 1);
+        }
+
+        // 2. Insert new tracks right after current index
+        state.write().queue.push(dummy_track("b"));
+        state.write().queue.push(dummy_track("c"));
+        assert!(!apply_enqueue_next(&state, dummy_track("d")));
+        {
+            let st = state.read();
+            let ids: Vec<&str> = st.queue.iter().map(|t| t.id.as_str()).collect();
+            assert_eq!(ids, vec!["a", "d", "b", "c"]);
+            assert_eq!(st.queue_revision, 2);
+        }
+
+        // 3. Re-enqueuing an existing upcoming track moves it to next without duplicating
+        assert!(apply_enqueue_next(&state, dummy_track("c")));
+        {
+            let st = state.read();
+            let ids: Vec<&str> = st.queue.iter().map(|t| t.id.as_str()).collect();
+            assert_eq!(ids, vec!["a", "c", "d", "b"]);
+            assert_eq!(st.queue_revision, 3);
+        }
+    }
 }

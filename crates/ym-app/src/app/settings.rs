@@ -176,6 +176,112 @@ impl YmApp {
             .px_6()
             .pb_8()
             .child(div().text_2xl().font_weight(FontWeight::BOLD).child("Настройки"))
+            .when_some(self.available_update.clone(), |d, upd| {
+                let busy = self.update_progress.is_some();
+                d.child(
+                    div()
+                        .p_4()
+                        .rounded(px(10.))
+                        .bg(theme::with_alpha(theme::accent_gold(), 0.12))
+                        .border_1()
+                        .border_color(theme::with_alpha(theme::accent_gold(), 0.38))
+                        .flex()
+                        .flex_col()
+                        .gap_3()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .justify_between()
+                                .gap_3()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_0p5()
+                                        .child(
+                                            div()
+                                                .text_base()
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(theme::accent_gold())
+                                                .child(format!(
+                                                    "Доступно обновление Noctune v{}",
+                                                    upd.version
+                                                )),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme::text_secondary())
+                                                .child(format!(
+                                                    "Установлена v{} • архив {}",
+                                                    updater::CURRENT_VERSION,
+                                                    upd.asset_name
+                                                )),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id("set_top_install_upd")
+                                        .px_4()
+                                        .py_2()
+                                        .rounded_full()
+                                        .bg(theme::accent_gold())
+                                        .hover(|s| s.bg(theme::accent_gold_hover()))
+                                        .active(|s| s.opacity(0.75))
+                                        .cursor_pointer()
+                                        .text_xs()
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(theme::text_on_accent())
+                                        .whitespace_nowrap()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if this.update_progress.is_some() {
+                                                return;
+                                            }
+                                            this.update_progress = Some(0.0);
+                                            this.update_status_msg = Some(format!(
+                                                "Скачиваю {}...",
+                                                upd.asset_name
+                                            ));
+                                            let c = this.core.clone();
+                                            let info = upd.clone();
+                                            this.rt.spawn(async move {
+                                                c.install_update(info).await;
+                                            });
+                                            cx.notify();
+                                        }))
+                                        .child(if busy {
+                                            format!(
+                                                "Установка {:.0}%...",
+                                                self.update_progress.unwrap_or(0.0) * 100.0
+                                            )
+                                        } else {
+                                            "Установить и перезапустить".into()
+                                        }),
+                                ),
+                        )
+                        .when_some(self.update_progress, |bar, frac| {
+                            bar.child(
+                                div()
+                                    .w_full()
+                                    .h(px(6.))
+                                    .rounded_full()
+                                    .bg(theme::bg_chip())
+                                    .overflow_hidden()
+                                    .child(
+                                        div()
+                                            .h_full()
+                                            .w(relative(frac.clamp(0.0, 1.0)))
+                                            .rounded_full()
+                                            .bg(theme::accent_gold()),
+                                    ),
+                            )
+                        }),
+                )
+            })
             .child(
                 div()
                     .p_5()

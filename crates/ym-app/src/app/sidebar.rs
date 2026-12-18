@@ -1349,9 +1349,9 @@ impl YmApp {
                                     let already = this.page == Page::Settings;
                                     this.navigate(Page::Settings, cx);
                                     if already {
-                                        this.center_scroll.scroll_to_smooth(-1400.0);
+                                        this.center_scroll.scroll_to_smooth(0.0);
                                     } else {
-                                        this.center_scroll.set_y(-1400.0);
+                                        this.center_scroll.set_y(0.0);
                                     }
                                     cx.notify();
                                 }))
