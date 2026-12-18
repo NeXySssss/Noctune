@@ -1,4 +1,5 @@
 use super::*;
+use super::choices::{ChoiceEntry, ChoiceValue};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use noctune_cache::palette::{ACCENT_PRESETS, BG_PRESETS};
 
@@ -260,6 +261,58 @@ impl App {
         }
     }
 
+    pub(super) fn apply_choice(&mut self, cx: &mut Cx, value: ChoiceValue) {
+        let Some(core) = runtime::get_core() else { return };
+        match value {
+            ChoiceValue::Accent(id) => {
+                let bg = core.state.read().settings.theme_bg.clone();
+                core.set_theme(id.into(), bg);
+            }
+            ChoiceValue::Background(id) => {
+                let accent = core.state.read().settings.theme_accent.clone();
+                core.set_theme(accent, id.into());
+            }
+            ChoiceValue::Fade(seconds) => core.set_crossfade(f32::from(seconds)),
+            ChoiceValue::LyricsOffset(ms) => core.mutate_settings(|s| s.mobile_lyrics_offset_ms = ms),
+            ChoiceValue::CoverLimit(mb) => {
+                core.mutate_settings(|s| s.max_cache_mb = mb);
+                self.refresh_storage(false);
+            }
+            ChoiceValue::ClearCovers => self.refresh_storage(true),
+            ChoiceValue::DjTransition(style) => self.apply_dj_update(|c| c.style = style),
+            ChoiceValue::DjMode(mode) => self.apply_dj_update(|c| c.set_mode = mode),
+            ChoiceValue::DjDuration(seconds) => {
+                self.apply_dj_update(|c| c.transition_secs = f32::from(seconds));
+            }
+            ChoiceValue::MovePlaylist(key, destination) => {
+                let mut moved = false;
+                core.mutate_settings(|s| match destination.as_deref() {
+                    Some(id) if s.folders.iter().any(|folder| folder.id == id) => {
+                        s.move_item_to_folder(&key, id);
+                        moved = true;
+                    }
+                    None => {
+                        s.remove_item_from_folders(&key);
+                        moved = true;
+                    }
+                    Some(_) => {}
+                });
+                if !moved {
+                    self.show_toast(cx, "Этой папки уже нет");
+                    return;
+                }
+                self.rebuild_lists();
+                self.show_toast(cx, "Плейлист перемещён");
+            }
+            ChoiceValue::NewPlaylistFolder(key) => {
+                self.moving_playlist = Some(key);
+                self.ui.text_input(cx, ids!(folder_name)).set_text(cx, "");
+                self.sync_ui(cx);
+            }
+        }
+        self.sync_ui(cx);
+    }
+
     pub(super) fn preference_actions(&mut self, cx: &mut Cx, actions: &Actions) -> bool {
         let Some(core) = runtime::get_core() else {
             return false;
@@ -332,27 +385,18 @@ impl App {
                 return false;
             }
         } else if self.tab == Some(MobileTab::Settings) {
-            if tap!(pref_accent) || tap!(pref_bg) {
-                let settings = core.state.read().settings.clone();
-                if tap!(pref_accent) {
-                    let i = ACCENT_PRESETS
-                        .iter()
-                        .position(|p| p.id == settings.theme_accent)
-                        .unwrap_or_default();
-                    core.set_theme(
-                        ACCENT_PRESETS[(i + 1) % ACCENT_PRESETS.len()].id.into(),
-                        settings.theme_bg,
-                    );
-                } else {
-                    let i = BG_PRESETS
-                        .iter()
-                        .position(|p| p.id == settings.theme_bg)
-                        .unwrap_or_default();
-                    core.set_theme(
-                        settings.theme_accent,
-                        BG_PRESETS[(i + 1) % BG_PRESETS.len()].id.into(),
-                    );
-                }
+            if tap!(pref_accent) {
+                let current = core.state.read().settings.theme_accent.clone();
+                self.open_choices(cx, "Цвет акцента", "", ACCENT_PRESETS.iter().map(|p|
+                    ChoiceEntry::new(ChoiceValue::Accent(p.id), p.label, p.id == current)
+                ).collect());
+                return true;
+            } else if tap!(pref_bg) {
+                let current = core.state.read().settings.theme_bg.clone();
+                self.open_choices(cx, "Фон приложения", "", BG_PRESETS.iter().map(|p|
+                    ChoiceEntry::new(ChoiceValue::Background(p.id), p.label, p.id == current)
+                ).collect());
+                return true;
             } else if tap!(pref_reset_colors) {
                 let defaults = noctune_cache::AppSettings::default();
                 core.set_theme(defaults.theme_accent, defaults.theme_bg);
@@ -375,20 +419,22 @@ impl App {
             } else if tap!(pref_follow) {
                 core.mutate_settings(|s| s.mobile_follow_lyrics = !s.mobile_follow_lyrics);
             } else if tap!(pref_offset) {
-                core.mutate_settings(|s| {
-                    s.mobile_lyrics_offset_ms = match s.mobile_lyrics_offset_ms {
-                        180 => 250,
-                        250 => 350,
-                        350 => -250,
-                        -250 => -100,
-                        -100 => 0,
-                        0 => 100,
-                        _ => 180,
-                    }
-                });
+                let current = core.state.read().settings.mobile_lyrics_offset_ms;
+                self.open_choices(cx, "Сдвиг текста", "Минус — текст раньше, плюс — позже.",
+                    [-250, -100, 0, 100, 180, 250, 350].into_iter().map(|ms|
+                        ChoiceEntry::new(ChoiceValue::LyricsOffset(ms),
+                            if ms == 0 { "Без сдвига".into() } else { format!("{ms:+} мс") },
+                            ms == current)
+                    ).collect());
+                return true;
             } else if tap!(pref_fade) {
-                let old = core.state.read().settings.crossfade_secs;
-                core.set_crossfade(if old >= 10.0 { 0.0 } else { old.floor() + 1.0 });
+                let current = core.state.read().settings.crossfade_secs;
+                self.open_choices(cx, "Плавный переход", "Сколько секунд накладывать треки друг на друга.",
+                    (0..=10).map(|seconds| ChoiceEntry::new(ChoiceValue::Fade(seconds),
+                        if seconds == 0 { "Выключен".into() } else { format!("{seconds} с") },
+                        f32::from(seconds) == current
+                    )).collect());
+                return true;
             } else if tap!(pref_ynison) {
                 let old = core.state.read().settings.ynison_enabled;
                 core.set_ynison_enabled(!old);
@@ -400,24 +446,16 @@ impl App {
             } else if tap!(pref_stats) {
                 core.mutate_modules(|m| m.listening_stats = !m.listening_stats);
             } else if tap!(pref_budget) {
-                core.mutate_settings(|s| {
-                    s.max_cache_mb = match s.max_cache_mb {
-                        128 => 256,
-                        256 => 512,
-                        512 => 1024,
-                        1024 => 2048,
-                        _ => 128,
-                    }
-                });
-                self.refresh_storage(false);
+                let current = core.state.read().settings.max_cache_mb;
+                self.open_choices(cx, "Лимит обложек", "Скачанные треки не входят в этот лимит.",
+                    [128, 256, 512, 1024, 2048].into_iter().map(|mb| ChoiceEntry::new(
+                        ChoiceValue::CoverLimit(mb), format!("{mb} МБ"), mb == current
+                    )).collect());
+                return true;
             } else if tap!(pref_clear) {
-                if self.confirm_clear && self.toast_ticks > 0 {
-                    self.refresh_storage(true);
-                    self.confirm_clear = false;
-                } else {
-                    self.confirm_clear = true;
-                    self.show_toast(cx, "Нажмите ещё раз для очистки обложек");
-                }
+                self.open_choices(cx, "Очистить обложки?", "Скачанные треки останутся на устройстве.",
+                    vec![ChoiceEntry::new(ChoiceValue::ClearCovers, "Очистить обложки", false)]);
+                return true;
             } else if tap!(pref_offline) {
                 LISTS.write().opened_playlist = None;
                 self.lib_sub = Some(LibrarySubTab::Offline);

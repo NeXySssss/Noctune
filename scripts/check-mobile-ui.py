@@ -6,6 +6,8 @@ root = Path(__file__).resolve().parents[1]
 src = (root / "crates/noctune-mobile/src/app.rs").read_text(encoding="utf-8")
 studio = (root / "crates/noctune-mobile/src/app/studio.rs").read_text(encoding="utf-8")
 src += "\n" + studio
+for filename in ("choices", "preferences", "karaoke", "winter"):
+    src += "\n" + (root / f"crates/noctune-mobile/src/app/{filename}.rs").read_text(encoding="utf-8")
 errors = []
 
 
@@ -17,12 +19,12 @@ def check(ok, reason):
 # Check roots only. A repeated child name may legally belong to many parents.
 declared = set(re.findall(r"\b(\w+)\s*:=", src))
 used = set(re.findall(r"\bids!\((\w+)", src))
-used.update(re.findall(r"\b(?:hit|caption|text_at)!\((\w+)", studio))
+used.update(re.findall(r"\b(?:hit|caption|text_at|tap)!\((\w+)", src))
 for name in sorted(used - declared):
     errors.append(f"Missing widget: {name}")
 
 tabs = re.findall(r"nav_(\w+)\s*:=\s*TabItem\{", src)
-check(tabs == ["home", "search", "library", "stats", "jam"], f"Tab order: {tabs}")
+check(tabs == ["home", "search", "library", "jam", "settings"], f"Tab order: {tabs}")
 for tab in tabs:
     check(src.count(f"ids!(nav_{tab})") >= 2, f"Check selection and action for {tab}")
 for group, size in (("tracks", 10), ("artists", 10), ("skips", 8), ("hours", 8)):
@@ -37,7 +39,7 @@ for button in re.findall(r"\b(\w+)\s*:=\s*(?:SubtleBtn|VioletBtn|GoldBtn|AccentB
     check(button in used, f"Unreferenced control: {button}")
 for option in (name for name in declared if name.startswith("opt_")):
     check(studio.count(f"ids!({option})") == 2, f"Missing highlight or action: {option}")
-for pad in ("press_pad", "row_pad", "cover_pad", "handle_pad", "wave_pad"):
+for pad in ("press_pad", "row_pad", "handle_pad", "wave_pad"):
     check(pad in used and f"{pad} := TouchPad" in src, f"Missing touch binding: {pad}")
 for event in ("AiPlaylistGenerated", "AiPlaylistFailed", "AiPlaylistSaved", "AiPlaylistSaveFailed", "RotorCatalogLoaded"):
     check(f"CoreNotification::{event}" in src, f"Missing notification: {event}")

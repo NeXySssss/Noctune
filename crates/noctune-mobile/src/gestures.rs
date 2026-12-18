@@ -3,6 +3,7 @@ pub(crate) enum Contact {
     #[default]
     None,
     Tap,
+    LongPress,
     Left,
     Right,
     Up,

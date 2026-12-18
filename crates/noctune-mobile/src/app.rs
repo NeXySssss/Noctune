@@ -14,6 +14,7 @@ use noctune_core::{AiPlaylistRequest, BpmBand, EnergyArc, CoreNotification, JamR
 
 mod studio;
 mod preferences;
+mod choices;
 mod metrics;
 mod karaoke;
 mod winter;
@@ -67,7 +68,6 @@ struct CardEntry {
 enum EntryAction {
     FiledPlaylist { owner_uid: u64, kind: u64, title: String },
     Folder(String),
-    Unfile,
     WavePreset { seeds: Vec<String>, title: String },
     PlayTrackInList { tracks: Arc<Vec<Track>>, index: usize },
     OpenPlaylist { owner_uid: u64, kind: u64, title: String },
@@ -85,7 +85,11 @@ struct MobileListsState {
     queue_entries: Arc<Vec<ListEntry>>,
     active_line: Option<usize>,
     opened_playlist: Option<(String, Vec<Track>)>,
+    library_empty_message: &'static str,
+    choice_entries: Arc<Vec<choices::ChoiceEntry>>,
     search_resp: Option<SearchResponse>,
+    search_in_progress: bool,
+    search_failed: bool,
     landing: Option<LandingResponse>,
     lyrics: Option<TrackLyrics>,
     lyrics_track_id: Option<String>,
@@ -506,11 +510,11 @@ script_mod! {
 
     let GlassPill = RoundedView{
         flow: Overlay
-        width: Fit height: 32
+        width: Fit height: 48
         padding: Inset{left: 14 right: 14}
         align: Center
         cursor: MouseCursor.Hand
-        draw_bg.color: #x202022
+        draw_bg.color: #x26242c
         draw_bg.border_radius: 8.0
         draw_bg.border_size: 1.0
         draw_bg.border_color: #x272729
@@ -525,11 +529,11 @@ script_mod! {
 
     let SubtleBtn = RoundedView{
         flow: Overlay
-        width: Fit height: 38
+        width: Fit height: 48
         padding: Inset{left: 10 right: 10}
         align: Center
         cursor: MouseCursor.Hand
-        draw_bg.color: #x232325
+        draw_bg.color: #x29262f
         draw_bg.border_radius: 11.0
         draw_bg.border_size: 0.0
         draw_bg.border_color: #x35314b
@@ -545,11 +549,11 @@ script_mod! {
 
     let AccentBtn = RoundedView{
         flow: Overlay
-        width: Fit height: 38
+        width: Fit height: 48
         padding: Inset{left: 12 right: 12}
         align: Center
         cursor: MouseCursor.Hand
-        draw_bg.color: #xffdc30
+        draw_bg.color: #xffdd95
         draw_bg.border_radius: 11.0
         label := Label{
             padding: 0
@@ -563,7 +567,7 @@ script_mod! {
 
     let GoldBtn = RoundedView{
         flow: Overlay
-        width: Fit height: 38
+        width: Fit height: 48
         padding: Inset{left: 11 right: 11}
         align: Center
         cursor: MouseCursor.Hand
@@ -583,11 +587,11 @@ script_mod! {
 
     let VioletBtn = RoundedView{
         flow: Overlay
-        width: Fit height: 38
+        width: Fit height: 48
         padding: Inset{left: 11 right: 11}
         align: Center
         cursor: MouseCursor.Hand
-        draw_bg.color: #x202022
+        draw_bg.color: #x26242c
         draw_bg.border_radius: 11.0
         draw_bg.border_size: 0.0
         draw_bg.border_color: #x28282b
@@ -603,7 +607,7 @@ script_mod! {
 
     // Selectable Segmented Choice Button (idle dark <-> active white)
     let SegBtn = View{
-        width: Fill height: 34
+        width: Fill height: 48
         flow: Overlay
         align: Center
         show_bg: true
@@ -615,7 +619,7 @@ script_mod! {
             width: Fill height: Fill
             align: Center
             padding: Inset{left: 7 right: 7}
-            draw_bg.color: #x232325
+            draw_bg.color: #x29262f
             draw_bg.border_radius: 8.0
             draw_bg.border_size: 1.0
             draw_bg.border_color: #x272729
@@ -633,14 +637,14 @@ script_mod! {
             width: Fill height: Fill
             align: Center
             padding: Inset{left: 7 right: 7}
-            draw_bg.color: #xffdc30
+            draw_bg.color: #x514128
             draw_bg.border_radius: 8.0
             lbl := Label{
                 padding: 0
                 max_lines: 1
                 text_overflow: Ellipsis
                 text: ""
-                draw_text.color: #x08080a
+                draw_text.color: #xffedc2
                 draw_text.text_style: theme.font_bold{font_size: 12.5}
             }
         }
@@ -649,7 +653,7 @@ script_mod! {
 
     // Selectable Horizontal Pill Chip (idle dark <-> active white pill)
     let SegChip = View{
-        width: Fit height: 40
+        width: Fit height: 48
         flow: Overlay
         align: Center
         show_bg: true
@@ -658,7 +662,7 @@ script_mod! {
 
         idle := RoundedView{
             visible: true
-            width: Fit height: 40
+            width: Fit height: 48
             padding: Inset{left: 6 right: 6}
             align: Center
             draw_bg.color: #x18181a
@@ -674,15 +678,15 @@ script_mod! {
         }
         active := RoundedView{
             visible: false
-            width: Fit height: 40
+            width: Fit height: 48
             padding: Inset{left: 6 right: 6}
             align: Center
-            draw_bg.color: #xffdc30
+            draw_bg.color: #x514128
             draw_bg.border_radius: 10.0
             lbl := Label{
                 padding: 0
                 text: ""
-                draw_text.color: #x08080a
+                draw_text.color: #xffedc2
                 draw_text.text_style: theme.font_bold{font_size: 11.0}
             }
         }
@@ -753,174 +757,69 @@ script_mod! {
         }
         press_pad := TouchPad{}
     }
-    // ===== FLAT TRACK ROW (IDLE) =====
-    let FlatTrackRow = View{
-        width: Fill height: 62
-        flow: Down spacing: 0
-        show_bg: true
-        cursor: MouseCursor.Hand
-        draw_bg.color: #x00000000
-        View{
-            width: Fill height: 61
-            padding: Inset{left: 16 right: 10}
-            flow: Right spacing: 4
-            align: Align{y: 0.5}
-            cover_wrap := RoundedView{
-                flow: Overlay
-                width: 46 height: 46
-                draw_bg.color: #x18181a
-                draw_bg.border_radius: 4.0
-                cover := Image{
-                    width: 46 height: 46
-                    fit: ImageFit.CropToFill
-                    draw_bg.border_radius: 4.0
-                }
-                cover_pad := TouchPad{}
-            }
-            info := View{
-                width: Fill height: Fill flow: Overlay align: Align{y: 0.5}
-                View{
-                    width: Fill height: Fit
-                    flow: Down spacing: 3
-                    title := Label{
-                        width: Fill padding: 0
-                        max_lines: 1 text_overflow: Ellipsis
-                        text: ""
-                        draw_text.color: #xf5f5f7
-                        draw_text.text_style: theme.font_regular{font_size: 13.5}
-                    }
-                    subtitle := Label{
-                        width: Fill padding: 0
-                        max_lines: 1 text_overflow: Ellipsis
-                        text: ""
-                        draw_text.color: #x99999f
-                        draw_text.text_style: theme.font_regular{font_size: 12.0}
-                    }
-                }
-                row_pad := TouchPad{}
-            }
-            ai_badge := RoundedView{
-                visible: false
-                width: Fit height: 20
-                padding: Inset{left: 6 right: 6}
-                align: Center
-                draw_bg.color: #x231b35
-                draw_bg.border_radius: 3.0
-                Label{
-                    padding: 0
-                    text: "+AI"
-                    draw_text.color: #xececef
-                    draw_text.text_style: theme.font_bold{font_size: 10.0}
-                }
-            }
-            meta := Label{
-                width: Fit padding: 0
-                text: ""
-                draw_text.color: #xa09db4
-                draw_text.text_style: theme.font_regular{font_size: 11.5}
-            }
-            more_hit := View{
-                flow: Overlay
-                width: 44 height: 48
-                align: Center
-                show_bg: true
-                cursor: MouseCursor.Hand
-                draw_bg.color: #x00000000
-                Label{ padding: 0 text: "•••" draw_text.color: #xc3bfd7 draw_text.text_style: theme.font_bold{font_size: 13.0} }
-                press_pad := TouchPad{}
-            }
-            like_hit := View{
-                flow: Overlay
-                width: 44 height: 48
-                align: Center
-                show_bg: true
-                cursor: MouseCursor.Hand
-                draw_bg.color: #x00000000
-                heart_off := View{ visible: true width: Fit height: Fit IconHeartOutline{} }
-                heart_on := View{ visible: false width: Fit height: Fit IconHeartFilled{} }
-                press_pad := TouchPad{}
-            }
-        }
-        View{
-            width: Fill height: 1
-            padding: Inset{left: 74 right: 0}
-            SolidView{ width: Fill height: 1 draw_bg.color: #x18181a }
-        }
+    let IconMore = Vector{
+        width: 20 height: 20 viewbox: vec4(0 0 24 24)
+        Path{d: "M5 12h0.1M12 12h0.1M19 12h0.1" fill: false stroke: #xdcd9e4 stroke_width: 2.8 stroke_linecap: "round"}
     }
-    // ===== FLAT TRACK ROW (CURRENTLY PLAYING — YANDEX GOLD ACCENT) =====
-    let ActiveTrackRow = View{
-        width: Fill height: 64
-        padding: Inset{left: 8 right: 8 top: 1 bottom: 1}
-        flow: Down spacing: 0
-        show_bg: true
-        cursor: MouseCursor.Hand
-        draw_bg.color: #x00000000
-        RoundedView{
-            width: Fill height: 62
-            padding: Inset{left: 8 right: 4}
-            flow: Right spacing: 4
-            align: Align{y: 0.5}
-            draw_bg.color: #x18181a
-            draw_bg.border_radius: 5.5
-            draw_bg.border_size: 1.0
-            draw_bg.border_color: #x272520
-            cover_wrap := RoundedView{
-                flow: Overlay
-                width: 46 height: 46
-                draw_bg.color: #x1c1c24
-                draw_bg.border_radius: 4.0
-                cover := Image{
-                    width: 46 height: 46
-                    fit: ImageFit.CropToFill
-                    draw_bg.border_radius: 4.0
+    let IconArtwork = Vector{
+        width: 21 height: 21 viewbox: vec4(0 0 24 24)
+        Path{d: "M9 17V5l11-2v12M9 17a3 2 0 1 1-3-2a3 2 0 0 1 3 2zM20 15a3 2 0 1 1-3-2a3 2 0 0 1 3 2z" fill: false stroke: #xffd58d stroke_width: 1.6 stroke_linecap: "round" stroke_linejoin: "round"}
+    }
+    let TrackAction = View{
+        width: 48 height: 48 flow: Overlay align: Center cursor: MouseCursor.Hand
+        press_pad := TouchPad{}
+    }
+    let FlatTrackRow = RoundedView{
+        width: Fill height: 68
+        margin: Inset{left: 10 right: 10}
+        padding: Inset{left: 6 right: 2}
+        flow: Right align: Align{y: 0.5}
+        draw_bg.color: #x00000000 draw_bg.border_radius: 8.0
+        main := View{
+            width: Fill height: Fill flow: Overlay cursor: MouseCursor.Hand
+            row_content := View{
+                width: Fill height: Fill flow: Right spacing: 10
+                align: Align{y: 0.5}
+                cover_wrap := RoundedView{
+                    width: 48 height: 48 flow: Overlay align: Center
+                    draw_bg.color: #x2b2630 draw_bg.border_radius: 6.0
+                    IconArtwork{}
+                    cover := Image{
+                        width: 48 height: 48 fit: ImageFit.CropToFill
+                        draw_bg.border_radius: 6.0
+                    }
                 }
-                cover_pad := TouchPad{}
-            }
-            info := View{
-                width: Fill height: Fill flow: Overlay align: Align{y: 0.5}
-                View{
-                    width: Fill height: Fit
-                    flow: Down spacing: 3
+                info := View{
+                    width: Fill height: Fit flow: Down spacing: 4
                     title := Label{
-                        width: Fill padding: 0
-                        max_lines: 1 text_overflow: Ellipsis
-                        text: ""
-                        draw_text.color: #xffdc30
-                        draw_text.text_style: theme.font_bold{font_size: 13.5}
+                        width: Fill padding: 0 max_lines: 1 text_overflow: Ellipsis
+                        text: "" draw_text.color: #xfff8ff
+                        draw_text.text_style: theme.font_bold{font_size: 15.0}
                     }
                     subtitle := Label{
-                        width: Fill padding: 0
-                        max_lines: 1 text_overflow: Ellipsis
-                        text: ""
-                        draw_text.color: #x9c9ca8
-                        draw_text.text_style: theme.font_regular{font_size: 12.0}
+                        width: Fill padding: 0 max_lines: 1 text_overflow: Ellipsis
+                        text: "" draw_text.color: #xc3bfca
+                        draw_text.text_style: theme.font_regular{font_size: 12.5}
                     }
                 }
-                row_pad := TouchPad{}
+                meta := Label{
+                    width: Fit padding: 0 text: ""
+                    draw_text.color: #xbcb8c6
+                    draw_text.text_style: theme.font_regular{font_size: 12.0}
+                }
             }
-            IconEqGold{}
-            more_hit := View{
-                flow: Overlay
-                width: 44 height: 48
-                align: Center
-                show_bg: true
-                cursor: MouseCursor.Hand
-                draw_bg.color: #x00000000
-                Label{ padding: 0 text: "•••" draw_text.color: #xc3bfd7 draw_text.text_style: theme.font_bold{font_size: 13.0} }
-                press_pad := TouchPad{}
-            }
-            like_hit := View{
-                flow: Overlay
-                width: 44 height: 48
-                align: Center
-                show_bg: true
-                cursor: MouseCursor.Hand
-                draw_bg.color: #x00000000
-                heart_off := View{ visible: true width: Fit height: Fit IconHeartOutline{} }
-                heart_on := View{ visible: false width: Fit height: Fit IconHeartFilled{} }
-                press_pad := TouchPad{}
-            }
+            row_pad := TouchPad{ long_press_menu: true }
         }
+        like_hit := TrackAction{
+            press_pad.a11y_name: "Отметить трек сердечком"
+            heart_off := View{ visible: true width: Fit height: Fit IconHeartOutline{} }
+            heart_on := View{ visible: false width: Fit height: Fit IconHeartFilled{} }
+        }
+        more_hit := TrackAction{ press_pad.a11y_name: "Действия с треком или плейлистом" IconMore{} }
+    }
+    let ActiveTrackRow = FlatTrackRow{
+        draw_bg.color: #x363027
+        main.row_content.info.title.draw_text.color: #xffdd95
     }
     // ===== GROUPED COLLECTION ROW (iOS INSET LIST) =====
     let CollectionRow = View{
@@ -961,12 +860,20 @@ script_mod! {
         press_pad := TouchPad{}
     }
     let EmptyRow = View{
-        width: Fill height: 140
-        align: Center
+        width: Fill height: Fit
+        flow: Down spacing: 14
+        padding: Inset{left: 24 right: 24 top: 44 bottom: 36}
+        align: Align{x: 0.5}
+        RoundedView{
+            width: 48 height: 48 align: Center
+            draw_bg.color: #x292530 draw_bg.border_radius: 12.0
+            IconArtwork{}
+        }
         empty_label := Label{
-            padding: 0
+            width: Fill padding: 0
+            align: Align{x: 0.5}
             text: "Пока пусто"
-            draw_text.color: #x666672
+            draw_text.color: #xc3bfca
             draw_text.text_style: theme.font_regular{font_size: 14.0}
         }
     }
@@ -994,25 +901,42 @@ script_mod! {
         draw_text.color: #xa0a0a6 draw_text.text_style: theme.font_regular{font_size: 12.0}
     }
     let Preference = View{
-        width: Fill height: 50 flow: Overlay cursor: MouseCursor.Hand
+        width: Fill height: 56 flow: Overlay cursor: MouseCursor.Hand
         row := View{
-            width: Fill height: Fill flow: Right align: Align{y: 0.5} spacing: 6
+            width: Fill height: Fill flow: Right align: Align{y: 0.5} spacing: 8
             name := Label{ width: Fill padding: 0 max_lines: 2 text_overflow: Ellipsis
-                text: "" draw_text.color: #xfafafa draw_text.text_style: theme.font_regular{font_size: 13.5} }
-            value := Label{ padding: 0 text: "" draw_text.color: #xaaaaaf draw_text.text_style: theme.font_regular{font_size: 12.0} }
-            IconChevronRight{}
+                text: "" draw_text.color: #xfff8ff draw_text.text_style: theme.font_regular{font_size: 14.0} }
+            value := Label{ width: Fit padding: 0 text: "" draw_text.color: #xc3bfca draw_text.text_style: theme.font_bold{font_size: 12.5} }
+            disclosure := View{ width: Fit height: Fit IconChevronRight{} }
         }
         press_pad := TouchPad{}
+    }
+    let TogglePreference = Preference{
+        row.disclosure.visible: false
     }
     let FaderBase = #(EqSlider::register_widget(vm))
     let EqFader = set_type_default() do FaderBase{width: Fill height: 44}
     let Band = View{
-        width: Fill height: 46 flow: Right align: Align{y: 0.5} spacing: 4
+        width: Fill height: 50 flow: Right align: Align{y: 0.5} spacing: 4
         freq := Label{ width: 52 padding: 0 text: "" draw_text.color: #xe7e7ec draw_text.text_style: theme.font_regular{font_size: 12.5} }
-        less := View{ flow: Overlay align: Center width: 40 height: 44 Label{padding: 0 text: "−" draw_text.color: #xc3c3ca} press_pad := TouchPad{} }
+        less := View{ flow: Overlay align: Center width: 48 height: 48 Label{padding: 0 text: "−" draw_text.color: #xc3c3ca} press_pad := TouchPad{} }
         slider := EqFader{}
-        more := View{ flow: Overlay align: Center width: 40 height: 44 Label{padding: 0 text: "+" draw_text.color: #xc3c3ca} press_pad := TouchPad{} }
+        more := View{ flow: Overlay align: Center width: 48 height: 48 Label{padding: 0 text: "+" draw_text.color: #xc3c3ca} press_pad := TouchPad{} }
         db := Label{ width: 52 padding: 0 text: "0" align: Align{x: 1.0} draw_text.color: #xc3c3ca draw_text.text_style: theme.font_regular{font_size: 12.0} }
+    }
+
+    let NavMarker = RoundedView{
+        width: 54 height: 30 align: Center
+        draw_bg.color: #x00000000 draw_bg.border_radius: 8.0
+    }
+    let NavState = View{
+        width: Fill height: 58 flow: Down spacing: 4 align: Center
+    }
+    let NavCaption = Label{
+        width: Fill padding: 0 max_lines: 1 text_overflow: Ellipsis
+        align: Align{x: 0.5}
+        text: "" draw_text.color: #xc3bfca
+        draw_text.text_style: theme.font_bold{font_size: 10.5}
     }
 
     let TabItem = View{
@@ -1100,6 +1024,43 @@ script_mod! {
         }
     }
 
+    let ChoiceButton = ButtonFlat{
+        width: Fill height: 54
+        margin: 0 padding: Inset{left: 16 right: 16}
+        align: Align{x: 0.0 y: 0.5}
+        label_walk: Walk{width: Fill height: Fit}
+        draw_bg +: {
+            border_radius: 12.0 border_size: 0.0
+            color: #x2a2630 color_hover: #x393440 color_down: #x45404d
+            color_2: #x2a2630 color_2_hover: #x393440 color_2_down: #x45404d
+        }
+        draw_text +: {
+            max_lines: 1 text_overflow: Ellipsis
+            color: #xfff8ff color_hover: #xfff8ff color_down: #xfff8ff
+            text_style: theme.font_bold{font_size: 14.0}
+        }
+    }
+    let ChoiceListBase = #(choices::ChoiceList::register_widget(vm))
+    let ChoiceList = set_type_default() do ChoiceListBase{
+        width: Fill height: Fill
+        list := PortalList{
+            width: Fill height: Fill spacing: 4
+            scroll_bar: ScrollBar{}
+            Option := ChoiceButton{}
+            Current := ChoiceButton{
+                draw_bg +: {
+                    color: #x514128 color_2: #x514128
+                    color_hover: #x5c4a30 color_2_hover: #x5c4a30
+                }
+                draw_text +: { color: #xffedc2 color_hover: #xffedc2 }
+            }
+            Destructive := ChoiceButton{
+                draw_bg +: { color: #x52282e color_2: #x52282e }
+                draw_text +: { color: #xffdada color_hover: #xffdada }
+            }
+        }
+    }
+
     let app = startup() do #(App::script_component(vm)){
         ui: Root{
             main_window := Window{
@@ -1168,7 +1129,7 @@ script_mod! {
                                                 draw_text +: {
                                                     color: #xffffff
                                                     color_focus: #xffffff
-                                                    color_empty: #x6e6e7a
+                                                    color_empty: #xbcb7c5
                                                 }
                                                 draw_cursor +: { color: #xffdc30 }
                                             }
@@ -1310,7 +1271,7 @@ script_mod! {
                                             draw_text +: {
                                                 color: #xffffff
                                                 color_focus: #xffffff
-                                                color_empty: #x6e6e7a
+                                                color_empty: #xbcb7c5
                                             }
                                             draw_cursor +: { color: #xffdc30 }
                                         }
@@ -1379,7 +1340,7 @@ script_mod! {
                                                 draw_text +: {
                                                     color: #xffffff
                                                     color_focus: #xffffff
-                                                    color_empty: #x6e6e7a
+                                                    color_empty: #xbcb7c5
                                                 }
                                                 draw_cursor +: { color: #xffdc30 }
                                             }
@@ -1411,7 +1372,7 @@ script_mod! {
                                                 draw_text +: {
                                                     color: #xffffff
                                                     color_focus: #xffffff
-                                                    color_empty: #x6e6e7a
+                                                    color_empty: #xbcb7c5
                                                 }
                                                 draw_cursor +: { color: #xffdc30 }
                                             }
@@ -1434,7 +1395,7 @@ script_mod! {
                                     width: Fill height: Fit
                                     padding: Inset{left: 18 right: 18 top: 12 bottom: 32}
                                     flow: Down spacing: 14
-                                    btn_stats_back := GlassPill{ height: 44 label.text: "Назад" }
+                                    btn_stats_back := GlassPill{ height: 48 label.text: "Назад" }
                                     stats_heading := Label{
                                         width: Fill padding: 0 text: "Статистика"
                                         max_lines: 1 text_overflow: Ellipsis
@@ -1618,7 +1579,7 @@ script_mod! {
                                             }
                                         }
                                     }
-                                    btn_tracking := SubtleBtn{ width: Fill height: 46 label.text: "Сбор статистики" }
+                                    btn_tracking := SubtleBtn{ width: Fill height: 48 label.text: "Сбор статистики" }
                                     stats_note := Label{
                                         width: Fill padding: 0 text: "Только на этом устройстве"
                                         max_lines: 1 text_overflow: Ellipsis
@@ -1651,7 +1612,7 @@ script_mod! {
                                     jam_lobby := View{
                                         width: Fill height: Fit flow: Down spacing: 10
                                         btn_host := AccentBtn{ width: Fill height: 48 label.text: "Создать комнату" }
-                                        btn_lan := SubtleBtn{ width: Fill height: 46 label.text: "Создать в локальной сети" }
+                                        btn_lan := SubtleBtn{ width: Fill height: 48 label.text: "Создать в локальной сети" }
                                         join_title := Label{
                                             width: Fill padding: 0 text: "Войти по коду или адресу"
                                             max_lines: 1 text_overflow: Ellipsis
@@ -1745,7 +1706,7 @@ script_mod! {
                                             draw_text.text_style: theme.font_bold{font_size: 13.0}
                                         }
                                     }
-                                    btn_enable_jam := SubtleBtn{ width: Fill height: 46 label.text: "Включить Jam" }
+                                    btn_enable_jam := SubtleBtn{ width: Fill height: 48 label.text: "Включить Jam" }
                                 }
                             }
 
@@ -1767,7 +1728,7 @@ script_mod! {
                                         brand := Label{
                                             width: Fill padding: 0 text: "Noctune" draw_text.color: #xffdc30 draw_text.text_style: theme.font_bold{font_size: 21.0}
                                         }
-                                        nav_stats := TabItem{
+                                        shortcut_stats := TabItem{
                                             width: Fit height: 46
                                             View{ width: Fit height: Fit flow: Right spacing: 6 align: Center
                                                 IconStatsOn{}
@@ -1775,11 +1736,7 @@ script_mod! {
                                             }
                                             press_pad := TouchPad{}
                                         }
-                                        nav_search := TabItem{
-                                            width: 48 height: 48
-                                            IconSearchOff{width: 24 height: 24}
-                                            press_pad := TouchPad{}
-                                        }
+
                                     }
                                     wave_stage := View{
                                         width: Fill height: 380
@@ -1970,7 +1927,6 @@ script_mod! {
                                 View{
                                     width: Fill height: Fit
                                     padding: Inset{left: 16 right: 16 top: 14 bottom: 12} flow: Right spacing: 14 align: Align{y: 0.5}
-                                    btn_search_back := GlassPill{ height: 44 label.text: "Назад" }
                                     Label{ padding: 0 text: "Поиск"
                                         draw_text.color: #xffffff
                                         draw_text.text_style: theme.font_bold{font_size: 26.0}
@@ -1978,13 +1934,13 @@ script_mod! {
                                 }
 
                                 RoundedView{
-                                    width: Fill height: 44
-                                    margin: Inset{left: 16 right: 16 top: 0 bottom: 10}
+                                    width: Fill height: 56
+                                    margin: Inset{left: 16 right: 16 top: 0 bottom: 12}
                                     padding: Inset{left: 12 right: 7}
                                     flow: Right spacing: 8
                                     align: Align{y: 0.5}
                                     draw_bg.color: #x18181a
-                                    draw_bg.border_radius: 5.5
+                                    draw_bg.border_radius: 14.0
                                     draw_bg.border_size: 1.0
                                     draw_bg.border_color: #x23232e
 
@@ -1992,7 +1948,7 @@ script_mod! {
                                     search_input := TextInput{
                                         width: Fill height: 36
                                         padding: Inset{left: 2 right: 2 top: 8 bottom: 0}
-                                        empty_text: "Треки, артисты, альбомы"
+                                        empty_text: "Трек, артист, альбом…"
                                         return_key_type: Search
                                         draw_bg +: {
                                             border_size: 0.0
@@ -2008,13 +1964,13 @@ script_mod! {
                                         draw_text +: {
                                             color: #xffffff
                                             color_focus: #xffffff
-                                            color_empty: #x6e6e7a
+                                            color_empty: #xbcb7c5
                                         }
                                         draw_cursor +: { color: #xffdc30 }
                                     }
                                     btn_search_go := RoundedView{
                                         flow: Overlay
-                                        width: Fit height: 30
+                                        width: Fit height: 48
                                         padding: Inset{left: 12 right: 12}
                                         align: Center
                                         cursor: MouseCursor.Hand
@@ -2031,7 +1987,7 @@ script_mod! {
                                 }
 
                                 ScrollXView{
-                                    width: Fill height: 44
+                                    width: Fill height: 50
                                     flow: Right spacing: 6
                                     padding: Inset{left: 16 right: 16}
                                     filter_0 := SegChip{ idle.lbl.text: "Треки" active.lbl.text: "Треки" }
@@ -2039,14 +1995,6 @@ script_mod! {
                                     filter_2 := SegChip{ idle.lbl.text: "Альбомы" active.lbl.text: "Альбомы" }
                                     filter_3 := SegChip{ idle.lbl.text: "Плейлисты" active.lbl.text: "Плейлисты" }
                                 }
-                                search_status := Label{
-                                    padding: Inset{left: 16 right: 16 top: 0 bottom: 6}
-                                    max_lines: 1 text_overflow: Ellipsis
-                                    text: ""
-                                    draw_text.color: #x99999f
-                                    draw_text.text_style: theme.font_regular{font_size: 12.0}
-                                }
-
                                 search_list := mod.widgets.SearchList{}
                             }
 
@@ -2072,7 +2020,7 @@ script_mod! {
                                 }
 
                                 ScrollXView{
-                                    width: Fill height: 50
+                                    width: Fill height: 58
                                     padding: Inset{left: 16 right: 16 top: 0 bottom: 10}
                                     flow: Right spacing: 8
                                     btn_lib_likes := SegChip{ idle.lbl.text: "Любимые" active.lbl.text: "Любимые" }
@@ -2110,7 +2058,7 @@ script_mod! {
                                         }
                                         draw_cursor +: { color: #xffdc30 }
                                     }
-                                    btn_folder_save := AccentBtn{ width: Fit height: 46 label.text: "Создать" }
+                                    btn_folder_save := AccentBtn{ width: Fit height: 48 label.text: "Создать папку" }
                                 }
                                 remove_empty_folder := SubtleBtn{
                                     visible: false width: Fill height: 46
@@ -2121,9 +2069,9 @@ script_mod! {
                                     width: Fill height: Fit
                                     padding: Inset{left: 16 right: 16 top: 0 bottom: 10}
                                     flow: Right spacing: 8
-                                    btn_lib_play := AccentBtn{ width: Fill height: 46 label.text: "Слушать" }
-                                    btn_lib_smart := VioletBtn{ width: Fill height: 46 label.text: "Микс" }
-                                    btn_lib_dj := SubtleBtn{ width: Fit height: 46 label.text: "AI DJ" }
+                                    btn_lib_play := AccentBtn{ width: Fill height: 48 label.text: "Слушать" }
+                                    btn_lib_smart := VioletBtn{ width: Fill height: 48 label.text: "Умный микс" }
+                                    btn_lib_dj := SubtleBtn{ width: Fit height: 48 label.text: "AI DJ" }
                                 }
 
                                 library_list := mod.widgets.LibraryList{}
@@ -2140,7 +2088,7 @@ script_mod! {
                                     padding: Inset{left: 16 right: 16 top: 18 bottom: 12}
                                     flow: Right spacing: 8
                                     align: Align{y: 0.5}
-                                    btn_queue_back := GlassPill{ height: 44 label.text: "Назад" }
+                                    btn_queue_back := GlassPill{ height: 48 label.text: "Назад" }
                                     Label{
                                         width: Fill padding: 0
                                         text: "Очередь"
@@ -2191,23 +2139,23 @@ script_mod! {
                                     View{
                                         width: Fill height: Fit
                                         flow: Right spacing: 8
-                                        btn_dj_style := SubtleBtn{ width: Fill height: 34 label.text: "Авто" }
-                                        btn_dj_mode := SubtleBtn{ width: Fill height: 34 label.text: "Туса" }
-                                        btn_dj_bpm := SubtleBtn{ width: Fit height: 34 label.text: "BPM" }
+                                        btn_dj_style := SubtleBtn{ width: Fill height: 48 label.text: "Авто" }
+                                        btn_dj_mode := SubtleBtn{ width: Fill height: 48 label.text: "Туса" }
+                                        btn_dj_bpm := SubtleBtn{ width: Fit height: 48 label.text: "BPM" }
                                     }
 
                                     View{
                                         width: Fill height: Fit
                                         flow: Right spacing: 8
-                                        btn_dj_mix_now := AccentBtn{ width: Fill height: 38 label.text: "Свести" }
-                                        btn_queue_ai := VioletBtn{ width: Fill height: 38 label.text: "+AI треки" }
-                                        btn_queue_clear := SubtleBtn{ width: Fit height: 38 label.text: "Очистить" }
+                                        btn_dj_mix_now := AccentBtn{ width: Fill height: 48 label.text: "Свести" }
+                                        btn_queue_ai := VioletBtn{ width: Fill height: 48 label.text: "+AI треки" }
+                                        btn_queue_clear := SubtleBtn{ width: Fit height: 48 label.text: "Очистить" }
                                     }
 
                                     View{
                                         width: Fill height: Fit flow: Right spacing: 6
-                                        btn_seconds := SubtleBtn{ width: Fit height: 44 label.text: "8 с" }
-                                        btn_sort_mix := SubtleBtn{ width: Fill height: 44 label.text: "Порядок · BPM + Camelot" }
+                                        btn_seconds := SubtleBtn{ width: Fit height: 48 label.text: "8 с" }
+                                        btn_sort_mix := SubtleBtn{ width: Fill height: 48 label.text: "Порядок · BPM + Camelot" }
                                     }
                                     dj_status_label := Label{
                                         width: Fill padding: 0
@@ -2259,11 +2207,11 @@ script_mod! {
                                         draw_text +: {
                                             color: #xffffff
                                             color_focus: #xffffff
-                                            color_empty: #x6e6e7a
+                                            color_empty: #xbcb7c5
                                         }
                                         draw_cursor +: { color: #xffdc30 }
                                     }
-                                    btn_confirm_queue := AccentBtn{ width: Fit height: 42 label.text: "Создать" }
+                                    btn_confirm_queue := AccentBtn{ width: Fit height: 48 label.text: "Создать" }
                                 }
                                 queue_list := mod.widgets.QueueList{}
                             }
@@ -2315,7 +2263,7 @@ script_mod! {
                                                 draw_text.text_style: theme.font_bold{font_size: 15.0}
                                             }
                                         }
-                                        btn_account_action := SubtleBtn{ height: 44 label.text: "Выйти" }
+                                        btn_account_action := SubtleBtn{ height: 48 label.text: "Выйти" }
                                     }
 
                                     SectionTitle{text: "Звук и управление"}
@@ -2328,35 +2276,36 @@ script_mod! {
                                         View{
                                             width: Fill height: Fit
                                             flow: Right spacing: 8
-                                            btn_q_lossless := SegBtn{ height: 44  idle.lbl.text: "FLAC" active.lbl.text: "FLAC" }
-                                            btn_q_high := SegBtn{ height: 44  idle.lbl.text: "320" active.lbl.text: "320" }
-                                            btn_q_normal := SegBtn{ height: 44  idle.lbl.text: "192" active.lbl.text: "192" }
+                                            btn_q_lossless := SegBtn{ height: 48  idle.lbl.text: "FLAC" active.lbl.text: "FLAC" }
+                                            btn_q_high := SegBtn{ height: 48  idle.lbl.text: "320" active.lbl.text: "320" }
+                                            btn_q_normal := SegBtn{ height: 48  idle.lbl.text: "192" active.lbl.text: "192" }
                                         }
 
                                     Note{text: "Новое качество применится при следующей загрузке трека."}
-                                    btn_norm_toggle := Preference{ row.name.text: "Нормализация R128" row.value.text: "Вкл" }
+                                    btn_norm_toggle := TogglePreference{ row.name.text: "Выровнять громкость" row.value.text: "Вкл" }
                                     pref_fade := Preference{ row.name.text: "Плавный переход" row.value.text: "0 с" }
                                     open_eq := Preference{ row.name.text: "Эквалайзер" row.value.text: "32 полосы" }
                                     SectionTitle{text: "Оформление"}
                                     pref_accent := Preference{ row.name.text: "Акцент" row.value.text: "Золото" }
                                     pref_bg := Preference{ row.name.text: "Фон" row.value.text: "OLED Чёрный" }
                                     pref_reset_colors := Preference{ row.name.text: "Стандартные цвета" row.value.text: "Вернуть" }
-                                    pref_snow := Preference{ row.name.text: "Снег" row.value.text: "Выкл" }
-                                    pref_lights := Preference{ row.name.text: "Гирлянда" row.value.text: "Выкл" }
+                                    pref_snow := TogglePreference{ row.name.text: "Снег" row.value.text: "Выкл" }
+                                    pref_lights := TogglePreference{ row.name.text: "Гирлянда" row.value.text: "Выкл" }
                                     Note{text: "Гирлянда с 15 декабря по 15 января. Коснитесь лампочки, чтобы разбить или заменить её."}
-                                    pref_motion := Preference{ row.name.text: "Меньше движения" row.value.text: "Выкл" }
-                                    pref_follow := Preference{ row.name.text: "Следить за текстом" row.value.text: "Вкл" }
+                                    pref_motion := TogglePreference{ row.name.text: "Меньше движения" row.value.text: "Выкл" }
+                                    SectionTitle{text: "Текст песен"}
+                                    pref_follow := TogglePreference{ row.name.text: "Следить за текстом" row.value.text: "Вкл" }
                                     pref_offset := Preference{ row.name.text: "Сдвиг текста" row.value.text: "180 мс" }
                                     SectionTitle{text: "Офлайн и память"}
                                     pref_offline := Preference{ row.name.text: "Скачанные треки" row.value.text: "—" }
-                                    pref_budget := Preference{ row.name.text: "Лимит обложек" row.value.text: "1 ГБ" }
+                                    pref_budget := Preference{ row.name.text: "Память для обложек" row.value.text: "1 ГБ" }
                                     pref_clear := Preference{ row.name.text: "Очистить обложки" row.value.text: "—" }
                                     Note{text: "Скачанные треки останутся на устройстве."}
                                     SectionTitle{text: "Устройства и данные"}
-                                    pref_ynison := Preference{ row.name.text: "Устройства Ynison" row.value.text: "" }
+                                    pref_ynison := TogglePreference{ row.name.text: "Устройства Яндекс Музыки" row.value.text: "" }
                                     device_info := Note{visible: false max_lines: 2 text_overflow: Ellipsis}
-                                    pref_measure := Preference{ row.name.text: "Счётчики нагрузки" row.value.text: "Выкл" }
-                                    pref_stats := Preference{ row.name.text: "История для итогов" row.value.text: "" }
+                                    pref_measure := TogglePreference{ row.name.text: "Диагностика производительности" row.value.text: "Выкл" }
+                                    pref_stats := TogglePreference{ row.name.text: "История для итогов" row.value.text: "" }
                                     SectionTitle{text: "Фоновый плеер"}
                                     service_info := Note{text: "После запуска музыки здесь появится состояние службы."}
                                     pref_notifications := Preference{ row.name.text: "Уведомления" row.value.text: "Открыть" }
@@ -2371,10 +2320,10 @@ script_mod! {
                                     width: Fill height: Fit padding: Inset{left: 16 right: 16 top: 16 bottom: 36}
                                     flow: Down spacing: 6
                                     View{ width: Fill height: 48 flow: Right align: Align{y: 0.5} spacing: 12
-                                        btn_eq_back := GlassPill{ height: 44 label.text: "Назад" }
+                                        btn_eq_back := GlassPill{ height: 48 label.text: "Назад" }
                                         Label{padding: 0 text: "Эквалайзер" draw_text.color: #xffffff draw_text.text_style: theme.font_bold{font_size: 18.5}}
                                     }
-                                    pref_eq := Preference{ row.name.text: "Обработка звука" row.value.text: "Выкл" }
+                                    pref_eq := TogglePreference{ row.name.text: "Обработка звука" row.value.text: "Выкл" }
                                     eq_plot := HourChart{ equalizer: true height: 38 }
                                     eq_status := Label{
                                             padding: 0
@@ -2385,23 +2334,23 @@ script_mod! {
                                         View{
                                             width: Fill height: Fit
                                             flow: Right spacing: 8
-                                            btn_eq_flat := SegBtn{ height: 42  idle.lbl.text: "Ровно" active.lbl.text: "Ровно" }
-                                            btn_eq_bass := SegBtn{ height: 42  idle.lbl.text: "Басс" active.lbl.text: "Басс" }
-                                            btn_eq_club := SegBtn{ height: 42  idle.lbl.text: "Клуб" active.lbl.text: "Клуб" }
+                                            btn_eq_flat := SegBtn{ height: 48  idle.lbl.text: "Ровно" active.lbl.text: "Ровно" }
+                                            btn_eq_bass := SegBtn{ height: 48  idle.lbl.text: "Бас" active.lbl.text: "Бас" }
+                                            btn_eq_club := SegBtn{ height: 48  idle.lbl.text: "Клуб" active.lbl.text: "Клуб" }
                                         }
                                         View{
                                             width: Fill height: Fit
                                             flow: Right spacing: 8
-                                            btn_eq_vocal := SegBtn{ height: 42  idle.lbl.text: "Вокал" active.lbl.text: "Вокал" }
-                                            btn_eq_rock := SegBtn{ height: 42  idle.lbl.text: "Рок" active.lbl.text: "Рок" }
-                                            btn_eq_night := SegBtn{ height: 42  idle.lbl.text: "Ночь" active.lbl.text: "Ночь" }
+                                            btn_eq_vocal := SegBtn{ height: 48  idle.lbl.text: "Вокал" active.lbl.text: "Вокал" }
+                                            btn_eq_rock := SegBtn{ height: 48  idle.lbl.text: "Рок" active.lbl.text: "Рок" }
+                                            btn_eq_night := SegBtn{ height: 48  idle.lbl.text: "Ночь" active.lbl.text: "Ночь" }
                                         }
                                     Note{text: "Частота в Гц  ·  Усиление в дБ"}
                                     View{ width: Fill height: Fit flow: Right spacing: 4
-range_eq_0 := SegBtn{ height: 42 idle.lbl.text: "16+" active.lbl.text: "16+" }
-                                    range_eq_1 := SegBtn{ height: 42 idle.lbl.text: "100+" active.lbl.text: "100+" }
-                                    range_eq_2 := SegBtn{ height: 42 idle.lbl.text: "630+" active.lbl.text: "630+" }
-                                    range_eq_3 := SegBtn{ height: 42 idle.lbl.text: "4k+" active.lbl.text: "4k+" }
+range_eq_0 := SegBtn{ height: 48 idle.lbl.text: "16+" active.lbl.text: "16+" }
+                                    range_eq_1 := SegBtn{ height: 48 idle.lbl.text: "100+" active.lbl.text: "100+" }
+                                    range_eq_2 := SegBtn{ height: 48 idle.lbl.text: "630+" active.lbl.text: "630+" }
+                                    range_eq_3 := SegBtn{ height: 48 idle.lbl.text: "4k+" active.lbl.text: "4k+" }
                                     }
                                     band_0 := Band{ slider.slot: 0 }
                                     band_1 := Band{ slider.slot: 1 }
@@ -2412,7 +2361,7 @@ range_eq_0 := SegBtn{ height: 42 idle.lbl.text: "16+" active.lbl.text: "16+" }
                                     band_6 := Band{ slider.slot: 6 }
                                     band_7 := Band{ slider.slot: 7 }
                                     band_pre := Band{ freq.text: "Пред." slider.slot: 8 }
-                                    btn_eq_reset := SubtleBtn{ width: Fill height: 46 label.text: "Сбросить эквалайзер" }
+                                    btn_eq_reset := SubtleBtn{ width: Fill height: 48 label.text: "Сбросить эквалайзер" }
                                 }
                             }
                         }
@@ -2474,14 +2423,14 @@ range_eq_0 := SegBtn{ height: 42 idle.lbl.text: "16+" active.lbl.text: "16+" }
                                     press_pad := TouchPad{pull_player: true}
                                 }
                                 btn_mini_like := TabItem{
-                                    width: 44 height: 48
+                                    width: 48 height: 48
                                     liked := View{visible: false width: Fit height: Fit IconHeartFilled{}}
                                     unliked := View{width: Fit height: Fit IconHeartOutline{}}
-                                    press_pad := TouchPad{}
+                                    press_pad := TouchPad{ a11y_name: "Отметить трек сердечком" }
                                 }
                                 btn_mini_play := View{
                                     flow: Overlay
-                                    width: 44 height: 48
+                                    width: 48 height: 48
                                     align: Center
                                     show_bg: true
                                     cursor: MouseCursor.Hand
@@ -2492,13 +2441,13 @@ range_eq_0 := SegBtn{ height: 42 idle.lbl.text: "16+" active.lbl.text: "16+" }
                                 }
                                 btn_mini_next := View{
                                     flow: Overlay
-                                    width: 44 height: 48
+                                    width: 48 height: 48
                                     align: Center
                                     show_bg: true
                                     cursor: MouseCursor.Hand
                                     draw_bg.color: #x00000000
                                     IconNext{}
-                                    press_pad := TouchPad{}
+                                    press_pad := TouchPad{ a11y_name: "Следующий трек" }
                                 }
                             }
 
@@ -2512,129 +2461,81 @@ range_eq_0 := SegBtn{ height: 42 idle.lbl.text: "16+" active.lbl.text: "16+" }
                         // Thin 1px hairline above bottom bar
                         SolidView{ width: Fill height: 1 draw_bg.color: #x18181a }
 
-                        // ===== CLEAN VECTOR BOTTOM TAB BAR =====
+                        // Material-style destination indicator, separate from the label.
                         bottom_nav := SolidView{
                             width: Fill height: 70
                             padding: Inset{left: 4 right: 4 top: 2 bottom: 2}
-                            flow: Right spacing: 0
-                            align: Align{y: 0.5}
-                            draw_bg.color: #x000000
-
+                            flow: Right align: Align{y: 0.5}
+                            draw_bg.color: #x201d25
                             nav_home := TabItem{
-                                idle := RoundedView{
+                                idle := NavState{
                                     visible: false
-                                    width: Fill height: 58
-                                    flow: Down spacing: 4 align: Center
-                                    draw_bg.color: #x00000000
-                                    draw_bg.border_radius: 10.0
-                                    IconHomeOff{}
-                                    Label{
-                                        padding: 0 text: "Главная"
-                                        draw_text.color: #x99999f
-                                        draw_text.text_style: theme.font_regular{font_size: 10.0}
-                                    }
+                                    marker := NavMarker{ IconHomeOff{} }
+                                    caption := NavCaption{ text: "Главная" }
                                 }
-                                selected := RoundedView{
+                                selected := NavState{
                                     visible: true
-                                    width: Fill height: 58
-                                    flow: Down spacing: 4 align: Center
-                                    draw_bg.color: #x00000000
-                                    draw_bg.border_radius: 10.0
-                                    IconHomeOn{}
-                                    caption := Label{
-                                        padding: 0 text: "Главная"
-                                        draw_text.color: #xffdc30
-                                        draw_text.text_style: theme.font_bold{font_size: 10.0}
-                                    }
+                                    marker := NavMarker{ draw_bg.color: #x514128 IconHomeOn{} }
+                                    caption := NavCaption{ text: "Главная" draw_text.color: #xffedc2 }
+
                                 }
-                                press_pad := TouchPad{}
+                                press_pad := TouchPad{ a11y_name: "Главная" }
+                            }
+                            nav_search := TabItem{
+                                idle := NavState{
+                                    visible: true
+                                    marker := NavMarker{ IconSearchOff{} }
+                                    caption := NavCaption{ text: "Поиск" }
+                                }
+                                selected := NavState{
+                                    visible: false
+                                    marker := NavMarker{ draw_bg.color: #x514128 IconSearchOn{} }
+                                    caption := NavCaption{ text: "Поиск" draw_text.color: #xffedc2 }
+
+                                }
+                                press_pad := TouchPad{ a11y_name: "Поиск" }
                             }
                             nav_library := TabItem{
-                                idle := RoundedView{
+                                idle := NavState{
                                     visible: true
-                                    width: Fill height: 58
-                                    flow: Down spacing: 4 align: Center
-                                    draw_bg.color: #x00000000
-                                    draw_bg.border_radius: 10.0
-                                    IconLibraryOff{}
-                                    Label{
-                                        padding: 0 text: "Медиатека"
-                                        draw_text.color: #x99999f
-                                        draw_text.text_style: theme.font_regular{font_size: 10.0}
-                                    }
+                                    marker := NavMarker{ IconLibraryOff{} }
+                                    caption := NavCaption{ text: "Медиатека" }
                                 }
-                                selected := RoundedView{
+                                selected := NavState{
                                     visible: false
-                                    width: Fill height: 58
-                                    flow: Down spacing: 4 align: Center
-                                    draw_bg.color: #x00000000
-                                    draw_bg.border_radius: 10.0
-                                    IconLibraryOn{}
-                                    caption := Label{
-                                        padding: 0 text: "Медиатека"
-                                        draw_text.color: #xffdc30
-                                        draw_text.text_style: theme.font_bold{font_size: 10.0}
-                                    }
+                                    marker := NavMarker{ draw_bg.color: #x514128 IconLibraryOn{} }
+                                    caption := NavCaption{ text: "Медиатека" draw_text.color: #xffedc2 }
+
                                 }
-                                press_pad := TouchPad{}
+                                press_pad := TouchPad{ a11y_name: "Медиатека" }
                             }
                             nav_jam := TabItem{
-                                idle := RoundedView{
+                                idle := NavState{
                                     visible: true
-                                    width: Fill height: 58
-                                    flow: Down spacing: 4 align: Center
-                                    draw_bg.color: #x00000000
-                                    draw_bg.border_radius: 10.0
-                                    IconJamOff{}
-                                    Label{
-                                        padding: 0 text: "Jam"
-                                        draw_text.color: #x99999f
-                                        draw_text.text_style: theme.font_regular{font_size: 10.0}
-                                    }
+                                    marker := NavMarker{ IconJamOff{} }
+                                    caption := NavCaption{ text: "Jam" }
                                 }
-                                selected := RoundedView{
+                                selected := NavState{
                                     visible: false
-                                    width: Fill height: 58
-                                    flow: Down spacing: 4 align: Center
-                                    draw_bg.color: #x00000000
-                                    draw_bg.border_radius: 10.0
-                                    IconJamOn{}
-                                    caption := Label{
-                                        padding: 0 text: "Jam"
-                                        draw_text.color: #xffdc30
-                                        draw_text.text_style: theme.font_bold{font_size: 10.0}
-                                    }
+                                    marker := NavMarker{ draw_bg.color: #x514128 IconJamOn{} }
+                                    caption := NavCaption{ text: "Jam" draw_text.color: #xffedc2 }
+
                                 }
-                                press_pad := TouchPad{}
+                                press_pad := TouchPad{ a11y_name: "Jam" }
                             }
                             nav_settings := TabItem{
-                                idle := RoundedView{
+                                idle := NavState{
                                     visible: true
-                                    width: Fill height: 58
-                                    flow: Down spacing: 4 align: Center
-                                    draw_bg.color: #x00000000
-                                    draw_bg.border_radius: 10.0
-                                    IconSlidersOff{}
-                                    Label{
-                                        padding: 0 text: "Настройки"
-                                        draw_text.color: #x99999f
-                                        draw_text.text_style: theme.font_regular{font_size: 10.0}
-                                    }
+                                    marker := NavMarker{ IconSlidersOff{} }
+                                    caption := NavCaption{ text: "Настройки" }
                                 }
-                                selected := RoundedView{
+                                selected := NavState{
                                     visible: false
-                                    width: Fill height: 58
-                                    flow: Down spacing: 4 align: Center
-                                    draw_bg.color: #x00000000
-                                    draw_bg.border_radius: 10.0
-                                    IconSlidersOn{}
-                                    caption := Label{
-                                        padding: 0 text: "Настройки"
-                                        draw_text.color: #xffdc30
-                                        draw_text.text_style: theme.font_bold{font_size: 10.0}
-                                    }
+                                    marker := NavMarker{ draw_bg.color: #x514128 IconSlidersOn{} }
+                                    caption := NavCaption{ text: "Настройки" draw_text.color: #xffedc2 }
+
                                 }
-                                press_pad := TouchPad{}
+                                press_pad := TouchPad{ a11y_name: "Настройки" }
                             }
                         }
                     }
@@ -2652,9 +2553,9 @@ range_eq_0 := SegBtn{ height: 42 idle.lbl.text: "16+" active.lbl.text: "16+" }
                         }
                         RoundedView{
                             width: Fill height: Fit
-                            flow: Down spacing: 10
+                            flow: Down spacing: 6
                             draw_bg.border_radius: 14.0
-                            draw_bg.color: #x19191b
+                            draw_bg.color: #x211e26
                             padding: Inset{
                                 top: 20
                                 bottom: mod.widgets.SAFE_INSET_PAD_BOTTOM + 12.0
@@ -2666,7 +2567,7 @@ range_eq_0 := SegBtn{ height: 42 idle.lbl.text: "16+" active.lbl.text: "16+" }
                                 action_title := Label{
                                     width: Fill padding: 0 max_lines: 2 text_overflow: Ellipsis
                                     text: "" draw_text.color: #xffffff
-                                    draw_text.text_style: theme.font_bold{font_size: 24.0}
+                                    draw_text.text_style: theme.font_bold{font_size: 21.0}
                                 }
                                 action_artist := Label{
                                     width: Fill padding: 0 max_lines: 1 text_overflow: Ellipsis
@@ -2674,8 +2575,8 @@ range_eq_0 := SegBtn{ height: 42 idle.lbl.text: "16+" active.lbl.text: "16+" }
                                     draw_text.text_style: theme.font_regular{font_size: 15.0}
                                 }
                                 btn_send_jam := VioletBtn{ visible: false width: Fill height: 50 label.text: "Добавить в Jam" }
-                                btn_next_up := AccentBtn{ width: Fill height: 50 label.text: "Слушать следующим" }
-                                btn_append := SubtleBtn{ width: Fill height: 50 label.text: "В конец очереди" }
+                                btn_next_up := AccentBtn{ width: Fill height: 50 label.text: "Играть следующим" }
+                                btn_append := SubtleBtn{ width: Fill height: 50 label.text: "Добавить в конец очереди" }
                                 btn_save_track := SubtleBtn{ width: Fill height: 50 label.text: "Скачать для офлайна" }
                                 btn_remove_entry := SubtleBtn{ width: Fill height: 50 label.text: "Убрать из очереди" label.draw_text.color: #xff9eaf }
                                 btn_actions_back := GlassPill{ width: Fill height: 48 label.text: "Отмена" }
@@ -2720,20 +2621,20 @@ range_eq_0 := SegBtn{ height: 42 idle.lbl.text: "16+" active.lbl.text: "16+" }
                             RoundedView{ width: 38 height: 4 draw_bg.color: #x3c3c48 draw_bg.border_radius: 1.0 }
                         }
 
-                        // Top bar: Close · Quality Pill · Lyrics Toggle
+                        // Explicit audio and lyrics controls; compact artwork uses the remaining space.
                         View{
-                            width: Fill height: 36
+                            width: Fill height: 48
                             flow: Right spacing: 8
                             align: Align{y: 0.5}
                             btn_np_close := View{
                                 flow: Overlay
-                                width: 36 height: 36
+                                width: 48 height: 48
                                 align: Center
                                 show_bg: true
                                 cursor: MouseCursor.Hand
                                 draw_bg.color: #x00000000
                                 IconChevronDown{}
-                                press_pad := TouchPad{}
+                                press_pad := TouchPad{ a11y_name: "Свернуть плеер" }
                             }
                             Filler{}
                             RoundedView{
@@ -2752,17 +2653,17 @@ range_eq_0 := SegBtn{ height: 42 idle.lbl.text: "16+" active.lbl.text: "16+" }
                                 }
                             }
                             Filler{}
-                            np_eq := GlassPill{ height: 36 label.text: "EQ" }
+                            np_eq := GlassPill{ height: 48 label.text: "Эквалайзер" }
                             btn_np_lyrics := View{
                                 flow: Overlay
-                                width: 36 height: 36
+                                width: 48 height: 48
                                 align: Center
                                 show_bg: true
                                 cursor: MouseCursor.Hand
                                 draw_bg.color: #x00000000
                                 np_lyrics_off := View{ visible: true width: Fit height: Fit IconLyricsOff{} }
                                 np_lyrics_on := View{ visible: false width: Fit height: Fit IconLyricsOn{} }
-                                press_pad := TouchPad{}
+                                press_pad := TouchPad{ a11y_name: "Текст песни" }
                             }
                         }
 
@@ -2799,8 +2700,8 @@ range_eq_0 := SegBtn{ height: 42 idle.lbl.text: "16+" active.lbl.text: "16+" }
                                 width: Fill height: Fill
                                 flow: Down
                                     lyrics_list := mod.widgets.LyricsList{}
-                                    lyrics_return := GlassPill{visible: false height: 44 label.text: "К текущей строке"}
-                                    lyrics_retry := GlassPill{visible: false height: 44 label.text: "Повторить"}
+                                    lyrics_return := GlassPill{visible: false height: 48 label.text: "К текущей строке"}
+                                    lyrics_retry := GlassPill{visible: false height: 48 label.text: "Повторить"}
                             }
                         }
 
@@ -2836,7 +2737,7 @@ range_eq_0 := SegBtn{ height: 42 idle.lbl.text: "16+" active.lbl.text: "16+" }
                                 draw_bg.color: #x00000000
                                 np_heart_off := View{ visible: true width: Fit height: Fit IconHeartOutline{} }
                                 np_heart_on := View{ visible: false width: Fit height: Fit IconHeartFilled{} }
-                                press_pad := TouchPad{}
+                                press_pad := TouchPad{ a11y_name: "Отметить трек сердечком" }
                             }
                         }
 
@@ -2870,7 +2771,7 @@ range_eq_0 := SegBtn{ height: 42 idle.lbl.text: "16+" active.lbl.text: "16+" }
                                 draw_bg.color: #x00000000
                                 np_shuf_off := View{ visible: true width: Fit height: Fit IconShuffleOff{} }
                                 np_shuf_on := View{ visible: false width: Fit height: Fit IconShuffleOn{} }
-                                press_pad := TouchPad{}
+                                press_pad := TouchPad{ a11y_name: "Перемешивание" }
                             }
                             btn_np_prev := View{
                                 flow: Overlay
@@ -2880,7 +2781,7 @@ range_eq_0 := SegBtn{ height: 42 idle.lbl.text: "16+" active.lbl.text: "16+" }
                                 cursor: MouseCursor.Hand
                                 draw_bg.color: #x00000000
                                 IconPrev{}
-                                press_pad := TouchPad{}
+                                press_pad := TouchPad{ a11y_name: "Предыдущий трек" }
                             }
                             btn_np_play := RoundedView{
                                 flow: Overlay
@@ -2901,7 +2802,7 @@ range_eq_0 := SegBtn{ height: 42 idle.lbl.text: "16+" active.lbl.text: "16+" }
                                 cursor: MouseCursor.Hand
                                 draw_bg.color: #x00000000
                                 IconNext{}
-                                press_pad := TouchPad{}
+                                press_pad := TouchPad{ a11y_name: "Следующий трек" }
                             }
                             btn_np_repeat := View{
                                 flow: Overlay
@@ -2912,7 +2813,7 @@ range_eq_0 := SegBtn{ height: 42 idle.lbl.text: "16+" active.lbl.text: "16+" }
                                 draw_bg.color: #x00000000
                                 np_rep_off := View{ visible: true width: Fit height: Fit IconRepeatOff{} }
                                 np_rep_on := View{ visible: false width: Fit height: Fit IconRepeatOn{} }
-                                press_pad := TouchPad{}
+                                press_pad := TouchPad{ a11y_name: "Повтор" }
                             }
                         }
 
@@ -2923,14 +2824,14 @@ range_eq_0 := SegBtn{ height: 42 idle.lbl.text: "16+" active.lbl.text: "16+" }
                             View{
                                 width: Fill height: Fit
                                 flow: Right spacing: 8
-                                btn_np_queue := AccentBtn{ width: Fill height: 44 label.text: "Очередь" }
-                                btn_np_wave := VioletBtn{ width: Fill height: 44 label.text: "Волна" }
+                                btn_np_queue := AccentBtn{ width: Fill height: 48 label.text: "Очередь" }
+                                btn_np_wave := VioletBtn{ width: Fill height: 48 label.text: "Волна" }
                             }
                             View{
                                 width: Fill height: Fit
                                 flow: Right spacing: 8
-                                btn_np_dj_now := GoldBtn{ width: Fill height: 44 label.text: "AI DJ" }
-                                btn_np_offline := SubtleBtn{ width: Fill height: 44 label.text: "Скачать" }
+                                btn_np_dj_now := GoldBtn{ width: Fill height: 48 label.text: "AI DJ" }
+                                btn_np_offline := SubtleBtn{ width: Fill height: 48 label.text: "Скачать" }
                             }
                         }
                     }
@@ -3005,6 +2906,36 @@ range_eq_0 := SegBtn{ height: 42 idle.lbl.text: "16+" active.lbl.text: "16+" }
                             }
                         }
                     }
+                    choice_sheet := SolidView{
+                        visible: false width: Fill height: Fill
+                        flow: Down draw_bg.color: #x000000a6
+                        choice_scrim := View{
+                            width: Fill height: Fill flow: Overlay
+                            press_pad := TouchPad{}
+                        }
+                        choice_panel := RoundedView{
+                            width: Fill height: 420
+                            flow: Down spacing: 8
+                            draw_bg.color: #x211e26 draw_bg.border_radius: 14.0
+                            padding: Inset{
+                                top: 16 bottom: mod.widgets.SAFE_INSET_PAD_BOTTOM + 12.0
+                                left: mod.widgets.SAFE_INSET_PAD_LEFT + 16.0
+                                right: mod.widgets.SAFE_INSET_PAD_RIGHT + 16.0
+                            }
+                            choice_title := Label{
+                                width: Fill padding: 0 max_lines: 1 text_overflow: Ellipsis
+                                text: "" draw_text.color: #xfff8ff
+                                draw_text.text_style: theme.font_bold{font_size: 21.0}
+                            }
+                            choice_hint := Note{}
+                            choice_list := ChoiceList{}
+                            choice_cancel := ChoiceButton{
+                                height: 48 align: Center label_align: Align{x: 0.5} text: "Отмена"
+                                draw_bg +: { color: #x211e26 color_2: #x211e26 }
+                            }
+                        }
+                    }
+
                 }
             }
         }
@@ -3217,6 +3148,10 @@ pub struct TouchPad {
     draw_bg: DrawTouchPad,
     #[live]
     pull_player: bool,
+    #[live]
+    long_press_menu: bool,
+    #[live]
+    a11y_name: makepad_platform::ArcStringMut,
     #[rust]
     axis: Axis,
     #[rust]
@@ -3228,6 +3163,32 @@ pub struct TouchPad {
 }
 
 impl Widget for TouchPad {
+    fn semantics(&self, _cx: &Cx, node: &mut makepad_platform::a11y_tree::Node) {
+        use makepad_platform::a11y_tree::{Actions, Role, States};
+        let name: &str = self.a11y_name.as_ref();
+        if !name.is_empty() {
+            node.role = Role::Button;
+            makepad_platform::a11y::set_string(&mut node.name, name);
+            node.actions = Actions::PRESS;
+            node.states = States::FOCUSABLE;
+        }
+    }
+
+    fn handle_action(
+        &mut self,
+        cx: &mut Cx,
+        action: &makepad_platform::a11y_tree::ActionRequest,
+        _scope: &mut Scope,
+    ) -> makepad_platform::a11y_tree::ActionResult {
+        use makepad_platform::a11y_tree::{ActionResult, Actions};
+        let name: &str = self.a11y_name.as_ref();
+        if !name.is_empty() && action.action == Actions::PRESS {
+            cx.widget_action(self.uid, Contact::Tap);
+            return ActionResult::Handled;
+        }
+        ActionResult::Unhandled
+    }
+
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, _scope: &mut Scope) {
         match event.hits(cx, self.area) {
             Hit::FingerDown(fe) => {
@@ -3253,9 +3214,23 @@ impl Widget for TouchPad {
                     }
                 }
             }
+            Hit::FingerLongPress(_) => {
+                if self.long_press_menu && self.origin.is_some() && self.travel <= 12.0 {
+                    self.origin = None;
+                    self.draw_bg.pressed = 0.0;
+                    self.area.redraw(cx);
+                    cx.widget_action(self.uid, Contact::LongPress);
+                }
+            }
             Hit::FingerUp(fe) => {
                 self.draw_bg.pressed = 0.0;
                 self.area.redraw(cx);
+                if fe.cancelled || fe.is_sweep {
+                    if self.origin.take().is_some() && self.axis == Axis::Vertical {
+                        cx.widget_action(self.uid, Contact::Release(0));
+                    }
+                    return;
+                }
                 if let Some((x,y)) = self.origin.take() {
                     let dx = fe.abs.x-x;
                     let dy = fe.abs.y-y;
@@ -3264,7 +3239,9 @@ impl Widget for TouchPad {
                         Axis::Horizontal if dx.abs() <= dy.abs() * 1.5 => Contact::None,
                         _ => classify_motion(dx, dy, self.travel.max(dx.hypot(dy)), fe.is_over),
                     };
-                    if action != Contact::None { cx.widget_action(self.uid, action); }
+                    if action != Contact::None && (action != Contact::Tap || fe.was_tap()) {
+                        cx.widget_action(self.uid, action);
+                    }
                 }
             }
             _ => {}
@@ -3507,12 +3484,14 @@ fn draw_flat_list(
                     item.label(cx, ids!(info.title)).set_text(cx, &entry.title);
                     item.label(cx, ids!(info.subtitle))
                         .set_text(cx, &entry.subtitle);
-                    if !active {
-                        item.view(cx, ids!(ai_badge)).set_visible(cx, entry.is_ai);
-                        let meta = item.label(cx, ids!(meta));
-                        let show_meta = !entry.can_like || cx.turtle().rect().size.x >= 370.0;
-                        meta.set_visible(cx, show_meta);
-                        meta.set_text(cx, &entry.meta);
+                    let meta = item.label(cx, ids!(main.row_content.meta));
+                    let show_meta = !entry.meta.is_empty()
+                        && (!entry.can_like || cx.turtle().rect().size.x >= 390.0);
+                    meta.set_visible(cx, show_meta);
+                    meta.set_text(cx, &entry.meta);
+                    if entry.is_ai {
+                        item.label(cx, ids!(info.subtitle))
+                            .set_text(cx, &format!("AI · {}", entry.subtitle));
                     }
                     item.view(cx, ids!(more_hit)).set_visible(cx, entry.can_like
                         || matches!(entry.action, EntryAction::FiledPlaylist { .. }));
@@ -3577,9 +3556,18 @@ struct SearchList {
 
 impl Widget for SearchList {
     fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
-        let (entries, loaded) = {
+        let (entries, message) = {
             let lists = LISTS.read();
-            (lists.search_entries.clone(), lists.search_resp.is_some())
+            let message = if lists.search_in_progress {
+                "Ищем…"
+            } else if lists.search_failed {
+                "Поиск не удался. Нажмите «Найти», чтобы повторить"
+            } else if lists.search_resp.is_some() {
+                "В этой категории ничего не найдено"
+            } else {
+                "Введите название трека, альбома или имя артиста"
+            };
+            (lists.search_entries.clone(), message)
         };
         draw_flat_list(
             &mut self.view,
@@ -3587,11 +3575,7 @@ impl Widget for SearchList {
             scope,
             walk,
             &entries,
-            if loaded {
-                "Здесь ничего нет. Попробуйте другую вкладку"
-            } else {
-                "Введите название или имя артиста"
-            },
+            message,
         )
     }
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
@@ -3607,8 +3591,11 @@ struct LibraryList {
 
 impl Widget for LibraryList {
     fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
-        let entries = LISTS.read().library_entries.clone();
-        draw_flat_list(&mut self.view, cx, scope, walk, &entries, "Список пуст")
+        let (entries, message) = {
+            let lists = LISTS.read();
+            (lists.library_entries.clone(), lists.library_empty_message)
+        };
+        draw_flat_list(&mut self.view, cx, scope, walk, &entries, message)
     }
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
         self.view.handle_event(cx, event, scope);
@@ -3739,7 +3726,9 @@ pub struct App {
     #[rust]
     eq_from_player: bool,
     #[rust]
-    confirm_clear: bool,
+    choice_open: bool,
+    #[rust]
+    choice_height: f64,
     #[rust]
     logout_pending: bool,
     #[rust]
@@ -3753,9 +3742,13 @@ pub struct App {
     #[rust]
     queue_origin: Option<MobileTab>,
     #[rust]
+    queue_from_player: bool,
+    #[rust]
     queue_form_open: bool,
     #[rust]
     search_filter: usize,
+    #[rust]
+    search_requested: Option<String>,
     #[rust]
     return_to_search: bool,
     #[rust]
@@ -3870,27 +3863,21 @@ impl App {
         if self.palette == Some(key) { return; }
         self.palette = Some(key);
         ACCENT.store(tone.primary_hex, std::sync::atomic::Ordering::Relaxed);
-        for id in [ids!(shell_view), ids!(wave_stage), ids!(bottom_nav), ids!(auth_overlay)] {
+        for id in [ids!(shell_view), ids!(wave_stage), ids!(auth_overlay)] {
             let item = self.ui.widget(cx, id);
             tint(cx, item, srgb(base.outer_hex));
         }
         let item = self.ui.widget(cx, ids!(mini_player));
         tint(cx, item, srgb(base.input_hex));
-        for id in [ids!(wave_play_disc) as &[LiveId], ids!(btn_np_play), ids!(btn_lib_play), ids!(btn_login),
-            ids!(btn_host), ids!(btn_np_queue), ids!(btn_lib_likes.active),
-            ids!(btn_lib_playlists.active), ids!(btn_lib_history.active), ids!(btn_lib_offline.active),
-            ids!(btn_eq_flat.active), ids!(btn_eq_bass.active), ids!(btn_eq_rock.active),
-            ids!(btn_eq_vocal.active), ids!(btn_eq_club.active), ids!(btn_eq_night.active),
-            ids!(range_eq_0.active), ids!(range_eq_1.active), ids!(range_eq_2.active), ids!(range_eq_3.active),
-            ids!(btn_q_lossless.active), ids!(btn_q_high.active), ids!(btn_q_normal.active),
-            ids!(filter_0.active), ids!(filter_1.active), ids!(filter_2.active), ids!(filter_3.active)] {
+        let nav = self.ui.widget(cx, ids!(bottom_nav));
+        tint(cx, nav, srgb(base.island_hex));
+        for id in [ids!(wave_play_disc) as &[LiveId], ids!(btn_np_play), ids!(btn_lib_play),
+            ids!(btn_login), ids!(btn_host), ids!(btn_np_queue)] {
             let item = self.ui.widget(cx, id);
             tint(cx, item, srgb(tone.primary_hex));
         }
-        for id in [ids!(brand) as &[LiveId], ids!(nav_settings.selected.caption), ids!(nav_home.selected.caption),
-            ids!(nav_library.selected.caption), ids!(nav_jam.selected.caption)] {
-            self.ui.label(cx, id).set_text_color(cx, srgb(tone.primary_hex));
-        }
+        let brand = self.ui.label(cx, ids!(brand));
+        brand.set_text_color(cx, srgb(tone.primary_hex));
     }
 
     fn move_player(&self, cx: &mut Cx, offset: f64) {
@@ -3974,6 +3961,10 @@ impl App {
     }
 
     fn go_back(&mut self, cx: &mut Cx) -> bool {
+        if self.choice_open {
+            self.close_choices(cx);
+            return true;
+        }
         if self.pull_height.is_some() {
             self.finish_slide(cx);
             return true;
@@ -4002,7 +3993,12 @@ impl App {
                 self.ui.view(cx, ids!(now_playing_overlay)).set_visible(cx, true);
             }
         } else if self.tab == Some(MobileTab::Queue) {
+            let from_player = self.queue_from_player;
             self.set_tab(cx, self.queue_origin.unwrap_or(MobileTab::Home));
+            if from_player {
+                self.slide_player(cx, true);
+                self.sync_ui(cx);
+            }
         } else if self.tab == Some(MobileTab::Library) && self.ui.view(cx, ids!(btn_lib_back)).visible() {
             self.library_back(cx);
         } else if self.tab != Some(MobileTab::Home) {
@@ -4014,24 +4010,26 @@ impl App {
     }
 
     fn library_back(&mut self, cx: &mut Cx) {
-            if self.moving_playlist.take().is_some() {
-                self.set_tab(cx, MobileTab::Library);
-                return;
-            }
-            if LISTS.read().opened_playlist.is_none() && self.folder.take().is_some() {
-                self.set_tab(cx, MobileTab::Library);
-                return;
-            }
-            if self.return_to_search {
-                self.return_to_search = false;
-                LISTS.write().opened_playlist = None;
-                self.set_tab(cx, MobileTab::Search);
-                return;
-            }
-            LISTS.write().opened_playlist = None;
-            self.rebuild_lists();
-            self.sync_ui(cx);
+        if self.moving_playlist.take().is_some() {
+            self.ui.text_input(cx, ids!(folder_name)).set_text(cx, "");
+            self.set_tab(cx, MobileTab::Library);
+            return;
         }
+        if LISTS.read().opened_playlist.is_none() && self.folder.take().is_some() {
+            self.set_tab(cx, MobileTab::Library);
+            return;
+        }
+        if self.return_to_search {
+            self.return_to_search = false;
+            LISTS.write().opened_playlist = None;
+            self.set_tab(cx, MobileTab::Search);
+            return;
+        }
+        LISTS.write().opened_playlist = None;
+        self.rebuild_lists();
+        self.sync_ui(cx);
+    }
+
     fn folder_row(name: String, subtitle: String, action: EntryAction) -> ListEntry {
         ListEntry {
             title: name, subtitle, action, meta: "›".into(),
@@ -4067,10 +4065,12 @@ impl App {
     fn set_tab(&mut self, cx: &mut Cx, tab: MobileTab) {
         if tab == MobileTab::Queue && self.tab != Some(tab) {
             self.queue_origin = self.tab;
+            self.queue_from_player = self.now_playing_open;
+        } else if tab != MobileTab::Queue {
+            self.queue_from_player = false;
         }
         self.logout_pending = false;
         self.tab = Some(tab);
-        self.confirm_clear = false;
         if tab == MobileTab::Settings {
             self.refresh_storage(false);
             if let Some(core) = runtime::get_core() {
@@ -4084,7 +4084,7 @@ impl App {
         let selected = if tab == MobileTab::Queue {
             self.queue_origin.unwrap_or(MobileTab::Home)
         } else { tab };
-        let home = matches!(selected, MobileTab::Home | MobileTab::Studio | MobileTab::Stats | MobileTab::Search);
+        let home = matches!(selected, MobileTab::Home | MobileTab::Studio | MobileTab::Stats);
         if tab == MobileTab::Library {
             set_seg_active(&self.ui, cx, ids!(btn_lib_likes), self.active_lib_sub() == LibrarySubTab::Likes);
         }
@@ -4112,6 +4112,7 @@ impl App {
             .set_visible(cx, tab == MobileTab::Settings);
 
         set_tab_visual(&self.ui, cx, ids!(nav_home), home);
+        set_tab_visual(&self.ui, cx, ids!(nav_search), selected == MobileTab::Search);
 
         set_tab_visual(&self.ui, cx, ids!(nav_library), selected == MobileTab::Library);
         set_tab_visual(&self.ui, cx, ids!(nav_settings), matches!(selected, MobileTab::Settings | MobileTab::Equalizer));
@@ -4379,15 +4380,10 @@ impl App {
                     }
                     LibrarySubTab::Playlists => {
                         let choosing = self.moving_playlist.is_some();
-                        if choosing || self.folder.is_none() {
-                            if choosing {
-                                lib.push(Self::folder_row("Без папки".into(),
-                                    "Убрать из папки и оставить в медиатеке".into(), EntryAction::Unfile));
-                            }
+                        if !choosing && self.folder.is_none() {
                             for folder in &st.settings.folders {
                                 let count = folder.items.iter().filter(|k| k.starts_with("pl:")).count();
-                                let hint = if choosing { "Переместить сюда".into() }
-                                    else { format!("Папка · плейлистов: {count}") };
+                                let hint = format!("Папка · плейлистов: {count}");
                                 lib.push(Self::folder_row(folder.name.clone(), hint, EntryAction::Folder(folder.id.clone())));
                             }
                         }
@@ -4821,19 +4817,19 @@ impl App {
             .set_visible(cx, st.dj_enabled);
         self.ui
             .label(cx, ids!(btn_dj_style.label))
-            .set_text(cx, st.dj_style.label());
+            .set_text(cx, &format!("Тип: {}", st.dj_style.label()));
         self.ui.label(cx, ids!(btn_dj_mode.label)).set_text(
             cx,
             match st.dj_set_mode {
-                DjSetMode::Party => "Туса",
-                DjSetMode::FullTrack => "Целиком",
+                DjSetMode::Party => "В середине",
+                DjSetMode::FullTrack => "В конце",
             },
         );
         self.ui.label(cx, ids!(btn_dj_bpm.label)).set_text(
             cx,
             if st.dj_beatmatch { "BPM: ВКЛ" } else { "BPM: ВЫКЛ" },
         );
-        self.ui.label(cx, ids!(btn_seconds.label)).set_text(cx, &format!("{:.0} с", st.dj_transition_secs));
+        self.ui.label(cx, ids!(btn_seconds.label)).set_text(cx, &format!("Длина: {:.0} с", st.dj_transition_secs));
         let dj_info = if !st.dj_active_fx.is_empty() {
             st.dj_active_fx.clone()
         } else if !st.dj_neural_status.is_empty() {
@@ -4849,6 +4845,15 @@ impl App {
             .set_text(cx, &format!("В очереди · {}", st.queue.len()));
 
         // Library header & active subtab chip
+        let library_empty_message = match self.active_lib_sub() {
+            _ if self.moving_playlist.is_some() => "Назовите папку. Плейлист переместится после создания.",
+            _ if LISTS.read().opened_playlist.is_some() => "В этой подборке нет доступных треков",
+            LibrarySubTab::Likes => "Отметьте трек сердечком, чтобы он появился здесь",
+            LibrarySubTab::Playlists => "Здесь появятся ваши плейлисты и папки",
+            LibrarySubTab::Offline => "Скачайте трек через меню ⋯, чтобы слушать без интернета",
+            LibrarySubTab::History => "Здесь появятся треки, которые вы слушали",
+        };
+        LISTS.write().library_empty_message = library_empty_message;
         let opened_pl_title = LISTS
             .read()
             .opened_playlist
@@ -4889,7 +4894,7 @@ impl App {
         let empty = st.settings.folders.iter().any(|f| Some(&f.id) == self.folder.as_ref() && f.items.is_empty());
         self.ui.view(cx, ids!(remove_empty_folder)).set_visible(cx, browsing && in_folder && empty);
         self.ui.label(cx, ids!(btn_folder_save.label)).set_text(cx,
-            if in_folder { "Переименовать" } else { "Создать" });
+            if in_folder { "Переименовать" } else { "Создать папку" });
         if let Some(pl_title) = opened_pl_title {
             self.ui.view(cx, ids!(btn_lib_back)).set_visible(cx, true);
             self.ui
@@ -4899,7 +4904,7 @@ impl App {
             self.ui.view(cx, ids!(btn_lib_back)).set_visible(cx, browsing && (in_folder || choosing));
             let sub_lbl = match active_sub {
                 LibrarySubTab::Likes => format!("Любимые · {}", st.liked_tracks.len()),
-                LibrarySubTab::Playlists if choosing => "Куда переместить?".into(),
+                LibrarySubTab::Playlists if choosing => "Новая папка".into(),
                 LibrarySubTab::Playlists => st.settings.folders.iter()
                     .find(|f| Some(&f.id) == self.folder.as_ref()).map(|f| f.name.clone())
                     .unwrap_or_else(|| format!("Плейлисты · {}", st.playlists.len())),
@@ -5106,12 +5111,15 @@ impl App {
                     need_rebuild = true;
                 }
                 CoreNotification::SearchLoaded(resp) => {
-                    let query = self.ui.text_input(cx, ids!(search_input)).text();
-                    if !resp.text.is_empty() && resp.text.trim().to_lowercase() != query.trim().to_lowercase() {
+                    let Some(query) = self.search_requested.as_ref() else { continue };
+                    if !resp.text.is_empty() && resp.text.trim().to_lowercase() != *query {
                         continue;
                     }
-                    self.ui.label(cx, ids!(search_status)).set_text(cx, "");
-                    LISTS.write().search_resp = Some(resp);
+                    self.search_requested = None;
+                    let mut lists = LISTS.write();
+                    lists.search_resp = Some(resp);
+                    lists.search_in_progress = false;
+                    lists.search_failed = false;
                     need_rebuild = true;
                 }
                 CoreNotification::ArtistLoaded(info) => {
@@ -5146,8 +5154,12 @@ impl App {
                     self.ui.redraw(cx);
                 }
                 CoreNotification::Toast(msg) => {
-                    if msg.starts_with("Ошибка поиска") {
-                        self.ui.label(cx, ids!(search_status)).set_text(cx, "Не удалось выполнить поиск");
+                    if msg.starts_with("Ошибка поиска") && self.search_requested.take().is_some() {
+                        let mut lists = LISTS.write();
+                        lists.search_in_progress = false;
+                        lists.search_failed = true;
+                        drop(lists);
+                        self.ui.redraw(cx);
                     }
                     self.show_toast(cx, &msg);
                 }
@@ -5189,19 +5201,7 @@ impl App {
         }
         match action {
             EntryAction::Folder(id) => {
-                if let Some(key) = self.moving_playlist.take() {
-                    core.mutate_settings(|s| {
-                        if s.folders.iter().any(|f| f.id == id) { s.move_item_to_folder(&key, &id); }
-                    });
-                }
                 self.folder = Some(id);
-                self.set_tab(cx, MobileTab::Library);
-            }
-            EntryAction::Unfile => {
-                if let Some(key) = self.moving_playlist.take() {
-                    core.mutate_settings(|s| { s.remove_item_from_folders(&key); });
-                }
-                self.folder = None;
                 self.set_tab(cx, MobileTab::Library);
             }
             EntryAction::WavePreset { seeds, title } => {
@@ -5276,24 +5276,29 @@ impl App {
                 continue;
             };
             let swipe = contact(item.widget(cx, ids!(row_pad)), actions);
-            let more = swipe == Contact::Left || tapped(item.widget(cx, ids!(more_hit)), actions, cx);
-            if more && let EntryAction::FiledPlaylist {owner_uid, kind, ..} = &entry.action {
-                self.moving_playlist = Some(format!("pl:{owner_uid}:{kind}"));
-                self.return_to_search = self.tab == Some(MobileTab::Search);
-                LISTS.write().opened_playlist = None;
-                self.lib_sub = Some(LibrarySubTab::Playlists);
-                self.set_tab(cx, MobileTab::Library);
-                return;
-            }
-            if swipe == Contact::Right && entry.can_like {
-                if let Some(core) = runtime::get_core() {
-                    if let EntryAction::PlayTrackInList { tracks, index } = &entry.action {
-                        if let Some(track) = tracks.get(*index).cloned() {
-                            if core.state.read().jam.role == JamRole::Guest { core.jam_guest_add_track(track); }
-                            else { runtime::spawn(async move { core.enqueue_next(track).await; }); }
-                        }
-                    }
-                }
+            let trailing = entry.can_like || matches!(entry.action, EntryAction::FiledPlaylist { .. });
+            let more = trailing && (matches!(swipe, Contact::Left | Contact::Right | Contact::LongPress)
+                || tapped(item.widget(cx, ids!(more_hit)), actions, cx));
+            if more && let EntryAction::FiledPlaylist { owner_uid, kind, title } = &entry.action {
+                use choices::{ChoiceEntry, ChoiceValue};
+                let Some(core) = runtime::get_core() else { return };
+                let source = format!("pl:{owner_uid}:{kind}");
+                let options = {
+                    let st = core.state.read();
+                    let current = st.settings.item_folder_id(&source);
+                    let mut options = vec![ChoiceEntry::new(
+                        ChoiceValue::MovePlaylist(source.clone(), None), "Без папки", current.is_none(),
+                    )];
+                    options.extend(st.settings.folders.iter().map(|folder| ChoiceEntry::new(
+                        ChoiceValue::MovePlaylist(source.clone(), Some(folder.id.clone())),
+                        folder.name.clone(), current == Some(folder.id.as_str()),
+                    )));
+                    options.push(ChoiceEntry::new(
+                        ChoiceValue::NewPlaylistFolder(source), "Новая папка…", false,
+                    ));
+                    options
+                };
+                self.open_choices(cx, "Переместить плейлист", title, options);
                 return;
             }
             if more || tapped(item.widget(cx, ids!(like_hit)), actions, cx) {
@@ -5332,9 +5337,7 @@ impl App {
                     runtime::spawn(async move { core.toggle_like_track(track).await; });
                 }
                 return;
-            } else if contact(item.widget(cx, ids!(row_pad)), actions) == Contact::Tap
-                || contact(item.widget(cx, ids!(cover_pad)), actions) == Contact::Tap
-                || item.as_view().finger_up(actions).is_some_and(|fe| fe.is_over && fe.was_tap()) {
+            } else if swipe == Contact::Tap {
                 self.execute_entry_action(cx, entry.action.clone());
             }
         }
@@ -5384,6 +5387,10 @@ impl MatchEvent for App {
     fn handle_actions(&mut self, cx: &mut Cx, actions: &Actions) {
         if self.slide.is_some() { return; }
         let _rt_guard = runtime::tokio_rt().enter();
+        if self.choice_open {
+            self.choice_actions(cx, actions);
+            return;
+        }
         if self.pull_player(cx, actions) { return; }
 
         if self.pending_track.is_some() {
@@ -5482,14 +5489,18 @@ impl MatchEvent for App {
                 return;
             }
         }
+        if tapped(self.ui.widget(cx, ids!(nav_search)), actions, cx) {
+            self.set_tab(cx, MobileTab::Search);
+        }
         if tapped(self.ui.widget(cx, ids!(nav_settings)), actions, cx) {
             self.set_tab(cx, MobileTab::Settings);
         }
-        if tapped(self.ui.widget(cx, ids!(btn_stats_back)), actions, cx) || tapped(self.ui.widget(cx, ids!(btn_search_back)), actions, cx) {
+        if tapped(self.ui.widget(cx, ids!(btn_stats_back)), actions, cx) {
             self.set_tab(cx, MobileTab::Home);
         }
         if tapped(self.ui.widget(cx, ids!(btn_queue_back)), actions, cx) {
-            self.set_tab(cx, self.queue_origin.unwrap_or(MobileTab::Home));
+            self.go_back(cx);
+            return;
         }
         if let Some(core) = runtime::get_core() {
             if self.tab == Some(MobileTab::Stats) {
@@ -5539,14 +5550,10 @@ impl MatchEvent for App {
         if tapped(self.ui.widget(cx, ids!(nav_home)), actions, cx) {
             self.set_tab(cx, MobileTab::Home);
         }
-        if tapped(self.ui.widget(cx, ids!(nav_search)), actions, cx) {
-            self.set_tab(cx, MobileTab::Search);
-            self.ui.text_input(cx, ids!(search_input)).take_key_focus_from_user(cx);
-        }
         if tapped(self.ui.widget(cx, ids!(nav_library)), actions, cx) {
             self.set_tab(cx, MobileTab::Library);
         }
-        if tapped(self.ui.widget(cx, ids!(nav_stats)), actions, cx) {
+        if tapped(self.ui.widget(cx, ids!(shortcut_stats)), actions, cx) {
             self.set_tab(cx, MobileTab::Stats);
         }
         if tapped(self.ui.widget(cx, ids!(nav_jam)), actions, cx) {
@@ -5660,17 +5667,26 @@ impl MatchEvent for App {
         if search_triggered {
             let q = self.ui.text_input(cx, ids!(search_input)).text();
             let q = q.trim().to_string();
-            LISTS.write().search_resp = None;
+            if !q.is_empty() && self.search_requested.as_deref() == Some(q.to_lowercase().as_str()) {
+                return;
+            }
+            self.search_requested = (!q.is_empty()).then(|| q.to_lowercase());
+            {
+                let mut lists = LISTS.write();
+                lists.search_resp = None;
+                lists.search_in_progress = !q.is_empty();
+                lists.search_failed = false;
+            }
             self.rebuild_lists();
-            self.ui.label(cx, ids!(search_status)).set_text(cx, "");
+            self.ui.redraw(cx);
             if !q.is_empty() {
-                self.ui
-                    .label(cx, ids!(search_status))
-                    .set_text(cx, &format!("Ищем «{q}»..."));
                 if let Some(core) = runtime::get_core() {
-                    runtime::spawn(async move {
-                        core.search(q, "all".into()).await;
-                    });
+                    runtime::spawn(async move { core.search(q, "all".into()).await; });
+                } else {
+                    self.search_requested = None;
+                    let mut lists = LISTS.write();
+                    lists.search_in_progress = false;
+                    lists.search_failed = true;
                 }
             }
         }
@@ -5752,9 +5768,14 @@ impl MatchEvent for App {
             self.apply_dj_update(|c| c.enabled = !c.enabled);
         }
         if tapped(self.ui.widget(cx, ids!(btn_seconds)), actions, cx) {
-            self.apply_dj_update(|c| c.transition_secs = match c.transition_secs.round() as i32 {
-                6 => 8.0, 8 => 12.0, _ => 6.0,
-            });
+            if let Some(core) = runtime::get_core() {
+                let current = core.state.read().dj_transition_secs;
+                self.open_choices(cx, "Длина перехода", "", [6, 8, 12].into_iter().map(|n|
+                    choices::ChoiceEntry::new(choices::ChoiceValue::DjDuration(n),
+                        format!("{n} с"), f32::from(n) == current)
+                ).collect());
+            }
+            return;
         }
         if tapped(self.ui.widget(cx, ids!(btn_sort_mix)), actions, cx) {
             if let Some(core) = runtime::get_core() {
@@ -5762,23 +5783,28 @@ impl MatchEvent for App {
             }
         }
         if tapped(self.ui.widget(cx, ids!(btn_dj_style)), actions, cx) {
-            self.apply_dj_update(|c| {
-                c.style = match c.style {
-                    DjTransitionStyle::Auto => DjTransitionStyle::ClubPhrase,
-                    DjTransitionStyle::ClubPhrase => DjTransitionStyle::EchoDrop,
-                    DjTransitionStyle::EchoDrop => DjTransitionStyle::FilterSweep,
-                    DjTransitionStyle::FilterSweep => DjTransitionStyle::RollDrop,
-                    DjTransitionStyle::RollDrop => DjTransitionStyle::Auto,
-                };
-            });
+            if let Some(core) = runtime::get_core() {
+                use DjTransitionStyle::*;
+                let current = core.state.read().dj_style;
+                self.open_choices(cx, "Тип перехода", "Как один трек сменяет другой.", [
+                    (Auto, "Авто"), (ClubPhrase, "Обмен басом"), (EchoDrop, "Затухание с эхом"),
+                    (FilterSweep, "Переход с фильтром"), (RollDrop, "Быстрый переход"),
+                ].into_iter().map(|(style, label)| choices::ChoiceEntry::new(
+                    choices::ChoiceValue::DjTransition(style), label, style == current
+                )).collect());
+            }
+            return;
         }
         if tapped(self.ui.widget(cx, ids!(btn_dj_mode)), actions, cx) {
-            self.apply_dj_update(|c| {
-                c.set_mode = match c.set_mode {
-                    DjSetMode::Party => DjSetMode::FullTrack,
-                    DjSetMode::FullTrack => DjSetMode::Party,
-                };
-            });
+            if let Some(core) = runtime::get_core() {
+                let current = core.state.read().dj_set_mode;
+                self.open_choices(cx, "Когда сводить", "", [
+                    (DjSetMode::Party, "В середине трека"), (DjSetMode::FullTrack, "В конце трека"),
+                ].into_iter().map(|(mode, label)| choices::ChoiceEntry::new(
+                    choices::ChoiceValue::DjMode(mode), label, mode == current
+                )).collect());
+            }
+            return;
         }
         if tapped(self.ui.widget(cx, ids!(btn_dj_bpm)), actions, cx) {
             self.apply_dj_update(|c| c.beatmatch = !c.beatmatch);
@@ -6101,8 +6127,7 @@ impl AppMain for App {
                 self.toast_ticks -= 1;
                 if self.toast_ticks == 0 {
                     self.logout_pending = false;
-                    self.confirm_clear = false;
-                    self.ui.view(cx, ids!(toast_bar)).set_visible(cx, false);
+                                self.ui.view(cx, ids!(toast_bar)).set_visible(cx, false);
                 }
             }
             self.process_notifications(cx);
@@ -6115,6 +6140,32 @@ impl AppMain for App {
         }
         WAVE_VISIBLE.store(!self.suspended && !self.now_playing_open && self.tab == Some(MobileTab::Home)
             && !self.ui.view(cx, ids!(auth_overlay)).visible(), std::sync::atomic::Ordering::Relaxed);
+        let modal = if self.choice_open {
+            Some(ids!(choice_sheet))
+        } else if self.pending_track.is_some() {
+            Some(ids!(track_actions))
+        } else {
+            None
+        };
+        if let Some(modal) = modal {
+            if let Event::KeyDown(key) = event {
+                if key.key_code == KeyCode::Escape {
+                    self.go_back(cx);
+                    return;
+                }
+            }
+            if self.choice_open && matches!(event, Event::Draw(_)) {
+                self.resize_choices(cx);
+            }
+            if matches!(event, Event::TouchUpdate(_) | Event::MouseDown(_) | Event::MouseMove(_)
+                | Event::MouseUp(_) | Event::Scroll(_) | Event::KeyDown(_) | Event::KeyUp(_)
+                | Event::TextInput(_) | Event::TextRangeReplace(_) | Event::A11yAction(_))
+            {
+                // A gesture begun on a modal must not scroll or activate the obscured screen.
+                self.ui.widget(cx, modal).handle_event(cx, event, &mut Scope::empty());
+                return;
+            }
+        }
         self.match_event(cx, event);
         self.ui.handle_event(cx, event, &mut Scope::empty());
     }
