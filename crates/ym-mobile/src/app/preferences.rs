@@ -134,38 +134,50 @@ const RANGES: [&[LiveId]; 4] = [
     ids!(range_eq_3),
 ];
 
+pub(super) struct StorageReport {
+    sizes: (u64, u64),
+    cleared: bool,
+    trimmed: bool,
+    failed: bool,
+}
+
 impl App {
     pub(super) fn refresh_storage(&mut self, clear: bool) {
         let Some(core) = runtime::get_core() else {
             return;
         };
+        self.covers_since_trim = 0;
         let (send, receive) = std::sync::mpsc::channel();
         self.storage = Some(receive);
         runtime::tokio_rt().spawn_blocking(move || {
-            let success = !clear || core.clear_cover_cache().is_ok();
-            let (covers, offline) = core.cache().cache_usage_bytes();
-            let _ = send.send((covers, offline, clear, success));
+            let budget = core.state.read().settings.max_cache_mb.saturating_mul(1 << 20);
+            let result = core.trim_mobile_artwork(if clear { 0 } else { budget });
+            let sizes = core.cache().cache_usage_bytes();
+            // The UI can replace the result channel after another change to the limit.
+            let _ = send.send(StorageReport {
+                sizes, cleared: clear, trimmed: matches!(result, Ok(true)),
+                failed: result.is_err() || (clear && sizes.0 != 0),
+            });
         });
     }
 
     pub(super) fn update_storage(&mut self, cx: &mut Cx) {
-        if let Some((covers, offline, clear, ok)) =
+        if let Some(StorageReport { sizes: (covers, offline), cleared, trimmed, failed }) =
             self.storage.as_ref().and_then(|r| r.try_recv().ok())
         {
             self.storage = None;
-            if clear && ok {
-                LISTS.write().cover_paths.clear();
+            if trimmed {
+                {
+                    let mut lists = LISTS.write();
+                    lists.cover_paths.clear();
+                    lists.cover_requests.clear();
+                }
                 self.last_cover_path = None;
             }
-            if clear {
-                self.show_toast(
-                    cx,
-                    if ok {
-                        "Обложки удалены"
-                    } else {
-                        "Ошибка очистки"
-                    },
-                );
+            if failed {
+                self.show_toast(cx, "Не все обложки удалось очистить");
+            } else if cleared {
+                self.show_toast(cx, "Обложки удалены");
             }
             for (id, bytes) in [
                 (ids!(pref_clear.value), covers),
@@ -226,6 +238,7 @@ impl App {
         self.ui
             .label(cx, ids!(pref_fade.value))
             .set_text(cx, &format!("{} с", s.crossfade_secs));
+        self.ui.label(cx, ids!(pref_budget.value)).set_text(cx, &format!("{} МБ", s.max_cache_mb));
         self.sync_bands(cx, &s.eq);
     }
 
@@ -340,6 +353,19 @@ impl App {
                         BG_PRESETS[(i + 1) % BG_PRESETS.len()].id.into(),
                     );
                 }
+            } else if tap!(pref_reset_colors) {
+                let defaults = ym_cache::AppSettings::default();
+                core.set_theme(defaults.theme_accent, defaults.theme_bg);
+            } else if tap!(pref_notifications) {
+                #[cfg(target_os = "android")]
+                {
+                    use crate::android_auto::{Destination, open_activity};
+                    if open_activity(Destination::Notifications).is_err() {
+                        self.show_toast(cx, "Откройте настройки Android → Noctune → Уведомления");
+                    }
+                }
+                #[cfg(not(target_os = "android"))]
+                self.show_toast(cx, "Доступно на Android");
             } else if tap!(pref_snow) {
                 core.mutate_settings(|s| s.snow_effect = !s.snow_effect);
             } else if tap!(pref_lights) {
@@ -366,8 +392,24 @@ impl App {
             } else if tap!(pref_ynison) {
                 let old = core.state.read().settings.ynison_enabled;
                 core.set_ynison_enabled(!old);
+                if old {
+                    core.state.write().ynison = None;
+                } else {
+                    runtime::spawn(async move { core.refresh_ynison(false).await; });
+                }
             } else if tap!(pref_stats) {
                 core.mutate_modules(|m| m.listening_stats = !m.listening_stats);
+            } else if tap!(pref_budget) {
+                core.mutate_settings(|s| {
+                    s.max_cache_mb = match s.max_cache_mb {
+                        128 => 256,
+                        256 => 512,
+                        512 => 1024,
+                        1024 => 2048,
+                        _ => 128,
+                    }
+                });
+                self.refresh_storage(false);
             } else if tap!(pref_clear) {
                 if self.confirm_clear && self.toast_ticks > 0 {
                     self.refresh_storage(true);

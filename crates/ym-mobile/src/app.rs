@@ -2333,12 +2333,14 @@ script_mod! {
                                             btn_q_normal := SegBtn{ height: 44  idle.lbl.text: "192" active.lbl.text: "192" }
                                         }
 
+                                    Note{text: "Новое качество применится при следующей загрузке трека."}
                                     btn_norm_toggle := Preference{ row.name.text: "Нормализация R128" row.value.text: "Вкл" }
                                     pref_fade := Preference{ row.name.text: "Плавный переход" row.value.text: "0 с" }
                                     open_eq := Preference{ row.name.text: "Эквалайзер" row.value.text: "32 полосы" }
                                     SectionTitle{text: "Оформление"}
                                     pref_accent := Preference{ row.name.text: "Акцент" row.value.text: "Золото" }
                                     pref_bg := Preference{ row.name.text: "Фон" row.value.text: "OLED Чёрный" }
+                                    pref_reset_colors := Preference{ row.name.text: "Стандартные цвета" row.value.text: "Вернуть" }
                                     pref_snow := Preference{ row.name.text: "Снег" row.value.text: "Выкл" }
                                     pref_lights := Preference{ row.name.text: "Гирлянда" row.value.text: "Выкл" }
                                     Note{text: "Гирлянда с 15 декабря по 15 января. Коснитесь лампочки, чтобы разбить или заменить её."}
@@ -2347,12 +2349,17 @@ script_mod! {
                                     pref_offset := Preference{ row.name.text: "Сдвиг текста" row.value.text: "180 мс" }
                                     SectionTitle{text: "Офлайн и память"}
                                     pref_offline := Preference{ row.name.text: "Скачанные треки" row.value.text: "—" }
+                                    pref_budget := Preference{ row.name.text: "Лимит обложек" row.value.text: "1 ГБ" }
                                     pref_clear := Preference{ row.name.text: "Очистить обложки" row.value.text: "—" }
                                     Note{text: "Скачанные треки останутся на устройстве."}
                                     SectionTitle{text: "Устройства и данные"}
-                                    pref_ynison := Preference{ row.name.text: "Управление с устройств" row.value.text: "" }
+                                    pref_ynison := Preference{ row.name.text: "Устройства Ynison" row.value.text: "" }
+                                    device_info := Note{visible: false max_lines: 2 text_overflow: Ellipsis}
                                     pref_measure := Preference{ row.name.text: "Счётчики нагрузки" row.value.text: "Выкл" }
                                     pref_stats := Preference{ row.name.text: "История для итогов" row.value.text: "" }
+                                    SectionTitle{text: "Фоновый плеер"}
+                                    service_info := Note{text: "После запуска музыки здесь появится состояние службы."}
+                                    pref_notifications := Preference{ row.name.text: "Уведомления" row.value.text: "Открыть" }
                                     SectionTitle{text: "Android Auto"}
                                     Note{text: "Подключите телефон к автомобилю и выберите Noctune в списке медиаприложений."}
                                     Note{text: "Noctune  ·  0.8.1"}
@@ -2977,6 +2984,7 @@ range_eq_0 := SegBtn{ height: 42 idle.lbl.text: "16+" active.lbl.text: "16+" }
                                 draw_text.color: #xffd426
                                 draw_text.text_style: theme.font_bold{font_size: 15.0}
                             }
+                            btn_local := SubtleBtn{ visible: false width: Fill height: 48 label.text: "Открыть скачанные треки" }
                             btn_open_oauth := SubtleBtn{ visible: false width: Fill height: 48 label.text: "Открыть Яндекс ещё раз" }
                             auth_error := Label{
                                 width: Fill padding: 0
@@ -3676,6 +3684,8 @@ pub struct App {
     #[rust]
     auth_flow: Option<crate::login::Login>,
     #[rust]
+    local_access: bool,
+    #[rust]
     confirm_url: Option<String>,
     #[rust]
     media_started: bool,
@@ -3690,7 +3700,9 @@ pub struct App {
     #[rust]
     palette: Option<(u32, u32)>,
     #[rust]
-    storage: Option<std::sync::mpsc::Receiver<(u64, u64, bool, bool)>>,
+    storage: Option<std::sync::mpsc::Receiver<preferences::StorageReport>>,
+    #[rust]
+    covers_since_trim: usize,
     #[rust]
     eq_origin: Option<MobileTab>,
     #[rust]
@@ -3721,6 +3733,10 @@ pub struct App {
     moving_playlist: Option<String>,
     #[rust]
     pending_track: Option<(Track, Option<(usize, u64)>)>,
+    #[rust]
+    confirm_download_removal: bool,
+    #[rust]
+    service_status: Option<bool>,
     #[rust]
     queue_snapshot: Option<u64>,
     #[rust]
@@ -3897,7 +3913,14 @@ impl App {
         self.logout_pending = false;
         self.tab = Some(tab);
         self.confirm_clear = false;
-        if tab == MobileTab::Settings { self.refresh_storage(false); }
+        if tab == MobileTab::Settings {
+            self.refresh_storage(false);
+            if let Some(core) = runtime::get_core() {
+                if core.state.read().settings.ynison_enabled {
+                    runtime::spawn(async move { core.refresh_ynison(false).await; });
+                }
+            }
+        }
         self.ui.view(cx, ids!(page_eq)).set_visible(cx, tab == MobileTab::Equalizer);
         WAVE_VISIBLE.store(tab == MobileTab::Home && !self.now_playing_open, std::sync::atomic::Ordering::Relaxed);
         let selected = if tab == MobileTab::Queue {
@@ -4312,6 +4335,18 @@ impl App {
     }
 
     fn tick_playback(&mut self, cx: &mut Cx) {
+        #[cfg(target_os = "android")]
+        if self.tab == Some(MobileTab::Settings) {
+            let responding = crate::android_auto::service_responding();
+            if self.service_status != Some(responding) {
+                self.service_status = Some(responding);
+                self.ui.label(cx, ids!(service_info)).set_text(cx, if responding {
+                    "Служба плеера отвечает. Проверьте кнопки в панели мультимедиа."
+                } else {
+                    "Нет сигнала от службы. Запустите музыку и проверьте настройки уведомлений."
+                });
+            }
+        }
         if let Some(result) = self.wave_read.as_ref().and_then(|rx| rx.try_recv().ok()) {
             self.wave_read = None;
             self.wave_preview = result;
@@ -4718,34 +4753,26 @@ impl App {
         }
 
         if self.tab == Some(MobileTab::Settings) {
-        let (acc_txt, is_logged_in) = if let Some(ref acc) = st.account {
-            let name = acc
-                .account
-                .display_name
-                .as_deref()
-                .filter(|s| !s.is_empty())
-                .unwrap_or(&acc.account.login);
-            (format!("{name} · UID {}", acc.account.uid), true)
-        } else if let Some(saved) = load_saved_auth() {
-            let name = if saved.login.is_empty() {
-                "Яндекс Аккаунт".to_string()
+            let acc_txt = if let Some(acc) = &st.account {
+                let name = acc.account.display_name.as_deref().filter(|s| !s.is_empty())
+                    .unwrap_or(&acc.account.login);
+                format!("{name} · UID {}", acc.account.uid)
+            } else if self.local_access {
+                "Без сети · только загрузки".into()
             } else {
-                saved.login
+                "Нет подключения к Яндексу".into()
             };
-            if saved.uid > 0 {
-                (format!("{name} · UID {}", saved.uid), true)
-            } else {
-                (name, true)
+            self.ui.label(cx, ids!(account_label)).set_text(cx, &acc_txt);
+            self.ui.label(cx, ids!(btn_account_action.label)).set_text(cx,
+                if self.logout_pending { "Точно выйти?" } else if st.account.is_some() { "Выйти" } else { "Войти" });
+            self.ui.label(cx, ids!(device_info)).set_visible(cx, st.settings.ynison_enabled);
+            if st.settings.ynison_enabled {
+                let message = st.ynison.as_ref().map(|snap| {
+                    let name = snap.active_device_name.as_deref().unwrap_or("Нет активного устройства");
+                    format!("{name} · {} · устройств {}", if snap.paused { "Пауза" } else { "Играет" }, snap.device_count)
+                }).unwrap_or_else(|| "Нет данных об устройствах Яндекса.".into());
+                self.ui.label(cx, ids!(device_info)).set_text(cx, &message);
             }
-        } else {
-            ("Не авторизован".into(), false)
-        };
-        self.ui
-            .label(cx, ids!(account_label))
-            .set_text(cx, &acc_txt);
-        self.ui
-            .label(cx, ids!(btn_account_action.label))
-            .set_text(cx, if self.logout_pending { "Точно выйти?" } else if is_logged_in { "Выйти" } else { "Войти" });
         }
 
         // Settings: Audio Quality segmented highlight
@@ -4822,12 +4849,24 @@ impl App {
         self.ui.view(cx, ids!(btn_open_oauth)).set_visible(cx, false);
     }
 
+    fn open_login(&self, cx: &mut Cx, url: &str) {
+        #[cfg(target_os = "android")]
+        {
+            use crate::android_auto::{Destination, open_activity};
+            if open_activity(Destination::Login(url)).is_err() {
+                self.ui.label(cx, ids!(auth_error)).set_text(cx, "Не удалось открыть браузер. Проверьте браузер по умолчанию.");
+            }
+        }
+        #[cfg(not(target_os = "android"))]
+        cx.open_url(url, OpenUrlInPlace::No);
+    }
+
     fn poll_login(&mut self, cx: &mut Cx) {
         match self.auth_flow.as_mut().and_then(|login| login.next()) {
             Some(crate::login::Update::Confirm { url, code }) => {
                 self.ui.label(cx, ids!(login_hint)).set_text(cx, &format!("Код подтверждения  {code}"));
                 self.ui.view(cx, ids!(btn_open_oauth)).set_visible(cx, true);
-                cx.open_url(&url, OpenUrlInPlace::No);
+                self.open_login(cx, &url);
                 self.confirm_url = Some(url);
             }
             Some(crate::login::Update::Failed(message)) => self.finish_auth(cx, message),
@@ -4846,12 +4885,18 @@ impl App {
             if !matches!(&n, CoreNotification::CoverReady { .. }) { sync = true; }
             match n {
                 CoreNotification::AuthReady(_) => {
+                    self.local_access = false;
+                    self.refresh_storage(false);
+                    self.ui.view(cx, ids!(btn_local)).set_visible(cx, false);
                     self.finish_auth(cx, "");
                     self.ui.view(cx, ids!(auth_overlay)).set_visible(cx, false);
                     self.ui.label(cx, ids!(auth_error)).set_text(cx, "");
                     need_rebuild = true;
                 }
                 CoreNotification::AuthRequired(err) => {
+                    self.local_access = err.is_some() && load_saved_auth().is_some()
+                        && runtime::get_core().is_some_and(|c| !c.state.read().offline_tracks.is_empty());
+                    self.ui.view(cx, ids!(btn_local)).set_visible(cx, self.local_access);
                     self.finish_auth(cx, "");
                     self.ui.view(cx, ids!(auth_overlay)).set_visible(cx, true);
                     self.ui
@@ -4924,6 +4969,10 @@ impl App {
                 }
                 CoreNotification::CoverReady { url, path } => {
                     if self.metrics.enabled { self.metrics.covers += 1; }
+                    self.covers_since_trim += 1;
+                    if self.covers_since_trim >= 64 && self.storage.is_none() {
+                        self.refresh_storage(false);
+                    }
                     if let Some(core) = runtime::get_core() {
                         sync |= core.state.read().current_track.as_ref().is_some_and(|track|
                             [200,400].iter().any(|&size| track.cover_url(size).as_ref()==Some(&url)));
@@ -5114,7 +5163,9 @@ impl App {
                     self.ui.label(cx, ids!(action_title)).set_text(cx, &track.display_title());
                     self.ui.label(cx, ids!(action_artist)).set_text(cx, &track.artist_names());
                     self.ui.view(cx, ids!(btn_remove_entry)).set_visible(cx, removable);
-                    self.ui.view(cx, ids!(btn_save_track)).set_visible(cx, !saved);
+                    self.confirm_download_removal = false;
+                    self.ui.label(cx, ids!(btn_save_track.label)).set_text(cx,
+                        if saved { "Удалить из загрузок" } else { "Скачать для офлайна" });
                     self.pending_track = Some((track, slot));
                     self.ui.view(cx, ids!(track_actions)).set_visible(cx, true);
                     self.ui.redraw(cx);
@@ -5178,6 +5229,13 @@ impl MatchEvent for App {
             let next = tapped(self.ui.widget(cx, ids!(btn_next_up)), actions, cx);
             let append = tapped(self.ui.widget(cx, ids!(btn_append)), actions, cx);
             let save = tapped(self.ui.widget(cx, ids!(btn_save_track)), actions, cx);
+            let saved = save && self.pending_track.as_ref().is_some_and(|(t, _)|
+                runtime::get_core().is_some_and(|core| core.state.read().offline_ids.contains(&t.id)));
+            if saved && !self.confirm_download_removal {
+                self.confirm_download_removal = true;
+                self.ui.label(cx, ids!(btn_save_track.label)).set_text(cx, "Точно удалить с телефона?");
+                return;
+            }
             let remove = tapped(self.ui.widget(cx, ids!(btn_remove_entry)), actions, cx);
             let send = tapped(self.ui.widget(cx, ids!(btn_send_jam)), actions, cx);
             if send || next || append || save || remove || tapped(self.ui.widget(cx, ids!(actions_scrim)), actions, cx) || tapped(self.ui.widget(cx, ids!(btn_actions_back)), actions, cx) {
@@ -5196,7 +5254,9 @@ impl MatchEvent for App {
                                 self.show_toast(cx, "Очередь изменилась. Выберите трек ещё раз");
                             }
                         }
-                    } else if save {
+                    } else if saved {
+                        runtime::tokio_rt().spawn_blocking(move || core.remove_offline_track(&track.id));
+                    } else if save && !self.confirm_download_removal {
                         self.show_toast(cx, "Скачиваем трек…");
                         runtime::spawn(async move { core.download_offline_track(track).await; });
                     } else if next {
@@ -5332,8 +5392,16 @@ impl MatchEvent for App {
             self.set_tab(cx, MobileTab::Jam);
         }
 
+        if self.local_access && tapped(self.ui.widget(cx, ids!(btn_local)), actions, cx) {
+            self.finish_auth(cx, "");
+            self.ui.view(cx, ids!(auth_overlay)).set_visible(cx, false);
+            LISTS.write().opened_playlist = None;
+            self.lib_sub = Some(LibrarySubTab::Offline);
+            self.set_tab(cx, MobileTab::Library);
+            return;
+        }
         if tapped(self.ui.widget(cx, ids!(btn_open_oauth)), actions, cx) {
-            if let Some(url) = self.confirm_url.as_deref() { cx.open_url(url, OpenUrlInPlace::No); }
+            if let Some(url) = self.confirm_url.as_deref() { self.open_login(cx, url); }
             return;
         }
         if tapped(self.ui.widget(cx, ids!(btn_login)), actions, cx) {
@@ -5602,8 +5670,7 @@ impl MatchEvent for App {
         // Settings: Account Login/Logout
         if tapped(self.ui.widget(cx, ids!(btn_account_action)), actions, cx) {
             if let Some(core) = runtime::get_core() {
-                let logged_in =
-                    core.state.read().account.is_some() || load_saved_auth().is_some();
+                let logged_in = core.state.read().account.is_some();
                 if logged_in && !self.logout_pending {
                     self.logout_pending = true;
                     self.show_toast(cx, "Нажмите ещё раз, чтобы выйти из аккаунта");

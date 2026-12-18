@@ -53,6 +53,62 @@ pub(crate) fn start_playback_service() -> anyhow::Result<()> {
     Ok(())
 }
 
+static LAST_POLL: parking_lot::Mutex<Option<std::time::Instant>> = parking_lot::Mutex::new(None);
+
+pub(crate) fn service_responding() -> bool {
+    LAST_POLL.lock().is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(3))
+}
+
+pub(crate) enum Destination<'a> {
+    Notifications,
+    Login(&'a str),
+}
+
+pub(crate) fn open_activity(destination: Destination<'_>) -> anyhow::Result<()> {
+    use jni::objects::{JObject, JValue};
+    anyhow::ensure!(runtime::has_android_context(), "No Android context");
+    let ctx = ndk_context::android_context();
+    // SAFETY: the application context and Java VM live for the lifetime of the process.
+    let vm = unsafe { jni::JavaVM::from_raw(ctx.vm().cast()) }?;
+    let mut env = vm.attach_current_thread()?;
+    let result = env.with_local_frame(16, |env| -> jni::errors::Result<()> {
+        // SAFETY: ensure_ndk_context holds a global reference to the application.
+        let context = unsafe { JObject::from_raw(ctx.context().cast()) };
+        let action = env.new_string(match destination {
+            Destination::Notifications => "android.settings.APP_NOTIFICATION_SETTINGS",
+            Destination::Login(_) => "android.intent.action.VIEW",
+        })?;
+        let intent = env.new_object("android/content/Intent", "(Ljava/lang/String;)V",
+                                    &[JValue::Object(&action)])?;
+        match destination {
+            Destination::Notifications => {
+                let key = env.new_string("android.provider.extra.APP_PACKAGE")?;
+                let package = env.call_method(&context, "getPackageName", "()Ljava/lang/String;", &[])?.l()?;
+                env.call_method(&intent, "putExtra",
+                    "(Ljava/lang/String;Ljava/lang/String;)Landroid/content/Intent;",
+                    &[JValue::Object(&key), JValue::Object(&package)])?;
+            }
+            Destination::Login(url) => {
+                let link = env.new_string(url)?;
+                let uri = env.call_static_method("android/net/Uri", "parse",
+                    "(Ljava/lang/String;)Landroid/net/Uri;", &[JValue::Object(&link)])?.l()?;
+                env.call_method(&intent, "setData", "(Landroid/net/Uri;)Landroid/content/Intent;",
+                    &[JValue::Object(&uri)])?;
+            }
+        }
+        // FLAG_ACTIVITY_NEW_TASK is required when launching from an Application.
+        env.call_method(&intent, "addFlags", "(I)Landroid/content/Intent;", &[JValue::Int(0x10000000)])?;
+        env.call_method(&context, "startActivity", "(Landroid/content/Intent;)V",
+            &[JValue::Object(&intent)])?;
+        Ok(())
+    });
+    if env.exception_check()? {
+        env.exception_clear()?;
+        anyhow::bail!("Android could not open this activity");
+    }
+    Ok(result?)
+}
+
 fn read_jstring(env: &mut JNIEnv, s: JString) -> String {
     env.get_string(&s).map(|js| js.into()).unwrap_or_default()
 }
@@ -103,6 +159,7 @@ pub extern "system" fn Java_ru_nexys_ymrust_YmAutoMediaService_nativeGetPlayback
     env: JNIEnv,
     _class: JClass,
 ) -> jstring {
+    *LAST_POLL.lock() = Some(std::time::Instant::now());
     let mut snapshot = mobile_bridge::playback_snapshot();
     if let Some(core) = runtime::get_core() {
         let pos = core.live_position_secs();

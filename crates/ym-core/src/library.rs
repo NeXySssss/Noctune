@@ -1168,7 +1168,11 @@ impl PlayerCore {
     }
 
     pub fn remove_offline_track(&self, track_id: &str) {
-        let _ = self.cache.remove_offline_track(track_id);
+        if let Err(e) = self.cache.remove_offline_track(track_id) {
+            tracing::warn!("Failed to remove download: {e}");
+            self.emit(CoreNotification::Toast("Не удалось удалить загрузку".into()));
+            return;
+        }
         let offline_list = self.cache.list_offline_tracks();
         let mut st = self.state.write();
         st.offline_ids = offline_list.iter().map(|(t, _)| t.id.clone()).collect();
@@ -1176,7 +1180,9 @@ impl PlayerCore {
             .into_iter()
             .map(|(t, e)| (t, e.size_bytes))
             .collect();
-        self.emit(CoreNotification::Toast("Удалено из офлайн-кеша".into()));
+        drop(st);
+        self.emit(CoreNotification::LibraryUpdated);
+        self.emit(CoreNotification::Toast("Трек удалён из загрузок".into()));
     }
 
     pub async fn refresh_ynison(self: &Arc<Self>, notify_result: bool) {
@@ -1190,7 +1196,15 @@ impl PlayerCore {
         match yn.pull_state().await {
             Ok(snap) => {
                 let devices = snap.device_count;
-                self.state.write().ynison = Some(snap.clone());
+                {
+                    let mut st = self.state.write();
+                    if (cfg!(target_os = "android") && !st.settings.ynison_enabled)
+                        || self.client().is_none_or(|current| current.token() != cli.token())
+                    {
+                        return;
+                    }
+                    st.ynison = Some(snap.clone());
+                }
                 self.emit(CoreNotification::YnisonUpdated(snap));
                 if notify_result {
                     self.emit(CoreNotification::Toast(format!(
@@ -1252,6 +1266,17 @@ impl PlayerCore {
             map.retain(|k, _| cur_urls.iter().flatten().any(|u| u == k));
         }
         map.insert(url.to_string(), path);
+    }
+
+    pub fn trim_mobile_artwork(&self, budget: u64) -> Result<bool> {
+        let removed = self.cache.trim_cover_cache(budget)?;
+        if removed.is_empty() { return Ok(false); }
+        self.cover_map.write().retain(|_, path| !removed.contains(path));
+        let mut st = self.state.write();
+        if st.current_cover_path.as_ref().is_some_and(|p| removed.contains(p)) {
+            st.current_cover_path = None;
+        }
+        Ok(true)
     }
 
     pub fn clear_cover_cache(&self) -> Result<()> {

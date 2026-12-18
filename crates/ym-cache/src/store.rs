@@ -345,8 +345,11 @@ impl CacheStore {
     }
 
     pub fn remove_offline_track(&self, track_id: &str) -> Result<()> {
-        if let Some(entry) = self.get_offline_track(track_id) {
-            let _ = std::fs::remove_file(&entry.file_path);
+        if let Some(entry) = self.get_offline_track(track_id)
+            && let Err(error) = std::fs::remove_file(&entry.file_path)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(error.into());
         }
         let conn = self.conn.lock();
         conn.execute("DELETE FROM offline_tracks WHERE track_id = ?1", [track_id])?;
@@ -385,6 +388,43 @@ impl CacheStore {
         let covers = dir_size(&self.covers_dir);
         let offline = dir_size(&self.offline_dir);
         (covers, offline)
+    }
+
+    /// Trim completed artwork only. Downloads and in-progress writes are never candidates.
+    pub fn trim_cover_cache(&self, budget: u64) -> Result<HashSet<PathBuf>> {
+        let mut files = Vec::new();
+        let mut total = 0u64;
+        for entry in std::fs::read_dir(&self.covers_dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str())
+                .and_then(|n| n.strip_suffix(".jpg")) else { continue };
+            if name.len() != 24 || !name.bytes().all(|c| c.is_ascii_hexdigit()) {
+                continue;
+            }
+            let meta = entry.metadata()?;
+            if !meta.is_file() { continue; }
+            total = total.saturating_add(meta.len());
+            files.push((meta.modified()?, path, meta.len()));
+        }
+        let mut removed = HashSet::new();
+        if total > budget {
+            files.sort_unstable();
+            for (_, path, size) in files {
+                if total <= budget { break; }
+                match std::fs::remove_file(&path) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => {
+                        tracing::warn!("Cannot evict cover: {e}");
+                        continue;
+                    }
+                }
+                removed.insert(path);
+                total = total.saturating_sub(size);
+            }
+        }
+        Ok(removed)
     }
 
     pub fn clear_cover_cache(&self) -> Result<()> {
@@ -614,6 +654,32 @@ fn dir_size(path: &std::path::Path) -> u64 {
 mod tests {
     use super::{CacheStore, PlayEventRecord};
     use std::collections::HashMap;
+
+    #[test]
+    fn cover_budget_preserves_downloads_and_partial_files() -> anyhow::Result<()> {
+        let dir = std::env::temp_dir().join(format!("ym-art-{}", uuid::Uuid::new_v4()));
+        let mut store = CacheStore::open_in_memory()?;
+        store.covers_dir = dir.join("covers");
+        store.offline_dir = dir.join("offline");
+        std::fs::create_dir_all(&store.covers_dir)?;
+        std::fs::create_dir_all(&store.offline_dir)?;
+        let old = store.cover_cache_path("old");
+        let new = store.cover_cache_path("new");
+        let partial = old.with_extension("tmp");
+        let other = store.covers_dir.join("custom.jpg");
+        let download = store.offline_dir.join("song.flac");
+        for file in [&old, &new, &partial, &other, &download] {
+            std::fs::write(file, b"data")?;
+        }
+        std::fs::OpenOptions::new().write(true).open(&old)?.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(86400))?;
+        assert!(store.trim_cover_cache(8)?.is_empty());
+        assert!(store.trim_cover_cache(4)?.contains(&old));
+        assert!(!old.exists() && new.exists());
+        assert!(store.trim_cover_cache(0)?.contains(&new));
+        assert!(partial.exists() && other.exists() && download.exists());
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
 
     #[test]
     fn play_events_record_filter_and_limit() {
