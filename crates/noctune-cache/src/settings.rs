@@ -678,8 +678,8 @@ impl CloudSyncBackend {
     pub fn label(self) -> &'static str {
         match self {
             Self::Disabled => "Выкл",
-            Self::WebDav => "Яндекс.Диск / WebDAV",
-            Self::Nostr => "Nostr E2EE",
+            Self::Nostr => "Nostr E2EE (0 ₽)",
+            Self::WebDav => "WebDAV",
         }
     }
 }
@@ -740,7 +740,7 @@ impl Default for CloudSyncConfig {
             backend: CloudSyncBackend::Disabled,
             auto_sync: true,
             sync_profile: true,
-            webdav_url: "https://webdav.yandex.ru".to_string(),
+            webdav_url: "https://app.koofr.net/dav/Koofr".to_string(),
             webdav_username: String::new(),
             webdav_password: String::new(),
             webdav_remote_dir: "NoctuneSync".to_string(),

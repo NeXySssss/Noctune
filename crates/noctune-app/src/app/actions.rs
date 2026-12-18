@@ -2193,7 +2193,10 @@ impl NoctuneApp {
             sync_profile: self.sync_profile,
             webdav_url: self.sync_webdav_url.trim().to_string(),
             webdav_username: self.sync_webdav_user.trim().to_string(),
-            webdav_password: self.sync_webdav_pass.clone(),
+            webdav_password: self
+                .sync_webdav_pass
+                .trim_matches(['\r', '\n'])
+                .to_string(),
             webdav_remote_dir: self.sync_webdav_dir.trim().to_string(),
             nostr_sync_key: self.sync_nostr_key.trim().to_string(),
             nostr_relays: prev.nostr_relays,

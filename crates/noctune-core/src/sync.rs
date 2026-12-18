@@ -7,7 +7,6 @@
 //!    Schnorr signatures across public Nostr relays.
 
 use crate::jam::crypto::NostrEvent;
-use crate::jam::nostr::DEFAULT_NOSTR_RELAYS;
 use crate::{CoreNotification, PlayerCore};
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine as _;
@@ -38,6 +37,14 @@ use noctune_cache::{
 const SYNC_SCHEMA_VERSION: u32 = 1;
 const NOSTR_SYNC_KIND: u16 = 30078;
 const NOSTR_SYNC_KEY_PREFIX: &str = "NSYNC1-";
+const DEFAULT_SYNC_RELAYS: &[&str] = &[
+    "wss://relay.primal.net",
+    "wss://nos.lol",
+    "wss://nostr.mom",
+    "wss://relay.snort.social",
+    "wss://nostr.bitcoiner.social",
+    "wss://offchain.pub",
+];
 const PROFILE_SLOT: &str = "noctune:profile";
 const PROFILE_FILENAME: &str = "profile.json.gz";
 const STATS_SLOT_PREFIX: &str = "noctune:stats:";
@@ -594,7 +601,15 @@ impl WebDavClient {
     }
 
     fn auth_error_hint(&self, status: StatusCode) -> anyhow::Error {
-        if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
+        if status == StatusCode::PAYMENT_REQUIRED {
+            if self.base_url.to_ascii_lowercase().contains("yandex") {
+                anyhow!(
+                    "Яндекс.Диск закрыл WebDAV для бесплатного тарифа (HTTP 402 — нужен платный Яндекс 360). Переключись на «Nostr E2EE» (0 ₽, без аккаунтов) или используй бесплатный WebDAV (Koofr / Nextcloud)"
+                )
+            } else {
+                anyhow!("WebDAV-провайдер требует платный тариф (HTTP 402 Payment Required)")
+            }
+        } else if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
             if self.base_url.to_ascii_lowercase().contains("yandex") {
                 anyhow!(
                     "Яндекс.Диск отклонил вход (HTTP {status}). Нужен отдельный «Пароль приложения → Файлы (WebDAV)» из id.yandex.ru, а не обычный пароль аккаунта"
@@ -629,7 +644,10 @@ impl WebDavClient {
             {
                 continue;
             }
-            if st == StatusCode::UNAUTHORIZED || st == StatusCode::FORBIDDEN {
+            if st == StatusCode::UNAUTHORIZED
+                || st == StatusCode::FORBIDDEN
+                || st == StatusCode::PAYMENT_REQUIRED
+            {
                 return Err(self.auth_error_hint(st));
             }
             // Some WebDAV servers return 409/400 on existing collections; verify via PROPFIND below
@@ -879,7 +897,7 @@ fn active_nostr_relays(cfg: &CloudSyncConfig) -> Vec<String> {
             .filter(|r| r.starts_with("wss://") || r.starts_with("ws://"))
             .collect()
     } else {
-        DEFAULT_NOSTR_RELAYS.iter().map(|s| (*s).to_string()).collect()
+        DEFAULT_SYNC_RELAYS.iter().map(|s| (*s).to_string()).collect()
     }
 }
 
@@ -1559,5 +1577,47 @@ mod tests {
         assert_eq!(merged.track_tags["t1"], vec!["gym", "night"]);
         assert_eq!(merged.track_ratings["t1"], 5);
         assert_eq!(merged.track_ratings["t2"], 4);
+    }
+
+    #[tokio::test]
+    #[ignore = "live network probe of public NIP-78 Nostr relays"]
+    async fn live_nostr_nip78_relay_roundtrip_probe() {
+        let key = generate_nostr_sync_key();
+        let crypto = SyncCrypto::from_sync_key(&key).unwrap();
+        let candidates = [
+            "wss://relay.primal.net",
+            "wss://nos.lol",
+            "wss://nostr.mom",
+            "wss://relay.damus.io",
+            "wss://relay.snort.social",
+            "wss://relay.nostr.band",
+            "wss://nostr.bitcoiner.social",
+            "wss://offchain.pub",
+            "wss://relay.nos.social",
+        ];
+        let payload = gzip_encode_json(&StatsMonthChunk {
+            version: SYNC_SCHEMA_VERSION,
+            month: "2026-12".into(),
+            events: vec![mk_event("probe_track", 1_766_000_123, 180.0)],
+        })
+        .unwrap();
+        let ev = crypto.seal_slot("noctune:stats:2026-12", &payload).unwrap();
+
+        let mut working = Vec::new();
+        for url in candidates {
+            let pub_res = nostr_publish_to_relay(url.to_string(), vec![ev.clone()]).await;
+            let read_res = nostr_fetch_from_relay(url.to_string(), crypto.pubkey_hex.clone()).await;
+            let got = read_res
+                .as_ref()
+                .ok()
+                .and_then(|evs| evs.iter().find_map(|e| crypto.open_slot(e)))
+                .is_some();
+            println!("{url:<32} publish={pub_res:?}  readback_ok={got}");
+            if matches!(pub_res, Ok(n) if n > 0) && got {
+                working.push(url);
+            }
+        }
+        println!("WORKING NIP-78 RELAYS ({}): {:?}", working.len(), working);
+        assert!(!working.is_empty(), "expected at least one working NIP-78 relay");
     }
 }

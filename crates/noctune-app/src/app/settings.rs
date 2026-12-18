@@ -1914,16 +1914,10 @@ impl NoctuneApp {
                     this.sync_backend = mode;
                     if mode == CloudSyncBackend::WebDav {
                         if this.sync_webdav_url.trim().is_empty() {
-                            this.sync_webdav_url = "https://webdav.yandex.ru".to_string();
+                            this.sync_webdav_url = "https://app.koofr.net/dav/Koofr".to_string();
                         }
                         if this.sync_webdav_dir.trim().is_empty() {
                             this.sync_webdav_dir = "NoctuneSync".to_string();
-                        }
-                        if this.sync_webdav_user.trim().is_empty()
-                            && let Some(ref acc) = this.ui.account
-                            && !acc.account.login.trim().is_empty()
-                        {
-                            this.sync_webdav_user = acc.account.login.clone();
                         }
                     } else if mode == CloudSyncBackend::Nostr
                         && this.sync_nostr_key.trim().is_empty()
@@ -1992,8 +1986,8 @@ impl NoctuneApp {
                     .items_center()
                     .gap_2()
                     .child(backend_btn("sync_mode_off", CloudSyncBackend::Disabled, cx))
-                    .child(backend_btn("sync_mode_dav", CloudSyncBackend::WebDav, cx))
-                    .child(backend_btn("sync_mode_nostr", CloudSyncBackend::Nostr, cx)),
+                    .child(backend_btn("sync_mode_nostr", CloudSyncBackend::Nostr, cx))
+                    .child(backend_btn("sync_mode_dav", CloudSyncBackend::WebDav, cx)),
             )
             .when(is_webdav, |d| {
                 d.child(
@@ -2003,8 +1997,34 @@ impl NoctuneApp {
                         .items_center()
                         .gap_2()
                         .child(self.action_chip(
+                            "sync_dav_preset_koofr",
+                            "Пресет: Koofr (0 ₽)",
+                            cx.listener(|this, _, _, cx| {
+                                this.sync_webdav_url =
+                                    "https://app.koofr.net/dav/Koofr".to_string();
+                                if this.sync_webdav_dir.trim().is_empty() {
+                                    this.sync_webdav_dir = "NoctuneSync".to_string();
+                                }
+                                this.show_toast("Подставлен Koofr WebDAV (10 ГБ бесплатно)");
+                                cx.notify();
+                            }),
+                        ))
+                        .child(self.action_chip(
+                            "sync_dav_preset_custom",
+                            "Свой WebDAV / Nextcloud",
+                            cx.listener(|this, _, _, cx| {
+                                if this.sync_webdav_url.contains("yandex.ru")
+                                    || this.sync_webdav_url.contains("koofr.net")
+                                {
+                                    this.sync_webdav_url.clear();
+                                }
+                                this.active_field = ActiveField::SyncWebDavUrl;
+                                cx.notify();
+                            }),
+                        ))
+                        .child(self.action_chip(
                             "sync_dav_preset_ya",
-                            "Пресет: Яндекс.Диск",
+                            "Яндекс.Диск (нужен Яндекс 360)",
                             cx.listener(|this, _, _, cx| {
                                 this.sync_webdav_url = "https://webdav.yandex.ru".to_string();
                                 if this.sync_webdav_dir.trim().is_empty() {
@@ -2015,28 +2035,8 @@ impl NoctuneApp {
                                 {
                                     this.sync_webdav_user = acc.account.login.clone();
                                 }
-                                this.show_toast("Подставлен Яндекс.Диск WebDAV");
-                                cx.notify();
-                            }),
-                        ))
-                        .child(self.action_chip(
-                            "sync_dav_preset_custom",
-                            "Свой WebDAV / Nextcloud",
-                            cx.listener(|this, _, _, cx| {
-                                if this.sync_webdav_url.contains("yandex.ru") {
-                                    this.sync_webdav_url.clear();
-                                }
-                                this.active_field = ActiveField::SyncWebDavUrl;
-                                cx.notify();
-                            }),
-                        ))
-                        .child(self.action_chip(
-                            "sync_dav_open_ya_pass",
-                            "Создать пароль приложения ↗",
-                            cx.listener(|this, _, _, cx| {
-                                let _ = open::that("https://id.yandex.ru/security/app-passwords");
                                 this.show_toast(
-                                    "Выбери «Файлы (WebDAV)» и вставь пароль в поле ниже",
+                                    "Яндекс.Диск WebDAV работает только с подпиской Яндекс 360",
                                 );
                                 cx.notify();
                             }),
@@ -2150,7 +2150,7 @@ impl NoctuneApp {
                     div()
                         .text_xs()
                         .text_color(theme::text_muted())
-                        .child("Для Яндекс.Диска нужен отдельный пароль приложения (раздел «Файлы»). Пароль хранится локально с правами 0600 и никогда не уходит в бэкапы."),
+                        .child("Бесплатный WebDAV дают Koofr, Nextcloud и собственный сервер (Яндекс.Диск закрыл WebDAV без подписки Яндекс 360). Если не хочется заводить облако — используй «Nostr E2EE (0 ₽)». Пароль хранится локально с правами 0600."),
                 )
             })
             .when(is_nostr, |d| {
@@ -2259,7 +2259,7 @@ impl NoctuneApp {
                             div()
                                 .text_xs()
                                 .text_color(theme::text_muted())
-                                .child("Сквозное шифрование ChaCha20-Poly1305 + BIP-340 Schnorr поверх 5 публичных Nostr-релеев (NIP-78). Релеи видят только шифротекст."),
+                                .child("Сквозное шифрование ChaCha20-Poly1305 + BIP-340 Schnorr поверх 6 публичных Nostr-релеев (NIP-78). Релеи видят только шифротекст."),
                         ),
                 )
             })
