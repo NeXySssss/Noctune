@@ -1,6 +1,7 @@
 use super::*;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use noctune_cache::palette::{ACCENT_PRESETS, BG_PRESETS};
+use noctune_cache::settings::CatCoat;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 static GROUP: AtomicUsize = AtomicUsize::new(0);
 pub(super) static REDUCE_MOTION: std::sync::atomic::AtomicBool =
@@ -150,20 +151,31 @@ impl App {
         let (send, receive) = std::sync::mpsc::channel();
         self.storage = Some(receive);
         runtime::tokio_rt().spawn_blocking(move || {
-            let budget = core.state.read().settings.max_cache_mb.saturating_mul(1 << 20);
+            let budget = core
+                .state
+                .read()
+                .settings
+                .max_cache_mb
+                .saturating_mul(1 << 20);
             let result = core.trim_mobile_artwork(if clear { 0 } else { budget });
             let sizes = core.cache().cache_usage_bytes();
             // The UI can replace the result channel after another change to the limit.
             let _ = send.send(StorageReport {
-                sizes, cleared: clear, trimmed: matches!(result, Ok(true)),
+                sizes,
+                cleared: clear,
+                trimmed: matches!(result, Ok(true)),
                 failed: result.is_err() || (clear && sizes.0 != 0),
             });
         });
     }
 
     pub(super) fn update_storage(&mut self, cx: &mut Cx) {
-        if let Some(StorageReport { sizes: (covers, offline), cleared, trimmed, failed }) =
-            self.storage.as_ref().and_then(|r| r.try_recv().ok())
+        if let Some(StorageReport {
+            sizes: (covers, offline),
+            cleared,
+            trimmed,
+            failed,
+        }) = self.storage.as_ref().and_then(|r| r.try_recv().ok())
         {
             self.storage = None;
             if trimmed {
@@ -212,6 +224,24 @@ impl App {
                 },
             ),
             (ids!(pref_lights.value), on(s.holiday_lights)),
+            (
+                ids!(pref_cat.value),
+                if s.mobile_reduce_motion {
+                    "Пауза"
+                } else {
+                    on(s.holiday_cat_repairs)
+                },
+            ),
+            (
+                ids!(pref_coat.value),
+                match s.holiday_cat_coat {
+                    CatCoat::Ginger => "Рыжий",
+                    CatCoat::Grey => "Серый",
+                    CatCoat::Black => "Чёрный",
+                    CatCoat::White => "Белый",
+                    CatCoat::Random => "Случайный",
+                },
+            ),
             (ids!(pref_motion.value), on(s.mobile_reduce_motion)),
             (ids!(pref_follow.value), on(s.mobile_follow_lyrics)),
             (ids!(pref_eq.value), on(s.eq.enabled)),
@@ -238,7 +268,9 @@ impl App {
         self.ui
             .label(cx, ids!(pref_fade.value))
             .set_text(cx, &format!("{} с", s.crossfade_secs));
-        self.ui.label(cx, ids!(pref_budget.value)).set_text(cx, &format!("{} МБ", s.max_cache_mb));
+        self.ui
+            .label(cx, ids!(pref_budget.value))
+            .set_text(cx, &format!("{} МБ", s.max_cache_mb));
         self.sync_bands(cx, &s.eq);
     }
 
@@ -368,6 +400,18 @@ impl App {
                 self.show_toast(cx, "Доступно на Android");
             } else if tap!(pref_snow) {
                 core.mutate_settings(|s| s.snow_effect = !s.snow_effect);
+            } else if tap!(pref_cat) {
+                core.mutate_settings(|s| s.holiday_cat_repairs = !s.holiday_cat_repairs);
+            } else if tap!(pref_coat) {
+                core.mutate_settings(|s| {
+                    s.holiday_cat_coat = match s.holiday_cat_coat {
+                        CatCoat::Ginger => CatCoat::Grey,
+                        CatCoat::Grey => CatCoat::White,
+                        CatCoat::White => CatCoat::Black,
+                        CatCoat::Black => CatCoat::Random,
+                        CatCoat::Random => CatCoat::Ginger,
+                    }
+                });
             } else if tap!(pref_lights) {
                 core.mutate_settings(|s| s.holiday_lights = !s.holiday_lights);
             } else if tap!(pref_motion) {
@@ -395,7 +439,9 @@ impl App {
                 if old {
                     core.state.write().ynison = None;
                 } else {
-                    runtime::spawn(async move { core.refresh_ynison(false).await; });
+                    runtime::spawn(async move {
+                        core.refresh_ynison(false).await;
+                    });
                 }
             } else if tap!(pref_stats) {
                 core.mutate_modules(|m| m.listening_stats = !m.listening_stats);

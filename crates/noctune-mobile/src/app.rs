@@ -185,6 +185,10 @@ script_mod! {
         pixel: fn() {
             let p = self.pos * 2.0 - vec2(1.0,1.0)
             let r = length(p)
+            if self.mode > 5.5 {
+                let edge = mix(r, max(abs(p.y), abs(p.x)*2.0-p.y), step(6.5,self.mode))
+                return self.tint * (1.0 - smoothstep(0.78,1.0,edge))
+            }
             if self.mode < 0.5 {
                 let alpha = (1.0-smoothstep(0.32,1.0,r))*self.glow
                 return vec4(alpha,alpha,alpha,alpha)
@@ -213,18 +217,22 @@ script_mod! {
     // Layered animated wave on the home screen.
     set_type_default() do #(DrawWaveOrb::script_shader(vm)){
         ..mod.draw.DrawQuad
-        time: 0.0
-        active: 0.0
+        drift: #x00000000
+        spin: #x00000000
 
         pixel: fn() {
             let uv = self.pos * 2.0 - vec2(1.0, 1.0)
-                let t = self.time
-                let p = vec2(uv.x * max(self.rect_size.x / max(self.rect_size.y, 1.0), 0.84) * 0.80, uv.y + 0.11)
-                let a = atan2(p.y, p.x)
-                let r = length(p) + 0.055 * sin(4.0*a + t) + 0.037 * cos(3.0*a - t * 1.3)
-                let heat = 1.0 - smoothstep(0.17, 0.73, r + 0.075 * sin(t + a * 2.0))
-                let rim = mix(vec3(0.62, 0.02, 0.52), vec3(1.0, 0.16, 0.18), 0.5 + 0.45 * sin(a + t * 0.37))
-                let core = mix(vec3(1.0, 0.52, 0.08), vec3(1.0, 0.79, 0.15), 0.5 + 0.5*cos(a - t))
+            let p = vec2(uv.x * max(self.rect_size.x / max(self.rect_size.y, 1.0), 0.84) * 0.80, uv.y + 0.11)
+            let radius = length(p)
+            let n = p / max(radius, 0.025)
+            let x2 = n.x*n.x - n.y*n.y
+            let y2 = 2.0*n.x*n.y
+            let s4 = 2.0*x2*y2*self.drift.x + (x2*x2-y2*y2)*self.drift.y
+            let c3 = (x2*n.x-y2*n.y)*self.drift.z + (x2*n.y+y2*n.x)*self.drift.w
+            let r = radius + 0.055*s4 + 0.037*c3
+            let heat = 1.0 - smoothstep(0.17, 0.73, r + 0.075 * (y2*self.drift.x + x2*self.drift.y))
+            let rim = mix(vec3(0.62, 0.02, 0.52), vec3(1.0, 0.16, 0.18), 0.5 + 0.45 * (n.y*self.spin.x+n.x*self.spin.y))
+            let core = mix(vec3(1.0, 0.52, 0.08), vec3(1.0, 0.79, 0.15), 0.5 + 0.5*(n.x*self.drift.x+n.y*self.drift.y))
                 let mask = (1.0 - smoothstep(0.42, 0.94, r)) * (1.0 - smoothstep(0.62, 1.0, abs(uv.y)))
                 let col = mix(rim, core, heat) * mask
                 return vec4(col.x, col.y, col.z, mask)
@@ -250,25 +258,24 @@ script_mod! {
     let HourChartBase = #(HourChart::register_widget(vm))
     let HourChart = set_type_default() do HourChartBase{ width: Fill height: 68 }
 
-    // ===== HAIRLINE MINI-PLAYER PROGRESS LINE =====
-    set_type_default() do #(DrawProgressLine::script_shader(vm)){
+    // A translucent fill sits behind the controls inside the mini-player capsule.
+    set_type_default() do #(DrawProgressFill::script_shader(vm)){
         ..mod.draw.DrawQuad
         progress: 0.0
-            accent: #xffcc00
-
         pixel: fn() {
-            let filled = step(self.pos.x, self.progress)
-            let bg = vec4(0.16, 0.16, 0.21, 0.85)
-            let fg = self.accent
-            return mix(bg, fg, filled)
+            let px = self.pos * self.rect_size
+            let radius = self.rect_size.y * 0.5
+            let dx = max(abs(px.x - self.rect_size.x * 0.5) - (self.rect_size.x * 0.5 - radius), 0.0)
+            let edge = length(vec2(dx, px.y - radius))
+            let mask = 1.0 - smoothstep(radius - 0.8, radius, edge)
+            let fill = clamp(self.progress * self.rect_size.x - px.x + 0.5, 0.0, 1.0)
+            let alpha = fill * mask * 0.22
+            return vec4(alpha, alpha, alpha, alpha)
         }
     }
 
-    let ProgressLineBase = #(ProgressLine::register_widget(vm))
-    let ProgressLine = set_type_default() do ProgressLineBase{
-        width: Fill
-        height: 2.0
-    }
+    let ProgressFillBase = #(ProgressFill::register_widget(vm))
+    let ProgressFill = set_type_default() do ProgressFillBase{width: Fill height: Fill}
 
     // ===== APPLE MUSIC / YANDEX MUSIC SLIM GPU SEEKBAR =====
     set_type_default() do #(DrawSeekBar::script_shader(vm)){
@@ -1122,10 +1129,11 @@ script_mod! {
                             left: mod.widgets.SAFE_INSET_PAD_LEFT
                         }
 
-                        light_strip := View{ visible: false width: Fill height: 30 WinterLayer{bulbs: true} }
+                        light_strip := View{ new_batch: true visible: false width: Fill height: 44 WinterLayer{bulbs: true} }
 
                         // ===== MAIN CONTENT AREA =====
                         content_area := View{
+                            new_batch: true
                             width: Fill height: Fill
                             flow: Overlay
 
@@ -1789,7 +1797,7 @@ script_mod! {
                                         cursor: MouseCursor.Hand
                                         draw_bg.color: #x000000
 
-                                        wave_orb := WaveOrb{}
+                                        View{width: Fill height: Fill new_batch: true wave_orb := WaveOrb{}}
                                         wave_pad := TouchPad{}
 
                                         View{
@@ -2343,7 +2351,10 @@ script_mod! {
                                     pref_reset_colors := Preference{ row.name.text: "Стандартные цвета" row.value.text: "Вернуть" }
                                     pref_snow := Preference{ row.name.text: "Снег" row.value.text: "Выкл" }
                                     pref_lights := Preference{ row.name.text: "Гирлянда" row.value.text: "Выкл" }
-                                    Note{text: "Гирлянда с 15 декабря по 15 января. Коснитесь лампочки, чтобы разбить или заменить её."}
+                                    Note{text: "С 15 декабря по 15 января. Коснитесь лампочки, чтобы разбить или заменить её."}
+                                    pref_cat := Preference{ row.name.text: "Кот чинит лампочки" row.value.text: "Вкл" }
+                                    pref_coat := Preference{ row.name.text: "Окрас кота" row.value.text: "Рыжий" }
+                                    Note{text: "Коснитесь кота, чтобы он убежал. Вернуть его можно рыбкой."}
                                     pref_motion := Preference{ row.name.text: "Меньше движения" row.value.text: "Выкл" }
                                     pref_follow := Preference{ row.name.text: "Следить за текстом" row.value.text: "Вкл" }
                                     pref_offset := Preference{ row.name.text: "Сдвиг текста" row.value.text: "180 мс" }
@@ -2417,17 +2428,14 @@ range_eq_0 := SegBtn{ height: 42 idle.lbl.text: "16+" active.lbl.text: "16+" }
                             }
                         }
 
-                        // ===== FLOATING MINI-PLAYER + HAIRLINE PROGRESS =====
                         mini_player := RoundedView{
-                            visible: false
-                            width: Fill height: 62
-                            margin: Inset{left: 10 right: 10 top: 4 bottom: 6}
-                            flow: Down spacing: 0
+                            new_batch: true visible: false
+                            width: Fill height: 60
+                            margin: Inset{left: 10 right: 10 top: 4 bottom: 8}
+                            flow: Overlay
                             draw_bg.color: #x232325
                             draw_bg.border_radius: 15.0
-                            draw_bg.border_size: 0.0
-                            draw_bg.border_color: #x272729
-
+                            mini_progress := ProgressFill{}
                             View{
                                 width: Fill height: 60
                                 padding: Inset{left: 9 right: 6}
@@ -2502,11 +2510,7 @@ range_eq_0 := SegBtn{ height: 42 idle.lbl.text: "16+" active.lbl.text: "16+" }
                                 }
                             }
 
-                            View{
-                                width: Fill height: 2
-                                padding: Inset{left: 10 right: 10}
-                                mini_progress := ProgressLine{}
-                            }
+
                         }
 
                         // Thin 1px hairline above bottom bar
@@ -2514,6 +2518,7 @@ range_eq_0 := SegBtn{ height: 42 idle.lbl.text: "16+" active.lbl.text: "16+" }
 
                         // ===== CLEAN VECTOR BOTTOM TAB BAR =====
                         bottom_nav := SolidView{
+                            new_batch: true
                             width: Fill height: 70
                             padding: Inset{left: 4 right: 4 top: 2 bottom: 2}
                             flow: Right spacing: 0
@@ -2956,6 +2961,7 @@ range_eq_0 := SegBtn{ height: 42 idle.lbl.text: "16+" active.lbl.text: "16+" }
                         }
 
                         snow_layer := View{
+                            new_batch: true
                         visible: false width: Fill height: Fill
                         padding: Inset{top: mod.widgets.SAFE_INSET_PAD_TOP bottom: mod.widgets.SAFE_INSET_PAD_BOTTOM + 68.0}
                         WinterLayer{bulbs: false}
@@ -3019,9 +3025,9 @@ pub struct DrawWaveOrb {
     #[deref]
     draw_super: DrawQuad,
     #[live]
-    time: f32,
+    drift: Vec4f,
     #[live]
-    active: f32,
+    spin: Vec4f,
 }
 
 #[derive(Script, ScriptHook, Widget)]
@@ -3035,6 +3041,10 @@ pub struct WaveOrb {
     #[redraw]
     #[live]
     draw_bg: DrawWaveOrb,
+    #[rust]
+    time: f32,
+    #[rust]
+    active: f32,
     #[rust]
     last_time: f64,
     #[rust]
@@ -3066,8 +3076,8 @@ impl Widget for WaveOrb {
                 self.last_time = ne.time;
                 let playing = runtime::get_core().is_some_and(|c| c.state.read().is_playing);
                 let target = if playing { 1.0 } else { 0.0 };
-                self.draw_bg.active += (target - self.draw_bg.active) * (1.0 - (-6.0 * dt).exp());
-                self.draw_bg.time += dt * (0.50 + self.draw_bg.active * 0.56);
+                self.active += (target - self.active) * (1.0 - (-6.0 * dt).exp());
+                self.time += dt * (0.50 + self.active * 0.56);
                 self.area.redraw(cx);
                 self.next_frame = cx.new_next_frame();
             }
@@ -3079,6 +3089,10 @@ impl Widget for WaveOrb {
             self.animating = true;
             self.next_frame = cx.new_next_frame();
         }
+        // One set of phase rotations per frame instead of trigonometry per pixel.
+        let t = self.time;
+        self.draw_bg.drift = vec4f(t.cos(), t.sin(), (1.3*t).cos(), (1.3*t).sin());
+        self.draw_bg.spin = vec4f((0.37*t).cos(), (0.37*t).sin(), 0.0, 0.0);
         cx.begin_turtle(walk, self.layout);
         let rect = cx.turtle().rect();
         self.draw_bg.draw_abs(cx, rect);
@@ -3152,20 +3166,18 @@ impl Widget for HourChart {
     }
 }
 
-// ===== HAIRLINE MINI-PLAYER PROGRESS LINE WIDGET =====
+// Mini-player playback fill
 #[derive(Script, ScriptHook)]
 #[repr(C)]
-pub struct DrawProgressLine {
+pub struct DrawProgressFill {
     #[deref]
     draw_super: DrawQuad,
     #[live]
     progress: f32,
-    #[live]
-    accent: Vec4f,
 }
 
 #[derive(Script, ScriptHook, Widget)]
-pub struct ProgressLine {
+pub struct ProgressFill {
     #[uid]
     uid: WidgetUid,
     #[walk]
@@ -3174,16 +3186,15 @@ pub struct ProgressLine {
     layout: Layout,
     #[redraw]
     #[live]
-    draw_bg: DrawProgressLine,
+    draw_bg: DrawProgressFill,
     #[rust]
     area: Area,
 }
 
-impl Widget for ProgressLine {
+impl Widget for ProgressFill {
     fn handle_event(&mut self, _cx: &mut Cx, _event: &Event, _scope: &mut Scope) {}
 
     fn draw_walk(&mut self, cx: &mut Cx2d, _scope: &mut Scope, walk: Walk) -> DrawStep {
-        self.draw_bg.accent = srgb(ACCENT.load(std::sync::atomic::Ordering::Relaxed));
         self.draw_bg.progress = LISTS.read().progress_frac;
         cx.begin_turtle(walk, self.layout);
         let rect = cx.turtle().rect();
@@ -4660,7 +4671,7 @@ impl App {
             .view(cx, ids!(playlists_section))
             .set_visible(cx, has_pl);
 
-        // Mini-player + ProgressLine + Fullscreen Now Playing
+        // Mini-player + ProgressFill + Fullscreen Now Playing
         if let Some(ref tr) = st.current_track {
             self.ui.view(cx, ids!(mini_player)).set_visible(cx, true);
             let frac = if st.duration_secs > 0.5 {

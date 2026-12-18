@@ -1,5 +1,8 @@
 use super::*;
+mod cat;
+use noctune_cache::settings::CatCoat;
 use std::sync::atomic::{AtomicBool, Ordering};
+static CAT: RwLock<(bool, CatCoat)> = RwLock::new((true, CatCoat::Ginger));
 static SNOW: AtomicBool = AtomicBool::new(false);
 static LIGHTS: AtomicBool = AtomicBool::new(false);
 static VISIBLE: AtomicBool = AtomicBool::new(true);
@@ -16,6 +19,10 @@ impl App {
         let snow = settings.snow_effect && !settings.mobile_reduce_motion;
         SNOW.store(snow, Ordering::Relaxed);
         LIGHTS.store(lights, Ordering::Relaxed);
+        *CAT.write() = (
+            settings.holiday_cat_repairs && !settings.mobile_reduce_motion,
+            settings.holiday_cat_coat,
+        );
         self.ui.view(cx, ids!(snow_layer)).set_visible(cx, snow);
         self.ui.view(cx, ids!(light_strip)).set_visible(cx, lights);
     }
@@ -61,6 +68,8 @@ pub struct Winter {
     rhythm: Rhythm,
     #[rust]
     broken: u32,
+    #[rust]
+    cat: cat::RepairCat,
 }
 
 #[derive(Default)]
@@ -191,6 +200,13 @@ impl Widget for Winter {
                     let rect = self.area.rect(cx);
                     let n = bulb_count(rect.size.x);
                     let x = fe.abs.x - rect.pos.x;
+                    if self
+                        .cat
+                        .tap(rect.size.x as f32, x as f32, (fe.abs.y - rect.pos.y) as f32)
+                    {
+                        self.area.redraw(cx);
+                        return;
+                    }
                     let i = ((x / rect.size.x * n as f64) as usize).min(n - 1);
                     let u = (i as f64 + 0.5) / n as f64;
                     if (x - u * rect.size.x).hypot(fe.abs.y - rect.pos.y - sag(u) - 9.0) <= 14.0 {
@@ -215,10 +231,15 @@ impl Widget for Winter {
                 let (playing, beat) = runtime::get_core()
                     .map(|c| (c.state.read().is_playing, c.audio_beat()))
                     .unwrap_or_default();
+                self.cat.advance(
+                    self.area.rect(cx).size.x as f32,
+                    dt as f32,
+                    &mut self.broken,
+                );
                 self.rhythm.advance(dt as f32, playing, beat);
                 let target = if playing { 1.0 } else { 0.0 };
                 self.intensity += (target - self.intensity) * (1.0 - (-6.0 * dt as f32).exp());
-                if !playing && self.intensity < 0.005 {
+                if !playing && self.intensity < 0.005 && !self.cat.active(self.broken) {
                     self.intensity = 0.0;
                     self.area.redraw(cx);
                     return;
@@ -233,9 +254,13 @@ impl Widget for Winter {
         cx.begin_turtle(walk, self.layout);
         let rect = cx.turtle().rect();
         let playing = self.bulbs && runtime::get_core().is_some_and(|c| c.state.read().is_playing);
+        if self.bulbs {
+            let (enabled, coat) = *CAT.read();
+            self.cat.configure(enabled, coat);
+        }
         if self.frame.is_none()
             && self.running()
-            && (!self.bulbs || playing || self.intensity > 0.0)
+            && (!self.bulbs || playing || self.intensity > 0.0 || self.cat.active(self.broken))
         {
             self.frame = Some(cx.new_next_frame());
         }
@@ -244,6 +269,7 @@ impl Widget for Winter {
                 self.intensity = if playing { 1.0 } else { 0.0 };
             }
             self.lights(cx, rect);
+            self.draw_cat(cx, rect);
         } else {
             self.snow(cx, rect);
         }
@@ -258,7 +284,10 @@ mod tests {
     #[test]
     fn rhythm_skips_old_beats_and_separates_groups() {
         let mut r = Rhythm::default();
-        let mut beat = noctune_audio::AudioBeatSnapshot { kick_seq: 42, ..Default::default() };
+        let mut beat = noctune_audio::AudioBeatSnapshot {
+            kick_seq: 42,
+            ..Default::default()
+        };
         r.advance(0.3, true, beat);
         assert!(r.glow(0) > 0.0);
         beat.kick_seq += 1;
