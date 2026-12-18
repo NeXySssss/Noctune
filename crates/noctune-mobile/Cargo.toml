@@ -15,8 +15,8 @@ path = "src/main.rs"
 [package.metadata.makepad.android]
 identifier = "ru.nexys.ymrust"
 label = "Noctune"
-version_code = 37
-version_name = "0.8.1-g"
+version_code = 38
+version_name = "0.8.1-h"
 min_sdk_version = 28
 
 [dependencies]

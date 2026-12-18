@@ -504,14 +504,6 @@ script_mod! {
 
     // ===== REUSABLE BUTTONS & SELECTABLE SEGMENTS (HALF-RADIUS FOR MAKEPAD SDF) =====
     // A real hit area is independent of labels, icons and the View cursor.
-    set_type_default() do #(DrawTouchPad::script_shader(vm)){
-        ..mod.draw.DrawQuad
-        pressed: 0.0
-        pixel: fn() {
-            let a = 0.10 * self.pressed
-            return vec4(a, a, a, a)
-        }
-    }
     let TouchPadBase = #(TouchPad::register_widget(vm))
     let TouchPad = set_type_default() do TouchPadBase{ width: Fill height: Fill }
 
@@ -1754,7 +1746,7 @@ script_mod! {
                                         cursor: MouseCursor.Hand
                                         draw_bg.color: #x000000
 
-                                        View{width: Fill height: Fill new_batch: true wave_orb := WaveOrb{}}
+                                        CachedView{width: Fill height: Fill dpi_factor: 0.75 wave_orb := WaveOrb{}}
                                         wave_pad := TouchPad{}
 
                                         View{
@@ -1767,9 +1759,7 @@ script_mod! {
                                                 width: Fit height: Fit
                                                 flow: Down spacing: 22
                                                 align: Center
-                                                show_bg: true
                                                 cursor: MouseCursor.Hand
-                                                draw_bg.color: #x00000000
 
                                                 wave_title_lbl := Label{
                                                     padding: 0 text: "Моя волна"
@@ -3137,15 +3127,6 @@ impl Widget for ProgressFill {
 
 use crate::gestures::{classify_motion, pull_destination, pull_offset, Axis, Contact};
 
-#[derive(Script, ScriptHook)]
-#[repr(C)]
-pub struct DrawTouchPad {
-    #[deref]
-    draw_super: DrawQuad,
-    #[live]
-    pressed: f32,
-}
-
 #[derive(Script, ScriptHook, Widget)]
 pub struct TouchPad {
     #[uid]
@@ -3154,9 +3135,6 @@ pub struct TouchPad {
     walk: Walk,
     #[layout]
     layout: Layout,
-    #[redraw]
-    #[live]
-    draw_bg: DrawTouchPad,
     #[live]
     pull_player: bool,
     #[live]
@@ -3165,6 +3143,8 @@ pub struct TouchPad {
     a11y_name: makepad_platform::ArcStringMut,
     #[rust]
     axis: Axis,
+    #[area]
+    #[redraw]
     #[rust]
     area: Area,
     #[rust]
@@ -3206,8 +3186,6 @@ impl Widget for TouchPad {
                 self.axis = Axis::Pending;
                 self.origin = Some((fe.abs.x, fe.abs.y));
                 self.travel = 0.0;
-                self.draw_bg.pressed = 1.0;
-                self.area.redraw(cx);
             }
             Hit::FingerMove(fe) => {
                 if let Some((x,y)) = self.origin {
@@ -3219,23 +3197,15 @@ impl Widget for TouchPad {
                             cx.widget_action(self.uid, Contact::Pull(dy.round() as i32));
                         }
                     }
-                    if self.travel > 12.0 && self.draw_bg.pressed > 0.0 {
-                        self.draw_bg.pressed = 0.0;
-                        self.area.redraw(cx);
-                    }
                 }
             }
             Hit::FingerLongPress(_) => {
                 if self.long_press_menu && self.origin.is_some() && self.travel <= 12.0 {
                     self.origin = None;
-                    self.draw_bg.pressed = 0.0;
-                    self.area.redraw(cx);
                     cx.widget_action(self.uid, Contact::LongPress);
                 }
             }
             Hit::FingerUp(fe) => {
-                self.draw_bg.pressed = 0.0;
-                self.area.redraw(cx);
                 if fe.cancelled || fe.is_sweep {
                     if self.origin.take().is_some() && self.axis == Axis::Vertical {
                         cx.widget_action(self.uid, Contact::Release(0));
@@ -3261,8 +3231,7 @@ impl Widget for TouchPad {
 
     fn draw_walk(&mut self, cx: &mut Cx2d, _scope: &mut Scope, walk: Walk) -> DrawStep {
         cx.begin_turtle(walk, self.layout);
-        let rect = cx.turtle().rect();
-        self.draw_bg.draw_abs(cx, rect);
+        // Register the hit area without painting over rounded buttons or album art.
         cx.end_turtle_with_area(&mut self.area);
         DrawStep::done()
     }
