@@ -24,6 +24,18 @@ pub use touch_pad::{contact, tapped, touch_action, DrawPress, TouchAction, Touch
 pub use wave_orb::{DrawWaveOrb, WaveOrb};
 pub use winter::{DrawWinter, Winter};
 
+// The immediate parent may still be measuring its Fit height. Use the scroll
+// viewport above it, from this draw, so reversing direction never uses a stale clip.
+pub(crate) fn outside_viewport(cx: &makepad_widgets::Cx2d, walk: makepad_widgets::Walk) -> bool {
+    let rect = cx.peek_walk_turtle(walk);
+    let (lo, hi) = cx.turtle_ancestor_clip();
+    outside_vertical_clip(rect.pos.y, rect.size.y, lo.y, hi.y)
+}
+
+fn outside_vertical_clip(y: f64, height: f64, top: f64, bottom: f64) -> bool {
+    height.is_finite() && height > 0.0 && (y + height <= top || y >= bottom)
+}
+
 pub fn script_mod(vm: &mut makepad_widgets::ScriptVm) {
     crate::theme::script_mod(vm);
     touch_pad::script_mod(vm);
@@ -38,6 +50,17 @@ pub fn script_mod(vm: &mut makepad_widgets::ScriptVm) {
 #[cfg(all(test, not(target_os = "android")))]
 mod tests {
     use makepad_widgets::*;
+
+    #[test]
+    fn culling_retains_partial_rows_and_unmeasured_content() {
+        let outside = |y, h| super::outside_vertical_clip(y, h, 24.0, 540.0);
+        assert!(outside(-174.0, 198.0));
+        assert!(outside(540.0, 198.0));
+        assert!(!outside(-173.5, 198.0));
+        assert!(!outside(539.5, 198.0));
+        assert!(!outside(-720.0, f64::NAN));
+        assert!(!outside(0.0, 720.0));
+    }
 
     script_mod! {
         use mod.prelude.widgets.*

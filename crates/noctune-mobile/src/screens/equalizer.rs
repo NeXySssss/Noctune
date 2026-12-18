@@ -1,5 +1,8 @@
 //! 32-band + Preamp Equalizer screen (M11) with pure OLED response chart, range tabs, compact sliders, and PlayerRail.
 
+#[path = "classic/equalizer.rs"]
+pub(crate) mod classic;
+
 use crate::gestures::Contact;
 use crate::runtime;
 use crate::screens::{
@@ -196,6 +199,10 @@ script_mod! {
 }
 
 pub(crate) fn sync_eq(ui: &WidgetRef, cx: &mut Cx, eq_group: usize, eq: &EqSettings) {
+    if crate::screens::is_classic(ui, cx) {
+        classic::sync_eq(ui, cx, eq_group, eq);
+        return;
+    }
     let palette = render_snapshot().read().palette;
     set_switch_visual(ui, cx, ids!(pref_eq), eq.enabled);
     let preset_lbl = ui.label(cx, ids!(pref_preset.value));
@@ -260,6 +267,10 @@ pub(crate) fn sync(
 }
 
 pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette) {
+    if crate::screens::is_classic(ui, cx) {
+        classic::apply_palette(ui, cx, palette);
+        return;
+    }
     ui.label(cx, ids!(btn_eq_reset_top.reset_top_lbl))
         .set_text_color(cx, palette.text_secondary);
 

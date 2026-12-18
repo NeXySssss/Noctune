@@ -1,5 +1,8 @@
 //! Overlays (M15 & M16): TrackActionsSheet with inline SleepStrip, ChoiceSheet, ToastBar, and AuthOverlay.
 
+#[path = "classic/overlays.rs"]
+pub(crate) mod classic;
+
 use crate::gestures::Contact;
 use crate::motion::{sheet_target_height, SheetMotion};
 use crate::runtime;
@@ -796,7 +799,14 @@ pub(crate) fn open_choices(
     };
     let available = ui.widget(cx, surface).area().rect(cx).size.y;
     let available = if available > 1.0 { available } else { 680.0 };
-    let height = sheet_target_height(count, !hint.is_empty(), available);
+    // The system navigation inset belongs below the cancel button. Excluding
+    // it from the list budget keeps the last option fully tappable.
+    let panel = ui.widget(cx, ids!(choice_panel));
+    let inset = panel
+        .as_view()
+        .borrow()
+        .map_or(0.0, |v| (v.layout.padding.bottom - 12.0).max(0.0));
+    let height = sheet_target_height(count, !hint.is_empty(), available - inset) + inset;
 
     state.choice_open = true;
     state.choice_height = height;
@@ -805,7 +815,6 @@ pub(crate) fn open_choices(
     ui.label(cx, ids!(choice_hint))
         .set_visible(cx, !hint.is_empty());
 
-    let panel = ui.widget(cx, ids!(choice_panel));
     let mut walk = panel.walk(cx);
     walk.height = Size::Fixed(height);
     panel.as_view().set_walk(cx, walk);
@@ -1000,6 +1009,10 @@ pub(crate) fn sync(
 }
 
 pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette) {
+    if crate::screens::is_classic(ui, cx) {
+        classic::apply_palette(ui, cx, palette);
+        return;
+    }
     tint_with_border(
         cx,
         ui.widget(cx, ids!(toast_bar)),

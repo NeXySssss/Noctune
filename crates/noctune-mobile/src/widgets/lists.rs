@@ -1,5 +1,8 @@
 //! PortalList-backed carousels, track lists, queue, lyrics, and choice sheets.
 
+#[path = "classic/lists.rs"]
+pub(crate) mod classic;
+
 use crate::runtime;
 use crate::state::{
     render_snapshot, CardEntry, ChoiceValue, EntryAction, ListEntry, MobileState, QueueChoice,
@@ -289,6 +292,12 @@ fn draw_shelf(
     walk: Walk,
     cards: &[CardEntry],
 ) -> DrawStep {
+    // Both shelves have a fixed-height walk. Preserve their extent even while
+    // skipping the portal, text layout and cover requests outside the viewport.
+    if super::outside_viewport(cx, walk) {
+        cx.walk_turtle(walk);
+        return DrawStep::done();
+    }
     while let Some(step) = view.draw_walk(cx, scope, walk).step() {
         if let Some(mut list) = step.as_portal_list().borrow_mut() {
             list.set_item_range(cx, 0, cards.len());
@@ -586,6 +595,8 @@ impl Widget for QueueList {
 
 #[derive(Script, ScriptHook, Widget)]
 pub struct LyricsList {
+    #[live]
+    classic: bool,
     #[deref]
     view: View,
 }
@@ -638,14 +649,16 @@ impl Widget for LyricsList {
                             id!(Line)
                         };
                         let mut item = list.item(cx, item_id, tmpl);
-                        let active_f = if is_active { 1.0f32 } else { 0.0f32 };
-                        let bar_col = palette.accent_primary;
-                        script_apply_eval!(cx, item, {
-                            draw_bg +: {
-                                active: #(active_f)
-                                bar_color: #(bar_col)
-                            }
-                        });
+                        if !self.classic {
+                            let active_f = if is_active { 1.0f32 } else { 0.0f32 };
+                            let bar_col = palette.accent_primary;
+                            script_apply_eval!(cx, item, {
+                                draw_bg +: {
+                                    active: #(active_f)
+                                    bar_color: #(bar_col)
+                                }
+                            });
+                        }
                         if let Some(mut pad) = item.widget(cx, ids!(press_pad)).borrow_mut::<TouchPad>()
                         {
                             pad.set_press_feedback(cx, synced);
@@ -658,7 +671,7 @@ impl Widget for LyricsList {
                             previous_line == Some(item_id),
                             blend,
                         );
-                        let factor = if !synced || is_active {
+                        let factor = if self.classic || !synced || is_active {
                             c
                         } else if let Some(act) = active_line {
                             let stepped = match item_id.abs_diff(act) {

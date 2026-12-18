@@ -42,6 +42,8 @@ pub struct WaveOrb {
     draw_bg: DrawWaveOrb,
     #[rust]
     texture: Option<Texture>,
+    #[live]
+    classic: bool,
     #[rust]
     last_sample: Option<(f32, f32)>,
     #[rust]
@@ -68,7 +70,7 @@ fn fade(a: f32, b: f32, x: f32) -> f32 {
     1.0 - v * v * (3.0 - 2.0 * v)
 }
 
-fn paint_glow(pixels: &mut [u32], t: f32, aspect: f32) {
+fn paint_glow(pixels: &mut [u32], t: f32, aspect: f32, classic: bool) {
     let (sin, cos) = t.sin_cos();
     let (sin3, cos3) = (t * 1.3).sin_cos();
     let (sin1, cos1) = (t * 0.37).sin_cos();
@@ -95,6 +97,15 @@ fn paint_glow(pixels: &mut [u32], t: f32, aspect: f32) {
             let heat = fade(0.17, 0.73, r + 0.075 * (y2 * cos + x2 * sin));
             let rim = 0.5 + 0.45 * (ny * cos1 + nx * sin1);
             let core = 0.5 + 0.5 * (nx * cos + ny * sin);
+            if classic {
+                let alpha = fade(0.42, 0.94, r) * edge * 255.0;
+                let channel = |cold: f32, hot: f32| ((cold + heat * (hot - cold)) * alpha).round() as u32;
+                *pixel = (alpha.round() as u32) << 24
+                    | channel(0.62 + 0.38 * rim, 1.0) << 16
+                    | channel(0.02 + 0.14 * rim, 0.52 + 0.27 * core) << 8
+                    | channel(0.52 - 0.34 * rim, 0.08 + 0.07 * core);
+                continue;
+            }
             let rim_r = 0.290 + 0.490 * rim;
             let rim_g = 0.094 + 0.146 * rim;
             let rim_b = 0.051 + 0.029 * rim;
@@ -201,6 +212,12 @@ impl Widget for WaveOrb {
     }
 
     fn draw_walk(&mut self, cx: &mut Cx2d, _scope: &mut Scope, walk: Walk) -> DrawStep {
+        if super::outside_viewport(cx, walk) {
+            self.animating = false;
+            self.last_time = 0.0;
+            cx.walk_turtle_with_area(&mut self.area, walk);
+            return DrawStep::done();
+        }
         let (visible, foreground, reduce_motion, is_playing) = {
             let snap = render_snapshot().read();
             (
@@ -232,7 +249,7 @@ impl Widget for WaveOrb {
             });
             if self.last_sample != Some((self.time, aspect)) {
                 let mut pixels = texture.take_vec_u32(cx);
-                paint_glow(&mut pixels, self.time, aspect);
+                paint_glow(&mut pixels, self.time, aspect, self.classic);
                 texture.put_back_vec_u32(cx, pixels, None);
                 self.last_sample = Some((self.time, aspect));
             }
@@ -251,7 +268,7 @@ mod tests {
     #[test]
     fn texture_is_premultiplied_and_stable_at_rest() {
         let mut pixels = vec![0; SIDE * SIDE];
-        paint_glow(&mut pixels, 0.0, 1.0);
+        paint_glow(&mut pixels, 0.0, 1.0, false);
         let first = pixels.clone();
         assert_eq!(pixels[0], 0);
         assert_eq!(pixels[SIDE * SIDE / 2 + SIDE / 2] >> 24, 255);
@@ -259,9 +276,9 @@ mod tests {
             let a = pixel >> 24;
             assert!([0, 8, 16].into_iter().all(|shift| (pixel >> shift) & 255 <= a));
         }
-        paint_glow(&mut pixels, 0.0, 1.0);
+        paint_glow(&mut pixels, 0.0, 1.0, false);
         assert_eq!(first, pixels);
-        paint_glow(&mut pixels, 1.0, 1.0);
+        paint_glow(&mut pixels, 1.0, 1.0, false);
         assert_ne!(first, pixels);
     }
 

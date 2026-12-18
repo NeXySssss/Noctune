@@ -151,6 +151,25 @@ impl Default for ThemePalette {
 }
 
 impl ThemePalette {
+    pub fn classic(accent_id: &str, bg_id: &str) -> Self {
+        let mut palette = Self::resolve(accent_id, bg_id);
+        let accent = ACCENT_PRESETS.iter().find(|p| p.id == palette.accent_id)
+            .map_or(palette.accent_hex, |p| p.primary_hex);
+        let card = BG_PRESETS.iter().find(|p| p.id == palette.bg_id)
+            .map_or(palette.bg_outer_hex, |p| p.card_hex);
+        palette.accent_hex = accent;
+        palette.accent_primary = srgb(accent);
+        palette.on_accent_hex = contrast_ink(accent);
+        palette.on_accent = srgb(palette.on_accent_hex);
+        palette.border_subtle = srgb(mix_hex(card, 0xffffff, 0.12));
+        palette.text_primary = srgb(0xf5f5f7);
+        palette.text_secondary = srgb(0xc3bfca);
+        palette.text_muted = srgb(0x8e8e9a);
+        palette.danger_bg = srgb(0x52282e);
+        palette.danger_fg = srgb(0xffdada);
+        palette
+    }
+
     pub fn resolve(accent_id: &str, bg_id: &str) -> Self {
         let tone = ACCENT_PRESETS
             .iter()

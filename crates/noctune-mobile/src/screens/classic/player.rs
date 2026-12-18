@@ -1,0 +1,560 @@
+use super::*;
+use crate::state::NavRoute;
+
+script_mod! {
+    use mod.prelude.widgets.*
+    use mod.widgets.*
+
+    mod.widgets.ClassicMiniPlayerView = RoundedView{
+        new_batch: true
+        visible: false
+        width: Fill height: 60
+        margin: Inset{left: 10 right: 10 top: 4 bottom: 8}
+        flow: Overlay
+        draw_bg.color: #x232325
+        draw_bg.border_radius: 12.0
+        draw_bg.border_size: 1.0
+        draw_bg.border_color: #x30303c
+
+        mini_progress := mod.widgets.ProgressFill{}
+
+        View{
+            width: Fill height: 60
+            padding: Inset{left: 9 right: 6}
+            flow: Right spacing: 2
+            align: Align{y: 0.5}
+
+            mini_open_hit := View{
+                width: Fill height: Fill flow: Overlay clip_x: true
+                mini_current := ClassicMiniCard{}
+                mini_neighbor := ClassicMiniCard{visible: false}
+                row_pad := mod.widgets.TouchPad{pull_player: true swipe_tracks: true}
+            }
+            btn_mini_like := ClassicTabItem{
+                width: 48 height: 48
+                liked := View{visible: false width: Fit height: Fit ClassicIconHeartFilled{}}
+                unliked := View{width: Fit height: Fit ClassicIconHeartOutline{}}
+                press_pad := mod.widgets.TouchPad{ a11y_name: "Отметить трек сердечком" }
+            }
+            btn_mini_play := View{
+                flow: Overlay
+                width: 48 height: 48
+                align: Center
+                show_bg: true
+                cursor: MouseCursor.Hand
+                draw_bg.color: #x00000000
+                mini_ico_play := View{ visible: true width: Fit height: Fit ClassicIconPlayWhite{} }
+                mini_ico_pause := View{ visible: false width: Fit height: Fit ClassicIconPauseWhite{} }
+                press_pad := mod.widgets.TouchPad{ a11y_name: "Воспроизведение или пауза" }
+            }
+            btn_mini_next := View{
+                flow: Overlay
+                width: 48 height: 48
+                align: Center
+                show_bg: true
+                cursor: MouseCursor.Hand
+                draw_bg.color: #x00000000
+                ClassicIconNext{}
+                press_pad := mod.widgets.TouchPad{ a11y_name: "Следующий трек" }
+            }
+        }
+    }
+
+    mod.widgets.ClassicNowPlayingResponsive = mod.widgets.NowPlayingResponsiveBase{
+        width: Fill height: Fill
+        flow: Down spacing: 4
+        padding: Inset{
+            top: mod.widgets.SAFE_INSET_PAD_TOP + 2.0
+            right: mod.widgets.SAFE_INSET_PAD_RIGHT + 22.0
+            bottom: mod.widgets.SAFE_INSET_PAD_BOTTOM + 22.0
+            left: mod.widgets.SAFE_INSET_PAD_LEFT + 22.0
+        }
+
+        // >= 48dp drag handle touch height with sleek 4dp visual pill
+        drag_handle := View{
+            width: Fill height: 48 flow: Overlay
+            align: Align{x: 0.5 y: 0.45}
+            handle_pad := mod.widgets.TouchPad{pull_player: true a11y_name: "Свернуть плеер"}
+            RoundedView{ width: 38 height: 4 draw_bg.color: #x4e4e5c draw_bg.border_radius: 1.0 }
+        }
+
+        // Top controls bar
+        np_top_bar := View{
+            width: Fill height: 48
+            flow: Right spacing: 8
+            align: Align{y: 0.5}
+            btn_np_close := View{
+                flow: Overlay
+                width: 48 height: 48
+                align: Center
+                show_bg: true
+                cursor: MouseCursor.Hand
+                draw_bg.color: #x00000000
+                ClassicIconChevronDown{width: 26 height: 26}
+                press_pad := mod.widgets.TouchPad{ a11y_name: "Свернуть плеер" }
+            }
+            Filler{}
+            np_quality_pill := RoundedView{
+                width: Fit height: 24
+                padding: Inset{left: 11 right: 11}
+                align: Center
+                draw_bg.color: #x1d1d26
+                draw_bg.border_radius: 6.0
+                draw_bg.border_size: 1.0
+                draw_bg.border_color: #x2c2c38
+                np_quality_label := Label{
+                    padding: 0
+                    text: "FLAC"
+                    draw_text.color: #xe4e4ec
+                    draw_text.text_style: theme.font_bold{font_size: 11.0}
+                }
+            }
+            Filler{}
+            np_eq := ClassicGlassPill{
+                height: 48 width: 48
+                content.padding: 0
+                draw_bg.color: #x00000000
+                draw_bg.border_color: #x2c2c38
+                content.label.text: "EQ"
+                press_pad.a11y_name: "Эквалайзер"
+            }
+            btn_np_lyrics := View{
+                flow: Overlay
+                width: 48 height: 48
+                align: Center
+                show_bg: true
+                cursor: MouseCursor.Hand
+                draw_bg.color: #x00000000
+                np_lyrics_off := View{ visible: true width: Fit height: Fit ClassicIconLyricsOff{width: 24 height: 24} }
+                np_lyrics_on := View{ visible: false width: Fit height: Fit ClassicIconLyricsOn{width: 24 height: 24} }
+                press_pad := mod.widgets.TouchPad{ a11y_name: "Текст песни" }
+            }
+        }
+
+        // Responsive body: vertical stack in portrait, two columns in compact/landscape
+        np_body := View{
+            width: Fill height: Fill
+            flow: Down spacing: 8
+
+            np_stage_wrap := View{
+                width: Fill height: Fill
+                flow: Overlay
+                align: Center
+
+                np_cover_stage := RoundedView{
+                    flow: Overlay
+                    visible: true
+                    width: Fill height: Fill
+                    draw_bg.color: #x00000000
+                    draw_bg.border_radius: 8.0
+                    draw_bg.border_size: 0.0
+                    draw_bg.border_color: #x2c2c38
+                    align: Center
+                    clip_x: true
+                    art_current := ClassicArtCard{}
+                    art_neighbor := ClassicArtCard{visible: false}
+                    press_pad := mod.widgets.TouchPad{pull_player: true swipe_tracks: true}
+                }
+
+                np_lyrics_stage := View{
+                    visible: false
+                    width: Fill height: Fill
+                    flow: Down spacing: 6
+                    lyrics_list := mod.widgets.ClassicLyricsList{}
+                    lyrics_return := ClassicGlassPill{visible: false height: 48 content.label.text: "К текущей строке"}
+                    lyrics_retry := ClassicGlassPill{visible: false height: 48 content.label.text: "Повторить"}
+                }
+            }
+
+            np_controls_col := View{
+                width: Fill height: Fit
+                flow: Down spacing: 8
+
+                // Track Title + Artist + Heart (fixed 2-line caption height so np_cover_stage never jumps mid-swipe)
+                View{
+                    width: Fill height: Fit
+                    flow: Right spacing: 12
+                    align: Align{y: 0.5}
+                    caption_clip := View{
+                        width: Fill height: 84 flow: Overlay clip_x: true clip_y: true
+                        align: Align{y: 0.5}
+                        caption_current := ClassicCaptionCard{}
+                        caption_neighbor := ClassicCaptionCard{visible: false}
+                    }
+                    btn_np_like := View{
+                        flow: Overlay
+                        width: 48 height: 48
+                        align: Center
+                        show_bg: true
+                        cursor: MouseCursor.Hand
+                        draw_bg.color: #x00000000
+                        np_heart_off := View{ visible: true width: Fit height: Fit ClassicIconHeartOutline{width: 26 height: 26} }
+                        np_heart_on := View{ visible: false width: Fit height: Fit ClassicIconHeartFilled{width: 26 height: 26} }
+                        press_pad := mod.widgets.TouchPad{ a11y_name: "Отметить трек сердечком" }
+                    }
+                }
+
+                // SeekBar + Timestamps
+                View{
+                    width: Fill height: Fit
+                    flow: Down spacing: 2
+                    np_seek := SeekBar{}
+                    View{
+                        width: Fill height: Fit
+                        padding: Inset{left: 6 right: 6}
+                        flow: Right
+                        np_pos_label := Label{ padding: 0 text: "0:00" draw_text.color: #x99999f draw_text.text_style: theme.font_regular{font_size: 11.5} }
+                        Filler{}
+                        np_dur_label := Label{ padding: 0 text: "0:00" draw_text.color: #x99999f draw_text.text_style: theme.font_regular{font_size: 11.5} }
+                    }
+                }
+
+                // Main Transport Controls
+                np_transport_row := View{
+                    width: Fill height: 68
+                    flow: Right spacing: 0
+                    align: Align{y: 0.5}
+
+                    btn_np_shuffle := View{
+                        flow: Overlay
+                        width: Fill height: 48
+                        align: Center
+                        show_bg: true
+                        cursor: MouseCursor.Hand
+                        draw_bg.color: #x00000000
+                        np_shuf_off := View{ visible: true width: Fit height: Fit ClassicIconShuffleOff{} }
+                        np_shuf_on := View{ visible: false width: Fit height: Fit ClassicIconShuffleOn{} }
+                        press_pad := mod.widgets.TouchPad{ a11y_name: "Перемешивание" }
+                    }
+                    btn_np_prev := View{
+                        flow: Overlay
+                        width: Fill height: 50
+                        align: Center
+                        show_bg: true
+                        cursor: MouseCursor.Hand
+                        draw_bg.color: #x00000000
+                        ClassicIconPrev{width: 32 height: 32}
+                        press_pad := mod.widgets.TouchPad{ a11y_name: "Предыдущий трек" }
+                    }
+                    btn_np_play := RoundedView{
+                        flow: Overlay
+                        width: 76 height: 60
+                        align: Center
+                        cursor: MouseCursor.Hand
+                        draw_bg.color: #xffcc00
+                        draw_bg.border_radius: 10.0
+                        draw_bg.border_size: 1.0
+                        draw_bg.border_color: #xffe270
+                        np_ico_play := View{
+                            visible: true width: Fit height: Fit flow: Overlay
+                            dark := View{ visible: true width: Fit height: Fit IconPlayDark{width: 34 height: 34} }
+                            light := View{ visible: false width: Fit height: Fit ClassicIconPlayWhite{width: 34 height: 34} }
+                        }
+                        np_ico_pause := View{
+                            visible: false width: Fit height: Fit flow: Overlay
+                            dark := View{ visible: true width: Fit height: Fit IconPauseDark{width: 34 height: 34} }
+                            light := View{ visible: false width: Fit height: Fit ClassicIconPauseWhite{width: 34 height: 34} }
+                        }
+                        press_pad := mod.widgets.TouchPad{ a11y_name: "Воспроизведение или пауза" }
+                    }
+                    btn_np_next := View{
+                        flow: Overlay
+                        width: Fill height: 50
+                        align: Center
+                        show_bg: true
+                        cursor: MouseCursor.Hand
+                        draw_bg.color: #x00000000
+                        ClassicIconNext{width: 32 height: 32}
+                        press_pad := mod.widgets.TouchPad{ a11y_name: "Следующий трек" }
+                    }
+                    btn_np_repeat := View{
+                        flow: Overlay
+                        width: Fill height: 48
+                        align: Center
+                        show_bg: true
+                        cursor: MouseCursor.Hand
+                        draw_bg.color: #x00000000
+                        np_rep_off := View{ visible: true width: Fit height: Fit ClassicIconRepeatOff{} }
+                        np_rep_on := View{ visible: false width: Fit height: Fit ClassicIconRepeatOn{} }
+                        press_pad := mod.widgets.TouchPad{ a11y_name: "Повтор" }
+                    }
+                }
+
+                // Bottom actions row
+                View{
+                    width: Fill height: 48 flow: Right spacing: 6
+                    btn_np_queue := ClassicSubtleBtn{
+                        draw_bg.color: #x49395f
+                        draw_bg.border_color: #x614e7c
+                        content.label.draw_text.color: #xf3e7ff
+                        width: Fill height: 48
+                        content.label.text: "Очередь"
+                        press_pad.a11y_name: "Очередь"
+                    }
+                    btn_np_offline := ClassicSubtleBtn{
+                        width: Fill height: 48
+                        content.label.text: "Скачать"
+                        press_pad.a11y_name: "Сохранить для офлайна"
+                    }
+                    btn_np_more := ClassicHeaderIcon{
+                        show_bg: true draw_bg.color: #x00000000
+                        ClassicIconMore{width: 26 height: 26}
+                        press_pad.a11y_name: "Действия с треком"
+                    }
+                }
+            }
+        }
+    }
+
+    mod.widgets.ClassicNowPlayingOverlay = View{
+        visible: false
+        width: Fill height: Fill
+        flow: Overlay
+        show_bg: true
+        draw_bg +: {
+            bg_color: instance(#x06060a)
+            glow_color: instance(#x241922)
+            pixel: fn() {
+                let uv = self.pos
+                let d = length((uv - vec2(0.5, 0.28)) * vec2(1.0, 1.25))
+                let glow = exp(-d * d * 2.4)
+                let col = mix(self.bg_color.rgb, self.glow_color.rgb, glow * 0.55)
+                return vec4(col.x, col.y, col.z, 1.0)
+            }
+        }
+        mod.widgets.ClassicNowPlayingResponsive{}
+    }
+}
+
+pub(crate) fn sync(
+    ui: &WidgetRef,
+    cx: &mut Cx,
+    state: &MobileState,
+    core: Option<&PlayerCore>,
+) {
+    let Some(core) = core else {
+        return;
+    };
+    let live_pos = core.live_position_secs();
+    let st = core.state.read();
+    let show_mini =
+        st.current_track.is_some() && !(state.route == NavRoute::Queue && !state.queue_show_played);
+    ui.view(cx, ids!(mini_player)).set_visible(cx, show_mini);
+
+    if let Some(ref tr) = st.current_track {
+        let frac = if st.duration_secs > 0.5 {
+            (live_pos / st.duration_secs).clamp(0.0, 1.0) as f32
+        } else {
+            0.0
+        };
+        let display_pos = {
+            let mut snap = render_snapshot().write();
+            snap.progress_frac = frac;
+            if snap.seek_dragging {
+                snap.seek_preview_frac as f64 * st.duration_secs
+            } else {
+                live_pos
+            }
+        };
+
+        let saved = st.offline_tracks.iter().any(|(t, _)| t.id == tr.id);
+        ui.label(cx, ids!(btn_np_offline.label))
+            .set_text(cx, if saved { "Скачано" } else { "Скачать" });
+
+        let mini_title = if st.dj_mixing {
+            if let Some(ref nxt) = st.dj_next_track {
+                format!("{} › {}", tr.display_title(), nxt.display_title())
+            } else {
+                tr.display_title()
+            }
+        } else {
+            tr.display_title()
+        };
+        ui.label(cx, ids!(mini_current.mini_title))
+            .set_text(cx, &mini_title);
+        ui.label(cx, ids!(mini_current.mini_artist))
+            .set_text(cx, &tr.artist_names());
+        ui.view(cx, ids!(mini_ico_play))
+            .set_visible(cx, !st.is_playing);
+        ui.view(cx, ids!(mini_ico_pause))
+            .set_visible(cx, st.is_playing);
+
+        let is_liked = st.liked_ids.contains(&tr.id);
+        ui.view(cx, ids!(btn_mini_like.liked))
+            .set_visible(cx, is_liked);
+        ui.view(cx, ids!(btn_mini_like.unliked))
+            .set_visible(cx, !is_liked);
+
+        ui.label(cx, ids!(caption_current.np_title))
+            .set_text(cx, &tr.display_title());
+        ui.label(cx, ids!(caption_current.np_artist))
+            .set_text(cx, &tr.artist_names());
+        ui.view(cx, ids!(np_heart_off)).set_visible(cx, !is_liked);
+        ui.view(cx, ids!(np_heart_on)).set_visible(cx, is_liked);
+        ui.view(cx, ids!(np_ico_play))
+            .set_visible(cx, !st.is_playing);
+        ui.view(cx, ids!(np_ico_pause))
+            .set_visible(cx, st.is_playing);
+        ui.view(cx, ids!(np_lyrics_off))
+            .set_visible(cx, !state.lyrics_open);
+        ui.view(cx, ids!(np_lyrics_on))
+            .set_visible(cx, state.lyrics_open);
+
+        let shuf_on = st.shuffle || st.smart_shuffle;
+        ui.view(cx, ids!(np_shuf_off)).set_visible(cx, !shuf_on);
+        ui.view(cx, ids!(np_shuf_on)).set_visible(cx, shuf_on);
+        let rep_on = st.repeat != RepeatMode::None;
+        ui.view(cx, ids!(np_rep_off)).set_visible(cx, !rep_on);
+        ui.view(cx, ids!(np_rep_on)).set_visible(cx, rep_on);
+
+        ui.label(cx, ids!(np_quality_label)).set_text(
+            cx,
+            if st.quality_badge.is_empty() {
+                "Аудио"
+            } else {
+                &st.quality_badge
+            },
+        );
+        ui.label(cx, ids!(np_pos_label))
+            .set_text(cx, &fmt_time(display_pos));
+        ui.label(cx, ids!(np_dur_label))
+            .set_text(cx, &fmt_time(st.duration_secs));
+
+        let resolved_cover = {
+            let snap = render_snapshot().read();
+            tr.cover_url(400)
+                .and_then(|u| snap.cover_paths.get(&u).cloned())
+                .or_else(|| {
+                    tr.cover_url(200)
+                        .and_then(|u| snap.cover_paths.get(&u).cloned())
+                })
+                .or_else(|| st.current_cover_path.clone())
+        };
+        ui.view(cx, ids!(mini_current.cover_wrap.placeholder))
+            .set_visible(cx, resolved_cover.is_none());
+        ui.widget(cx, ids!(mini_current.cover_wrap.mini_cover))
+            .set_visible(cx, resolved_cover.is_some());
+        ui.widget(cx, ids!(art_current.np_cover))
+            .set_visible(cx, resolved_cover.is_some());
+        ui.view(cx, ids!(art_current.np_placeholder))
+            .set_visible(cx, resolved_cover.is_none());
+
+        if let Some(ref p) = resolved_cover {
+            let _ = ui
+                .image(cx, ids!(mini_current.cover_wrap.mini_cover))
+                .load_image_file_by_path_async(cx, p);
+            let _ = ui
+                .image(cx, ids!(art_current.np_cover))
+                .load_image_file_by_path_async(cx, p);
+            let _ = ui
+                .image(cx, ids!(queue_now_cover))
+                .load_image_file_by_path_async(cx, p);
+        } else if let Some(url) = tr.cover_url(400) {
+            let _ = visible_cover(&url);
+        }
+    }
+
+    let guest = st.jam.role == JamRole::Guest;
+    ui.view(cx, ids!(btn_np_more)).set_visible(cx, !guest);
+    ui.label(cx, ids!(np_eq.label)).set_text(
+        cx,
+        if st.settings.eq.enabled {
+            "EQ •"
+        } else {
+            "EQ"
+        },
+    );
+}
+
+pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette) {
+    tint_with_border(
+        cx,
+        ui.widget(cx, ids!(mini_player)),
+        palette.bg_input,
+        palette.border_subtle,
+    );
+    ui.label(cx, ids!(mini_current.mini_title))
+        .set_text_color(cx, palette.text_primary);
+    ui.label(cx, ids!(mini_current.mini_artist))
+        .set_text_color(cx, palette.text_muted);
+
+    let mut np = ui.widget(cx, ids!(now_playing_overlay));
+    script_apply_eval!(cx, np, {
+        draw_bg +: {
+            bg_color: #(palette.bg_outer)
+            glow_color: #(palette.accent_surface)
+        }
+    });
+
+    tint_with_border(
+        cx,
+        ui.widget(cx, ids!(btn_np_play)),
+        palette.accent_primary,
+        palette.accent_hover,
+    );
+    let white_ink = palette.on_accent_hex == 0xffffff;
+    ui.view(cx, ids!(np_ico_play.dark))
+        .set_visible(cx, !white_ink);
+    ui.view(cx, ids!(np_ico_play.light))
+        .set_visible(cx, white_ink);
+    ui.view(cx, ids!(np_ico_pause.dark))
+        .set_visible(cx, !white_ink);
+    ui.view(cx, ids!(np_ico_pause.light))
+        .set_visible(cx, white_ink);
+
+    tint_with_border(
+        cx,
+        ui.widget(cx, ids!(np_quality_pill)),
+        palette.bg_card,
+        palette.border_subtle,
+    );
+    ui.label(cx, ids!(np_quality_label))
+        .set_text_color(cx, palette.text_primary);
+
+    tint_with_border(
+        cx,
+        ui.widget(cx, ids!(np_eq)),
+        palette.bg_card,
+        palette.border_subtle,
+    );
+    ui.label(cx, ids!(np_eq.label))
+        .set_text_color(cx, palette.text_primary);
+
+    tint_with_border(
+        cx,
+        ui.widget(cx, ids!(btn_np_queue)),
+        palette.accent_surface,
+        palette.border_strong,
+    );
+    ui.label(cx, ids!(btn_np_queue.label))
+        .set_text_color(cx, palette.text_primary);
+
+    tint_with_border(
+        cx,
+        ui.widget(cx, ids!(btn_np_offline)),
+        palette.bg_elevated,
+        palette.border_subtle,
+    );
+    ui.label(cx, ids!(btn_np_offline.label))
+        .set_text_color(cx, palette.text_primary);
+
+    tint_with_border(
+        cx,
+        ui.widget(cx, ids!(lyrics_return)),
+        palette.bg_elevated,
+        palette.border_subtle,
+    );
+    ui.label(cx, ids!(lyrics_return.label))
+        .set_text_color(cx, palette.text_primary);
+    tint_with_border(
+        cx,
+        ui.widget(cx, ids!(lyrics_retry)),
+        palette.bg_elevated,
+        palette.border_subtle,
+    );
+    ui.label(cx, ids!(lyrics_retry.label))
+        .set_text_color(cx, palette.text_primary);
+
+    ui.widget(cx, ids!(mini_progress)).redraw(cx);
+    ui.widget(cx, ids!(np_seek)).redraw(cx);
+}

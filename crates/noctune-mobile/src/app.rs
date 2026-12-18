@@ -32,7 +32,10 @@ script_mod! {
                 body +: {
                     width: Fill height: Fill
                     flow: Overlay
-                    mod.widgets.AppShellRoot{}
+                    interface_host := View{
+                        width: Fill height: Fill flow: Overlay
+                        classic_layout := mod.widgets.ClassicAppShellRoot{}
+                    }
                 }
             }
         }
@@ -664,6 +667,12 @@ impl App {
             return;
         };
         match value {
+            ChoiceValue::Interface(interface) => {
+                if self.state.interface == interface || !self.show_interface(cx, interface) {
+                    return;
+                }
+                core.mutate_settings(|settings| settings.switch_mobile_interface(interface));
+            }
             ChoiceValue::SleepMenu => {
                 let st = core.state.read();
                 let mut options = vec![ChoiceEntry::new(
@@ -718,7 +727,7 @@ impl App {
             ChoiceValue::Coat(coat) => core.mutate_settings(|s| s.holiday_cat_coat = coat),
             ChoiceValue::ResetEq => core.set_eq(EqSettings::flat()),
             ChoiceValue::ResetColors => {
-                let (accent, bg) = noctune_cache::AppSettings::mobile_theme_defaults();
+                let (accent, bg) = self.state.interface.default_colors();
                 core.set_theme(accent.into(), bg.into());
             }
             ChoiceValue::Logout => {
@@ -1718,6 +1727,31 @@ impl App {
         }
     }
 
+    // The window, audio engine and asynchronous work outlive an interface change.
+    fn show_interface(&mut self, cx: &mut Cx, interface: crate::state::MobileInterface) -> bool {
+        if self.state.interface == interface {
+            return true;
+        }
+        let query = screens::search::query_text(&self.ui, cx);
+        if !screens::replace_layout(&self.ui, cx, interface) {
+            self.show_toast(cx, "Не удалось открыть интерфейс");
+            return false;
+        }
+        cx.set_key_focus(Area::Empty);
+        cx.hide_text_ime();
+        self.state.interface = interface;
+        self.state.palette_key = None;
+        self.state.playback_stamp = None;
+        self.state.carousel = None;
+        self.sheet_driver = Default::default();
+        self.player_driver = Default::default();
+        if !query.is_empty() {
+            self.ui.text_input(cx, ids!(search_field.input)).set_text(cx, &query);
+        }
+        self.ui.view(cx, ids!(auth_overlay)).set_visible(cx, self.state.auth_visible);
+        true
+    }
+
     fn sync_ui(&mut self, cx: &mut Cx) {
         if self.state.metrics.enabled {
             self.state.metrics.syncs += 1;
@@ -1726,6 +1760,10 @@ impl App {
             screens::sync_all(&self.ui, cx, &self.state, None);
             return;
         };
+        let interface = core.state.read().settings.mobile_interface;
+        if !self.show_interface(cx, interface) {
+            return;
+        }
         let live_pos = core.live_position_secs();
         let date = chrono::Local::now().date_naive();
         self.state.local_date = Some(date);
@@ -2232,6 +2270,23 @@ mod tests {
             );
             App::script_from_value(vm, value)
         });
+        assert!(screens::is_classic(&app.ui, &mut cx));
+        let window = app.ui.widget(&mut cx, ids!(main_window)).widget_uid();
+        for interface in [
+            crate::state::MobileInterface::Monolith,
+            crate::state::MobileInterface::Classic,
+            crate::state::MobileInterface::Monolith,
+        ] {
+            assert!(app.show_interface(&mut cx, interface));
+            app.navigate(&mut cx, NavRoute::Settings);
+            let classic = interface == crate::state::MobileInterface::Classic;
+            assert_eq!(screens::is_classic(&app.ui, &mut cx), classic);
+            assert_eq!(app.ui.widget(&mut cx, ids!(main_window)).widget_uid(), window);
+            assert_ne!(app.ui.widget(&mut cx, ids!(pref_interface.press_pad)).widget_uid(), WidgetUid(0));
+            assert_eq!(app.ui.widget(&mut cx, ids!(shortcut_search)).widget_uid() != WidgetUid(0), classic);
+            assert_eq!(app.ui.widget(&mut cx, ids!(nav_search)).widget_uid() != WidgetUid(0), !classic);
+        }
+        app.navigate(&mut cx, NavRoute::Home);
         for id in [
             ids!(nav_search.press_pad) as &[LiveId],
             ids!(nav_library.press_pad),

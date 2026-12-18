@@ -1,5 +1,8 @@
 //! Search screen (M9 Monolith): frameless search field, 4 underlined category tabs, status header, and `SearchList`.
 
+#[path = "classic/search.rs"]
+pub(crate) mod classic;
+
 use crate::gestures::Contact;
 use crate::runtime;
 use crate::state::{render_snapshot, ChoiceEntry, ChoiceValue, EntryAction, MobileState, UiAction};
@@ -165,6 +168,10 @@ pub(crate) fn clear(ui: &WidgetRef, cx: &mut Cx, state: &mut MobileState) {
 }
 
 pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, _core: Option<&PlayerCore>) {
+    if state.interface == crate::state::MobileInterface::Classic {
+        classic::sync(ui, cx, state, _core);
+        return;
+    }
     for (i, id) in [
         ids!(filter_0),
         ids!(filter_1),
@@ -227,6 +234,10 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, _core: Opti
 }
 
 pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette) {
+    if crate::screens::is_classic(ui, cx) {
+        classic::apply_palette(ui, cx, palette);
+        return;
+    }
     tint(cx, ui.widget(cx, ids!(page_search)), palette.bg_outer);
     ui.label(cx, ids!(search_title))
         .set_text_color(cx, palette.text_primary);

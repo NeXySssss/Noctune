@@ -1,5 +1,8 @@
 //! Library screen: M7 (Likes, Playlists/Folders + Vinyl Shelf, Offline, History) and M8 (Opened Playlist).
 
+#[path = "classic/library.rs"]
+pub(crate) mod classic;
+
 use crate::gestures::Contact;
 use crate::runtime;
 use crate::state::{
@@ -418,6 +421,10 @@ fn format_offline_tab_label(bytes: u64) -> String {
 }
 
 pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Option<&PlayerCore>) {
+    if state.interface == crate::state::MobileInterface::Classic {
+        classic::sync(ui, cx, state, core);
+        return;
+    }
     let empty_message = match state.active_lib_sub() {
         _ if state.moving_playlist.is_some() => {
             "Назовите папку. Плейлист переместится после создания."
@@ -666,6 +673,10 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Optio
 }
 
 pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette) {
+    if crate::screens::is_classic(ui, cx) {
+        classic::apply_palette(ui, cx, palette);
+        return;
+    }
     tint(cx, ui.widget(cx, ids!(page_library)), palette.bg_outer);
     ui.label(cx, ids!(lib_header_label))
         .set_text_color(cx, palette.text_primary);

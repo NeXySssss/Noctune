@@ -8,6 +8,7 @@ use noctune_api::{
     AudioQuality, LandingResponse, Playlist, SearchResponse, Track, TrackLyrics,
 };
 use noctune_audio::{DjSetMode, DjTransitionStyle, EqSettings};
+pub use noctune_cache::settings::MobileInterface;
 use noctune_cache::settings::CatCoat;
 use noctune_cache::RepeatMode;
 use noctune_core::{AiPlaylistRequest, PlayerUiState};
@@ -179,6 +180,7 @@ pub enum QueueChoice {
 
 #[derive(Clone, PartialEq)]
 pub enum ChoiceValue {
+    Interface(MobileInterface),
     Library(LibraryMode),
     Quality(AudioQuality),
     Preset(&'static str),
@@ -529,6 +531,7 @@ pub type PlaybackStamp = (
 
 pub struct MobileState {
     pub route: NavRoute,
+    pub interface: MobileInterface,
     pub lib_sub: LibrarySubTab,
     pub lib_positions: [(usize, f64); 4],
     pub eq_origin: Option<NavRoute>,
@@ -600,6 +603,7 @@ impl Default for MobileState {
         studio.request.track_count = 25;
         Self {
             route: NavRoute::Home,
+            interface: MobileInterface::default(),
             lib_sub: LibrarySubTab::Likes,
             lib_positions: [(0, 0.0); 4],
             eq_origin: None,
@@ -703,7 +707,10 @@ impl MobileState {
 
     /// Resolve and apply theme palette. Returns `true` if the resolved palette changed.
     pub fn apply_palette(&mut self, accent_id: &str, bg_id: &str) -> bool {
-        let resolved = ThemePalette::resolve(accent_id, bg_id);
+        let resolved = match self.interface {
+            MobileInterface::Classic => ThemePalette::classic(accent_id, bg_id),
+            MobileInterface::Monolith => ThemePalette::resolve(accent_id, bg_id),
+        };
         let key = resolved.key();
         if self.palette_key == Some(key) {
             return false;

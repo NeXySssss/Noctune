@@ -297,6 +297,23 @@ pub enum CatCoat {
     Random,
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MobileInterface {
+    #[default]
+    Classic,
+    Monolith,
+}
+
+impl MobileInterface {
+    pub fn default_colors(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Classic => ("gold", "obsidian"),
+            Self::Monolith => AppSettings::mobile_theme_defaults(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
@@ -337,6 +354,9 @@ pub struct AppSettings {
     pub snow_effect: bool,
     pub mobile_reduce_motion: bool,
     pub mobile_nav_labels: bool,
+    pub mobile_interface: MobileInterface,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mobile_alternate_theme: Option<(String, String)>,
     pub mobile_follow_lyrics: bool,
     pub mobile_lyrics_offset_ms: i32,
     pub last_fireworks_year: Option<i32>,
@@ -357,7 +377,22 @@ pub struct AppSettings {
 }
 
 impl AppSettings {
-    /// Default accent and background presets for mobile (`"amber"`, `"monolith"`).
+    pub fn switch_mobile_interface(&mut self, next: MobileInterface) {
+        if self.mobile_interface == next {
+            return;
+        }
+        let (accent, bg) = self.mobile_alternate_theme.take().unwrap_or_else(|| {
+            let (accent, bg) = next.default_colors();
+            (accent.to_owned(), bg.to_owned())
+        });
+        self.mobile_alternate_theme = Some((
+            std::mem::replace(&mut self.theme_accent, accent),
+            std::mem::replace(&mut self.theme_bg, bg),
+        ));
+        self.mobile_interface = next;
+    }
+
+    /// Default accent and background for Monolith.
     pub fn mobile_theme_defaults() -> (&'static str, &'static str) {
         ("amber", "monolith")
     }
@@ -398,18 +433,8 @@ impl Default for AppSettings {
             discord_show_cover: true,
             discord_show_time: true,
             ui_scale: 1.0,
-            theme_accent: if cfg!(target_os = "android") {
-                "amber"
-            } else {
-                "gold"
-            }
-            .to_string(),
-            theme_bg: if cfg!(target_os = "android") {
-                "monolith"
-            } else {
-                "obsidian"
-            }
-            .to_string(),
+            theme_accent: "gold".to_owned(),
+            theme_bg: "obsidian".to_owned(),
             layout_mode: LayoutMode::Classic,
             holiday_lights: true,
             holiday_cat_repairs: true,
@@ -418,6 +443,8 @@ impl Default for AppSettings {
             snow_effect: true,
             mobile_reduce_motion: false,
             mobile_nav_labels: false,
+            mobile_interface: MobileInterface::default(),
+            mobile_alternate_theme: None,
             mobile_follow_lyrics: true,
             mobile_lyrics_offset_ms: 180,
             last_fireworks_year: None,
@@ -1130,15 +1157,32 @@ mod tests {
     }
 
     #[test]
+    fn mobile_layout_survives_restart_and_keeps_each_palette() {
+        use super::MobileInterface;
+        let mut settings: AppSettings = serde_json::from_str(
+            r#"{"theme_accent":"cyan","theme_bg":"midnight","mobile_nav_labels":true}"#,
+        ).unwrap();
+        assert_eq!(settings.mobile_interface, MobileInterface::Classic);
+        settings.switch_mobile_interface(MobileInterface::Monolith);
+        assert_eq!(settings.theme_accent, "amber");
+        settings.theme_accent = "crimson".into();
+        settings.switch_mobile_interface(MobileInterface::Monolith);
+        let mut saved: AppSettings =
+            serde_json::from_str(&serde_json::to_string(&settings).unwrap()).unwrap();
+        assert_eq!(saved.mobile_interface, MobileInterface::Monolith);
+        saved.switch_mobile_interface(MobileInterface::Classic);
+        assert_eq!(saved.theme_accent, "cyan");
+        assert_eq!(saved.theme_bg, "midnight");
+        assert!(saved.mobile_nav_labels);
+        saved.switch_mobile_interface(MobileInterface::Monolith);
+        assert_eq!(saved.theme_accent, "crimson");
+    }
+
+    #[test]
     fn mobile_and_desktop_theme_defaults_preserve_compatibility() {
         assert_eq!(AppSettings::mobile_theme_defaults(), ("amber", "monolith"));
         let defaults = AppSettings::default();
-        if cfg!(target_os = "android") {
-            assert_eq!(defaults.theme_accent, "amber");
-            assert_eq!(defaults.theme_bg, "monolith");
-        } else {
-            assert_eq!(defaults.theme_accent, "gold");
-            assert_eq!(defaults.theme_bg, "obsidian");
-        }
+        assert_eq!(defaults.theme_accent, "gold");
+        assert_eq!(defaults.theme_bg, "obsidian");
     }
 }

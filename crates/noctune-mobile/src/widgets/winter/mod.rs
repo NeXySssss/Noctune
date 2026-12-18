@@ -335,6 +335,12 @@ impl Widget for Winter {
     }
 
     fn draw_walk(&mut self, cx: &mut Cx2d, _: &mut Scope, walk: Walk) -> DrawStep {
+        if self.bulbs && super::outside_viewport(cx, walk) {
+            self.frame = None;
+            self.last = 0.0;
+            cx.walk_turtle_with_area(&mut self.area, walk);
+            return DrawStep::done();
+        }
         cx.begin_turtle(walk, self.layout);
         let rect = cx.turtle().rect();
         let (reduce_motion, cat_enabled, cat_coat, snap_playing) = {

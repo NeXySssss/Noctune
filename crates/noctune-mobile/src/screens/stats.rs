@@ -1,5 +1,8 @@
 //! Listening Stats screen (M13): matte 24h hero card, frameless rankings, and local tracking toggle.
 
+#[path = "classic/stats.rs"]
+pub(crate) mod classic;
+
 use crate::runtime;
 use crate::state::{render_snapshot, MobileState, NavRoute, UiAction};
 use crate::theme::ThemePalette;
@@ -231,6 +234,10 @@ script_mod! {
 }
 
 pub(crate) fn set_loading(ui: &WidgetRef, cx: &mut Cx, days: Option<i64>) {
+    if crate::screens::is_classic(ui, cx) {
+        classic::set_loading(ui, cx, days);
+        return;
+    }
     set_seg_active(ui, cx, ids!(range_0), days == Some(7));
     set_seg_active(ui, cx, ids!(range_1), days == Some(30));
     set_seg_active(ui, cx, ids!(range_2), days.is_none());
@@ -244,6 +251,10 @@ pub(crate) fn set_loading(ui: &WidgetRef, cx: &mut Cx, days: Option<i64>) {
 }
 
 pub(crate) fn render_report(ui: &WidgetRef, cx: &mut Cx, report: &ListeningStatsReport) {
+    if crate::screens::is_classic(ui, cx) {
+        classic::render_report(ui, cx, report);
+        return;
+    }
     let palette = render_snapshot().read().palette;
     ui.view(cx, ids!(stats_rankings)).set_visible(cx, true);
     render_snapshot().write().hourly_counts = report.hourly_plays;
@@ -405,6 +416,10 @@ pub(crate) fn render_report(ui: &WidgetRef, cx: &mut Cx, report: &ListeningStats
 }
 
 pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Option<&PlayerCore>) {
+    if state.interface == crate::state::MobileInterface::Classic {
+        classic::sync(ui, cx, state, core);
+        return;
+    }
     set_seg_active(ui, cx, ids!(range_0), state.stats_days == Some(7));
     set_seg_active(ui, cx, ids!(range_1), state.stats_days == Some(30));
     set_seg_active(ui, cx, ids!(range_2), state.stats_days.is_none());
@@ -416,6 +431,10 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Optio
 }
 
 pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette) {
+    if crate::screens::is_classic(ui, cx) {
+        classic::apply_palette(ui, cx, palette);
+        return;
+    }
     tint(cx, ui.widget(cx, ids!(page_stats)), palette.bg_outer);
     ui.label(cx, ids!(stats_heading))
         .set_text_color(cx, palette.ivory);

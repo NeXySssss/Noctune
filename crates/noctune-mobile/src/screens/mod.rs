@@ -1,5 +1,8 @@
 //! Mobile screen modules, unified `AppShellRoot` composition, palette propagation, and route switching.
 
+#[path = "classic/shell.rs"]
+pub(crate) mod classic;
+
 pub mod dj;
 pub mod equalizer;
 pub mod home;
@@ -307,6 +310,64 @@ pub(crate) fn script_mod(vm: &mut ScriptVm) {
     player::script_mod(vm);
     overlays::script_mod(vm);
     dsl::script_mod(vm);
+
+    // Keep the templates separate. Only the chosen tree owns widgets, timers and textures.
+    crate::widgets::primitives::classic::script_mod(vm);
+    crate::widgets::lists::classic::script_mod(vm);
+    home::classic::script_mod(vm);
+    search::classic::script_mod(vm);
+    library::classic::script_mod(vm);
+    studio::classic::script_mod(vm);
+    stats::classic::script_mod(vm);
+    jam::classic::script_mod(vm);
+    settings::classic::script_mod(vm);
+    equalizer::classic::script_mod(vm);
+    queue::classic::script_mod(vm);
+    dj::classic::script_mod(vm);
+    player::classic::script_mod(vm);
+    overlays::classic::script_mod(vm);
+    classic::script_mod(vm);
+}
+
+pub(crate) fn is_classic(ui: &WidgetRef, cx: &mut Cx) -> bool {
+    ui.widget(cx, ids!(classic_layout)).widget_uid() != WidgetUid(0)
+}
+
+pub(crate) fn replace_layout(
+    ui: &WidgetRef,
+    cx: &mut Cx,
+    interface: crate::state::MobileInterface,
+) -> bool {
+    use crate::state::MobileInterface;
+
+    let host = ui.view(cx, ids!(interface_host));
+    let uid = host.widget_uid();
+    let (name, root) = cx.with_vm(|vm| {
+        let (name, template) = match interface {
+            MobileInterface::Classic => (
+                id!(classic_layout),
+                script_eval!(vm, { mod.widgets.ClassicAppShellRoot{} }),
+            ),
+            MobileInterface::Monolith => (
+                id!(monolith_layout),
+                script_eval!(vm, { mod.widgets.AppShellRoot{} }),
+            ),
+        };
+        (name, WidgetRef::script_from_value(vm, template))
+    });
+    if root.widget_uid() == WidgetUid(0) {
+        return false;
+    }
+    {
+        let Some(mut view) = host.borrow_mut() else { return false };
+        view.children.clear();
+        view.children.push((name, root.clone()));
+    }
+    cx.widget_query_invalidation_event = Some(cx.event_id());
+    cx.widget_tree_mark_dirty(uid);
+    cx.widget_tree_insert_child_deep(uid, name, root);
+    cx.redraw_all();
+    true
 }
 
 pub(crate) fn apply_switch_palette(
@@ -416,7 +477,16 @@ pub(crate) fn apply_palette_all(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePale
     dj::apply_palette(ui, cx, palette);
     player::apply_palette(ui, cx, palette);
     overlays::apply_palette(ui, cx, palette);
-    apply_monolith_deck_palette(ui, cx, palette);
+    if is_classic(ui, cx) {
+        tint(cx, ui.widget(cx, ids!(shell_view)), palette.bg_outer);
+        for id in NAV_ITEMS {
+            let item = ui.widget(cx, id);
+            item.label(cx, ids!(selected.caption)).set_text_color(cx, palette.accent_primary);
+            item.label(cx, ids!(idle.caption)).set_text_color(cx, palette.text_muted);
+        }
+    } else {
+        apply_monolith_deck_palette(ui, cx, palette);
+    }
 }
 
 pub(crate) fn apply_route_visibility(ui: &WidgetRef, cx: &mut Cx, state: &MobileState) {
@@ -456,7 +526,8 @@ pub(crate) fn apply_route_visibility(ui: &WidgetRef, cx: &mut Cx, state: &Mobile
         selected,
         NavRoute::Home | NavRoute::Studio | NavRoute::Stats | NavRoute::Tree
     );
-    set_tab_active(ui, cx, ids!(nav_home), home);
+    let classic = state.interface == crate::state::MobileInterface::Classic;
+    set_tab_active(ui, cx, ids!(nav_home), home || (classic && selected == NavRoute::Search));
     set_tab_active(ui, cx, ids!(nav_search), selected == NavRoute::Search);
     set_tab_active(ui, cx, ids!(nav_library), selected == NavRoute::Library);
     set_tab_active(ui, cx, ids!(nav_jam), selected == NavRoute::Jam);
@@ -467,10 +538,12 @@ pub(crate) fn apply_route_visibility(ui: &WidgetRef, cx: &mut Cx, state: &Mobile
         matches!(selected, NavRoute::Settings | NavRoute::Equalizer),
     );
 
-    let has_track = runtime::get_core()
-        .map(|c| c.state.read().current_track.is_some())
-        .unwrap_or_else(|| render_snapshot().read().current_track_id.is_some());
-    apply_monolith_deck_visibility(ui, cx, route, has_track);
+    if !classic {
+        let has_track = runtime::get_core()
+            .map(|c| c.state.read().current_track.is_some())
+            .unwrap_or_else(|| render_snapshot().read().current_track_id.is_some());
+        apply_monolith_deck_visibility(ui, cx, route, has_track);
+    }
 
     render_snapshot().write().wave_visible =
         !state.suspended && route == NavRoute::Home && !state.now_playing_open && !state.auth_visible;
@@ -523,10 +596,14 @@ pub(crate) fn sync_all(
         NavRoute::DjMix => dj::sync(ui, cx, state, core),
     }
     player::sync(ui, cx, state, core);
-    let has_track = core
-        .map(|c| c.state.read().current_track.is_some())
-        .unwrap_or_else(|| render_snapshot().read().current_track_id.is_some());
-    apply_monolith_deck_visibility(ui, cx, state.route, has_track);
+    if state.interface == crate::state::MobileInterface::Classic {
+        let captions = core.is_some_and(|c| c.state.read().settings.mobile_nav_labels);
+        for id in NAV_ITEMS {
+            let tab = ui.widget(cx, id);
+            tab.widget(cx, ids!(idle.caption)).set_visible(cx, captions);
+            tab.widget(cx, ids!(selected.caption)).set_visible(cx, captions);
+        }
+    }
     overlays::sync(ui, cx, state, core);
     apply_toast_placement(ui, cx, state.now_playing_open);
 }

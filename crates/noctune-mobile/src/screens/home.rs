@@ -1,5 +1,8 @@
 //! Home screen (M1 Главная): Noctune Monolith header, matte WaveHero, frameless Collection rows, and vinyl shelves.
 
+#[path = "classic/home.rs"]
+pub(crate) mod classic;
+
 use crate::gestures::Contact;
 use crate::runtime;
 use crate::state::{LibrarySubTab, MobileState, NavRoute, UiAction, plural_ru, render_snapshot};
@@ -325,7 +328,7 @@ impl HomeBody {
             hero.walk.margin.right = gutter;
         }
         if let Some(mut brand) = self.view.label(cx, ids!(brand)).borrow_mut() {
-            brand.draw_text.text_style.font_size = if ultra_narrow { 21.0 } else { 28.0 };
+            brand.draw_text.text_style.font_size = if ultra_narrow { 16.0 } else if narrow { 20.0 } else { 23.0 };
         }
         if let Some(mut tune_wrap) = self
             .view
@@ -424,6 +427,10 @@ fn show_wave_preview(ui: &WidgetRef, cx: &mut Cx, track: Option<&Track>, liked: 
 }
 
 pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Option<&PlayerCore>) {
+    if state.interface == crate::state::MobileInterface::Classic {
+        classic::sync(ui, cx, state, core);
+        return;
+    }
     let show_tree = core.is_some_and(|c| {
         c.state
             .read()
@@ -520,6 +527,10 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Optio
 }
 
 pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette) {
+    if crate::screens::is_classic(ui, cx) {
+        classic::apply_palette(ui, cx, palette);
+        return;
+    }
     ui.label(cx, ids!(brand)).set_text_color(cx, palette.ivory);
     ui.label(cx, ids!(home_quality_lbl))
         .set_text_color(cx, palette.text_secondary);
@@ -598,6 +609,9 @@ pub(crate) fn handle_actions(
         .as_ref()
         .is_some_and(|c| c.state.read().jam.role == JamRole::Guest);
 
+    if tapped(ui.widget(cx, ids!(shortcut_search)), actions, cx) {
+        return vec![UiAction::Navigate(NavRoute::Search)];
+    }
     if tapped(ui.widget(cx, ids!(shortcut_tree)), actions, cx) {
         return vec![UiAction::Navigate(NavRoute::Tree)];
     }

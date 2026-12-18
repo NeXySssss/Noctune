@@ -1,5 +1,8 @@
 //! AI Playlist Generator & Rotor Wave Mixer screen (M5 & M6 Monolith).
 
+#[path = "classic/studio.rs"]
+pub(crate) mod classic;
+
 use crate::runtime;
 use crate::state::{plural_ru, render_snapshot, ChoiceEntry, ChoiceValue, MobileState, NavRoute, UiAction};
 use crate::theme::ThemePalette;
@@ -767,6 +770,10 @@ fn first_char_upper(s: &str, fallback: &str) -> String {
 }
 
 pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Option<&PlayerCore>) {
+    if state.interface == crate::state::MobileInterface::Classic {
+        classic::sync(ui, cx, state, core);
+        return;
+    }
     let st = core
         .map(|c| c.state.read().clone())
         .unwrap_or_else(PlayerUiState::default);
@@ -1197,6 +1204,10 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Optio
 }
 
 pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette) {
+    if crate::screens::is_classic(ui, cx) {
+        classic::apply_palette(ui, cx, palette);
+        return;
+    }
     tint(cx, ui.widget(cx, ids!(page_studio)), palette.bg_outer);
 
     for (tab_id, _) in [(ids!(tab_studio_wave), false), (ids!(tab_studio_ai), true)] {

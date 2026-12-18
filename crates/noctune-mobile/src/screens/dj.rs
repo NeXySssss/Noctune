@@ -1,5 +1,8 @@
 //! DJ Mix settings screen (M10): live crossfade curve, 1-tap style/mode/duration segments, beatmatch, and PlayerRail.
 
+#[path = "classic/dj.rs"]
+pub(crate) mod classic;
+
 use crate::runtime;
 use crate::screens::{
     apply_player_rail_palette, handle_player_rail_actions, set_player_rail_active,
@@ -254,6 +257,10 @@ pub(crate) fn sync_state(
     state: &MobileState,
     st: &PlayerUiState,
 ) {
+    if state.interface == crate::state::MobileInterface::Classic {
+        classic::sync_state(ui, cx, state, st);
+        return;
+    }
     if state.route != NavRoute::DjMix {
         return;
     }
@@ -320,6 +327,10 @@ pub(crate) fn sync(
     state: &MobileState,
     core: Option<&PlayerCore>,
 ) {
+    if state.interface == crate::state::MobileInterface::Classic {
+        classic::sync(ui, cx, state, core);
+        return;
+    }
     if let Some(core) = core {
         let st = core.state.read();
         sync_state(ui, cx, state, &st);
@@ -333,6 +344,10 @@ pub(crate) fn sync(
 }
 
 pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette) {
+    if crate::screens::is_classic(ui, cx) {
+        classic::apply_palette(ui, cx, palette);
+        return;
+    }
     ui.label(cx, ids!(dj_title)).set_text_color(cx, palette.ivory);
     ui.label(cx, ids!(dj_subtitle))
         .set_text_color(cx, palette.text_secondary);
@@ -458,6 +473,9 @@ pub(crate) fn handle_actions(
     actions: &Actions,
     state: &mut MobileState,
 ) -> Vec<UiAction> {
+    if state.interface == crate::state::MobileInterface::Classic {
+        return classic::handle_actions(ui, cx, actions, state);
+    }
     if state.route != NavRoute::DjMix {
         return Vec::new();
     }

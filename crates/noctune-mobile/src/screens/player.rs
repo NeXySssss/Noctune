@@ -1,6 +1,9 @@
 //! MiniPlayerView (MonolithDeck top strip) and responsive NowPlayingOverlay (M2 Плеер & M3 Текст,
 //! fixed 2-line caption reserve, CarouselMotion, PlayerSlideMotion, KaraokeFollower, and PlayerRail).
 
+#[path = "classic/player.rs"]
+pub(crate) mod classic;
+
 use crate::gestures::{carousel_commit, pull_destination_with_velocity, pull_offset, Contact};
 use crate::motion::{
     carousel_neighbor, slide_progress, CarouselMotion, CarouselStep, PlayerSlideMotion,
@@ -1483,6 +1486,10 @@ pub(crate) fn sync(
     state: &MobileState,
     core: Option<&PlayerCore>,
 ) {
+    if state.interface == crate::state::MobileInterface::Classic {
+        classic::sync(ui, cx, state, core);
+        return;
+    }
     let lyrics_open = state.lyrics_open;
     ui.view(cx, ids!(drag_handle)).set_visible(cx, !lyrics_open);
     ui.view(cx, ids!(np_top_bar)).set_visible(cx, !lyrics_open);
@@ -1680,6 +1687,10 @@ pub(crate) fn sync(
 }
 
 pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette) {
+    if crate::screens::is_classic(ui, cx) {
+        classic::apply_palette(ui, cx, palette);
+        return;
+    }
     tint_with_border(
         cx,
         ui.widget(cx, ids!(mini_player)),
@@ -1835,6 +1846,14 @@ pub(crate) fn handle_actions(
         }
     }
 
+    if state.now_playing_open && state.interface == crate::state::MobileInterface::Classic {
+        if tapped(ui.widget(cx, ids!(btn_np_lyrics)), actions, cx) {
+            return vec![UiAction::ToggleLyrics];
+        }
+        if tapped(ui.widget(cx, ids!(btn_np_queue)), actions, cx) {
+            return vec![UiAction::SwitchPlayerRail(PlayerRailTarget::Queue)];
+        }
+    }
     if state.now_playing_open && tapped(ui.widget(cx, ids!(np_eq)), actions, cx) {
         return vec![UiAction::SwitchPlayerRail(PlayerRailTarget::Equalizer)];
     }

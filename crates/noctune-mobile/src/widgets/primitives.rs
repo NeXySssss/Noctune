@@ -1,5 +1,8 @@
 //! Reusable Monolith Makepad DSL primitives, buttons, cards, rows, progress hairline, PlayerRail, and vector icons.
 
+#[path = "classic/primitives.rs"]
+pub(crate) mod classic;
+
 use crate::runtime;
 use crate::state::render_snapshot;
 use crate::theme::{srgba, ThemePalette};
@@ -115,8 +118,19 @@ script_mod! {
             let sdf = Sdf2d.viewport(self.pos * self.rect_size)
             let w = self.rect_size.x
             let h = self.rect_size.y
+            if h > 8.0 {
+                let px = self.pos * self.rect_size
+                let half = self.rect_size * 0.5
+                let radius = min(24.0, half.y)
+                let q = abs(px - half) - half + vec2(radius, radius)
+                let edge = length(max(q, vec2(0.0, 0.0)))
+                let mask = 1.0 - smoothstep(radius - 1.5, radius - 0.5, edge)
+                let fill = clamp(self.progress * w - px.x + 0.5, 0.0, 1.0)
+                let alpha = fill * mask * 0.22
+                return vec4(alpha, alpha, alpha, alpha)
+            }
             let bar_h = min(2.0, h)
-            let inset = if h > 8.0 min(h * 0.35, 20.0) else 0.0
+            let inset = 0.0
             let bar_w = max(w - inset * 2.0, 1.0)
             let y = 0.0
             let p = clamp(self.progress, 0.0, 1.0)

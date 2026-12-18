@@ -1,5 +1,8 @@
 //! Settings screen (M14): frameless Monolith sections, swatch accent row, devices, winter, and Android Auto status.
 
+#[path = "classic/settings.rs"]
+pub(crate) mod classic;
+
 use crate::state::{
     eq_preset_ru, render_snapshot, ChoiceEntry, ChoiceValue, LibrarySubTab, MobileState, NavRoute,
     UiAction,
@@ -48,7 +51,8 @@ const HEADING_IDS: [&[LiveId]; 4] = [
     ids!(settings_heading_winter),
 ];
 
-const PREF_IDS: [&[LiveId]; 22] = [
+const PREF_IDS: [&[LiveId]; 23] = [
+    ids!(pref_interface),
     ids!(pref_quality),
     ids!(btn_norm_toggle),
     ids!(pref_fade),
@@ -176,6 +180,11 @@ script_mod! {
             }
 
             settings_heading_theme := SettingsHeading{ text: "ОФОРМЛЕНИЕ И ТЕКСТ" }
+            pref_interface := Preference{
+                pref_col.row.title_col.name.text: "Интерфейс"
+                pref_col.row.value.text: "Monolith"
+                press_pad.a11y_name: "Интерфейс"
+            }
             pref_accent := Preference{
                 pref_col.row.title_col.name.text: "Акцент"
                 pref_col.row.swatch.visible: true
@@ -328,6 +337,10 @@ pub(crate) fn sync_preferences(
     metrics_enabled: bool,
     perf_summary: Option<&str>,
 ) {
+    if crate::screens::is_classic(ui, cx) {
+        classic::sync_preferences(ui, cx, s, metrics_enabled, perf_summary);
+        return;
+    }
     render_snapshot().write().reduce_motion = s.mobile_reduce_motion;
     let accent = ACCENT_PRESETS
         .iter()
@@ -415,6 +428,10 @@ pub(crate) fn sync(
     state: &MobileState,
     core: Option<&PlayerCore>,
 ) {
+    if state.interface == crate::state::MobileInterface::Classic {
+        classic::sync(ui, cx, state, core);
+        return;
+    }
     if let Some((covers, offline)) = state.storage_sizes {
         for (id, bytes) in [
             (ids!(pref_clear.value), covers),
@@ -527,6 +544,10 @@ pub(crate) fn sync(
 }
 
 pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette) {
+    if crate::screens::is_classic(ui, cx) {
+        classic::apply_palette(ui, cx, palette);
+        return;
+    }
     tint(cx, ui.widget(cx, ids!(page_settings)), palette.bg_outer);
     ui.label(cx, ids!(settings_title))
         .set_text_color(cx, palette.ivory);
@@ -648,6 +669,23 @@ pub(crate) fn handle_actions(
         state.eq_from_player = false;
         state.eq_origin = Some(state.route);
         return vec![UiAction::Navigate(NavRoute::Equalizer)];
+    }
+    if tap!(pref_interface) {
+        use crate::state::MobileInterface::{Classic, Monolith};
+        return vec![UiAction::OpenChoices {
+            title: "Интерфейс".into(),
+            hint: "У каждого варианта свои цвета".into(),
+            options: [(Classic, "Классический"), (Monolith, "Monolith")]
+                .into_iter()
+                .map(|(value, title)| {
+                    ChoiceEntry::new(ChoiceValue::Interface(value), title, state.interface == value)
+                })
+                .collect(),
+        }];
+    }
+    if tap!(pref_nav_labels) {
+        core.mutate_settings(|s| s.mobile_nav_labels = !s.mobile_nav_labels);
+        return vec![UiAction::SyncUi];
     }
     if tap!(pref_quality) {
         return vec![quality_picker_action(core.state.read().settings.quality)];

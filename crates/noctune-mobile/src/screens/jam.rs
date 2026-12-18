@@ -1,5 +1,8 @@
 //! Noctune Jam screen (M12): matte live session card, 42-bar sync wave, join lobby, and toggle.
 
+#[path = "classic/jam.rs"]
+pub(crate) mod classic;
+
 use crate::runtime;
 use crate::state::{plural_ru, MobileState, NavRoute, UiAction};
 use crate::theme::ThemePalette;
@@ -244,6 +247,10 @@ fn current_jam_address(jam: &JamSnapshot) -> &str {
 }
 
 pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Option<&PlayerCore>) {
+    if state.interface == crate::state::MobileInterface::Classic {
+        classic::sync(ui, cx, state, core);
+        return;
+    }
     let (jam, enabled) = if let Some(core) = core {
         let st = core.state.read();
         (st.jam.clone(), st.settings.modules.jam_enabled)
@@ -317,6 +324,10 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Optio
 }
 
 pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette) {
+    if crate::screens::is_classic(ui, cx) {
+        classic::apply_palette(ui, cx, palette);
+        return;
+    }
     tint(cx, ui.widget(cx, ids!(page_jam)), palette.bg_outer);
     ui.label(cx, ids!(jam_heading))
         .set_text_color(cx, palette.ivory);

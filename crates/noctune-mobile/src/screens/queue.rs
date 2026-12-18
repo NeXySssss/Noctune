@@ -1,5 +1,8 @@
 //! Playback Queue screen (M4) with underlined tabs, now-playing row, DJ crossfade bridge, and PlayerRail.
 
+#[path = "classic/queue.rs"]
+pub(crate) mod classic;
+
 use crate::gestures::Contact;
 use crate::runtime;
 use crate::screens::{
@@ -307,6 +310,10 @@ pub(crate) fn sync_state(
     state: &MobileState,
     st: &PlayerUiState,
 ) {
+    if state.interface == crate::state::MobileInterface::Classic {
+        classic::sync_state(ui, cx, state, st);
+        return;
+    }
     let has_current = MobileState::current_in_queue(st);
     {
         let mut snap = render_snapshot().write();
@@ -440,6 +447,10 @@ pub(crate) fn sync(
     state: &MobileState,
     core: Option<&PlayerCore>,
 ) {
+    if state.interface == crate::state::MobileInterface::Classic {
+        classic::sync(ui, cx, state, core);
+        return;
+    }
     if let Some(core) = core {
         let st = core.state.read();
         sync_state(ui, cx, state, &st);
@@ -472,6 +483,10 @@ pub(crate) fn sync(
 }
 
 pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette) {
+    if crate::screens::is_classic(ui, cx) {
+        classic::apply_palette(ui, cx, palette);
+        return;
+    }
     ui.label(cx, ids!(btn_queue_dj.dj_btn_label))
         .set_text_color(cx, palette.accent_primary);
 
@@ -685,6 +700,9 @@ pub(crate) fn handle_actions(
     actions: &Actions,
     state: &mut MobileState,
 ) -> Vec<UiAction> {
+    if state.interface == crate::state::MobileInterface::Classic {
+        return classic::handle_actions(ui, cx, actions, state);
+    }
     if state.route != NavRoute::Queue {
         return Vec::new();
     }
