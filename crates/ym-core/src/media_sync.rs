@@ -664,8 +664,10 @@ impl PlayerCore {
             }
             MobileCommand::PlayMediaId(id) => {
                 if id == "play:wave:default" {
-                    self.start_wave(vec!["user:onyourwave".into()], "Моя волна".into())
-                        .await;
+                    #[cfg(target_os = "android")]
+                    self.resume_mobile_wave().await;
+                    #[cfg(not(target_os = "android"))]
+                    self.start_wave(vec!["user:onyourwave".into()], "Моя волна".into()).await;
                 } else if let Some(rest) = id.strip_prefix("play:wave:preset:") {
                     if let Ok(idx) = rest.parse::<usize>() {
                         let preset = self.state.read().settings.wave_presets.get(idx).cloned();
@@ -734,8 +736,10 @@ impl PlayerCore {
             MobileCommand::SearchAndPlay(query) => {
                 let q = query.trim().to_string();
                 if q.is_empty() {
-                    self.start_wave(vec!["user:onyourwave".into()], "Моя волна".into())
-                        .await;
+                    #[cfg(target_os = "android")]
+                    self.resume_mobile_wave().await;
+                    #[cfg(not(target_os = "android"))]
+                    self.start_wave(vec!["user:onyourwave".into()], "Моя волна".into()).await;
                 } else if let Some(client) = self.client()
                     && let Ok(res) = client.search(&q, "track", 0).await
                         && let Some(tr_res) = res.tracks

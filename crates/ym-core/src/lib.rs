@@ -416,16 +416,34 @@ impl PlayerCore {
         self.rt_handle.spawn_blocking(move || { let _ = session.save(); });
     }
 
+    async fn saved_mobile_wave(uid: u64) -> Option<PlaybackSession> {
+        tokio::task::spawn_blocking(move || PlaybackSession::load_path(saved_queue_path(uid, true)))
+            .await.ok().flatten()
+            .filter(|s| s.wave_active && s.queue_index < s.queue.len())
+    }
+
+    pub async fn mobile_wave_preview(&self) -> Option<Track> {
+        let uid = self.state.read().account.as_ref()?.account.uid;
+        let session = Self::saved_mobile_wave(uid).await?;
+        if self.state.read().account.as_ref()?.account.uid != uid { return None; }
+        session.queue.into_iter().nth(session.queue_index)
+    }
+
     /// Resume the user's station independently of a more recent playlist.
     pub async fn resume_mobile_wave(self: &Arc<Self>) {
+        if self.guard_jam_guest_transport() { return; }
+        if self.state.read().wave_active {
+            self.play();
+            return;
+        }
         let (user, revision, generation) = {
             let st = self.state.read();
             (st.account.as_ref().map(|a| a.account.uid), st.queue_revision,
              self.play_generation.load(std::sync::atomic::Ordering::Acquire))
         };
         let Some(uid) = user else { return };
-        let saved = tokio::task::spawn_blocking(move ||
-            PlaybackSession::load_path(saved_queue_path(uid, true))).await.ok().flatten();
+        let saved = Self::saved_mobile_wave(uid).await;
+        if self.guard_jam_guest_transport() { return; }
         {
             let st = self.state.read();
             if st.account.as_ref().map(|a| a.account.uid) != Some(uid)
@@ -434,7 +452,7 @@ impl PlayerCore {
                 return;
             }
         }
-        let Some(saved) = saved.filter(|s| s.wave_active) else {
+        let Some(saved) = saved else {
             self.start_wave(vec!["user:onyourwave".into()], "Моя волна".into()).await;
             return;
         };

@@ -599,7 +599,7 @@ impl PlayerCore {
         });
     }
 
-    fn guard_jam_guest_transport(&self) -> bool {
+    pub(super) fn guard_jam_guest_transport(&self) -> bool {
         if self.state.read().jam.role == crate::jam::JamRole::Guest {
             self.emit(CoreNotification::Toast(
                 "Воспроизведением управляет хост Jam · треки можно добавить в очередь".into(),

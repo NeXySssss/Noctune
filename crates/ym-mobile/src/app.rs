@@ -1828,6 +1828,35 @@ script_mod! {
                                                 draw_text.text_style: theme.font_regular{font_size: 12.5}
                                             }
 
+                                            wave_resume := RoundedView{
+                                                visible: false width: Fill height: 58
+                                                margin: Inset{left: 20 right: 20}
+                                                flow: Right align: Align{y: 0.5}
+                                                padding: Inset{left: 14 right: 5}
+                                                draw_bg.color: #x1e1e21ed draw_bg.border_radius: 14.5
+                                                btn_wave_resume := TabItem{
+                                                    height: 54
+                                                    View{
+                                                        width: Fill height: Fit flow: Right spacing: 12 align: Align{y: 0.5}
+                                                        IconPlayWhite{width: 18 height: 18}
+                                                        View{
+                                                            width: Fill height: Fit flow: Down spacing: 3
+                                                            resume_title := Label{
+                                                                width: Fill padding: 0 max_lines: 1 text_overflow: Ellipsis
+                                                                draw_text.color: #xffffff draw_text.text_style: theme.font_bold{font_size: 13.0}
+                                                            }
+                                                            resume_artist := Note{max_lines: 1 text_overflow: Ellipsis}
+                                                        }
+                                                    }
+                                                    press_pad := TouchPad{}
+                                                }
+                                                btn_wave_like := TabItem{
+                                                    width: 48 height: 52
+                                                    liked := View{visible: false width: Fit height: Fit IconHeartFilled{}}
+                                                    unliked := View{width: Fit height: Fit IconHeartOutline{}}
+                                                    press_pad := TouchPad{}
+                                                }
+                                            }
                                             btn_wave_tune := RoundedView{
                                                 flow: Overlay
                                                 width: Fit height: 44
@@ -3694,6 +3723,12 @@ pub struct App {
     pending_track: Option<(Track, Option<(usize, u64)>)>,
     #[rust]
     queue_snapshot: Option<u64>,
+    #[rust]
+    wave_owner: Option<u64>,
+    #[rust]
+    wave_preview: Option<Track>,
+    #[rust]
+    wave_read: Option<std::sync::mpsc::Receiver<Option<Track>>>,
 }
 
 #[derive(Default)]
@@ -4266,7 +4301,22 @@ impl App {
 
     }
 
+    fn show_wave_preview(&self, cx: &mut Cx, track: Option<&Track>, liked: bool) {
+        self.ui.view(cx, ids!(wave_resume)).set_visible(cx, track.is_some());
+        if let Some(track) = track {
+            self.ui.label(cx, ids!(resume_title)).set_text(cx, &track.display_title());
+            self.ui.label(cx, ids!(resume_artist)).set_text(cx, &track.artist_names());
+            self.ui.view(cx, ids!(btn_wave_like.liked)).set_visible(cx, liked);
+            self.ui.view(cx, ids!(btn_wave_like.unliked)).set_visible(cx, !liked);
+        }
+    }
+
     fn tick_playback(&mut self, cx: &mut Cx) {
+        if let Some(result) = self.wave_read.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            self.wave_read = None;
+            self.wave_preview = result;
+            self.playback_stamp = None;
+        }
         let Some(core) = runtime::get_core() else { return };
         let (stamp, duration) = {
             let st = core.state.read();
@@ -4367,6 +4417,28 @@ impl App {
         // Home Wave Hero
         #[cfg(target_os = "android")]
         let wants_service = st.current_track.is_some() && (st.is_playing || st.is_buffering);
+        let owner = st.account.as_ref().map(|a| a.account.uid);
+        if self.wave_owner != owner {
+            self.wave_owner = owner;
+            self.wave_preview = None;
+            self.wave_read = None;
+            if owner.is_some() && !st.wave_active {
+                let (tx, rx) = std::sync::mpsc::channel();
+                self.wave_read = Some(rx);
+                let player = core.clone();
+                runtime::spawn(async move {
+                    // Switching accounts or starting a station drops the old receiver.
+                    let _ = tx.send(player.mobile_wave_preview().await);
+                });
+            }
+        }
+        if st.wave_active && owner.is_some() && st.current_track.is_some() {
+            self.wave_read = None;
+            self.wave_preview = st.current_track.clone();
+        }
+        let preview = self.wave_preview.as_ref().filter(|t| !st.wave_active
+            && st.current_track.as_ref().is_none_or(|cur| cur.id != t.id));
+        self.show_wave_preview(cx, preview, preview.is_some_and(|t| st.liked_ids.contains(&t.id)));
         let wave_playing = st.wave_active && st.is_playing;
         self.ui
             .view(cx, ids!(wave_play_ico))
@@ -5276,10 +5348,19 @@ impl MatchEvent for App {
             return;
         }
 
+        if tapped(self.ui.widget(cx, ids!(btn_wave_like)), actions, cx) {
+            if let (Some(core), Some(track)) = (runtime::get_core(), self.wave_preview.clone()) {
+                if core.state.read().account.as_ref().map(|a| a.account.uid) == self.wave_owner {
+                    runtime::spawn(async move { core.toggle_like_track(track).await; });
+                }
+            }
+            return;
+        }
         // Living Wave Orb interactions
         if tapped(self.ui.widget(cx, ids!(btn_wave_tune)), actions, cx) {
             self.open_studio(cx, false);
-        } else if contact(self.ui.widget(cx, ids!(wave_pad)), actions) == Contact::Tap
+        } else if tapped(self.ui.widget(cx, ids!(btn_wave_resume)), actions, cx)
+            || contact(self.ui.widget(cx, ids!(wave_pad)), actions) == Contact::Tap
             || tapped(self.ui.widget(cx, ids!(wave_tap_center)), actions, cx)
             || tapped(self.ui.widget(cx, ids!(wave_stage)), actions, cx)
         {
