@@ -40,7 +40,7 @@ const MODULES: &[ModRow] = &[
     (ModulesTab::Library, "queue_time", "mod_sw_queue_time", Icon::Queue,
      "Оставшееся время очереди", "Оставшаяся длительность и расчётное время окончания во вкладке «Очередь»", false),
     (ModulesTab::Library, "dj_info_credits", "mod_sw_dj_info_credits", Icon::Artist,
-     "DJ-инфо и авторы трека", "Авторы и продюсеры из Яндекс API, тональность Camelot и BPM", false),
+     "DJ-инфо и авторы трека", "Авторы и продюсеры трека, тональность и BPM", false),
     (ModulesTab::Library, "playlist_tools", "mod_sw_playlist_tools", Icon::Playlist,
      "Инструменты плейлистов и комбинатор", "Удаление дубликатов на странице плейлиста и объединение любых двух плейлистов", true),
     (ModulesTab::Library, "bookmarks", "mod_sw_bookmarks", Icon::Bookmark,

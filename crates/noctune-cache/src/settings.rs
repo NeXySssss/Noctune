@@ -678,7 +678,7 @@ impl CloudSyncBackend {
     pub fn label(self) -> &'static str {
         match self {
             Self::Disabled => "Выкл",
-            Self::Nostr => "Nostr E2EE (0 ₽)",
+            Self::Nostr => "По ключу",
             Self::WebDav => "WebDAV",
         }
     }

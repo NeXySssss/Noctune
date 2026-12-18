@@ -141,7 +141,6 @@ pub struct NostrMesh {
     crypto: Arc<RoomCrypto>,
     publish_tx: broadcast::Sender<String>,
     connected_relays: Arc<AtomicUsize>,
-    total_relays: usize,
 }
 
 impl NostrMesh {
@@ -163,7 +162,6 @@ impl NostrMesh {
         let (relay_count_tx, relay_count_rx) = watch::channel(0usize);
         let connected_relays = Arc::new(AtomicUsize::new(0));
         let dedup = Arc::new(Mutex::new(EventDedup::new()));
-        let total_relays = relays.len();
 
         for url in relays {
             let ctx = RelayWorkerCtx {
@@ -186,17 +184,12 @@ impl NostrMesh {
             crypto,
             publish_tx,
             connected_relays,
-            total_relays,
         };
         (mesh, incoming_rx, relay_count_rx)
     }
 
     pub fn connected_relays(&self) -> usize {
         self.connected_relays.load(Ordering::SeqCst)
-    }
-
-    pub fn total_relays(&self) -> usize {
-        self.total_relays
     }
 
     /// Encrypts, signs, and fans out `envelope` across all connected relays.

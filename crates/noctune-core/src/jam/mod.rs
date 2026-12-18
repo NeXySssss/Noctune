@@ -850,34 +850,15 @@ fn update_host_snapshot(ctx: &HybridHostCoordCtx, relays: usize) {
         let p2p = map.values().filter(|e| e.via_p2p).count();
         (map.len(), p2p)
     };
-    let iroh_ready = ctx.iroh_addr.read().is_some();
-    let total_relays = ctx.mesh.total_relays();
-
     let (transport, status) = if p2p_peers > 0 {
         (
             JamTransport::HybridP2p,
-            format!("P2P QUIC ({p2p_peers}) + Nostr ({relays}/{total_relays})"),
-        )
-    } else if relays > 0 && iroh_ready {
-        (
-            JamTransport::HybridNostr,
-            format!("Nostr E2E ({relays}/{total_relays}) · P2P готов"),
+            format!("Прямое соединение ({p2p_peers})"),
         )
     } else if relays > 0 {
-        (
-            JamTransport::HybridNostr,
-            format!("Nostr E2E ({relays}/{total_relays}) · запуск P2P…"),
-        )
-    } else if iroh_ready {
-        (
-            JamTransport::HybridNostr,
-            "P2P готов · жду релеи Nostr…".to_string(),
-        )
+        (JamTransport::HybridNostr, "Комната готова".to_string())
     } else {
-        (
-            JamTransport::HybridNostr,
-            "Подключение к релеям Nostr…".to_string(),
-        )
+        (JamTransport::HybridNostr, "Подключение…".to_string())
     };
 
     let updated = {

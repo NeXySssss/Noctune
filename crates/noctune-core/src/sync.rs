@@ -71,7 +71,6 @@ pub struct SyncOutcome {
     pub total_events: usize,
     pub profile_merged: bool,
     pub profile_uploaded: bool,
-    pub backend_note: String,
 }
 
 impl SyncOutcome {
@@ -91,12 +90,7 @@ impl SyncOutcome {
         if parts.is_empty() {
             parts.push("всё актуально".to_string());
         }
-        let mut line = format!("{} • всего {} треков", parts.join(", "), self.total_events);
-        if !self.backend_note.is_empty() {
-            line.push_str(" • ");
-            line.push_str(&self.backend_note);
-        }
-        line
+        format!("{} • всего {} треков", parts.join(", "), self.total_events)
     }
 }
 
@@ -487,7 +481,7 @@ fn gzip_decode_json<T: for<'de> Deserialize<'de>>(bytes: &[u8]) -> Result<T> {
 fn normalize_webdav_base(raw_url: &str, remote_dir: &str) -> Result<(String, Vec<String>)> {
     let trimmed = raw_url.trim().trim_end_matches('/');
     if trimmed.is_empty() {
-        bail!("Укажи URL WebDAV-сервера (например, https://webdav.yandex.ru)");
+        bail!("Укажи адрес WebDAV-сервера");
     }
     let base = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
         trimmed.to_string()
@@ -571,7 +565,7 @@ impl WebDavClient {
             normalize_webdav_base(&cfg.webdav_url, &cfg.webdav_remote_dir)?;
         let username = cfg.webdav_username.trim().to_string();
         if username.is_empty() || cfg.webdav_password.is_empty() {
-            bail!("Укажи логин и пароль приложения WebDAV");
+            bail!("Укажи логин и пароль приложения");
         }
         let http = Client::builder()
             .connect_timeout(Duration::from_secs(10))
@@ -604,21 +598,21 @@ impl WebDavClient {
         if status == StatusCode::PAYMENT_REQUIRED {
             if self.base_url.to_ascii_lowercase().contains("yandex") {
                 anyhow!(
-                    "Яндекс.Диск закрыл WebDAV для бесплатного тарифа (HTTP 402 — нужен платный Яндекс 360). Переключись на «Nostr E2EE» (0 ₽, без аккаунтов) или используй бесплатный WebDAV (Koofr / Nextcloud)"
+                    "Яндекс.Диск закрыл WebDAV для бесплатного тарифа (нужен Яндекс 360). Переключись на режим «По ключу» или используй Koofr / Nextcloud"
                 )
             } else {
-                anyhow!("WebDAV-провайдер требует платный тариф (HTTP 402 Payment Required)")
+                anyhow!("Облачный сервер требует платный тариф")
             }
         } else if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
             if self.base_url.to_ascii_lowercase().contains("yandex") {
                 anyhow!(
-                    "Яндекс.Диск отклонил вход (HTTP {status}). Нужен отдельный «Пароль приложения → Файлы (WebDAV)» из id.yandex.ru, а не обычный пароль аккаунта"
+                    "Яндекс.Диск отклонил вход. Нужен отдельный «Пароль приложения → Файлы» из id.yandex.ru, а не обычный пароль"
                 )
             } else {
-                anyhow!("WebDAV отклонил авторизацию (HTTP {status}) — проверь логин и пароль")
+                anyhow!("Сервер отклонил вход — проверь логин и пароль")
             }
         } else {
-            anyhow!("WebDAV ответил статусом HTTP {status}")
+            anyhow!("Сервер вернул ошибку ({status})")
         }
     }
 
@@ -723,7 +717,7 @@ impl WebDavClient {
             .filter(|f| f.starts_with(STATS_FILE_PREFIX) && f.ends_with(STATS_FILE_SUFFIX))
             .count();
         Ok(format!(
-            "WebDAV подключён ({}) • на сервере {} мес. статистики",
+            "Подключение работает ({}) • в облаке {} мес. истории",
             self.dir_segments.join("/"),
             month_count
         ))
@@ -749,21 +743,21 @@ impl SyncCrypto {
     fn from_sync_key(raw_key: &str) -> Result<Self> {
         let trimmed = raw_key.trim();
         if trimmed.is_empty() {
-            bail!("Укажи или сгенерируй Sync Key для Nostr E2EE");
+            bail!("Укажи или создай ключ синхронизации");
         }
         let secret_bytes = if let Some(b64) = trimmed.strip_prefix(NOSTR_SYNC_KEY_PREFIX) {
             let decoded = BASE64_URL
                 .decode(b64.trim())
-                .context("Некорректный формат Sync Key (ожидается NSYNC1-...)")?;
+                .context("Неверный формат ключа синхронизации")?;
             if decoded.len() < 16 {
-                bail!("Sync Key слишком короткий");
+                bail!("Ключ синхронизации слишком короткий");
             }
             decoded
         } else if trimmed.len() >= 12 {
             // Also accept custom user passphrase (>= 12 chars)
             trimmed.as_bytes().to_vec()
         } else {
-            bail!("Sync Key должен начинаться с NSYNC1- или быть длиннее 12 символов");
+            bail!("Ключ должен быть не короче 12 символов");
         };
 
         let mut sk_hasher = Sha256::new();
@@ -771,7 +765,7 @@ impl SyncCrypto {
         sk_hasher.update(&secret_bytes);
         let sk_digest = sk_hasher.finalize();
         let signing_key = SigningKey::from_bytes(&sk_digest)
-            .map_err(|_| anyhow!("Не удалось инициализировать ключ подписи Nostr"))?;
+            .map_err(|_| anyhow!("Не удалось обработать ключ синхронизации"))?;
         let pubkey_hex = hex::encode(signing_key.verifying_key().to_bytes());
 
         let mut aead_hasher = Sha256::new();
@@ -800,7 +794,7 @@ impl SyncCrypto {
                     aad: d_tag.as_bytes(),
                 },
             )
-            .map_err(|_| anyhow!("Ошибка E2EE шифрования чанка синхронизации"))?;
+            .map_err(|_| anyhow!("Ошибка шифрования данных"))?;
 
         let mut blob = Vec::with_capacity(12 + ciphertext.len());
         blob.extend_from_slice(&nonce_bytes);
@@ -808,7 +802,7 @@ impl SyncCrypto {
         let content = BASE64.encode(&blob);
         if content.len() > MAX_NOSTR_CONTENT_BYTES {
             bail!(
-                "Чанк {d_tag} превышает лимит публичных Nostr-релеев ({} КБ > 58 КБ) — используй WebDAV для сверхбольшой истории",
+                "История за месяц слишком большая для режима «По ключу» ({} КБ) — для такого объёма используй WebDAV",
                 content.len() / 1024
             );
         }
@@ -823,7 +817,7 @@ impl SyncCrypto {
         let sig = self
             .signing_key
             .sign_prehash_with_aux_rand(&id_bytes, &aux_rand)
-            .map_err(|_| anyhow!("Ошибка Schnorr-подписи Nostr"))?;
+            .map_err(|_| anyhow!("Ошибка подписи данных"))?;
 
         Ok(NostrEvent {
             id,
@@ -910,8 +904,8 @@ async fn nostr_fetch_from_relay(
         tokio_tungstenite::connect_async(&relay_url),
     )
     .await
-    .context("Таймаут подключения к релею")?
-    .context("Ошибка WebSocket релея")?;
+    .context("Сервер не отвечает")?
+    .context("Ошибка подключения к серверу")?;
 
     let sub_id = format!("nsync_{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
     let req = serde_json::json!([
@@ -965,8 +959,8 @@ async fn nostr_publish_to_relay(relay_url: String, events: Vec<NostrEvent>) -> R
         tokio_tungstenite::connect_async(&relay_url),
     )
     .await
-    .context("Таймаут подключения к релею")?
-    .context("Ошибка WebSocket релея")?;
+    .context("Сервер не отвечает")?
+    .context("Ошибка подключения к серверу")?;
 
     let mut expected_ids: HashSet<String> = HashSet::new();
     for ev in &events {
@@ -1033,7 +1027,7 @@ async fn nostr_fetch_all_slots(
     }
 
     if relays_ok == 0 {
-        bail!("Не удалось подключиться ни к одному Nostr-релею (проверь сеть/VPN)");
+        bail!("Не удалось подключиться к серверам синхронизации (проверь интернет или VPN)");
     }
     let slots = best_by_slot
         .into_iter()
@@ -1069,7 +1063,7 @@ async fn nostr_publish_slots(
         }
     }
     if relays_confirmed == 0 {
-        bail!("Ни один Nostr-релей не подтвердил запись данных");
+        bail!("Не удалось сохранить данные в облако — попробуй ещё раз");
     }
     Ok(relays_confirmed)
 }
@@ -1118,15 +1112,12 @@ impl PlayerCore {
                     let relays = active_nostr_relays(&cfg);
                     nostr_fetch_all_slots(&relays, &crypto)
                         .await
-                        .map(|(slots, ok)| {
+                        .map(|(slots, _ok)| {
                             let months = slots
                                 .keys()
                                 .filter(|k| k.starts_with(STATS_SLOT_PREFIX))
                                 .count();
-                            format!(
-                                "Nostr E2EE OK ({ok}/{} релеев) • в облаке {months} мес. статистики",
-                                relays.len()
-                            )
+                            format!("Подключение работает • в облаке {months} мес. истории")
                         })
                 }
                 Err(e) => Err(e),
@@ -1146,7 +1137,7 @@ impl PlayerCore {
         if !cfg.is_configured() {
             if !silent {
                 self.emit(CoreNotification::Toast(
-                    "Сначала заполни настройки облачной синхронизации".into(),
+                    "Сначала настрой синхронизацию в параметрах".into(),
                 ));
             }
             return;
@@ -1175,7 +1166,6 @@ impl PlayerCore {
                 total_events: 0,
                 profile_merged: false,
                 profile_uploaded: false,
-                backend_note: String::new(),
             }),
             CloudSyncBackend::WebDav => self.sync_via_webdav(&cfg).await,
             CloudSyncBackend::Nostr => self.sync_via_nostr(&cfg).await,
@@ -1319,14 +1309,13 @@ impl PlayerCore {
             total_events: total_merged_events,
             profile_merged,
             profile_uploaded,
-            backend_note: "WebDAV".to_string(),
         })
     }
 
     async fn sync_via_nostr(&self, cfg: &CloudSyncConfig) -> Result<SyncOutcome> {
         let crypto = SyncCrypto::from_sync_key(&cfg.nostr_sync_key)?;
         let relays = active_nostr_relays(cfg);
-        let (remote_slots, relays_ok) = nostr_fetch_all_slots(&relays, &crypto).await?;
+        let (remote_slots, _relays_ok) = nostr_fetch_all_slots(&relays, &crypto).await?;
 
         let local_events = self.cache.load_all_play_events();
         let local_by_month = group_events_by_month(&local_events);
@@ -1390,11 +1379,9 @@ impl PlayerCore {
             }
         }
 
-        let relays_written = if !to_publish.is_empty() {
-            nostr_publish_slots(&relays, &crypto, to_publish).await?
-        } else {
-            relays_ok
-        };
+        if !to_publish.is_empty() {
+            nostr_publish_slots(&relays, &crypto, to_publish).await?;
+        }
 
         Ok(SyncOutcome {
             events_added_local: total_added_local,
@@ -1402,7 +1389,6 @@ impl PlayerCore {
             total_events: total_merged_events,
             profile_merged,
             profile_uploaded,
-            backend_note: format!("Nostr {relays_written}/{}", relays.len()),
         })
     }
 

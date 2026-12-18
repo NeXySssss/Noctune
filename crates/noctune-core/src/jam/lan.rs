@@ -59,7 +59,7 @@ pub fn spawn_lan_host(
         peer_count: 0,
         relay_count: 0,
         p2p_peers: 0,
-        status: format!("LAN WebSocket · {local_ip}:{actual_port}"),
+        status: format!("Локальная сеть · {local_ip}:{actual_port}"),
     };
 
     let (bcast_tx, _) = broadcast::channel::<JamWireMessage>(BROADCAST_CAPACITY);
@@ -192,7 +192,7 @@ pub fn spawn_lan_guest(rt: &tokio::runtime::Handle, setup: LanGuestSetup) -> Lan
         if session_arc.load(Ordering::SeqCst) == my_session {
             let connected_snap = {
                 let mut st = snapshot_arc.write();
-                st.status = format!("LAN WebSocket · {normalized_url}");
+                st.status = format!("Локальная сеть · {normalized_url}");
                 st.clone()
             };
             let _ = event_tx.send(JamIncomingEvent::SnapshotChanged(connected_snap));

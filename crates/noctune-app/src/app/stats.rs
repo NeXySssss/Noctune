@@ -147,17 +147,17 @@ impl NoctuneApp {
             if sync.syncing {
                 format!("Синхронизация ({})…", sync.backend.label())
             } else if let Some(ref err) = sync.last_error {
-                format!("Ошибка синка ({}): {err}", sync.backend.label())
+                format!("Ошибка синхронизации: {err}")
             } else if !sync.last_summary.is_empty() {
                 match time_txt {
                     Some(t) => format!("{} ({t}): {}", sync.backend.label(), sync.last_summary),
                     None => format!("{}: {}", sync.backend.label(), sync.last_summary),
                 }
             } else {
-                format!("Облачный синк: {}", sync.backend.label())
+                format!("Синхронизация: {}", sync.backend.label())
             }
         } else {
-            "Локальная история прослушиваний Noctune (SQLite)".to_string()
+            "Локальная история прослушиваний Noctune".to_string()
         };
 
         let sync_btn = if sync.configured {

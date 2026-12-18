@@ -1879,7 +1879,7 @@ impl NoctuneApp {
                 format!("Последний синк ({when}): {}", st.last_summary)
             }
         } else {
-            "Объединяет статистику прослушиваний (без перезаписи!), теги, оценки, пресеты Волны и настройки между устройствами за 0 ₽".to_string()
+            "Объединяет статистику прослушиваний, теги, оценки, пресеты Волны и настройки между устройствами".to_string()
         };
 
         let backend_btn = |id: &'static str, mode: CloudSyncBackend, cx: &mut Context<Self>| {
@@ -1927,7 +1927,7 @@ impl NoctuneApp {
                     if mode == CloudSyncBackend::Disabled {
                         let cfg = this.build_cloud_sync_config();
                         let _ = this.core.save_cloud_sync_config(cfg);
-                        this.show_toast("Облачная синхронизация выключена");
+                        this.show_toast("Синхронизация выключена");
                     }
                     cx.notify();
                 }))
@@ -1965,7 +1965,7 @@ impl NoctuneApp {
                                 div()
                                     .text_base()
                                     .font_weight(FontWeight::BOLD)
-                                    .child("Облачная синхронизация (0 ₽)"),
+                                    .child("Синхронизация"),
                             )
                             .child(
                                 div()
@@ -1998,14 +1998,14 @@ impl NoctuneApp {
                         .gap_2()
                         .child(self.action_chip(
                             "sync_dav_preset_koofr",
-                            "Пресет: Koofr (0 ₽)",
+                            "Koofr",
                             cx.listener(|this, _, _, cx| {
                                 this.sync_webdav_url =
                                     "https://app.koofr.net/dav/Koofr".to_string();
                                 if this.sync_webdav_dir.trim().is_empty() {
                                     this.sync_webdav_dir = "NoctuneSync".to_string();
                                 }
-                                this.show_toast("Подставлен Koofr WebDAV (10 ГБ бесплатно)");
+                                this.show_toast("Подставлен сервер Koofr");
                                 cx.notify();
                             }),
                         ))
@@ -2056,13 +2056,13 @@ impl NoctuneApp {
                                     div()
                                         .text_xs()
                                         .text_color(theme::text_secondary())
-                                        .child("URL сервера WebDAV"),
+                                        .child("Адрес сервера"),
                                 )
                                 .child(self.render_input_box(
                                     "sync_dav_url_in",
                                     ActiveField::SyncWebDavUrl,
                                     &self.sync_webdav_url,
-                                    "https://webdav.yandex.ru",
+                                    "https://app.koofr.net/dav/Koofr",
                                     cx,
                                 )),
                         )
@@ -2094,13 +2094,13 @@ impl NoctuneApp {
                                     div()
                                         .text_xs()
                                         .text_color(theme::text_secondary())
-                                        .child("Логин (Яндекс ID или WebDAV)"),
+                                        .child("Логин"),
                                 )
                                 .child(self.render_input_box(
                                     "sync_dav_user_in",
                                     ActiveField::SyncWebDavUser,
                                     &self.sync_webdav_user,
-                                    "login@yandex.ru",
+                                    "Логин или email",
                                     cx,
                                 )),
                         )
@@ -2141,7 +2141,7 @@ impl NoctuneApp {
                                     "sync_dav_pass_in",
                                     ActiveField::SyncWebDavPass,
                                     &self.sync_webdav_pass,
-                                    "Пароль приложения WebDAV...",
+                                    "Пароль приложения...",
                                     cx,
                                 )),
                         ),
@@ -2150,7 +2150,7 @@ impl NoctuneApp {
                     div()
                         .text_xs()
                         .text_color(theme::text_muted())
-                        .child("Бесплатный WebDAV дают Koofr, Nextcloud и собственный сервер (Яндекс.Диск закрыл WebDAV без подписки Яндекс 360). Если не хочется заводить облако — используй «Nostr E2EE (0 ₽)». Пароль хранится локально с правами 0600."),
+                        .child("Поддерживаются Koofr, Nextcloud и любой свой WebDAV-сервер (Яндекс.Диск требует подписку Яндекс 360). Если не хочется заводить облако — выбери «По ключу». Пароль хранится только на этом устройстве."),
                 )
             })
             .when(is_nostr, |d| {
@@ -2168,7 +2168,7 @@ impl NoctuneApp {
                                     div()
                                         .text_xs()
                                         .text_color(theme::text_secondary())
-                                        .child("Sync Key (единый E2EE-ключ для всех твоих устройств)"),
+                                        .child("Ключ синхронизации"),
                                 )
                                 .child(
                                     div()
@@ -2191,7 +2191,7 @@ impl NoctuneApp {
                             "sync_nostr_key_in",
                             ActiveField::SyncNostrKey,
                             &self.sync_nostr_key,
-                            "NSYNC1-... (вставь ключ с первого устройства)",
+                            "Вставь ключ с другого устройства",
                             cx,
                         ))
                         .child(
@@ -2206,7 +2206,7 @@ impl NoctuneApp {
                                     cx.listener(|this, _, _, cx| {
                                         this.sync_nostr_key = noctune_core::generate_nostr_sync_key();
                                         this.show_toast(
-                                            "Новый E2EE Sync Key создан — скопируй его на второе устройство",
+                                            "Ключ синхронизации создан — скопируй его на другое устройство",
                                         );
                                         cx.notify();
                                     }),
@@ -2217,12 +2217,12 @@ impl NoctuneApp {
                                     cx.listener(|this, _, _, cx| {
                                         let key = this.sync_nostr_key.trim().to_string();
                                         if key.is_empty() {
-                                            this.show_toast("Сначала сгенерируй или введи Sync Key");
+                                            this.show_toast("Сначала создай или введи ключ");
                                         } else {
                                             cx.write_to_clipboard(
                                                 gpui::ClipboardItem::new_string(key),
                                             );
-                                            this.show_toast("Sync Key скопирован в буфер");
+                                            this.show_toast("Ключ скопирован");
                                         }
                                         cx.notify();
                                     }),
@@ -2259,7 +2259,7 @@ impl NoctuneApp {
                             div()
                                 .text_xs()
                                 .text_color(theme::text_muted())
-                                .child("Сквозное шифрование ChaCha20-Poly1305 + BIP-340 Schnorr поверх 6 публичных Nostr-релеев (NIP-78). Релеи видят только шифротекст."),
+                                .child("Данные шифруются прямо на устройстве — без ключа их никто не прочитает. Введи этот же ключ на другом устройстве, чтобы объединить историю и настройки."),
                         ),
                 )
             })
