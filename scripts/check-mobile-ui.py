@@ -3,8 +3,8 @@ import re
 from pathlib import Path
 
 root = Path(__file__).resolve().parents[1]
-src = (root / "crates/ym-mobile/src/app.rs").read_text(encoding="utf-8")
-studio = (root / "crates/ym-mobile/src/app/studio.rs").read_text(encoding="utf-8")
+src = (root / "crates/noctune-mobile/src/app.rs").read_text(encoding="utf-8")
+studio = (root / "crates/noctune-mobile/src/app/studio.rs").read_text(encoding="utf-8")
 src += "\n" + studio
 errors = []
 

@@ -1,0 +1,1055 @@
+use anyhow::Result;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::OnceLock;
+use noctune_api::{AudioQuality, RotorFeedbackPayload, Track};
+use noctune_audio::EqSettings;
+
+static STORAGE_ROOT_OVERRIDE: OnceLock<PathBuf> = OnceLock::new();
+
+/// Set an explicit writable storage root for mobile platforms (Android `getFilesDir()`,
+/// iOS `Documents/`) without mutating process-global environment variables.
+pub fn set_storage_root(root: PathBuf) {
+    let _ = STORAGE_ROOT_OVERRIDE.set(root);
+}
+
+/// Persisted playback session (last playing track, exact timestamp, queue, and active wave)
+/// so closing/reopening the app or rebooting resumes cleanly without losing playback state.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct PlaybackSession {
+    pub queue: Vec<Track>,
+    pub queue_index: usize,
+    pub position_secs: f64,
+    pub wave_active: bool,
+    pub wave_title: String,
+    pub wave_seeds: Vec<String>,
+    pub ai_injected_ids: Vec<String>,
+}
+
+impl PlaybackSession {
+    pub fn load() -> Option<Self> {
+        let raw = std::fs::read_to_string(session_path()).ok()?;
+        let s: Self = serde_json::from_str(&raw).ok()?;
+        if s.queue.is_empty() || s.queue_index >= s.queue.len() {
+            return None;
+        }
+        Some(s)
+    }
+
+    pub fn save(&self) -> Result<()> {
+        if self.queue.is_empty() {
+            return Ok(());
+        }
+        // Keep a window of up to 200 tracks centered around queue_index so even 2,500+ track
+        // playlists save in <1ms and stay compact on disk.
+        const MAX_SAVED: usize = 200;
+        let (window_queue, adj_index) = if self.queue.len() <= MAX_SAVED {
+            (
+                self.queue.clone(),
+                self.queue_index.min(self.queue.len() - 1),
+            )
+        } else {
+            let idx = self.queue_index.min(self.queue.len() - 1);
+            let start = idx.saturating_sub(40);
+            let end = (start + MAX_SAVED).min(self.queue.len());
+            let start = end.saturating_sub(MAX_SAVED);
+            (self.queue[start..end].to_vec(), idx - start)
+        };
+        let compact = Self {
+            queue: window_queue,
+            queue_index: adj_index,
+            position_secs: self.position_secs.max(0.0),
+            wave_active: self.wave_active,
+            wave_title: self.wave_title.clone(),
+            wave_seeds: self.wave_seeds.clone(),
+            ai_injected_ids: self.ai_injected_ids.clone(),
+        };
+        let p = session_path();
+        if let Some(parent) = p.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let tmp = p.with_extension("json.tmp");
+        std::fs::write(&tmp, serde_json::to_vec(&compact)?)?;
+        let _ = std::fs::rename(&tmp, &p);
+        Ok(())
+    }
+
+    pub fn clear() {
+        let _ = std::fs::remove_file(session_path());
+    }
+}
+
+/// User-created folder holding pinned/grouped albums and playlists (`"alb:<id>"` or `"pl:<owner>:<kind>"`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LibraryFolder {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub items: Vec<String>,
+}
+
+/// Saved or recently-launched Yandex Wave preset (supports filter combos, multi-seeds,
+/// track/artist/album/playlist seeds, and warmed-up session cloning/feedback history).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WavePreset {
+    pub id: String,
+    pub name: String,
+    pub seeds: Vec<String>,
+    #[serde(default)]
+    pub subtitle: String,
+    #[serde(default)]
+    pub cover_url: Option<String>,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub saved_feedbacks: Vec<RotorFeedbackPayload>,
+    #[serde(default)]
+    pub incognito: bool,
+    #[serde(default)]
+    pub ai_content_reduced: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum LayoutMode {
+    #[default]
+    Classic,
+    RightPlayer,
+    MobileHub,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum RepeatMode {
+    #[default]
+    None,
+    Playlist,
+    Track,
+}
+
+impl RepeatMode {
+    pub fn cycle(self) -> Self {
+        match self {
+            Self::None => Self::Playlist,
+            Self::Playlist => Self::Track,
+            Self::Track => Self::None,
+        }
+    }
+
+    pub fn mpris_str(self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::Playlist => "Playlist",
+            Self::Track => "Track",
+        }
+    }
+
+    pub fn from_mpris(s: &str) -> Self {
+        match s {
+            "Playlist" => Self::Playlist,
+            "Track" => Self::Track,
+            _ => Self::None,
+        }
+    }
+}
+
+/// Saved timestamp bookmark inside a track with an optional note.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TrackBookmark {
+    pub id: String,
+    pub track: Track,
+    pub position_secs: f64,
+    pub note: String,
+    pub created_at: i64,
+}
+
+/// Configuration and toggles for all Spicetify-inspired Noctune modules.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct ModulesConfig {
+    pub power_bar: bool,
+    pub visualizer: bool,
+    pub visualizer_style: String,
+    pub listening_stats: bool,
+    pub speed_pitch: bool,
+    pub ab_loop: bool,
+    pub sleep_timer: bool,
+    pub playlist_tools: bool,
+    pub tagify: bool,
+    pub queue_time: bool,
+    pub trashbin: bool,
+    pub pip_lyrics: bool,
+    pub lyrics_plus: bool,
+    pub lyrics_translate_lang: String,
+    pub dj_info_credits: bool,
+    pub cat_jam: bool,
+    pub bookmarks_enabled: bool,
+    pub dynamic_lights: bool,
+    pub wled_url: String,
+    pub ha_url: String,
+    pub ha_token: String,
+    pub ha_entity: String,
+    pub jam_enabled: bool,
+    pub jam_port: u16,
+    pub jam_last_url: String,
+    pub blocked_artists: Vec<String>,
+    pub blocked_tracks: Vec<String>,
+    /// Human-readable `"Artist — Title"` labels for Trashbin-blocked track IDs.
+    #[serde(default)]
+    pub blocked_track_labels: HashMap<String, String>,
+    pub bookmarks: Vec<TrackBookmark>,
+    pub prefer_original_tracks: bool,
+    pub uncensor_manifest_url: String,
+    pub uncensor_manifest_urls: Vec<String>,
+    pub uncensor_external_warn_acked: bool,
+    pub local_audio_overrides: HashMap<String, String>,
+}
+
+impl ModulesConfig {
+    /// Combined deduplicated list of external uncensor manifests (`uncensor_manifest_urls`
+    /// plus legacy `uncensor_manifest_url` if set and not already present).
+    pub fn effective_uncensor_manifest_urls(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for u in &self.uncensor_manifest_urls {
+            let t = u.trim();
+            if !t.is_empty() && !out.iter().any(|x: &String| x == t) {
+                out.push(t.to_string());
+            }
+        }
+        let legacy = self.uncensor_manifest_url.trim();
+        if !legacy.is_empty() && !out.iter().any(|x| x == legacy) {
+            out.push(legacy.to_string());
+        }
+        out
+    }
+}
+
+impl Default for ModulesConfig {
+    fn default() -> Self {
+        Self {
+            power_bar: false,
+            visualizer: false,
+            visualizer_style: "bars".to_string(),
+            listening_stats: false,
+            speed_pitch: false,
+            ab_loop: false,
+            sleep_timer: false,
+            playlist_tools: false,
+            tagify: false,
+            queue_time: false,
+            trashbin: false,
+            pip_lyrics: false,
+            lyrics_plus: false,
+            lyrics_translate_lang: "ru".to_string(),
+            dj_info_credits: false,
+            cat_jam: false,
+            bookmarks_enabled: false,
+            dynamic_lights: false,
+            wled_url: String::new(),
+            ha_url: String::new(),
+            ha_token: String::new(),
+            ha_entity: String::new(),
+            jam_enabled: false,
+            jam_port: 47470,
+            jam_last_url: String::new(),
+            blocked_artists: Vec::new(),
+            blocked_tracks: Vec::new(),
+            blocked_track_labels: HashMap::new(),
+            bookmarks: Vec::new(),
+            prefer_original_tracks: false,
+            uncensor_manifest_url: String::new(),
+            uncensor_manifest_urls: Vec::new(),
+            uncensor_external_warn_acked: false,
+            local_audio_overrides: HashMap::new(),
+        }
+    }
+}
+
+/// Portable full backup of Noctune settings, track tags, and track ratings.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NoctuneBackup {
+    pub version: u32,
+    pub exported_at: i64,
+    pub settings: AppSettings,
+    #[serde(default)]
+    pub track_tags: HashMap<String, Vec<String>>,
+    #[serde(default)]
+    pub track_ratings: HashMap<String, u8>,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CatCoat {
+    #[default]
+    Ginger,
+    Grey,
+    White,
+    Black,
+    Random,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppSettings {
+    pub quality: AudioQuality,
+    pub volume: f32,
+    pub muted: bool,
+    pub shuffle: bool,
+    pub smart_shuffle: bool,
+    pub repeat: RepeatMode,
+    pub normalization: bool,
+    pub crossfade_secs: f32,
+    pub dj_enabled: bool,
+    pub dj_style: String,
+    pub dj_set_mode: String,
+    pub dj_transition_secs: f32,
+    pub dj_beatmatch: bool,
+    pub eq: EqSettings,
+    pub max_cache_mb: u64,
+    pub minimize_to_tray: bool,
+    pub macos_menubar_widget: bool,
+    pub stream_widget_enabled: bool,
+    pub stream_widget_show_cover: bool,
+    pub stream_widget_show_progress: bool,
+    pub ynison_enabled: bool,
+    pub discord_rpc_enabled: bool,
+    pub discord_show_paused: bool,
+    pub discord_show_cover: bool,
+    pub discord_show_time: bool,
+    pub ui_scale: f32,
+    pub theme_accent: String,
+    pub theme_bg: String,
+    #[serde(default)]
+    pub layout_mode: LayoutMode,
+    pub holiday_lights: bool,
+    pub holiday_cat_repairs: bool,
+    pub holiday_cat_coat: CatCoat,
+    pub holiday_tree: bool,
+    pub snow_effect: bool,
+    pub last_fireworks_year: Option<i32>,
+    pub sidebar_width: f32,
+    pub right_panel_width: f32,
+    pub pinned_items: Vec<String>,
+    pub custom_names: HashMap<String, String>,
+    pub folders: Vec<LibraryFolder>,
+    pub wave_presets: Vec<WavePreset>,
+    pub recent_waves: Vec<WavePreset>,
+    pub wave_ai_reduced: bool,
+    pub wave_incognito: bool,
+    pub wave_allow_explicit: bool,
+    pub wave_child_safe: bool,
+    pub wave_mood_level: u8,
+    pub wave_energy_level: u8,
+    pub modules: ModulesConfig,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            quality: AudioQuality::Lossless,
+            volume: 0.15,
+            muted: false,
+            shuffle: false,
+            smart_shuffle: false,
+            repeat: RepeatMode::None,
+            normalization: true,
+            crossfade_secs: 0.0,
+            dj_enabled: false,
+            dj_style: "auto".to_string(),
+            dj_set_mode: "party".to_string(),
+            dj_transition_secs: 8.0,
+            dj_beatmatch: true,
+            eq: EqSettings::flat(),
+            max_cache_mb: 1024,
+            minimize_to_tray: true,
+            macos_menubar_widget: true,
+            stream_widget_enabled: false,
+            stream_widget_show_cover: true,
+            stream_widget_show_progress: true,
+            ynison_enabled: true,
+            discord_rpc_enabled: true,
+            discord_show_paused: true,
+            discord_show_cover: true,
+            discord_show_time: true,
+            ui_scale: 1.0,
+            theme_accent: "gold".to_string(),
+            theme_bg: "obsidian".to_string(),
+            layout_mode: LayoutMode::Classic,
+            holiday_lights: true,
+            holiday_cat_repairs: true,
+            holiday_cat_coat: CatCoat::default(),
+            holiday_tree: true,
+            snow_effect: true,
+            last_fireworks_year: None,
+            sidebar_width: 274.0,
+            right_panel_width: 302.0,
+            pinned_items: Vec::new(),
+            custom_names: HashMap::new(),
+            folders: Vec::new(),
+            wave_presets: Vec::new(),
+            recent_waves: Vec::new(),
+            wave_ai_reduced: true,
+            wave_incognito: false,
+            wave_allow_explicit: true,
+            wave_child_safe: false,
+            wave_mood_level: 2,
+            wave_energy_level: 2,
+            modules: ModulesConfig::default(),
+        }
+    }
+}
+
+pub struct WavePresetDraft {
+    pub name: String,
+    pub seeds: Vec<String>,
+    pub subtitle: String,
+    pub cover_url: Option<String>,
+    pub session_id: Option<String>,
+    pub saved_feedbacks: Vec<RotorFeedbackPayload>,
+    pub incognito: bool,
+    pub ai_content_reduced: bool,
+}
+
+impl AppSettings {
+    /// Local calendar dates for the New Year holiday event (Dec 15 – Jan 15 inclusive).
+    pub fn is_holiday_event(date: chrono::NaiveDate) -> bool {
+        use chrono::Datelike;
+        matches!((date.month(), date.day()), (12, 15..=31) | (1, 1..=15))
+    }
+
+    /// Local calendar dates, including both ends of the holiday season.
+    pub fn show_holiday_lights(&self, date: chrono::NaiveDate) -> bool {
+        self.holiday_lights && Self::is_holiday_event(date)
+    }
+
+    pub fn show_holiday_snow(&self, date: chrono::NaiveDate) -> bool {
+        self.snow_effect && Self::is_holiday_event(date)
+    }
+
+    pub fn show_holiday_tree(&self, date: chrono::NaiveDate) -> bool {
+        self.holiday_tree && Self::is_holiday_event(date)
+    }
+
+    pub fn is_pinned(&self, key: &str) -> bool {
+        self.pinned_items.iter().any(|k| k == key)
+    }
+
+    pub fn toggle_pin(&mut self, key: &str) -> bool {
+        if let Some(pos) = self.pinned_items.iter().position(|k| k == key) {
+            self.pinned_items.remove(pos);
+            false
+        } else {
+            self.pinned_items.insert(0, key.to_string());
+            true
+        }
+    }
+
+    pub fn display_name<'a>(&'a self, key: &str, original: &'a str) -> &'a str {
+        self.custom_names
+            .get(key)
+            .map(|s| s.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(original)
+    }
+
+    pub fn set_custom_name(&mut self, key: &str, new_name: &str) {
+        let trimmed = new_name.trim();
+        if trimmed.is_empty() {
+            self.custom_names.remove(key);
+        } else {
+            self.custom_names
+                .insert(key.to_string(), trimmed.to_string());
+        }
+    }
+
+    pub fn item_folder_id(&self, key: &str) -> Option<&str> {
+        self.folders
+            .iter()
+            .find(|f| f.items.iter().any(|k| k == key))
+            .map(|f| f.id.as_str())
+    }
+
+    pub fn move_item_to_folder(&mut self, key: &str, folder_id: &str) {
+        for f in &mut self.folders {
+            f.items.retain(|k| k != key);
+        }
+        if let Some(target) = self.folders.iter_mut().find(|f| f.id == folder_id)
+            && !target.items.iter().any(|k| k == key) {
+                target.items.push(key.to_string());
+            }
+    }
+
+    pub fn remove_item_from_folders(&mut self, key: &str) -> bool {
+        let mut removed = false;
+        for f in &mut self.folders {
+            let before = f.items.len();
+            f.items.retain(|k| k != key);
+            if f.items.len() != before {
+                removed = true;
+            }
+        }
+        removed
+    }
+
+    pub fn create_folder(&mut self, name: &str, initial_item: Option<String>) -> LibraryFolder {
+        let id = format!("fld_{}", uuid::Uuid::new_v4().simple());
+        let mut items = Vec::new();
+        if let Some(k) = initial_item {
+            for f in &mut self.folders {
+                f.items.retain(|x| x != &k);
+            }
+            items.push(k);
+        }
+        let folder = LibraryFolder {
+            id,
+            name: name.trim().to_string(),
+            items,
+        };
+        self.folders.push(folder.clone());
+        folder
+    }
+
+    pub fn record_recent_wave(
+        &mut self,
+        name: String,
+        seeds: Vec<String>,
+        subtitle: String,
+        cover_url: Option<String>,
+    ) {
+        if seeds.is_empty() {
+            return;
+        }
+        // Skip plain default "Моя волна" with no filters/seeds
+        if seeds.len() == 1 && seeds[0] == "user:onyourwave" {
+            return;
+        }
+        self.recent_waves.retain(|w| w.seeds != seeds);
+        self.recent_waves.insert(
+            0,
+            WavePreset {
+                id: format!("rw_{}", uuid::Uuid::new_v4().simple()),
+                name,
+                seeds,
+                subtitle,
+                cover_url,
+                session_id: None,
+                saved_feedbacks: Vec::new(),
+                incognito: self.wave_incognito,
+                ai_content_reduced: self.wave_ai_reduced,
+            },
+        );
+        self.recent_waves.truncate(12);
+    }
+
+    pub fn save_wave_preset_full(&mut self, draft: WavePresetDraft) -> WavePreset {
+        let WavePresetDraft {
+            name,
+            seeds,
+            subtitle,
+            cover_url,
+            session_id,
+            saved_feedbacks,
+            incognito,
+            ai_content_reduced,
+        } = draft;
+        // When saving a warmed-up session snapshot (with session_id), allow multiple distinct
+        // presets even on the same base seeds (e.g. two different warmed-up "Моя волна" vibes)
+        // if the user gave it a different name.
+        if let Some(existing) = self.wave_presets.iter_mut().find(|p| {
+            p.seeds == seeds && (session_id.is_none() || p.name.eq_ignore_ascii_case(&name))
+        }) {
+            existing.name = name;
+            if !subtitle.is_empty() {
+                existing.subtitle = subtitle;
+            }
+            if cover_url.is_some() {
+                existing.cover_url = cover_url;
+            }
+            if session_id.is_some() {
+                existing.session_id = session_id;
+            }
+            if !saved_feedbacks.is_empty() {
+                existing.saved_feedbacks = saved_feedbacks;
+            }
+            existing.incognito = incognito;
+            existing.ai_content_reduced = ai_content_reduced;
+            return existing.clone();
+        }
+        let preset = WavePreset {
+            id: format!("wp_{}", uuid::Uuid::new_v4().simple()),
+            name,
+            seeds,
+            subtitle,
+            cover_url,
+            session_id,
+            saved_feedbacks,
+            incognito,
+            ai_content_reduced,
+        };
+        self.wave_presets.insert(0, preset.clone());
+        preset
+    }
+}
+
+/// Detect portable mode:
+/// Active if `NOCTUNE_PORTABLE_DIR` (or legacy `YM_PORTABLE_DIR`) is set, `--portable` was passed,
+/// or a `portable` / `portable.txt` marker file (or `data/` folder) exists right next to the executable.
+pub fn portable_root() -> Option<PathBuf> {
+    if let Some(root) = STORAGE_ROOT_OVERRIDE.get() {
+        return Some(root.clone());
+    }
+    if let Some(env_dir) = std::env::var_os("NOCTUNE_PORTABLE_DIR")
+        .or_else(|| std::env::var_os("YM_PORTABLE_DIR"))
+        && !env_dir.is_empty()
+    {
+        return Some(PathBuf::from(env_dir));
+    }
+    let exe_dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
+    let has_flag = std::env::args().any(|a| a == "--portable");
+    if has_flag
+        || exe_dir.join("portable").exists()
+        || exe_dir.join("portable.txt").exists()
+        || exe_dir.join("data").is_dir()
+    {
+        return Some(exe_dir.join("data"));
+    }
+    None
+}
+
+fn resolve_app_dir(base: PathBuf) -> PathBuf {
+    let modern = base.join("noctune");
+    let legacy = base.join("ym-native");
+    if !modern.exists() && legacy.exists() {
+        let _ = std::fs::rename(&legacy, &modern);
+    }
+    if modern.exists() || !legacy.exists() {
+        modern
+    } else {
+        legacy
+    }
+}
+
+pub fn config_dir() -> PathBuf {
+    if let Some(root) = portable_root() {
+        return root.join("config");
+    }
+    resolve_app_dir(dirs::config_dir().unwrap_or_else(|| PathBuf::from(".")))
+}
+
+pub fn data_dir() -> PathBuf {
+    if let Some(root) = portable_root() {
+        return root.join("library");
+    }
+    resolve_app_dir(dirs::data_local_dir().unwrap_or_else(|| PathBuf::from(".")))
+}
+
+pub fn cache_dir() -> PathBuf {
+    if let Some(root) = portable_root() {
+        return root.join("cache");
+    }
+    resolve_app_dir(dirs::cache_dir().unwrap_or_else(|| PathBuf::from(".")))
+}
+
+pub fn settings_path() -> PathBuf {
+    config_dir().join("settings.json")
+}
+
+pub fn session_path() -> PathBuf {
+    config_dir().join("session.json")
+}
+
+pub fn sync_config_path() -> PathBuf {
+    config_dir().join("sync_config.json")
+}
+
+/// Zero-cost cloud synchronization backend for stats, tags, ratings, and preferences.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CloudSyncBackend {
+    #[default]
+    Disabled,
+    WebDav,
+    Nostr,
+}
+
+impl CloudSyncBackend {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Disabled => "Выкл",
+            Self::WebDav => "Яндекс.Диск / WebDAV",
+            Self::Nostr => "Nostr E2EE",
+        }
+    }
+}
+
+/// Stored in a dedicated `0600` file (`sync_config.json`), strictly separated from
+/// `AppSettings` and `NoctuneBackup` so WebDAV passwords & Nostr sync keys never leak.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CloudSyncConfig {
+    pub backend: CloudSyncBackend,
+    pub auto_sync: bool,
+    pub sync_profile: bool,
+    pub webdav_url: String,
+    pub webdav_username: String,
+    pub webdav_password: String,
+    pub webdav_remote_dir: String,
+    pub nostr_sync_key: String,
+    pub nostr_relays: Vec<String>,
+    pub last_sync_ts: Option<i64>,
+    pub last_sync_summary: String,
+}
+
+impl std::fmt::Debug for CloudSyncConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CloudSyncConfig")
+            .field("backend", &self.backend)
+            .field("auto_sync", &self.auto_sync)
+            .field("sync_profile", &self.sync_profile)
+            .field("webdav_url", &self.webdav_url)
+            .field("webdav_username", &self.webdav_username)
+            .field(
+                "webdav_password",
+                &if self.webdav_password.is_empty() {
+                    ""
+                } else {
+                    "<redacted>"
+                },
+            )
+            .field("webdav_remote_dir", &self.webdav_remote_dir)
+            .field(
+                "nostr_sync_key",
+                &if self.nostr_sync_key.is_empty() {
+                    ""
+                } else {
+                    "<redacted>"
+                },
+            )
+            .field("nostr_relays", &self.nostr_relays)
+            .field("last_sync_ts", &self.last_sync_ts)
+            .field("last_sync_summary", &self.last_sync_summary)
+            .finish()
+    }
+}
+
+impl Default for CloudSyncConfig {
+    fn default() -> Self {
+        Self {
+            backend: CloudSyncBackend::Disabled,
+            auto_sync: true,
+            sync_profile: true,
+            webdav_url: "https://webdav.yandex.ru".to_string(),
+            webdav_username: String::new(),
+            webdav_password: String::new(),
+            webdav_remote_dir: "NoctuneSync".to_string(),
+            nostr_sync_key: String::new(),
+            nostr_relays: Vec::new(),
+            last_sync_ts: None,
+            last_sync_summary: String::new(),
+        }
+    }
+}
+
+impl CloudSyncConfig {
+    pub fn is_configured(&self) -> bool {
+        match self.backend {
+            CloudSyncBackend::Disabled => false,
+            CloudSyncBackend::WebDav => {
+                !self.webdav_url.trim().is_empty()
+                    && !self.webdav_username.trim().is_empty()
+                    && !self.webdav_password.is_empty()
+            }
+            CloudSyncBackend::Nostr => !self.nostr_sync_key.trim().is_empty(),
+        }
+    }
+
+    pub fn load() -> Self {
+        std::fs::read_to_string(sync_config_path())
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self) -> Result<()> {
+        let p = sync_config_path();
+        if let Some(parent) = p.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let body = serde_json::to_string_pretty(self)?;
+        let tmp = p.with_extension("json.tmp");
+        std::fs::write(&tmp, body)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+        }
+        std::fs::rename(&tmp, &p)?;
+        Ok(())
+    }
+}
+
+impl AppSettings {
+    pub fn load() -> Self {
+        std::fs::read_to_string(settings_path())
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self) -> Result<()> {
+        let p = settings_path();
+        if let Some(parent) = p.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&p, serde_json::to_string_pretty(self)?)?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AppSettings, LayoutMode, ModulesConfig, NoctuneBackup, TrackBookmark, WavePresetDraft};
+    use chrono::NaiveDate;
+    use std::collections::HashMap;
+    use noctune_api::Track;
+
+    #[test]
+    fn holiday_lights_follow_local_calendar_and_saved_preference() {
+        let mut settings: AppSettings = serde_json::from_str("{}").unwrap();
+        assert!(settings.holiday_cat_repairs);
+        assert!(settings.holiday_tree);
+        assert!(settings.snow_effect);
+        assert!(!settings.stream_widget_enabled);
+        assert!(settings.stream_widget_show_cover);
+        assert!(settings.stream_widget_show_progress);
+        let date = |y, m, d| NaiveDate::from_ymd_opt(y, m, d).unwrap();
+        for day in [
+            date(2026, 12, 15),
+            date(2026, 12, 31),
+            date(2027, 1, 1),
+            date(2027, 1, 15),
+        ] {
+            assert!(settings.show_holiday_lights(day), "{day}");
+            assert!(settings.show_holiday_snow(day), "{day}");
+            assert!(settings.show_holiday_tree(day), "{day}");
+        }
+        for day in [date(2026, 12, 14), date(2027, 1, 16), date(2027, 7, 1)] {
+            assert!(!settings.show_holiday_lights(day), "{day}");
+            assert!(!settings.show_holiday_snow(day), "{day}");
+            assert!(!settings.show_holiday_tree(day), "{day}");
+        }
+        settings.holiday_lights = false;
+        settings.snow_effect = false;
+        settings.holiday_tree = false;
+        let saved = serde_json::to_string(&settings).unwrap();
+        let restored: AppSettings = serde_json::from_str(&saved).unwrap();
+        assert!(!restored.show_holiday_lights(date(2027, 12, 25)));
+        assert!(!restored.show_holiday_snow(date(2027, 12, 25)));
+        assert!(!restored.show_holiday_tree(date(2027, 12, 25)));
+    }
+
+    #[test]
+    fn wave_preset_preserves_warm_session_and_feedbacks() {
+        let mut settings: AppSettings = serde_json::from_str("{}").unwrap();
+        assert!(settings.wave_ai_reduced);
+        assert!(!settings.wave_incognito);
+        assert!(settings.wave_allow_explicit);
+        let fb = noctune_api::RotorFeedbackPayload {
+            event: noctune_api::RotorFeedbackEvent {
+                event_type: "like".into(),
+                timestamp: "2026-12-17T03:00:00Z".into(),
+                track_id: Some("12345".into()),
+                total_played_seconds: Some(42.0),
+            },
+            batch_id: Some("batch-1".into()),
+        };
+        let p1 = settings.save_wave_preset_full(WavePresetDraft {
+            name: "Ночной кайф".into(),
+            seeds: vec!["user:onyourwave".into()],
+            subtitle: "Персональный поток".into(),
+            cover_url: None,
+            session_id: Some("sess-abc".into()),
+            saved_feedbacks: vec![fb.clone()],
+            incognito: true,
+            ai_content_reduced: true,
+        });
+        let p2 = settings.save_wave_preset_full(WavePresetDraft {
+            name: "Утренний движ".into(),
+            seeds: vec!["user:onyourwave".into()],
+            subtitle: "Персональный поток".into(),
+            cover_url: None,
+            session_id: Some("sess-xyz".into()),
+            saved_feedbacks: vec![fb],
+            incognito: false,
+            ai_content_reduced: true,
+        });
+        assert_eq!(settings.wave_presets.len(), 2);
+        assert_eq!(p1.session_id.as_deref(), Some("sess-abc"));
+        assert_eq!(p2.session_id.as_deref(), Some("sess-xyz"));
+        assert!(p1.incognito);
+        assert!(p2.ai_content_reduced);
+    }
+
+    #[test]
+    fn modules_config_defaults_and_backwards_compat() {
+        // Legacy settings JSON without `modules` field must deserialize with defaults
+        let legacy_json = r#"{"volume": 0.42, "theme_accent": "cyan"}"#;
+        let settings: AppSettings = serde_json::from_str(legacy_json).unwrap();
+        assert!((settings.volume - 0.42).abs() < 1e-6);
+        assert_eq!(settings.theme_accent, "cyan");
+
+        let m = &settings.modules;
+        assert!(!m.power_bar);
+        assert!(!m.visualizer);
+        assert_eq!(m.visualizer_style, "bars");
+        assert!(!m.listening_stats);
+        assert!(!m.speed_pitch);
+        assert!(!m.ab_loop);
+        assert!(!m.sleep_timer);
+        assert!(!m.playlist_tools);
+        assert!(!m.tagify);
+        assert!(!m.queue_time);
+        assert!(!m.trashbin);
+        assert!(!m.pip_lyrics);
+        assert!(!m.lyrics_plus);
+        assert_eq!(m.lyrics_translate_lang, "ru");
+        assert!(!m.dj_info_credits);
+        assert!(!m.cat_jam);
+        assert!(!m.bookmarks_enabled);
+        assert!(!m.dynamic_lights);
+        assert!(m.wled_url.is_empty());
+        assert!(m.ha_url.is_empty());
+        assert!(m.ha_token.is_empty());
+        assert!(m.ha_entity.is_empty());
+        assert!(!m.jam_enabled);
+        assert_eq!(m.jam_port, 47470);
+        assert!(m.jam_last_url.is_empty());
+        assert!(m.blocked_artists.is_empty());
+        assert!(m.blocked_tracks.is_empty());
+        assert!(m.bookmarks.is_empty());
+        assert!(!m.prefer_original_tracks);
+        assert!(m.local_audio_overrides.is_empty());
+
+        // Partial `modules` object fills missing keys from defaults
+        let partial_json = r#"{"modules": {"cat_jam": true, "jam_port": 55555}}"#;
+        let partial: AppSettings = serde_json::from_str(partial_json).unwrap();
+        assert!(partial.modules.cat_jam);
+        assert_eq!(partial.modules.jam_port, 55555);
+        assert!(!partial.modules.power_bar);
+        assert_eq!(partial.modules.visualizer_style, "bars");
+        assert_eq!(partial.modules.lyrics_translate_lang, "ru");
+        assert_eq!(ModulesConfig::default().jam_port, 47470);
+    }
+
+    #[test]
+    fn noctune_backup_roundtrip() {
+        let mut settings = AppSettings::default();
+        settings.modules.cat_jam = true;
+        settings.modules.dynamic_lights = true;
+        settings.modules.wled_url = "http://192.168.1.50".to_string();
+        settings.modules.blocked_artists = vec!["spam artist".to_string()];
+        settings.modules.blocked_tracks = vec!["999".to_string()];
+        settings.modules.prefer_original_tracks = false;
+        settings
+            .modules
+            .local_audio_overrides
+            .insert("42".to_string(), "/music/42.flac".to_string());
+        settings.modules.bookmarks.push(TrackBookmark {
+            id: "bm-1".to_string(),
+            track: Track {
+                id: "42".to_string(),
+                title: "Test Track".to_string(),
+                duration_ms: 180_000,
+                ..Default::default()
+            },
+            position_secs: 63.5,
+            note: "Great drop".to_string(),
+            created_at: 1_700_000_000,
+        });
+
+        let mut track_tags = HashMap::new();
+        track_tags.insert("42".to_string(), vec!["chill".to_string(), "night".to_string()]);
+        let mut track_ratings = HashMap::new();
+        track_ratings.insert("42".to_string(), 5);
+
+        let backup = NoctuneBackup {
+            version: 1,
+            exported_at: 1_700_000_123,
+            settings,
+            track_tags,
+            track_ratings,
+        };
+
+        let json = serde_json::to_string_pretty(&backup).unwrap();
+        let restored: NoctuneBackup = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.version, 1);
+        assert_eq!(restored.exported_at, 1_700_000_123);
+        assert_eq!(restored.settings.modules, backup.settings.modules);
+        assert_eq!(restored.track_tags, backup.track_tags);
+        assert_eq!(restored.track_ratings, backup.track_ratings);
+    }
+
+    #[test]
+    fn effective_uncensor_manifest_urls_dedupes_and_migrates_legacy() {
+        let mut m = ModulesConfig::default();
+        assert!(m.effective_uncensor_manifest_urls().is_empty());
+
+        m.uncensor_manifest_urls = vec![
+            " https://a.example/list_v2.json ".to_string(),
+            String::new(),
+            "https://b.example/list.json".to_string(),
+            "https://a.example/list_v2.json".to_string(),
+        ];
+        m.uncensor_manifest_url = "https://legacy.example/list_v2.json".to_string();
+        assert_eq!(
+            m.effective_uncensor_manifest_urls(),
+            vec![
+                "https://a.example/list_v2.json",
+                "https://b.example/list.json",
+                "https://legacy.example/list_v2.json",
+            ]
+        );
+
+        // If legacy is already present in list, don't duplicate it
+        m.uncensor_manifest_url = "https://b.example/list.json".to_string();
+        assert_eq!(
+            m.effective_uncensor_manifest_urls(),
+            vec![
+                "https://a.example/list_v2.json",
+                "https://b.example/list.json",
+            ]
+        );
+    }
+
+    #[test]
+    fn resolve_app_dir_migrates_legacy_ym_native_and_prefers_noctune() {
+        let base = std::env::temp_dir().join(format!("noctune-dir-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(base.join("ym-native")).unwrap();
+        std::fs::write(base.join("ym-native/settings.json"), "{}").unwrap();
+
+        let resolved = super::resolve_app_dir(base.clone());
+        assert_eq!(resolved, base.join("noctune"));
+        assert!(base.join("noctune/settings.json").exists());
+        assert!(!base.join("ym-native").exists());
+
+        let fresh_base = std::env::temp_dir().join(format!("noctune-fresh-test-{}", uuid::Uuid::new_v4()));
+        assert_eq!(super::resolve_app_dir(fresh_base.clone()), fresh_base.join("noctune"));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn layout_mode_roundtrip_and_backwards_compat() {
+        let legacy: AppSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(legacy.layout_mode, LayoutMode::Classic);
+
+        for mode in [LayoutMode::Classic, LayoutMode::RightPlayer, LayoutMode::MobileHub] {
+            let s = AppSettings { layout_mode: mode, ..Default::default() };
+            let raw = serde_json::to_string(&s).unwrap();
+            let parsed: AppSettings = serde_json::from_str(&raw).unwrap();
+            assert_eq!(parsed.layout_mode, mode);
+        }
+    }
+}

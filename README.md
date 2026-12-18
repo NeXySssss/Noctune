@@ -107,7 +107,7 @@
 ```bash
 git clone https://github.com/NeXySssss/Noctune.git
 cd Noctune
-cargo build --release -p ym-app
+cargo build --release -p noctune-app
 ./target/release/noctune
 ```
 

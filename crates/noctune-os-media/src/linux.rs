@@ -1,0 +1,565 @@
+use crate::{MediaEvent, MediaEventReceiver, MediaEventSender, MediaStateSnapshot};
+use anyhow::Result;
+use parking_lot::RwLock;
+use std::collections::HashMap;
+use std::sync::Arc;
+use tokio::sync::mpsc;
+use noctune_cache::RepeatMode;
+use zbus::object_server::SignalEmitter;
+use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value};
+
+struct SharedMedia {
+    state: RwLock<MediaStateSnapshot>,
+    tx: MediaEventSender,
+    fullscreen: RwLock<bool>,
+}
+
+struct MediaPlayer2Root {
+    shared: Arc<SharedMedia>,
+}
+
+#[zbus::interface(name = "org.mpris.MediaPlayer2")]
+impl MediaPlayer2Root {
+    async fn raise(&self) {
+        let _ = self.shared.tx.send(MediaEvent::Raise);
+    }
+
+    async fn quit(&self) {
+        let _ = self.shared.tx.send(MediaEvent::Quit);
+    }
+
+    #[zbus(property)]
+    async fn can_quit(&self) -> bool {
+        true
+    }
+
+    #[zbus(property)]
+    async fn can_raise(&self) -> bool {
+        true
+    }
+
+    #[zbus(property)]
+    async fn can_set_fullscreen(&self) -> bool {
+        true
+    }
+
+    #[zbus(property)]
+    async fn fullscreen(&self) -> bool {
+        *self.shared.fullscreen.read()
+    }
+
+    #[zbus(property)]
+    async fn set_fullscreen(&self, val: bool) {
+        *self.shared.fullscreen.write() = val;
+    }
+
+    #[zbus(property)]
+    async fn has_track_list(&self) -> bool {
+        false
+    }
+
+    #[zbus(property)]
+    async fn identity(&self) -> &'static str {
+        "Noctune"
+    }
+
+    #[zbus(property)]
+    async fn desktop_entry(&self) -> &'static str {
+        "noctune"
+    }
+
+    #[zbus(property)]
+    async fn supported_uri_schemes(&self) -> Vec<&'static str> {
+        vec!["https", "noctune"]
+    }
+
+    #[zbus(property)]
+    async fn supported_mime_types(&self) -> Vec<&'static str> {
+        vec!["audio/flac", "audio/mpeg", "audio/aac", "audio/mp4"]
+    }
+}
+
+struct MediaPlayer2Player {
+    shared: Arc<SharedMedia>,
+}
+
+fn build_metadata_map(st: &MediaStateSnapshot) -> HashMap<String, OwnedValue> {
+    let mut map: HashMap<String, OwnedValue> = HashMap::new();
+    let tid_clean: String = st
+        .track_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .collect();
+    let obj_path = if tid_clean.is_empty() {
+        "/org/mpris/MediaPlayer2/TrackList/NoTrack".to_string()
+    } else {
+        format!("/ru/yandex/music/track/{tid_clean}")
+    };
+    if let Ok(p) = ObjectPath::try_from(obj_path) {
+        let owned_p: OwnedObjectPath = p.into();
+        if let Ok(v) = OwnedValue::try_from(Value::from(owned_p)) {
+            map.insert("mpris:trackid".into(), v);
+        }
+    }
+    if st.duration_us > 0 {
+        map.insert("mpris:length".into(), OwnedValue::from(st.duration_us));
+    }
+    if !st.art_url.is_empty()
+        && let Ok(v) = OwnedValue::try_from(Value::from(st.art_url.clone())) {
+            map.insert("mpris:artUrl".into(), v);
+        }
+    if !st.title.is_empty()
+        && let Ok(v) = OwnedValue::try_from(Value::from(st.title.clone())) {
+            map.insert("xesam:title".into(), v);
+        }
+    if !st.artists.is_empty()
+        && let Ok(v) = OwnedValue::try_from(Value::from(st.artists.clone())) {
+            map.insert("xesam:artist".into(), v);
+        }
+    if !st.album.is_empty()
+        && let Ok(v) = OwnedValue::try_from(Value::from(st.album.clone())) {
+            map.insert("xesam:album".into(), v);
+        }
+    if !st.track_url.is_empty()
+        && let Ok(v) = OwnedValue::try_from(Value::from(st.track_url.clone())) {
+            map.insert("xesam:url".into(), v);
+        }
+    map
+}
+
+#[zbus::interface(name = "org.mpris.MediaPlayer2.Player")]
+impl MediaPlayer2Player {
+    async fn next(&self) {
+        let _ = self.shared.tx.send(MediaEvent::Next);
+    }
+
+    async fn previous(&self) {
+        let _ = self.shared.tx.send(MediaEvent::Previous);
+    }
+
+    async fn pause(&self) {
+        let _ = self.shared.tx.send(MediaEvent::Pause);
+    }
+
+    async fn play_pause(&self) {
+        let _ = self.shared.tx.send(MediaEvent::PlayPause);
+    }
+
+    async fn stop(&self) {
+        let _ = self.shared.tx.send(MediaEvent::Stop);
+    }
+
+    async fn play(&self) {
+        let _ = self.shared.tx.send(MediaEvent::Play);
+    }
+
+    async fn seek(&self, offset: i64) {
+        let _ = self.shared.tx.send(MediaEvent::SeekOffsetUs(offset));
+    }
+
+    async fn set_position(&self, _track_id: ObjectPath<'_>, position: i64) {
+        let _ = self.shared.tx.send(MediaEvent::SetPositionUs(position));
+    }
+
+    async fn open_uri(&self, _uri: String) {}
+
+    #[zbus(signal)]
+    async fn seeked(emitter: &SignalEmitter<'_>, position: i64) -> zbus::Result<()>;
+
+    #[zbus(property)]
+    async fn playback_status(&self) -> String {
+        self.shared.state.read().status.as_mpris().to_string()
+    }
+
+    #[zbus(property)]
+    async fn loop_status(&self) -> String {
+        self.shared.state.read().repeat.mpris_str().to_string()
+    }
+
+    #[zbus(property)]
+    async fn set_loop_status(&self, status: String) {
+        let _ = self
+            .shared
+            .tx
+            .send(MediaEvent::SetRepeat(RepeatMode::from_mpris(&status)));
+    }
+
+    #[zbus(property)]
+    async fn rate(&self) -> f64 {
+        let s = self.shared.state.read().playback_speed;
+        if s >= 0.25 { s } else { 1.0 }
+    }
+
+    #[zbus(property)]
+    async fn set_rate(&self, _rate: f64) {}
+
+    #[zbus(property)]
+    async fn shuffle(&self) -> bool {
+        self.shared.state.read().shuffle
+    }
+
+    #[zbus(property)]
+    async fn set_shuffle(&self, val: bool) {
+        let _ = self.shared.tx.send(MediaEvent::SetShuffle(val));
+    }
+
+    #[zbus(property)]
+    async fn metadata(&self) -> HashMap<String, OwnedValue> {
+        let st = self.shared.state.read();
+        build_metadata_map(&st)
+    }
+
+    #[zbus(property)]
+    async fn volume(&self) -> f64 {
+        self.shared.state.read().volume
+    }
+
+    #[zbus(property)]
+    async fn set_volume(&self, val: f64) {
+        let clamped = val.clamp(0.0, 1.0);
+        self.shared.state.write().volume = clamped;
+        let _ = self.shared.tx.send(MediaEvent::SetVolume(clamped));
+    }
+
+    #[zbus(property)]
+    async fn position(&self) -> i64 {
+        self.shared.state.read().position_us
+    }
+
+    #[zbus(property)]
+    async fn minimum_rate(&self) -> f64 {
+        0.5
+    }
+
+    #[zbus(property)]
+    async fn maximum_rate(&self) -> f64 {
+        2.0
+    }
+
+    #[zbus(property)]
+    async fn can_go_next(&self) -> bool {
+        self.shared.state.read().can_go_next
+    }
+
+    #[zbus(property)]
+    async fn can_go_previous(&self) -> bool {
+        self.shared.state.read().can_go_previous
+    }
+
+    #[zbus(property)]
+    async fn can_play(&self) -> bool {
+        true
+    }
+
+    #[zbus(property)]
+    async fn can_pause(&self) -> bool {
+        true
+    }
+
+    #[zbus(property)]
+    async fn can_seek(&self) -> bool {
+        true
+    }
+
+    #[zbus(property)]
+    async fn can_control(&self) -> bool {
+        true
+    }
+}
+
+struct NoctuneTray {
+    shared: Arc<SharedMedia>,
+}
+
+impl ksni::Tray for NoctuneTray {
+    fn id(&self) -> String {
+        "noctune".into()
+    }
+
+    fn title(&self) -> String {
+        let st = self.shared.state.read();
+        if st.title.is_empty() {
+            "Noctune".into()
+        } else if st.artists.is_empty() {
+            st.title.clone()
+        } else {
+            format!("{} — {}", st.title, st.artists.join(", "))
+        }
+    }
+
+    fn icon_name(&self) -> String {
+        "noctune".into()
+    }
+
+    fn activate(&mut self, _x: i32, _y: i32) {
+        let _ = self.shared.tx.send(MediaEvent::ToggleWindow);
+    }
+
+    fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
+        use ksni::menu::*;
+        let st = self.shared.state.read();
+        let is_playing = matches!(st.status, crate::PlaybackStatus::Playing);
+        let now_label = if st.title.is_empty() {
+            "Noctune".to_string()
+        } else {
+            format!("♪ {} — {}", st.title, st.artists.join(", "))
+        };
+        vec![
+            StandardItem {
+                label: now_label,
+                enabled: false,
+                ..Default::default()
+            }
+            .into(),
+            MenuItem::Separator,
+            StandardItem {
+                label: if is_playing { "Пауза" } else { "Играть" }.into(),
+                activate: Box::new(|this: &mut Self| {
+                    let _ = this.shared.tx.send(MediaEvent::PlayPause);
+                }),
+                ..Default::default()
+            }
+            .into(),
+            StandardItem {
+                label: "Следующий трек".into(),
+                activate: Box::new(|this: &mut Self| {
+                    let _ = this.shared.tx.send(MediaEvent::Next);
+                }),
+                ..Default::default()
+            }
+            .into(),
+            StandardItem {
+                label: "Предыдущий трек".into(),
+                activate: Box::new(|this: &mut Self| {
+                    let _ = this.shared.tx.send(MediaEvent::Previous);
+                }),
+                ..Default::default()
+            }
+            .into(),
+            MenuItem::Separator,
+            StandardItem {
+                label: "Показать / скрыть окно".into(),
+                activate: Box::new(|this: &mut Self| {
+                    let _ = this.shared.tx.send(MediaEvent::ToggleWindow);
+                }),
+                ..Default::default()
+            }
+            .into(),
+            StandardItem {
+                label: "Выйти".into(),
+                activate: Box::new(|this: &mut Self| {
+                    let _ = this.shared.tx.send(MediaEvent::Quit);
+                }),
+                ..Default::default()
+            }
+            .into(),
+        ]
+    }
+}
+
+pub struct OsMediaController {
+    shared: Arc<SharedMedia>,
+    conn: Option<zbus::Connection>,
+    tray_handle: Option<ksni::Handle<NoctuneTray>>,
+    bus_name: String,
+}
+
+impl OsMediaController {
+    /// Start MPRIS (`org.mpris.MediaPlayer2.<bus_suffix>`, default `"noctune"`) and system tray.
+    pub async fn start(bus_suffix: Option<&str>, enable_tray: bool) -> Result<(Self, MediaEventReceiver)> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let shared = Arc::new(SharedMedia {
+            state: RwLock::new(MediaStateSnapshot::default()),
+            tx,
+            fullscreen: RwLock::new(false),
+        });
+
+        let suffix = bus_suffix.unwrap_or("noctune");
+        let primary_bus_name = format!("org.mpris.MediaPlayer2.{suffix}");
+        let mut bus_name = primary_bus_name.clone();
+
+        let root = MediaPlayer2Root {
+            shared: shared.clone(),
+        };
+        let player = MediaPlayer2Player {
+            shared: shared.clone(),
+        };
+
+        let conn = match zbus::connection::Builder::session() {
+            Ok(b) => match b
+                .serve_at("/org/mpris/MediaPlayer2", root)
+                .and_then(|b| b.serve_at("/org/mpris/MediaPlayer2", player))
+            {
+                Ok(b) => match b.build().await {
+                    Ok(c) => {
+                        // Claim without AllowReplacement / ReplaceExisting so another stray process
+                        // can never evict the running desktop player from org.mpris.MediaPlayer2.yandexmusic.
+                        let flags = zbus::fdo::RequestNameFlags::DoNotQueue.into();
+                        let claimed = match c
+                            .request_name_with_flags(primary_bus_name.as_str(), flags)
+                            .await
+                        {
+                            Ok(
+                                zbus::fdo::RequestNameReply::PrimaryOwner
+                                | zbus::fdo::RequestNameReply::AlreadyOwner,
+                            ) => {
+                                tracing::info!("Registered MPRIS bus: {primary_bus_name}");
+                                true
+                            }
+                            Ok(reply) => {
+                                tracing::warn!(
+                                    "MPRIS bus {primary_bus_name} already owned ({reply:?}), falling back to instance name"
+                                );
+                                false
+                            }
+                            Err(e) => {
+                                tracing::warn!(
+                                    "Could not claim MPRIS bus {primary_bus_name}: {e}, falling back to instance name"
+                                );
+                                false
+                            }
+                        };
+
+                        if claimed {
+                            Some(c)
+                        } else {
+                            let fallback =
+                                format!("{primary_bus_name}.instance{}", std::process::id());
+                            match c.request_name_with_flags(fallback.as_str(), flags).await {
+                                Ok(
+                                    zbus::fdo::RequestNameReply::PrimaryOwner
+                                    | zbus::fdo::RequestNameReply::AlreadyOwner,
+                                ) => {
+                                    tracing::info!("Registered fallback MPRIS bus: {fallback}");
+                                    bus_name = fallback;
+                                    Some(c)
+                                }
+                                Ok(reply) => {
+                                    tracing::warn!(
+                                        "Could not claim fallback MPRIS bus {fallback}: {reply:?}"
+                                    );
+                                    None
+                                }
+                                Err(e) => {
+                                    tracing::warn!(
+                                        "Could not claim fallback MPRIS bus {fallback}: {e}"
+                                    );
+                                    None
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!("Could not connect to Session D-Bus for MPRIS: {e}");
+                        None
+                    }
+                },
+                Err(e) => {
+                    tracing::warn!("Failed to attach MPRIS interfaces: {e}");
+                    None
+                }
+            },
+            Err(e) => {
+                tracing::warn!("Session D-Bus unavailable: {e}");
+                None
+            }
+        };
+
+        let tray_handle = if enable_tray {
+            let tray = NoctuneTray {
+                shared: shared.clone(),
+            };
+            let service = ksni::TrayService::new(tray);
+            let handle = service.handle();
+            service.spawn();
+            Some(handle)
+        } else {
+            None
+        };
+
+        Ok((
+            Self {
+                shared,
+                conn,
+                tray_handle,
+                bus_name,
+            },
+            rx,
+        ))
+    }
+
+    pub fn bus_name(&self) -> &str {
+        &self.bus_name
+    }
+
+    pub fn set_menubar_widget_enabled(&self, _enabled: bool) {}
+
+    /// Push updated playback state & emit D-Bus `PropertiesChanged` signals only for fields that changed.
+    pub async fn update(&self, next: MediaStateSnapshot) {
+        let prev = {
+            let mut guard = self.shared.state.write();
+            let old = guard.clone();
+            *guard = next.clone();
+            old
+        };
+
+        let meta_changed = prev.track_id != next.track_id
+            || prev.title != next.title
+            || prev.artists != next.artists
+            || prev.album != next.album
+            || prev.art_url != next.art_url
+            || prev.track_url != next.track_url
+            || prev.duration_us != next.duration_us;
+        let status_changed = prev.status != next.status;
+        let vol_changed = (prev.volume - next.volume).abs() > 0.0005;
+        let shuffle_changed = prev.shuffle != next.shuffle;
+        let repeat_changed = prev.repeat != next.repeat;
+        let nav_changed = prev.can_go_next != next.can_go_next || prev.can_go_previous != next.can_go_previous;
+
+        if let Some(ref conn) = self.conn
+            && let Ok(iface_ref) = conn
+                .object_server()
+                .interface::<_, MediaPlayer2Player>("/org/mpris/MediaPlayer2")
+                .await
+            {
+                let emitter = iface_ref.signal_emitter();
+                let iface = iface_ref.get().await;
+                if status_changed {
+                    let _ = iface.playback_status_changed(emitter).await;
+                }
+                if meta_changed {
+                    let _ = iface.metadata_changed(emitter).await;
+                }
+                if vol_changed {
+                    let _ = iface.volume_changed(emitter).await;
+                }
+                if shuffle_changed {
+                    let _ = iface.shuffle_changed(emitter).await;
+                }
+                if repeat_changed {
+                    let _ = iface.loop_status_changed(emitter).await;
+                }
+                if nav_changed {
+                    let _ = iface.can_go_next_changed(emitter).await;
+                    let _ = iface.can_go_previous_changed(emitter).await;
+                }
+            }
+
+        if (meta_changed || status_changed) && self.tray_handle.is_some()
+            && let Some(ref th) = self.tray_handle {
+                th.update(|_| {});
+            }
+    }
+
+    pub async fn emit_seeked(&self, position_us: i64) {
+        self.shared.state.write().position_us = position_us;
+        if let Some(ref conn) = self.conn
+            && let Ok(iface_ref) = conn
+                .object_server()
+                .interface::<_, MediaPlayer2Player>("/org/mpris/MediaPlayer2")
+                .await
+            {
+                let _ = MediaPlayer2Player::seeked(iface_ref.signal_emitter(), position_us).await;
+            }
+    }
+}

@@ -1,0 +1,24 @@
+[package]
+name = "noctune-cache"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+rusqlite.workspace = true
+dirs.workspace = true
+reqwest.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+parking_lot.workspace = true
+chrono.workspace = true
+uuid.workspace = true
+sha2.workspace = true
+hex.workspace = true
+noctune-api = { path = "../noctune-api" }
+noctune-audio = { path = "../noctune-audio" }
+
+[lints]
+workspace = true

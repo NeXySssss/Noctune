@@ -4,15 +4,15 @@
 - Understand the exact user request and existing code before editing; never guess APIs or silently add unrequested abstractions.
 - Keep edits surgical and scoped to the task — do not refactor or "tidy" unrelated code.
 - Before claiming any task is complete, run and verify:
-  - `cargo clippy --workspace --exclude ym-mobile --all-targets -- -D warnings`
-  - `cargo test --workspace --exclude ym-mobile`
+  - `cargo clippy --workspace --exclude noctune-mobile --all-targets -- -D warnings`
+  - `cargo test --workspace --exclude noctune-mobile`
 - Never silence warnings with `#[allow(...)]` in non-mobile crates — fix the root cause instead.
 
 ## Rust & Safety Guidelines
 - Propagate errors with `?` or handle them explicitly (`match` / `if let`); never add `.unwrap()`, `todo!()`, `unimplemented!()`, or `dbg!()` in production code (enforced by `[workspace.lints.clippy]`).
 - Never silently discard fallible results with `let _ = ...` unless failure is genuinely benign and documented.
 - Be careful with slice/vec indexing on dynamic data — prefer `.get(...)` / iterators over unchecked `[i]`.
-- For audio/FFI/IPC (`ym-audio`, `ym-os-media`, `neural_worker`): keep audio callbacks lock-free and allocation-free, validate `unsafe` boundaries and invariants, and reap spawned child processes cleanly.
+- For audio/FFI/IPC (`noctune-audio`, `noctune-os-media`, `neural_worker`): keep audio callbacks lock-free and allocation-free, validate `unsafe` boundaries and invariants, and reap spawned child processes cleanly.
 - Use variable shadowing to scope clones passed into `async move` blocks instead of cluttering outer scopes.
 - Comments explain **why** (non-obvious invariants/workarounds), never narrate **what** the next line does.
 
