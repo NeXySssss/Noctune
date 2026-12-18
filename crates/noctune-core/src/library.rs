@@ -1256,8 +1256,9 @@ impl PlayerCore {
     }
 
     fn insert_cover_map(&self, url: &str, path: PathBuf) {
+        let cap = if cfg!(target_os = "android") { 256 } else { 512 };
         let mut map = self.cover_map.write();
-        if map.len() >= 2000 && !map.contains_key(url) {
+        if map.len() >= cap && !map.contains_key(url) {
             let st = self.state.read();
             let cur_urls: [Option<String>; 2] = [
                 st.current_track.as_ref().and_then(|t| t.cover_url(300)),
@@ -1266,6 +1267,42 @@ impl PlayerCore {
             map.retain(|k, _| cur_urls.iter().flatten().any(|u| u == k));
         }
         map.insert(url.to_string(), path);
+    }
+
+    pub fn trim_on_background(&self) {
+        self.cache.trim_memory();
+        let (cur_urls, is_playing, cur_id, next_id) = {
+            let st = self.state.read();
+            let urls: [Option<String>; 2] = [
+                st.current_track.as_ref().and_then(|t| t.cover_url(300)),
+                st.current_track.as_ref().and_then(|t| t.cover_url(600)),
+            ];
+            let cur_id = st.current_track.as_ref().map(|t| t.id.clone());
+            let next_id = st.queue.get(st.queue_index + 1).map(|t| t.id.clone());
+            (urls, st.is_playing, cur_id, next_id)
+        };
+        self.cover_map
+            .write()
+            .retain(|k, _| cur_urls.iter().flatten().any(|u| u == k));
+        if !is_playing {
+            let mut st = self.state.write();
+            if st.dj_analyses.len() > 8 {
+                st.dj_analyses.retain(|id, _| {
+                    cur_id.as_deref() == Some(id.as_str())
+                        || next_id.as_deref() == Some(id.as_str())
+                });
+            }
+            if st.wave_track_params.len() > 16 {
+                st.wave_track_params.retain(|id, _| {
+                    cur_id.as_deref() == Some(id.as_str())
+                        || next_id.as_deref() == Some(id.as_str())
+                });
+            }
+        }
+        let mut unc = self.uncensor_cache.write();
+        if unc.len() > 64 {
+            unc.clear();
+        }
     }
 
     pub fn trim_mobile_artwork(&self, budget: u64) -> Result<bool> {

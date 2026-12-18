@@ -1,283 +1,752 @@
-//! AI Playlist Generator & Rotor Wave Mixer screen.
+//! AI Playlist Generator & Rotor Wave Mixer screen (M5 & M6 Monolith).
 
 use crate::runtime;
-use crate::state::{ChoiceEntry, ChoiceValue, MobileState, NavRoute, UiAction, plural_ru};
-use crate::theme::{ThemePalette, srgb};
-use crate::widgets::{set_seg_active, set_switch_visual, tapped, tint_with_border};
+use crate::state::{plural_ru, render_snapshot, ChoiceEntry, ChoiceValue, MobileState, NavRoute, UiAction};
+use crate::theme::ThemePalette;
+use crate::widgets::primitives::{set_seg_active, set_switch_visual, tint, EnergyArcViz};
+use crate::widgets::touch_pad::tapped;
 use makepad_widgets::*;
 use noctune_core::{BpmBand, EnergyArc, JamRole, PlayerCore, PlayerUiState};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static GENRES_OPEN: AtomicBool = AtomicBool::new(false);
+static CLEAN_OPEN: AtomicBool = AtomicBool::new(false);
+static ROOM_MANAGE_OPEN: AtomicBool = AtomicBool::new(false);
+static PRESET_OPEN: AtomicBool = AtomicBool::new(false);
 
 script_mod! {
     use mod.prelude.widgets.*
     use mod.widgets.*
 
-    mod.widgets.StudioPage = ScrollYView{
-        visible: false width: Fill height: Fill flow: Down
-        View{
-            width: Fill height: Fit flow: Down spacing: 14
-            padding: Inset{left: 16 right: 16 top: 12 bottom: 30}
-            View{
-                width: Fill height: Fit flow: Right spacing: 6
-                studio_back := SubtleBtn{ width: Fill height: 48 content.label.text: "Назад" }
-                studio_switch := VioletBtn{ width: Fill height: 48 content.label.text: "Сменить режим" }
+    mod.widgets.StudioBodyBase = #(StudioBody::register_widget(vm))
+    mod.widgets.StudioBody = set_type_default() do mod.widgets.StudioBodyBase{
+        width: Fill height: Fit
+        flow: Down spacing: 0
+        padding: Inset{left: 24 right: 24 top: 6 bottom: 32}
+
+        // Shared M5/M6 header: 48dp Back + frameless underlined mode tabs
+            studio_header := View{
+                width: Fill height: 48
+                flow: Right spacing: 2 align: Align{y: 0.5}
+                margin: Inset{left: -12 right: -8 bottom: 6}
+
+                studio_back := HeaderIcon{
+                    IconBack{}
+                    press_pad.a11y_name: "Назад"
+                }
+
+                tab_studio_wave := SegChip{
+                    width: Fit height: 48
+                    idle.padding: Inset{left: 4 right: 6}
+                    active.padding: Inset{left: 4 right: 6}
+                    idle.lbl.text: "Микшер волны"
+                    active.lbl.text: "Микшер волны"
+                    idle.lbl.draw_text.text_style: theme.font_regular{font_size: 13.0}
+                    active.lbl.draw_text.text_style: theme.font_bold{font_size: 13.0}
+                    idle.base_wrap.visible: false
+                    active.base_wrap.visible: false
+                    active.indicator_wrap.indicator.width: 72
+                    press_pad.a11y_name: "Микшер волны"
+                }
+
+                tab_studio_ai := SegChip{
+                    width: Fit height: 48
+                    idle.padding: Inset{left: 4 right: 6}
+                    active.padding: Inset{left: 4 right: 6}
+                    idle.lbl.text: "AI-плейлист"
+                    active.lbl.text: "AI-плейлист"
+                    idle.lbl.draw_text.text_style: theme.font_regular{font_size: 13.0}
+                    active.lbl.draw_text.text_style: theme.font_bold{font_size: 13.0}
+                    idle.base_wrap.visible: false
+                    active.base_wrap.visible: false
+                    active.indicator_wrap.indicator.width: 64
+                    press_pad.a11y_name: "AI-плейлист"
+                }
             }
-            studio_title := Label{
-                width: Fill padding: 0 text: "Микшер волны"
-                max_lines: 4 text_overflow: Ellipsis
-                draw_text.color: #xf5f5f7
-                draw_text.text_style: theme.font_bold{font_size: 26.0}
-            }
-            studio_hint := Label{
-                width: Fill padding: 0 max_lines: 2
-                text: "Повторное нажатие на жанр снимает выбор."
-                draw_text.color: #x8e8e9a
-                draw_text.text_style: theme.font_regular{font_size: 13.0}
-            }
+
+            // ===== M6: AI PLAYLIST OPTIONS =====
             ai_options := View{
-                width: Fill height: Fit flow: Down spacing: 10
-                ai_prompt_field := TextField{
-                    input.empty_text: "Настроение, жанр или BPM"
+                visible: false
+                width: Fill height: Fit
+                flow: Down spacing: 0
+
+                ai_prompt_box := View{
+                    width: Fill height: Fit
+                    flow: Down spacing: 0
+                    View{
+                        width: Fill height: 48
+                        flow: Right spacing: 8 align: Align{y: 0.5}
+                        IconSparkAmber{}
+                        ai_prompt_field := TextField{
+                            width: Fill height: 48
+                            input.empty_text: "Настроение, жанр или BPM"
+                            underline.visible: false
+                        }
+                        btn_ai_prompt_clear := HeaderIcon{
+                            visible: false
+                            width: 48 height: 48
+                            IconClose{}
+                            press_pad.a11y_name: "Очистить описание"
+                        }
+                    }
+                    ai_prompt_line := SolidView{
+                        width: Fill height: 1
+                        draw_bg.color: #xffffff1c
+                    }
                 }
+
+                // 4 mono quick prompt chips
                 View{
-                    width: Fill height: Fit flow: Right spacing: 6
-                    example_drive := SubtleBtn{ width: Fill height: 48 content.label.text: "Драйв 90-х" }
-                    example_focus := SubtleBtn{ width: Fill height: 48 content.label.text: "Без слов" }
+                    width: Fill height: 48
+                    flow: Right align: Align{y: 0.5}
+                    example_drive := TabItem{
+                        width: Fit height: 48
+                        lbl := Label{
+                            padding: 0 text: "ДРАЙВ 90-Х"
+                            draw_text.color: #xff6b2c
+                            draw_text.text_style: theme.font_code{font_size: 11.0}
+                        }
+                        press_pad := TouchPad{ width: Fill height: Fill a11y_name: "Драйв 90-х" }
+                    }
+                    Filler{}
+                    example_focus := TabItem{
+                        width: Fit height: 48
+                        lbl := Label{
+                            padding: 0 text: "БЕЗ СЛОВ"
+                            draw_text.color: #x8a8680
+                            draw_text.text_style: theme.font_code{font_size: 11.0}
+                        }
+                        press_pad := TouchPad{ width: Fill height: Fill a11y_name: "Без слов" }
+                    }
+                    Filler{}
+                    example_run := TabItem{
+                        width: Fit height: 48
+                        lbl := Label{
+                            padding: 0 text: "СПОРТ 130+"
+                            draw_text.color: #x8a8680
+                            draw_text.text_style: theme.font_code{font_size: 11.0}
+                        }
+                        press_pad := TouchPad{ width: Fill height: Fill a11y_name: "Спорт 130+" }
+                    }
+                    Filler{}
+                    example_indie := TabItem{
+                        width: Fit height: 48
+                        lbl := Label{
+                            padding: 0 text: "ИНДИ"
+                            draw_text.color: #x8a8680
+                            draw_text.text_style: theme.font_code{font_size: 11.0}
+                        }
+                        press_pad := TouchPad{ width: Fill height: Fill a11y_name: "Инди" }
+                    }
                 }
+
+                ai_hdr_balance := SectionTitle{ padding: Inset{top: 8 bottom: 0} text: "ДОЛЯ СВОЕЙ МУЗЫКИ" }
                 View{
-                    width: Fill height: Fit flow: Right spacing: 6
-                    example_run := SubtleBtn{ width: Fill height: 48 content.label.text: "Спорт 130+" }
-                    example_indie := SubtleBtn{ width: Fill height: 48 content.label.text: "Инди" }
-                }
-                Label{
-                    padding: 0 text: "Доля своей музыки"
-                    draw_text.color: #xc3bfca
-                    draw_text.text_style: theme.font_bold{font_size: 14.0}
-                }
-                View{
-                    width: Fill height: 48 flow: Right spacing: 4
+                    width: Fill height: 48 flow: Right spacing: 0
                     opt_balance_0 := SegBtn{ height: 48 idle.lbl.text: "Новая" active.lbl.text: "Новая" }
                     opt_balance_1 := SegBtn{ height: 48 idle.lbl.text: "35%" active.lbl.text: "35%" }
                     opt_balance_2 := SegBtn{ height: 48 idle.lbl.text: "70%" active.lbl.text: "70%" }
                     opt_balance_3 := SegBtn{ height: 48 idle.lbl.text: "100%" active.lbl.text: "100%" }
                 }
-                Label{
-                    padding: 0 text: "Количество треков"
-                    draw_text.color: #xc3bfca
-                    draw_text.text_style: theme.font_bold{font_size: 14.0}
-                }
+
+                ai_hdr_length := SectionTitle{ padding: Inset{top: 10 bottom: 0} text: "КОЛИЧЕСТВО ТРЕКОВ" }
                 View{
-                    width: Fill height: 48 flow: Right spacing: 4
-                    opt_length_0 := SegBtn{ height: 48 idle.lbl.text: "15" active.lbl.text: "15" }
-                    opt_length_1 := SegBtn{ height: 48 idle.lbl.text: "25" active.lbl.text: "25" }
-                    opt_length_2 := SegBtn{ height: 48 idle.lbl.text: "40" active.lbl.text: "40" }
-                    opt_length_3 := SegBtn{ height: 48 idle.lbl.text: "60" active.lbl.text: "60" }
+                    width: Fill height: 48 flow: Right spacing: 0
+                    opt_length_0 := SegBtn{ height: 48 idle.lbl.text: "15" active.lbl.text: "15" idle.lbl.draw_text.text_style: theme.font_code{font_size: 12.5} active.lbl.draw_text.text_style: theme.font_code{font_size: 12.5} }
+                    opt_length_1 := SegBtn{ height: 48 idle.lbl.text: "25" active.lbl.text: "25" idle.lbl.draw_text.text_style: theme.font_code{font_size: 12.5} active.lbl.draw_text.text_style: theme.font_code{font_size: 12.5} }
+                    opt_length_2 := SegBtn{ height: 48 idle.lbl.text: "40" active.lbl.text: "40" idle.lbl.draw_text.text_style: theme.font_code{font_size: 12.5} active.lbl.draw_text.text_style: theme.font_code{font_size: 12.5} }
+                    opt_length_3 := SegBtn{ height: 48 idle.lbl.text: "60" active.lbl.text: "60" idle.lbl.draw_text.text_style: theme.font_code{font_size: 12.5} active.lbl.draw_text.text_style: theme.font_code{font_size: 12.5} }
                 }
-                Label{
-                    padding: 0 text: "Динамика"
-                    draw_text.color: #xc3bfca
-                    draw_text.text_style: theme.font_bold{font_size: 14.0}
-                }
+
+                ai_arc_header := SectionTitle{ padding: Inset{top: 10 bottom: 0} text: "ДИНАМИКА · ВОЛНА" }
                 View{
-                    width: Fill height: 48 flow: Right spacing: 4
+                    width: Fill height: 48 flow: Right spacing: 0
                     opt_arc_0 := SegBtn{ height: 48 idle.lbl.text: "Волна" active.lbl.text: "Волна" }
                     opt_arc_1 := SegBtn{ height: 48 idle.lbl.text: "Разгон" active.lbl.text: "Разгон" }
-                }
-                View{
-                    width: Fill height: 48 flow: Right spacing: 4
                     opt_arc_2 := SegBtn{ height: 48 idle.lbl.text: "Ровно" active.lbl.text: "Ровно" }
                     opt_arc_3 := SegBtn{ height: 48 idle.lbl.text: "Спад" active.lbl.text: "Спад" }
                 }
-                Label{
-                    padding: 0 text: "Темп · BPM"
-                    draw_text.color: #xc3bfca
-                    draw_text.text_style: theme.font_bold{font_size: 14.0}
-                }
                 View{
-                    width: Fill height: 48 flow: Right spacing: 4
+                    width: Fill height: Fit
+                    padding: Inset{top: 8 bottom: 4}
+                    ai_energy_viz := EnergyArcViz{ width: Fill height: 28 }
+                }
+
+                ai_hdr_tempo := SectionTitle{ padding: Inset{top: 10 bottom: 0} text: "ТЕМП · BPM" }
+                View{
+                    width: Fill height: 48 flow: Right spacing: 0
                     opt_tempo_0 := SegBtn{ height: 48 idle.lbl.text: "Любой" active.lbl.text: "Любой" }
-                    opt_tempo_1 := SegBtn{ height: 48 idle.lbl.text: "<105" active.lbl.text: "<105" }
-                }
-                View{
-                    width: Fill height: 48 flow: Right spacing: 4
-                    opt_tempo_2 := SegBtn{ height: 48 idle.lbl.text: "105–130" active.lbl.text: "105–130" }
-                    opt_tempo_3 := SegBtn{ height: 48 idle.lbl.text: "130+" active.lbl.text: "130+" }
+                    opt_tempo_1 := SegBtn{ height: 48 idle.lbl.text: "<105" active.lbl.text: "<105" idle.lbl.draw_text.text_style: theme.font_code{font_size: 12.0} active.lbl.draw_text.text_style: theme.font_code{font_size: 12.0} }
+                    opt_tempo_2 := SegBtn{ height: 48 idle.lbl.text: "105–130" active.lbl.text: "105–130" idle.lbl.draw_text.text_style: theme.font_code{font_size: 12.0} active.lbl.draw_text.text_style: theme.font_code{font_size: 12.0} }
+                    opt_tempo_3 := SegBtn{ height: 48 idle.lbl.text: "130+" active.lbl.text: "130+" idle.lbl.draw_text.text_style: theme.font_code{font_size: 12.0} active.lbl.draw_text.text_style: theme.font_code{font_size: 12.0} }
                 }
             }
+
+            // ===== M5: WAVE MIXER 4 ROTOR AXES =====
             mix_options := View{
-                width: Fill height: Fit flow: Down spacing: 10
-                Label{
-                    padding: 0 text: "Характер"
-                    draw_text.color: #xc3bfca
-                    draw_text.text_style: theme.font_bold{font_size: 14.0}
-                }
+                width: Fill height: Fit
+                flow: Down spacing: 0
+
+                mix_hdr_div := SectionTitle{ padding: Inset{top: 6 bottom: 0} text: "ХАРАКТЕР" }
                 View{
-                    width: Fill height: 48 flow: Right spacing: 4
+                    width: Fill height: 48 flow: Right spacing: 0
                     opt_diversity_0 := SegBtn{ height: 48 idle.lbl.text: "Любой" active.lbl.text: "Любой" }
                     opt_diversity_1 := SegBtn{ height: 48 idle.lbl.text: "Любимое" active.lbl.text: "Любимое" }
-                }
-                View{
-                    width: Fill height: 48 flow: Right spacing: 4
                     opt_diversity_2 := SegBtn{ height: 48 idle.lbl.text: "Новое" active.lbl.text: "Новое" }
                     opt_diversity_3 := SegBtn{ height: 48 idle.lbl.text: "Хиты" active.lbl.text: "Хиты" }
                 }
-                Label{
-                    padding: 0 text: "Язык"
-                    draw_text.color: #xc3bfca
-                    draw_text.text_style: theme.font_bold{font_size: 14.0}
-                }
+
+                mix_hdr_mood := SectionTitle{ padding: Inset{top: 10 bottom: 0} text: "НАСТРОЕНИЕ" }
                 View{
-                    width: Fill height: 48 flow: Right spacing: 4
-                    opt_lang_0 := SegBtn{ height: 48 idle.lbl.text: "Любой" active.lbl.text: "Любой" }
-                    opt_lang_1 := SegBtn{ height: 48 idle.lbl.text: "Русский" active.lbl.text: "Русский" }
-                }
-                View{
-                    width: Fill height: 48 flow: Right spacing: 4
-                    opt_lang_2 := SegBtn{ height: 48 idle.lbl.text: "Другой" active.lbl.text: "Другой" }
-                    opt_lang_3 := SegBtn{ height: 48 idle.lbl.text: "Без слов" active.lbl.text: "Без слов" }
-                }
-                Label{
-                    padding: 0 text: "Настроение"
-                    draw_text.color: #xc3bfca
-                    draw_text.text_style: theme.font_bold{font_size: 14.0}
-                }
-                View{
-                    width: Fill height: 48 flow: Right spacing: 4
+                    width: Fill height: 48 flow: Right spacing: 0
                     opt_mood_0 := SegBtn{ height: 48 idle.lbl.text: "Любое" active.lbl.text: "Любое" }
                     opt_mood_1 := SegBtn{ height: 48 idle.lbl.text: "Грустнее" active.lbl.text: "Грустнее" }
                     opt_mood_2 := SegBtn{ height: 48 idle.lbl.text: "Веселее" active.lbl.text: "Веселее" }
                 }
-                Label{
-                    padding: 0 text: "Энергия"
-                    draw_text.color: #xc3bfca
-                    draw_text.text_style: theme.font_bold{font_size: 14.0}
-                }
+
+                mix_hdr_energy := SectionTitle{ padding: Inset{top: 10 bottom: 0} text: "ЭНЕРГИЯ" }
                 View{
-                    width: Fill height: 48 flow: Right spacing: 4
+                    width: Fill height: 48 flow: Right spacing: 0
                     opt_energy_0 := SegBtn{ height: 48 idle.lbl.text: "Любая" active.lbl.text: "Любая" }
                     opt_energy_1 := SegBtn{ height: 48 idle.lbl.text: "Спокойно" active.lbl.text: "Спокойно" }
                     opt_energy_2 := SegBtn{ height: 48 idle.lbl.text: "Бодрее" active.lbl.text: "Бодрее" }
                 }
-                studio_mix_group := SettingsGroup{
-                    mix_private := TogglePreference{ row.name.text: "Инкогнито" press_pad.a11y_name: "Инкогнито" }
-                    mix_child := TogglePreference{ row.name.text: "Детский режим" press_pad.a11y_name: "Детский режим" }
+
+                mix_hdr_lang := SectionTitle{ padding: Inset{top: 10 bottom: 0} text: "ЯЗЫК" }
+                View{
+                    width: Fill height: 48 flow: Right spacing: 0
+                    opt_lang_0 := SegBtn{ height: 48 idle.lbl.text: "Любой" active.lbl.text: "Любой" }
+                    opt_lang_1 := SegBtn{ height: 48 idle.lbl.text: "Русский" active.lbl.text: "Русский" }
+                    opt_lang_2 := SegBtn{ height: 48 idle.lbl.text: "Другой" active.lbl.text: "Другой" }
+                    opt_lang_3 := SegBtn{ height: 48 idle.lbl.text: "Без слов" active.lbl.text: "Без слов" }
                 }
             }
+
+            // ===== SHARED FRAMELESS HAIRLINE TOGGLE / CHOICE ROWS =====
             studio_flags_group := SettingsGroup{
-                reduce_ai := TogglePreference{ row.name.text: "Меньше ИИ-треков" press_pad.a11y_name: "Меньше ИИ-треков" }
-                clean := TogglePreference{ row.name.text: "Без мата" press_pad.a11y_name: "Без мата" }
-                anchor := TogglePreference{ row.name.text: "По текущему треку" press_pad.a11y_name: "По текущему треку" }
+                padding: Inset{top: 6}
+
+                mix_private := TogglePreference{
+                    pref_col.row.title_col.name.text: "Инкогнито"
+                    press_pad.a11y_name: "Инкогнито"
+                }
+
+                reduce_ai := TogglePreference{
+                    pref_col.row.title_col.name.text: "Меньше ИИ-треков"
+                    press_pad.a11y_name: "Меньше ИИ-треков"
+                }
+
+                btn_studio_clean := Preference{
+                    pref_col.row.title_col.name.text: "Без мата · Детский режим"
+                    pref_col.row.value.text: "ВЫКЛ"
+                    press_pad.a11y_name: "Без мата и детский режим"
+                }
+
+                clean := TogglePreference{
+                    pref_col.row.title_col.name.text: "Без мата"
+                    press_pad.a11y_name: "Без мата"
+                }
+
+                mix_child := TogglePreference{
+                    visible: false
+                    pref_col.row.title_col.name.text: "Детский режим"
+                    press_pad.a11y_name: "Детский режим"
+                }
+
+                anchor := TogglePreference{
+                    pref_col.row.title_col.name.text: "По текущему треку"
+                    pref_col.row.title_col.sub.visible: true
+                    pref_col.row.title_col.sub.text: ""
+                    pref_col.pref_div.visible: false
+                    press_pad.a11y_name: "По текущему треку"
+                }
+
+                btn_studio_genres := Preference{
+                    pref_col.row.title_col.name.text: "Жанры и станции"
+                    pref_col.row.value.text: "НЕ ВЫБРАНО"
+                    pref_col.row.value.draw_text.color: #xff6b2c
+                    pref_col.pref_div.visible: false
+                    press_pad.a11y_name: "Жанры и станции"
+                }
             }
-            genres_title := Label{
-                width: Fill padding: 0 text: "Жанры и станции"
-                max_lines: 4 text_overflow: Ellipsis
-                draw_text.color: #xf5f5f7
-                draw_text.text_style: theme.font_bold{font_size: 19.0}
+
+            // Expandable inline genre/station picker (toggled by btn_studio_genres)
+            genres_drawer := RoundedView{
+                visible: false
+                width: Fill height: Fit
+                margin: Inset{top: 4 bottom: 8}
+                padding: Inset{left: 14 right: 14 top: 12 bottom: 12}
+                flow: Down spacing: 8
+                draw_bg.color: #x111114
+                draw_bg.border_radius: 7.0
+                draw_bg.border_size: 0.0
+
+                station_query_field := TextField{
+                    input.empty_text: "Поиск по названию или тегу"
+                }
+                View{
+                    width: Fill height: Fit flow: Right spacing: 8
+                    station_find := MatteBtn{
+                        width: Fill height: 48
+                        draw_bg.color: #x18181c
+                        content.label.text: "Найти"
+                    }
+                    station_reset := MatteBtn{
+                        width: Fill height: 48
+                        draw_bg.color: #x18181c
+                        content.label.text: "Снять всё"
+                    }
+                }
+                chosen := Label{
+                    width: Fill padding: 0 text: ""
+                    max_lines: 3 text_overflow: Ellipsis
+                    draw_text.color: #x9c9891
+                    draw_text.text_style: theme.font_regular{font_size: 12.5}
+                }
+                station_0 := MatteBtn{ width: Fill height: 48 draw_bg.color: #x18181c content.label.text: "" }
+                station_1 := MatteBtn{ width: Fill height: 48 draw_bg.color: #x18181c content.label.text: "" }
+                station_2 := MatteBtn{ width: Fill height: 48 draw_bg.color: #x18181c content.label.text: "" }
+                station_3 := MatteBtn{ width: Fill height: 48 draw_bg.color: #x18181c content.label.text: "" }
+                station_pages := View{
+                    width: Fill height: Fit flow: Right spacing: 8
+                    station_prev := MatteBtn{ width: Fill height: 48 draw_bg.color: #x18181c content.label.text: "Назад" }
+                    station_next := MatteBtn{ width: Fill height: 48 draw_bg.color: #x18181c content.label.text: "Дальше" }
+                }
+                station_total := Label{
+                    width: Fill padding: 0 text: ""
+                    max_lines: 2 text_overflow: Ellipsis
+                    draw_text.color: #x8a8680
+                    draw_text.text_style: theme.font_code{font_size: 11.0}
+                }
             }
-            station_query_field := TextField{
-                input.empty_text: "Поиск по названию или тегу"
-            }
-            View{
-                width: Fill height: Fit flow: Right spacing: 6
-                station_find := SubtleBtn{ width: Fill height: 48 content.label.text: "Найти" }
-                station_reset := SubtleBtn{ width: Fill height: 48 content.label.text: "Снять всё" }
-            }
-            chosen := Label{
-                width: Fill padding: 0 text: ""
-                max_lines: 4 text_overflow: Ellipsis
-                draw_text.color: #xf5f5f7
-                draw_text.text_style: theme.font_bold{font_size: 14.0}
-            }
-            station_0 := SubtleBtn{ width: Fill height: 48 content.label.text: "" }
-            station_1 := SubtleBtn{ width: Fill height: 48 content.label.text: "" }
-            station_2 := SubtleBtn{ width: Fill height: 48 content.label.text: "" }
-            station_3 := SubtleBtn{ width: Fill height: 48 content.label.text: "" }
-            station_pages := View{
-                width: Fill height: Fit flow: Right spacing: 6
-                station_prev := SubtleBtn{ width: Fill height: 48 content.label.text: "Назад" }
-                station_next := SubtleBtn{ width: Fill height: 48 content.label.text: "Дальше" }
-            }
-            station_total := Label{
-                width: Fill padding: 0 text: ""
-                max_lines: 4 text_overflow: Ellipsis
-                draw_text.color: #xf5f5f7
-                draw_text.text_style: theme.font_bold{font_size: 14.0}
-            }
-            studio_restart := SubtleBtn{ width: Fill height: 48 content.label.text: "Моя волна заново" }
-            studio_start := AccentBtn{ width: Fill height: 48 content.label.text: "Запустить микс" }
-            studio_status := Label{
-                width: Fill padding: 0 text: ""
-                max_lines: 4 text_overflow: Ellipsis
-                draw_text.color: #xf5f5f7
-                draw_text.text_style: theme.font_bold{font_size: 14.0}
-            }
-            ai_result := View{
-                width: Fill height: Fit flow: Down spacing: 10
-                result_open := VioletBtn{ width: Fill height: 48 content.label.text: "Открыть треки" }
-                result_save := SubtleBtn{ width: Fill height: 48 content.label.text: "Сохранить в плейлисты" }
-            }
+
+            // ===== M5: Нейромузыка + Волна на двоих =====
             wave_extras := View{
-                width: Fill height: Fit flow: Down spacing: 10
-                last_station := SubtleBtn{ width: Fill height: 48 content.label.text: "Продолжить волну" }
-                neuro_title := Label{
-                    padding: 0 text: "Нейромузыка"
-                    draw_text.color: #xf5f5f7
-                    draw_text.text_style: theme.font_bold{font_size: 19.0}
+                width: Fill height: Fit
+                flow: Down spacing: 0
+
+                neuro_title := SectionTitle{
+                    padding: Inset{top: 12 bottom: 0}
+                    text: "НЕЙРОМУЗЫКА"
                 }
-                View{
-                    width: Fill height: Fit flow: Right spacing: 6
-                    gen_focus := SubtleBtn{ width: Fill height: 48 content.label.text: "Вдохновение" }
-                    gen_relax := SubtleBtn{ width: Fill height: 48 content.label.text: "Спокойствие" }
+                neuro_row := View{
+                    width: Fill height: Fit
+                    flow: Right{wrap: true} spacing: 8
+                    align: Align{y: 0.5}
+                    gen_focus := TabItem{
+                        width: Fit height: 48
+                        lbl := Label{
+                            padding: 0 text: "Вдохновение"
+                            draw_text.color: #xf3efe8
+                            draw_text.text_style: theme.font_bold{font_size: 11.5}
+                        }
+                        press_pad := TouchPad{ width: Fill height: Fill a11y_name: "Нейромузыка: Вдохновение" }
+                    }
+                    gen_relax := TabItem{
+                        width: Fit height: 48
+                        lbl := Label{
+                            padding: 0 text: "Спокойствие"
+                            draw_text.color: #x9c9891
+                            draw_text.text_style: theme.font_regular{font_size: 11.5}
+                        }
+                        press_pad := TouchPad{ width: Fill height: Fill a11y_name: "Нейромузыка: Спокойствие" }
+                    }
+                    gen_energy := TabItem{
+                        width: Fit height: 48
+                        lbl := Label{
+                            padding: 0 text: "Бодрость"
+                            draw_text.color: #x9c9891
+                            draw_text.text_style: theme.font_regular{font_size: 11.5}
+                        }
+                        press_pad := TouchPad{ width: Fill height: Fill a11y_name: "Нейромузыка: Бодрость" }
+                    }
+                    gen_lucky := TabItem{
+                        width: Fit height: 48
+                        lbl := Label{
+                            padding: 0 text: "Повезёт"
+                            draw_text.color: #x9c9891
+                            draw_text.text_style: theme.font_regular{font_size: 11.5}
+                        }
+                        press_pad := TouchPad{ width: Fill height: Fill a11y_name: "Нейромузыка: Повезёт" }
+                    }
                 }
-                View{
-                    width: Fill height: Fit flow: Right spacing: 6
-                    gen_energy := SubtleBtn{ width: Fill height: 48 content.label.text: "Бодрость" }
-                    gen_lucky := SubtleBtn{ width: Fill height: 48 content.label.text: "Мне повезёт" }
+                neuro_div := SolidView{
+                    width: Fill height: 1
+                    draw_bg.color: #xffffff0f
                 }
-                presets_title := Label{
-                    width: Fill padding: 0 text: "Пресеты и недавние"
-                    max_lines: 4 text_overflow: Ellipsis
-                    draw_text.color: #xf5f5f7
-                    draw_text.text_style: theme.font_bold{font_size: 19.0}
+
+                last_station := MatteBtn{
+                    visible: false
+                    width: Fill height: 48
+                    margin: Inset{top: 10}
+                    content.label.text: "Продолжить волну"
                 }
-                preset_next := SubtleBtn{ width: Fill height: 48 content.label.text: "Выберите волну" }
-                preset_play := SubtleBtn{ width: Fill height: 48 content.label.text: "Слушать выбранную волну" }
+
+                // Matte card: Волна на двоих (zero Multivibe jargon in visible UI)
+                multivibe_card := RoundedView{
+                    width: Fill height: Fit
+                    margin: Inset{top: 14}
+                    padding: Inset{left: 14 right: 14 top: 14 bottom: 4}
+                    flow: Down spacing: 0
+                    draw_bg.color: #x111114
+                    draw_bg.border_radius: 7.0
+                    draw_bg.border_size: 0.0
+
+                    View{
+                        width: Fill height: Fit
+                        flow: Right spacing: 12 align: Align{y: 0.5}
+                        padding: Inset{bottom: 12}
+
+                        View{
+                            width: 56 height: 34
+                            flow: Overlay align: Align{y: 0.5}
+                            mv_av_1 := RoundedView{
+                                width: 32 height: 32 align: Center
+                                draw_bg.color: #x2a2422
+                                draw_bg.border_radius: 8.0
+                                draw_bg.border_size: 1.4
+                                draw_bg.border_color: #xff6b2c
+                                mv_badge_1 := Label{
+                                    padding: 0 text: "В"
+                                    draw_text.color: #xf3efe8
+                                    draw_text.text_style: theme.font_code{font_size: 12.0}
+                                }
+                            }
+                            View{
+                                width: Fit height: 32 padding: Inset{left: 22}
+                                mv_av_2 := RoundedView{
+                                    width: 32 height: 32 align: Center
+                                    draw_bg.color: #x1b2825
+                                    draw_bg.border_radius: 8.0
+                                    draw_bg.border_size: 1.4
+                                    draw_bg.border_color: #x38d9a9
+                                    mv_badge_2 := Label{
+                                        padding: 0 text: "N"
+                                        draw_text.color: #x38d9a9
+                                        draw_text.text_style: theme.font_code{font_size: 12.0}
+                                    }
+                                }
+                            }
+                        }
+
+                        View{
+                            width: Fill height: Fit flow: Down spacing: 2
+                            mv_status_lbl := Label{
+                                width: Fill padding: 0
+                                max_lines: 1 text_overflow: Ellipsis
+                                text: "ВОЛНА НА ДВОИХ"
+                                draw_text.color: #x38d9a9
+                                draw_text.text_style: theme.font_code{font_size: 11.0}
+                            }
+                            room_info := Label{
+                                width: Fill padding: 0
+                                flow: Right{wrap: true}
+                                max_lines: 2 text_overflow: Ellipsis
+                                text: "Создайте комнату или войдите по ссылке"
+                                draw_text.color: #xf3efe8
+                                draw_text.text_style: theme.font_bold{font_size: 13.0}
+                            }
+                        }
+                    }
+
+                    mv_sep := SolidView{
+                        width: Fill height: 1
+                        draw_bg.color: #xffffff0f
+                    }
+
+                    mv_actions_row := View{
+                        width: Fill height: Fit
+                        flow: Right{wrap: true} spacing: 8 align: Align{y: 0.5}
+
+                        room_play := TabItem{
+                            width: Fit height: 48
+                            lbl := Label{
+                                padding: Inset{right: 4} text: "Слушать"
+                                draw_text.color: #xf3efe8
+                                draw_text.text_style: theme.font_bold{font_size: 12.0}
+                            }
+                            press_pad := TouchPad{ width: Fill height: Fill a11y_name: "Слушать волну на двоих" }
+                        }
+
+                        btn_room_jam := TabItem{
+                            width: Fit height: 48
+                            lbl := Label{
+                                padding: Inset{right: 4} text: "Вместе (Jam)"
+                                draw_text.color: #xff6b2c
+                                draw_text.text_style: theme.font_bold{font_size: 12.0}
+                            }
+                            press_pad := TouchPad{ width: Fill height: Fill a11y_name: "Слушать вместе через Jam" }
+                        }
+
+                        btn_room_manage := TabItem{
+                            width: Fit height: 48
+                            View{
+                                width: Fit height: Fit flow: Right spacing: 3 align: Align{y: 0.5}
+                                lbl := Label{
+                                    padding: 0 text: "Создать / Ссылка"
+                                    draw_text.color: #x9c9891
+                                    draw_text.text_style: theme.font_regular{font_size: 11.5}
+                                }
+                                IconChevronRight{ width: 14 height: 14 }
+                            }
+                            press_pad := TouchPad{ width: Fill height: Fill a11y_name: "Создать или войти по ссылке" }
+                        }
+                    }
+
+                    room_manage_drawer := View{
+                        visible: false
+                        width: Fill height: Fit
+                        flow: Down spacing: 8
+                        padding: Inset{top: 6 bottom: 10}
+
+                        room_invite_lbl := Label{
+                            visible: false
+                            width: Fill padding: 0
+                            max_lines: 2 text_overflow: Ellipsis
+                            text: ""
+                            draw_text.color: #x8a8680
+                            draw_text.text_style: theme.font_code{font_size: 11.0}
+                        }
+
+                        View{
+                            width: Fill height: Fit flow: Right spacing: 8
+                            room_create := MatteBtn{ width: Fill height: 48 draw_bg.color: #x18181c content.label.text: "Создать" }
+                            room_reload := MatteBtn{ width: Fill height: 48 draw_bg.color: #x18181c content.label.text: "Обновить" }
+                        }
+
+                        room_input_field := TextField{
+                            input.empty_text: "Ссылка на совместную волну"
+                        }
+
+                        View{
+                            width: Fill height: Fit flow: Right spacing: 8
+                            room_join := MatteBtn{ width: Fill height: 48 draw_bg.color: #x18181c content.label.text: "Войти по ссылке" }
+                            room_next := MatteBtn{ width: Fill height: 48 draw_bg.color: #x18181c content.label.text: "Комнаты" }
+                        }
+                    }
+                }
+            }
+
+            // ===== PRIMARY IVORY CTA =====
+            studio_start := IvoryBtn{
+                width: Fill height: 48
+                margin: Inset{top: 16}
+                content.label.visible: false
+                content.label.text: ""
+                content +: {
+                    flow: Right spacing: 8 align: Align{y: 0.5}
+                    start_play_ico := View{ width: Fit height: Fit IconPlayDark{} }
+                    start_spark_ico := View{ visible: false width: Fit height: Fit IconSparkDark{} }
+                    start_lbl := Label{
+                        padding: 0 text: "Запустить микс"
+                        draw_text.color: #x08080a
+                        draw_text.text_style: theme.font_bold{font_size: 14.5}
+                    }
+                }
+                press_pad.a11y_name: "Запустить"
+            }
+
+            // M5 bottom links: Сохранить пресет / Моя волна заново
+            wave_bottom_links := View{
+                width: Fill height: Fit
+                margin: Inset{top: 6}
+                flow: Right{wrap: true} spacing: 12 align: Align{y: 0.5}
+
+                btn_studio_save_preset := TabItem{
+                    width: Fit height: 48
+                    lbl := Label{
+                        padding: 0 text: "Сохранить пресет"
+                        draw_text.color: #xff6b2c
+                        draw_text.text_style: theme.font_bold{font_size: 12.0}
+                    }
+                    press_pad := TouchPad{ width: Fill height: Fill a11y_name: "Сохранить пресет" }
+                }
+
+                studio_restart := TabItem{
+                    width: Fit height: 48
+                    lbl := Label{
+                        padding: 0 text: "Моя волна заново"
+                        draw_text.color: #x9c9891
+                        draw_text.text_style: theme.font_regular{font_size: 12.0}
+                    }
+                    press_pad := TouchPad{ width: Fill height: Fill a11y_name: "Моя волна заново" }
+                }
+            }
+
+            // Expandable inline preset drawer (toggled by btn_studio_save_preset)
+            preset_drawer := RoundedView{
+                visible: false
+                width: Fill height: Fit
+                margin: Inset{top: 6}
+                padding: Inset{left: 14 right: 14 top: 12 bottom: 12}
+                flow: Down spacing: 8
+                draw_bg.color: #x111114
+                draw_bg.border_radius: 7.0
+                draw_bg.border_size: 0.0
+
+                presets_title := SectionTitle{
+                    padding: Inset{top: 0 bottom: 2}
+                    text: "ПРЕСЕТЫ И НЕДАВНИЕ"
+                }
+                preset_next := MatteBtn{ width: Fill height: 48 draw_bg.color: #x18181c content.label.text: "Выберите волну" }
+                preset_play := MatteBtn{ width: Fill height: 48 draw_bg.color: #x18181c content.label.text: "Слушать выбранную волну" }
                 preset_name_field := TextField{
                     input.empty_text: "Название текущей волны"
                 }
-                preset_save := SubtleBtn{ width: Fill height: 48 content.label.text: "Сохранить текущую волну" }
-                rooms_title := Label{
-                    width: Fill padding: 0 text: "Волна на двоих"
-                    max_lines: 4 text_overflow: Ellipsis
-                    draw_text.color: #xf5f5f7
-                    draw_text.text_style: theme.font_bold{font_size: 19.0}
+                preset_save := MatteBtn{ width: Fill height: 48 draw_bg.color: #x18181c content.label.text: "Сохранить текущую волну" }
+            }
+
+            studio_status := Label{
+                visible: false
+                width: Fill
+                padding: Inset{top: 10}
+                max_lines: 4 text_overflow: Ellipsis
+                text: ""
+                draw_text.color: #x9c9891
+                draw_text.text_style: theme.font_regular{font_size: 12.5}
+            }
+
+            // ===== M6: MATTE AI RESULT CARD =====
+            ai_result := RoundedView{
+                visible: false
+                width: Fill height: Fit
+                margin: Inset{top: 14}
+                padding: Inset{left: 16 right: 16 top: 12 bottom: 4}
+                flow: Down spacing: 0
+                draw_bg.color: #x111114
+                draw_bg.border_radius: 7.0
+                draw_bg.border_size: 0.0
+
+                ai_result_meta := Label{
+                    width: Fill
+                    padding: Inset{bottom: 10}
+                    max_lines: 2 text_overflow: Ellipsis
+                    text: "ГОТОВО"
+                    draw_text.color: #x38d9a9
+                    draw_text.text_style: theme.font_code{font_size: 11.0}
+                }
+                ai_res_sep := SolidView{
+                    width: Fill height: 1
+                    draw_bg.color: #xffffff0f
                 }
                 View{
-                    width: Fill height: Fit flow: Right spacing: 6
-                    room_create := SubtleBtn{ width: Fill height: 48 content.label.text: "Создать" }
-                    room_reload := SubtleBtn{ width: Fill height: 48 content.label.text: "Обновить" }
+                    width: Fill height: 48
+                    flow: Right align: Align{y: 0.5}
+
+                    result_open := TabItem{
+                        width: Fit height: 48
+                        View{
+                            width: Fit height: Fit flow: Right spacing: 4 align: Align{y: 0.5}
+                            lbl := Label{
+                                padding: 0 text: "Открыть треки"
+                                draw_text.color: #xf3efe8
+                                draw_text.text_style: theme.font_bold{font_size: 13.5}
+                            }
+                            IconChevronRight{}
+                        }
+                        press_pad := TouchPad{ width: Fill height: Fill a11y_name: "Открыть треки" }
+                    }
+
+                    Filler{}
+
+                    result_save := TabItem{
+                        width: Fit height: 48
+                        lbl := Label{
+                            padding: 0 text: "Сохранить в плейлисты"
+                            draw_text.color: #xff6b2c
+                            draw_text.text_style: theme.font_bold{font_size: 13.0}
+                        }
+                        press_pad := TouchPad{ width: Fill height: Fill a11y_name: "Сохранить в плейлисты" }
+                    }
                 }
-                room_input_field := TextField{
-                    input.empty_text: "Ссылка на совместную волну"
-                }
-                room_join := SubtleBtn{ width: Fill height: 48 content.label.text: "Войти по ссылке" }
-                room_info := Label{
-                    width: Fill padding: 0 text: ""
-                    max_lines: 4 text_overflow: Ellipsis
-                    draw_text.color: #xf5f5f7
-                    draw_text.text_style: theme.font_bold{font_size: 14.0}
-                }
-                View{
-                    width: Fill height: Fit flow: Right spacing: 6
-                    room_next := SubtleBtn{ width: Fill height: 48 content.label.text: "Комнаты" }
-                    room_play := VioletBtn{ width: Fill height: 48 content.label.text: "Слушать" }
-                }
+            }
+        }
+
+    mod.widgets.StudioPage = ScrollYView{
+        visible: false
+        width: Fill height: Fill
+        flow: Down
+        show_bg: true
+        draw_bg.color: #x08080a
+        studio_body := mod.widgets.StudioBody{}
+    }
+}
+
+#[derive(Script, ScriptHook, Widget)]
+pub struct StudioBody {
+    #[deref]
+    view: View,
+    #[rust]
+    viewport_tier: Option<u8>,
+}
+
+impl StudioBody {
+    fn apply_responsive(&mut self, cx: &mut Cx, width: f64) {
+        let narrow = width < 380.0;
+        let ultra_narrow = width < 350.0;
+        let gutter = if ultra_narrow {
+            16.0
+        } else if narrow {
+            18.0
+        } else {
+            24.0
+        };
+        self.view.layout.padding.left = gutter;
+        self.view.layout.padding.right = gutter;
+
+        if let Some(mut mv) = self.view.view(cx, ids!(multivibe_card)).borrow_mut() {
+            mv.layout.padding.left = if narrow { 12.0 } else { 14.0 };
+            mv.layout.padding.right = if narrow { 12.0 } else { 14.0 };
+        }
+        if let Some(mut neuro) = self.view.view(cx, ids!(neuro_row)).borrow_mut() {
+            neuro.layout.spacing = if ultra_narrow { 8.0 } else { 10.0 };
+        }
+        let neuro_size = if width < 405.0 { 11.5 } else { 12.0 };
+        for id in [
+            ids!(gen_focus.lbl) as &[LiveId],
+            ids!(gen_relax.lbl),
+            ids!(gen_energy.lbl),
+            ids!(gen_lucky.lbl),
+        ] {
+            if let Some(mut lbl) = self.view.label(cx, id).borrow_mut() {
+                lbl.draw_text.text_style.font_size = neuro_size;
             }
         }
     }
 }
 
+impl Widget for StudioBody {
+    fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
+        let rect = cx.peek_walk_turtle(walk);
+        if rect.size.x.is_finite() && rect.size.x > 0.0 {
+            let tier = if rect.size.x < 350.0 {
+                0
+            } else if rect.size.x < 380.0 {
+                1
+            } else if rect.size.x < 405.0 {
+                2
+            } else {
+                3
+            };
+            if self.viewport_tier != Some(tier) {
+                self.viewport_tier = Some(tier);
+                self.apply_responsive(cx, rect.size.x);
+            }
+        }
+        self.view.draw_walk(cx, scope, walk)
+    }
+
+    fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
+        self.view.handle_event(cx, event, scope);
+    }
+}
+
 pub(crate) fn open(state: &mut MobileState, ai: bool) {
     state.studio.ai = ai;
+    GENRES_OPEN.store(false, Ordering::Relaxed);
+    CLEAN_OPEN.store(false, Ordering::Relaxed);
+    ROOM_MANAGE_OPEN.store(false, Ordering::Relaxed);
+    PRESET_OPEN.store(false, Ordering::Relaxed);
     if state.studio.stations.is_empty() && !state.studio.loading {
         if let Some(core) = runtime::get_core() {
             state.studio.loading = true;
@@ -286,6 +755,15 @@ pub(crate) fn open(state: &mut MobileState, ai: bool) {
             });
         }
     }
+}
+
+fn first_char_upper(s: &str, fallback: &str) -> String {
+    s.trim()
+        .chars()
+        .next()
+        .map(|c| c.to_uppercase().collect::<String>())
+        .filter(|c| !c.is_empty())
+        .unwrap_or_else(|| fallback.to_owned())
 }
 
 pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Option<&PlayerCore>) {
@@ -307,28 +785,48 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Optio
         };
     }
 
+    set_seg_active(ui, cx, ids!(tab_studio_wave), !s.ai);
+    set_seg_active(ui, cx, ids!(tab_studio_ai), s.ai);
+
     ui.view(cx, ids!(ai_options)).set_visible(cx, s.ai);
     ui.view(cx, ids!(mix_options)).set_visible(cx, !s.ai);
     ui.view(cx, ids!(wave_extras)).set_visible(cx, !s.ai);
+    ui.view(cx, ids!(wave_bottom_links)).set_visible(cx, !s.ai);
     ui.view(cx, ids!(ai_result))
         .set_visible(cx, s.ai && s.result.is_some());
 
-    text_at!(
-        studio_title,
-        if s.ai {
-            "AI-плейлист"
+    let palette = render_snapshot().read().palette;
+
+    let prompt_text = ui.text_input(cx, ids!(ai_prompt_field.input)).text();
+    let prompt_has = !prompt_text.trim().is_empty();
+    ui.view(cx, ids!(btn_ai_prompt_clear))
+        .set_visible(cx, prompt_has);
+    tint(
+        cx,
+        ui.widget(cx, ids!(ai_prompt_line)),
+        if prompt_has {
+            palette.accent_primary
         } else {
-            "Микшер волны"
-        }
+            palette.hairline_hi
+        },
     );
-    caption!(
-        studio_switch,
-        if s.ai {
-            "К волне"
-        } else {
-            "AI-плейлист"
-        }
-    );
+
+    for (id, chip_query) in [
+        (ids!(example_drive), "Ночной драйв 90-х"),
+        (ids!(example_focus), "Фокус без слов"),
+        (ids!(example_run), "Тренировка 130+ BPM"),
+        (ids!(example_indie), "Грустный инди"),
+    ] {
+        let active = prompt_text.trim() == chip_query;
+        ui.view(cx, id).label(cx, ids!(lbl)).set_text_color(
+            cx,
+            if active {
+                palette.accent_primary
+            } else {
+                palette.text_muted
+            },
+        );
+    }
 
     for (id, value) in [
         (ids!(opt_balance_0), 0),
@@ -354,6 +852,17 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Optio
     ] {
         set_seg_active(ui, cx, id, s.request.energy_arc == value);
     }
+    let (arc_label, arc_idx) = match s.request.energy_arc {
+        EnergyArc::Wave => ("ДИНАМИКА · ВОЛНА", 0),
+        EnergyArc::BuildUp => ("ДИНАМИКА · РАЗГОН", 1),
+        EnergyArc::Steady => ("ДИНАМИКА · РОВНО", 2),
+        EnergyArc::ChillDown => ("ДИНАМИКА · СПАД", 3),
+    };
+    text_at!(ai_arc_header, arc_label);
+    if let Some(mut viz) = ui.widget(cx, ids!(ai_energy_viz)).borrow_mut::<EnergyArcViz>() {
+        viz.set_arc(cx, arc_idx);
+    }
+
     for (id, value) in [
         (ids!(opt_tempo_0), BpmBand::Any),
         (ids!(opt_tempo_1), BpmBand::Slow),
@@ -416,8 +925,45 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Optio
     ] {
         set_switch_visual(ui, cx, id, enabled);
     }
+
+    let clean_open = !s.ai && CLEAN_OPEN.load(Ordering::Relaxed);
+    let genres_open = !s.ai && GENRES_OPEN.load(Ordering::Relaxed);
+    let room_manage_open = !s.ai && ROOM_MANAGE_OPEN.load(Ordering::Relaxed);
+    let preset_open = !s.ai && PRESET_OPEN.load(Ordering::Relaxed);
+
+    ui.widget(cx, ids!(mix_private)).set_visible(cx, !s.ai);
+    ui.widget(cx, ids!(btn_studio_clean)).set_visible(cx, !s.ai);
+    ui.widget(cx, ids!(clean)).set_visible(cx, s.ai || clean_open);
+    ui.widget(cx, ids!(mix_child)).set_visible(cx, clean_open);
+    ui.widget(cx, ids!(btn_studio_genres)).set_visible(cx, !s.ai);
+    ui.view(cx, ids!(genres_drawer)).set_visible(cx, genres_open);
     ui.widget(cx, ids!(anchor))
-        .set_visible(cx, st.current_track.is_some());
+        .set_visible(cx, s.ai && st.current_track.is_some());
+
+    if let Some(ref track) = st.current_track {
+        ui.label(cx, ids!(anchor.pref_col.row.title_col.sub))
+            .set_text(
+                cx,
+                &format!("Опора: {} · {}", track.display_title(), track.artist_names()),
+            );
+    }
+
+    let clean_val = match (!cfg.wave_allow_explicit, cfg.wave_child_safe) {
+        (true, true) => "БЕЗ МАТА · ДЕТСКИЙ",
+        (true, false) => "БЕЗ МАТА",
+        (false, true) => "ДЕТСКИЙ",
+        (false, false) => "ВЫКЛ",
+    };
+    let clean_val_lbl = ui.label(cx, ids!(btn_studio_clean.pref_col.row.value));
+    clean_val_lbl.set_text(cx, clean_val);
+    clean_val_lbl.set_text_color(
+        cx,
+        if !cfg.wave_allow_explicit || cfg.wave_child_safe {
+            palette.accent_primary
+        } else {
+            palette.text_muted
+        },
+    );
 
     let chosen = s
         .selected
@@ -425,6 +971,22 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Optio
         .map(|(_, label)| label.as_str())
         .collect::<Vec<_>>()
         .join(" · ");
+    let genres_val = if chosen.is_empty() {
+        "НЕ ВЫБРАНО".to_owned()
+    } else {
+        chosen.to_uppercase()
+    };
+    let genres_val_lbl = ui.label(cx, ids!(btn_studio_genres.pref_col.row.value));
+    genres_val_lbl.set_text(cx, &genres_val);
+    genres_val_lbl.set_text_color(
+        cx,
+        if chosen.is_empty() {
+            palette.text_muted
+        } else {
+            palette.accent_primary
+        },
+    );
+
     text_at!(
         chosen,
         if chosen.is_empty() {
@@ -453,14 +1015,18 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Optio
         button.set_visible(cx, item.is_some());
         if let Some(item) = item {
             let key = item.seed();
-            let mark = if s.selected.iter().any(|(seed, _)| seed == &key) {
-                "✓"
-            } else {
-                "+"
-            };
-            button
-                .label(cx, ids!(label))
-                .set_text(cx, &format!("{mark} {}", item.station.name));
+            let selected = s.selected.iter().any(|(seed, _)| seed == &key);
+            let mark = if selected { "Выбрано ·" } else { "+" };
+            let lbl = button.label(cx, ids!(label));
+            lbl.set_text(cx, &format!("{mark} {}", item.station.name));
+            lbl.set_text_color(
+                cx,
+                if selected {
+                    palette.accent_primary
+                } else {
+                    palette.ivory
+                },
+            );
         }
     }
 
@@ -479,30 +1045,47 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Optio
     text_at!(station_total, &total);
 
     ui.view(cx, ids!(studio_restart)).set_visible(cx, !s.ai);
-    caption!(
-        studio_start,
+    ui.view(cx, ids!(studio_start.content.start_play_ico))
+        .set_visible(cx, !s.ai);
+    ui.view(cx, ids!(studio_start.content.start_spark_ico))
+        .set_visible(cx, s.ai);
+    ui.label(cx, ids!(studio_start.content.start_lbl)).set_text(
+        cx,
         if !s.ai {
             "Запустить микс"
         } else if s.busy {
             "Собираем…"
         } else {
             "Собрать плейлист"
-        }
+        },
     );
+
+    if let Some((ref title, ref tracks)) = s.result {
+        let summary = format!(
+            "ГОТОВО · {} · {}",
+            plural_ru(tracks.len(), "трек", "трека", "треков").to_uppercase(),
+            title.to_uppercase()
+        );
+        text_at!(ai_result_meta, &summary);
+    }
+    ui.label(cx, ids!(result_save.lbl)).set_text(
+        cx,
+        if s.saving {
+            "Сохраняем…"
+        } else {
+            "Сохранить в плейлисты"
+        },
+    );
+
+    let show_status = (s.ai && !s.status.is_empty() && s.result.is_none())
+        || (!s.ai && preset_open);
+    ui.label(cx, ids!(studio_status)).set_visible(cx, show_status);
     text_at!(
         studio_status,
         if s.ai {
             &s.status
         } else {
             "Пресеты сохраняют уже запущенную волну"
-        }
-    );
-    caption!(
-        result_save,
-        if s.saving {
-            "Сохраняем…"
-        } else {
-            "Сохранить в плейлисты"
         }
     );
 
@@ -520,7 +1103,7 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Optio
     caption!(
         preset_next,
         &preset
-            .map(|p| format!("{}  ›", p.name))
+            .map(|p| format!("{}  · Выбрать", p.name))
             .unwrap_or_else(|| "Пока нет волн".into())
     );
     ui.view(cx, ids!(preset_next))
@@ -528,95 +1111,197 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Optio
     text_at!(
         presets_title,
         if preset.is_some() {
-            "Пресеты и недавние"
+            "ПРЕСЕТЫ И НЕДАВНИЕ"
         } else {
-            "Сохранить волну"
+            "СОХРАНИТЬ ВОЛНУ"
         }
     );
     ui.view(cx, ids!(preset_play))
         .set_visible(cx, preset.is_some());
+    ui.view(cx, ids!(preset_drawer)).set_visible(cx, preset_open);
 
+    // Волна на двоих matte card
     ui.view(cx, ids!(room_next))
         .set_visible(cx, st.multivibe_rooms.len() > 1);
     let room = st.multivibe_rooms.get(s.room);
-    ui.view(cx, ids!(room_play))
-        .set_visible(cx, room.is_some_and(|r| r.is_ready()));
+    let ready = room.is_some_and(|r| r.is_ready());
+    let this_room_playing = room.is_some_and(|r| {
+        st.wave_active && st.is_playing && st.wave_seeds == r.seeds()
+    });
+    ui.view(cx, ids!(room_play)).set_visible(cx, ready);
+    ui.view(cx, ids!(btn_room_jam)).set_visible(cx, ready);
+    ui.label(cx, ids!(room_play.lbl)).set_text(
+        cx,
+        if this_room_playing {
+            "Пауза"
+        } else {
+            "Слушать"
+        },
+    );
+
+    let (b1, b2) = if let Some(r) = room {
+        let mut names = r
+            .members
+            .iter()
+            .map(|m| m.name.as_str())
+            .filter(|n| !n.trim().is_empty());
+        let first = names
+            .next()
+            .map(|n| first_char_upper(n, "В"))
+            .unwrap_or_else(|| {
+                st.account
+                    .as_ref()
+                    .and_then(|a| a.account.display_name.as_deref())
+                    .map(|n| first_char_upper(n, "Я"))
+                    .unwrap_or_else(|| "В".to_owned())
+            });
+        let second = names
+            .next()
+            .map(|n| first_char_upper(n, "N"))
+            .unwrap_or_else(|| "+".to_owned());
+        (first, second)
+    } else {
+        (
+            st.account
+                .as_ref()
+                .and_then(|a| a.account.display_name.as_deref())
+                .map(|n| first_char_upper(n, "Я"))
+                .unwrap_or_else(|| "В".to_owned()),
+            "+".to_owned(),
+        )
+    };
+    text_at!(mv_badge_1, &b1);
+    text_at!(mv_badge_2, &b2);
+
+    let (mv_status, mv_status_col) = match room {
+        Some(r) if r.is_ready() => ("ВОЛНА НА ДВОИХ · ГОТОВА", palette.mint),
+        Some(_) => ("ВОЛНА НА ДВОИХ · ОЖИДАЕМ УЧАСТНИКА", palette.accent_primary),
+        None => ("ВОЛНА НА ДВОИХ", palette.text_muted),
+    };
+    ui.label(cx, ids!(mv_status_lbl)).set_text(cx, mv_status);
+    ui.label(cx, ids!(mv_status_lbl))
+        .set_text_color(cx, mv_status_col);
+
     let info = room
-        .map(|r| {
-            format!(
-                "{} · {} · {}",
-                r.display_name(),
-                if r.is_ready() {
-                    "Готова"
-                } else {
-                    "Ожидаем участника"
-                },
-                r.invite_url()
-            )
-        })
-        .unwrap_or_else(|| "Создайте комнату или войдите по приглашению".into());
+        .map(|r| r.display_name())
+        .unwrap_or_else(|| "Создайте комнату или войдите по ссылке".into());
     text_at!(room_info, &info);
+
+    ui.view(cx, ids!(room_manage_drawer))
+        .set_visible(cx, room_manage_open);
+    ui.label(cx, ids!(room_invite_lbl))
+        .set_visible(cx, room.is_some());
+    if let Some(r) = room {
+        text_at!(room_invite_lbl, &r.invite_url());
+    }
 }
 
 pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette) {
-    for lbl_id in [
-        ids!(studio_title),
-        ids!(genres_title),
-        ids!(chosen),
-        ids!(station_total),
-        ids!(studio_status),
+    tint(cx, ui.widget(cx, ids!(page_studio)), palette.bg_outer);
+
+    for (tab_id, _) in [(ids!(tab_studio_wave), false), (ids!(tab_studio_ai), true)] {
+        let chip = ui.view(cx, tab_id);
+        chip.label(cx, ids!(idle.lbl))
+            .set_text_color(cx, palette.text_muted);
+        chip.label(cx, ids!(active.lbl))
+            .set_text_color(cx, palette.ivory);
+        tint(
+            cx,
+            chip.widget(cx, ids!(active.indicator_wrap.indicator)),
+            palette.accent_primary,
+        );
+    }
+
+    for hdr_id in [
+        ids!(ai_hdr_balance),
+        ids!(ai_hdr_length),
+        ids!(ai_arc_header),
+        ids!(ai_hdr_tempo),
+        ids!(mix_hdr_div),
+        ids!(mix_hdr_mood),
+        ids!(mix_hdr_energy),
+        ids!(mix_hdr_lang),
         ids!(neuro_title),
         ids!(presets_title),
-        ids!(rooms_title),
-        ids!(room_info),
+        ids!(station_total),
+        ids!(room_invite_lbl),
     ] {
+        ui.label(cx, hdr_id).set_text_color(cx, palette.text_muted);
+    }
+
+    for lbl_id in [ids!(room_info)] {
         ui.label(cx, lbl_id)
             .set_text_color(cx, palette.text_primary);
     }
-    ui.label(cx, ids!(studio_hint))
-        .set_text_color(cx, palette.text_muted);
+    for lbl_id in [ids!(chosen), ids!(studio_status)] {
+        ui.label(cx, lbl_id)
+            .set_text_color(cx, palette.text_secondary);
+    }
 
+    tint(
+        cx,
+        ui.widget(cx, ids!(ai_prompt_line)),
+        palette.hairline_hi,
+    );
     for field_id in [
-        ids!(ai_prompt_field),
         ids!(station_query_field),
         ids!(preset_name_field),
         ids!(room_input_field),
     ] {
-        tint_with_border(
+        tint(
             cx,
-            ui.widget(cx, field_id),
-            palette.bg_input,
-            palette.border_subtle,
+            ui.widget(cx, field_id).widget(cx, ids!(underline)),
+            palette.hairline_hi,
         );
     }
 
-    tint_with_border(
+    tint(
         cx,
         ui.widget(cx, ids!(studio_start)),
-        palette.accent_primary,
-        palette.accent_hover,
+        palette.cta_bg,
     );
-    ui.label(cx, ids!(studio_start.label))
-        .set_text_color(cx, palette.on_accent);
+    ui.label(cx, ids!(studio_start.content.start_lbl))
+        .set_text_color(cx, palette.cta_fg);
 
-    for violet_id in [ids!(studio_switch), ids!(result_open), ids!(room_play)] {
-        tint_with_border(
-            cx,
-            ui.widget(cx, violet_id),
-            palette.accent_surface,
-            palette.accent_secondary,
-        );
-        ui.view(cx, violet_id)
-            .label(cx, ids!(label))
-            .set_text_color(cx, palette.text_primary);
+    tint(cx, ui.widget(cx, ids!(multivibe_card)), palette.bg_card);
+    tint(cx, ui.widget(cx, ids!(mv_sep)), palette.hairline);
+    tint(cx, ui.widget(cx, ids!(genres_drawer)), palette.bg_card);
+    tint(cx, ui.widget(cx, ids!(preset_drawer)), palette.bg_card);
+    tint(cx, ui.widget(cx, ids!(ai_result)), palette.bg_card);
+    tint(cx, ui.widget(cx, ids!(ai_res_sep)), palette.hairline);
+    tint(cx, ui.widget(cx, ids!(neuro_div)), palette.hairline);
+
+    ui.label(cx, ids!(ai_result_meta)).set_text_color(cx, palette.mint);
+    ui.label(cx, ids!(result_open.lbl))
+        .set_text_color(cx, palette.ivory);
+    ui.label(cx, ids!(result_save.lbl))
+        .set_text_color(cx, palette.accent_primary);
+
+    ui.label(cx, ids!(room_play.lbl))
+        .set_text_color(cx, palette.ivory);
+    ui.label(cx, ids!(btn_room_jam.lbl))
+        .set_text_color(cx, palette.accent_primary);
+    ui.label(cx, ids!(btn_room_manage.lbl))
+        .set_text_color(cx, palette.text_secondary);
+
+    ui.label(cx, ids!(btn_studio_save_preset.lbl))
+        .set_text_color(cx, palette.accent_primary);
+    ui.label(cx, ids!(studio_restart.lbl))
+        .set_text_color(cx, palette.text_secondary);
+
+    ui.label(cx, ids!(gen_focus.lbl))
+        .set_text_color(cx, palette.ivory);
+    for gen_id in [ids!(gen_relax), ids!(gen_energy), ids!(gen_lucky)] {
+        ui.view(cx, gen_id)
+            .label(cx, ids!(lbl))
+            .set_text_color(cx, palette.text_secondary);
     }
 
-    for subtle_id in [
-        ids!(studio_back),
-        ids!(example_drive),
-        ids!(example_focus),
-        ids!(example_run),
-        ids!(example_indie),
+    tint(cx, ui.widget(cx, ids!(last_station)), palette.bg_card);
+    ui.label(cx, ids!(last_station.content.label))
+        .set_text_color(cx, palette.ivory);
+
+    for btn_id in [
         ids!(station_find),
         ids!(station_reset),
         ids!(station_0),
@@ -625,13 +1310,6 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
         ids!(station_3),
         ids!(station_prev),
         ids!(station_next),
-        ids!(studio_restart),
-        ids!(result_save),
-        ids!(last_station),
-        ids!(gen_focus),
-        ids!(gen_relax),
-        ids!(gen_energy),
-        ids!(gen_lucky),
         ids!(preset_next),
         ids!(preset_play),
         ids!(preset_save),
@@ -640,24 +1318,17 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
         ids!(room_join),
         ids!(room_next),
     ] {
-        tint_with_border(
-            cx,
-            ui.widget(cx, subtle_id),
-            palette.bg_hover,
-            palette.border_subtle,
-        );
-        ui.view(cx, subtle_id)
-            .label(cx, ids!(label))
-            .set_text_color(cx, palette.text_primary);
+        tint(cx, ui.widget(cx, btn_id), palette.bg_hover);
+        ui.view(cx, btn_id)
+            .label(cx, ids!(content.label))
+            .set_text_color(cx, palette.ivory);
     }
 
-    for group_id in [ids!(studio_mix_group), ids!(studio_flags_group)] {
-        tint_with_border(
-            cx,
-            ui.widget(cx, group_id),
-            palette.bg_card,
-            palette.border_subtle,
-        );
+    for pref_id in [ids!(btn_studio_clean), ids!(btn_studio_genres)] {
+        let row = ui.view(cx, pref_id);
+        row.label(cx, ids!(pref_col.row.title_col.name))
+            .set_text_color(cx, palette.text_primary);
+        tint(cx, row.widget(cx, ids!(pref_col.pref_div)), palette.hairline);
     }
 
     for sw_id in [
@@ -668,19 +1339,20 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
         ids!(anchor),
     ] {
         let row = ui.view(cx, sw_id);
-        row.label(cx, ids!(row.name))
+        row.label(cx, ids!(pref_col.row.title_col.name))
             .set_text_color(cx, palette.text_primary);
-        tint_with_border(
+        row.label(cx, ids!(pref_col.row.title_col.sub))
+            .set_text_color(cx, palette.text_secondary);
+        tint(cx, row.widget(cx, ids!(pref_col.pref_div)), palette.hairline);
+        tint(
             cx,
             row.widget(cx, ids!(switch_decoration.switch_off)),
             palette.bg_hover,
-            palette.border_strong,
         );
-        tint_with_border(
+        tint(
             cx,
             row.widget(cx, ids!(switch_decoration.switch_on)),
             palette.accent_primary,
-            palette.accent_hover,
         );
     }
 
@@ -717,24 +1389,27 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
         live_id!(opt_energy_1),
         live_id!(opt_energy_2),
     ];
-    let text_idle = srgb(0xb8b8c4);
     for lid in opt_ids {
         let seg = ui.view(cx, &[lid]);
-        tint_with_border(
+        seg.label(cx, ids!(idle.lbl))
+            .set_text_color(cx, palette.text_muted);
+        seg.label(cx, ids!(active.lbl))
+            .set_text_color(cx, palette.ivory);
+        tint(
             cx,
-            seg.widget(cx, ids!(idle)),
-            palette.bg_card,
-            palette.border_subtle,
+            seg.widget(cx, ids!(idle.base_wrap.base_line)),
+            palette.hairline,
         );
-        seg.label(cx, ids!(idle.lbl)).set_text_color(cx, text_idle);
-        tint_with_border(
+        tint(
             cx,
-            seg.widget(cx, ids!(active)),
-            palette.accent_surface,
+            seg.widget(cx, ids!(active.base_wrap.base_line)),
+            palette.hairline,
+        );
+        tint(
+            cx,
+            seg.widget(cx, ids!(active.indicator_wrap.indicator)),
             palette.accent_primary,
         );
-        seg.label(cx, ids!(active.lbl))
-            .set_text_color(cx, palette.text_primary);
     }
 }
 
@@ -757,10 +1432,20 @@ pub(crate) fn handle_actions(
         out.push(UiAction::Navigate(NavRoute::Home));
         return out;
     }
-    if hit!(studio_switch) {
-        let ai = !state.studio.ai;
-        open(state, ai);
-        out.push(UiAction::OpenStudio { ai });
+    if hit!(tab_studio_wave) {
+        if state.studio.ai {
+            open(state, false);
+            sync(ui, cx, state, core.as_deref());
+            out.push(UiAction::OpenStudio { ai: false });
+        }
+        return out;
+    }
+    if hit!(tab_studio_ai) {
+        if !state.studio.ai {
+            open(state, true);
+            sync(ui, cx, state, core.as_deref());
+            out.push(UiAction::OpenStudio { ai: true });
+        }
         return out;
     }
 
@@ -780,6 +1465,65 @@ pub(crate) fn handle_actions(
             });
             out.push(UiAction::Navigate(NavRoute::Home));
         }
+        return out;
+    }
+
+    if hit!(btn_ai_prompt_clear) {
+        ui.text_input(cx, ids!(ai_prompt_field.input))
+            .set_text(cx, "");
+        sync(ui, cx, state, core.as_deref());
+        out.push(UiAction::Redraw);
+        return out;
+    }
+
+    if ui
+        .text_input(cx, ids!(ai_prompt_field.input))
+        .changed(actions)
+        .is_some()
+    {
+        sync(ui, cx, state, core.as_deref());
+        out.push(UiAction::Redraw);
+        return out;
+    }
+
+    if hit!(btn_studio_clean) {
+        let next = !CLEAN_OPEN.load(Ordering::Relaxed);
+        CLEAN_OPEN.store(next, Ordering::Relaxed);
+        sync(ui, cx, state, core.as_deref());
+        out.push(UiAction::Redraw);
+        return out;
+    }
+
+    if hit!(btn_studio_genres) {
+        let next = !GENRES_OPEN.load(Ordering::Relaxed);
+        GENRES_OPEN.store(next, Ordering::Relaxed);
+        if next && state.studio.stations.is_empty() && !state.studio.loading {
+            if let Some(core) = core.as_ref() {
+                state.studio.loading = true;
+                let c = core.clone();
+                runtime::spawn(async move {
+                    c.load_rotor_catalog().await;
+                });
+            }
+        }
+        sync(ui, cx, state, core.as_deref());
+        out.push(UiAction::Redraw);
+        return out;
+    }
+
+    if hit!(btn_room_manage) {
+        let next = !ROOM_MANAGE_OPEN.load(Ordering::Relaxed);
+        ROOM_MANAGE_OPEN.store(next, Ordering::Relaxed);
+        sync(ui, cx, state, core.as_deref());
+        out.push(UiAction::Redraw);
+        return out;
+    }
+
+    if hit!(btn_studio_save_preset) {
+        let next = !PRESET_OPEN.load(Ordering::Relaxed);
+        PRESET_OPEN.store(next, Ordering::Relaxed);
+        sync(ui, cx, state, core.as_deref());
+        out.push(UiAction::Redraw);
         return out;
     }
 
@@ -1009,9 +1753,66 @@ pub(crate) fn handle_actions(
         return out;
     }
 
+    if hit!(btn_room_jam) {
+        if guest {
+            out.push(UiAction::ShowToast("Сейчас играет Jam ведущего".into()));
+            return out;
+        }
+        if let Some(core) = core {
+            let (jam_enabled, jam_role, jam_url, room, is_this_room_active, is_playing) = {
+                let st = core.state.read();
+                let room = st.multivibe_rooms.get(s.room).cloned();
+                let is_this = room
+                    .as_ref()
+                    .is_some_and(|r| st.wave_active && st.wave_seeds == r.seeds());
+                (
+                    st.settings.modules.jam_enabled,
+                    st.jam.role,
+                    st.jam.room_url.clone(),
+                    room,
+                    is_this,
+                    st.is_playing,
+                )
+            };
+            let Some(r) = room.filter(|r| r.is_ready()) else {
+                out.push(UiAction::ShowToast("Волна ещё не готова".into()));
+                return out;
+            };
+            if !jam_enabled {
+                core.mutate_modules(|m| m.jam_enabled = true);
+            }
+            if is_this_room_active {
+                if !is_playing {
+                    core.play();
+                }
+            } else {
+                let seeds = r.seeds().to_vec();
+                let title = r.display_name();
+                let c = core.clone();
+                runtime::spawn(async move {
+                    c.start_wave(seeds, title).await;
+                });
+            }
+            let code = if jam_role == JamRole::Host && !jam_url.is_empty() {
+                Some(jam_url)
+            } else {
+                core.start_jam_host()
+            };
+            if let Some(code) = code {
+                out.push(UiAction::CopyToClipboard(code.clone()));
+                out.push(UiAction::ShowToast(format!(
+                    "Волна + Jam! Код {code} скопирован — отправь другу"
+                )));
+            }
+            sync(ui, cx, state, Some(&core));
+            out.push(UiAction::Redraw);
+        }
+        return out;
+    }
+
     if hit!(studio_start) {
         let mut seeds: Vec<String> = s.selected.iter().map(|p| p.0.clone()).collect();
-        if s.anchor {
+        if s.anchor && s.ai {
             let cur = core
                 .as_ref()
                 .and_then(|c| c.state.read().current_track.clone());
@@ -1158,8 +1959,21 @@ pub(crate) fn handle_actions(
         }
         if let Some(core) = core {
             if hit!(room_play) {
-                let room = core.state.read().multivibe_rooms.get(s.room).cloned();
+                let (room, is_this_active) = {
+                    let st = core.state.read();
+                    let room = st.multivibe_rooms.get(s.room).cloned();
+                    let is_this = room
+                        .as_ref()
+                        .is_some_and(|r| st.wave_active && st.wave_seeds == r.seeds());
+                    (room, is_this)
+                };
                 if let Some(r) = room.filter(|r| r.is_ready()) {
+                    if is_this_active {
+                        core.toggle_play_pause();
+                        sync(ui, cx, state, Some(&core));
+                        out.push(UiAction::Redraw);
+                        return out;
+                    }
                     runtime::spawn(async move {
                         core.start_wave(r.seeds().to_vec(), r.display_name()).await;
                     });

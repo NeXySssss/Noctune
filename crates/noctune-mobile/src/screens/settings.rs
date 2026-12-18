@@ -1,10 +1,10 @@
-//! Settings screen: audio quality, theme presets, lyrics offset, cache management, diagnostics, and winter toggles.
+//! Settings screen (M14): frameless Monolith sections, swatch accent row, devices, winter, and Android Auto status.
 
 use crate::state::{
     eq_preset_ru, render_snapshot, ChoiceEntry, ChoiceValue, LibrarySubTab, MobileState, NavRoute,
     UiAction,
 };
-use crate::theme::{srgb, ThemePalette};
+use crate::theme::{srgb, srgba, ThemePalette};
 use crate::widgets::primitives::{set_switch_visual, tint, tint_with_border};
 use crate::widgets::touch_pad::tapped;
 use crate::{metrics, runtime};
@@ -41,169 +41,249 @@ const SWITCH_IDS: [&[LiveId]; 9] = [
     ids!(pref_cat),
 ];
 
-const GROUP_IDS: [&[LiveId]; 7] = [
-    ids!(settings_group_audio),
-    ids!(settings_group_theme),
-    ids!(settings_group_lyrics),
-    ids!(settings_group_storage),
-    ids!(settings_group_data),
-    ids!(settings_group_winter),
-    ids!(settings_group_bg),
-];
-
-const HEADING_IDS: [&[LiveId]; 8] = [
+const HEADING_IDS: [&[LiveId]; 4] = [
     ids!(settings_heading_audio),
     ids!(settings_heading_theme),
-    ids!(settings_heading_lyrics),
     ids!(settings_heading_storage),
-    ids!(settings_heading_data),
     ids!(settings_heading_winter),
-    ids!(settings_heading_bg),
-    ids!(settings_heading_auto),
 ];
 
-const DIVIDER_IDS: [&[LiveId]; 15] = [
-    ids!(settings_div_0),
-    ids!(settings_div_1),
-    ids!(settings_div_2),
-    ids!(settings_div_3),
-    ids!(settings_div_4),
-    ids!(settings_div_5),
-    ids!(settings_div_6),
-    ids!(settings_div_7),
-    ids!(settings_div_8),
-    ids!(settings_div_9),
-    ids!(settings_div_10),
-    ids!(settings_div_11),
-    ids!(settings_div_12),
-    ids!(settings_div_13),
-    ids!(settings_div_14),
+const PREF_IDS: [&[LiveId]; 22] = [
+    ids!(pref_quality),
+    ids!(btn_norm_toggle),
+    ids!(pref_fade),
+    ids!(open_eq),
+    ids!(pref_accent),
+    ids!(pref_bg),
+    ids!(pref_reset_colors),
+    ids!(pref_motion),
+    ids!(pref_follow),
+    ids!(pref_offset),
+    ids!(pref_offline),
+    ids!(pref_budget),
+    ids!(pref_clear),
+    ids!(pref_ynison),
+    ids!(pref_stats),
+    ids!(pref_measure),
+    ids!(pref_snow),
+    ids!(pref_lights),
+    ids!(pref_cat),
+    ids!(pref_coat),
+    ids!(pref_notifications),
+    ids!(service_info),
 ];
 
 script_mod! {
     use mod.prelude.widgets.*
     use mod.widgets.*
 
-    mod.widgets.SettingsPage = View{
+    mod.widgets.SettingsPage = ScrollYView{
         visible: false
         width: Fill height: Fill
         flow: Down
+        show_bg: true
+        draw_bg.color: #x08080a
 
-        ScreenBar{
-            padding: Inset{left: 16 right: 16}
-            ScreenTitle{ text: "Настройки" draw_text.text_style: theme.font_bold{font_size: 24.0} }
-        }
+        View{
+            width: Fill height: Fit
+            flow: Down spacing: 4
+            padding: Inset{left: 24 right: 24 top: 16 bottom: 32}
 
-        ScrollYView{
-            width: Fill height: Fill flow: Down
             View{
                 width: Fill height: Fit
-                flow: Down spacing: 6
-                padding: Inset{left: 16 right: 16 top: 8 bottom: 28}
+                padding: Inset{bottom: 10}
+                flow: Right align: Align{y: 0.5}
+                settings_title := Label{
+                    width: Fill padding: 0
+                    text: "Настройки"
+                    max_lines: 1 text_overflow: Ellipsis
+                    draw_text.color: #xf3efe8
+                    draw_text.text_style: theme.font_bold{font_size: 28.0}
+                }
+                settings_version := Label{
+                    width: Fit padding: 0
+                    text: "0.8.1"
+                    draw_text.color: #x8a8680
+                    draw_text.text_style: theme.font_code{font_size: 11.0}
+                }
+            }
 
-                account_card := RoundedView{
+            account_card := RoundedView{
+                width: Fill height: Fit
+                margin: Inset{bottom: 6}
+                padding: Inset{left: 16 right: 10 top: 10 bottom: 10}
+                flow: Right spacing: 10
+                align: Align{y: 0.5}
+                draw_bg.color: #x111114
+                draw_bg.border_radius: 6.0
+                draw_bg.border_size: 0.0
+                draw_bg.border_color: #x00000000
+
+                View{
                     width: Fill height: Fit
-                    padding: Inset{left: 16 right: 14 top: 14 bottom: 14}
-                    flow: Right spacing: 10
-                    align: Align{y: 0.5}
-                    draw_bg.color: #x161618
-                    draw_bg.border_radius: 7.0
-                    draw_bg.border_size: 1.0
-                    draw_bg.border_color: #x2c2c38
-
-                    View{
-                        width: Fill height: Fit
-                        flow: Down spacing: 3
-                        Label{
+                    flow: Down spacing: 2
+                    account_kicker := Label{
+                        padding: 0
+                        text: "ЯНДЕКС ID"
+                        draw_text.color: #x8a8680
+                        draw_text.text_style: theme.font_code{font_size: 11.0}
+                    }
+                    account_label := Label{
+                        width: Fill padding: 0
+                        max_lines: 1 text_overflow: Ellipsis
+                        text: "Мой профиль"
+                        draw_text.color: #xf3efe8
+                        draw_text.text_style: theme.font_bold{font_size: 15.0}
+                    }
+                }
+                btn_account_action := TabItem{
+                    width: Fit height: 48
+                    content := View{
+                        width: Fit height: Fill
+                        padding: Inset{left: 10 right: 6}
+                        align: Center
+                        label := Label{
                             padding: 0
-                            text: "Яндекс ID"
-                            draw_text.color: #x99999f
-                            draw_text.text_style: theme.font_regular{font_size: 11.5}
-                        }
-                        account_label := Label{
-                            width: Fill padding: 0
-                            max_lines: 1 text_overflow: Ellipsis
-                            text: "Мой профиль"
-                            draw_text.color: #xffffff
-                            draw_text.text_style: theme.font_bold{font_size: 15.0}
+                            text: "Выйти"
+                            draw_text.color: #x9c9891
+                            draw_text.text_style: theme.font_regular{font_size: 13.0}
                         }
                     }
-                    btn_account_action := SubtleBtn{ height: 48 content.label.text: "Выйти" }
+                    press_pad := TouchPad{ width: Fill height: Fill a11y_name: "Аккаунт Яндекс ID" }
                 }
+            }
 
-                settings_heading_audio := SettingsHeading{text: "Звук"}
-                settings_group_audio := SettingsGroup{
-                    pref_quality := Preference{ row.name.text: "Качество" row.value.text: "FLAC" press_pad.a11y_name: "Качество" }
-                    settings_div_0 := SolidView{width: Fill height: 1 draw_bg.color: #x342f39}
-                    btn_norm_toggle := TogglePreference{ row.name.text: "Выровнять громкость" press_pad.a11y_name: "Выровнять громкость" }
-                    settings_div_1 := SolidView{width: Fill height: 1 draw_bg.color: #x342f39}
-                    pref_fade := Preference{ row.name.text: "Кроссфейд" row.value.text: "Выкл" press_pad.a11y_name: "Кроссфейд" }
-                    settings_div_2 := SolidView{width: Fill height: 1 draw_bg.color: #x342f39}
-                    open_eq := Preference{ row.name.text: "Эквалайзер" row.value.text: "Ровно" press_pad.a11y_name: "Эквалайзер" }
-                }
+            settings_heading_audio := SettingsHeading{ text: "ЗВУК" }
+            pref_quality := Preference{
+                pref_col.row.title_col.name.text: "Качество звука"
+                pref_col.row.value.text: "FLAC"
+                press_pad.a11y_name: "Качество звука"
+            }
+            btn_norm_toggle := TogglePreference{
+                pref_col.row.title_col.name.text: "Выровнять громкость"
+                press_pad.a11y_name: "Выровнять громкость"
+            }
+            pref_fade := Preference{
+                pref_col.row.title_col.name.text: "Кроссфейд"
+                pref_col.row.value.text: "0 с"
+                press_pad.a11y_name: "Кроссфейд"
+            }
+            open_eq := Preference{
+                pref_col.row.title_col.name.text: "Эквалайзер (32 полосы)"
+                pref_col.row.value.text: "Ровно"
+                pref_col.pref_div.visible: false
+                press_pad.a11y_name: "Эквалайзер"
+            }
 
-                settings_heading_theme := SettingsHeading{text: "Оформление"}
-                settings_group_theme := SettingsGroup{
-                    pref_accent := Preference{ row.name.text: "Акцент" row.value.text: "Золото" press_pad.a11y_name: "Акцент" }
-                    settings_div_3 := SolidView{width: Fill height: 1 draw_bg.color: #x342f39}
-                    pref_bg := Preference{ row.name.text: "Фон" row.value.width: 118 row.value.text: "OLED Чёрный" press_pad.a11y_name: "Фон" }
-                    settings_div_4 := SolidView{width: Fill height: 1 draw_bg.color: #x342f39}
-                    pref_reset_colors := Preference{ row.name.text: "Цвета по умолчанию" row.value.text: "Сбросить" press_pad.a11y_name: "Цвета по умолчанию" }
-                    settings_div_5 := SolidView{width: Fill height: 1 draw_bg.color: #x342f39}
-                    pref_motion := TogglePreference{ row.name.text: "Меньше движения" press_pad.a11y_name: "Меньше движения" }
-                }
-                motion_hint := Note{visible: false text: "Снег и анимация кота приостановлены."}
+            settings_heading_theme := SettingsHeading{ text: "ОФОРМЛЕНИЕ И ТЕКСТ" }
+            pref_accent := Preference{
+                pref_col.row.title_col.name.text: "Акцент"
+                pref_col.row.swatch.visible: true
+                pref_col.row.value.text: "Янтарь"
+                press_pad.a11y_name: "Акцент"
+            }
+            pref_bg := Preference{
+                pref_col.row.title_col.name.text: "Фон"
+                pref_col.row.value.width: Fit
+                pref_col.row.value.text: "Monolith OLED"
+                press_pad.a11y_name: "Фон"
+            }
+            pref_reset_colors := Preference{
+                pref_col.row.title_col.name.text: "Цвета по умолчанию"
+                pref_col.row.value.text: "Сбросить"
+                press_pad.a11y_name: "Цвета по умолчанию"
+            }
+            pref_motion := TogglePreference{
+                pref_col.row.title_col.name.text: "Меньше движения"
+                press_pad.a11y_name: "Меньше движения"
+            }
+            motion_hint := Note{
+                visible: false
+                padding: Inset{top: 2 bottom: 4}
+                text: "Снег и анимация кота приостановлены."
+            }
+            pref_follow := TogglePreference{
+                pref_col.row.title_col.name.text: "Следить за текстом"
+                press_pad.a11y_name: "Следить за текстом"
+            }
+            pref_offset := Preference{
+                pref_col.row.title_col.name.text: "Сдвиг текста"
+                pref_col.row.value.text: "0 мс"
+                pref_col.pref_div.visible: false
+                press_pad.a11y_name: "Сдвиг текста"
+            }
 
-                settings_heading_lyrics := SettingsHeading{text: "Текст песен"}
-                settings_group_lyrics := SettingsGroup{
-                    pref_follow := TogglePreference{ row.name.text: "Следить за текстом" press_pad.a11y_name: "Следить за текстом" }
-                    settings_div_6 := SolidView{width: Fill height: 1 draw_bg.color: #x342f39}
-                    pref_offset := Preference{ row.name.text: "Сдвиг текста" row.value.text: "0 мс" press_pad.a11y_name: "Сдвиг текста" }
-                }
+            settings_heading_storage := SettingsHeading{ text: "ПАМЯТЬ И УСТРОЙСТВА" }
+            pref_offline := Preference{
+                pref_col.row.title_col.name.text: "Загрузки"
+                pref_col.row.value.text: "—"
+                press_pad.a11y_name: "Загрузки"
+            }
+            pref_budget := Preference{
+                pref_col.row.title_col.name.text: "Лимит обложек"
+                pref_col.row.value.text: "1024 МБ"
+                press_pad.a11y_name: "Лимит обложек"
+            }
+            pref_clear := Preference{
+                pref_col.row.title_col.name.text: "Очистить кэш"
+                pref_col.row.value.text: "—"
+                press_pad.a11y_name: "Очистить кэш"
+            }
+            pref_ynison := TogglePreference{
+                pref_col.row.title_col.name.text: "Устройства Яндекса"
+                pref_col.row.title_col.sub.visible: false
+                pref_col.row.title_col.sub.text: ""
+                press_pad.a11y_name: "Устройства Яндекса"
+            }
+            pref_stats := TogglePreference{
+                pref_col.row.title_col.name.text: "История для итогов"
+                press_pad.a11y_name: "История для итогов"
+            }
+            pref_measure := TogglePreference{
+                pref_col.row.title_col.name.text: "Диагностика"
+                pref_col.pref_div.visible: false
+                press_pad.a11y_name: "Диагностика"
+            }
+            perf_status := Note{
+                visible: false
+                padding: Inset{top: 2 bottom: 4}
+                max_lines: 3 text_overflow: Ellipsis
+                text: ""
+            }
 
-                settings_heading_storage := SettingsHeading{text: "Память"}
-                settings_group_storage := SettingsGroup{
-                    pref_offline := Preference{ row.name.text: "Загрузки" row.value.text: "—" press_pad.a11y_name: "Загрузки" }
-                    settings_div_7 := SolidView{width: Fill height: 1 draw_bg.color: #x342f39}
-                    pref_budget := Preference{ row.name.text: "Лимит обложек" row.value.text: "1 ГБ" press_pad.a11y_name: "Лимит обложек" }
-                    settings_div_8 := SolidView{width: Fill height: 1 draw_bg.color: #x342f39}
-                    pref_clear := Preference{ row.name.text: "Очистить кэш" row.value.text: "—" press_pad.a11y_name: "Очистить кэш" }
-                }
-                Note{text: "Очистка кэша не удаляет скачанную музыку."}
-
-                settings_heading_data := SettingsHeading{text: "Устройства и данные"}
-                settings_group_data := SettingsGroup{
-                    pref_ynison := TogglePreference{ row.name.text: "Устройства Яндекса" press_pad.a11y_name: "Устройства Яндекса" }
-                    settings_div_9 := SolidView{width: Fill height: 1 draw_bg.color: #x342f39}
-                    pref_stats := TogglePreference{ row.name.text: "История для итогов" press_pad.a11y_name: "История для итогов" }
-                    settings_div_10 := SolidView{width: Fill height: 1 draw_bg.color: #x342f39}
-                    pref_measure := TogglePreference{ row.name.text: "Диагностика" press_pad.a11y_name: "Диагностика" }
-                }
-                perf_status := Note{visible: false max_lines: 3 text_overflow: Ellipsis text: ""}
-                device_info := Note{visible: false max_lines: 3 text_overflow: Ellipsis}
-
-                settings_heading_winter := SettingsHeading{text: "Зимние эффекты"}
-                settings_group_winter := SettingsGroup{
-                    pref_snow := TogglePreference{ row.name.text: "Снег" press_pad.a11y_name: "Снег" }
-                    settings_div_11 := SolidView{width: Fill height: 1 draw_bg.color: #x342f39}
-                    pref_lights := TogglePreference{ row.name.text: "Гирлянда" press_pad.a11y_name: "Гирлянда" }
-                    settings_div_12 := SolidView{width: Fill height: 1 draw_bg.color: #x342f39}
-                    pref_cat := TogglePreference{ row.name.text: "Кот чинит лампочки" press_pad.a11y_name: "Кот чинит лампочки" }
-                    settings_div_13 := SolidView{width: Fill height: 1 draw_bg.color: #x342f39}
-                    pref_coat := Preference{ row.name.text: "Окрас кота" row.value.text: "Рыжий" press_pad.a11y_name: "Окрас кота" }
-                }
-                Note{text: "Гирлянда работает с 15 декабря по 15 января. Касайтесь лампочек, чтобы разбить или заменить их. Рыбка возвращает кота."}
-
-                settings_heading_bg := SettingsHeading{text: "Фоновый плеер"}
-                settings_group_bg := SettingsGroup{
-                    pref_notifications := Preference{ row.name.text: "Уведомления" row.value.text: "Android" press_pad.a11y_name: "Уведомления" }
-                    settings_div_14 := SolidView{visible: false width: Fill height: 1 draw_bg.color: #x342f39}
-                }
-                service_info := Note{text: "Запустите музыку, чтобы проверить работу службы."}
-
-                settings_heading_auto := SettingsHeading{text: "Android Auto"}
-                Note{text: "Подключите телефон к автомобилю и выберите Noctune в списке медиаприложений."}
-                Note{text: "Noctune  ·  0.8.1"}
+            settings_heading_winter := SettingsHeading{ text: "ЗИМНИЕ ЭФФЕКТЫ И ANDROID AUTO" }
+            pref_snow := TogglePreference{
+                pref_col.row.title_col.name.text: "Снег"
+                press_pad.a11y_name: "Снег"
+            }
+            pref_lights := TogglePreference{
+                pref_col.row.title_col.name.text: "Гирлянда"
+                press_pad.a11y_name: "Гирлянда"
+            }
+            pref_cat := TogglePreference{
+                pref_col.row.title_col.name.text: "Кот чинит лампочки"
+                press_pad.a11y_name: "Кот чинит лампочки"
+            }
+            pref_coat := Preference{
+                pref_col.row.title_col.name.text: "Окрас кота"
+                pref_col.row.value.text: "Рыжий"
+                press_pad.a11y_name: "Окрас кота"
+            }
+            pref_notifications := Preference{
+                pref_col.row.title_col.name.text: "Уведомления"
+                pref_col.row.value.text: "Android"
+                press_pad.a11y_name: "Уведомления"
+            }
+            service_info := Preference{
+                pref_col.row.title_col.name.text: "Android Auto · Фон"
+                pref_col.row.value.text: "АВТО"
+                pref_col.row.disclosure.visible: false
+                pref_col.pref_div.visible: false
+                press_pad.a11y_name: "Android Auto"
+            }
+            winter_note := Note{
+                padding: Inset{top: 8}
+                text: "Гирлянда работает с 15 декабря по 15 января. Рыбка возвращает кота. Кэш обложек не удаляет скачанную музыку."
             }
         }
     }
@@ -310,8 +390,17 @@ pub(crate) fn sync_preferences(
     ] {
         ui.label(cx, id).set_text(cx, value);
     }
+    let accent_col = srgb(accent.primary_hex);
     ui.label(cx, ids!(pref_accent.value))
-        .set_text_color(cx, srgb(accent.primary_hex));
+        .set_text_color(cx, accent_col);
+    tint_with_border(
+        cx,
+        ui.widget(cx, ids!(pref_accent)).widget(cx, ids!(swatch)),
+        accent_col,
+        srgba(0xffffff, 0.30),
+    );
+    ui.label(cx, ids!(open_eq.value))
+        .set_text_color(cx, accent_col);
     ui.label(cx, ids!(pref_offset.value))
         .set_text(cx, &format!("{} мс", s.mobile_lyrics_offset_ms));
     ui.label(cx, ids!(pref_fade.value))
@@ -361,8 +450,10 @@ pub(crate) fn sync(
                     "Войти"
                 },
             );
-            ui.label(cx, ids!(device_info))
-                .set_visible(cx, st.settings.ynison_enabled);
+
+            let yn_row = ui.widget(cx, ids!(pref_ynison));
+            let yn_sub = yn_row.label(cx, ids!(pref_col.row.title_col.sub));
+            yn_sub.set_visible(cx, st.settings.ynison_enabled);
             if st.settings.ynison_enabled {
                 let message = st
                     .ynison
@@ -383,19 +474,37 @@ pub(crate) fn sync(
                             )
                         )
                     })
-                    .unwrap_or_else(|| "Нет данных об устройствах Яндекса.".into());
-                ui.label(cx, ids!(device_info)).set_text(cx, &message);
+                    .unwrap_or_else(|| "Нет данных об устройствах".into());
+                yn_sub.set_text(cx, &message);
             }
+
+            let svc_row = ui.widget(cx, ids!(service_info));
+            let svc_val = svc_row.label(cx, ids!(value));
+            let svc_sub = svc_row.label(cx, ids!(pref_col.row.title_col.sub));
             #[cfg(target_os = "android")]
-            if let Some(responding) = state.service_status {
-                ui.label(cx, ids!(service_info)).set_text(
-                    cx,
-                    if responding {
-                        "Служба плеера отвечает. Проверьте кнопки в панели мультимедиа."
-                    } else {
-                        "Нет сигнала от службы. Запустите музыку и проверьте настройки уведомлений."
-                    },
-                );
+            match state.service_status {
+                Some(true) => {
+                    svc_val.set_text(cx, "АКТИВЕН");
+                    svc_val.set_text_color(cx, state.palette.mint);
+                    svc_sub.set_visible(cx, false);
+                }
+                Some(false) => {
+                    svc_val.set_text(cx, "ОЖИДАНИЕ");
+                    svc_val.set_text_color(cx, state.palette.text_muted);
+                    svc_sub.set_visible(cx, true);
+                    svc_sub.set_text(cx, "Запустите музыку, чтобы проверить службу");
+                }
+                None => {
+                    svc_val.set_text(cx, "АВТО");
+                    svc_val.set_text_color(cx, state.palette.text_muted);
+                    svc_sub.set_visible(cx, false);
+                }
+            }
+            #[cfg(not(target_os = "android"))]
+            {
+                svc_val.set_text(cx, "АВТО");
+                svc_val.set_text_color(cx, state.palette.text_muted);
+                svc_sub.set_visible(cx, false);
             }
         }
         sync_preferences(
@@ -418,30 +527,55 @@ pub(crate) fn sync(
 }
 
 pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette) {
+    tint(cx, ui.widget(cx, ids!(page_settings)), palette.bg_outer);
+    ui.label(cx, ids!(settings_title))
+        .set_text_color(cx, palette.ivory);
+    ui.label(cx, ids!(settings_version))
+        .set_text_color(cx, palette.text_muted);
+
     tint_with_border(
         cx,
         ui.widget(cx, ids!(account_card)),
         palette.bg_card,
-        palette.border_subtle,
+        Vec4f::default(),
     );
-    let account_btn = ui.widget(cx, ids!(btn_account_action));
-    tint_with_border(cx, account_btn, palette.bg_hover, palette.border_subtle);
+    ui.label(cx, ids!(account_kicker))
+        .set_text_color(cx, palette.text_muted);
+    ui.label(cx, ids!(account_label))
+        .set_text_color(cx, palette.ivory);
     ui.label(cx, ids!(btn_account_action.label))
-        .set_text_color(cx, palette.text_primary);
+        .set_text_color(cx, palette.text_secondary);
 
-    for id in GROUP_IDS {
-        tint_with_border(
-            cx,
-            ui.widget(cx, id),
-            palette.bg_card,
-            palette.border_subtle,
-        );
-    }
     for id in HEADING_IDS {
         ui.label(cx, id).set_text_color(cx, palette.accent_primary);
     }
-    for id in DIVIDER_IDS {
-        tint(cx, ui.widget(cx, id), palette.border_subtle);
+    for id in PREF_IDS {
+        let pref = ui.widget(cx, id);
+        tint(cx, pref.widget(cx, ids!(pref_col.pref_div)), palette.hairline);
+        pref.label(cx, ids!(pref_col.row.title_col.name))
+            .set_text_color(cx, palette.ivory);
+        pref.label(cx, ids!(pref_col.row.title_col.sub))
+            .set_text_color(cx, palette.text_secondary);
+        pref.label(cx, ids!(value))
+            .set_text_color(cx, palette.text_secondary);
+    }
+    ui.label(cx, ids!(pref_quality.value))
+        .set_text_color(cx, palette.mint);
+    ui.label(cx, ids!(pref_offline.value))
+        .set_text_color(cx, palette.mint);
+    ui.label(cx, ids!(open_eq.value))
+        .set_text_color(cx, palette.accent_primary);
+    ui.label(cx, ids!(pref_accent.value))
+        .set_text_color(cx, palette.accent_primary);
+    tint_with_border(
+        cx,
+        ui.widget(cx, ids!(pref_accent)).widget(cx, ids!(swatch)),
+        palette.accent_primary,
+        srgba(0xffffff, 0.30),
+    );
+    for id in [ids!(motion_hint), ids!(perf_status), ids!(winter_note)] {
+        ui.label(cx, id)
+            .set_text_color(cx, palette.text_secondary);
     }
     for id in SWITCH_IDS {
         crate::screens::apply_switch_palette(ui, cx, id, palette);
@@ -476,6 +610,12 @@ pub(crate) fn handle_actions(
         }
         set_switch_visual(ui, cx, ids!(pref_measure), state.metrics.enabled);
         return vec![UiAction::SyncUi];
+    }
+
+    if tap!(service_info) {
+        return vec![UiAction::ShowToast(
+            "Подключите телефон к автомобилю и выберите Noctune в Android Auto".into(),
+        )];
     }
 
     if tap!(btn_account_action) {

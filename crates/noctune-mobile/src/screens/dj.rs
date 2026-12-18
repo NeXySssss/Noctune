@@ -1,19 +1,37 @@
-//! DJ Mix settings screen: transition style, set mode, duration, beatmatch, and instant mix.
+//! DJ Mix settings screen (M10): live crossfade curve, 1-tap style/mode/duration segments, beatmatch, and PlayerRail.
 
 use crate::runtime;
-use crate::state::{dj_style_name, ChoiceEntry, ChoiceValue, MobileState, NavRoute, UiAction};
+use crate::screens::{
+    apply_player_rail_palette, handle_player_rail_actions, set_player_rail_active,
+    PlayerRailTarget,
+};
+use crate::state::{dj_style_name, MobileState, NavRoute, UiAction};
 use crate::theme::ThemePalette;
-use crate::widgets::primitives::{set_switch_visual, tint, tint_with_border};
+use crate::widgets::primitives::{
+    set_seg_active, set_switch_visual, set_tab_visual, tint, PLAYER_RAIL_ITEMS,
+};
 use crate::widgets::touch_pad::tapped;
 use makepad_widgets::*;
 use noctune_audio::{DjConfig, DjSetMode, DjTransitionStyle};
 use noctune_core::{JamRole, PlayerCore, PlayerUiState};
 
-const DJ_DIVIDERS: [&[LiveId]; 4] = [
-    ids!(dj_div_0),
-    ids!(dj_div_1),
-    ids!(dj_div_2),
-    ids!(dj_div_3),
+const DJ_STYLES: [(&[LiveId], DjTransitionStyle); 5] = [
+    (ids!(dj_style_0), DjTransitionStyle::Auto),
+    (ids!(dj_style_1), DjTransitionStyle::ClubPhrase),
+    (ids!(dj_style_2), DjTransitionStyle::EchoDrop),
+    (ids!(dj_style_3), DjTransitionStyle::FilterSweep),
+    (ids!(dj_style_4), DjTransitionStyle::RollDrop),
+];
+
+const DJ_MODES: [(&[LiveId], DjSetMode); 2] = [
+    (ids!(dj_mode_0), DjSetMode::Party),
+    (ids!(dj_mode_1), DjSetMode::FullTrack),
+];
+
+const DJ_DURATIONS: [(&[LiveId], u8); 3] = [
+    (ids!(dj_dur_0), 6),
+    (ids!(dj_dur_1), 8),
+    (ids!(dj_dur_2), 12),
 ];
 
 script_mod! {
@@ -23,69 +41,210 @@ script_mod! {
     mod.widgets.DjPage = View{
         visible: false
         width: Fill height: Fill
-        flow: Down
+        flow: Down spacing: 0
 
         ScreenBar{
+            height: 52
+            padding: Inset{left: 12 right: 12}
             btn_dj_back := HeaderIcon{
                 IconBack{} press_pad.a11y_name: "К очереди"
             }
-            ScreenTitle{ text: "DJ-сведение" }
+            Filler{}
         }
 
-        dj_guest_help := Note{
-            visible: false
-            padding: Inset{left: 16 right: 16 top: 20}
-            text: "Сведением управляет ведущий Jam."
-        }
+        dj_stage := View{
+            width: Fill height: Fill
+            flow: Overlay
 
-        dj_body := ScrollYView{
-            width: Fill height: Fill flow: Down
-            View{
-                width: Fill height: Fit flow: Down spacing: 10
-                padding: Inset{left: 16 right: 16 top: 8 bottom: 24}
-                Note{ text: "Настройте, как один трек переходит в другой." }
+            dj_guest_help := Note{
+                visible: false
+                width: Fill
+                padding: Inset{left: 24 right: 24 top: 20}
+                text: "Сведением управляет ведущий Jam."
+            }
 
-                dj_card := RoundedView{
-                    width: Fill height: Fit flow: Down
-                    padding: Inset{left: 12 right: 12 top: 2 bottom: 2}
-                    draw_bg.color: #x211e26
-                    draw_bg.border_radius: 7.0
-                    draw_bg.border_size: 1.0
-                    draw_bg.border_color: #x302b38
+            dj_body := ScrollYView{
+                width: Fill height: Fill flow: Down
+                View{
+                    width: Fill height: Fit flow: Down spacing: 8
+                    padding: Inset{left: 24 right: 24 top: 0 bottom: 20}
+
+                    dj_title := Label{
+                        width: Fill padding: 0
+                        text: "DJ-сведение"
+                        draw_text.color: #xf3efe8
+                        draw_text.text_style: theme.font_bold{font_size: 26.0}
+                    }
+                    dj_subtitle := Label{
+                        width: Fill padding: Inset{bottom: 6}
+                        text: "Настройте, как один трек переходит в другой"
+                        draw_text.color: #x9c9891
+                        draw_text.text_style: theme.font_regular{font_size: 12.5}
+                    }
+
+                    dj_curve := mod.widgets.DjCurveView{}
 
                     btn_dj_toggle := DjSwitchRow{
-                        row.name.text: "Автосведение"
+                        pref_col.row.title_col.name.text: "Автосведение"
                         press_pad.a11y_name: "Автоматическое сведение"
                     }
-                    dj_div_0 := SolidView{ width: Fill height: 1 draw_bg.color: #x35313b }
-                    btn_dj_style := Preference{
-                        row.name.text: "Тип перехода"
-                        row.value.text: "Авто"
+
+                    dj_kicker_style := SectionTitle{
+                        padding: Inset{top: 8 bottom: 0}
+                        text: "ТИП ПЕРЕХОДА"
                     }
-                    dj_div_1 := SolidView{ width: Fill height: 1 draw_bg.color: #x35313b }
-                    btn_dj_mode := Preference{
-                        row.name.text: "Начало"
-                        row.value.text: "В середине"
+                    View{
+                        width: Fill height: 48 flow: Right spacing: 4
+                        dj_style_0 := SegBtn{
+                            height: 48
+                            idle.padding: Inset{left: 2 right: 2}
+                            active.padding: Inset{left: 2 right: 2}
+                            idle.lbl.text: "Авто"
+                            active.lbl.text: "Авто"
+                            idle.lbl.draw_text.text_style: theme.font_regular{font_size: 12.0}
+                            active.lbl.draw_text.text_style: theme.font_bold{font_size: 12.0}
+                            press_pad.a11y_name: "Тип перехода: Авто"
+                        }
+                        dj_style_1 := SegBtn{
+                            height: 48
+                            idle.padding: Inset{left: 2 right: 2}
+                            active.padding: Inset{left: 2 right: 2}
+                            idle.lbl.text: "Обмен басом"
+                            active.lbl.text: "Обмен басом"
+                            idle.lbl.draw_text.text_style: theme.font_regular{font_size: 12.0}
+                            active.lbl.draw_text.text_style: theme.font_bold{font_size: 12.0}
+                            press_pad.a11y_name: "Тип перехода: Обмен басом"
+                        }
+                        dj_style_2 := SegBtn{
+                            height: 48
+                            idle.padding: Inset{left: 2 right: 2}
+                            active.padding: Inset{left: 2 right: 2}
+                            idle.lbl.text: "Эхо"
+                            active.lbl.text: "Эхо"
+                            idle.lbl.draw_text.text_style: theme.font_regular{font_size: 12.0}
+                            active.lbl.draw_text.text_style: theme.font_bold{font_size: 12.0}
+                            press_pad.a11y_name: "Тип перехода: Затухание с эхом"
+                        }
                     }
-                    dj_div_2 := SolidView{ width: Fill height: 1 draw_bg.color: #x35313b }
-                    btn_seconds := Preference{
-                        row.name.text: "Длительность"
-                        row.value.width: 64
-                        row.value.text: "8 с"
+                    View{
+                        width: Fill height: 48 flow: Right spacing: 4
+                        dj_style_3 := SegBtn{
+                            height: 48
+                            idle.padding: Inset{left: 2 right: 2}
+                            active.padding: Inset{left: 2 right: 2}
+                            idle.lbl.text: "Через фильтр"
+                            active.lbl.text: "Через фильтр"
+                            idle.lbl.draw_text.text_style: theme.font_regular{font_size: 12.0}
+                            active.lbl.draw_text.text_style: theme.font_bold{font_size: 12.0}
+                            press_pad.a11y_name: "Тип перехода: Через фильтр"
+                        }
+                        dj_style_4 := SegBtn{
+                            height: 48
+                            idle.padding: Inset{left: 2 right: 2}
+                            active.padding: Inset{left: 2 right: 2}
+                            idle.lbl.text: "Быстрый"
+                            active.lbl.text: "Быстрый"
+                            idle.lbl.draw_text.text_style: theme.font_regular{font_size: 12.0}
+                            active.lbl.draw_text.text_style: theme.font_bold{font_size: 12.0}
+                            press_pad.a11y_name: "Тип перехода: Быстрый"
+                        }
                     }
-                    dj_div_3 := SolidView{ width: Fill height: 1 draw_bg.color: #x35313b }
+
+                    dj_kicker_mode := SectionTitle{
+                        padding: Inset{top: 8 bottom: 0}
+                        text: "КОГДА НАЧИНАТЬ ПЕРЕХОД"
+                    }
+                    View{
+                        width: Fill height: 48 flow: Right spacing: 4
+                        dj_mode_0 := SegBtn{
+                            height: 48
+                            idle.padding: Inset{left: 2 right: 2}
+                            active.padding: Inset{left: 2 right: 2}
+                            idle.lbl.text: "В середине трека"
+                            active.lbl.text: "В середине трека"
+                            idle.lbl.draw_text.text_style: theme.font_regular{font_size: 11.5}
+                            active.lbl.draw_text.text_style: theme.font_bold{font_size: 11.5}
+                            press_pad.a11y_name: "Начинать в середине трека"
+                        }
+                        dj_mode_1 := SegBtn{
+                            height: 48
+                            idle.padding: Inset{left: 2 right: 2}
+                            active.padding: Inset{left: 2 right: 2}
+                            idle.lbl.text: "В конце трека"
+                            active.lbl.text: "В конце трека"
+                            idle.lbl.draw_text.text_style: theme.font_regular{font_size: 11.5}
+                            active.lbl.draw_text.text_style: theme.font_bold{font_size: 11.5}
+                            press_pad.a11y_name: "Начинать в конце трека"
+                        }
+                    }
+
+                    dj_kicker_dur := SectionTitle{
+                        padding: Inset{top: 8 bottom: 0}
+                        text: "ДЛИТЕЛЬНОСТЬ"
+                    }
+                    View{
+                        width: Fill height: 48 flow: Right spacing: 6
+                        dj_dur_0 := SegBtn{
+                            height: 48
+                            idle.lbl.text: "6 с"
+                            active.lbl.text: "6 с"
+                            idle.lbl.draw_text.text_style: theme.font_code{font_size: 11.0}
+                            active.lbl.draw_text.text_style: theme.font_code{font_size: 11.0}
+                            press_pad.a11y_name: "Длительность 6 секунд"
+                        }
+                        dj_dur_1 := SegBtn{
+                            height: 48
+                            idle.lbl.text: "8 с"
+                            active.lbl.text: "8 с"
+                            idle.lbl.draw_text.text_style: theme.font_code{font_size: 11.0}
+                            active.lbl.draw_text.text_style: theme.font_code{font_size: 11.0}
+                            press_pad.a11y_name: "Длительность 8 секунд"
+                        }
+                        dj_dur_2 := SegBtn{
+                            height: 48
+                            idle.lbl.text: "12 с"
+                            active.lbl.text: "12 с"
+                            idle.lbl.draw_text.text_style: theme.font_code{font_size: 11.0}
+                            active.lbl.draw_text.text_style: theme.font_code{font_size: 11.0}
+                            press_pad.a11y_name: "Длительность 12 секунд"
+                        }
+                    }
+
                     btn_dj_bpm := DjSwitchRow{
-                        row.name.text: "Выровнять темп"
+                        pref_col.row.title_col.name.text: "Выровнять темп"
+                        pref_col.pref_div.visible: false
                         press_pad.a11y_name: "Синхронизация темпа"
                     }
-                }
 
-                SectionTitle{ text: "Очередь" }
-                btn_dj_mix_now := AccentBtn{ width: Fill content.label.text: "Свести со следующим треком" }
-                btn_sort_mix := SubtleBtn{ width: Fill content.label.text: "Подобрать порядок треков" }
-                dj_status_label := Note{ text: "" }
+                    dj_div := SolidView{
+                        width: Fill height: 1
+                        draw_bg.color: #xffffff1c
+                    }
+
+                    dj_status_label := Label{
+                        width: Fill
+                        padding: Inset{top: 6 bottom: 4}
+                        max_lines: 2 text_overflow: Ellipsis
+                        text: ""
+                        draw_text.color: #x8a8680
+                        draw_text.text_style: theme.font_code{font_size: 11.0}
+                    }
+
+                    btn_dj_mix_now := IvoryBtn{
+                        width: Fill height: 48
+                        content.label.text: "Свести со следующим треком"
+                        press_pad.a11y_name: "Свести со следующим треком"
+                    }
+                    btn_sort_mix := MatteBtn{
+                        width: Fill height: 48
+                        content.label.text: "Подобрать порядок треков"
+                        press_pad.a11y_name: "Подобрать порядок треков"
+                    }
+                }
             }
         }
+
+        dj_rail := PlayerRail{}
     }
 }
 
@@ -102,8 +261,19 @@ pub(crate) fn sync_state(
     ui.view(cx, ids!(dj_body)).set_visible(cx, !guest);
     ui.label(cx, ids!(dj_guest_help)).set_visible(cx, guest);
 
+    set_player_rail_active(ui, cx, ids!(dj_rail), PlayerRailTarget::Dj);
+    let rail = ui.widget(cx, ids!(dj_rail));
+    for (item_id, target) in PLAYER_RAIL_ITEMS {
+        set_tab_visual(&rail, cx, item_id, target == PlayerRailTarget::Dj);
+    }
+
+    if guest {
+        return;
+    }
+
     let has_current = MobileState::current_in_queue(st);
-    let upcoming = MobileState::visible_queue_range(st.queue.len(), st.queue_index, has_current, false).len();
+    let upcoming =
+        MobileState::visible_queue_range(st.queue.len(), st.queue_index, has_current, false).len();
     let ready = st.current_track.is_some() && upcoming > 0 && !st.dj_mixing;
 
     ui.view(cx, ids!(btn_dj_mix_now)).set_visible(cx, ready);
@@ -111,23 +281,35 @@ pub(crate) fn sync_state(
     set_switch_visual(ui, cx, ids!(btn_dj_toggle), st.dj_enabled);
     set_switch_visual(ui, cx, ids!(btn_dj_bpm), st.dj_beatmatch);
 
-    ui.label(cx, ids!(btn_dj_style.value))
-        .set_text(cx, dj_style_name(st.dj_style));
-    ui.label(cx, ids!(btn_dj_mode.value)).set_text(
-        cx,
-        match st.dj_set_mode {
-            DjSetMode::Party => "В середине",
-            DjSetMode::FullTrack => "В конце",
-        },
+    for (id, style) in DJ_STYLES {
+        set_seg_active(ui, cx, id, st.dj_style == style);
+    }
+    for (id, mode) in DJ_MODES {
+        set_seg_active(ui, cx, id, st.dj_set_mode == mode);
+    }
+    for (id, secs) in DJ_DURATIONS {
+        set_seg_active(ui, cx, id, (st.dj_transition_secs - f32::from(secs)).abs() < 0.5);
+    }
+
+    let mode_upper = match st.dj_set_mode {
+        DjSetMode::Party => "В СЕРЕДИНЕ",
+        DjSetMode::FullTrack => "В КОНЦЕ",
+    };
+    let summary = format!(
+        "{} · {:.0} С · {}",
+        dj_style_name(st.dj_style).to_uppercase(),
+        st.dj_transition_secs,
+        mode_upper
     );
-    ui.label(cx, ids!(btn_seconds.value))
-        .set_text(cx, &format!("{:.0} с", st.dj_transition_secs));
+    ui.label(cx, ids!(dj_curve.summary)).set_text(cx, &summary);
+    ui.widget(cx, ids!(dj_curve.curve)).redraw(cx);
+
     let status = if st.dj_mixing {
-        "Идёт переход между треками"
+        "ОЧЕРЕДЬ · ИДЁТ ПЕРЕХОД МЕЖДУ ТРЕКАМИ"
     } else if !ready {
-        "Добавьте следующий трек в очередь, чтобы запустить сведение."
+        "ОЧЕРЕДЬ · ДОБАВЬТЕ СЛЕДУЮЩИЙ ТРЕК ДЛЯ СВЕДЕНИЯ"
     } else {
-        "Можно начать переход, не дожидаясь конца трека."
+        "ОЧЕРЕДЬ · МОЖНО НАЧАТЬ ПЕРЕХОД СЕЙЧАС"
     };
     ui.label(cx, ids!(dj_status_label)).set_text(cx, status);
 }
@@ -141,39 +323,86 @@ pub(crate) fn sync(
     if let Some(core) = core {
         let st = core.state.read();
         sync_state(ui, cx, state, &st);
+    } else if state.route == NavRoute::DjMix {
+        set_player_rail_active(ui, cx, ids!(dj_rail), PlayerRailTarget::Dj);
+        let rail = ui.widget(cx, ids!(dj_rail));
+        for (item_id, target) in PLAYER_RAIL_ITEMS {
+            set_tab_visual(&rail, cx, item_id, target == PlayerRailTarget::Dj);
+        }
     }
 }
 
 pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette) {
-    tint_with_border(
-        cx,
-        ui.widget(cx, ids!(dj_card)),
-        palette.bg_card,
-        palette.border_subtle,
-    );
-    for id in DJ_DIVIDERS {
-        tint(cx, ui.widget(cx, id), palette.border_subtle);
+    ui.label(cx, ids!(dj_title)).set_text_color(cx, palette.ivory);
+    ui.label(cx, ids!(dj_subtitle))
+        .set_text_color(cx, palette.text_secondary);
+
+    tint(cx, ui.widget(cx, ids!(dj_curve)), palette.bg_card);
+    ui.label(cx, ids!(dj_curve.top_labels.outgoing_lbl))
+        .set_text_color(cx, palette.accent_primary);
+    ui.label(cx, ids!(dj_curve.top_labels.incoming_lbl))
+        .set_text_color(cx, palette.mint);
+    ui.label(cx, ids!(dj_curve.summary))
+        .set_text_color(cx, palette.text_secondary);
+    ui.widget(cx, ids!(dj_curve.curve)).redraw(cx);
+
+    for id in [
+        ids!(dj_kicker_style),
+        ids!(dj_kicker_mode),
+        ids!(dj_kicker_dur),
+    ] {
+        ui.label(cx, id).set_text_color(cx, palette.text_muted);
     }
+
+    for id in DJ_STYLES
+        .iter()
+        .map(|(id, _)| *id)
+        .chain(DJ_MODES.iter().map(|(id, _)| *id))
+        .chain(DJ_DURATIONS.iter().map(|(id, _)| *id))
+    {
+        let seg = ui.widget(cx, id);
+        seg.label(cx, ids!(idle.lbl))
+            .set_text_color(cx, palette.text_muted);
+        tint(
+            cx,
+            seg.widget(cx, ids!(idle.base_wrap.base_line)),
+            palette.hairline,
+        );
+        seg.label(cx, ids!(active.lbl))
+            .set_text_color(cx, palette.ivory);
+        tint(
+            cx,
+            seg.widget(cx, ids!(active.base_wrap.base_line)),
+            palette.hairline,
+        );
+        tint(
+            cx,
+            seg.widget(cx, ids!(active.indicator_wrap.indicator)),
+            palette.accent_primary,
+        );
+    }
+
     crate::screens::apply_switch_palette(ui, cx, ids!(btn_dj_toggle), palette);
+    tint(
+        cx,
+        ui.widget(cx, ids!(btn_dj_toggle.pref_col.pref_div)),
+        palette.hairline,
+    );
     crate::screens::apply_switch_palette(ui, cx, ids!(btn_dj_bpm), palette);
 
-    tint_with_border(
-        cx,
-        ui.widget(cx, ids!(btn_dj_mix_now)),
-        palette.accent_primary,
-        palette.accent_hover,
-    );
-    ui.label(cx, ids!(btn_dj_mix_now.label))
-        .set_text_color(cx, palette.on_accent);
+    tint(cx, ui.widget(cx, ids!(dj_div)), palette.hairline_hi);
+    ui.label(cx, ids!(dj_status_label))
+        .set_text_color(cx, palette.text_muted);
 
-    tint_with_border(
-        cx,
-        ui.widget(cx, ids!(btn_sort_mix)),
-        palette.bg_hover,
-        palette.border_subtle,
-    );
+    tint(cx, ui.widget(cx, ids!(btn_dj_mix_now)), palette.cta_bg);
+    ui.label(cx, ids!(btn_dj_mix_now.label))
+        .set_text_color(cx, palette.cta_fg);
+
+    tint(cx, ui.widget(cx, ids!(btn_sort_mix)), palette.bg_card);
     ui.label(cx, ids!(btn_sort_mix.label))
-        .set_text_color(cx, palette.text_primary);
+        .set_text_color(cx, palette.ivory);
+
+    apply_player_rail_palette(ui, cx, ids!(dj_rail), palette);
 }
 
 pub(crate) fn apply_dj_update(f: impl FnOnce(&mut DjConfig)) {
@@ -241,6 +470,9 @@ pub(crate) fn handle_actions(
     if tap!(btn_dj_back) {
         return vec![UiAction::GoBack];
     }
+    if let Some(target) = handle_player_rail_actions(ui, cx, ids!(dj_rail), actions) {
+        return vec![UiAction::SwitchPlayerRail(target)];
+    }
 
     let Some(core) = runtime::get_core() else {
         return Vec::new();
@@ -259,6 +491,27 @@ pub(crate) fn handle_actions(
         state.playback_stamp = None;
         return vec![UiAction::SyncUi];
     }
+    for (id, style) in DJ_STYLES {
+        if tapped(ui.widget(cx, id), actions, cx) {
+            apply_dj_update(|cfg| cfg.style = style);
+            state.playback_stamp = None;
+            return vec![UiAction::SyncUi];
+        }
+    }
+    for (id, mode) in DJ_MODES {
+        if tapped(ui.widget(cx, id), actions, cx) {
+            apply_dj_update(|cfg| cfg.set_mode = mode);
+            state.playback_stamp = None;
+            return vec![UiAction::SyncUi];
+        }
+    }
+    for (id, secs) in DJ_DURATIONS {
+        if tapped(ui.widget(cx, id), actions, cx) {
+            apply_dj_update(|cfg| cfg.transition_secs = f32::from(secs));
+            state.playback_stamp = None;
+            return vec![UiAction::SyncUi];
+        }
+    }
     if tap!(btn_dj_mix_now) {
         return vec![mix_next_track()];
     }
@@ -267,56 +520,7 @@ pub(crate) fn handle_actions(
         runtime::spawn(async move {
             core.sort_queue_for_dj_mix().await;
         });
-        return Vec::new();
-    }
-    if tap!(btn_dj_style) {
-        use DjTransitionStyle::*;
-        let current = core.state.read().dj_style;
-        return vec![UiAction::OpenChoices {
-            title: "Тип перехода".into(),
-            hint: String::new(),
-            options: [Auto, ClubPhrase, EchoDrop, FilterSweep, RollDrop]
-                .into_iter()
-                .map(|style| {
-                    ChoiceEntry::new(
-                        ChoiceValue::DjTransition(style),
-                        dj_style_name(style),
-                        style == current,
-                    )
-                })
-                .collect(),
-        }];
-    }
-    if tap!(btn_dj_mode) {
-        let current = core.state.read().dj_set_mode;
-        return vec![UiAction::OpenChoices {
-            title: "Когда начинать переход".into(),
-            hint: String::new(),
-            options: [
-                (DjSetMode::Party, "В середине трека"),
-                (DjSetMode::FullTrack, "В конце трека"),
-            ]
-            .into_iter()
-            .map(|(mode, label)| ChoiceEntry::new(ChoiceValue::DjMode(mode), label, mode == current))
-            .collect(),
-        }];
-    }
-    if tap!(btn_seconds) {
-        let current = core.state.read().dj_transition_secs;
-        return vec![UiAction::OpenChoices {
-            title: "Длина перехода".into(),
-            hint: String::new(),
-            options: [6, 8, 12]
-                .into_iter()
-                .map(|seconds| {
-                    ChoiceEntry::new(
-                        ChoiceValue::DjDuration(seconds),
-                        format!("{seconds} с"),
-                        f32::from(seconds) == current,
-                    )
-                })
-                .collect(),
-        }];
+        return vec![UiAction::ShowToast("Подбираем порядок треков…".into())];
     }
 
     Vec::new()

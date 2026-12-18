@@ -1,9 +1,9 @@
-//! Noctune Jam screen: themed live session card, `TextField` join input, and copy code action.
+//! Noctune Jam screen (M12): matte live session card, 42-bar sync wave, join lobby, and toggle.
 
 use crate::runtime;
-use crate::state::{MobileState, NavRoute, UiAction, plural_ru};
+use crate::state::{plural_ru, MobileState, NavRoute, UiAction};
 use crate::theme::ThemePalette;
-use crate::widgets::{tapped, tint_with_border};
+use crate::widgets::{set_switch_visual, tapped, tint, tint_with_border};
 use makepad_widgets::*;
 use noctune_core::{JamRole, JamSnapshot, PlayerCore};
 
@@ -15,114 +15,222 @@ script_mod! {
         visible: false
         width: Fill height: Fill
         flow: Down
+        show_bg: true
+        draw_bg.color: #x08080a
+
         View{
             width: Fill height: Fit
-            padding: Inset{left: 18 right: 18 top: 12 bottom: 32}
+            padding: Inset{left: 24 right: 24 top: 16 bottom: 32}
             flow: Down spacing: 14
 
-            jam_heading := Label{
-                width: Fill padding: 0 text: "Noctune Jam"
-                max_lines: 1 text_overflow: Ellipsis
-                draw_text.color: #xfafafa
-                draw_text.text_style: theme.font_bold{font_size: 31.0}
-            }
-            jam_role := Label{
-                width: Fill padding: 0 text: "Слушайте вместе"
-                max_lines: 1 text_overflow: Ellipsis
-                draw_text.color: #xffcc00
-                draw_text.text_style: theme.font_bold{font_size: 16.0}
-            }
-
-            jam_lobby := View{
-                width: Fill height: Fit flow: Down spacing: 10
-                btn_host := AccentBtn{ width: Fill height: 48 content.label.text: "Создать комнату" }
-                btn_lan := SubtleBtn{ width: Fill height: 48 content.label.text: "Создать в локальной сети" }
-                join_title := Label{
-                    width: Fill padding: 0 text: "Войти по коду или адресу"
+            View{
+                width: Fill height: Fit
+                flow: Down spacing: 4
+                jam_heading := Label{
+                    width: Fill padding: 0 text: "Noctune Jam"
                     max_lines: 1 text_overflow: Ellipsis
-                    draw_text.color: #xfafafa
-                    draw_text.text_style: theme.font_bold{font_size: 15.0}
+                    draw_text.color: #xf3efe8
+                    draw_text.text_style: theme.font_bold{font_size: 28.0}
                 }
-                jam_code_input := TextField{
-                    input.empty_text: "NOCT-XXXX-XXXX или ws://…"
+                jam_role := Label{
+                    width: Fill padding: 0 text: "КОМНАТА НЕ АКТИВНА"
+                    max_lines: 1 text_overflow: Ellipsis
+                    draw_text.color: #x8a8680
+                    draw_text.text_style: theme.font_code{font_size: 11.0}
                 }
-                btn_join := VioletBtn{ width: Fill height: 48 content.label.text: "Присоединиться" }
             }
 
             jam_live := View{
                 width: Fill height: Fit flow: Down spacing: 12
                 visible: false
+
                 jam_live_card := RoundedView{
                     width: Fill height: Fit
-                    padding: Inset{left: 16 right: 16 top: 16 bottom: 16}
-                    draw_bg.color: #x181820
-                    draw_bg.border_radius: 7.0
-                    draw_bg.border_size: 1.0
-                    draw_bg.border_color: #x2c2c38
-                    flow: Down spacing: 10
+                    padding: Inset{left: 18 right: 18 top: 16 bottom: 16}
+                    draw_bg.color: #x111114
+                    draw_bg.border_radius: 8.0
+                    draw_bg.border_size: 0.0
+                    draw_bg.border_color: #x00000000
+                    flow: Down spacing: 12
 
                     View{
-                        width: Fill height: Fit flow: Right spacing: 10 align: Align{y: 0.5}
-                        jam_address := Label{
-                            width: Fill padding: 0 text: ""
-                            max_lines: 3 text_overflow: Ellipsis
-                            draw_text.color: #xf5f5f7
-                            draw_text.text_style: theme.font_bold{font_size: 21.0}
+                        width: Fill height: Fit flow: Right spacing: 8 align: Align{y: 0.5}
+                        jam_status_dot := RoundedView{
+                            width: 7 height: 7
+                            draw_bg.color: #x38d9a9
+                            draw_bg.border_radius: 1.75
                         }
-                        btn_jam_copy := SubtleBtn{
-                            width: Fit height: 48
-                            content.label.text: "Копировать"
-                            press_pad.a11y_name: "Копировать код комнаты"
+                        jam_status := Label{
+                            width: Fill padding: 0 text: "СВЯЗЬ НАСТРОЕНА · СИНХРОННО"
+                            max_lines: 2 text_overflow: Ellipsis
+                            draw_text.color: #x38d9a9
+                            draw_text.text_style: theme.font_code{font_size: 11.0}
                         }
                     }
 
-                    jam_connections := Label{
-                        width: Fill padding: 0 text: ""
-                        max_lines: 2 text_overflow: Ellipsis
-                        draw_text.color: #xc3bfca
-                        draw_text.text_style: theme.font_bold{font_size: 13.0}
+                    View{
+                        width: Fill height: Fit flow: Down spacing: 4
+                        View{
+                            width: Fill height: Fit flow: Right spacing: 8 align: Align{y: 0.5}
+                            jam_address := Label{
+                                width: Fill padding: 0 text: ""
+                                max_lines: 2 text_overflow: Ellipsis
+                                draw_text.color: #xf3efe8
+                                draw_text.text_style: theme.font_code{font_size: 16.5}
+                            }
+                            btn_jam_copy := RoundedView{
+                                flow: Overlay
+                                width: Fit height: 48
+                                align: Center
+                                cursor: MouseCursor.Hand
+                                draw_bg.color: #x18181c
+                                draw_bg.border_radius: 12.0
+                                draw_bg.border_size: 0.0
+                                draw_bg.border_color: #x00000000
+                                content := View{
+                                    width: Fit height: Fill
+                                    padding: Inset{left: 12 right: 12}
+                                    flow: Right spacing: 6 align: Align{y: 0.5}
+                                    IconCopy{}
+                                    label := Label{
+                                        padding: 0
+                                        max_lines: 1 text_overflow: Ellipsis
+                                        text: "Код"
+                                        draw_text.color: #xf3efe8
+                                        draw_text.text_style: theme.font_bold{font_size: 13.0}
+                                    }
+                                }
+                                press_pad := TouchPad{
+                                    width: Fill height: Fill radius: 12.0
+                                    a11y_name: "Копировать код комнаты"
+                                }
+                            }
+                        }
+                        jam_connections := Label{
+                            width: Fill padding: 0 text: ""
+                            max_lines: 2 text_overflow: Ellipsis
+                            draw_text.color: #x9c9891
+                            draw_text.text_style: theme.font_regular{font_size: 13.0}
+                        }
                     }
 
                     jam_wave_art := RoundedView{
-                        width: Fill height: 68
+                        width: Fill height: 28
                         draw_bg +: {
-                            border_radius: 5.0
-                            accent: #xffcc00
-                            bg: #x181820
+                            border_radius: 0.0
+                            accent: #xff6b2c
+                            bg: #x111114
                             pixel: fn() {
-                                let u = self.pos.x
-                                let v = self.pos.y
-                                let a = 0.52 + 0.26 * sin(u * 5.2 + 0.55)
-                                let b = 0.58 - 0.20 * cos(u * 4.8)
-                                let w1 = smoothstep(a - 0.03, a + 0.03, v)
-                                let w2 = smoothstep(b - 0.03, b + 0.03, v)
-                                let c1 = mix(self.bg.xyz, self.accent.xyz * 0.42 + self.bg.xyz * 0.58, w1)
-                                let c2 = mix(c1, self.accent.xyz * 0.72 + self.bg.xyz * 0.28, w2 * 0.65)
-                                let fade = smoothstep(0.0, 0.08, u) * (1.0 - smoothstep(0.92, 1.0, u))
-                                let col = mix(self.bg.xyz, c2, fade * (1.0 - smoothstep(0.84, 1.0, v)))
+                                let w = max(self.rect_size.x, 1.0)
+                                let h = max(self.rect_size.y, 1.0)
+                                let px = self.pos.x * w
+                                let py = self.pos.y * h
+                                let count = 42.0
+                                let step = w / count
+                                let idx = floor(px / step)
+                                let local_x = px - idx * step
+                                let bar_on = step(0.0, local_x) * step(local_x, 2.0) * step(idx, count - 0.5)
+                                let u = idx / count
+                                let amp = clamp(
+                                    0.18
+                                    + 0.44 * pow(sin(u * 3.14159), 0.75)
+                                    + 0.22 * abs(sin(idx * 1.17 + 0.4))
+                                    + 0.14 * abs(cos(idx * 2.03)),
+                                    0.14,
+                                    1.0
+                                )
+                                let bh = max(3.0, h * amp)
+                                let top = (h - bh) * 0.5
+                                let in_y = step(top, py) * step(py, top + bh)
+                                let bar_mask = bar_on * in_y
+                                let active = step(idx, 22.5)
+                                let unplayed = mix(self.bg.rgb, vec3(1.0, 1.0, 1.0), 0.14)
+                                let bar_col = mix(unplayed, self.accent.rgb, active)
+                                let col = mix(self.bg.rgb, bar_col, bar_mask)
                                 return vec4(col.x, col.y, col.z, 1.0)
                             }
                         }
                     }
+
+                    jam_card_sep := SolidView{ width: Fill height: 1 draw_bg.color: #xffffff0f }
+
+                    View{
+                        width: Fill height: Fit flow: Right spacing: 8
+                        btn_jam_queue := IvoryBtn{
+                            width: Fill height: 48
+                            content.padding: Inset{left: 8 right: 8}
+                            content.label.draw_text.text_style: theme.font_bold{font_size: 13.0}
+                            content.label.text: "Общая очередь"
+                        }
+                        btn_leave := DestructiveBtn{
+                            width: Fit height: 48
+                            content.padding: Inset{left: 14 right: 14}
+                            content.label.draw_text.text_style: theme.font_bold{font_size: 13.0}
+                            content.label.text: "Завершить"
+                        }
+                    }
                 }
 
-                jam_status := Label{
-                    width: Fill padding: 0 text: ""
-                    max_lines: 4 text_overflow: Ellipsis
-                    draw_text.color: #x8e8e9a
-                    draw_text.text_style: theme.font_bold{font_size: 13.0}
-                }
-                btn_jam_queue := AccentBtn{ width: Fill height: 48 content.label.text: "Общая очередь" }
-                btn_leave := DestructiveBtn{ width: Fill height: 48 content.label.text: "Выйти" }
                 jam_help := Label{
                     width: Fill padding: 0 text: ""
                     max_lines: 4 text_overflow: Ellipsis
-                    draw_text.color: #xc3bfca
-                    draw_text.text_style: theme.font_bold{font_size: 13.0}
+                    draw_text.color: #x9c9891
+                    draw_text.text_style: theme.font_regular{font_size: 12.0}
+                }
+
+                jam_live_div := SolidView{ width: Fill height: 1 draw_bg.color: #xffffff1c }
+            }
+
+            jam_lobby := View{
+                width: Fill height: Fit flow: Down spacing: 12
+
+                jam_host_wrap := View{
+                    width: Fill height: Fit flow: Down spacing: 8
+                    btn_host := IvoryBtn{
+                        width: Fill height: 48
+                        content.label.text: "Создать комнату"
+                    }
+                }
+
+                join_title := Label{
+                    width: Fill padding: Inset{top: 2} text: "ВОЙТИ ПО КОДУ ИЛИ АДРЕСУ"
+                    max_lines: 1 text_overflow: Ellipsis
+                    draw_text.color: #x8a8680
+                    draw_text.text_style: theme.font_code{font_size: 11.0}
+                }
+
+                jam_code_input := TextField{
+                    input.empty_text: "Код NOCT-XXXX или ссылка"
+                }
+
+                View{
+                    width: Fill height: Fit flow: Right spacing: 8
+                    btn_join := MatteBtn{
+                        width: Fill height: 48
+                        content.padding: Inset{left: 6 right: 6}
+                        content.label.draw_text.text_style: theme.font_bold{font_size: 12.5}
+                        content.label.text: "Присоединиться"
+                    }
+                    btn_lan := MatteBtn{
+                        width: Fill height: 48
+                        content.padding: Inset{left: 6 right: 6}
+                        content.label.draw_text.text_style: theme.font_bold{font_size: 12.5}
+                        content.label.text: "Локальная сеть"
+                    }
                 }
             }
 
-            btn_enable_jam := SubtleBtn{ width: Fill height: 48 content.label.text: "Включить Jam" }
+            jam_mod_div := SolidView{ width: Fill height: 1 draw_bg.color: #xffffff0f }
+
+            btn_enable_jam := TogglePreference{
+                height: 68
+                pref_col.row.title_col.name.text: "Модуль Noctune Jam"
+                pref_col.row.title_col.sub.visible: true
+                pref_col.row.title_col.sub.max_lines: 2
+                pref_col.row.title_col.sub.text: "Зашифрованная комната без регистрации"
+                pref_col.pref_div.visible: false
+                press_pad.a11y_name: "Модуль Noctune Jam"
+            }
         }
     }
 }
@@ -135,7 +243,7 @@ fn current_jam_address(jam: &JamSnapshot) -> &str {
     }
 }
 
-pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, _state: &MobileState, core: Option<&PlayerCore>) {
+pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Option<&PlayerCore>) {
     let (jam, enabled) = if let Some(core) = core {
         let st = core.state.read();
         (st.jam.clone(), st.settings.modules.jam_enabled)
@@ -145,27 +253,32 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, _state: &MobileState, core: Opti
 
     let active = jam.role != JamRole::Off;
     ui.view(cx, ids!(jam_live)).set_visible(cx, active);
-    ui.view(cx, ids!(jam_lobby))
+    ui.view(cx, ids!(jam_lobby)).set_visible(cx, enabled);
+    ui.view(cx, ids!(jam_host_wrap))
         .set_visible(cx, enabled && !active);
-    ui.view(cx, ids!(btn_enable_jam)).set_visible(cx, !active);
-    ui.label(cx, ids!(btn_enable_jam.label)).set_text(
-        cx,
-        if enabled {
-            "Отключить модуль Jam"
-        } else {
-            "Включить Jam"
-        },
-    );
+    ui.view(cx, ids!(jam_mod_div))
+        .set_visible(cx, enabled || active);
+    set_switch_visual(ui, cx, ids!(btn_enable_jam), enabled);
 
-    ui.label(cx, ids!(jam_role)).set_text(
-        cx,
-        match jam.role {
-            JamRole::Off if !enabled => "Модуль выключен",
-            JamRole::Off => "Слушайте вместе",
-            JamRole::Host => "Вы ведущий",
-            JamRole::Guest => "Вы гость",
-        },
-    );
+    let role_lbl = ui.label(cx, ids!(jam_role));
+    match jam.role {
+        JamRole::Off if !enabled => {
+            role_lbl.set_text(cx, "МОДУЛЬ ВЫКЛЮЧЕН");
+            role_lbl.set_text_color(cx, state.palette.text_muted);
+        }
+        JamRole::Off => {
+            role_lbl.set_text(cx, "КОМНАТА НЕ АКТИВНА");
+            role_lbl.set_text_color(cx, state.palette.text_muted);
+        }
+        JamRole::Host => {
+            role_lbl.set_text(cx, "ВЫ ВЕДУЩИЙ · СОВМЕСТНЫЙ ЭФИР");
+            role_lbl.set_text_color(cx, state.palette.mint);
+        }
+        JamRole::Guest => {
+            role_lbl.set_text(cx, "ВЫ ГОСТЬ · ОБЩИЙ ЭФИР");
+            role_lbl.set_text_color(cx, state.palette.accent_primary);
+        }
+    }
 
     let address = current_jam_address(&jam);
     ui.label(cx, ids!(jam_address)).set_text(cx, address);
@@ -175,81 +288,86 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, _state: &MobileState, core: Opti
     let peers_text = plural_ru(jam.peer_count, "участник", "участника", "участников");
     ui.label(cx, ids!(jam_connections))
         .set_text(cx, &format!("Подключений: {peers_text}"));
-    ui.label(cx, ids!(jam_status)).set_text(
-        cx,
-        &format!(
-            "{}   ·   P2P: {}   ·   Реле: {}",
-            jam.status, jam.p2p_peers, jam.relay_count
-        ),
-    );
+
+    let status_text = if jam.p2p_peers > 0 {
+        "ПРЯМОЕ СОЕДИНЕНИЕ · СИНХРОННО"
+    } else if jam.relay_count > 0 || !jam.room_code.is_empty() || !jam.room_url.is_empty() {
+        "СВЯЗЬ НАСТРОЕНА · СИНХРОННО"
+    } else {
+        "ПОДКЛЮЧЕНИЕ · СИНХРОННО"
+    };
+    ui.label(cx, ids!(jam_status)).set_text(cx, status_text);
+
     ui.label(cx, ids!(btn_leave.label)).set_text(
         cx,
         if jam.role == JamRole::Host {
-            "Завершить Jam"
+            "Завершить"
         } else {
-            "Выйти из комнаты"
+            "Выйти"
         },
     );
     ui.label(cx, ids!(jam_help)).set_text(
         cx,
         if jam.role == JamRole::Host {
-            "Передайте код или адрес только участникам комнаты."
+            "Передайте код только участникам комнаты. Гость может предложить трек через меню действий."
         } else {
-            "Чтобы предложить трек, нажмите ••• рядом с ним и выберите «Добавить в Jam»."
+            "Чтобы предложить трек, откройте меню действий рядом с треком и выберите «Добавить в Jam»."
         },
     );
 }
 
 pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette) {
+    tint(cx, ui.widget(cx, ids!(page_jam)), palette.bg_outer);
     ui.label(cx, ids!(jam_heading))
-        .set_text_color(cx, palette.text_primary);
-    ui.label(cx, ids!(jam_role))
-        .set_text_color(cx, palette.accent_primary);
+        .set_text_color(cx, palette.ivory);
     ui.label(cx, ids!(join_title))
-        .set_text_color(cx, palette.text_primary);
+        .set_text_color(cx, palette.text_muted);
 
     tint_with_border(
         cx,
         ui.widget(cx, ids!(btn_host)),
-        palette.accent_primary,
-        palette.accent_hover,
+        palette.cta_bg,
+        Vec4f::default(),
     );
     ui.label(cx, ids!(btn_host.label))
-        .set_text_color(cx, palette.on_accent);
-
-    tint_with_border(
-        cx,
-        ui.widget(cx, ids!(btn_lan)),
-        palette.bg_hover,
-        palette.border_subtle,
-    );
-    ui.label(cx, ids!(btn_lan.label))
-        .set_text_color(cx, palette.text_primary);
-
-    tint_with_border(
-        cx,
-        ui.widget(cx, ids!(jam_code_input)),
-        palette.bg_input,
-        palette.border_subtle,
-    );
+        .set_text_color(cx, palette.cta_fg);
 
     tint_with_border(
         cx,
         ui.widget(cx, ids!(btn_join)),
-        palette.accent_surface,
-        palette.accent_secondary,
+        palette.bg_card,
+        Vec4f::default(),
     );
     ui.label(cx, ids!(btn_join.label))
-        .set_text_color(cx, palette.text_primary);
+        .set_text_color(cx, palette.ivory);
+
+    tint_with_border(
+        cx,
+        ui.widget(cx, ids!(btn_lan)),
+        palette.bg_card,
+        Vec4f::default(),
+    );
+    ui.label(cx, ids!(btn_lan.label))
+        .set_text_color(cx, palette.text_secondary);
+
+    tint(cx, ui.widget(cx, ids!(jam_code_input)), Vec4f::default());
+    tint(
+        cx,
+        ui.widget(cx, ids!(jam_code_input.underline)),
+        palette.hairline_hi,
+    );
 
     tint_with_border(
         cx,
         ui.widget(cx, ids!(jam_live_card)),
         palette.bg_card,
-        palette.border_subtle,
+        Vec4f::default(),
     );
+    tint(cx, ui.widget(cx, ids!(jam_status_dot)), palette.mint);
+    ui.label(cx, ids!(jam_status))
+        .set_text_color(cx, palette.mint);
     ui.label(cx, ids!(jam_address))
-        .set_text_color(cx, palette.text_primary);
+        .set_text_color(cx, palette.ivory);
     ui.label(cx, ids!(jam_connections))
         .set_text_color(cx, palette.text_secondary);
 
@@ -257,10 +375,10 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
         cx,
         ui.widget(cx, ids!(btn_jam_copy)),
         palette.bg_hover,
-        palette.border_strong,
+        Vec4f::default(),
     );
     ui.label(cx, ids!(btn_jam_copy.label))
-        .set_text_color(cx, palette.text_primary);
+        .set_text_color(cx, palette.ivory);
 
     let mut wave = ui.widget(cx, ids!(jam_wave_art));
     let accent = palette.accent_primary;
@@ -272,37 +390,38 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
         }
     });
 
-    ui.label(cx, ids!(jam_status))
-        .set_text_color(cx, palette.text_muted);
+    tint(cx, ui.widget(cx, ids!(jam_card_sep)), palette.hairline);
+    tint(cx, ui.widget(cx, ids!(jam_live_div)), palette.hairline_hi);
+    tint(cx, ui.widget(cx, ids!(jam_mod_div)), palette.hairline);
     ui.label(cx, ids!(jam_help))
         .set_text_color(cx, palette.text_secondary);
 
     tint_with_border(
         cx,
         ui.widget(cx, ids!(btn_jam_queue)),
-        palette.accent_primary,
-        palette.accent_hover,
+        palette.cta_bg,
+        Vec4f::default(),
     );
     ui.label(cx, ids!(btn_jam_queue.label))
-        .set_text_color(cx, palette.on_accent);
+        .set_text_color(cx, palette.cta_fg);
 
     tint_with_border(
         cx,
         ui.widget(cx, ids!(btn_leave)),
         palette.danger_bg,
-        palette.danger_fg,
+        Vec4f::default(),
     );
     ui.label(cx, ids!(btn_leave.label))
         .set_text_color(cx, palette.danger_fg);
 
-    tint_with_border(
-        cx,
-        ui.widget(cx, ids!(btn_enable_jam)),
-        palette.bg_hover,
-        palette.border_subtle,
-    );
-    ui.label(cx, ids!(btn_enable_jam.label))
-        .set_text_color(cx, palette.text_primary);
+    crate::screens::apply_switch_palette(ui, cx, ids!(btn_enable_jam), palette);
+    let mod_row = ui.widget(cx, ids!(btn_enable_jam));
+    mod_row
+        .label(cx, ids!(pref_col.row.title_col.name))
+        .set_text_color(cx, palette.ivory);
+    mod_row
+        .label(cx, ids!(pref_col.row.title_col.sub))
+        .set_text_color(cx, palette.text_secondary);
 }
 
 pub(crate) fn handle_actions(
@@ -316,6 +435,11 @@ pub(crate) fn handle_actions(
 
     if tapped(ui.widget(cx, ids!(btn_enable_jam)), actions, cx) {
         if let Some(core) = core {
+            let was_enabled = core.state.read().settings.modules.jam_enabled;
+            let active = core.state.read().jam.role != JamRole::Off;
+            if was_enabled && active {
+                core.stop_jam();
+            }
             core.mutate_modules(|m| m.jam_enabled = !m.jam_enabled);
             out.push(UiAction::SyncUi);
         }

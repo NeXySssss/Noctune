@@ -357,6 +357,9 @@ impl PlayerCore {
         if let Some(cover_url) = track.cover_url(300) {
             self.request_cover(cover_url);
         }
+        if start_playing {
+            noctune_os_media::mobile_bridge::request_playback_service_start();
+        }
 
         // Record local history
         let _ = self.cache.record_history(&track);
@@ -364,8 +367,12 @@ impl PlayerCore {
 
         match self.resolve_track_request(&track, start_playing).await {
             Ok((mut req, badge, uncensor_badge)) => {
-                // Drop stale async load if the user already skipped to another track!
+                // Drop stale async load if the user skipped, paused, or stopped during network resolve!
                 if self.play_generation.load(std::sync::atomic::Ordering::Acquire) != my_gen {
+                    let mut st = self.state.write();
+                    if st.current_track.as_ref().is_some_and(|t| t.id == track.id) && !st.is_playing {
+                        st.is_buffering = false;
+                    }
                     return;
                 }
                 if start_position_secs > 0.0 {
@@ -394,6 +401,10 @@ impl PlayerCore {
                 self.kill_neural_worker();
                 self.spawn_dj_analyze(&req);
                 self.audio.send(AudioCommand::LoadTrack(req));
+                if start_playing {
+                    noctune_os_media::mobile_bridge::request_playback_service_start();
+                }
+                self.tick_wake.notify_one();
                 self.save_session_at(Some(start_pos));
                 self.trigger_dynamic_lights_for_track(&track);
                 self.broadcast_jam_state_if_host();
@@ -622,6 +633,7 @@ impl PlayerCore {
         if self.audio.snapshot().track_id.is_none() && self.state.read().current_track.is_some() {
             // Restored session hasn't loaded into the audio engine yet — load & play from saved timestamp!
             let generation = self.play_generation.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+            noctune_os_media::mobile_bridge::request_playback_service_start();
             let me = self.clone();
             self.rt_handle.spawn(async move {
                 let (track, pos) = {
@@ -645,6 +657,8 @@ impl PlayerCore {
                             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                         me.spawn_dj_analyze(&req);
                         me.audio.send(AudioCommand::LoadTrack(req));
+                        noctune_os_media::mobile_bridge::request_playback_service_start();
+                        me.tick_wake.notify_one();
                         me.trigger_dynamic_lights_for_track(&tr);
                         me.broadcast_jam_state_if_host();
                         me.maybe_preload_next().await;
@@ -654,6 +668,8 @@ impl PlayerCore {
         }
         self.audio.send(AudioCommand::SetPlaying(true));
         self.state.write().is_playing = true;
+        noctune_os_media::mobile_bridge::request_playback_service_start();
+        self.tick_wake.notify_one();
         self.broadcast_jam_state_if_host();
         self.maybe_spawn_neural_dj_render(None);
     }
@@ -666,8 +682,12 @@ impl PlayerCore {
     }
 
     pub(super) fn pause_internal(&self) {
+        self.play_generation
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         self.audio.send(AudioCommand::SetPlaying(false));
         self.state.write().is_playing = false;
+        self.tick_wake.notify_one();
+        noctune_os_media::mobile_bridge::notify_playback_service_if_alive();
         self.save_session_now();
         self.broadcast_jam_state_if_host();
     }
@@ -685,12 +705,17 @@ impl PlayerCore {
     }
 
     pub fn stop(&self) {
+        self.play_generation
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         self.clear_preload_sync();
         self.audio.send(AudioCommand::Stop);
         let mut st = self.state.write();
         st.is_playing = false;
         st.discord_played_track = None;
         st.position_secs = 0.0;
+        drop(st);
+        self.tick_wake.notify_one();
+        noctune_os_media::mobile_bridge::notify_playback_service_if_alive();
     }
 
     pub async fn seek_secs(&self, secs: f64) {
@@ -709,6 +734,8 @@ impl PlayerCore {
         };
         self.audio.send(AudioCommand::SeekSecs(clamped));
         self.state.write().position_secs = clamped;
+        self.tick_wake.notify_one();
+        noctune_os_media::mobile_bridge::notify_playback_service_if_alive();
         self.save_session_at(Some(clamped));
         self.broadcast_jam_state_if_host();
         self.os_media

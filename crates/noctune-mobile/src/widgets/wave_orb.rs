@@ -28,18 +28,23 @@ script_mod! {
             let r = radius + 0.055 * s4 + 0.037 * c3
             let heat = 1.0 - smoothstep(0.17, 0.73, r + 0.075 * (y2 * self.drift.x + x2 * self.drift.y))
             let rim = mix(
-                vec3(0.62, 0.02, 0.52),
-                vec3(1.0, 0.16, 0.18),
+                vec3(0.290, 0.094, 0.051),
+                vec3(0.78, 0.24, 0.08),
                 0.5 + 0.45 * (n.y * self.spin.x + n.x * self.spin.y)
             )
             let core = mix(
-                vec3(1.0, 0.52, 0.08),
-                vec3(1.0, 0.79, 0.15),
+                vec3(1.0, 0.420, 0.173),
+                vec3(1.0, 0.604, 0.302),
                 0.5 + 0.5 * (n.x * self.drift.x + n.y * self.drift.y)
             )
+            let ring_outer = (1.0 - smoothstep(0.008, 0.022, abs(radius - 0.72))) * 0.08
+            let ring_inner = (1.0 - smoothstep(0.008, 0.020, abs(radius - 0.48))) * 0.22
             let mask = (1.0 - smoothstep(0.42, 0.94, r)) * (1.0 - smoothstep(0.62, 1.0, abs(uv.y)))
-            let col = mix(rim, core, heat) * mask
-            return vec4(col.x, col.y, col.z, mask)
+            let orb = mix(rim, core, heat) * mask
+            let rings = vec3(1.0, 0.94, 0.91) * ring_outer + vec3(1.0, 0.420, 0.173) * ring_inner
+            let col = orb + rings * (1.0 - smoothstep(0.70, 0.98, radius))
+            let alpha = clamp(mask + (ring_outer + ring_inner) * (1.0 - smoothstep(0.70, 0.98, radius)), 0.0, 1.0)
+            return vec4(col.x, col.y, col.z, alpha)
         }
     }
 

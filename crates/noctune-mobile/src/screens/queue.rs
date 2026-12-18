@@ -1,14 +1,18 @@
-//! Playback Queue screen with current-track hero, styled TextField save form, and PortalList queue rows.
+//! Playback Queue screen (M4) with underlined tabs, now-playing row, DJ crossfade bridge, and PlayerRail.
 
 use crate::gestures::Contact;
 use crate::runtime;
+use crate::screens::{
+    apply_player_rail_palette, handle_player_rail_actions, set_player_rail_active,
+    PlayerRailTarget,
+};
 use crate::state::{
-    plural_ru, render_snapshot, ChoiceEntry, ChoiceValue, EntryAction, MobileState, NavRoute,
-    QueueChoice, UiAction,
+    dj_style_name, render_snapshot, ChoiceEntry, ChoiceValue, EntryAction, MobileState, NavRoute,
+    QueueChoice, UiAction, plural_ru,
 };
 use crate::theme::ThemePalette;
 use crate::widgets::lists::visible_cover;
-use crate::widgets::primitives::{tint, tint_with_border};
+use crate::widgets::primitives::{set_seg_active, set_tab_visual, tint, PLAYER_RAIL_ITEMS};
 use crate::widgets::touch_pad::{contact, tapped};
 use makepad_widgets::*;
 use noctune_core::{JamRole, PlayerCore, PlayerUiState};
@@ -20,71 +24,105 @@ script_mod! {
     mod.widgets.QueuePage = View{
         visible: false
         width: Fill height: Fill
-        flow: Down
+        flow: Down spacing: 0
 
         ScreenBar{
+            padding: Inset{left: 12 right: 12}
             btn_queue_back := HeaderIcon{
                 IconBack{} press_pad.a11y_name: "Назад"
             }
             ScreenTitle{ text: "Очередь" }
             btn_queue_dj := HeaderIcon{
-                width: 80
-                dj_btn_label := Label{ padding: 0 text: "Сведение" draw_text.color: #xffe1a6 draw_text.text_style: theme.font_bold{font_size: 12.0} }
+                width: Fit
+                padding: Inset{left: 6 right: 6}
+                dj_btn_label := Label{
+                    padding: 0
+                    text: "Сведение"
+                    draw_text.color: #xff6b2c
+                    draw_text.text_style: theme.font_bold{font_size: 13.0}
+                }
                 press_pad.a11y_name: "Настройки сведения"
             }
             btn_queue_more := HeaderIcon{
-                IconMore{} press_pad.a11y_name: "Действия с очередью"
+                IconMoreDots{} press_pad.a11y_name: "Действия с очередью"
+            }
+        }
+
+        View{
+            width: Fill height: 48
+            padding: Inset{left: 24 right: 24}
+            flow: Right spacing: 4
+            tab_queue_next := SegBtn{
+                height: 48
+                idle.padding: Inset{left: 2 right: 2}
+                active.padding: Inset{left: 2 right: 2}
+                idle.lbl.text: "Далее · 0"
+                active.lbl.text: "Далее · 0"
+                idle.lbl.draw_text.text_style: theme.font_regular{font_size: 11.5}
+                active.lbl.draw_text.text_style: theme.font_bold{font_size: 11.5}
+                press_pad.a11y_name: "Следующие треки"
+            }
+            tab_queue_played := SegBtn{
+                height: 48
+                idle.padding: Inset{left: 2 right: 2}
+                active.padding: Inset{left: 2 right: 2}
+                idle.lbl.text: "Уже прозвучали · 0"
+                active.lbl.text: "Уже прозвучали · 0"
+                idle.lbl.draw_text.text_style: theme.font_regular{font_size: 11.5}
+                active.lbl.draw_text.text_style: theme.font_bold{font_size: 11.5}
+                press_pad.a11y_name: "Уже прозвучавшие треки"
             }
         }
 
         queue_now := View{
             visible: false
             width: Fill height: Fit
-            flow: Down spacing: 8
-            padding: Inset{left: 16 right: 16 top: 10 bottom: 14}
-            queue_now_state := ScreenKicker{ text: "Сейчас играет" }
-            queue_now_card := RoundedView{
-                width: Fill height: 72 flow: Right align: Align{y: 0.5}
-                draw_bg.color: #x302a25
-                draw_bg.border_radius: 7.0
-                draw_bg.border_size: 1.0
-                draw_bg.border_color: #x3e363c
-                padding: Inset{left: 14 right: 8}
+            flow: Down spacing: 4
+            padding: Inset{left: 24 right: 16 top: 10 bottom: 4}
+            queue_now_state := ScreenKicker{ text: "СЕЙЧАС ИГРАЕТ" }
+            queue_now_card := View{
+                width: Fill height: 60
+                flow: Right align: Align{y: 0.5} spacing: 4
                 btn_queue_player := View{
                     width: Fill height: Fill flow: Overlay
                     View{
-                        width: Fill height: Fill flow: Right spacing: 12 align: Align{y: 0.5}
+                        width: Fill height: Fill flow: Right spacing: 10 align: Align{y: 0.5}
+                        queue_now_lead := RoundedView{
+                            width: 2 height: 26
+                            draw_bg.color: #xff6b2c
+                            draw_bg.border_radius: 0.5
+                        }
                         queue_now_cover_wrap := RoundedView{
-                            width: 44 height: 44 flow: Overlay align: Center padding: 1
-                            draw_bg.color: #x514128
-                            draw_bg.border_radius: 5.0
-                            draw_bg.border_size: 1.0
-                            draw_bg.border_color: #x6c5938
+                            width: 42 height: 42 flow: Overlay align: Center padding: 0
+                            draw_bg.color: #x111114
+                            draw_bg.border_radius: 2.0
+                            draw_bg.border_size: 0.0
+                            draw_bg.border_color: #x00000000
                             queue_now_placeholder := View{
                                 visible: true width: Fit height: Fit
-                                IconArtwork{}
+                                mod.widgets.Record{ width: 32 height: 32 }
                             }
                             queue_now_cover := Image{
                                 visible: false width: Fill height: Fill
                                 fit: ImageFit.CropToFill
-                                draw_bg.border_radius: 4.5
+                                draw_bg.border_radius: 2.0
                             }
                         }
                         View{
-                            width: Fill height: Fit flow: Down spacing: 4
+                            width: Fill height: Fit flow: Down spacing: 2
                             queue_now_title := Label{
                                 width: Fill padding: 0 max_lines: 1 text_overflow: Ellipsis
-                                text: "" draw_text.color: #xfffff4
+                                text: "" draw_text.color: #xf3efe8
                                 draw_text.text_style: theme.font_bold{font_size: 15.0}
                             }
                             queue_now_artist := Label{
                                 width: Fill padding: 0 max_lines: 1 text_overflow: Ellipsis
-                                text: "" draw_text.color: #xd7c9b9
-                                draw_text.text_style: theme.font_regular{font_size: 13.0}
+                                text: "" draw_text.color: #x9c9891
+                                draw_text.text_style: theme.font_regular{font_size: 12.5}
                             }
                         }
                     }
-                    press_pad := TouchPad{ a11y_name: "Открыть текущий трек в плеере" }
+                    press_pad := TouchPad{ width: Fill height: Fill a11y_name: "Открыть текущий трек в плеере" }
                 }
                 btn_queue_transport := HeaderIcon{
                     queue_play_icon := View{ visible: true width: Fit height: Fit IconPlayWhite{} }
@@ -94,17 +132,52 @@ script_mod! {
             }
         }
 
+        btn_queue_bridge := RoundedView{
+            visible: true
+            width: Fill height: 54
+            margin: Inset{left: 24 right: 24 top: 4 bottom: 6}
+            flow: Overlay
+            cursor: MouseCursor.Hand
+            draw_bg.color: #x111114
+            draw_bg.border_radius: 6.0
+            draw_bg.border_size: 0.0
+            draw_bg.border_color: #x00000000
+            View{
+                width: Fill height: Fill
+                padding: Inset{left: 14 right: 12}
+                flow: Right spacing: 12 align: Align{y: 0.5}
+                bridge_curve := mod.widgets.DjCurveCanvas{ width: 80 height: 30 }
+                View{
+                    width: Fill height: Fit flow: Down spacing: 2
+                    queue_bridge_title := Label{
+                        width: Fill padding: 0 max_lines: 1 text_overflow: Ellipsis
+                        text: "АВТОСВЕДЕНИЕ · 8 С"
+                        draw_text.color: #xf3efe8
+                        draw_text.text_style: theme.font_code{font_size: 11.0}
+                    }
+                    queue_bridge_sub := Label{
+                        width: Fill padding: 0 max_lines: 1 text_overflow: Ellipsis
+                        text: "ОБМЕН БАСОМ · РОВНЫЙ ТЕМП"
+                        draw_text.color: #x38d9a9
+                        draw_text.text_style: theme.font_code{font_size: 11.0}
+                    }
+                }
+                IconChevronRight{}
+            }
+            press_pad := TouchPad{ width: Fill height: Fill radius: 6.0 a11y_name: "Настройки автосведения" }
+        }
+
         queue_form := RoundedView{
             visible: false
             width: Fill height: Fit
-            margin: Inset{left: 16 right: 16 bottom: 12}
-            padding: Inset{left: 14 right: 14 top: 14 bottom: 12}
-            draw_bg.color: #x252129
+            margin: Inset{left: 24 right: 24 top: 4 bottom: 8}
+            padding: Inset{left: 16 right: 16 top: 14 bottom: 14}
+            draw_bg.color: #x111114
             draw_bg.border_radius: 7.0
-            draw_bg.border_size: 1.0
-            draw_bg.border_color: #x36303d
+            draw_bg.border_size: 0.0
+            draw_bg.border_color: #x00000000
             flow: Down spacing: 10
-            ScreenKicker{ text: "Сохранить как плейлист" }
+            queue_form_kicker := ScreenKicker{ text: "СОХРАНИТЬ КАК ПЛЕЙЛИСТ" }
             queue_name := mod.widgets.TextField{
                 input.empty_text: "Название плейлиста"
                 input.return_key_type: Done
@@ -112,24 +185,69 @@ script_mod! {
             View{
                 width: Fill height: Fit flow: Right spacing: 8
                 Filler{}
-                btn_cancel_queue := GlassPill{ content.label.text: "Отмена" }
-                btn_confirm_queue := AccentBtn{ content.label.text: "Сохранить" }
+                btn_cancel_queue := MatteBtn{
+                    draw_bg.color: #x18181c
+                    content.label.text: "Отмена"
+                    press_pad.a11y_name: "Отменить сохранение"
+                }
+                btn_confirm_queue := IvoryBtn{
+                    content.label.text: "Сохранить"
+                    press_pad.a11y_name: "Сохранить очередь как плейлист"
+                }
             }
         }
 
         View{
-            width: Fill height: 44 flow: Right align: Align{y: 0.5}
-            padding: Inset{left: 16 right: 16}
-            queue_list_title := ScreenKicker{ width: Fill text: "Далее" }
-            queue_count_label := Note{ width: Fit text: "" }
+            width: Fill height: 48 flow: Right align: Align{y: 0.5}
+            padding: Inset{left: 24 right: 16}
+            queue_list_title := ScreenKicker{ width: Fill text: "СЛЕДУЮЩИЕ" }
+            btn_queue_clear_all := View{
+                visible: false
+                width: Fit height: 48
+                flow: Overlay align: Center
+                cursor: MouseCursor.Hand
+                padding: Inset{left: 8 right: 8}
+                clear_lbl := Label{
+                    padding: 0
+                    text: "Убрать всё"
+                    draw_text.color: #x9c9891
+                    draw_text.text_style: theme.font_regular{font_size: 12.5}
+                }
+                press_pad := TouchPad{ width: Fill height: Fill a11y_name: "Убрать следующие треки" }
+            }
         }
-        queue_divider := SolidView{ width: Fill height: 1 draw_bg.color: #x302c35 }
-        btn_queue_upcoming := GlassPill{
-            visible: false width: Fill
-            margin: Inset{left: 16 right: 16 top: 6 bottom: 6}
-            content.label.text: "Вернуться к следующим трекам"
-        }
+
         queue_list := mod.widgets.QueueList{}
+
+        queue_bottom_actions := View{
+            width: Fill height: Fit flow: Down spacing: 0
+            queue_actions_divider := SolidView{
+                width: Fill height: 1
+                margin: Inset{left: 24 right: 24}
+                draw_bg.color: #xffffff0f
+            }
+            View{
+                width: Fill height: Fit
+                padding: Inset{left: 24 right: 24 top: 10 bottom: 10}
+                flow: Right spacing: 8
+                btn_queue_add_rec := MatteBtn{
+                    width: Fill height: 48
+                    content.padding: Inset{left: 8 right: 8}
+                    content.label.text: "+ Рекомендации"
+                    content.label.draw_text.text_style: theme.font_bold{font_size: 13.0}
+                    press_pad.a11y_name: "Добавить рекомендации в очередь"
+                }
+                btn_queue_save := MatteBtn{
+                    width: Fill height: 48
+                    content.padding: Inset{left: 8 right: 8}
+                    content.label.text: "В плейлист"
+                    content.label.draw_text.text_style: theme.font_bold{font_size: 13.0}
+                    press_pad.a11y_name: "Сохранить очередь в плейлист"
+                }
+            }
+        }
+
+        queue_rail := PlayerRail{}
     }
 }
 
@@ -157,6 +275,32 @@ pub(crate) fn show_played_queue(
     list.set_first_id_and_scroll(0, 0.0);
 }
 
+fn update_tab_labels(
+    ui: &WidgetRef,
+    cx: &mut Cx,
+    upcoming_count: usize,
+    played_count: usize,
+    show_played: bool,
+) {
+    let next_text = format!("Далее · {upcoming_count}");
+    let played_text = format!("Уже прозвучали · {played_count}");
+
+    let next_tab = ui.widget(cx, ids!(tab_queue_next));
+    next_tab.label(cx, ids!(idle.lbl)).set_text(cx, &next_text);
+    next_tab.label(cx, ids!(active.lbl)).set_text(cx, &next_text);
+
+    let played_tab = ui.widget(cx, ids!(tab_queue_played));
+    played_tab
+        .label(cx, ids!(idle.lbl))
+        .set_text(cx, &played_text);
+    played_tab
+        .label(cx, ids!(active.lbl))
+        .set_text(cx, &played_text);
+
+    set_seg_active(ui, cx, ids!(tab_queue_next), !show_played);
+    set_seg_active(ui, cx, ids!(tab_queue_played), show_played);
+}
+
 pub(crate) fn sync_state(
     ui: &WidgetRef,
     cx: &mut Cx,
@@ -175,13 +319,10 @@ pub(crate) fn sync_state(
         return;
     }
 
-    let count = MobileState::visible_queue_range(
-        st.queue.len(),
-        st.queue_index,
-        has_current,
-        state.queue_show_played,
-    )
-    .len();
+    let upcoming_count =
+        MobileState::visible_queue_range(st.queue.len(), st.queue_index, has_current, false).len();
+    let played_count =
+        MobileState::visible_queue_range(st.queue.len(), st.queue_index, has_current, true).len();
     let guest = st.jam.role == JamRole::Guest;
     let has_actions = state.queue_show_played
         || (has_current && st.queue_index > 0)
@@ -189,20 +330,56 @@ pub(crate) fn sync_state(
             && (st.account.is_some()
                 || (has_current && st.queue_index + 1 < st.queue.len())));
 
+    update_tab_labels(ui, cx, upcoming_count, played_count, state.queue_show_played);
+
     ui.view(cx, ids!(btn_queue_more)).set_visible(cx, has_actions);
     ui.view(cx, ids!(btn_queue_dj)).set_visible(cx, !guest);
     ui.view(cx, ids!(queue_now))
         .set_visible(cx, st.current_track.is_some() && !state.queue_show_played);
-    ui.view(cx, ids!(btn_queue_upcoming))
-        .set_visible(cx, state.queue_show_played);
+    ui.view(cx, ids!(btn_queue_bridge))
+        .set_visible(cx, !guest && !state.queue_show_played);
+    ui.view(cx, ids!(btn_queue_clear_all)).set_visible(
+        cx,
+        !guest && !state.queue_show_played && has_current && st.queue_index + 1 < st.queue.len(),
+    );
+    ui.view(cx, ids!(queue_bottom_actions))
+        .set_visible(cx, !guest);
+
+    if !guest && !state.queue_show_played {
+        let palette = render_snapshot().read().palette;
+        let bridge_title = if st.dj_enabled {
+            format!("АВТОСВЕДЕНИЕ · {:.0} С", st.dj_transition_secs)
+        } else {
+            format!("СВЕДЕНИЕ ВЫКЛ · {:.0} С", st.dj_transition_secs)
+        };
+        let style_upper = dj_style_name(st.dj_style).to_uppercase();
+        let bridge_sub = if st.dj_beatmatch {
+            format!("{style_upper} · РОВНЫЙ ТЕМП")
+        } else {
+            style_upper
+        };
+        ui.label(cx, ids!(queue_bridge_title))
+            .set_text(cx, &bridge_title);
+        let sub_lbl = ui.label(cx, ids!(queue_bridge_sub));
+        sub_lbl.set_text(cx, &bridge_sub);
+        sub_lbl.set_text_color(
+            cx,
+            if st.dj_enabled {
+                palette.mint
+            } else {
+                palette.text_secondary
+            },
+        );
+        ui.widget(cx, ids!(btn_queue_bridge.bridge_curve)).redraw(cx);
+    }
 
     if let Some(track) = &st.current_track {
         let playback_label = if st.is_buffering {
-            "Загрузка"
+            "ЗАГРУЗКА"
         } else if st.is_playing {
-            "Сейчас играет"
+            "СЕЙЧАС ИГРАЕТ"
         } else {
-            "На паузе"
+            "НА ПАУЗЕ"
         };
         ui.label(cx, ids!(queue_now_state))
             .set_text(cx, playback_label);
@@ -245,13 +422,16 @@ pub(crate) fn sync_state(
     ui.label(cx, ids!(queue_list_title)).set_text(
         cx,
         if state.queue_show_played {
-            "Уже прозвучали"
+            "УЖЕ ПРОЗВУЧАЛИ"
         } else {
-            "Далее"
+            "СЛЕДУЮЩИЕ"
         },
     );
-    ui.label(cx, ids!(queue_count_label))
-        .set_text(cx, &plural_ru(count, "трек", "трека", "треков"));
+    set_player_rail_active(ui, cx, ids!(queue_rail), PlayerRailTarget::Queue);
+    let rail = ui.widget(cx, ids!(queue_rail));
+    for (item_id, target) in PLAYER_RAIL_ITEMS {
+        set_tab_visual(&rail, cx, item_id, target == PlayerRailTarget::Queue);
+    }
 }
 
 pub(crate) fn sync(
@@ -264,79 +444,112 @@ pub(crate) fn sync(
         let st = core.state.read();
         sync_state(ui, cx, state, &st);
     } else if state.route == NavRoute::Queue {
-        let snap = render_snapshot().read();
-        let count = MobileState::visible_queue_range(
-            snap.queue_entries.len(),
-            snap.queue_index,
-            snap.queue_has_current,
-            snap.queue_show_played,
-        )
-        .len();
-        ui.label(cx, ids!(queue_count_label))
-            .set_text(cx, &plural_ru(count, "трек", "трека", "треков"));
+        let (upcoming_count, played_count, show_played) = {
+            let snap = render_snapshot().read();
+            let up = MobileState::visible_queue_range(
+                snap.queue_entries.len(),
+                snap.queue_index,
+                snap.queue_has_current,
+                false,
+            )
+            .len();
+            let pl = MobileState::visible_queue_range(
+                snap.queue_entries.len(),
+                snap.queue_index,
+                snap.queue_has_current,
+                true,
+            )
+            .len();
+            (up, pl, snap.queue_show_played)
+        };
+        update_tab_labels(ui, cx, upcoming_count, played_count, show_played);
+        set_player_rail_active(ui, cx, ids!(queue_rail), PlayerRailTarget::Queue);
+        let rail = ui.widget(cx, ids!(queue_rail));
+        for (item_id, target) in PLAYER_RAIL_ITEMS {
+            set_tab_visual(&rail, cx, item_id, target == PlayerRailTarget::Queue);
+        }
     }
 }
 
 pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette) {
     ui.label(cx, ids!(btn_queue_dj.dj_btn_label))
         .set_text_color(cx, palette.accent_primary);
-    tint_with_border(
+
+    for id in [ids!(tab_queue_next), ids!(tab_queue_played)] {
+        let tab = ui.widget(cx, id);
+        tab.label(cx, ids!(idle.lbl))
+            .set_text_color(cx, palette.text_muted);
+        tint(cx, tab.widget(cx, ids!(idle.base_wrap.base_line)), palette.hairline);
+        tab.label(cx, ids!(active.lbl))
+            .set_text_color(cx, palette.ivory);
+        tint(
+            cx,
+            tab.widget(cx, ids!(active.base_wrap.base_line)),
+            palette.hairline,
+        );
+        tint(
+            cx,
+            tab.widget(cx, ids!(active.indicator_wrap.indicator)),
+            palette.accent_primary,
+        );
+    }
+
+    ui.label(cx, ids!(queue_now_state))
+        .set_text_color(cx, palette.text_muted);
+    tint(cx, ui.widget(cx, ids!(queue_now_lead)), palette.accent_primary);
+    tint(cx, ui.widget(cx, ids!(queue_now_cover_wrap)), palette.bg_card);
+    ui.label(cx, ids!(queue_now_title))
+        .set_text_color(cx, palette.ivory);
+    ui.label(cx, ids!(queue_now_artist))
+        .set_text_color(cx, palette.text_secondary);
+
+    tint(cx, ui.widget(cx, ids!(btn_queue_bridge)), palette.bg_card);
+    ui.label(cx, ids!(queue_bridge_title))
+        .set_text_color(cx, palette.ivory);
+    ui.label(cx, ids!(queue_bridge_sub))
+        .set_text_color(cx, palette.mint);
+    ui.widget(cx, ids!(btn_queue_bridge.bridge_curve)).redraw(cx);
+
+    tint(cx, ui.widget(cx, ids!(queue_form)), palette.bg_card);
+    ui.label(cx, ids!(queue_form_kicker))
+        .set_text_color(cx, palette.text_muted);
+    tint(
         cx,
-        ui.widget(cx, ids!(queue_now_card)),
-        palette.bg_card,
-        palette.border_subtle,
-    );
-    tint_with_border(
-        cx,
-        ui.widget(cx, ids!(queue_now_cover_wrap)),
-        palette.accent_surface,
-        palette.border_strong,
-    );
-    tint_with_border(
-        cx,
-        ui.widget(cx, ids!(queue_form)),
-        palette.bg_card,
-        palette.border_subtle,
-    );
-    tint_with_border(
-        cx,
-        ui.widget(cx, ids!(queue_name)),
-        palette.bg_input,
-        palette.border_subtle,
+        ui.widget(cx, ids!(queue_name.underline)),
+        palette.hairline_hi,
     );
     let mut input = ui.widget(cx, ids!(queue_name.input));
     script_apply_eval!(cx, input, {
+        draw_text +: { color: #(palette.ivory), color_empty: #(palette.text_muted) }
         draw_cursor +: { color: #(palette.accent_primary) }
     });
 
-    tint_with_border(
-        cx,
-        ui.widget(cx, ids!(btn_cancel_queue)),
-        palette.bg_elevated,
-        palette.border_subtle,
-    );
+    tint(cx, ui.widget(cx, ids!(btn_cancel_queue)), palette.bg_hover);
     ui.label(cx, ids!(btn_cancel_queue.label))
-        .set_text_color(cx, palette.text_primary);
+        .set_text_color(cx, palette.ivory);
 
-    tint_with_border(
-        cx,
-        ui.widget(cx, ids!(btn_confirm_queue)),
-        palette.accent_primary,
-        palette.accent_hover,
-    );
+    tint(cx, ui.widget(cx, ids!(btn_confirm_queue)), palette.cta_bg);
     ui.label(cx, ids!(btn_confirm_queue.label))
-        .set_text_color(cx, palette.on_accent);
+        .set_text_color(cx, palette.cta_fg);
 
-    tint_with_border(
+    ui.label(cx, ids!(queue_list_title))
+        .set_text_color(cx, palette.text_muted);
+    ui.label(cx, ids!(btn_queue_clear_all.clear_lbl))
+        .set_text_color(cx, palette.text_secondary);
+
+    tint(
         cx,
-        ui.widget(cx, ids!(btn_queue_upcoming)),
-        palette.bg_elevated,
-        palette.border_subtle,
+        ui.widget(cx, ids!(queue_actions_divider)),
+        palette.hairline,
     );
-    ui.label(cx, ids!(btn_queue_upcoming.label))
-        .set_text_color(cx, palette.text_primary);
+    tint(cx, ui.widget(cx, ids!(btn_queue_add_rec)), palette.bg_card);
+    ui.label(cx, ids!(btn_queue_add_rec.label))
+        .set_text_color(cx, palette.ivory);
+    tint(cx, ui.widget(cx, ids!(btn_queue_save)), palette.bg_card);
+    ui.label(cx, ids!(btn_queue_save.label))
+        .set_text_color(cx, palette.ivory);
 
-    tint(cx, ui.widget(cx, ids!(queue_divider)), palette.border_subtle);
+    apply_player_rail_palette(ui, cx, ids!(queue_rail), palette);
 }
 
 fn open_queue_menu(st: &PlayerUiState, show_played: bool) -> UiAction {
@@ -484,15 +697,23 @@ pub(crate) fn handle_actions(
     if tap!(btn_queue_back) {
         return vec![UiAction::GoBack];
     }
+    if let Some(target) = handle_player_rail_actions(ui, cx, ids!(queue_rail), actions) {
+        return vec![UiAction::SwitchPlayerRail(target)];
+    }
+
+    if tap!(tab_queue_next) {
+        show_played_queue(ui, cx, state, false);
+        return vec![UiAction::SyncUi];
+    }
+    if tap!(tab_queue_played) {
+        show_played_queue(ui, cx, state, true);
+        return vec![UiAction::SyncUi];
+    }
 
     let Some(core) = runtime::get_core() else {
         return Vec::new();
     };
 
-    if tap!(btn_queue_upcoming) {
-        show_played_queue(ui, cx, state, false);
-        return vec![UiAction::SyncUi];
-    }
     if tap!(btn_queue_transport) && core.state.read().jam.role != JamRole::Guest {
         return vec![UiAction::TogglePlayPause];
     }
@@ -503,8 +724,31 @@ pub(crate) fn handle_actions(
         let st = core.state.read();
         return vec![open_queue_menu(&st, state.queue_show_played)];
     }
-    if tap!(btn_queue_dj) && core.state.read().jam.role != JamRole::Guest {
+    if (tap!(btn_queue_dj) || tap!(btn_queue_bridge)) && core.state.read().jam.role != JamRole::Guest
+    {
         return vec![UiAction::Navigate(NavRoute::DjMix)];
+    }
+    if tap!(btn_queue_clear_all) && core.state.read().jam.role != JamRole::Guest {
+        return apply_queue_choice(ui, cx, state, QueueChoice::ReviewClear);
+    }
+    if tap!(btn_queue_add_rec) && core.state.read().jam.role != JamRole::Guest {
+        if core.state.read().account.is_none() {
+            return vec![UiAction::ShowToast("Войдите в аккаунт для рекомендаций".into())];
+        }
+        return apply_queue_choice(ui, cx, state, QueueChoice::AddRecommendations);
+    }
+    if tap!(btn_queue_save) && core.state.read().jam.role != JamRole::Guest {
+        let st = core.state.read();
+        if st.account.is_none() {
+            return vec![UiAction::ShowToast(
+                "Войдите в аккаунт, чтобы сохранить плейлист".into(),
+            )];
+        }
+        if st.queue.is_empty() {
+            return vec![UiAction::ShowToast("Очередь пуста".into())];
+        }
+        drop(st);
+        return apply_queue_choice(ui, cx, state, QueueChoice::Save);
     }
     if state.queue_form_open && tap!(btn_cancel_queue) {
         close_queue_form(ui, cx, state);

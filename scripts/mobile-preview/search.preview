@@ -8,18 +8,18 @@ resize 320 680
 sleep_frames 8
 wait_gpu
 snapshot search-320
-click 110 92
+click 110 82
 text "Северный свет"
 sleep_frames 6
 query ui
 expect "Очистить"
 snapshot search-typed
 sleep_frames 22
-sleep_frames 15
+sleep_frames 18
 query ui
-expect "Ищем…"
+expect "Не удалось найти музыку"
 snapshot search-submit
-click 272 92
+click 272 82
 sleep_frames 6
 query ui
 expect "Начните вводить название или имя артиста"

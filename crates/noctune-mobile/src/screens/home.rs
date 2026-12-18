@@ -1,4 +1,4 @@
-//! Home screen: Wave Hero (`height: Fit`), Editorial shelf, grouped Collection card, and Personal Playlists.
+//! Home screen (M1 Главная): Noctune Monolith header, matte WaveHero, frameless Collection rows, and vinyl shelves.
 
 use crate::gestures::Contact;
 use crate::runtime;
@@ -6,243 +6,379 @@ use crate::state::{LibrarySubTab, MobileState, NavRoute, UiAction, plural_ru, re
 use crate::theme::ThemePalette;
 use crate::widgets::{contact, tapped, tint, tint_with_border};
 use makepad_widgets::*;
-use noctune_api::Track;
+use noctune_api::{AudioQuality, Track};
 use noctune_core::{JamRole, PlayerCore};
 
 script_mod! {
     use mod.prelude.widgets.*
     use mod.widgets.*
 
-    mod.widgets.HomePage = ScrollYView{
-        visible: true
-        width: Fill height: Fill
+    mod.widgets.HomeBodyBase = #(HomeBody::register_widget(vm))
+    mod.widgets.HomeBody = set_type_default() do mod.widgets.HomeBodyBase{
+        width: Fill height: Fit
         flow: Down spacing: 0
+        padding: Inset{top: 8 bottom: 28}
 
-        View{
-            width: Fill height: Fit
-            flow: Down spacing: 0
-            padding: Inset{top: 6 bottom: 28}
-
-            View{
-                width: Fill height: 62
-                padding: Inset{left: 20 right: 16}
-                flow: Right align: Align{y: 0.5}
-                brand := Label{
-                    width: Fill padding: 0 text: "Noctune"
-                    draw_text.color: #xffcc00
-                    draw_text.text_style: theme.font_bold{font_size: 21.0}
+        home_header := View{
+            width: Fill height: 56
+            padding: Inset{left: 24 right: 24}
+            flow: Right spacing: 10 align: Align{y: 0.5}
+            brand := Label{
+                width: Fill padding: 0 text: "Noctune"
+                draw_text.color: #xf3efe8
+                draw_text.text_style: theme.font_bold{font_size: 28.0}
+            }
+            home_quality := View{
+                width: Fit height: Fit
+                flow: Right spacing: 6 align: Align{y: 0.5}
+                home_quality_dot := RoundedView{
+                    width: 5 height: 5
+                    draw_bg.color: #x38d9a9
+                    draw_bg.border_radius: 1.25
                 }
-                shortcut_stats := TabItem{
-                    width: Fit height: 48
-                    View{
-                        width: Fit height: Fit flow: Right spacing: 6 align: Center
-                        padding: Inset{left: 8 right: 8}
-                        IconStatsOn{}
-                        shortcut_stats_lbl := Label{
-                            padding: 0 text: "Итоги"
-                            draw_text.color: #xffffff
-                            draw_text.text_style: theme.font_bold{font_size: 12.0}
-                        }
-                    }
-                    press_pad := TouchPad{ a11y_name: "Статистика прослушиваний" }
+                home_quality_lbl := Label{
+                    padding: 0 text: "FLAC"
+                    draw_text.color: #x9c9891
+                    draw_text.text_style: theme.font_code{font_size: 11.0}
                 }
             }
+            shortcut_stats := TabItem{
+                width: Fit height: 48
+                View{
+                    width: Fit height: Fit flow: Right spacing: 6 align: Center
+                    padding: Inset{left: 10 right: 0}
+                    IconStats{ width: 16 height: 16 }
+                    shortcut_stats_lbl := Label{
+                        padding: 0 text: "Итоги"
+                        draw_text.color: #xf3efe8
+                        draw_text.text_style: theme.font_bold{font_size: 13.0}
+                    }
+                }
+                press_pad := TouchPad{ a11y_name: "Статистика прослушиваний" }
+            }
+        }
+
+        wave_hero_card := RoundedView{
+            width: Fill height: Fit
+            margin: Inset{left: 24 right: 24 top: 10}
+            flow: Down spacing: 0
+            clip_x: true clip_y: true
+            draw_bg.color: #x111114
+            draw_bg.border_radius: 8.0
+            draw_bg.border_size: 0.0
+            draw_bg.border_color: #x00000000
 
             wave_stage := View{
                 width: Fill height: Fit
                 flow: Overlay
-                align: Center
-                show_bg: true
-                cursor: MouseCursor.Hand
-                draw_bg.color: #x000000
+                align: Align{x: 0.5 y: 0.0}
 
-                wave_orb := WaveOrb{ width: Fill height: 360 }
+                wave_orb := WaveOrb{ width: Fill height: 160 }
 
                 View{
                     width: Fill height: Fit
-                    flow: Down spacing: 14
-                    align: Center
-                    padding: Inset{top: 22 bottom: 20}
+                    flow: Down spacing: 0
+                    align: Align{x: 0.5}
+                    padding: Inset{top: 24 left: 16 right: 16 bottom: 14}
 
-                    wave_tap_center := View{
-                        width: Fit height: Fit
-                        flow: Down spacing: 20
-                        align: Center
-                        cursor: MouseCursor.Hand
+                    wave_play_disc := RoundedView{
+                        width: 56 height: 56 align: Center flow: Overlay
+                        draw_bg.color: #xf3efe8
+                        draw_bg.border_radius: 14.0
+                        draw_bg.border_size: 0.0
+                        draw_bg.border_color: #x00000000
+                        wave_pad := TouchPad{
+                            width: Fill height: Fill radius: 14.0
+                            a11y_name: "Моя волна, воспроизведение или пауза"
+                        }
+                        wave_play_ico := View{
+                            visible: true width: Fit height: Fit
+                            dark := View{ visible: true width: Fit height: Fit IconPlayDark{ width: 22 height: 22 } }
+                            light := View{ visible: false width: Fit height: Fit IconPlayWhite{ width: 22 height: 22 } }
+                        }
+                        wave_pause_ico := View{
+                            visible: false width: Fit height: Fit
+                            dark := View{ visible: true width: Fit height: Fit IconPauseDark{ width: 22 height: 22 } }
+                            light := View{ visible: false width: Fit height: Fit IconPauseWhite{ width: 22 height: 22 } }
+                        }
+                    }
 
-                        wave_title_lbl := Label{
-                            padding: 0 text: "Моя волна"
-                            draw_text.color: #xffffff
-                            draw_text.text_style: theme.font_bold{font_size: 32.0}
-                        }
-                        wave_play_disc := RoundedView{
-                            width: 80 height: 80 align: Center flow: Overlay
-                            draw_bg.color: #xffcc00
-                            draw_bg.border_radius: 20.0
-                            draw_bg.border_size: 1.0
-                            draw_bg.border_color: #xffe270
-                            wave_pad := TouchPad{
-                                width: Fill height: Fill radius: 20.0
-                                a11y_name: "Моя волна, воспроизведение или пауза"
-                            }
-                            wave_play_ico := View{
-                                visible: true width: Fit height: Fit
-                                dark := View{ visible: true width: Fit height: Fit IconPlayDark{ width: 36 height: 36 } }
-                                light := View{ visible: false width: Fit height: Fit IconPlayWhite{ width: 36 height: 36 } }
-                            }
-                            wave_pause_ico := View{
-                                visible: false width: Fit height: Fit
-                                dark := View{ visible: true width: Fit height: Fit IconPauseDark{ width: 32 height: 32 } }
-                                light := View{ visible: false width: Fit height: Fit IconPauseWhite{ width: 32 height: 32 } }
-                            }
-                        }
+                    View{ width: Fill height: 14 }
+
+                    wave_title_lbl := Label{
+                        width: Fill padding: 0
+                        align: Align{x: 0.5}
+                        max_lines: 1 text_overflow: Ellipsis
+                        text: "Моя волна"
+                        draw_text.color: #xf3efe8
+                        draw_text.text_style: theme.font_bold{font_size: 19.0}
                     }
 
                     wave_sub_lbl := Label{
-                        visible: false
-                        padding: Inset{left: 20 right: 20}
+                        width: Fill
+                        padding: Inset{top: 4}
+                        align: Align{x: 0.5}
                         max_lines: 1 text_overflow: Ellipsis
                         text: "Бесконечный поток под ваш вкус"
-                        draw_text.color: #xebe6e0
-                        draw_text.text_style: theme.font_regular{font_size: 12.5}
+                        draw_text.color: #x9c9891
+                        draw_text.text_style: theme.font_regular{font_size: 12.0}
                     }
+                }
+            }
 
-                    wave_resume := RoundedView{
-                        visible: false width: Fill height: 58
-                        margin: Inset{left: 20 right: 20}
-                        flow: Right align: Align{y: 0.5}
-                        padding: Inset{left: 14 right: 5}
-                        draw_bg.color: #x1c1c22ed
-                        draw_bg.border_radius: 7.0
-                        draw_bg.border_size: 1.0
-                        draw_bg.border_color: #x2c2c38
-                        btn_wave_resume := TabItem{
-                            height: 54
-                            View{
-                                width: Fill height: Fit flow: Right spacing: 12 align: Align{y: 0.5}
-                                IconPlayWhite{ width: 18 height: 18 }
-                                View{
-                                    width: Fill height: Fit flow: Down spacing: 3
-                                    resume_title := Label{
-                                        width: Fill padding: 0 max_lines: 1 text_overflow: Ellipsis
-                                        draw_text.color: #xffffff
-                                        draw_text.text_style: theme.font_bold{font_size: 13.0}
-                                    }
-                                    resume_artist := Note{ max_lines: 1 text_overflow: Ellipsis }
-                                }
+            wave_resume := RoundedView{
+                visible: false width: Fill height: 54
+                margin: Inset{left: 16 right: 16 bottom: 10}
+                flow: Right align: Align{y: 0.5}
+                padding: Inset{left: 12 right: 4}
+                draw_bg.color: #x18181c
+                draw_bg.border_radius: 6.0
+                draw_bg.border_size: 0.0
+                draw_bg.border_color: #x00000000
+                btn_wave_resume := TabItem{
+                    height: 52
+                    View{
+                        width: Fill height: Fit flow: Right spacing: 10 align: Align{y: 0.5}
+                        IconPlayWhite{ width: 16 height: 16 }
+                        View{
+                            width: Fill height: Fit flow: Down spacing: 2
+                            resume_title := Label{
+                                width: Fill padding: 0 max_lines: 1 text_overflow: Ellipsis
+                                draw_text.color: #xf3efe8
+                                draw_text.text_style: theme.font_bold{font_size: 13.0}
                             }
-                            press_pad := TouchPad{ a11y_name: "Продолжить трек волны" }
-                        }
-                        btn_wave_like := TabItem{
-                            width: 48 height: 52
-                            liked := View{ visible: false width: Fit height: Fit IconHeartFilled{} }
-                            unliked := View{ width: Fit height: Fit IconHeartOutline{} }
-                            press_pad := TouchPad{ a11y_name: "Нравится трек волны" }
+                            resume_artist := Note{ max_lines: 1 text_overflow: Ellipsis }
                         }
                     }
-
-                    btn_wave_tune := GlassPill{
-                        width: Fit height: 48
-                        draw_bg.color: #x151517cc
-                        draw_bg.border_radius: 8.0
-                        draw_bg.border_size: 1.0
-                        draw_bg.border_color: #x2e2e3a
-                        content.label.text: "Настроить волну"
-                        press_pad.a11y_name: "Настроить волну"
-                    }
+                    press_pad := TouchPad{ a11y_name: "Продолжить трек волны" }
+                }
+                btn_wave_like := TabItem{
+                    width: 48 height: 52
+                    liked := View{ visible: false width: Fit height: Fit IconHeartFilled{} }
+                    unliked := View{ width: Fit height: Fit IconHeartOutline{} }
+                    press_pad := TouchPad{ a11y_name: "Нравится трек волны" }
                 }
             }
 
-            // Section 1: "Для вас"
-            editorial_section := View{
-                visible: false
-                width: Fill height: Fit
-                flow: Down spacing: 0
-                View{
-                    width: Fill height: Fit
-                    padding: Inset{left: 16 right: 16 top: 6 bottom: 12}
-                    home_title_editorial := Label{
-                        padding: 0
-                        text: "Для вас"
-                        draw_text.color: #xf5f5f7
-                        draw_text.text_style: theme.font_bold{font_size: 19.0}
-                    }
-                }
-                editorial_carousel := EditorialCarousel{}
-            }
-
-            // Section 2: Grouped Collection Card
             View{
-                width: Fill height: Fit
-                padding: Inset{left: 16 right: 16 top: 18 bottom: 10}
-                home_title_collection := Label{
-                    padding: 0
-                    text: "Коллекция"
-                    draw_text.color: #xf5f5f7
-                    draw_text.text_style: theme.font_bold{font_size: 19.0}
-                }
-            }
-            home_collection_card := RoundedView{
-                width: Fill height: Fit
-                margin: Inset{left: 16 right: 16}
-                flow: Down spacing: 0
-                draw_bg.color: #x161618
-                draw_bg.border_radius: 7.0
-                draw_bg.border_size: 1.0
-                draw_bg.border_color: #x22222c
-
-                row_home_likes := CollectionRow{
-                    content.icon_box +: { draw_bg.color: #x2c141c IconHeartFilled{} }
-                    content.body.title.text: "Мне нравится"
-                    content.body.sub.text: "Любимые треки"
-                }
-                View{
-                    width: Fill height: 1 padding: Inset{left: 64}
-                    div_home_1 := SolidView{ width: Fill height: 1 draw_bg.color: #x22222c }
-                }
-                go_ai := CollectionRow{
-                    content.icon_box +: { draw_bg.color: #x372e46 IconArtwork{} }
-                    content.body.title.text: "Плейлист с ИИ"
-                    content.body.sub.text: "Создать по описанию"
-                    press_pad.a11y_name: "Создать плейлист с ИИ"
-                }
-                View{
-                    width: Fill height: 1 padding: Inset{left: 64}
-                    div_home_2 := SolidView{ width: Fill height: 1 draw_bg.color: #x22222c }
-                }
-                row_home_dj := CollectionRow{
-                    content.icon_box +: { draw_bg.color: #x28200f IconDjGold{} }
-                    content.body.title.text: "DJ-сет"
-                    content.body.sub.text: "Плавные переходы"
-                }
-                View{
-                    width: Fill height: 1 padding: Inset{left: 64}
-                    div_home_3 := SolidView{ width: Fill height: 1 draw_bg.color: #x22222c }
-                }
-                row_home_smart := CollectionRow{
-                    content.icon_box +: { draw_bg.color: #x1d172c IconShuffleViolet{} }
-                    content.body.title.text: "Умный микс"
-                    content.body.sub.text: "Любимое и новое"
-                }
+                width: Fill height: 1 padding: Inset{left: 16 right: 16}
+                wave_tune_div := SolidView{ width: Fill height: 1 draw_bg.color: #xffffff0f }
             }
 
-            // Section 3: Personal Playlists
-            playlists_section := View{
-                visible: true
-                width: Fill height: Fit
-                flow: Down spacing: 0
-                View{
-                    width: Fill height: Fit
-                    padding: Inset{left: 16 right: 16 top: 22 bottom: 12}
-                    home_title_playlists := Label{
-                        padding: 0
-                        text: "Ваши плейлисты"
-                        draw_text.color: #xf5f5f7
-                        draw_text.text_style: theme.font_bold{font_size: 19.0}
+            btn_wave_tune := TabItem{
+                width: Fill height: 48
+                content := View{
+                    width: Fill height: Fill
+                    padding: Inset{left: 16 right: 16}
+                    flow: Right spacing: 8 align: Align{y: 0.5}
+                    IconWave{ width: 16 height: 16 }
+                    label := Label{
+                        width: Fill padding: 0
+                        max_lines: 1 text_overflow: Ellipsis
+                        text: "Настроить волну · На двоих"
+                        draw_text.color: #xf3efe8
+                        draw_text.text_style: theme.font_bold{font_size: 13.0}
                     }
+                    IconChevronRightAmber{ width: 14 height: 14 }
                 }
-                playlists_carousel := PlaylistsCarousel{}
+                press_pad := TouchPad{ width: Fill height: Fill a11y_name: "Настроить волну" }
             }
+        }
+
+        // Section: КОЛЛЕКЦИЯ (4 frameless 50dp rows on #08080A)
+        home_coll_header := View{
+            width: Fill height: Fit
+            padding: Inset{left: 24 right: 24 top: 20 bottom: 4}
+            home_title_collection := Label{
+                padding: 0
+                text: "КОЛЛЕКЦИЯ"
+                draw_text.color: #x8a8680
+                draw_text.text_style: theme.font_code{font_size: 11.0}
+            }
+        }
+        home_coll_list := View{
+            width: Fill height: Fit
+            padding: Inset{left: 24 right: 24}
+            flow: Down spacing: 0
+
+            row_home_likes := CollectionRow{
+                content.row_top.icon_box +: { IconHeartFilled{ width: 16 height: 16 } }
+                content.row_top.body.title.text: "Мне нравится"
+                content.row_top.body.sub.text: ""
+            }
+            go_ai := CollectionRow{
+                content.row_top.icon_box +: { IconSpark{ width: 16 height: 16 } }
+                content.row_top.body.title.text: "Плейлист с ИИ"
+                content.row_top.body.sub.text: "по описанию"
+                press_pad.a11y_name: "Создать плейлист с ИИ"
+            }
+            row_home_dj := CollectionRow{
+                content.row_top.icon_box +: { IconSlidersOn{ width: 16 height: 16 } }
+                content.row_top.body.title.text: "DJ-сет"
+                content.row_top.body.sub.text: "плавные переходы"
+            }
+            row_home_smart := CollectionRow{
+                content.row_top.icon_box +: { IconShuffleOff{ width: 16 height: 16 } }
+                content.row_top.body.title.text: "Умный микс"
+                content.row_top.body.sub.text: "любимое и новое"
+                content.div_wrap.visible: false
+            }
+        }
+
+        // Section: ДЛЯ ВАС · ПРЕСЕТЫ ВОЛНЫ
+        editorial_section := View{
+            visible: false
+            width: Fill height: Fit
+            flow: Down spacing: 0
+            editorial_header := View{
+                width: Fill height: Fit
+                padding: Inset{left: 24 right: 24 top: 18 bottom: 10}
+                home_title_editorial := Label{
+                    padding: 0
+                    text: "ДЛЯ ВАС · ПРЕСЕТЫ ВОЛНЫ"
+                    draw_text.color: #x8a8680
+                    draw_text.text_style: theme.font_code{font_size: 11.0}
+                }
+            }
+            editorial_carousel := EditorialCarousel{}
+        }
+
+        // Section: ВАШИ ПЛЕЙЛИСТЫ
+        playlists_section := View{
+            visible: true
+            width: Fill height: Fit
+            flow: Down spacing: 0
+            playlists_header := View{
+                width: Fill height: Fit
+                padding: Inset{left: 24 right: 24 top: 18 bottom: 10}
+                home_title_playlists := Label{
+                    padding: 0
+                    text: "ВАШИ ПЛЕЙЛИСТЫ"
+                    draw_text.color: #x8a8680
+                    draw_text.text_style: theme.font_code{font_size: 11.0}
+                }
+            }
+            playlists_carousel := PlaylistsCarousel{}
+        }
+    }
+
+    mod.widgets.HomePage = ScrollYView{
+        visible: true
+        width: Fill height: Fill
+        flow: Down spacing: 0
+        mod.widgets.HomeBody{}
+    }
+}
+
+#[derive(Script, ScriptHook, Widget)]
+pub struct HomeBody {
+    #[deref]
+    view: View,
+    #[rust]
+    viewport_tier: Option<u8>,
+}
+
+impl HomeBody {
+    fn apply_responsive(&mut self, cx: &mut Cx, width: f64) {
+        let narrow = width < 380.0;
+        let ultra_narrow = width < 350.0;
+        let gutter = if narrow { 16.0 } else { 24.0 };
+        for id in [
+            ids!(home_header) as &[LiveId],
+            ids!(home_coll_header),
+            ids!(home_coll_list),
+            ids!(editorial_header),
+            ids!(playlists_header),
+        ] {
+            if let Some(mut v) = self.view.view(cx, id).borrow_mut() {
+                v.layout.padding.left = gutter;
+                v.layout.padding.right = gutter;
+            }
+        }
+        if let Some(mut hero) = self.view.view(cx, ids!(wave_hero_card)).borrow_mut() {
+            hero.walk.margin.left = gutter;
+            hero.walk.margin.right = gutter;
+        }
+        if let Some(mut brand) = self.view.label(cx, ids!(brand)).borrow_mut() {
+            brand.draw_text.text_style.font_size = if ultra_narrow { 23.0 } else { 28.0 };
+        }
+        if let Some(mut tune_wrap) = self
+            .view
+            .view(cx, ids!(btn_wave_tune.content))
+            .borrow_mut()
+        {
+            tune_wrap.layout.padding.left = if ultra_narrow { 12.0 } else { 16.0 };
+            tune_wrap.layout.padding.right = if ultra_narrow { 12.0 } else { 16.0 };
+            tune_wrap.layout.spacing = if ultra_narrow { 6.0 } else { 8.0 };
+        }
+        if let Some(mut tune) = self
+            .view
+            .label(cx, ids!(btn_wave_tune.content.label))
+            .borrow_mut()
+        {
+            tune.draw_text.text_style.font_size = if ultra_narrow { 11.5 } else { 13.0 };
+        }
+        for row_id in [
+            ids!(row_home_likes) as &[LiveId],
+            ids!(go_ai),
+            ids!(row_home_dj),
+            ids!(row_home_smart),
+        ] {
+            let row = self.view.view(cx, row_id);
+            if let Some(mut top) = row.view(cx, ids!(content.row_top)).borrow_mut() {
+                top.layout.spacing = if ultra_narrow { 6.0 } else { 12.0 };
+            }
+            if let Some(mut body) = row.view(cx, ids!(content.row_top.body)).borrow_mut() {
+                body.layout.spacing = if ultra_narrow { 4.0 } else { 8.0 };
+            }
+            if let Some(mut title) = row.label(cx, ids!(content.row_top.body.title)).borrow_mut() {
+                title.draw_text.text_style.font_size = if ultra_narrow { 12.5 } else { 14.5 };
+            }
+        }
+    }
+}
+
+impl Widget for HomeBody {
+    fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
+        let rect = cx.peek_walk_turtle(walk);
+        if rect.size.x.is_finite() && rect.size.x > 0.0 {
+            let tier = if rect.size.x < 350.0 {
+                0
+            } else if rect.size.x < 380.0 {
+                1
+            } else {
+                2
+            };
+            if self.viewport_tier != Some(tier) {
+                self.viewport_tier = Some(tier);
+                self.apply_responsive(cx, rect.size.x);
+            }
+        }
+        self.view.draw_walk(cx, scope, walk)
+    }
+
+    fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
+        self.view.handle_event(cx, event, scope);
+    }
+}
+
+pub fn format_home_quality(badge: &str, quality: AudioQuality) -> (&'static str, bool) {
+    let upper = badge.to_ascii_uppercase();
+    if upper.contains("FLAC") {
+        ("FLAC", true)
+    } else if upper.contains("320") {
+        ("320", false)
+    } else if upper.contains("256") {
+        ("256", false)
+    } else if upper.contains("192") {
+        ("192", false)
+    } else if upper.contains("NEURO") {
+        ("LIVE", false)
+    } else {
+        match quality {
+            AudioQuality::Lossless => ("FLAC", true),
+            AudioQuality::High => ("320", false),
+            AudioQuality::Standard => ("192", false),
         }
     }
 }
@@ -263,7 +399,7 @@ fn show_wave_preview(ui: &WidgetRef, cx: &mut Cx, track: Option<&Track>, liked: 
 }
 
 pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Option<&PlayerCore>) {
-    let (wave_active, is_playing, wave_title, current_track, liked_count, liked_preview) =
+    let (wave_active, is_playing, wave_title, current_track, liked_count, liked_preview, q_badge, q_setting) =
         if let Some(core) = core {
             let st = core.state.read();
             let preview = state.wave_preview.as_ref().filter(|t| {
@@ -277,10 +413,34 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Optio
                 preview.cloned(),
                 st.liked_tracks.len(),
                 preview_liked,
+                st.quality_badge.clone(),
+                st.settings.quality,
             )
         } else {
-            (false, false, String::new(), None, 0, false)
+            (
+                false,
+                false,
+                String::new(),
+                None,
+                0,
+                false,
+                String::new(),
+                AudioQuality::Lossless,
+            )
         };
+
+    let (qual_txt, is_lossless) = format_home_quality(&q_badge, q_setting);
+    ui.label(cx, ids!(home_quality_lbl)).set_text(cx, qual_txt);
+    let palette = render_snapshot().read().palette;
+    tint(
+        cx,
+        ui.widget(cx, ids!(home_quality_dot)),
+        if is_lossless {
+            palette.mint
+        } else {
+            palette.accent_primary
+        },
+    );
 
     show_wave_preview(ui, cx, current_track.as_ref(), liked_preview);
 
@@ -290,15 +450,22 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Optio
     ui.view(cx, ids!(wave_pause_ico))
         .set_visible(cx, wave_playing);
 
-    let wave_sub = if wave_active && !wave_title.is_empty() {
-        wave_title.as_str()
-    } else {
-        "Бесконечный поток под ваш вкус"
-    };
-    ui.label(cx, ids!(wave_sub_lbl)).set_text(cx, wave_sub);
-    ui.label(cx, ids!(wave_sub_lbl)).set_visible(
+    let custom_wave = wave_active && !wave_title.is_empty() && wave_title != "Моя волна";
+    ui.label(cx, ids!(wave_title_lbl)).set_text(
         cx,
-        wave_active && !wave_title.is_empty() && wave_title != "Моя волна",
+        if custom_wave {
+            wave_title.as_str()
+        } else {
+            "Моя волна"
+        },
+    );
+    ui.label(cx, ids!(wave_sub_lbl)).set_text(
+        cx,
+        if custom_wave {
+            "Моя волна · Бесконечный поток"
+        } else {
+            "Бесконечный поток под ваш вкус"
+        },
     );
 
     let likes_sub = if core.is_some() {
@@ -306,7 +473,7 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Optio
     } else {
         "Любимые треки".to_owned()
     };
-    ui.label(cx, ids!(row_home_likes.content.body.sub))
+    ui.label(cx, ids!(row_home_likes.content.row_top.body.sub))
         .set_text(cx, &likes_sub);
 
     let (has_ed, has_pl) = {
@@ -321,67 +488,57 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Optio
 }
 
 pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette) {
-    ui.label(cx, ids!(brand))
-        .set_text_color(cx, palette.accent_primary);
+    ui.label(cx, ids!(brand)).set_text_color(cx, palette.ivory);
+    ui.label(cx, ids!(home_quality_lbl))
+        .set_text_color(cx, palette.text_secondary);
+    tint(cx, ui.widget(cx, ids!(home_quality_dot)), palette.mint);
     ui.label(cx, ids!(shortcut_stats_lbl))
-        .set_text_color(cx, palette.text_primary);
-    tint(cx, ui.widget(cx, ids!(wave_stage)), palette.bg_outer);
+        .set_text_color(cx, palette.ivory);
+
+    tint_with_border(
+        cx,
+        ui.widget(cx, ids!(wave_hero_card)),
+        palette.bg_card,
+        Vec4f::default(),
+    );
     tint_with_border(
         cx,
         ui.widget(cx, ids!(wave_play_disc)),
-        palette.accent_primary,
-        palette.accent_hover,
+        palette.cta_bg,
+        Vec4f::default(),
     );
-    let light_ink = palette.on_accent_hex == 0xffffff;
-    ui.view(cx, ids!(wave_play_ico.dark))
-        .set_visible(cx, !light_ink);
-    ui.view(cx, ids!(wave_play_ico.light))
-        .set_visible(cx, light_ink);
-    ui.view(cx, ids!(wave_pause_ico.dark))
-        .set_visible(cx, !light_ink);
-    ui.view(cx, ids!(wave_pause_ico.light))
-        .set_visible(cx, light_ink);
+    ui.view(cx, ids!(wave_play_ico.dark)).set_visible(cx, true);
+    ui.view(cx, ids!(wave_play_ico.light)).set_visible(cx, false);
+    ui.view(cx, ids!(wave_pause_ico.dark)).set_visible(cx, true);
+    ui.view(cx, ids!(wave_pause_ico.light)).set_visible(cx, false);
 
-    let mut resume_bg = palette.bg_card;
-    resume_bg.w = 0.93;
+    ui.label(cx, ids!(wave_title_lbl))
+        .set_text_color(cx, palette.ivory);
+    ui.label(cx, ids!(wave_sub_lbl))
+        .set_text_color(cx, palette.text_secondary);
+
     tint_with_border(
         cx,
         ui.widget(cx, ids!(wave_resume)),
-        resume_bg,
-        palette.border_subtle,
+        palette.bg_hover,
+        Vec4f::default(),
     );
     ui.label(cx, ids!(resume_title))
-        .set_text_color(cx, palette.text_primary);
+        .set_text_color(cx, palette.ivory);
     ui.label(cx, ids!(resume_artist))
         .set_text_color(cx, palette.text_secondary);
 
-    let mut tune_bg = palette.bg_card;
-    tune_bg.w = 0.85;
-    tint_with_border(
-        cx,
-        ui.widget(cx, ids!(btn_wave_tune)),
-        tune_bg,
-        palette.border_subtle,
-    );
-    ui.label(cx, ids!(btn_wave_tune.label))
-        .set_text_color(cx, palette.text_primary);
+    tint(cx, ui.widget(cx, ids!(wave_tune_div)), palette.hairline);
+    ui.label(cx, ids!(btn_wave_tune.content.label))
+        .set_text_color(cx, palette.ivory);
 
-    tint_with_border(
-        cx,
-        ui.widget(cx, ids!(home_collection_card)),
-        palette.bg_card,
-        palette.border_subtle,
-    );
-    for div_id in [ids!(div_home_1), ids!(div_home_2), ids!(div_home_3)] {
-        tint(cx, ui.widget(cx, div_id), palette.border_subtle);
-    }
     for title_id in [
         ids!(home_title_editorial),
         ids!(home_title_collection),
         ids!(home_title_playlists),
     ] {
         ui.label(cx, title_id)
-            .set_text_color(cx, palette.text_primary);
+            .set_text_color(cx, palette.text_muted);
     }
     for row_id in [
         ids!(row_home_likes),
@@ -390,10 +547,10 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
         ids!(row_home_smart),
     ] {
         let row = ui.view(cx, row_id);
-        row.label(cx, ids!(content.body.title))
-            .set_text_color(cx, palette.text_primary);
-        row.label(cx, ids!(content.body.sub))
-            .set_text_color(cx, palette.text_muted);
+        row.label(cx, ids!(content.row_top.body.title))
+            .set_text_color(cx, palette.ivory);
+        row.label(cx, ids!(content.row_top.body.sub))
+            .set_text_color(cx, palette.text_secondary);
     }
 }
 
@@ -522,4 +679,20 @@ pub(crate) fn handle_actions(
     }
 
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_home_quality;
+    use noctune_api::AudioQuality;
+
+    #[test]
+    fn home_quality_simplifies_badges_without_jargon() {
+        assert_eq!(format_home_quality("LOCAL · FLAC 24/96k", AudioQuality::Lossless), ("FLAC", true));
+        assert_eq!(format_home_quality("MANIFEST · MP3 320", AudioQuality::High), ("320", false));
+        assert_eq!(format_home_quality("MP3 192", AudioQuality::Standard), ("192", false));
+        assert_eq!(format_home_quality("", AudioQuality::Lossless), ("FLAC", true));
+        assert_eq!(format_home_quality("", AudioQuality::High), ("320", false));
+        assert_eq!(format_home_quality("", AudioQuality::Standard), ("192", false));
+    }
 }

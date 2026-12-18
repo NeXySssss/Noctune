@@ -8,9 +8,11 @@
 
 use crate::runtime;
 use jni::JNIEnv;
-use jni::objects::{JClass, JString};
-use jni::sys::{jlong, jstring};
+use jni::objects::{GlobalRef, JClass, JString};
+use jni::sys::{jint, jlong, jstring};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
 use noctune_os_media::mobile_bridge::{self, MobileCommand};
 
 /// Start the existing browser service from a visible player. It promotes
@@ -53,10 +55,41 @@ pub(crate) fn start_playback_service() -> anyhow::Result<()> {
     Ok(())
 }
 
-static LAST_POLL: parking_lot::Mutex<Option<std::time::Instant>> = parking_lot::Mutex::new(None);
+static SERVICE_ALIVE: AtomicBool = AtomicBool::new(false);
+static SERVICE_CLASS: OnceLock<GlobalRef> = OnceLock::new();
 
 pub(crate) fn service_responding() -> bool {
-    LAST_POLL.lock().is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(3))
+    SERVICE_ALIVE.load(Ordering::Acquire)
+}
+
+pub(crate) fn notify_service_if_alive() {
+    if !service_responding() || !runtime::has_android_context() {
+        return;
+    }
+    let Some(cls_ref) = SERVICE_CLASS.get() else {
+        return;
+    };
+    let ctx = ndk_context::android_context();
+    let Ok(vm) = (unsafe { jni::JavaVM::from_raw(ctx.vm().cast()) }) else {
+        return;
+    };
+    let Ok(mut env) = vm.attach_current_thread() else {
+        return;
+    };
+    let cls_obj = cls_ref.as_obj();
+    let jcls: &JClass = cls_obj.into();
+    let _ = env.call_static_method(jcls, "notifyStateChanged", "()V", &[]);
+    if env.exception_check().unwrap_or(false) {
+        let _ = env.exception_clear();
+    }
+}
+
+pub(crate) fn notify_or_start_playback_service() -> anyhow::Result<()> {
+    if service_responding() {
+        notify_service_if_alive();
+        return Ok(());
+    }
+    start_playback_service()
 }
 
 pub(crate) enum Destination<'a> {
@@ -122,10 +155,16 @@ fn to_jstring(env: &JNIEnv, s: &str) -> jstring {
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_ru_nexys_ymrust_YmAutoMediaService_nativeInitHeadless(
     mut env: JNIEnv,
-    _class: JClass,
+    class: JClass,
     app_context: jni::objects::JObject,
     data_dir: JString,
 ) {
+    SERVICE_ALIVE.store(true, Ordering::Release);
+    if SERVICE_CLASS.get().is_none()
+        && let Ok(global_cls) = env.new_global_ref(&class)
+    {
+        let _ = SERVICE_CLASS.set(global_cls);
+    }
     if let (Ok(vm), Ok(global_ctx)) = (env.get_java_vm(), env.new_global_ref(&app_context)) {
         let raw_vm = vm.get_java_vm_pointer() as *mut std::ffi::c_void;
         let raw_ctx = global_ctx.as_raw() as *mut std::ffi::c_void;
@@ -138,6 +177,23 @@ pub extern "system" fn Java_ru_nexys_ymrust_YmAutoMediaService_nativeInitHeadles
         Some(PathBuf::from(dir))
     };
     runtime::ensure_core_started(root);
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_ru_nexys_ymrust_YmAutoMediaService_nativeServiceDestroyed(
+    _env: JNIEnv,
+    _class: JClass,
+) {
+    SERVICE_ALIVE.store(false, Ordering::Release);
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_ru_nexys_ymrust_YmAutoMediaService_nativeTrimMemory(
+    _env: JNIEnv,
+    _class: JClass,
+    level: jint,
+) {
+    runtime::trim_memory(level);
 }
 
 #[unsafe(no_mangle)]
@@ -159,7 +215,6 @@ pub extern "system" fn Java_ru_nexys_ymrust_YmAutoMediaService_nativeGetPlayback
     env: JNIEnv,
     _class: JClass,
 ) -> jstring {
-    *LAST_POLL.lock() = Some(std::time::Instant::now());
     let mut snapshot = mobile_bridge::playback_snapshot();
     if let Some(core) = runtime::get_core() {
         let pos = core.live_position_secs();
@@ -170,6 +225,8 @@ pub extern "system" fn Java_ru_nexys_ymrust_YmAutoMediaService_nativeGetPlayback
             snapshot.artist = track.artist_names();
             snapshot.duration_ms = (state.duration_secs * 1000.) as i64;
             snapshot.position_ms = (pos * 1000.) as i64;
+            snapshot.speed = state.playback_speed;
+            snapshot.is_liked = state.liked_ids.contains(&track.id);
             snapshot.state = if state.is_buffering {
                 "buffering"
             } else if state.is_playing {
@@ -187,13 +244,11 @@ pub extern "system" fn Java_ru_nexys_ymrust_YmAutoMediaService_nativeGetPlayback
                 .unwrap_or_default();
         } else {
             snapshot = Default::default();
+            snapshot.state = "stopped".into();
+            snapshot.speed = state.playback_speed;
         }
     }
-    let mut data = serde_json::to_value(snapshot).unwrap_or_default();
-    if let Some(core) = runtime::get_core() {
-        data["speed"] = serde_json::json!(core.state.read().playback_speed);
-    }
-    let json = data.to_string();
+    let json = serde_json::to_string(&snapshot).unwrap_or_else(|_| "{}".into());
     to_jstring(&env, &json)
 }
 

@@ -8,6 +8,24 @@ use noctune_os_media::{
     MobileCommand, MobileMediaItem, MobilePlaybackSnapshot, PlaybackStatus,
 };
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct MprisFingerprint {
+    status_code: u8,
+    track_id: String,
+    speed_bits: u32,
+    volume_bits: u32,
+    shuffle: bool,
+    repeat: RepeatMode,
+    is_liked: bool,
+    can_next: bool,
+    can_prev: bool,
+    dj_active: bool,
+    wave_active: bool,
+    cover_path: Option<std::path::PathBuf>,
+    position_bucket: i64,
+    discord_flags: u8,
+}
+
 impl PlayerCore {
     pub(super) async fn handle_media_event(self: &Arc<Self>, ev: MediaEvent) {
         match ev {
@@ -40,9 +58,10 @@ impl PlayerCore {
         self.push_mpris_now().await;
     }
 
-    pub(super) async fn tick(self: &Arc<Self>, sync_mpris: bool) {
+    pub(super) async fn tick(self: &Arc<Self>, sync_mpris: bool) -> bool {
         let snap = self.audio.snapshot();
         let gapless_next = self.audio.take_gapless_switch();
+        let gapless_switched = gapless_next.is_some();
 
         let prev_fin = *self.last_finished_counter.read();
         let finished_now = snap.finished_counter != prev_fin;
@@ -50,9 +69,80 @@ impl PlayerCore {
             *self.last_finished_counter.write() = snap.finished_counter;
         }
 
-        {
+        let load_busy = self.loading_inflight.load(std::sync::atomic::Ordering::Acquire) > 0;
+        let (needs_write, transition_sync, ab_enabled, ab_a, ab_b, sleep_mod_on, sleep_end, user_vol) = {
+            let st = self.state.read();
+            let pos_changed = snap.track_id.is_some()
+                && !load_busy
+                && (st.position_secs - snap.position_secs).abs() > 1e-6;
+            let speed_changed = snap.track_id.is_some()
+                && ((st.playback_speed - snap.speed).abs() > 1e-5
+                    || (st.pitch_semitones - snap.pitch_semitones).abs() > 1e-5);
+            let dur_changed = snap.duration_secs > 0.0
+                && !load_busy
+                && (st.duration_secs - snap.duration_secs).abs() > 1e-6;
+            let playing_changed = st.is_playing != snap.is_playing;
+            let discord_changed = snap.is_playing && snap.track_id != st.discord_played_track;
+            let new_buffering = snap.is_buffering || load_busy;
+            let buffering_changed = st.is_buffering != new_buffering;
+            let dj_changed = st.dj_mixing != snap.dj_mixing
+                || (st.dj_mix_progress - snap.dj_mix_progress).abs() > 1e-5
+                || st.dj_active_fx != snap.dj_active_fx;
+            let dj_next_changed = if snap.dj_mixing {
+                let target_id = snap.dj_next_track_id.as_deref();
+                match (&st.dj_next_track, target_id) {
+                    (Some(cur_b), Some(tid)) => cur_b.id != tid,
+                    (None, _) => true,
+                    _ => false,
+                }
+            } else {
+                st.dj_next_track.is_some()
+            };
+            let err_changed = snap
+                .last_error
+                .as_ref()
+                .is_some_and(|e| st.last_error.as_ref() != Some(e));
+            let badge_changed = !load_busy
+                && st
+                    .current_track
+                    .as_ref()
+                    .map(|t| t.id.as_str())
+                    .zip(snap.stream_quality.as_ref())
+                    .is_some_and(|(cur_id, sq)| {
+                        snap.track_id.as_deref() == Some(cur_id)
+                            && enrich_quality_badge(&st.quality_badge, sq)
+                                .is_some_and(|enriched| enriched != st.quality_badge)
+                    });
+            let any_write = pos_changed
+                || speed_changed
+                || dur_changed
+                || playing_changed
+                || discord_changed
+                || buffering_changed
+                || dj_changed
+                || dj_next_changed
+                || err_changed
+                || badge_changed;
+            let transition = playing_changed
+                || buffering_changed
+                || err_changed
+                || badge_changed
+                || finished_now
+                || gapless_switched;
+            (
+                any_write,
+                transition,
+                st.settings.modules.ab_loop,
+                st.ab_loop_a,
+                st.ab_loop_b,
+                st.settings.modules.sleep_timer,
+                st.sleep_timer_end_ts,
+                st.volume,
+            )
+        };
+
+        if needs_write {
             let mut st = self.state.write();
-            let load_busy = self.loading_inflight.load(std::sync::atomic::Ordering::Acquire) > 0;
             if snap.track_id.is_some() && !load_busy {
                 st.position_secs = snap.position_secs;
             }
@@ -71,7 +161,7 @@ impl PlayerCore {
             st.dj_mixing = snap.dj_mixing;
             st.dj_mix_progress = snap.dj_mix_progress;
             if st.dj_active_fx != snap.dj_active_fx {
-                st.dj_active_fx = snap.dj_active_fx;
+                st.dj_active_fx = snap.dj_active_fx.clone();
             }
             if snap.dj_mixing {
                 let target_id = snap.dj_next_track_id.as_deref();
@@ -95,7 +185,7 @@ impl PlayerCore {
             } else if st.dj_next_track.is_some() {
                 st.dj_next_track = None;
             }
-            if let Some(err) = snap.last_error {
+            if let Some(err) = snap.last_error.clone() {
                 st.last_error = Some(err);
             }
             if !load_busy
@@ -111,40 +201,28 @@ impl PlayerCore {
         }
 
         // A–B Loop check (module-gated, lightweight seek + 300ms debounce, no disk flush)
-        if gapless_next.is_none() && !finished_now {
-            let (enabled, ab_a, ab_b) = {
-                let st = self.state.read();
-                (st.settings.modules.ab_loop, st.ab_loop_a, st.ab_loop_b)
-            };
-            if enabled
-                && let (Some(a), Some(b)) = (ab_a, ab_b)
-                && snap.is_playing
-                && snap.position_secs >= b
-                && b > a + 0.3
-            {
-                let now_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
-                let prev_ms = self
-                    .ab_loop_last_seek_ms
-                    .load(std::sync::atomic::Ordering::Acquire);
-                if now_ms.saturating_sub(prev_ms) >= 300 {
-                    self.ab_loop_last_seek_ms
-                        .store(now_ms, std::sync::atomic::Ordering::Release);
-                    self.audio.send(AudioCommand::SeekSecs(a));
-                    self.state.write().position_secs = a;
-                    self.os_media.emit_seeked((a * 1_000_000.0) as i64).await;
-                }
+        if gapless_next.is_none()
+            && !finished_now
+            && ab_enabled
+            && let (Some(a), Some(b)) = (ab_a, ab_b)
+            && snap.is_playing
+            && snap.position_secs >= b
+            && b > a + 0.3
+        {
+            let now_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
+            let prev_ms = self
+                .ab_loop_last_seek_ms
+                .load(std::sync::atomic::Ordering::Acquire);
+            if now_ms.saturating_sub(prev_ms) >= 300 {
+                self.ab_loop_last_seek_ms
+                    .store(now_ms, std::sync::atomic::Ordering::Release);
+                self.audio.send(AudioCommand::SeekSecs(a));
+                self.state.write().position_secs = a;
+                self.os_media.emit_seeked((a * 1_000_000.0) as i64).await;
             }
         }
 
         // Sleep Timer countdown + smooth 10-second fade-out
-        let (sleep_mod_on, sleep_end, user_vol) = {
-            let st = self.state.read();
-            (
-                st.settings.modules.sleep_timer,
-                st.sleep_timer_end_ts,
-                st.volume,
-            )
-        };
         if sleep_mod_on && let Some(end_ts) = sleep_end {
             let now_ms = chrono::Utc::now().timestamp_millis();
             let remaining_secs = (end_ts * 1000 - now_ms) as f64 / 1000.0;
@@ -297,7 +375,7 @@ impl PlayerCore {
                     "Таймер сна: пауза после трека".into(),
                 ));
                 self.push_mpris_now().await;
-                return;
+                return true;
             }
             self.save_session_now();
             self.maybe_refill_rotor().await;
@@ -328,7 +406,7 @@ impl PlayerCore {
                     "Таймер сна: пауза после трека".into(),
                 ));
                 self.push_mpris_now().await;
-                return;
+                return false;
             }
             let repeat = self.state.read().repeat;
             if repeat == RepeatMode::Track {
@@ -340,7 +418,6 @@ impl PlayerCore {
         } else {
             // Safety-net sync: ONLY heal divergence when NO track load is in flight and AudioEngine
             // has settled (prevents rewinding queue_index back to the old track while Next is loading!).
-            let load_busy = self.loading_inflight.load(std::sync::atomic::Ordering::Acquire) > 0;
             let cur_matches_active = self
                 .active_track_req
                 .read()
@@ -400,14 +477,21 @@ impl PlayerCore {
                     self.save_session_now();
                 }
             }
-            if sync_mpris {
+            if sync_mpris || transition_sync {
                 self.push_mpris_now().await;
             }
         }
+        snap.is_playing
+            || snap.is_buffering
+            || load_busy
+            || snap.dj_mixing
+            || gapless_switched
+            || finished_now
+            || (sleep_mod_on && sleep_end.is_some())
     }
 
     pub async fn push_mpris_now(&self) {
-        let (mpris, discord_presence) = {
+        let (mpris, discord_presence, mob_snap) = {
             let st = self.state.read();
             let status = if st.current_track.is_none() {
                 PlaybackStatus::Stopped
@@ -416,6 +500,61 @@ impl PlayerCore {
             } else {
                 PlaybackStatus::Paused
             };
+            let status_code = if st.current_track.is_none() {
+                0u8
+            } else if st.is_buffering {
+                3u8
+            } else if st.is_playing {
+                1u8
+            } else {
+                2u8
+            };
+            let cur_track_id = st
+                .current_track
+                .as_ref()
+                .map(|t| t.id.as_str())
+                .unwrap_or("");
+            let is_liked = st
+                .current_track
+                .as_ref()
+                .is_some_and(|t| st.liked_ids.contains(&t.id));
+            let playing = status == PlaybackStatus::Playing;
+            let show_paused = st.settings.discord_show_paused
+                && st.discord_played_track.as_deref() == Some(cur_track_id);
+            let discord_flags = (st.settings.discord_rpc_enabled as u8)
+                | ((st.settings.discord_show_paused as u8) << 1)
+                | ((st.settings.discord_show_cover as u8) << 2)
+                | ((st.settings.discord_show_time as u8) << 3)
+                | ((show_paused as u8) << 4);
+            let position_bucket = if playing {
+                st.position_secs.max(0.0) as i64
+            } else {
+                (st.position_secs.max(0.0) * 100.0) as i64
+            };
+            let fp = MprisFingerprint {
+                status_code,
+                track_id: cur_track_id.to_string(),
+                speed_bits: st.playback_speed.to_bits(),
+                volume_bits: (if st.muted { 0.0 } else { st.volume }).to_bits(),
+                shuffle: st.shuffle,
+                repeat: st.repeat,
+                is_liked,
+                can_next: !st.queue.is_empty(),
+                can_prev: !st.queue.is_empty(),
+                dj_active: st.dj_enabled,
+                wave_active: st.wave_active,
+                cover_path: st.current_cover_path.clone(),
+                position_bucket,
+                discord_flags,
+            };
+            {
+                let mut prev = self.last_mpris_fp.lock();
+                if prev.as_ref() == Some(&fp) {
+                    return;
+                }
+                *prev = Some(fp);
+            }
+
             let (track_id, title, artists, album, track_url, art_url, http_cover) =
                 match &st.current_track {
                     Some(t) => {
@@ -429,7 +568,7 @@ impl PlayerCore {
                         (
                             t.id.clone(),
                             t.display_title(),
-                            t.artists.iter().map(|a| a.name.clone()).collect(),
+                            t.artists.iter().map(|a| a.name.clone()).collect::<Vec<_>>(),
                             t.album_title(),
                             if t.id.starts_with("generative:") {
                                 String::new()
@@ -450,9 +589,6 @@ impl PlayerCore {
                         String::new(),
                     ),
                 };
-            let playing = status == PlaybackStatus::Playing;
-            let show_paused = st.settings.discord_show_paused
-                && st.discord_played_track.as_deref() == Some(track_id.as_str());
             let dp = if st.settings.discord_rpc_enabled && (playing || show_paused) {
                 DiscordPresence {
                     track_id: track_id.clone(),
@@ -468,6 +604,28 @@ impl PlayerCore {
                 }
             } else {
                 DiscordPresence::default()
+            };
+            let state_str = match status_code {
+                0 => "stopped",
+                3 => "buffering",
+                1 => "playing",
+                _ => "paused",
+            };
+            let mob_snap = MobilePlaybackSnapshot {
+                state: state_str.into(),
+                track_id: track_id.clone(),
+                title: title.clone(),
+                artist: artists.join(", "),
+                album: album.clone(),
+                art_url: art_url.clone(),
+                position_ms: (st.position_secs * 1000.0) as i64,
+                duration_ms: (st.duration_secs * 1000.0) as i64,
+                speed: st.playback_speed,
+                is_liked,
+                can_next: !st.queue.is_empty(),
+                can_prev: !st.queue.is_empty(),
+                dj_active: st.dj_enabled,
+                wave_active: st.wave_active,
             };
             let snap = MediaStateSnapshot {
                 status,
@@ -485,48 +643,13 @@ impl PlayerCore {
                 repeat: st.repeat,
                 can_go_next: !st.queue.is_empty(),
                 can_go_previous: !st.queue.is_empty(),
-                is_liked: st
-                    .current_track
-                    .as_ref()
-                    .map(|t| st.liked_ids.contains(&t.id))
-                    .unwrap_or(false),
+                is_liked,
             };
-            (snap, dp)
+            (snap, dp, mob_snap)
         };
         self.discord.update(discord_presence);
-        let mob_snap = {
-            let st = self.state.read();
-            let state_str = if st.current_track.is_none() {
-                "stopped"
-            } else if st.is_buffering {
-                "buffering"
-            } else if st.is_playing {
-                "playing"
-            } else {
-                "paused"
-            };
-            let is_liked = st
-                .current_track
-                .as_ref()
-                .map(|t| st.liked_ids.contains(&t.id))
-                .unwrap_or(false);
-            MobilePlaybackSnapshot {
-                state: state_str.into(),
-                track_id: mpris.track_id.clone(),
-                title: mpris.title.clone(),
-                artist: mpris.artists.join(", "),
-                album: mpris.album.clone(),
-                art_url: mpris.art_url.clone(),
-                position_ms: (st.position_secs * 1000.0) as i64,
-                duration_ms: (st.duration_secs * 1000.0) as i64,
-                is_liked,
-                can_next: mpris.can_go_next,
-                can_prev: mpris.can_go_previous,
-                dj_active: st.dj_enabled,
-                wave_active: st.wave_active,
-            }
-        };
         mobile_bridge::update_playback(mob_snap);
+        mobile_bridge::notify_playback_service_if_alive();
         self.os_media.update(mpris).await;
     }
 
@@ -750,6 +873,7 @@ impl PlayerCore {
         }
         self.sync_mobile_browse_tree();
         self.push_mpris_now().await;
+        self.tick_wake.notify_one();
     }
 }
 

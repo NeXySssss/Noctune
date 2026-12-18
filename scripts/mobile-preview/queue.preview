@@ -4,7 +4,7 @@ sleep_frames 8
 wait_gpu
 query ui
 expect "После дождя"
-expect "Сейчас играет"
+expect "СЕЙЧАС ИГРАЕТ"
 snapshot queue-360
 resize 320 680
 sleep_frames 8

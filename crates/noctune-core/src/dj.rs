@@ -8,6 +8,40 @@ use noctune_audio::{
 };
 use noctune_cache::RepeatMode;
 
+pub(super) fn insert_dj_analysis_bounded(
+    st: &mut crate::PlayerUiState,
+    track_id: String,
+    analysis: TrackDjAnalysis,
+) {
+    let cap = if cfg!(target_os = "android") { 32 } else { 64 };
+    if st.dj_analyses.len() >= cap && !st.dj_analyses.contains_key(&track_id) {
+        let cur_id = st.current_track.as_ref().map(|c| c.id.clone());
+        let keep_ids: std::collections::HashSet<String> = st
+            .queue
+            .iter()
+            .skip(st.queue_index)
+            .take(16)
+            .map(|q| q.id.clone())
+            .collect();
+        st.dj_analyses.retain(|id, _| {
+            cur_id.as_deref() == Some(id.as_str()) || keep_ids.contains(id)
+        });
+        while st.dj_analyses.len() >= cap {
+            let drop_key = st
+                .dj_analyses
+                .keys()
+                .find(|id| cur_id.as_deref() != Some(id.as_str()))
+                .cloned();
+            if let Some(k) = drop_key {
+                st.dj_analyses.remove(&k);
+            } else {
+                break;
+            }
+        }
+    }
+    st.dj_analyses.insert(track_id, analysis);
+}
+
 impl PlayerCore {
     /// Invalidate the current request synchronously. Its task kills and reaps
     /// the child before a replacement may start, without blocking the UI.
@@ -46,11 +80,7 @@ impl PlayerCore {
             if let Ok(Ok(analysis)) = res {
                 {
                     let mut st = me.state.write();
-                    // Keep DJ analysis cache bounded so RAM stays lean
-                    if st.dj_analyses.len() >= 64 {
-                        st.dj_analyses.clear();
-                    }
-                    st.dj_analyses.insert(tid_inner.clone(), analysis.clone());
+                    insert_dj_analysis_bounded(&mut st, tid_inner.clone(), analysis.clone());
                 }
                 me.audio.send(AudioCommand::UpdateTrackDjAnalysis {
                     track_id: tid_inner,
@@ -372,23 +402,7 @@ impl PlayerCore {
                 {
                     {
                         let mut st = self.state.write();
-                        if st.dj_analyses.len() >= 96 {
-                            let cur_id = st.current_track.as_ref().map(|c| c.id.clone());
-                            let keep_ids: std::collections::HashSet<String> = st
-                                .queue
-                                .iter()
-                                .skip(st.queue_index)
-                                .take(24)
-                                .map(|q| q.id.clone())
-                                .collect();
-                            st.dj_analyses.retain(|id, _| {
-                                cur_id.as_deref() == Some(id.as_str()) || keep_ids.contains(id)
-                            });
-                            if st.dj_analyses.len() >= 96 {
-                                st.dj_analyses.clear();
-                            }
-                        }
-                        st.dj_analyses.insert(tr.id.clone(), analysis.clone());
+                        insert_dj_analysis_bounded(&mut st, tr.id.clone(), analysis.clone());
                     }
                     self.audio.send(AudioCommand::UpdateTrackDjAnalysis {
                         track_id: tr.id,

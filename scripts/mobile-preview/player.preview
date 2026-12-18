@@ -8,12 +8,12 @@ resize 320 680
 sleep_frames 8
 wait_gpu
 snapshot player-320
-click 270 633
+click 280 78
 sleep_frames 22
 query ui
 expect "Действия с треком"
-expect "Отмена"
+expect "Таймер сна"
 snapshot player-menu
-click 160 642
+click 160 120
 sleep_frames 22
 snapshot player-return

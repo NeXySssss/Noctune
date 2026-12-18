@@ -8,6 +8,7 @@ use crate::theme::srgb;
 use crate::widgets::primitives::{tint, tint_with_border};
 use crate::widgets::touch_pad::TouchPad;
 use makepad_widgets::*;
+use noctune_api::AudioQuality;
 use noctune_cache::palette::{ACCENT_PRESETS, BG_PRESETS};
 use std::path::PathBuf;
 
@@ -22,7 +23,7 @@ script_mod! {
             width: Fill height: 198
             flow: Right
             spacing: 0
-            padding: Inset{left: 16 right: 16}
+            padding: Inset{left: 24 right: 24}
             Card := mod.widgets.ShelfCard{}
         }
     }
@@ -34,7 +35,7 @@ script_mod! {
             width: Fill height: 198
             flow: Right
             spacing: 0
-            padding: Inset{left: 16 right: 16}
+            padding: Inset{left: 24 right: 24}
             Card := mod.widgets.ShelfCard{}
         }
     }
@@ -86,6 +87,10 @@ script_mod! {
             spacing: 2
             scroll_bar: ScrollBar{}
             Line := mod.widgets.LyricsRow{}
+            ActiveLine := mod.widgets.LyricsRow{
+                draw_bg.active: 1.0
+                line.draw_text.text_style: theme.font_bold{font_size: 24.0}
+            }
             Empty := CachedView{mod.widgets.EmptyRow{}}
         }
     }
@@ -94,19 +99,20 @@ script_mod! {
     mod.widgets.ChoiceList = set_type_default() do mod.widgets.ChoiceListBase{
         width: Fill height: Fill
         list := PortalList{
-            width: Fill height: Fill spacing: 4
+            width: Fill height: Fill spacing: 6
             scroll_bar: ScrollBar{}
             Shade := mod.widgets.ShadeOption{}
             Option := mod.widgets.ChoiceButton{}
             Current := mod.widgets.ChoiceButton{
-                draw_bg.color: #x514128
-                draw_bg.border_color: #x8a6d38
-                content.label.draw_text.color: #xffedc2
+                draw_bg.color: #x18181c
+                draw_bg.border_color: #xff6b2c
+                content.label.draw_text.color: #xf3efe8
+                content.check_icon.visible: true
             }
             Destructive := mod.widgets.ChoiceButton{
-                draw_bg.color: #x52282e
-                draw_bg.border_color: #x7a3a43
-                content.label.draw_text.color: #xffdada
+                draw_bg.color: #x291619
+                draw_bg.border_color: #x291619
+                content.label.draw_text.color: #xf06a6a
             }
         }
     }
@@ -320,6 +326,17 @@ fn draw_flat_list(
     queue_index: usize,
     current_track_id: Option<&str>,
 ) -> DrawStep {
+    let palette = render_snapshot().read().palette;
+    let (lossless_setting, current_badge_flac) = runtime::get_core()
+        .map(|core| {
+            let st = core.state.read();
+            (
+                st.settings.quality == AudioQuality::Lossless,
+                st.quality_badge.to_ascii_uppercase().contains("FLAC"),
+            )
+        })
+        .unwrap_or((false, false));
+
     while let Some(step) = view.draw_walk(cx, scope, walk).step() {
         if let Some(mut list) = step.as_portal_list().borrow_mut() {
             if entries.is_empty() {
@@ -347,12 +364,43 @@ fn draw_flat_list(
                     let row_width = cx.turtle().rect().size.x;
                     let proj = project_flat_row(entry, row_width);
                     let item = list.item(cx, item_id, tmpl);
+
+                    item.view(cx, ids!(lead_bar)).set_visible(cx, active);
+                    let show_num = entry.can_like || !matches!(entry.action, EntryAction::Folder(_));
+                    let row_num = item.label(cx, ids!(row_num));
+                    row_num.set_visible(cx, show_num);
+                    if show_num {
+                        row_num.set_text(cx, &format!("{:02}", item_id + 1));
+                        row_num.set_text_color(
+                            cx,
+                            if active {
+                                palette.accent_primary
+                            } else {
+                                palette.text_muted
+                            },
+                        );
+                    }
+
                     item.label(cx, ids!(info.title)).set_text(cx, &entry.title);
                     item.label(cx, ids!(info.subtitle))
                         .set_text(cx, &proj.subtitle);
                     let meta = item.label(cx, ids!(main.row_content.meta));
                     meta.set_visible(cx, proj.show_meta);
                     meta.set_text(cx, &proj.meta);
+
+                    let show_flac = proj.show_meta
+                        && (entry.meta.to_ascii_uppercase().contains("FLAC")
+                            || (lossless_setting
+                                && entry.can_like
+                                && matches!(entry.action, EntryAction::PlayTrackInList { .. }))
+                            || (active && current_badge_flac));
+                    let flac_badge = item.label(cx, ids!(main.row_content.flac_badge));
+                    flac_badge.set_visible(cx, show_flac);
+                    flac_badge.set_text_color(cx, palette.mint);
+
+                    item.view(cx, ids!(row_divider_wrap))
+                        .set_visible(cx, item_id + 1 < entries.len());
+
                     item.view(cx, ids!(more_hit)).set_visible(cx, proj.show_more);
                     item.view(cx, ids!(like_hit)).set_visible(cx, proj.show_like);
                     item.view(cx, ids!(like_hit.heart_off))
@@ -545,9 +593,10 @@ pub struct LyricsList {
 impl Widget for LyricsList {
     fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
         // Clone Arc<TrackLyrics> & flags and drop the RwLock read guard before any draw calls.
-        let (lyrics, active_line, previous_line, blend, loading, failed) = {
+        let (palette, lyrics, active_line, previous_line, blend, loading, failed) = {
             let snap = render_snapshot().read();
             (
+                snap.palette,
                 snap.lyrics.clone(),
                 snap.active_line,
                 snap.previous_line,
@@ -581,7 +630,21 @@ impl Widget for LyricsList {
                         let Some(line) = lines.get(item_id) else {
                             continue;
                         };
-                        let item = list.item(cx, item_id, id!(Line));
+                        let is_active = synced && active_line == Some(item_id);
+                        let tmpl = if is_active {
+                            id!(ActiveLine)
+                        } else {
+                            id!(Line)
+                        };
+                        let mut item = list.item(cx, item_id, tmpl);
+                        let active_f = if is_active { 1.0f32 } else { 0.0f32 };
+                        let bar_col = palette.accent_primary;
+                        script_apply_eval!(cx, item, {
+                            draw_bg +: {
+                                active: #(active_f)
+                                bar_color: #(bar_col)
+                            }
+                        });
                         if let Some(mut pad) = item.widget(cx, ids!(press_pad)).borrow_mut::<TouchPad>()
                         {
                             pad.set_press_feedback(cx, synced);
@@ -590,11 +653,31 @@ impl Widget for LyricsList {
                         label.set_text(cx, &line.text);
                         let c = lyrics_line_brightness(
                             synced,
-                            active_line == Some(item_id),
+                            is_active,
                             previous_line == Some(item_id),
                             blend,
                         );
-                        label.set_text_color(cx, vec4f(c, c, c, 1.0));
+                        let factor = if !synced || is_active {
+                            c
+                        } else if let Some(act) = active_line {
+                            let stepped = match item_id.abs_diff(act) {
+                                1 => 0.48,
+                                2 => 0.36,
+                                _ => 0.24,
+                            };
+                            if previous_line == Some(item_id) {
+                                stepped.max(c * 0.65)
+                            } else {
+                                stepped
+                            }
+                        } else {
+                            c * 0.65
+                        };
+                        let ivory = palette.ivory;
+                        label.set_text_color(
+                            cx,
+                            vec4f(ivory.x * factor, ivory.y * factor, ivory.z * factor, 1.0),
+                        );
                         item.draw_all_unscoped(cx);
                     }
                 }
@@ -635,11 +718,6 @@ impl Widget for ChoiceList {
                         ChoiceTemplateKind::Option => id!(Option),
                     };
                     let item = list.item(cx, index, template);
-                    let text = if option.current {
-                        format!("✓  {}", option.label)
-                    } else {
-                        option.label.clone()
-                    };
                     if template == id!(Shade) {
                         let color = match option.value {
                             ChoiceValue::Accent(id) => ACCENT_PRESETS
@@ -658,34 +736,44 @@ impl Widget for ChoiceList {
                         if option.current {
                             tint_with_border(
                                 cx,
-                                select,
-                                palette.accent_surface,
-                                palette.accent_secondary,
+                                select.clone(),
+                                palette.bg_hover,
+                                palette.accent_primary,
                             );
                         } else {
-                            tint_with_border(cx, select, palette.bg_hover, palette.border_subtle);
+                            tint_with_border(
+                                cx,
+                                select.clone(),
+                                palette.bg_hover,
+                                palette.border_subtle,
+                            );
                         }
+                        select
+                            .view(cx, ids!(content.check_icon))
+                            .set_visible(cx, option.current);
                         let label = item.label(cx, ids!(select.content.label));
-                        label.set_text_color(cx, palette.text_primary);
-                        label.set_text(cx, &text);
+                        label.set_text_color(cx, palette.ivory);
+                        label.set_text(cx, &option.label);
                     } else {
                         let (bg, border, fg) = match kind {
                             ChoiceTemplateKind::Current => (
-                                palette.accent_surface,
-                                palette.accent_secondary,
-                                palette.text_primary,
+                                palette.bg_hover,
+                                palette.accent_primary,
+                                palette.ivory,
                             ),
                             ChoiceTemplateKind::Destructive => {
-                                (palette.danger_bg, palette.danger_fg, palette.danger_fg)
+                                (palette.danger_bg, palette.danger_bg, palette.danger_fg)
                             }
                             ChoiceTemplateKind::Option | ChoiceTemplateKind::Shade => {
-                                (palette.bg_hover, palette.border_subtle, palette.text_primary)
+                                (palette.bg_hover, palette.border_subtle, palette.ivory)
                             }
                         };
                         tint_with_border(cx, item.clone(), bg, border);
+                        item.view(cx, ids!(content.check_icon))
+                            .set_visible(cx, option.current && kind != ChoiceTemplateKind::Destructive);
                         let label = item.label(cx, ids!(content.label));
                         label.set_text_color(cx, fg);
-                        label.set_text(cx, &text);
+                        label.set_text(cx, &option.label);
                     }
                     item.draw_all_unscoped(cx);
                 }

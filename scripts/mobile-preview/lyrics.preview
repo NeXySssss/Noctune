@@ -1,0 +1,12 @@
+wait_frame
+resize 360 780
+sleep_frames 10
+wait_gpu
+query ui
+expect "Ночной поезд через пустой город"
+expect "СДВИГ"
+snapshot lyrics-360
+resize 320 680
+sleep_frames 10
+wait_gpu
+snapshot lyrics-320

@@ -1,0 +1,13 @@
+wait_frame
+resize 360 780
+sleep_frames 10
+wait_gpu
+query ui
+expect "Noctune"
+expect "N8X4-29KP"
+expect "Войти через Яндекс"
+snapshot auth-360
+resize 320 680
+sleep_frames 10
+wait_gpu
+snapshot auth-320

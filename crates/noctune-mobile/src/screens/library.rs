@@ -1,107 +1,296 @@
-//! Library screen: Likes, Playlists/Folders, Offline, History, opened playlist view, and folder manager.
+//! Library screen: M7 (Likes, Playlists/Folders + Vinyl Shelf, Offline, History) and M8 (Opened Playlist).
 
 use crate::gestures::Contact;
 use crate::runtime;
 use crate::state::{
-    ChoiceEntry, ChoiceValue, EntryAction, LibraryMode, LibrarySubTab, MobileState, NavRoute,
-    UiAction, plural_ru, render_snapshot,
+    fmt_time, plural_ru, render_snapshot, ChoiceEntry, ChoiceValue, EntryAction, LibraryMode,
+    LibrarySubTab, MobileState, NavRoute, UiAction,
 };
 use crate::theme::ThemePalette;
-use crate::widgets::{contact, set_seg_active, tapped, tint, tint_with_border};
+use crate::widgets::lists::visible_cover;
+use crate::widgets::{contact, set_seg_active, tapped, tint};
 use makepad_widgets::*;
+use noctune_api::AudioQuality;
 use noctune_core::{JamRole, PlayerCore};
+use std::collections::HashSet;
 
 script_mod! {
     use mod.prelude.widgets.*
     use mod.widgets.*
 
-    mod.widgets.LibraryPage = View{
+    mod.widgets.LibraryPage = SolidView{
         visible: false
         width: Fill height: Fill
         flow: Down spacing: 0
+        draw_bg.color: #x08080a
 
         ScreenBar{
-            padding: Inset{left: 16 right: 16}
+            padding: Inset{left: 16 right: 24}
             btn_lib_back := HeaderIcon{
                 visible: false
                 IconBack{}
                 press_pad.a11y_name: "Назад"
             }
             lib_header_label := ScreenTitle{
+                padding: Inset{left: 8}
                 text: "Медиатека"
-                draw_text.text_style: theme.font_bold{font_size: 23.0}
+                draw_text.color: #xf3efe8
+                draw_text.text_style: theme.font_bold{font_size: 28.0}
+            }
+            lib_opened_kicker := Label{
+                visible: false
+                width: Fill padding: Inset{right: 48}
+                align: Align{x: 0.5}
+                max_lines: 1 text_overflow: Ellipsis
+                text: ""
+                draw_text.color: #x8a8680
+                draw_text.text_style: theme.font_code{font_size: 11.0}
             }
             lib_count_label := Label{
                 width: Fit padding: 0
                 max_lines: 1
                 text: ""
-                draw_text.color: #x8e8e9a
-                draw_text.text_style: theme.font_regular{font_size: 12.5}
+                draw_text.color: #x8a8680
+                draw_text.text_style: theme.font_code{font_size: 11.0}
             }
         }
 
-        View{
-            width: Fill height: 58
-            padding: Inset{left: 8 right: 8 top: 0 bottom: 10}
-            flow: Right spacing: 2
-            btn_lib_likes := SegChip{ idle.padding: Inset{left: 4 right: 4} active.padding: Inset{left: 4 right: 4} idle.lbl.text: "Любимые" active.lbl.text: "Любимые" press_pad.a11y_name: "Любимые" }
-            Filler{}
-            btn_lib_playlists := SegChip{ idle.padding: Inset{left: 4 right: 4} active.padding: Inset{left: 4 right: 4} idle.lbl.text: "Плейлисты" active.lbl.text: "Плейлисты" press_pad.a11y_name: "Плейлисты" }
-            Filler{}
-            btn_lib_offline := SegChip{ idle.padding: Inset{left: 4 right: 4} active.padding: Inset{left: 4 right: 4} idle.lbl.text: "Офлайн" active.lbl.text: "Офлайн" press_pad.a11y_name: "Офлайн" }
-            Filler{}
-            btn_lib_history := SegChip{ idle.padding: Inset{left: 4 right: 4} active.padding: Inset{left: 4 right: 4} idle.lbl.text: "История" active.lbl.text: "История" press_pad.a11y_name: "История" }
-        }
+        // M7 4 frameless underlined sub-tabs (HIDDEN in M8 when playlist/folder is open)
+        lib_tabs_bar := View{
+            width: Fill height: 48
+            margin: Inset{left: 16 right: 16}
+            flow: Overlay
 
-        folder_controls := RoundedView{
-            visible: false width: Fill height: Fit
-            margin: Inset{left: 16 right: 16 bottom: 10}
-            padding: Inset{left: 12 right: 12 top: 12 bottom: 12}
-            draw_bg.color: #x161618
-            draw_bg.border_radius: 7.0
-            draw_bg.border_size: 1.0
-            draw_bg.border_color: #x22222c
-            flow: Down spacing: 8
-            folder_input := TextField{
-                input.empty_text: "Название папки"
+            lib_tabs_baseline_wrap := View{
+                width: Fill height: Fill align: Align{y: 1.0}
+                lib_tabs_baseline := SolidView{ width: Fill height: 1 draw_bg.color: #xffffff0f }
             }
-            btn_folder_save := AccentBtn{
+
+            View{
                 width: Fill height: 48
-                content.label.text: "Создать папку"
+                flow: Right spacing: 0 align: Align{y: 0.5}
+                btn_lib_likes := SegChip{
+                    idle.base_wrap.visible: false active.base_wrap.visible: false
+                    idle.padding: Inset{left: 0 right: 1} active.padding: Inset{left: 0 right: 1}
+                    idle.lbl.draw_text.text_style: theme.font_regular{font_size: 11.5}
+                    active.lbl.draw_text.text_style: theme.font_bold{font_size: 11.5}
+                    idle.lbl.text: "Любимые" active.lbl.text: "Любимые"
+                    press_pad.a11y_name: "Любимые"
+                }
+                Filler{}
+                btn_lib_playlists := SegChip{
+                    idle.base_wrap.visible: false active.base_wrap.visible: false
+                    idle.padding: Inset{left: 1 right: 1} active.padding: Inset{left: 1 right: 1}
+                    idle.lbl.draw_text.text_style: theme.font_regular{font_size: 11.5}
+                    active.lbl.draw_text.text_style: theme.font_bold{font_size: 11.5}
+                    idle.lbl.text: "Плейлисты" active.lbl.text: "Плейлисты"
+                    press_pad.a11y_name: "Плейлисты"
+                }
+                Filler{}
+                btn_lib_offline := SegChip{
+                    idle.base_wrap.visible: false active.base_wrap.visible: false
+                    idle.padding: Inset{left: 1 right: 1} active.padding: Inset{left: 1 right: 1}
+                    idle.lbl.draw_text.text_style: theme.font_regular{font_size: 11.5}
+                    active.lbl.draw_text.text_style: theme.font_bold{font_size: 11.5}
+                    idle.lbl.text: "Офлайн" active.lbl.text: "Офлайн"
+                    idle.lbl.draw_text.color: #x38d9a9
+                    active.lbl.draw_text.color: #x38d9a9
+                    press_pad.a11y_name: "Офлайн"
+                }
+                Filler{}
+                btn_lib_history := SegChip{
+                    idle.base_wrap.visible: false active.base_wrap.visible: false
+                    idle.padding: Inset{left: 1 right: 0} active.padding: Inset{left: 1 right: 0}
+                    idle.lbl.draw_text.text_style: theme.font_regular{font_size: 11.5}
+                    active.lbl.draw_text.text_style: theme.font_bold{font_size: 11.5}
+                    idle.lbl.text: "История" active.lbl.text: "История"
+                    press_pad.a11y_name: "История"
+                }
+            }
+        }
+
+        // Frameless bottom-bordered new folder row under Playlists
+        folder_controls := View{
+            visible: false
+            width: Fill height: Fit
+            margin: Inset{left: 24 right: 24 top: 6 bottom: 4}
+            flow: Down spacing: 0
+
+            View{
+                width: Fill height: 48
+                flow: Right spacing: 10 align: Align{y: 0.5}
+                IconFolder{}
+                folder_input := TextField{
+                    width: Fill height: 48
+                    input.empty_text: "Название новой папки…"
+                    underline.visible: false
+                }
+                btn_folder_save := TabItem{
+                    width: Fit height: 48
+                    lbl := Label{
+                        padding: Inset{left: 6 right: 0}
+                        text: "Создать"
+                        draw_text.color: #xff6b2c
+                        draw_text.text_style: theme.font_bold{font_size: 13.0}
+                    }
+                    press_pad := TouchPad{ width: Fill height: Fill a11y_name: "Создать папку" }
+                }
+            }
+            folder_input_line := SolidView{
+                width: Fill height: 1
+                draw_bg.color: #xffffff1c
             }
         }
 
         remove_empty_folder := DestructiveBtn{
             visible: false width: Fill height: 48
-            margin: Inset{left: 16 right: 16 bottom: 10}
+            margin: Inset{left: 24 right: 24 top: 8 bottom: 8}
             content.label.text: "Удалить пустую папку"
         }
 
-        library_controls := View{
+        // M7 Playlists peeking-vinyl ShelfCard carousel (visible at Playlists root)
+        lib_playlists_shelf := View{
+            visible: false
             width: Fill height: Fit
-            padding: Inset{left: 16 right: 16 top: 0 bottom: 10}
-            flow: Right spacing: 8
-            btn_lib_play := AccentBtn{
+            flow: Down spacing: 0
+
+            lib_shelf_kicker := SectionTitle{
+                padding: Inset{left: 24 right: 24 top: 10 bottom: 8}
+                text: "ПЛЕЙЛИСТЫ"
+            }
+            lib_playlists_carousel := PlaylistsCarousel{ height: 196 }
+        }
+
+        lib_folders_kicker := SectionTitle{
+            visible: false
+            padding: Inset{left: 24 right: 24 top: 6 bottom: 2}
+            text: "ПАПКИ"
+        }
+
+        // M8 Editorial Header (visible only when opened_playlist.is_some())
+        lib_editorial_header := View{
+            visible: false
+            width: Fill height: Fit
+            padding: Inset{left: 24 right: 24 top: 6 bottom: 16}
+            flow: Right spacing: 18 align: Align{y: 0.5}
+
+            lib_cover_wrap := RoundedView{
+                width: 132 height: 132
+                flow: Overlay align: Center padding: 0
+                draw_bg.color: #x111114
+                draw_bg.border_radius: 3.0
+                draw_bg.border_size: 0.0
+                draw_bg.border_color: #x00000000
+
+                lib_pl_placeholder := View{
+                    visible: true width: Fit height: Fit
+                    mod.widgets.Record{ width: 64 height: 64 }
+                }
+                lib_pl_cover := Image{
+                    visible: false
+                    width: Fill height: Fill
+                    fit: ImageFit.CropToFill
+                    draw_bg.border_radius: 3.0
+                }
+            }
+
+            View{
+                width: Fill height: Fit
+                flow: Down spacing: 6
+                lib_pl_meta := Label{
+                    width: Fill padding: 0
+                    max_lines: 1 text_overflow: Ellipsis
+                    text: ""
+                    draw_text.color: #x38d9a9
+                    draw_text.text_style: theme.font_code{font_size: 11.0}
+                }
+                lib_pl_title := Label{
+                    width: Fill padding: 0
+                    max_lines: 3 text_overflow: Ellipsis
+                    text: ""
+                    draw_text.color: #xf3efe8
+                    draw_text.text_style: theme.font_bold{font_size: 26.0}
+                }
+                lib_pl_sub := Label{
+                    width: Fill padding: 0
+                    max_lines: 1 text_overflow: Ellipsis
+                    text: ""
+                    draw_text.color: #x9c9891
+                    draw_text.text_style: theme.font_regular{font_size: 12.5}
+                }
+            }
+        }
+
+        // M8 / Likes / Offline / History play & mode controls
+        library_controls := View{
+            visible: false
+            width: Fill height: Fit
+            padding: Inset{left: 24 right: 24 top: 4 bottom: 14}
+            flow: Right spacing: 12
+
+            btn_lib_play := IvoryBtn{
                 width: Fill height: 48
                 content.label.visible: false
                 content.label.text: ""
                 content +: {
-                    flow: Right spacing: 6 align: Align{y: 0.5}
+                    flow: Right spacing: 8 align: Align{y: 0.5}
                     lib_play_dark := View{ visible: true width: Fit height: Fit IconPlayDark{} }
                     lib_play_light := View{ visible: false width: Fit height: Fit IconPlayWhite{} }
                     lib_play_label := Label{
                         padding: 0
                         text: "Слушать"
                         draw_text.color: #x08080a
-                        draw_text.text_style: theme.font_bold{font_size: 13.5}
+                        draw_text.text_style: theme.font_bold{font_size: 14.5}
                     }
                 }
                 press_pad.a11y_name: "Слушать"
             }
-            btn_lib_mix := SubtleBtn{
+
+            btn_lib_mix := MatteBtn{
                 width: Fill height: 48
-                content.label.text: "Режимы"
+                content.padding: Inset{left: 6 right: 6}
+                content.label.visible: false
+                content.label.text: ""
+                content +: {
+                    flow: Right spacing: 4 align: Align{y: 0.5}
+                    IconShuffleOn{ width: 14 height: 14 }
+                    lib_mix_lbl := Label{
+                        padding: 0
+                        text: "Режимы · DJ"
+                        draw_text.color: #xf3efe8
+                        draw_text.text_style: theme.font_bold{font_size: 12.0}
+                    }
+                    IconChevronDown{ width: 14 height: 14 }
+                }
                 press_pad.a11y_name: "Режимы воспроизведения"
+            }
+        }
+
+        lib_tracks_divider := View{
+            visible: false
+            width: Fill height: 1
+            padding: Inset{left: 24 right: 24}
+            lib_tracks_line := SolidView{ width: Fill height: 1 draw_bg.color: #xffffff0f }
+        }
+
+        lib_tracks_kicker := View{
+            visible: false
+            width: Fill height: Fit
+            padding: Inset{left: 24 right: 24 top: 10 bottom: 4}
+            flow: Right spacing: 5 align: Align{y: 0.5}
+
+            lib_tracks_lbl_a := Label{
+                width: Fit padding: 0
+                text: "ТРЕКИ · СВАЙП ИЛИ"
+                draw_text.color: #x8a8680
+                draw_text.text_style: theme.font_code{font_size: 11.0}
+            }
+            IconMoreDots{ width: 14 height: 14 }
+            lib_tracks_lbl_b := Label{
+                width: Fit padding: 0
+                text: "ДЛЯ ДЕЙСТВИЙ"
+                draw_text.color: #x8a8680
+                draw_text.text_style: theme.font_code{font_size: 11.0}
             }
         }
 
@@ -216,6 +405,18 @@ pub(crate) fn play_mode(state: &MobileState, mode: LibraryMode) -> Vec<UiAction>
     play_library(state, mode)
 }
 
+fn format_offline_tab_label(bytes: u64) -> String {
+    if bytes == 0 {
+        "Офлайн".to_owned()
+    } else if bytes >= 1024 * 1024 * 1024 {
+        let gb = bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+        format!("Офлайн · {gb:.1}Г")
+    } else {
+        let mb = (bytes as f64 / (1024.0 * 1024.0)).round() as u64;
+        format!("Офлайн · {}М", mb.max(1))
+    }
+}
+
 pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Option<&PlayerCore>) {
     let empty_message = match state.active_lib_sub() {
         _ if state.moving_playlist.is_some() => {
@@ -224,47 +425,33 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Optio
         _ if state.opened_playlist.is_some() => "В этой подборке нет доступных треков",
         LibrarySubTab::Likes => "Отметьте трек сердечком, чтобы он появился здесь",
         LibrarySubTab::Playlists => "Здесь появятся ваши плейлисты и папки",
-        LibrarySubTab::Offline => "Скачайте трек через меню ⋯, чтобы слушать без интернета",
+        LibrarySubTab::Offline => "Скачайте трек через меню действий, чтобы слушать без интернета",
         LibrarySubTab::History => "Здесь появятся треки, которые вы слушали",
     };
-    let entry_count = {
+    let (entry_count, has_playlist_cards, palette) = {
         let mut snap = render_snapshot().write();
         snap.library_empty_message = empty_message;
-        snap.library_entries.len()
+        (
+            snap.library_entries.len(),
+            !snap.playlist_cards.is_empty(),
+            snap.palette,
+        )
     };
 
-    let opened_pl_title = state
-        .opened_playlist
-        .as_ref()
-        .map(|(title, _)| title.clone());
+    let opened_pl = state.opened_playlist.as_ref();
+    let opened_pl_title = opened_pl.map(|(title, _)| title.clone());
     let active_sub = state.active_lib_sub();
 
-    set_seg_active(
-        ui,
-        cx,
-        ids!(btn_lib_likes),
-        opened_pl_title.is_none() && active_sub == LibrarySubTab::Likes,
-    );
-    set_seg_active(
-        ui,
-        cx,
-        ids!(btn_lib_playlists),
-        opened_pl_title.is_none() && active_sub == LibrarySubTab::Playlists,
-    );
-    set_seg_active(
-        ui,
-        cx,
-        ids!(btn_lib_offline),
-        opened_pl_title.is_none() && active_sub == LibrarySubTab::Offline,
-    );
-    set_seg_active(
-        ui,
-        cx,
-        ids!(btn_lib_history),
-        opened_pl_title.is_none() && active_sub == LibrarySubTab::History,
-    );
-
-    let (guest, in_folder_name, empty_folder) = if let Some(core) = core {
+    let (
+        guest,
+        in_folder_name,
+        empty_folder,
+        has_folders,
+        offline_bytes,
+        offline_ids,
+        is_lossless,
+        pl_cover_url,
+    ) = if let Some(core) = core {
         let st = core.state.read();
         let guest = st.jam.role == JamRole::Guest;
         let folder_name = st
@@ -278,10 +465,111 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Optio
             .folders
             .iter()
             .any(|f| Some(&f.id) == state.folder.as_ref() && f.items.is_empty());
-        (guest, folder_name, empty)
+        let has_folders = !st.settings.folders.is_empty();
+        let offline_bytes: u64 = st.offline_tracks.iter().map(|(_, sz)| *sz).sum();
+        let offline_ids: HashSet<String> =
+            st.offline_tracks.iter().map(|(t, _)| t.id.clone()).collect();
+        let is_lossless = st.settings.quality == AudioQuality::Lossless
+            || st.quality_badge.to_ascii_uppercase().contains("FLAC");
+        let pl_cover_url = opened_pl.and_then(|(title, tracks)| {
+            st.playlists
+                .iter()
+                .find(|p| &p.title == title)
+                .and_then(|p| p.cover_url(400))
+                .or_else(|| {
+                    tracks
+                        .first()
+                        .and_then(|t| t.cover_url(400).or_else(|| t.cover_url(200)))
+                })
+        });
+        (
+            guest,
+            folder_name,
+            empty,
+            has_folders,
+            offline_bytes,
+            offline_ids,
+            is_lossless,
+            pl_cover_url,
+        )
     } else {
-        (false, None, false)
+        let pl_cover_url = opened_pl.and_then(|(_, tracks)| {
+            tracks
+                .first()
+                .and_then(|t| t.cover_url(400).or_else(|| t.cover_url(200)))
+        });
+        (
+            false,
+            None,
+            false,
+            false,
+            0,
+            HashSet::new(),
+            false,
+            pl_cover_url,
+        )
     };
+
+    let choosing = state.moving_playlist.is_some();
+    let in_folder = state.folder.is_some() && !choosing;
+    let show_m7_tabs = opened_pl_title.is_none() && state.folder.is_none() && !choosing;
+
+    ui.view(cx, ids!(lib_tabs_bar)).set_visible(cx, show_m7_tabs);
+
+    let offline_tab_text = format_offline_tab_label(offline_bytes);
+    ui.view(cx, ids!(btn_lib_offline))
+        .label(cx, ids!(idle.lbl))
+        .set_text(cx, &offline_tab_text);
+    ui.view(cx, ids!(btn_lib_offline))
+        .label(cx, ids!(active.lbl))
+        .set_text(cx, &offline_tab_text);
+
+    set_seg_active(
+        ui,
+        cx,
+        ids!(btn_lib_likes),
+        show_m7_tabs && active_sub == LibrarySubTab::Likes,
+    );
+    set_seg_active(
+        ui,
+        cx,
+        ids!(btn_lib_playlists),
+        show_m7_tabs && active_sub == LibrarySubTab::Playlists,
+    );
+    set_seg_active(
+        ui,
+        cx,
+        ids!(btn_lib_offline),
+        show_m7_tabs && active_sub == LibrarySubTab::Offline,
+    );
+    set_seg_active(
+        ui,
+        cx,
+        ids!(btn_lib_history),
+        show_m7_tabs && active_sub == LibrarySubTab::History,
+    );
+
+    let browsing = active_sub == LibrarySubTab::Playlists && opened_pl_title.is_none();
+    ui.view(cx, ids!(folder_controls)).set_visible(cx, browsing);
+    ui.view(cx, ids!(remove_empty_folder))
+        .set_visible(cx, browsing && in_folder && empty_folder);
+    ui.label(cx, ids!(btn_folder_save.lbl)).set_text(
+        cx,
+        if in_folder {
+            "Переименовать"
+        } else {
+            "Создать"
+        },
+    );
+
+    ui.view(cx, ids!(lib_playlists_shelf)).set_visible(
+        cx,
+        browsing && !in_folder && !choosing && has_playlist_cards,
+    );
+    ui.label(cx, ids!(lib_folders_kicker)).set_visible(
+        cx,
+        browsing && !in_folder && !choosing && has_folders,
+    );
 
     ui.view(cx, ids!(library_controls)).set_visible(
         cx,
@@ -289,34 +577,72 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Optio
             && entry_count > 0
             && (opened_pl_title.is_some() || active_sub != LibrarySubTab::Playlists),
     );
-    let browsing = active_sub == LibrarySubTab::Playlists && opened_pl_title.is_none();
-    let choosing = state.moving_playlist.is_some();
-    let in_folder = state.folder.is_some() && !choosing;
-    ui.view(cx, ids!(folder_controls)).set_visible(cx, browsing);
-    ui.view(cx, ids!(remove_empty_folder))
-        .set_visible(cx, browsing && in_folder && empty_folder);
-    ui.label(cx, ids!(btn_folder_save.label)).set_text(
-        cx,
-        if in_folder {
-            "Переименовать"
-        } else {
-            "Создать папку"
-        },
-    );
 
-    let count_text = if entry_count == 0 {
-        String::new()
-    } else if opened_pl_title.is_some() || active_sub != LibrarySubTab::Playlists {
-        plural_ru(entry_count, "трек", "трека", "треков")
-    } else {
-        plural_ru(entry_count, "элемент", "элемента", "элементов")
-    };
+    // M8 Editorial header & header chrome
+    let is_opened_pl = opened_pl.is_some();
+    ui.view(cx, ids!(lib_editorial_header))
+        .set_visible(cx, is_opened_pl);
+    ui.label(cx, ids!(lib_opened_kicker))
+        .set_visible(cx, is_opened_pl);
+    ui.label(cx, ids!(lib_header_label))
+        .set_visible(cx, !is_opened_pl);
     ui.label(cx, ids!(lib_count_label))
-        .set_text(cx, &count_text);
+        .set_visible(cx, !is_opened_pl);
 
-    if let Some(pl_title) = opened_pl_title {
+    let show_tracks_kicker = is_opened_pl && entry_count > 0;
+    ui.view(cx, ids!(lib_tracks_divider))
+        .set_visible(cx, show_tracks_kicker);
+    ui.view(cx, ids!(lib_tracks_kicker))
+        .set_visible(cx, show_tracks_kicker);
+
+    if let Some((pl_title, tracks)) = opened_pl {
         ui.view(cx, ids!(btn_lib_back)).set_visible(cx, true);
-        ui.label(cx, ids!(lib_header_label)).set_text(cx, &pl_title);
+        let kicker = format!(
+            "ПЛЕЙЛИСТ · {}",
+            plural_ru(tracks.len(), "трек", "трека", "треков").to_uppercase()
+        );
+        ui.label(cx, ids!(lib_opened_kicker)).set_text(cx, &kicker);
+
+        let total_secs: f64 = tracks.iter().map(|t| t.duration_secs()).sum();
+        let has_offline = tracks.iter().any(|t| offline_ids.contains(&t.id));
+        let meta = if has_offline {
+            format!("{} · ОФЛАЙН", fmt_time(total_secs))
+        } else if is_lossless {
+            format!("{} · FLAC", fmt_time(total_secs))
+        } else {
+            fmt_time(total_secs)
+        };
+        let meta_lbl = ui.label(cx, ids!(lib_pl_meta));
+        meta_lbl.set_text(cx, &meta);
+        meta_lbl.set_text_color(
+            cx,
+            if has_offline {
+                palette.mint
+            } else {
+                palette.text_secondary
+            },
+        );
+        ui.label(cx, ids!(lib_pl_title)).set_text(cx, pl_title);
+        let sub = if is_lossless {
+            "Подборка · FLAC".to_owned()
+        } else {
+            format!(
+                "Подборка · {}",
+                plural_ru(tracks.len(), "трек", "трека", "треков")
+            )
+        };
+        ui.label(cx, ids!(lib_pl_sub)).set_text(cx, &sub);
+
+        let cover = pl_cover_url.as_deref().and_then(visible_cover);
+        ui.view(cx, ids!(lib_pl_placeholder))
+            .set_visible(cx, cover.is_none());
+        ui.widget(cx, ids!(lib_pl_cover))
+            .set_visible(cx, cover.is_some());
+        if let Some(ref path) = cover {
+            let _ = ui
+                .image(cx, ids!(lib_pl_cover))
+                .load_image_file_by_path_async(cx, path);
+        }
     } else {
         ui.view(cx, ids!(btn_lib_back))
             .set_visible(cx, browsing && (in_folder || choosing));
@@ -326,26 +652,68 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Optio
             _ => "Медиатека".to_owned(),
         };
         ui.label(cx, ids!(lib_header_label)).set_text(cx, &sub_lbl);
+
+        let count_text = if entry_count == 0 {
+            String::new()
+        } else if active_sub != LibrarySubTab::Playlists {
+            plural_ru(entry_count, "трек", "трека", "треков").to_uppercase()
+        } else {
+            plural_ru(entry_count, "элемент", "элемента", "элементов").to_uppercase()
+        };
+        ui.label(cx, ids!(lib_count_label))
+            .set_text(cx, &count_text);
     }
 }
 
 pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette) {
+    tint(cx, ui.widget(cx, ids!(page_library)), palette.bg_outer);
     ui.label(cx, ids!(lib_header_label))
         .set_text_color(cx, palette.text_primary);
+    ui.label(cx, ids!(lib_opened_kicker))
+        .set_text_color(cx, palette.text_muted);
     ui.label(cx, ids!(lib_count_label))
         .set_text_color(cx, palette.text_muted);
+    ui.label(cx, ids!(lib_shelf_kicker))
+        .set_text_color(cx, palette.text_muted);
+    ui.label(cx, ids!(lib_folders_kicker))
+        .set_text_color(cx, palette.text_muted);
 
-    for id in [
-        ids!(btn_lib_likes),
-        ids!(btn_lib_playlists),
-        ids!(btn_lib_offline),
-        ids!(btn_lib_history),
+    tint(
+        cx,
+        ui.widget(cx, ids!(lib_tabs_baseline)),
+        palette.hairline,
+    );
+    tint(
+        cx,
+        ui.widget(cx, ids!(folder_input_line)),
+        palette.hairline_hi,
+    );
+    tint(cx, ui.widget(cx, ids!(lib_tracks_line)), palette.hairline);
+    ui.label(cx, ids!(lib_tracks_lbl_a))
+        .set_text_color(cx, palette.text_muted);
+    ui.label(cx, ids!(lib_tracks_lbl_b))
+        .set_text_color(cx, palette.text_muted);
+
+    for (id, is_offline) in [
+        (ids!(btn_lib_likes), false),
+        (ids!(btn_lib_playlists), false),
+        (ids!(btn_lib_offline), true),
+        (ids!(btn_lib_history), false),
     ] {
         let chip = ui.view(cx, id);
-        chip.label(cx, ids!(idle.lbl))
-            .set_text_color(cx, palette.text_secondary);
+        let idle_col = if is_offline {
+            palette.mint
+        } else {
+            palette.text_muted
+        };
+        let active_col = if is_offline {
+            palette.mint
+        } else {
+            palette.ivory
+        };
+        chip.label(cx, ids!(idle.lbl)).set_text_color(cx, idle_col);
         chip.label(cx, ids!(active.lbl))
-            .set_text_color(cx, palette.accent_primary);
+            .set_text_color(cx, active_col);
         tint(
             cx,
             chip.widget(cx, ids!(active.indicator_wrap.indicator)),
@@ -353,58 +721,34 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
         );
     }
 
-    tint_with_border(
-        cx,
-        ui.widget(cx, ids!(folder_controls)),
-        palette.bg_card,
-        palette.border_subtle,
-    );
-    tint_with_border(
-        cx,
-        ui.widget(cx, ids!(folder_input)),
-        palette.bg_input,
-        palette.border_subtle,
-    );
-    tint_with_border(
-        cx,
-        ui.widget(cx, ids!(btn_folder_save)),
-        palette.accent_primary,
-        palette.accent_hover,
-    );
-    ui.label(cx, ids!(btn_folder_save.label))
-        .set_text_color(cx, palette.on_accent);
+    ui.label(cx, ids!(btn_folder_save.lbl))
+        .set_text_color(cx, palette.accent_primary);
 
-    tint_with_border(
+    tint(
         cx,
         ui.widget(cx, ids!(remove_empty_folder)),
         palette.danger_bg,
-        palette.danger_fg,
     );
-    ui.label(cx, ids!(remove_empty_folder.label))
+    ui.label(cx, ids!(remove_empty_folder.content.label))
         .set_text_color(cx, palette.danger_fg);
 
-    tint_with_border(
-        cx,
-        ui.widget(cx, ids!(btn_lib_play)),
-        palette.accent_primary,
-        palette.accent_hover,
-    );
-    ui.label(cx, ids!(btn_lib_play.lib_play_label))
-        .set_text_color(cx, palette.on_accent);
-    let light_ink = palette.on_accent_hex == 0xffffff;
-    ui.view(cx, ids!(btn_lib_play.lib_play_dark))
-        .set_visible(cx, !light_ink);
-    ui.view(cx, ids!(btn_lib_play.lib_play_light))
-        .set_visible(cx, light_ink);
-
-    tint_with_border(
-        cx,
-        ui.widget(cx, ids!(btn_lib_mix)),
-        palette.bg_hover,
-        palette.border_subtle,
-    );
-    ui.label(cx, ids!(btn_lib_mix.label))
+    tint(cx, ui.widget(cx, ids!(lib_cover_wrap)), palette.bg_card);
+    ui.label(cx, ids!(lib_pl_title))
         .set_text_color(cx, palette.text_primary);
+    ui.label(cx, ids!(lib_pl_sub))
+        .set_text_color(cx, palette.text_secondary);
+
+    tint(cx, ui.widget(cx, ids!(btn_lib_play)), palette.cta_bg);
+    ui.label(cx, ids!(btn_lib_play.lib_play_label))
+        .set_text_color(cx, palette.cta_fg);
+    ui.view(cx, ids!(btn_lib_play.lib_play_dark))
+        .set_visible(cx, true);
+    ui.view(cx, ids!(btn_lib_play.lib_play_light))
+        .set_visible(cx, false);
+
+    tint(cx, ui.widget(cx, ids!(btn_lib_mix)), palette.bg_card);
+    ui.label(cx, ids!(btn_lib_mix.lib_mix_lbl))
+        .set_text_color(cx, palette.ivory);
 }
 
 pub(crate) fn handle_actions(
@@ -514,6 +858,19 @@ pub(crate) fn handle_actions(
         return play_library(state, LibraryMode::Play);
     }
 
+    let carousel = ui
+        .widget(cx, ids!(lib_playlists_carousel))
+        .portal_list(cx, ids!(list));
+    for (item_id, item) in carousel.items_with_actions(actions) {
+        if tapped(item, actions, cx) {
+            let cards = render_snapshot().read().playlist_cards.clone();
+            if let Some(card) = cards.get(item_id) {
+                out.push(UiAction::ExecuteEntry(card.action.clone()));
+                return out;
+            }
+        }
+    }
+
     let entries = render_snapshot().read().library_entries.clone();
     let list = ui
         .widget(cx, ids!(library_list))
@@ -575,7 +932,7 @@ pub(crate) fn handle_actions(
                 } else if let Some(core) = core.as_ref() {
                     if core.state.read().jam.role == JamRole::Guest {
                         out.push(UiAction::ShowToast(
-                            "В Jam ведёт хост. Добавьте трек через •••".into(),
+                            "В Jam ведёт хост. Добавьте трек через меню действий".into(),
                         ));
                     } else {
                         let c = core.clone();

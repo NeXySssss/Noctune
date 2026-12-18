@@ -1,10 +1,10 @@
-//! Search screen with styled `TextField`, 48dp back/clear buttons, category `SegChip`s, and `SearchList`.
+//! Search screen (M9 Monolith): frameless search field, 4 underlined category tabs, status header, and `SearchList`.
 
 use crate::gestures::Contact;
 use crate::runtime;
-use crate::state::{ChoiceEntry, ChoiceValue, EntryAction, MobileState, UiAction, render_snapshot};
+use crate::state::{render_snapshot, ChoiceEntry, ChoiceValue, EntryAction, MobileState, UiAction};
 use crate::theme::ThemePalette;
-use crate::widgets::{contact, set_seg_active, tapped, tint, tint_with_border};
+use crate::widgets::{contact, set_seg_active, tapped, tint};
 use makepad_widgets::*;
 use noctune_core::{JamRole, PlayerCore};
 use std::sync::Arc;
@@ -13,51 +13,117 @@ script_mod! {
     use mod.prelude.widgets.*
     use mod.widgets.*
 
-    mod.widgets.SearchPage = View{
+    mod.widgets.SearchPage = SolidView{
         visible: false
         width: Fill height: Fill
         flow: Down spacing: 0
+        draw_bg.color: #x08080a
 
         ScreenBar{
-            padding: Inset{left: 12 right: 16}
+            padding: Inset{left: 16 right: 24}
             btn_search_back := HeaderIcon{
                 visible: false
                 IconBack{}
                 press_pad.a11y_name: "Назад"
             }
             search_title := ScreenTitle{
+                padding: Inset{left: 8}
                 text: "Поиск"
-                draw_text.text_style: theme.font_bold{font_size: 25.0}
+                draw_text.color: #xf3efe8
+                draw_text.text_style: theme.font_bold{font_size: 28.0}
             }
         }
 
-        search_field := TextField{
-            width: Fill
-            height: 52
-            margin: Inset{left: 16 right: 16 top: 0 bottom: 4}
-            padding: Inset{left: 14 right: 4}
-            draw_bg.border_radius: 7.0
-            input.empty_text: "Трек, артист или альбом"
-            input.return_key_type: Search
-
-            btn_search_clear := HeaderIcon{
-                visible: false
-                IconClose{}
-                press_pad.a11y_name: "Очистить"
-            }
-        }
-
+        // Frameless bottom-bordered search bar (amber search icon + input + 48dp clear)
         View{
-            width: Fill height: 54
-            flow: Right spacing: 0
-            padding: Inset{left: 12 right: 12}
-            filter_0 := SegChip{ idle.lbl.text: "Треки" active.lbl.text: "Треки" press_pad.a11y_name: "Треки" }
-            Filler{}
-            filter_1 := SegChip{ idle.lbl.text: "Артисты" active.lbl.text: "Артисты" press_pad.a11y_name: "Артисты" }
-            Filler{}
-            filter_2 := SegChip{ idle.lbl.text: "Альбомы" active.lbl.text: "Альбомы" press_pad.a11y_name: "Альбомы" }
-            Filler{}
-            filter_3 := SegChip{ idle.lbl.text: "Плейлисты" active.lbl.text: "Плейлисты" press_pad.a11y_name: "Плейлисты" }
+            width: Fill height: Fit
+            margin: Inset{left: 24 right: 24 top: 2 bottom: 6}
+            flow: Down spacing: 0
+
+            View{
+                width: Fill height: 48
+                flow: Right spacing: 10 align: Align{y: 0.5}
+                IconSearch{}
+                search_field := TextField{
+                    width: Fill height: 48
+                    padding: 0
+                    input.empty_text: "Трек, артист или альбом"
+                    input.return_key_type: Search
+                    underline.visible: false
+                }
+                btn_search_clear := HeaderIcon{
+                    visible: false
+                    width: 48 height: 48
+                    IconClose{}
+                    press_pad.a11y_name: "Очистить"
+                }
+            }
+            search_underline := SolidView{
+                width: Fill height: 1
+                draw_bg.color: #xffffff1c
+            }
+        }
+
+        // 4 frameless underlined category tabs over continuous 1dp baseline
+        View{
+            width: Fill height: 48
+            margin: Inset{left: 20 right: 20}
+            flow: Overlay
+
+            search_tabs_baseline_wrap := View{
+                width: Fill height: Fill align: Align{y: 1.0}
+                search_tabs_baseline := SolidView{ width: Fill height: 1 draw_bg.color: #xffffff0f }
+            }
+
+            View{
+                width: Fill height: 48
+                flow: Right spacing: 0 align: Align{y: 0.5}
+                filter_0 := SegChip{
+                    idle.base_wrap.visible: false active.base_wrap.visible: false
+                    idle.padding: Inset{left: 0 right: 2} active.padding: Inset{left: 0 right: 2}
+                    idle.lbl.draw_text.text_style: theme.font_regular{font_size: 12.0}
+                    active.lbl.draw_text.text_style: theme.font_bold{font_size: 12.0}
+                    idle.lbl.text: "Треки" active.lbl.text: "Треки"
+                    press_pad.a11y_name: "Треки"
+                }
+                Filler{}
+                filter_1 := SegChip{
+                    idle.base_wrap.visible: false active.base_wrap.visible: false
+                    idle.padding: Inset{left: 2 right: 2} active.padding: Inset{left: 2 right: 2}
+                    idle.lbl.draw_text.text_style: theme.font_regular{font_size: 12.0}
+                    active.lbl.draw_text.text_style: theme.font_bold{font_size: 12.0}
+                    idle.lbl.text: "Артисты" active.lbl.text: "Артисты"
+                    press_pad.a11y_name: "Артисты"
+                }
+                Filler{}
+                filter_2 := SegChip{
+                    idle.base_wrap.visible: false active.base_wrap.visible: false
+                    idle.padding: Inset{left: 2 right: 2} active.padding: Inset{left: 2 right: 2}
+                    idle.lbl.draw_text.text_style: theme.font_regular{font_size: 12.0}
+                    active.lbl.draw_text.text_style: theme.font_bold{font_size: 12.0}
+                    idle.lbl.text: "Альбомы" active.lbl.text: "Альбомы"
+                    press_pad.a11y_name: "Альбомы"
+                }
+                Filler{}
+                filter_3 := SegChip{
+                    idle.base_wrap.visible: false active.base_wrap.visible: false
+                    idle.padding: Inset{left: 2 right: 0} active.padding: Inset{left: 2 right: 0}
+                    idle.lbl.draw_text.text_style: theme.font_regular{font_size: 12.0}
+                    active.lbl.draw_text.text_style: theme.font_bold{font_size: 12.0}
+                    idle.lbl.text: "Плейлисты" active.lbl.text: "Плейлисты"
+                    press_pad.a11y_name: "Плейлисты"
+                }
+            }
+        }
+
+        search_status_label := Label{
+            visible: false
+            width: Fill
+            padding: Inset{left: 24 right: 24 top: 12 bottom: 4}
+            max_lines: 1 text_overflow: Ellipsis
+            text: ""
+            draw_text.color: #x8a8680
+            draw_text.text_style: theme.font_code{font_size: 11.0}
         }
 
         search_list := SearchList{}
@@ -84,6 +150,7 @@ pub(crate) fn clear(ui: &WidgetRef, cx: &mut Cx, state: &mut MobileState) {
     ui.text_input(cx, ids!(search_field.input)).set_text(cx, "");
     ui.view(cx, ids!(btn_search_clear)).set_visible(cx, false);
     ui.view(cx, ids!(btn_search_back)).set_visible(cx, false);
+    ui.label(cx, ids!(search_status_label)).set_visible(cx, false);
     cx.set_key_focus(Area::Empty);
     cx.hide_text_ime();
     {
@@ -109,24 +176,71 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, _core: Opti
     {
         set_seg_active(ui, cx, id, i == state.search_filter);
     }
-    let has_text = !ui
-        .text_input(cx, ids!(search_field.input))
-        .text()
-        .is_empty();
+
+    let input_text = ui.text_input(cx, ids!(search_field.input)).text();
+    let has_text = !input_text.is_empty();
+    let show_back = has_text || state.search_resp.is_some();
     ui.view(cx, ids!(btn_search_clear))
         .set_visible(cx, has_text);
     ui.view(cx, ids!(btn_search_back))
-        .set_visible(cx, has_text || state.search_resp.is_some());
+        .set_visible(cx, show_back);
+
+    let (palette, in_progress, has_response, has_entries) = {
+        let snap = render_snapshot().read();
+        (
+            snap.palette,
+            snap.search_in_progress,
+            snap.search_has_response,
+            !snap.search_entries.is_empty(),
+        )
+    };
+
+    tint(
+        cx,
+        ui.widget(cx, ids!(search_underline)),
+        if has_text {
+            palette.accent_primary
+        } else {
+            palette.hairline_hi
+        },
+    );
+
+    let q_trimmed = if !state.search_query.trim().is_empty() {
+        state.search_query.trim()
+    } else {
+        input_text.trim()
+    };
+    let show_status = !q_trimmed.is_empty() && (in_progress || has_response);
+    let status_lbl = ui.label(cx, ids!(search_status_label));
+    status_lbl.set_visible(cx, show_status);
+    if show_status {
+        let q_up = q_trimmed.to_uppercase();
+        let text = if in_progress {
+            format!("ИЩЕМ «{q_up}»…")
+        } else if has_entries {
+            format!("НАЙДЕНО ПО ЗАПРОСУ «{q_up}»")
+        } else {
+            format!("ПО ЗАПРОСУ «{q_up}» НИЧЕГО НЕ НАЙДЕНО")
+        };
+        status_lbl.set_text(cx, &text);
+    }
 }
 
 pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette) {
+    tint(cx, ui.widget(cx, ids!(page_search)), palette.bg_outer);
     ui.label(cx, ids!(search_title))
         .set_text_color(cx, palette.text_primary);
-    tint_with_border(
+    ui.label(cx, ids!(search_status_label))
+        .set_text_color(cx, palette.text_muted);
+    tint(
         cx,
-        ui.widget(cx, ids!(search_field)),
-        palette.bg_input,
-        palette.border_subtle,
+        ui.widget(cx, ids!(search_underline)),
+        palette.hairline_hi,
+    );
+    tint(
+        cx,
+        ui.widget(cx, ids!(search_tabs_baseline)),
+        palette.hairline,
     );
     for id in [
         ids!(filter_0),
@@ -136,9 +250,9 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
     ] {
         let chip = ui.view(cx, id);
         chip.label(cx, ids!(idle.lbl))
-            .set_text_color(cx, palette.text_secondary);
+            .set_text_color(cx, palette.text_muted);
         chip.label(cx, ids!(active.lbl))
-            .set_text_color(cx, palette.accent_primary);
+            .set_text_color(cx, palette.ivory);
         tint(
             cx,
             chip.widget(cx, ids!(active.indicator_wrap.indicator)),
@@ -177,10 +291,7 @@ pub(crate) fn handle_actions(
             snap.search_in_progress = false;
             snap.search_has_response = false;
         }
-        ui.view(cx, ids!(btn_search_clear))
-            .set_visible(cx, !text.is_empty());
-        ui.view(cx, ids!(btn_search_back))
-            .set_visible(cx, !text.is_empty());
+        sync(ui, cx, state, None);
         out.push(UiAction::ScheduleSearchDebounce);
         out.push(UiAction::Redraw);
         return out;
@@ -275,7 +386,7 @@ pub(crate) fn handle_actions(
                 } else if let Some(core) = runtime::get_core() {
                     if core.state.read().jam.role == JamRole::Guest {
                         out.push(UiAction::ShowToast(
-                            "В Jam ведёт хост. Добавьте трек через •••".into(),
+                            "В Jam ведёт хост. Добавьте трек через меню действий".into(),
                         ));
                     } else {
                         runtime::spawn(async move {

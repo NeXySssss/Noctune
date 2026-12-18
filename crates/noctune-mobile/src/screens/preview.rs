@@ -1,23 +1,25 @@
-//! Offscreen Linux preview fixtures preserving `render_queue_preview` and all 15
-//! `NOCTUNE_TEST_QUEUE_SCENE` scenarios without requiring a live `PlayerCore` for offline scenes.
+//! Offscreen Linux preview fixtures preserving `render_queue_preview` and all
+//! `NOCTUNE_TEST_QUEUE_SCENE` scenarios across Monolith screens M1–M16.
 
 use crate::runtime;
 use crate::screens::{
-    apply_palette_all, apply_route_visibility, dj, equalizer, library, overlays, queue, settings,
-    studio,
+    apply_palette_all, apply_route_visibility, dj, equalizer, home, jam, library, overlays,
+    player, queue, settings, stats, studio,
 };
 use crate::state::{fmt_time, render_snapshot, EntryAction, ListEntry, MobileState, NavRoute};
 use crate::theme::ThemePalette;
 use crate::widgets::primitives::set_seg_active;
 use makepad_widgets::*;
-use noctune_api::{Artist, Track};
+use noctune_api::{Artist, LyricLine, Track, TrackLyrics};
 use noctune_cache::AppSettings;
-use noctune_core::PlayerUiState;
+use noctune_core::{
+    JamRole, JamSnapshot, ListeningStatsReport, PlayerUiState, TopArtistStat, TopTrackStat,
+};
 use std::sync::Arc;
 
-pub const PREVIEW_SCENES: [&str; 15] = [
-    "player", "library", "search", "home", "queue", "dj", "settings", "quality", "colors", "eq",
-    "controls", "reduced", "studio", "ai", "timer",
+pub const PREVIEW_SCENES: [&str; 19] = [
+    "player", "lyrics", "library", "search", "home", "queue", "dj", "settings", "quality",
+    "colors", "eq", "controls", "reduced", "studio", "ai", "timer", "jam", "stats", "auth",
 ];
 
 fn sample_queue() -> Vec<Track> {
@@ -43,6 +45,88 @@ fn sample_queue() -> Vec<Track> {
         ..Default::default()
     })
     .collect()
+}
+
+fn sample_lyrics(track_id: &str) -> TrackLyrics {
+    TrackLyrics {
+        track_id: track_id.into(),
+        synced: true,
+        lines: [
+            (0.0, "Огни перрона гаснут за спиной"),
+            (14.0, "И рельсы держат тихий ровный ритм"),
+            (28.0, "Ночной поезд через пустой город"),
+            (42.0, "Несёт нас мимо сонных фонарей"),
+            (56.0, "Вокруг темно, но тёплый янтарь"),
+            (70.0, "Останется звучать до самого утра"),
+        ]
+        .into_iter()
+        .map(|(time_secs, text)| LyricLine {
+            time_secs,
+            text: text.into(),
+        })
+        .collect(),
+        writers: Vec::new(),
+    }
+}
+
+fn sample_stats_report() -> ListeningStatsReport {
+    ListeningStatsReport {
+        total_plays: 148,
+        total_skips: 19,
+        total_hours: 18.4,
+        completion_pct: 84,
+        avg_bpm: Some(118.0),
+        hourly_plays: [
+            2, 1, 0, 0, 0, 1, 3, 5, 8, 12, 10, 7, 6, 9, 11, 14, 16, 18, 22, 19, 15, 11, 8, 4,
+        ],
+        top_tracks: vec![
+            TopTrackStat {
+                track_id: "0".into(),
+                title: "Nocturne in Blue".into(),
+                artist: "Mira Vale".into(),
+                plays: 18,
+                total_secs: 3492.0,
+            },
+            TopTrackStat {
+                track_id: "1".into(),
+                title: "После дождя".into(),
+                artist: "Тихий берег".into(),
+                plays: 14,
+                total_secs: 2828.0,
+            },
+            TopTrackStat {
+                track_id: "2".into(),
+                title: "Северный свет".into(),
+                artist: "Контур".into(),
+                plays: 11,
+                total_secs: 2310.0,
+            },
+        ],
+        top_artists: vec![
+            TopArtistStat {
+                artist: "Mira Vale".into(),
+                plays: 31,
+                total_secs: 6014.0,
+            },
+            TopArtistStat {
+                artist: "Тихий берег".into(),
+                plays: 24,
+                total_secs: 4848.0,
+            },
+            TopArtistStat {
+                artist: "Маяк".into(),
+                plays: 19,
+                total_secs: 4142.0,
+            },
+        ],
+        most_skipped: vec![TopTrackStat {
+            track_id: "5".into(),
+            title: "Огни на воде".into(),
+            artist: "Береговые волны".into(),
+            plays: 5,
+            total_secs: 210.0,
+        }],
+    }
 }
 
 pub(crate) fn apply_queue_preview_fixture(
@@ -102,7 +186,8 @@ pub(crate) fn apply_queue_preview_fixture(
     queue::sync_state(ui, cx, state, &st);
     dj::sync_state(ui, cx, state, &st);
 
-    let palette = ThemePalette::resolve("gold", "obsidian");
+    let (default_accent, default_bg) = AppSettings::mobile_theme_defaults();
+    let palette = ThemePalette::resolve(default_accent, default_bg);
     state.palette = palette;
     state.palette_key = Some(palette.key());
     render_snapshot().write().palette = palette;
@@ -111,6 +196,11 @@ pub(crate) fn apply_queue_preview_fixture(
     match scene.as_str() {
         "studio" | "ai" => {
             runtime::isolated_preview_core();
+            if let Some(core) = runtime::get_core() {
+                let mut core_st = core.state.write();
+                core_st.settings.theme_accent = default_accent.into();
+                core_st.settings.theme_bg = default_bg.into();
+            }
             state.studio.ai = scene == "ai";
             state.route = NavRoute::Studio;
             apply_route_visibility(ui, cx, state);
@@ -119,6 +209,11 @@ pub(crate) fn apply_queue_preview_fixture(
         }
         "controls" => {
             runtime::isolated_preview_core();
+            if let Some(core) = runtime::get_core() {
+                let mut core_st = core.state.write();
+                core_st.settings.theme_accent = default_accent.into();
+                core_st.settings.theme_bg = default_bg.into();
+            }
             state.route = NavRoute::Settings;
             apply_route_visibility(ui, cx, state);
             let core = runtime::get_core();
@@ -126,6 +221,8 @@ pub(crate) fn apply_queue_preview_fixture(
         }
         "settings" | "eq" | "colors" | "quality" | "reduced" => {
             let mut app_settings = AppSettings::default();
+            app_settings.theme_accent = default_accent.into();
+            app_settings.theme_bg = default_bg.into();
             app_settings.mobile_reduce_motion = scene == "reduced";
             state.route = if scene == "eq" {
                 NavRoute::Equalizer
@@ -156,23 +253,47 @@ pub(crate) fn apply_queue_preview_fixture(
                 }
             }
         }
-        "player" | "timer" => {
-            if scene == "timer" {
-                runtime::isolated_preview_core();
-                if let Some(core) = runtime::get_core() {
-                    core.state.write().current_track = Some(tracks[3].clone());
+        "player" | "timer" | "lyrics" => {
+            let is_lyrics = scene == "lyrics";
+            runtime::isolated_preview_core();
+            if let Some(core) = runtime::get_core() {
+                let mut core_st = core.state.write();
+                core_st.current_track = Some(tracks[3].clone());
+                core_st.duration_secs = 218.0;
+                core_st.position_secs = if is_lyrics { 35.0 } else { 83.0 };
+                core_st.is_playing = true;
+                core_st.settings.theme_accent = default_accent.into();
+                core_st.settings.theme_bg = default_bg.into();
+            }
+            {
+                let mut snap = render_snapshot().write();
+                snap.progress_frac = 0.38;
+                snap.current_track_id = Some(tracks[3].id.clone());
+                if is_lyrics {
+                    snap.lyrics_track_id = Some(tracks[3].id.clone());
+                    snap.lyrics = Some(Arc::new(sample_lyrics(&tracks[3].id)));
+                    snap.active_line = Some(2);
+                    snap.lyrics_blend = 1.0;
+                    snap.lyrics_loading = false;
+                    snap.lyrics_failed = false;
                 }
             }
-            render_snapshot().write().progress_frac = 0.38;
-            ui.label(cx, ids!(np_pos_label)).set_text(cx, "1:23");
-            ui.label(cx, ids!(np_dur_label)).set_text(cx, "3:38");
             state.now_playing_open = true;
+            state.lyrics_open = is_lyrics;
             ui.view(cx, ids!(shell_view)).set_visible(cx, false);
             ui.view(cx, ids!(now_playing_overlay)).set_visible(cx, true);
+            player::sync(ui, cx, state, runtime::get_core().as_deref());
+            ui.label(cx, ids!(np_pos_label)).set_text(cx, "1:23");
+            ui.label(cx, ids!(np_dur_label)).set_text(cx, "3:38");
             ui.label(cx, ids!(caption_current.np_title))
                 .set_text(cx, &tracks[3].title);
             ui.label(cx, ids!(caption_current.np_artist))
                 .set_text(cx, "Маяк");
+            ui.label(cx, ids!(lyrics_title))
+                .set_text(cx, &tracks[3].title);
+            ui.label(cx, ids!(lyrics_artist)).set_text(cx, "Маяк");
+            ui.label(cx, ids!(lyrics_offset_label))
+                .set_text(cx, "СДВИГ 0ms");
             ui.label(cx, ids!(np_eq.label)).set_text(cx, "EQ");
         }
         "library" => {
@@ -217,7 +338,43 @@ pub(crate) fn apply_queue_preview_fixture(
         "home" => {
             state.route = NavRoute::Home;
             apply_route_visibility(ui, cx, state);
+            home::sync(ui, cx, state, None);
             ui.view(cx, ids!(playlists_section)).set_visible(cx, false);
+        }
+        "jam" => {
+            runtime::isolated_preview_core();
+            if let Some(core) = runtime::get_core() {
+                let mut core_st = core.state.write();
+                core_st.settings.theme_accent = default_accent.into();
+                core_st.settings.theme_bg = default_bg.into();
+                core_st.settings.modules.jam_enabled = true;
+                core_st.jam = JamSnapshot {
+                    role: JamRole::Host,
+                    room_code: "NOCT-4829-LIVE".into(),
+                    peer_count: 3,
+                    p2p_peers: 2,
+                    ..Default::default()
+                };
+            }
+            state.route = NavRoute::Jam;
+            apply_route_visibility(ui, cx, state);
+            let core = runtime::get_core();
+            jam::sync(ui, cx, state, core.as_deref());
+        }
+        "stats" => {
+            state.route = NavRoute::Stats;
+            apply_route_visibility(ui, cx, state);
+            stats::render_report(ui, cx, &sample_stats_report());
+        }
+        "auth" => {
+            state.route = NavRoute::Home;
+            apply_route_visibility(ui, cx, state);
+            state.local_access = true;
+            state.confirm_url = Some("https://oauth.yandex.ru".into());
+            ui.label(cx, ids!(login_hint)).set_text(cx, "N8X4-29KP");
+            ui.view(cx, ids!(btn_open_oauth)).set_visible(cx, true);
+            ui.view(cx, ids!(btn_local)).set_visible(cx, true);
+            overlays::show_auth_overlay(ui, cx, state, true, true);
         }
         _ => {}
     }
@@ -236,7 +393,14 @@ mod tests {
 
     #[test]
     fn preview_fixture_covers_all_fifteen_scenes_and_requires_no_core_for_offline_scenes() {
-        assert_eq!(PREVIEW_SCENES.len(), 15);
+        assert_eq!(PREVIEW_SCENES.len(), 19);
+        for required in [
+            "player", "lyrics", "library", "search", "home", "queue", "dj", "settings", "quality",
+            "colors", "eq", "controls", "reduced", "studio", "ai", "timer", "jam", "stats",
+            "auth",
+        ] {
+            assert!(PREVIEW_SCENES.contains(&required), "missing {required}");
+        }
         let tracks = sample_queue();
         assert_eq!(tracks.len(), 7);
         assert_eq!(tracks[1].title, "После дождя");

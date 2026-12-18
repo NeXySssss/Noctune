@@ -8,6 +8,7 @@ use makepad_widgets::SignalToUI;
 use parking_lot::{Mutex, RwLock};
 use std::collections::VecDeque;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use tokio::runtime::Runtime;
 use noctune_core::{CoreNotification, PlayerCore};
@@ -16,6 +17,7 @@ static TOKIO_RT: OnceLock<Runtime> = OnceLock::new();
 static SHARED_CORE: OnceLock<RwLock<Option<Arc<PlayerCore>>>> = OnceLock::new();
 static BOOT_STARTED: OnceLock<Mutex<bool>> = OnceLock::new();
 static PENDING_NOTIFS: OnceLock<Mutex<VecDeque<CoreNotification>>> = OnceLock::new();
+static MEM_TRIM_REQUESTED: AtomicBool = AtomicBool::new(false);
 
 #[cfg(target_os = "android")]
 static NDK_CTX_INIT: OnceLock<jni::objects::GlobalRef> = OnceLock::new();
@@ -74,9 +76,19 @@ pub fn ensure_ndk_context(vm_override: *mut std::ffi::c_void, ctx_override: *mut
 
 pub fn tokio_rt() -> &'static Runtime {
     TOKIO_RT.get_or_init(|| {
-        tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .max_blocking_threads(4)
+        let mut builder = tokio::runtime::Builder::new_multi_thread();
+        builder.worker_threads(2);
+        #[cfg(target_os = "android")]
+        {
+            builder
+                .max_blocking_threads(2)
+                .thread_stack_size(1024 * 1024);
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            builder.max_blocking_threads(4);
+        }
+        builder
             .enable_all()
             .build()
             .expect("failed to build mobile Tokio runtime")
@@ -94,6 +106,34 @@ fn notif_queue() -> &'static Mutex<VecDeque<CoreNotification>> {
 /// Wake the Makepad UI event loop so `App::handle_signal` drains pending channel updates immediately.
 pub(crate) fn notify_ui() {
     SignalToUI::set_ui_signal();
+}
+
+/// Request `App` (M2) to evict non-active decoded cover textures from `ImageCache` and `cover_paths`.
+pub fn request_ui_mem_trim() {
+    MEM_TRIM_REQUESTED.store(true, Ordering::Release);
+}
+
+/// Consume the pending UI memory-trim request flag (checked by `App` in `app.rs`).
+pub fn take_ui_mem_trim() -> bool {
+    MEM_TRIM_REQUESTED.swap(false, Ordering::AcqRel)
+}
+
+/// Trim background caches (SQLite page cache/WAL, `cover_map`, notifications, and UI `ImageCache` flag).
+pub fn trim_memory(level: i32) {
+    if let Some(core) = get_core() {
+        core.trim_on_background();
+    }
+    request_ui_mem_trim();
+    if level >= 60 {
+        let mut q = notif_queue().lock();
+        if q.len() > 16 {
+            let drop_n = q.len() - 16;
+            q.drain(0..drop_n);
+        }
+    }
+    if level < 20 {
+        notify_ui();
+    }
 }
 
 pub fn get_core() -> Option<Arc<PlayerCore>> {
@@ -134,6 +174,16 @@ pub fn ensure_core_started(storage_root: Option<PathBuf>) {
     }
     *started = true;
     drop(started);
+
+    #[cfg(target_os = "android")]
+    {
+        noctune_os_media::mobile_bridge::set_service_start_hook(|| {
+            let _ = crate::android_auto::notify_or_start_playback_service();
+        });
+        noctune_os_media::mobile_bridge::set_service_notify_hook(|| {
+            crate::android_auto::notify_service_if_alive();
+        });
+    }
 
     let rt = tokio_rt();
     rt.spawn(async move {

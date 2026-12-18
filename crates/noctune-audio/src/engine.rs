@@ -337,7 +337,15 @@ impl AudioEngine {
         match &cmd {
             AudioCommand::SetPlaying(p) => {
                 self.shared.playing.store(*p, Ordering::Release);
+                self.shared.wake_sink();
                 self.telemetry.lock().is_playing = *p;
+            }
+            AudioCommand::LoadTrack(req) if req.start_playing => {
+                self.shared.wake_sink();
+            }
+            AudioCommand::Stop => {
+                self.shared.playing.store(false, Ordering::Release);
+                self.shared.wake_sink();
             }
             AudioCommand::SetVolume(v) => {
                 let muted = self.shared.muted.load(Ordering::Acquire);
@@ -724,6 +732,28 @@ fn track_norm_gain(req: &PlayTrackRequest, norm_enabled: bool) -> f32 {
     }
 }
 
+fn request_ring_flush(
+    prod: &ringbuf::HeapProd<f32>,
+    shared: &OutputShared,
+    flush_ring: &mut bool,
+) {
+    if shared.stream_playing.load(Ordering::Acquire) {
+        shared.flush_requested.store(true, Ordering::Release);
+        *flush_ring = true;
+    } else {
+        let _flush_guard = shared.flush_sync.lock();
+        if shared.stream_playing.load(Ordering::Acquire) {
+            shared.flush_requested.store(true, Ordering::Release);
+            *flush_ring = true;
+        } else {
+            shared.flush_requested.store(false, Ordering::Release);
+            let stale = prod.occupied_len();
+            shared.skip_stale_samples.store(stale, Ordering::Release);
+            *flush_ring = false;
+        }
+    }
+}
+
 fn decoder_loop(
     cmd_rx: Receiver<AudioCommand>,
     mut prod: ringbuf::HeapProd<f32>,
@@ -738,7 +768,7 @@ fn decoder_loop(
     let mut preloaded: Option<ActiveDecoder> = None;
     let mut preload_gen: u64 = 0;
     let mut preload_inflight_id: Option<String> = None;
-    let (preload_tx, preload_rx) = mpsc::channel::<(u64, ActiveDecoder)>();
+    let (preload_tx, preload_rx) = mpsc::channel::<(u64, Option<ActiveDecoder>)>();
     let mut pending_neural: Option<PreRenderedTransition> = None;
     let mut active_neural: Option<ActiveNeuralPlayback> = None;
     let mut norm_enabled = true;
@@ -751,39 +781,41 @@ fn decoder_loop(
     let mut scaled_buf: Vec<f32> = Vec::with_capacity(8192);
     let mut speed_pitch = SpeedPitchProcessor::new();
     let mut flush_ring = false;
+    let mut pending_cmd: Option<AudioCommand> = None;
 
     loop {
         // Harvest any background-opened next track without blocking decoding!
-        while let Ok((req_gen, dec)) = preload_rx.try_recv() {
-            if req_gen == preload_gen && dj_proc.is_none() && active_neural.is_none() {
-                let nb = dec
-                    .req
-                    .dj_analysis
-                    .as_ref()
-                    .map(|a| a.bpm)
-                    .filter(|&b| b > 0.0);
-                let nc = dec
-                    .req
-                    .dj_analysis
-                    .as_ref()
-                    .map(|a| a.camelot.clone())
-                    .filter(|s| !s.is_empty());
+        while let Ok((req_gen, dec_opt)) = preload_rx.try_recv() {
+            if req_gen == preload_gen {
                 preload_inflight_id = None;
-                preloaded = Some(dec);
-                let mut t = telemetry.lock();
-                t.next_bpm = nb;
-                t.next_camelot = nc;
+                if let Some(dec) = dec_opt
+                    && dj_proc.is_none()
+                    && active_neural.is_none()
+                {
+                    let nb = dec
+                        .req
+                        .dj_analysis
+                        .as_ref()
+                        .map(|a| a.bpm)
+                        .filter(|&b| b > 0.0);
+                    let nc = dec
+                        .req
+                        .dj_analysis
+                        .as_ref()
+                        .map(|a| a.camelot.clone())
+                        .filter(|s| !s.is_empty());
+                    preloaded = Some(dec);
+                    let mut t = telemetry.lock();
+                    t.next_bpm = nb;
+                    t.next_camelot = nc;
+                }
             }
         }
 
-        // Drain all pending commands first
+        // Drain all pending commands first (non-blocking; parking happens below when idle/paused)
         loop {
-            let cmd = if active.is_none() {
-                match cmd_rx.recv_timeout(Duration::from_millis(25)) {
-                    Ok(c) => Ok(c),
-                    Err(mpsc::RecvTimeoutError::Timeout) => Err(TryRecvError::Empty),
-                    Err(mpsc::RecvTimeoutError::Disconnected) => Err(TryRecvError::Disconnected),
-                }
+            let cmd = if let Some(c) = pending_cmd.take() {
+                Ok(c)
             } else {
                 cmd_rx.try_recv()
             };
@@ -791,6 +823,7 @@ fn decoder_loop(
             match cmd {
                 Ok(AudioCommand::Shutdown) | Err(TryRecvError::Disconnected) => {
                     shared.playing.store(false, Ordering::Release);
+                    shared.wake_sink();
                     return;
                 }
                 Ok(AudioCommand::LoadTrack(req)) => {
@@ -840,7 +873,7 @@ fn decoder_loop(
                                 && let Ok(fpos) = dec.seek(req.start_position_secs) {
                                     init_frame = fpos;
                                 }
-                            shared.flush_requested.store(true, Ordering::Release);
+                            request_ring_flush(&prod, &shared, &mut flush_ring);
                             reset_position_seqlock(&pos_seq, &base_pos_frames, &shared.played_frames, init_frame);
                             has_active_track.store(true, Ordering::Release);
                             let cur_bpm = dec
@@ -857,7 +890,6 @@ fn decoder_loop(
                                 .filter(|s| !s.is_empty());
                             let stream_quality = dec.stream_quality.clone();
                             active = Some(dec);
-                            flush_ring = true;
                             {
                                 let mut t = telemetry.lock();
                                 t.stream_quality = stream_quality;
@@ -869,6 +901,9 @@ fn decoder_loop(
                                 t.next_camelot = None;
                             }
                             shared.playing.store(req.start_playing, Ordering::Release);
+                            if req.start_playing {
+                                shared.wake_sink();
+                            }
                         }
                         Err(e) => {
                             tracing::error!("Failed to open audio stream for {}: {e:#}", req.track_id);
@@ -922,9 +957,12 @@ fn decoder_loop(
                             .name("noctune-preload".into())
                             .spawn(move || match ActiveDecoder::open(req) {
                                 Ok(dec) => {
-                                    let _ = tx.send((my_gen, dec));
+                                    let _ = tx.send((my_gen, Some(dec)));
                                 }
-                                Err(e) => tracing::warn!("Gapless preload skipped: {e:#}"),
+                                Err(e) => {
+                                    tracing::warn!("Gapless preload skipped: {e:#}");
+                                    let _ = tx.send((my_gen, None));
+                                }
                             });
                     }
                 }
@@ -989,9 +1027,8 @@ fn decoder_loop(
                     if let Some(ref mut dec) = active {
                         match dec.seek(secs) {
                             Ok(frame_pos) => {
-                                shared.flush_requested.store(true, Ordering::Release);
+                                request_ring_flush(&prod, &shared, &mut flush_ring);
                                 reset_position_seqlock(&pos_seq, &base_pos_frames, &shared.played_frames, frame_pos);
-                                flush_ring = true;
                                 let mut t = telemetry.lock();
                                 t.dj_mixing = false;
                                 t.dj_mix_progress = 0.0;
@@ -1003,7 +1040,8 @@ fn decoder_loop(
                 }
                 Ok(AudioCommand::Stop) => {
                     shared.playing.store(false, Ordering::Release);
-                    shared.flush_requested.store(true, Ordering::Release);
+                    request_ring_flush(&prod, &shared, &mut flush_ring);
+                    shared.wake_sink();
                     preload_gen = preload_gen.wrapping_add(1);
                     preload_inflight_id = None;
                     dj_proc = None;
@@ -1014,6 +1052,12 @@ fn decoder_loop(
                     has_active_track.store(false, Ordering::Release);
                     speed_pitch.reset();
                     reset_position_seqlock(&pos_seq, &base_pos_frames, &shared.played_frames, 0);
+                    if mix_out_buf.capacity() > 65536 {
+                        mix_out_buf = Vec::with_capacity(8192);
+                    }
+                    if scaled_buf.capacity() > 65536 {
+                        scaled_buf = Vec::with_capacity(8192);
+                    }
                     let mut t = telemetry.lock();
                     t.track_id = None;
                     t.stream_quality = None;
@@ -1049,37 +1093,90 @@ fn decoder_loop(
                             );
                             let cur_secs = cur_frames as f64 / OUTPUT_SAMPLE_RATE as f64;
                             if let Ok(frame_pos) = dec.seek(cur_secs) {
-                                shared.flush_requested.store(true, Ordering::Release);
+                                request_ring_flush(&prod, &shared, &mut flush_ring);
                                 reset_position_seqlock(
                                     &pos_seq,
                                     &base_pos_frames,
                                     &shared.played_frames,
                                     frame_pos,
                                 );
-                                flush_ring = true;
                             }
                         }
                     let mut t = telemetry.lock();
                     t.speed = new_s;
                     t.pitch_semitones = new_p;
                 }
-                Ok(AudioCommand::SetPlaying(_))
-                | Ok(AudioCommand::SetVolume(_))
+                Ok(AudioCommand::SetPlaying(p)) => {
+                    if p && shared.flush_requested.load(Ordering::Acquire) {
+                        flush_ring = true;
+                    }
+                }
+                Ok(AudioCommand::SetVolume(_))
                 | Ok(AudioCommand::SetMuted(_))
                 | Ok(AudioCommand::SetEq(_)) => {}
                 Err(TryRecvError::Empty) => break,
             }
         }
 
+        // Park at 0 Hz when idle or paused with ringbuf full / at EOF (zero 4ms/25ms spin!).
+        let is_playing = shared.playing.load(Ordering::Acquire);
+        let ring_full = prod.vacant_len() < 2048;
+        let at_eof = active.as_ref().is_some_and(|d| d.eof);
+        let should_park = active.is_none()
+            || (!is_playing
+                && !flush_ring
+                && !manual_mix_now
+                && (ring_full || (at_eof && !speed_pitch.has_pending())));
+        if should_park {
+            if active.is_none() {
+                if mix_out_buf.capacity() > 65536 {
+                    mix_out_buf = Vec::with_capacity(8192);
+                }
+                if scaled_buf.capacity() > 65536 {
+                    scaled_buf = Vec::with_capacity(8192);
+                }
+            }
+            if preload_inflight_id.is_some() {
+                match cmd_rx.recv_timeout(Duration::from_millis(250)) {
+                    Ok(c) => pending_cmd = Some(c),
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        shared.playing.store(false, Ordering::Release);
+                        shared.wake_sink();
+                        return;
+                    }
+                }
+            } else {
+                match cmd_rx.recv() {
+                    Ok(c) => pending_cmd = Some(c),
+                    Err(_) => {
+                        shared.playing.store(false, Ordering::Release);
+                        shared.wake_sink();
+                        return;
+                    }
+                }
+            }
+            continue;
+        }
+
         if flush_ring {
-            // Wait for the real-time audio sink to consume the flush flag while playing so
+            // Wait for the real-time audio sink to consume the flush flag while active so
             // fresh samples are never discarded by a delayed flush across large buffers.
-            if shared.playing.load(Ordering::Acquire) {
+            if shared.stream_playing.load(Ordering::Acquire) {
                 for _ in 0..40 {
-                    if !shared.flush_requested.load(Ordering::Acquire) {
+                    if !shared.flush_requested.load(Ordering::Acquire)
+                        || !shared.stream_playing.load(Ordering::Acquire)
+                    {
                         break;
                     }
                     std::thread::sleep(Duration::from_millis(2));
+                }
+            }
+            if shared.flush_requested.load(Ordering::Acquire) {
+                let _flush_guard = shared.flush_sync.lock();
+                if shared.flush_requested.swap(false, Ordering::AcqRel) {
+                    let stale = prod.occupied_len();
+                    shared.skip_stale_samples.store(stale, Ordering::Release);
                 }
             }
             flush_ring = false;
@@ -1629,14 +1726,24 @@ fn decoder_loop(
                         std::thread::sleep(Duration::from_millis(3));
                         continue;
                     }
+                    // Do not finish a track while paused; park at 0 Hz on the next iteration.
+                    if !shared.playing.load(Ordering::Acquire) {
+                        continue;
+                    }
                     // Wait for ringbuf to finish playing out remaining buffered samples
-                    if prod.occupied_len() > 256 && shared.playing.load(Ordering::Acquire) {
+                    if prod.occupied_len() > 256 {
                         std::thread::sleep(Duration::from_millis(10));
                         continue;
                     }
                     active = None;
+                    preloaded = None;
+                    active_neural = None;
+                    pending_neural = None;
+                    dj_proc = None;
+                    preload_inflight_id = None;
                     has_active_track.store(false, Ordering::Release);
                     shared.playing.store(false, Ordering::Release);
+                    shared.wake_sink();
                     let mut t = telemetry.lock();
                     t.track_id = None;
                     t.stream_quality = None;
@@ -1648,8 +1755,14 @@ fn decoder_loop(
             Err(e) => {
                 tracing::error!("Audio decode error: {e:#}");
                 active = None;
+                preloaded = None;
+                active_neural = None;
+                pending_neural = None;
+                dj_proc = None;
+                preload_inflight_id = None;
                 has_active_track.store(false, Ordering::Release);
                 shared.playing.store(false, Ordering::Release);
+                shared.wake_sink();
                 let mut t = telemetry.lock();
                 t.track_id = None;
                 t.stream_quality = None;
@@ -1878,5 +1991,167 @@ mod tests {
             format_stream_quality(&cp_opus, None, 180_000).as_deref(),
             Some("OPUS")
         );
+    }
+
+    #[test]
+    fn paused_seek_preserves_post_seek_audio_and_position_without_wipe() {
+        use super::AudioCommand;
+        use crate::sink::{render_audio_block, OutputShared};
+        use crate::source::TrackMediaInput;
+        use ringbuf::traits::{Observer, Split};
+        use ringbuf::HeapRb;
+        use std::io::Write;
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        use std::sync::{mpsc, Arc};
+        use std::time::{Duration, Instant};
+
+        // Write a 3.5-second 48 kHz stereo 16-bit PCM WAV:
+        //   [0.0s .. 1.8s) -> ~0.1 amplitude
+        //   [1.8s .. 3.5s) -> ~0.7 amplitude
+        let sr = OUTPUT_SAMPLE_RATE;
+        let total_frames = (sr as usize * 7) / 2; // 3.5s = 168_000 frames
+        let split_frame = (sr as usize * 9) / 5; // 1.8s = 86_400 frames
+        let data_bytes = (total_frames * 2 * 2) as u32;
+        let wav_path = std::env::temp_dir().join(format!(
+            "noctune-paused-seek-{}-{}.wav",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        {
+            let mut f = std::fs::File::create(&wav_path).unwrap();
+            f.write_all(b"RIFF").unwrap();
+            f.write_all(&(36 + data_bytes).to_le_bytes()).unwrap();
+            f.write_all(b"WAVEfmt ").unwrap();
+            f.write_all(&16u32.to_le_bytes()).unwrap();
+            f.write_all(&1u16.to_le_bytes()).unwrap(); // PCM
+            f.write_all(&2u16.to_le_bytes()).unwrap(); // stereo
+            f.write_all(&sr.to_le_bytes()).unwrap();
+            f.write_all(&(sr * 4).to_le_bytes()).unwrap();
+            f.write_all(&4u16.to_le_bytes()).unwrap();
+            f.write_all(&16u16.to_le_bytes()).unwrap();
+            f.write_all(b"data").unwrap();
+            f.write_all(&data_bytes.to_le_bytes()).unwrap();
+            let lo = (0.1f32 * 32767.0).round() as i16;
+            let hi = (0.7f32 * 32767.0).round() as i16;
+            let mut buf = Vec::with_capacity(total_frames * 4);
+            for frame in 0..total_frames {
+                let s = if frame < split_frame { lo } else { hi };
+                let bytes = s.to_le_bytes();
+                buf.extend_from_slice(&bytes);
+                buf.extend_from_slice(&bytes);
+            }
+            f.write_all(&buf).unwrap();
+        }
+
+        let rb = HeapRb::<f32>::new(super::RINGBUF_SAMPLES);
+        let (prod, mut cons) = rb.split();
+        let shared = Arc::new(OutputShared::new(1.0));
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let telemetry = Arc::new(parking_lot::Mutex::new(AudioTelemetry::default()));
+        let base_pos_frames = Arc::new(AtomicU64::new(0));
+        let pos_seq = Arc::new(AtomicU64::new(0));
+        let has_active_track = Arc::new(AtomicBool::new(false));
+
+        let dec_handle = {
+            let s = shared.clone();
+            let t = telemetry.clone();
+            let b = base_pos_frames.clone();
+            let q = pos_seq.clone();
+            let a = has_active_track.clone();
+            std::thread::spawn(move || {
+                super::decoder_loop(cmd_rx, prod, s, t, b, q, a);
+            })
+        };
+
+        let req = super::PlayTrackRequest {
+            track_id: "test-wav".into(),
+            media: TrackMediaInput::LocalFile {
+                path: wav_path.clone(),
+                codec_hint: Some("wav".into()),
+            },
+            duration_ms: 3500,
+            r128_lufs: None,
+            r128_peak: None,
+            start_playing: false,
+            start_position_secs: 0.0,
+            dj_analysis: None,
+        };
+        cmd_tx.send(AudioCommand::LoadTrack(req)).unwrap();
+
+        // Wait until paused decoder fills the ringbuffer with ~0.1 pre-seek audio.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while cons.occupied_len() < 130_000 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            cons.occupied_len() >= 130_000,
+            "decoder did not prefill ringbuf while paused: {}",
+            cons.occupied_len()
+        );
+
+        // Drain ~48_000 samples (0.5s) via render_audio_block as if played briefly, then pause.
+        shared.playing.store(true, Ordering::Release);
+        shared.stream_playing.store(true, Ordering::Release);
+        let mut out = vec![0.0f32; 2048];
+        for _ in 0..24 {
+            render_audio_block(&mut cons, &shared, &mut out);
+        }
+        shared.playing.store(false, Ordering::Release);
+        shared.stream_playing.store(false, Ordering::Release);
+        // Settle DSP play_env to 0 while paused
+        for _ in 0..8 {
+            render_audio_block(&mut cons, &shared, &mut out);
+        }
+        std::thread::sleep(Duration::from_millis(30));
+
+        // Now ringbuf has pre-seek (~0.1) samples AND free space. Seek to 2.0s while paused!
+        cmd_tx.send(AudioCommand::SeekSecs(2.0)).unwrap();
+        let seek_deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < seek_deadline {
+            let frames = super::read_consistent_frames(&pos_seq, &base_pos_frames, &shared.played_frames);
+            if frames >= sr as u64 * 2 && cons.occupied_len() >= 120_000 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            !shared.flush_requested.load(Ordering::Acquire),
+            "paused seek must not arm flush_requested to wipe future samples"
+        );
+        assert!(
+            shared.skip_stale_samples.load(Ordering::Acquire) > 0,
+            "paused seek should record exact stale sample count to skip"
+        );
+
+        // Resume playback and immediately read blocks from render_audio_block!
+        shared.playing.store(true, Ordering::Release);
+        shared.stream_playing.store(true, Ordering::Release);
+        let _ = cmd_tx.send(AudioCommand::SetPlaying(true));
+
+        // First 2 blocks include the 8ms fade-in ramp; block 3 must be steady post-seek ~0.7 PCM!
+        for _ in 0..2 {
+            render_audio_block(&mut cons, &shared, &mut out);
+        }
+        render_audio_block(&mut cons, &shared, &mut out);
+
+        let min_abs = out.iter().map(|s| s.abs()).fold(f32::INFINITY, f32::min);
+        assert!(
+            min_abs > 0.5,
+            "expected post-seek ~0.7 audio without wipe/underrun or stale ~0.1 leak, got min_abs={min_abs}"
+        );
+        let pos_secs = super::read_consistent_frames(&pos_seq, &base_pos_frames, &shared.played_frames)
+            as f64
+            / sr as f64;
+        assert!(
+            (2.0..=2.2).contains(&pos_secs),
+            "expected position_secs right after 2.0s seek, got {pos_secs}"
+        );
+
+        let _ = cmd_tx.send(AudioCommand::Shutdown);
+        let _ = dec_handle.join();
+        let _ = std::fs::remove_file(&wav_path);
     }
 }

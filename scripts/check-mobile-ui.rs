@@ -3,6 +3,45 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+const CONTROL_TYPES: &[&str] = &[
+    "IvoryBtn",
+    "MatteBtn",
+    "DestructiveBtn",
+    "PlayerRail",
+    "SubtleBtn",
+    "VioletBtn",
+    "GoldBtn",
+    "AccentBtn",
+    "GlassPill",
+    "SegBtn",
+    "SegChip",
+    "Preference",
+    "TabItem",
+    "Band",
+    "ChoiceButton",
+    "SheetActionRow",
+];
+
+const INTERACTIVE_TOUCH_CONTROLS: &[&str] = &[
+    "TabItem",
+    "TrackAction",
+    "HeaderIcon",
+    "IvoryBtn",
+    "MatteBtn",
+    "DestructiveBtn",
+    "SubtleBtn",
+    "VioletBtn",
+    "GoldBtn",
+    "AccentBtn",
+    "GlassPill",
+    "SegBtn",
+    "SegChip",
+    "Preference",
+    "ChoiceButton",
+    "SheetActionRow",
+    "PlayerRail",
+];
+
 fn collect_rs(dir: &Path, out: &mut Vec<PathBuf>) {
     let mut entries: Vec<PathBuf> = fs::read_dir(dir)
         .unwrap()
@@ -18,16 +57,153 @@ fn collect_rs(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
+fn extract_brace_block(text: &str, open_brace_idx: usize) -> &str {
+    let mut depth = 0usize;
+    for (off, ch) in text[open_brace_idx..].char_indices() {
+        match ch {
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return &text[open_brace_idx..=open_brace_idx + off];
+                }
+            }
+            _ => {}
+        }
+    }
+    &text[open_brace_idx..]
+}
+
+fn strip_inline_braces(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut depth = 0usize;
+    for ch in line.chars() {
+        if ch == '{' {
+            if depth == 0 {
+                out.push_str("{}");
+            }
+            depth += 1;
+        } else if ch == '}' {
+            depth = depth.saturating_sub(1);
+        } else if depth == 0 {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn parse_number_prefix(s: &str) -> Option<f64> {
+    let trimmed = s.trim_start();
+    let end = trimmed
+        .find(|c: char| !c.is_ascii_digit() && c != '.')
+        .unwrap_or(trimmed.len());
+    if end == 0 {
+        return None;
+    }
+    trimmed[..end].parse::<f64>().ok()
+}
+
+fn parse_hex_literal(s: &str) -> Option<u32> {
+    let trimmed = s.trim_start();
+    let hex = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))?;
+    let end = hex
+        .find(|c: char| !c.is_ascii_hexdigit())
+        .unwrap_or(hex.len());
+    if end == 0 {
+        return None;
+    }
+    u32::from_str_radix(&hex[..end], 16).ok()
+}
+
+fn srgb_to_linear(channel: u8) -> f64 {
+    let v = f64::from(channel) / 255.0;
+    if v <= 0.04045 {
+        v / 12.92
+    } else {
+        ((v + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn relative_luminance(rgb: u32) -> f64 {
+    let r = srgb_to_linear(((rgb >> 16) & 0xff) as u8);
+    let g = srgb_to_linear(((rgb >> 8) & 0xff) as u8);
+    let b = srgb_to_linear((rgb & 0xff) as u8);
+    0.2126 * r + 0.7152 * g + 0.0722 * b
+}
+
+fn wcag_contrast(fg: u32, bg: u32) -> f64 {
+    let l1 = relative_luminance(fg);
+    let l2 = relative_luminance(bg);
+    let (hi, lo) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+fn extract_palette_field_hex(block: &str, field: &str) -> Option<u32> {
+    let marker = format!("{field}:");
+    let idx = block.find(&marker)?;
+    parse_hex_literal(&block[idx + marker.len()..])
+}
+
+fn extract_theme_srgb(theme_src: &str, token: &str) -> Option<u32> {
+    let marker = format!("{token}:");
+    for (idx, _) in theme_src.match_indices(&marker) {
+        let rest = theme_src[idx + marker.len()..].trim_start();
+        if let Some(inner) = rest.strip_prefix("srgb(") {
+            if let Some(val) = parse_hex_literal(inner) {
+                return Some(val);
+            }
+        }
+    }
+    None
+}
+
+fn extract_string_literals(code: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let chars: Vec<char> = code.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '"' {
+            i += 1;
+            let mut lit = String::new();
+            while i < chars.len() {
+                if chars[i] == '\\' && i + 1 < chars.len() {
+                    lit.push(chars[i]);
+                    lit.push(chars[i + 1]);
+                    i += 2;
+                    continue;
+                }
+                if chars[i] == '"' {
+                    break;
+                }
+                lit.push(chars[i]);
+                i += 1;
+            }
+            out.push(lit);
+        }
+        i += 1;
+    }
+    out
+}
+
 fn main() {
     let mut files = Vec::new();
     collect_rs(Path::new("crates/noctune-mobile/src"), &mut files);
-    let src = files
+    let file_texts: Vec<(PathBuf, String)> = files
         .iter()
-        .map(|p| fs::read_to_string(p).unwrap())
+        .map(|p| (p.clone(), fs::read_to_string(p).unwrap()))
+        .collect();
+    let src = file_texts
+        .iter()
+        .map(|(_, s)| s.as_str())
         .collect::<Vec<_>>()
         .join("\n");
     let studio = include_str!("../crates/noctune-mobile/src/screens/studio.rs");
     let queue_page = include_str!("../crates/noctune-mobile/src/screens/queue.rs");
+    let screens_mod = include_str!("../crates/noctune-mobile/src/screens/mod.rs");
+    let theme_src = include_str!("../crates/noctune-mobile/src/theme.rs");
+    let palette_src = include_str!("../crates/noctune-cache/src/palette.rs");
     assert!(queue_page.contains("queue_list :=") && !queue_page.contains("btn_dj_toggle :="));
 
     let mut declared = BTreeMap::new();
@@ -71,20 +247,9 @@ fn main() {
         assert!(used[tab] >= 2, "Missing selection or tap for {tab}");
     }
     for (&name, &ty) in &declared {
-        if matches!(
-            ty,
-            "SubtleBtn"
-                | "VioletBtn"
-                | "GoldBtn"
-                | "AccentBtn"
-                | "GlassPill"
-                | "SegBtn"
-                | "SegChip"
-                | "Preference"
-                | "TabItem"
-                | "Band"
-        ) {
-            assert!(used.contains_key(name), "Unreferenced control {name}");
+        let base_ty = ty.strip_prefix("mod.widgets.").unwrap_or(ty);
+        if name.starts_with(|c: char| c.is_ascii_lowercase()) && CONTROL_TYPES.contains(&base_ty) {
+            assert!(used.contains_key(name), "Unreferenced control {name} ({ty})");
         }
         if name.starts_with("opt_") {
             assert_eq!(
@@ -139,5 +304,215 @@ fn main() {
         );
     }
     assert!(Path::new("docs/noctune-mobile.png").is_file());
-    println!("Mobile UI checks passed, {} widget names", declared.len());
+
+    // 1. Monolith minimum font size (>= 11.0 dp)
+    let mut font_count = 0usize;
+    for (path, text) in &file_texts {
+        for (line_idx, line) in text.lines().enumerate() {
+            for (pos, _) in line.match_indices("font_size:") {
+                let prev = line[..pos].chars().next_back();
+                if prev.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_') {
+                    continue;
+                }
+                let val = parse_number_prefix(&line[pos + "font_size:".len()..])
+                    .unwrap_or_else(|| {
+                        panic!("Unparseable font_size at {}:{}", path.display(), line_idx + 1)
+                    });
+                assert!(
+                    val >= 11.0,
+                    "Font size < 11.0 dp at {}:{}: {}",
+                    path.display(),
+                    line_idx + 1,
+                    val
+                );
+                font_count += 1;
+            }
+        }
+    }
+    assert!(font_count > 0, "No font_size declarations found");
+
+    // 2. Monolith minimum touch target (>= 48.0 dp)
+    let min_touch_marker = "pub const MIN_TOUCH_DP: f64 =";
+    let min_touch_idx = src
+        .find(min_touch_marker)
+        .expect("Missing MIN_TOUCH_DP constant");
+    let min_touch = parse_number_prefix(&src[min_touch_idx + min_touch_marker.len()..])
+        .expect("Unparseable MIN_TOUCH_DP");
+    assert!(min_touch >= 48.0, "MIN_TOUCH_DP < 48.0: {min_touch}");
+
+    for (path, text) in &file_texts {
+        for (idx, _) in text.match_indices('{') {
+            let line_start = text[..idx].rfind('\n').map_or(0, |p| p + 1);
+            let header = text[line_start..idx].trim();
+            let is_def = header
+                .strip_prefix("mod.widgets.")
+                .and_then(|s| s.split('=').next())
+                .map(str::trim)
+                .is_some_and(|name| INTERACTIVE_TOUCH_CONTROLS.contains(&name));
+            let is_callsite = header.split(":=").nth(1).is_some_and(|rhs| {
+                let lhs = header.split(":=").next().unwrap().trim();
+                let rhs_ty = rhs.trim().strip_prefix("mod.widgets.").unwrap_or(rhs.trim());
+                lhs.starts_with(|c: char| c.is_ascii_lowercase())
+                    && INTERACTIVE_TOUCH_CONTROLS.contains(&rhs_ty)
+            });
+            if !is_def && !is_callsite {
+                continue;
+            }
+            let block = extract_brace_block(text, idx);
+            let block_line = text[..idx].matches('\n').count() + 1;
+            let mut depth = 0usize;
+            for line in block.lines() {
+                if depth == 1 {
+                    let stripped = strip_inline_braces(line);
+                    if !stripped.contains(":=") {
+                        for (hpos, _) in stripped.match_indices("height:") {
+                            let prev = stripped[..hpos].chars().next_back();
+                            if prev.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_') {
+                                continue;
+                            }
+                            if let Some(hval) =
+                                parse_number_prefix(&stripped[hpos + "height:".len()..])
+                            {
+                                assert!(
+                                    hval >= 48.0,
+                                    "Touch target height < 48.0 dp at {}:{} ({header}): {hval}",
+                                    path.display(),
+                                    block_line
+                                );
+                            }
+                        }
+                    }
+                }
+                depth += line.matches('{').count();
+                depth = depth.saturating_sub(line.matches('}').count());
+            }
+        }
+    }
+
+    // 3. Monolith WCAG AA contrast (>= 5.0:1) from palette.rs and theme.rs
+    let amber_idx = palette_src
+        .find("id: \"amber\"")
+        .expect("Missing amber preset in palette.rs");
+    let amber_block = &palette_src[amber_idx..];
+    let amber_hex = extract_palette_field_hex(amber_block, "primary_hex")
+        .expect("Missing amber primary_hex");
+    let mint_palette_hex = extract_palette_field_hex(amber_block, "secondary_hex")
+        .expect("Missing amber secondary_hex");
+
+    let monolith_idx = palette_src
+        .find("id: \"monolith\"")
+        .expect("Missing monolith preset in palette.rs");
+    let monolith_block = &palette_src[monolith_idx..];
+    let bg_outer_hex =
+        extract_palette_field_hex(monolith_block, "outer_hex").expect("Missing monolith outer_hex");
+    let bg_card_hex =
+        extract_palette_field_hex(monolith_block, "card_hex").expect("Missing monolith card_hex");
+    assert_eq!(bg_outer_hex, 0x08080a);
+    assert_eq!(bg_card_hex, 0x111114);
+
+    let text_primary = extract_theme_srgb(theme_src, "text_primary").expect("Missing text_primary");
+    let text_secondary =
+        extract_theme_srgb(theme_src, "text_secondary").expect("Missing text_secondary");
+    let text_muted = extract_theme_srgb(theme_src, "text_muted").expect("Missing text_muted");
+    let danger_fg = extract_theme_srgb(theme_src, "danger_fg").expect("Missing danger_fg");
+    let mint_theme = extract_theme_srgb(theme_src, "mint").expect("Missing mint");
+    assert_eq!(mint_theme, mint_palette_hex);
+
+    let monolith_fgs = [
+        ("text_primary", text_primary, 0xf3efe8),
+        ("text_secondary", text_secondary, 0x9c9891),
+        ("text_muted", text_muted, 0x8a8680),
+        ("amber", amber_hex, 0xff6b2c),
+        ("mint", mint_theme, 0x38d9a9),
+        ("danger_fg", danger_fg, 0xf06a6a),
+    ];
+    for (name, actual, expected) in monolith_fgs {
+        assert_eq!(actual, expected, "Monolith token {name} mismatch");
+        for (bg_name, bg_hex) in [("bg_outer", bg_outer_hex), ("bg_card", bg_card_hex)] {
+            let ratio = wcag_contrast(actual, bg_hex);
+            assert!(
+                ratio >= 5.0,
+                "WCAG contrast {name} (0x{actual:06x}) on {bg_name} (0x{bg_hex:06x}) = {ratio:.2} < 5.0"
+            );
+        }
+    }
+
+    // 4. PlayerRail presence on NowPlayingResponsive, QueuePage, DjPage, EqualizerPage
+    for (rel_path, page_name, rail_name, check_outside_scroll) in [
+        ("crates/noctune-mobile/src/screens/player.rs", "NowPlayingResponsive", "np_rail", false),
+        ("crates/noctune-mobile/src/screens/queue.rs", "QueuePage", "queue_rail", false),
+        ("crates/noctune-mobile/src/screens/dj.rs", "DjPage", "dj_rail", true),
+        ("crates/noctune-mobile/src/screens/equalizer.rs", "EqualizerPage", "eq_rail", true),
+    ] {
+        let (_, page_text) = file_texts
+            .iter()
+            .find(|(p, _)| p == Path::new(rel_path))
+            .unwrap_or_else(|| panic!("Missing {rel_path}"));
+        let marker = format!("mod.widgets.{page_name} =");
+        let start = page_text
+            .find(&marker)
+            .unwrap_or_else(|| panic!("Missing {page_name} in {rel_path}"));
+        let open_rel = page_text[start..]
+            .find('{')
+            .unwrap_or_else(|| panic!("Missing body for {page_name}"));
+        let page_block = extract_brace_block(page_text, start + open_rel);
+        let has_rail = page_block.contains(&format!("{rail_name} := PlayerRail{{"))
+            || page_block.contains(&format!("{rail_name} := mod.widgets.PlayerRail{{"));
+        assert!(has_rail, "Missing {rail_name} := PlayerRail{{}} in {page_name}");
+        if check_outside_scroll {
+            let mut depth = 0usize;
+            let mut found_at_depth1 = false;
+            for line in page_block.lines() {
+                if depth == 1
+                    && (line.contains(&format!("{rail_name} := PlayerRail{{"))
+                        || line.contains(&format!("{rail_name} := mod.widgets.PlayerRail{{")))
+                {
+                    found_at_depth1 = true;
+                }
+                depth += line.matches('{').count();
+                depth = depth.saturating_sub(line.matches('}').count());
+            }
+            assert!(
+                found_at_depth1,
+                "{rail_name} in {page_name} must be pinned outside ScrollYView"
+            );
+        }
+    }
+
+    // 5. Frameless MonolithDeck navigation (no NavMarker in bottom_nav)
+    let nav_idx = screens_mod
+        .find("bottom_nav :=")
+        .expect("Missing bottom_nav in screens/mod.rs");
+    let nav_open = screens_mod[nav_idx..].find('{').unwrap();
+    let nav_block = extract_brace_block(screens_mod, nav_idx + nav_open);
+    assert!(
+        !nav_block.contains("NavMarker"),
+        "bottom_nav must not use NavMarker pill boxes"
+    );
+
+    // 6. Forbidden internal protocol jargon in user-facing UI strings
+    let forbidden_jargon = ["p2p quic", "nostr e2e", "pure rust", "реле 5/5"];
+    for (path, text) in &file_texts {
+        for (line_idx, line) in text.lines().enumerate() {
+            let code = line.split("//").next().unwrap_or("");
+            for lit in extract_string_literals(code) {
+                let lower = lit.to_lowercase();
+                for term in forbidden_jargon {
+                    assert!(
+                        !lower.contains(term),
+                        "Forbidden UI jargon '{term}' at {}:{}: {:?}",
+                        path.display(),
+                        line_idx + 1,
+                        lit
+                    );
+                }
+            }
+        }
+    }
+
+    println!(
+        "Mobile UI checks passed, {} widget names, {} font_size checks, Monolith invariants OK",
+        declared.len(),
+        font_count
+    );
 }

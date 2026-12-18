@@ -1,0 +1,13 @@
+wait_frame
+resize 360 780
+sleep_frames 10
+wait_gpu
+query ui
+expect "Noctune Jam"
+expect "NOCT-4829-LIVE"
+expect "ПРЯМОЕ СОЕДИНЕНИЕ"
+snapshot jam-360
+resize 320 680
+sleep_frames 10
+wait_gpu
+snapshot jam-320

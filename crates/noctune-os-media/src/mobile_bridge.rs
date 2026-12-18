@@ -29,6 +29,7 @@ pub struct MobilePlaybackSnapshot {
     pub art_url: String,
     pub position_ms: i64,
     pub duration_ms: i64,
+    pub speed: f32,
     pub is_liked: bool,
     pub can_next: bool,
     pub can_prev: bool,
@@ -60,6 +61,28 @@ struct BridgeState {
 }
 
 static BRIDGE: OnceLock<RwLock<BridgeState>> = OnceLock::new();
+static SERVICE_START_HOOK: OnceLock<fn()> = OnceLock::new();
+static SERVICE_NOTIFY_HOOK: OnceLock<fn()> = OnceLock::new();
+
+pub fn set_service_start_hook(hook: fn()) {
+    let _ = SERVICE_START_HOOK.set(hook);
+}
+
+pub fn set_service_notify_hook(hook: fn()) {
+    let _ = SERVICE_NOTIFY_HOOK.set(hook);
+}
+
+pub fn request_playback_service_start() {
+    if let Some(hook) = SERVICE_START_HOOK.get() {
+        hook();
+    }
+}
+
+pub fn notify_playback_service_if_alive() {
+    if let Some(hook) = SERVICE_NOTIFY_HOOK.get() {
+        hook();
+    }
+}
 
 fn state() -> &'static RwLock<BridgeState> {
     BRIDGE.get_or_init(|| {

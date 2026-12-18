@@ -14,8 +14,10 @@ pub use lists::{
     SearchList,
 };
 pub use primitives::{
-    set_seg_active, set_switch_visual, set_tab_visual, tint, tint_with_border, ArtCard,
-    DrawMiniProgressBar, MiniProgressBar,
+    apply_player_rail_palette, handle_player_rail_actions, set_player_rail_active, set_seg_active,
+    set_switch_visual, set_tab_visual, tint, tint_with_border, ArtCard, DjCurveCanvas,
+    DrawDjCurve, DrawEnergyBar, DrawMiniProgressBar, EnergyArcViz, MiniProgressBar,
+    PlayerRailTarget, PLAYER_RAIL_ITEMS,
 };
 pub use seek_bar::{DrawSeekBar, EqSlider, SeekBar, SeekBarAction, TRACK_PAD};
 pub use touch_pad::{contact, tapped, touch_action, DrawPress, TouchAction, TouchPad};
@@ -47,13 +49,26 @@ mod tests {
             HourChart{}
             HourChart{ equalizer: true }
             SeekBar{}
+            SeekBar{ waveform: true }
             MiniProgressBar{}
+            IvoryBtn{ content.label.text: "Ivory" }
+            MatteBtn{ content.label.text: "Matte" }
             AccentBtn{ content.label.text: "OK" }
             SubtleBtn{ content.label.text: "Subtle" }
             VioletBtn{ content.label.text: "Violet" }
             DestructiveBtn{ content.label.text: "Delete" }
             GlassPill{ content.label.text: "Pill" }
             GoldBtn{ content.label.text: "Gold" }
+            PlayerRail{}
+            DjCurveView{}
+            EnergyArcViz{}
+            IconFolder{}
+            IconStats{}
+            IconSpark{}
+            IconWave{}
+            IconCopy{}
+            IconMoon{}
+            IconMoreDots{}
             SegBtn{}
             SegChip{}
             TextField{}

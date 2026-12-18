@@ -1,15 +1,15 @@
-//! Overlays: ChoiceSheet (with SheetMotion & faded choice_scrim), TrackActionsSheet,
-//! bottom-aligned non-overlapping ToastBar, and dismissible AuthOverlay.
+//! Overlays (M15 & M16): TrackActionsSheet with inline SleepStrip, ChoiceSheet, ToastBar, and AuthOverlay.
 
 use crate::gestures::Contact;
 use crate::motion::{sheet_target_height, SheetMotion};
 use crate::runtime;
-use crate::state::{render_snapshot, ChoiceEntry, MobileState, UiAction};
+use crate::state::{render_snapshot, ChoiceEntry, ChoiceValue, MobileState, UiAction};
 use crate::theme::ThemePalette;
+use crate::widgets::lists::visible_cover;
 use crate::widgets::primitives::{tint, tint_with_border};
 use crate::widgets::touch_pad::{contact, tapped};
 use makepad_widgets::*;
-use noctune_api::Track;
+use noctune_api::{AudioQuality, Track};
 use noctune_core::{JamRole, PlayerCore};
 use std::sync::Arc;
 
@@ -18,15 +18,75 @@ pub(crate) struct SheetDriver {
     pub frame: Option<NextFrame>,
 }
 
+const SLEEP_STRIP_BTNS: [(&[LiveId], Option<u64>); 5] = [
+    (ids!(sleep_after), None),
+    (ids!(sleep_15), Some(15)),
+    (ids!(sleep_30), Some(30)),
+    (ids!(sleep_45), Some(45)),
+    (ids!(sleep_60), Some(60)),
+];
+
 script_mod! {
     use mod.prelude.widgets.*
     use mod.widgets.*
+
+    mod.widgets.SheetActionRow = View{
+        width: Fill height: 48
+        flow: Overlay
+        cursor: MouseCursor.Hand
+        row_shell := View{
+            width: Fill height: Fill flow: Down spacing: 0
+            row_body := View{
+                width: Fill height: Fill
+                flow: Right spacing: 12
+                align: Align{y: 0.5}
+                icon := View{
+                    width: 22 height: 22
+                    align: Center
+                }
+                label := Label{
+                    width: Fill padding: 0
+                    max_lines: 1 text_overflow: Ellipsis
+                    text: ""
+                    draw_text.color: #xf3efe8
+                    draw_text.text_style: theme.font_regular{font_size: 14.5}
+                }
+                meta := Label{
+                    width: Fit padding: 0
+                    max_lines: 1 text_overflow: Ellipsis
+                    align: Align{x: 1.0}
+                    text: ""
+                    draw_text.color: #xff6b2c
+                    draw_text.text_style: theme.font_code{font_size: 11.0}
+                }
+            }
+            div_wrap := View{
+                width: Fill height: 1
+                padding: Inset{left: 34}
+                div := SolidView{ width: Fill height: 1 draw_bg.color: #xffffff0f }
+            }
+        }
+        press_pad := mod.widgets.TouchPad{ width: Fill height: Fill radius: 6.0 }
+    }
+
+    mod.widgets.SleepStripBtn = TabItem{
+        width: Fill height: 48
+        label := Label{
+            padding: 0
+            max_lines: 1 text_overflow: Ellipsis
+            align: Align{x: 0.5}
+            text: ""
+            draw_text.color: #x9c9891
+            draw_text.text_style: theme.font_code{font_size: 11.0}
+        }
+        press_pad := mod.widgets.TouchPad{ width: Fill height: Fill radius: 6.0 }
+    }
 
     mod.widgets.TrackActionsSheet = SolidView{
         visible: false
         width: Fill height: Fill
         flow: Down
-        draw_bg.color: #x00000099
+        draw_bg.color: #x08080ad8
 
         actions_scrim := View{
             flow: Overlay
@@ -37,36 +97,144 @@ script_mod! {
 
         track_actions_panel := RoundedView{
             width: Fill height: Fit
-            flow: Down spacing: 6
-            draw_bg.border_radius: 12.0
-            draw_bg.border_size: 1.0
-            draw_bg.border_color: #x342f3c
-            draw_bg.color: #x211e26
+            flow: Down spacing: 0
+            draw_bg.border_radius: 11.0
+            draw_bg.border_size: 0.0
+            draw_bg.border_color: #x00000000
+            draw_bg.color: #x111114
             padding: Inset{
-                top: 20
-                bottom: mod.widgets.SAFE_INSET_PAD_BOTTOM + 12.0
-                left: mod.widgets.SAFE_INSET_PAD_LEFT + 18.0
-                right: mod.widgets.SAFE_INSET_PAD_RIGHT + 18.0
+                top: 8
+                bottom: mod.widgets.SAFE_INSET_PAD_BOTTOM + 10.0
+                left: mod.widgets.SAFE_INSET_PAD_LEFT + 24.0
+                right: mod.widgets.SAFE_INSET_PAD_RIGHT + 24.0
             }
+
             View{
-                width: Fill height: Fit flow: Down spacing: 8
-                action_title := Label{
-                    width: Fill padding: 0 max_lines: 2 text_overflow: Ellipsis
-                    text: "" draw_text.color: #xffffff
-                    draw_text.text_style: theme.font_bold{font_size: 21.0}
+                width: Fill height: 12
+                align: Align{x: 0.5 y: 0.2}
+                RoundedView{ width: 36 height: 3 draw_bg.color: #xffffff36 draw_bg.border_radius: 0.75 }
+            }
+
+            View{
+                width: Fill height: Fit
+                padding: Inset{top: 4 bottom: 10}
+                flow: Right spacing: 12
+                align: Align{y: 0.5}
+
+                action_cover_wrap := RoundedView{
+                    width: 44 height: 44 flow: Overlay align: Center padding: 0
+                    draw_bg.color: #x18181c
+                    draw_bg.border_radius: 2.5
+                    draw_bg.border_size: 0.0
+                    draw_bg.border_color: #x00000000
+                    placeholder := View{
+                        visible: true width: Fit height: Fit
+                        mod.widgets.Record{ width: 28 height: 28 }
+                    }
+                    action_cover := Image{
+                        visible: false
+                        width: Fill height: Fill
+                        fit: ImageFit.CropToFill
+                        draw_bg.border_radius: 2.5
+                    }
                 }
-                action_artist := Label{
-                    width: Fill padding: 0 max_lines: 1 text_overflow: Ellipsis
-                    text: "" draw_text.color: #xb7b4cd
-                    draw_text.text_style: theme.font_regular{font_size: 15.0}
+
+                View{
+                    width: Fill height: Fit flow: Down spacing: 2
+                    action_title := Label{
+                        width: Fill padding: 0 max_lines: 1 text_overflow: Ellipsis
+                        text: "" draw_text.color: #xf3efe8
+                        draw_text.text_style: theme.font_bold{font_size: 16.0}
+                    }
+                    action_artist := Label{
+                        width: Fill padding: 0 max_lines: 1 text_overflow: Ellipsis
+                        text: "" draw_text.color: #x9c9891
+                        draw_text.text_style: theme.font_regular{font_size: 12.5}
+                    }
                 }
-                btn_send_jam := VioletBtn{ visible: false width: Fill height: 50 content.label.text: "Добавить в Jam" }
-                btn_next_up := AccentBtn{ width: Fill height: 50 content.label.text: "Играть следующим" }
-                btn_append := SubtleBtn{ width: Fill height: 50 content.label.text: "В конец очереди" }
-                btn_track_like := SubtleBtn{ visible: false width: Fill height: 50 content.label.text: "В избранное" }
-                btn_save_track := SubtleBtn{ width: Fill height: 50 content.label.text: "Скачать для офлайна" }
-                btn_remove_entry := DestructiveBtn{ width: Fill height: 50 content.label.text: "Убрать из очереди" }
-                btn_actions_back := GlassPill{ width: Fill height: 48 content.label.text: "Отмена" }
+
+                btn_actions_back := mod.widgets.HeaderIcon{
+                    width: 48 height: 48
+                    mod.widgets.IconClose{}
+                    press_pad.a11y_name: "Закрыть меню действий"
+                }
+            }
+
+            actions_header_div := SolidView{ width: Fill height: 1 draw_bg.color: #xffffff1c }
+
+            btn_send_jam := mod.widgets.SheetActionRow{
+                visible: false
+                row_shell.row_body.icon +: { mod.widgets.IconPlus{ width: 18 height: 18 } }
+                row_shell.row_body.label.text: "Добавить в Jam"
+                press_pad.a11y_name: "Добавить в Jam"
+            }
+            btn_next_up := mod.widgets.SheetActionRow{
+                row_shell.row_body.icon +: { mod.widgets.IconPlayNext{} }
+                row_shell.row_body.label.text: "Играть следующим"
+                press_pad.a11y_name: "Играть следующим"
+            }
+            btn_append := mod.widgets.SheetActionRow{
+                row_shell.row_body.icon +: { mod.widgets.IconQueue{} }
+                row_shell.row_body.label.text: "В конец очереди"
+                press_pad.a11y_name: "В конец очереди"
+            }
+            btn_track_wave := mod.widgets.SheetActionRow{
+                row_shell.row_body.icon +: { mod.widgets.IconWave{} }
+                row_shell.row_body.label.text: "Волна по треку"
+                press_pad.a11y_name: "Волна по треку"
+            }
+            btn_mix_now := mod.widgets.SheetActionRow{
+                row_shell.row_body.icon +: { mod.widgets.IconSlidersOff{} }
+                row_shell.row_body.label.text: "Свести со следующим"
+                press_pad.a11y_name: "Свести со следующим"
+            }
+            btn_track_like := mod.widgets.SheetActionRow{
+                visible: false
+                row_shell.row_body.icon +: {
+                    heart_off := View{ visible: true width: Fit height: Fit mod.widgets.IconHeartOutline{} }
+                    heart_on := View{ visible: false width: Fit height: Fit mod.widgets.IconHeartFilled{} }
+                }
+                row_shell.row_body.label.text: "В избранное"
+                press_pad.a11y_name: "Избранное"
+            }
+            btn_save_track := mod.widgets.SheetActionRow{
+                row_shell.row_body.icon +: { mod.widgets.IconDownload{} }
+                row_shell.row_body.label.text: "Скачать для офлайна"
+                press_pad.a11y_name: "Скачать для офлайна"
+            }
+            btn_sleep_menu := mod.widgets.SheetActionRow{
+                row_shell.row_body.icon +: { mod.widgets.IconMoon{} }
+                row_shell.row_body.label.text: "Таймер сна"
+                row_shell.row_body.meta.text: "ВЫКЛ"
+                row_shell.div_wrap.div.visible: false
+                press_pad.a11y_name: "Таймер сна"
+            }
+
+            sleep_strip := RoundedView{
+                width: Fill height: 48
+                margin: Inset{top: 2 bottom: 4}
+                padding: Inset{left: 4 right: 4}
+                flow: Right spacing: 0
+                align: Align{y: 0.5}
+                draw_bg.color: #x18181c
+                draw_bg.border_radius: 5.0
+                draw_bg.border_size: 0.0
+                draw_bg.border_color: #x00000000
+
+                sleep_after := mod.widgets.SleepStripBtn{ label.text: "ПОСЛЕ" press_pad.a11y_name: "Пауза после трека" }
+                sleep_15 := mod.widgets.SleepStripBtn{ label.text: "15 М" press_pad.a11y_name: "Таймер сна 15 минут" }
+                sleep_30 := mod.widgets.SleepStripBtn{ label.text: "30 М" press_pad.a11y_name: "Таймер сна 30 минут" }
+                sleep_45 := mod.widgets.SleepStripBtn{ label.text: "45 М" press_pad.a11y_name: "Таймер сна 45 минут" }
+                sleep_60 := mod.widgets.SleepStripBtn{ label.text: "60 М" press_pad.a11y_name: "Таймер сна 60 минут" }
+            }
+
+            btn_remove_entry := mod.widgets.SheetActionRow{
+                visible: false
+                row_shell.row_body.icon +: { mod.widgets.IconTrash{} }
+                row_shell.row_body.label.text: "Убрать из очереди"
+                row_shell.row_body.label.draw_text.color: #xf06a6a
+                row_shell.div_wrap.div.visible: false
+                press_pad.a11y_name: "Убрать из очереди"
             }
         }
     }
@@ -85,68 +253,196 @@ script_mod! {
             width: Fill height: Fit
             margin: Inset{bottom: 82.0}
             padding: Inset{left: 14 right: 14 top: 10 bottom: 10}
-            draw_bg.color: #x1b1b24
+            draw_bg.color: #x18181c
             draw_bg.border_radius: 7.0
             draw_bg.border_size: 1.0
-            draw_bg.border_color: #x343444
+            draw_bg.border_color: #xffffff1c
             toast_label := Label{
                 width: Fill padding: 0
                 max_lines: 2 text_overflow: Ellipsis
                 text: ""
-                draw_text.color: #xf5f5f7
+                draw_text.color: #xf3efe8
                 draw_text.text_style: theme.font_regular{font_size: 12.5}
             }
         }
     }
 
-    mod.widgets.AuthOverlay = SolidView{
+    mod.widgets.AuthOverlay = View{
         visible: false
         width: Fill height: Fill
-        flow: Down spacing: 16
-        align: Center
-        draw_bg.color: #x000000
-        padding: Inset{
-            left: mod.widgets.SAFE_INSET_PAD_LEFT + 22.0
-            right: mod.widgets.SAFE_INSET_PAD_RIGHT + 22.0
-            top: mod.widgets.SAFE_INSET_PAD_TOP + 32.0
-            bottom: mod.widgets.SAFE_INSET_PAD_BOTTOM + 32.0
+        flow: Overlay
+        show_bg: true
+        draw_bg +: {
+            bg_color: instance(#x08080a)
+            glow_color: instance(#x1e120d)
+            pixel: fn() {
+                let uv = self.pos
+                let d = length((uv - vec2(0.5, 0.20)) * vec2(1.0, 1.35))
+                let glow = exp(-d * d * 2.2)
+                let col = mix(self.bg_color.rgb, self.glow_color.rgb, glow * 0.85)
+                return vec4(col.x, col.y, col.z, 1.0)
+            }
         }
 
-        auth_card := RoundedView{
-            width: Fill height: Fit
-            padding: Inset{left: 20 right: 20 top: 24 bottom: 24}
-            flow: Down spacing: 14
-            draw_bg.color: #x161618
-            draw_bg.border_radius: 8.5
-            draw_bg.border_size: 1.0
-            draw_bg.border_color: #x2c2c38
+        ScrollYView{
+            width: Fill height: Fill
+            flow: Down
 
-            Label{
-                padding: 0
-                text: "Noctune"
-                draw_text.color: #xffffff
-                draw_text.text_style: theme.font_bold{font_size: 24.0}
-            }
-            Label{
-                width: Fill padding: 0
-                text: "Подтвердите вход в Яндексе и вернитесь в Noctune. Пароль остаётся у Яндекса."
-                draw_text.color: #xc3c3c9
-                draw_text.text_style: theme.font_regular{font_size: 13.0}
-            }
-            btn_login := AccentBtn{ width: Fill height: 50 content.label.text: "Войти через Яндекс" }
-            login_hint := Label{
-                width: Fill padding: 0 text: ""
-                draw_text.color: #xffd426
-                draw_text.text_style: theme.font_bold{font_size: 15.0}
-            }
-            btn_local := SubtleBtn{ visible: false width: Fill height: 48 content.label.text: "Открыть скачанные треки" }
-            btn_open_oauth := SubtleBtn{ visible: false width: Fill height: 48 content.label.text: "Открыть Яндекс ещё раз" }
-            btn_auth_close := GlassPill{ visible: false width: Fill height: 48 content.label.text: "Закрыть" press_pad.a11y_name: "Закрыть окно входа" }
-            auth_error := Label{
-                width: Fill padding: 0
-                text: ""
-                draw_text.color: #xff453a
-                draw_text.text_style: theme.font_regular{font_size: 12.5}
+            View{
+                width: Fill height: Fit
+                padding: Inset{
+                    left: mod.widgets.SAFE_INSET_PAD_LEFT + 24.0
+                    right: mod.widgets.SAFE_INSET_PAD_RIGHT + 24.0
+                    top: mod.widgets.SAFE_INSET_PAD_TOP + 16.0
+                    bottom: mod.widgets.SAFE_INSET_PAD_BOTTOM + 24.0
+                }
+                flow: Down spacing: 14
+                align: Align{x: 0.5}
+
+                View{
+                    width: Fill height: 48
+                    flow: Right align: Align{y: 0.5}
+                    Filler{}
+                    btn_auth_close := mod.widgets.HeaderIcon{
+                        visible: false
+                        width: 48 height: 48
+                        mod.widgets.IconClose{}
+                        press_pad.a11y_name: "Закрыть окно входа"
+                    }
+                }
+
+                auth_emblem := View{
+                    width: 88 height: 88
+                    margin: Inset{top: 12 bottom: 8}
+                    show_bg: true
+                    draw_bg +: {
+                        ring: #x111114
+                        core: #xff6b2c
+                        hole: #x08080a
+                        pixel: fn() {
+                            let p = (self.pos - vec2(0.5, 0.5)) * 2.0
+                            let r = length(p)
+                            let px = 2.0 / 88.0
+                            let outer = 1.0 - smoothstep(0.98 - px, 1.0, r)
+                            let stroke = (1.0 - smoothstep(0.0, px * 1.4, abs(r - 0.97))) * 0.12
+                            let groove = (1.0 - smoothstep(0.0, px * 1.4, abs(r - 0.68))) * 0.08
+                            let disc = self.ring.rgb + vec3(stroke + groove)
+                            let core_mask = 1.0 - smoothstep(0.32 - px, 0.32 + px, r)
+                            let hole_mask = 1.0 - smoothstep(0.07 - px, 0.07 + px, r)
+                            let c1 = mix(disc, self.core.rgb, core_mask)
+                            let c2 = mix(c1, self.hole.rgb, hole_mask)
+                            return vec4(c2 * outer, outer)
+                        }
+                    }
+                }
+
+                auth_title := Label{
+                    width: Fill padding: 0
+                    align: Align{x: 0.5}
+                    text: "Noctune"
+                    draw_text.color: #xf3efe8
+                    draw_text.text_style: theme.font_bold{font_size: 34.0}
+                }
+
+                auth_kicker := Label{
+                    width: Fill padding: 0
+                    align: Align{x: 0.5}
+                    text: "ЯНДЕКС МУЗЫКА · FLAC · NOCTUNE JAM"
+                    draw_text.color: #x9c9891
+                    draw_text.text_style: theme.font_code{font_size: 11.0}
+                }
+
+                auth_desc := Label{
+                    width: Fill padding: Inset{left: 8 right: 8 top: 6 bottom: 6}
+                    align: Align{x: 0.5}
+                    text: "Подтвердите вход в Яндексе и вернитесь в Noctune. Пароль остаётся у Яндекса."
+                    draw_text.color: #x9c9891
+                    draw_text.text_style: theme.font_regular{font_size: 14.0}
+                }
+
+                auth_code_card := RoundedView{
+                    visible: false
+                    width: Fill height: Fit
+                    padding: Inset{left: 16 right: 16 top: 16 bottom: 16}
+                    flow: Down spacing: 6
+                    align: Align{x: 0.5}
+                    draw_bg.color: #x111114
+                    draw_bg.border_radius: 8.0
+                    draw_bg.border_size: 0.0
+                    draw_bg.border_color: #x00000000
+
+                    auth_code_kicker := Label{
+                        width: Fill padding: 0
+                        align: Align{x: 0.5}
+                        text: "КОД ПОДТВЕРЖДЕНИЯ"
+                        draw_text.color: #x8a8680
+                        draw_text.text_style: theme.font_code{font_size: 11.0}
+                    }
+
+                    login_hint := Label{
+                        width: Fill padding: 0
+                        align: Align{x: 0.5}
+                        max_lines: 2 text_overflow: Ellipsis
+                        text: ""
+                        draw_text.color: #xff6b2c
+                        draw_text.text_style: theme.font_code{font_size: 22.0}
+                    }
+                }
+
+                btn_login := IvoryBtn{
+                    width: Fill height: 50
+                    content.label.text: "Войти через Яндекс"
+                }
+
+                btn_open_oauth := MatteBtn{
+                    visible: false
+                    width: Fill height: 48
+                    content.label.text: "Открыть Яндекс ещё раз"
+                }
+
+                auth_error := Label{
+                    width: Fill padding: 0
+                    align: Align{x: 0.5}
+                    text: ""
+                    draw_text.color: #xf06a6a
+                    draw_text.text_style: theme.font_regular{font_size: 12.5}
+                }
+
+                auth_local_div := SolidView{
+                    visible: false
+                    width: Fill height: 1
+                    margin: Inset{top: 8 bottom: 4}
+                    draw_bg.color: #xffffff0f
+                }
+
+                btn_local := TabItem{
+                    visible: false
+                    width: Fill height: 48
+                    content := View{
+                        width: Fit height: Fill
+                        flow: Right spacing: 8 align: Align{y: 0.5}
+                        mod.widgets.IconDownloadMint{}
+                        label := Label{
+                            padding: 0
+                            max_lines: 1 text_overflow: Ellipsis
+                            text: "Открыть скачанные треки"
+                            draw_text.color: #x38d9a9
+                            draw_text.text_style: theme.font_bold{font_size: 14.0}
+                        }
+                    }
+                    press_pad := mod.widgets.TouchPad{
+                        width: Fill height: Fill
+                        a11y_name: "Открыть скачанные треки"
+                    }
+                }
+
+                auth_footer := Label{
+                    width: Fill padding: Inset{top: 12}
+                    align: Align{x: 0.5}
+                    text: "NOCTUNE · 0.8.1"
+                    draw_text.color: #x8a8680
+                    draw_text.text_style: theme.font_code{font_size: 11.0}
+                }
             }
         }
     }
@@ -165,24 +461,24 @@ script_mod! {
         choice_panel := RoundedView{
             width: Fill height: 420
             flow: Overlay
-            draw_bg.color: #x211e26
-            draw_bg.border_radius: 12.0
-            draw_bg.border_size: 1.0
-            draw_bg.border_color: #x342f3c
+            draw_bg.color: #x111114
+            draw_bg.border_radius: 11.0
+            draw_bg.border_size: 0.0
+            draw_bg.border_color: #x00000000
             padding: Inset{
                 top: 0
                 bottom: mod.widgets.SAFE_INSET_PAD_BOTTOM + 12.0
-                left: mod.widgets.SAFE_INSET_PAD_LEFT + 16.0
-                right: mod.widgets.SAFE_INSET_PAD_RIGHT + 16.0
+                left: mod.widgets.SAFE_INSET_PAD_LEFT + 20.0
+                right: mod.widgets.SAFE_INSET_PAD_RIGHT + 20.0
             }
 
             View{
                 width: Fill height: Fill
-                padding: Inset{top: 26}
+                padding: Inset{top: 28}
                 flow: Down spacing: 8
                 choice_title := Label{
                     width: Fill padding: 0 max_lines: 1 text_overflow: Ellipsis
-                    text: "" draw_text.color: #xfff8ff
+                    text: "" draw_text.color: #xf3efe8
                     draw_text.text_style: theme.font_bold{font_size: 17.0}
                 }
                 choice_hint := Note{}
@@ -192,15 +488,15 @@ script_mod! {
                     content.align: Center
                     content.label.width: Fit
                     content.label.text: "Отмена"
-                    draw_bg.color: #x3a3149
+                    draw_bg.color: #x18181c
+                    draw_bg.border_size: 0.0
                 }
             }
 
-            // >= 48dp drag grip touch area positioned cleanly at the top edge
             choice_grip := View{
                 width: Fill height: 48 flow: Overlay
-                align: Align{x: 0.5 y: 0.30}
-                RoundedView{width: 36 height: 4 draw_bg.color: #x9d94a6 draw_bg.border_radius: 1.0}
+                align: Align{x: 0.5 y: 0.25}
+                RoundedView{width: 36 height: 3 draw_bg.color: #xffffff36 draw_bg.border_radius: 0.75}
                 press_pad := mod.widgets.TouchPad{pull_player: true a11y_name: "Потяните вниз, чтобы закрыть"}
             }
         }
@@ -257,7 +553,72 @@ pub(crate) fn show_auth_overlay(
     ui.view(cx, ids!(auth_overlay)).set_visible(cx, visible);
     ui.view(cx, ids!(btn_auth_close))
         .set_visible(cx, visible && (dismissible || state.local_access));
+    ui.view(cx, ids!(auth_local_div))
+        .set_visible(cx, visible && state.local_access);
+    let has_hint = !ui.label(cx, ids!(login_hint)).text().is_empty() || state.confirm_url.is_some();
+    ui.view(cx, ids!(auth_code_card))
+        .set_visible(cx, visible && has_hint);
     ui.redraw(cx);
+}
+
+fn sleep_status_label(after: bool, end_ts: Option<i64>) -> String {
+    if after {
+        return "ПОСЛЕ ТРЕКА".into();
+    }
+    if let Some(end) = end_ts {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
+        let mins = ((end - now).max(0) + 59) / 60;
+        return format!("{mins} МИН");
+    }
+    "ВЫКЛ".into()
+}
+
+fn sync_sleep_strip(
+    ui: &WidgetRef,
+    cx: &mut Cx,
+    palette: &ThemePalette,
+    after: bool,
+    end_ts: Option<i64>,
+) {
+    let active_mins = end_ts.map(|end| {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
+        ((end - now).max(0) + 59) / 60
+    });
+    let matched_preset = if after {
+        None
+    } else {
+        active_mins.and_then(|m| {
+            [15i64, 30, 45, 60]
+                .into_iter()
+                .min_by_key(|p| (p - m).abs())
+                .filter(|p| (p - m).abs() <= 2)
+                .map(|p| p as u64)
+        })
+    };
+
+    ui.label(cx, ids!(btn_sleep_menu.meta))
+        .set_text(cx, &sleep_status_label(after, end_ts));
+
+    for (id, mins_opt) in SLEEP_STRIP_BTNS {
+        let selected = match mins_opt {
+            None => after,
+            Some(m) => !after && matched_preset == Some(m),
+        };
+        ui.widget(cx, id).label(cx, ids!(label)).set_text_color(
+            cx,
+            if selected {
+                palette.accent_primary
+            } else {
+                palette.text_secondary
+            },
+        );
+    }
 }
 
 pub(crate) fn open_track_actions(
@@ -270,18 +631,60 @@ pub(crate) fn open_track_actions(
     let Some(core) = runtime::get_core() else {
         return;
     };
+    let palette = state.palette;
     let st = core.state.read();
     let guest = st.jam.role == JamRole::Guest;
     ui.view(cx, ids!(btn_send_jam)).set_visible(cx, guest);
     ui.view(cx, ids!(btn_next_up)).set_visible(cx, !guest);
     ui.view(cx, ids!(btn_append)).set_visible(cx, !guest);
+    ui.view(cx, ids!(btn_track_wave)).set_visible(cx, !guest);
+    ui.view(cx, ids!(btn_mix_now)).set_visible(cx, !guest);
+
     let removable = !guest && slot.is_some_and(|(i, _)| i != st.queue_index);
-    let saved = st.offline_tracks.iter().any(|(t, _)| t.id == track.id);
+    let offline_bytes = st
+        .offline_tracks
+        .iter()
+        .find(|(t, _)| t.id == track.id)
+        .map(|(_, b)| *b);
+    let saved = offline_bytes.is_some();
     let liked = st.liked_ids.contains(&track.id);
+    let is_current = st
+        .current_track
+        .as_ref()
+        .is_some_and(|cur| cur.id == track.id);
+    let artist_line = if is_current && !st.quality_badge.trim().is_empty() {
+        format!(
+            "{} · {}",
+            track.artist_names(),
+            crate::screens::player::format_np_quality(&st.quality_badge)
+        )
+    } else {
+        track.artist_names()
+    };
+    let save_meta = if let Some(bytes) = offline_bytes {
+        let mb = bytes as f64 / 1_048_576.0;
+        if st.settings.quality == AudioQuality::Lossless {
+            format!("FLAC · {mb:.0} МБ")
+        } else {
+            format!("{mb:.0} МБ")
+        }
+    } else if st.settings.quality == AudioQuality::Lossless {
+        "FLAC".into()
+    } else {
+        String::new()
+    };
+    let sleep_after = st.sleep_after_current;
+    let sleep_end_ts = st.sleep_timer_end_ts;
+    let current_cover = is_current.then(|| st.current_cover_path.clone()).flatten();
     drop(st);
 
     ui.view(cx, ids!(btn_track_like)).set_visible(cx, true);
-    ui.label(cx, ids!(btn_track_like.label)).set_text(
+    ui.view(cx, ids!(btn_track_like.heart_off))
+        .set_visible(cx, !liked);
+    ui.view(cx, ids!(btn_track_like.heart_on))
+        .set_visible(cx, liked);
+    let like_lbl = ui.label(cx, ids!(btn_track_like.label));
+    like_lbl.set_text(
         cx,
         if liked {
             "Убрать из избранного"
@@ -289,10 +692,42 @@ pub(crate) fn open_track_actions(
             "В избранное"
         },
     );
+    like_lbl.set_text_color(
+        cx,
+        if liked {
+            palette.accent_primary
+        } else {
+            palette.ivory
+        },
+    );
+
     ui.label(cx, ids!(action_title))
         .set_text(cx, &track.display_title());
     ui.label(cx, ids!(action_artist))
-        .set_text(cx, &track.artist_names());
+        .set_text(cx, &artist_line);
+
+    let cover_path = current_cover.or_else(|| {
+        let snap = render_snapshot().read();
+        track
+            .cover_url(400)
+            .and_then(|u| snap.cover_paths.get(&u).cloned())
+            .or_else(|| {
+                track
+                    .cover_url(200)
+                    .and_then(|u| snap.cover_paths.get(&u).cloned())
+            })
+    });
+    let cover_path = cover_path.or_else(|| track.cover_url(300).and_then(|u| visible_cover(&u)));
+    ui.view(cx, ids!(action_cover_wrap.placeholder))
+        .set_visible(cx, cover_path.is_none());
+    ui.widget(cx, ids!(action_cover_wrap.action_cover))
+        .set_visible(cx, cover_path.is_some());
+    if let Some(ref p) = cover_path {
+        let _ = ui
+            .image(cx, ids!(action_cover_wrap.action_cover))
+            .load_image_file_by_path_async(cx, p);
+    }
+
     ui.view(cx, ids!(btn_remove_entry))
         .set_visible(cx, removable);
     state.confirm_download_removal = false;
@@ -304,6 +739,11 @@ pub(crate) fn open_track_actions(
             "Скачать для офлайна"
         },
     );
+    ui.label(cx, ids!(btn_save_track.meta))
+        .set_text(cx, &save_meta);
+
+    sync_sleep_strip(ui, cx, &palette, sleep_after, sleep_end_ts);
+
     state.pending_track = Some((track, slot));
     ui.view(cx, ids!(track_actions)).set_visible(cx, true);
     ui.redraw(cx);
@@ -326,7 +766,7 @@ fn place_sheet(ui: &WidgetRef, cx: &mut Cx, offset: f64, scrim_alpha: f32) {
     tint(
         cx,
         ui.widget(cx, ids!(choice_scrim)),
-        vec4f(0.0, 0.0, 0.0, scrim_alpha),
+        vec4f(0.031, 0.031, 0.039, scrim_alpha),
     );
     ui.redraw(cx);
 }
@@ -532,116 +972,155 @@ pub(crate) fn sync(
     ui: &WidgetRef,
     cx: &mut Cx,
     state: &MobileState,
-    _core: Option<&PlayerCore>,
+    core: Option<&PlayerCore>,
 ) {
     update_toast_placement(ui, cx, state);
     ui.view(cx, ids!(btn_local))
         .set_visible(cx, state.auth_visible && state.local_access);
+    ui.view(cx, ids!(auth_local_div))
+        .set_visible(cx, state.auth_visible && state.local_access);
     ui.view(cx, ids!(btn_auth_close))
         .set_visible(cx, state.auth_visible && (state.auth_dismissible || state.local_access));
+    let has_hint = !ui.label(cx, ids!(login_hint)).text().is_empty() || state.confirm_url.is_some();
+    ui.view(cx, ids!(auth_code_card))
+        .set_visible(cx, state.auth_visible && has_hint);
+
+    if state.pending_track.is_some() {
+        if let Some(core) = core {
+            let st = core.state.read();
+            sync_sleep_strip(
+                ui,
+                cx,
+                &state.palette,
+                st.sleep_after_current,
+                st.sleep_timer_end_ts,
+            );
+        }
+    }
 }
 
 pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette) {
     tint_with_border(
         cx,
         ui.widget(cx, ids!(toast_bar)),
-        palette.bg_elevated,
-        palette.border_strong,
+        palette.bg_hover,
+        palette.hairline_hi,
     );
     ui.label(cx, ids!(toast_label))
-        .set_text_color(cx, palette.text_primary);
+        .set_text_color(cx, palette.ivory);
 
     tint_with_border(
         cx,
         ui.widget(cx, ids!(choice_panel)),
-        palette.bg_elevated,
-        palette.border_subtle,
+        palette.bg_card,
+        Vec4f::default(),
     );
+    ui.label(cx, ids!(choice_title))
+        .set_text_color(cx, palette.ivory);
     tint_with_border(
         cx,
         ui.widget(cx, ids!(choice_cancel)),
         palette.bg_hover,
-        palette.border_subtle,
+        Vec4f::default(),
     );
     ui.label(cx, ids!(choice_cancel.label))
-        .set_text_color(cx, palette.text_primary);
+        .set_text_color(cx, palette.ivory);
 
+    let mut scrim_bg = palette.bg_outer;
+    scrim_bg.w = 0.85;
+    tint(cx, ui.widget(cx, ids!(track_actions)), scrim_bg);
     tint_with_border(
         cx,
         ui.widget(cx, ids!(track_actions_panel)),
-        palette.bg_elevated,
-        palette.border_subtle,
+        palette.bg_card,
+        Vec4f::default(),
     );
-    tint_with_border(
-        cx,
-        ui.widget(cx, ids!(btn_send_jam)),
-        palette.accent_surface,
-        palette.accent_secondary,
-    );
-    ui.label(cx, ids!(btn_send_jam.label))
-        .set_text_color(cx, palette.text_primary);
-    tint_with_border(
-        cx,
-        ui.widget(cx, ids!(btn_next_up)),
-        palette.accent_primary,
-        palette.accent_hover,
-    );
-    ui.label(cx, ids!(btn_next_up.label))
-        .set_text_color(cx, palette.on_accent);
-    for id in [ids!(btn_append), ids!(btn_track_like), ids!(btn_save_track)] {
-        tint_with_border(
-            cx,
-            ui.widget(cx, id),
-            palette.bg_hover,
-            palette.border_subtle,
-        );
-        ui.label(cx, &[id[0], id!(label)])
-            .set_text_color(cx, palette.text_primary);
+    ui.label(cx, ids!(action_title))
+        .set_text_color(cx, palette.ivory);
+    ui.label(cx, ids!(action_artist))
+        .set_text_color(cx, palette.text_secondary);
+    tint(cx, ui.widget(cx, ids!(actions_header_div)), palette.hairline_hi);
+    let _ = ui.widget(cx, ids!(btn_actions_back));
+
+    for id in [
+        ids!(btn_send_jam),
+        ids!(btn_next_up),
+        ids!(btn_append),
+        ids!(btn_track_wave),
+        ids!(btn_mix_now),
+        ids!(btn_track_like),
+        ids!(btn_save_track),
+        ids!(btn_sleep_menu),
+    ] {
+        let row = ui.widget(cx, id);
+        row.label(cx, ids!(label)).set_text_color(cx, palette.ivory);
+        row.label(cx, ids!(meta))
+            .set_text_color(cx, palette.accent_primary);
+        tint(cx, row.widget(cx, ids!(div)), palette.hairline);
     }
     tint_with_border(
         cx,
-        ui.widget(cx, ids!(btn_remove_entry)),
-        palette.danger_bg,
-        palette.danger_fg,
+        ui.widget(cx, ids!(sleep_strip)),
+        palette.bg_hover,
+        Vec4f::default(),
     );
     ui.label(cx, ids!(btn_remove_entry.label))
         .set_text_color(cx, palette.danger_fg);
-    tint_with_border(
-        cx,
-        ui.widget(cx, ids!(btn_actions_back)),
-        palette.bg_card,
-        palette.border_subtle,
-    );
-    ui.label(cx, ids!(btn_actions_back.label))
-        .set_text_color(cx, palette.text_primary);
 
-    tint(cx, ui.widget(cx, ids!(auth_overlay)), palette.bg_outer);
+    let mut auth = ui.widget(cx, ids!(auth_overlay));
+    let glow = palette.accent_surface;
+    script_apply_eval!(cx, auth, {
+        draw_bg +: {
+            bg_color: #(palette.bg_outer)
+            glow_color: #(glow)
+        }
+    });
+    let mut emblem = ui.widget(cx, ids!(auth_emblem));
+    script_apply_eval!(cx, emblem, {
+        draw_bg +: {
+            ring: #(palette.bg_card)
+            core: #(palette.accent_primary)
+            hole: #(palette.bg_outer)
+        }
+    });
+    ui.label(cx, ids!(auth_title))
+        .set_text_color(cx, palette.ivory);
+    ui.label(cx, ids!(auth_kicker))
+        .set_text_color(cx, palette.text_secondary);
+    ui.label(cx, ids!(auth_desc))
+        .set_text_color(cx, palette.text_secondary);
     tint_with_border(
         cx,
-        ui.widget(cx, ids!(auth_card)),
+        ui.widget(cx, ids!(auth_code_card)),
         palette.bg_card,
-        palette.border_subtle,
+        Vec4f::default(),
     );
+    ui.label(cx, ids!(auth_code_kicker))
+        .set_text_color(cx, palette.text_muted);
+    ui.label(cx, ids!(login_hint))
+        .set_text_color(cx, palette.accent_primary);
     tint_with_border(
         cx,
         ui.widget(cx, ids!(btn_login)),
-        palette.accent_primary,
-        palette.accent_hover,
+        palette.cta_bg,
+        Vec4f::default(),
     );
     ui.label(cx, ids!(btn_login.label))
-        .set_text_color(cx, palette.on_accent);
-    ui.label(cx, ids!(login_hint))
-        .set_text_color(cx, palette.accent_primary);
-    for id in [ids!(btn_local), ids!(btn_open_oauth), ids!(btn_auth_close)] {
-        tint_with_border(
-            cx,
-            ui.widget(cx, id),
-            palette.bg_hover,
-            palette.border_subtle,
-        );
-        ui.label(cx, &[id[0], id!(label)])
-            .set_text_color(cx, palette.text_primary);
-    }
+        .set_text_color(cx, palette.cta_fg);
+    tint_with_border(
+        cx,
+        ui.widget(cx, ids!(btn_open_oauth)),
+        palette.bg_card,
+        Vec4f::default(),
+    );
+    ui.label(cx, ids!(btn_open_oauth.label))
+        .set_text_color(cx, palette.ivory);
+    tint(cx, ui.widget(cx, ids!(auth_local_div)), palette.hairline);
+    ui.label(cx, ids!(btn_local.label))
+        .set_text_color(cx, palette.mint);
+    ui.label(cx, ids!(auth_footer))
+        .set_text_color(cx, palette.text_muted);
+    let _ = ui.widget(cx, ids!(btn_auth_close));
 }
 
 pub(crate) fn handle_actions(
@@ -653,8 +1132,36 @@ pub(crate) fn handle_actions(
     let mut out = Vec::new();
 
     if state.pending_track.is_some() {
+        for (id, mins_opt) in SLEEP_STRIP_BTNS {
+            if tapped(ui.widget(cx, id), actions, cx) {
+                let already_active = runtime::get_core().is_some_and(|core| {
+                    let st = core.state.read();
+                    match mins_opt {
+                        None => st.sleep_after_current,
+                        Some(_) => false,
+                    }
+                });
+                close_track_actions(ui, cx, state);
+                let val = match mins_opt {
+                    None if already_active => ChoiceValue::SleepMinutes(None),
+                    None => ChoiceValue::SleepAfterTrack,
+                    Some(m) => ChoiceValue::SleepMinutes(Some(m)),
+                };
+                out.push(UiAction::ApplyChoice(val));
+                return out;
+            }
+        }
+
+        if tapped(ui.widget(cx, ids!(btn_sleep_menu)), actions, cx) {
+            close_track_actions(ui, cx, state);
+            out.push(UiAction::ApplyChoice(ChoiceValue::SleepMenu));
+            return out;
+        }
+
         let next = tapped(ui.widget(cx, ids!(btn_next_up)), actions, cx);
         let append = tapped(ui.widget(cx, ids!(btn_append)), actions, cx);
+        let track_wave = tapped(ui.widget(cx, ids!(btn_track_wave)), actions, cx);
+        let mix_now = tapped(ui.widget(cx, ids!(btn_mix_now)), actions, cx);
         let save = tapped(ui.widget(cx, ids!(btn_save_track)), actions, cx);
         let saved = save
             && state.pending_track.as_ref().is_some_and(|(t, _)| {
@@ -673,6 +1180,8 @@ pub(crate) fn handle_actions(
         if send
             || next
             || append
+            || track_wave
+            || mix_now
             || save
             || remove
             || like
@@ -687,6 +1196,31 @@ pub(crate) fn handle_actions(
                     if core.state.read().jam.role == JamRole::Guest {
                         core.jam_guest_add_track(track);
                         out.push(UiAction::ShowToast("Запрос отправлен ведущему".into()));
+                    }
+                } else if track_wave {
+                    let st = core.state.read();
+                    let guest = st.jam.role == JamRole::Guest;
+                    let is_current = st
+                        .current_track
+                        .as_ref()
+                        .is_some_and(|cur| cur.id == track.id);
+                    drop(st);
+                    if !guest {
+                        if is_current {
+                            out.push(UiAction::ApplyChoice(ChoiceValue::TrackWave));
+                        } else {
+                            let seeds = vec![format!("track:{}", track.id)];
+                            let title = track.display_title();
+                            let core = core.clone();
+                            runtime::spawn(async move {
+                                core.start_wave(seeds, title).await;
+                            });
+                            out.push(UiAction::ShowToast("Запускаем волну по треку…".into()));
+                        }
+                    }
+                } else if mix_now {
+                    if core.state.read().jam.role != JamRole::Guest {
+                        out.push(UiAction::ApplyChoice(ChoiceValue::MixNow));
                     }
                 } else if remove {
                     if let Some((index, revision)) = slot {
@@ -722,6 +1256,7 @@ pub(crate) fn handle_actions(
         if (state.auth_dismissible || state.local_access)
             && tapped(ui.widget(cx, ids!(btn_auth_close)), actions, cx)
         {
+            ui.view(cx, ids!(auth_code_card)).set_visible(cx, false);
             out.push(UiAction::CancelAuth(String::new()));
             out.push(UiAction::ShowAuthOverlay {
                 visible: false,
@@ -730,6 +1265,7 @@ pub(crate) fn handle_actions(
             return out;
         }
         if state.local_access && tapped(ui.widget(cx, ids!(btn_local)), actions, cx) {
+            ui.view(cx, ids!(auth_code_card)).set_visible(cx, false);
             out.push(UiAction::EnterLocalAccess);
             return out;
         }
@@ -740,6 +1276,9 @@ pub(crate) fn handle_actions(
             return out;
         }
         if tapped(ui.widget(cx, ids!(btn_login)), actions, cx) {
+            let cancelling = ui.label(cx, ids!(btn_login.label)).text() == "Отменить";
+            ui.view(cx, ids!(auth_code_card))
+                .set_visible(cx, !cancelling);
             out.push(UiAction::StartAuth);
             return out;
         }

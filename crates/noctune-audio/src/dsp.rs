@@ -309,13 +309,18 @@ impl Biquad {
 
 #[inline]
 fn soft_limit(x: f32) -> f32 {
+    if !x.is_finite() {
+        return 0.0;
+    }
+    const KNEE: f32 = 0.78;
+    const HEADROOM: f32 = 0.205; // 0.78 + 0.205 = 0.985 <= 0.99 < 1.0
     let ax = x.abs();
-    if ax <= 0.92 {
+    if ax <= KNEE {
         x
     } else {
-        // Smooth tanh knee between 0.92 and 1.0 — avoids harsh digital clipping on heavy EQ boosts
-        let excess = (ax - 0.92) / 0.08;
-        x.signum() * (0.92 + 0.08 * excess.tanh())
+        // C1-smooth protective tanh soft-knee starting at 0.78, asymptotic < 0.99
+        let excess = (ax - KNEE) / HEADROOM;
+        x.signum() * (KNEE + HEADROOM * excess.tanh())
     }
 }
 
@@ -336,19 +341,25 @@ pub struct DspProcessor {
 }
 
 impl DspProcessor {
-    pub fn new(sample_rate: u32) -> Self {
+    pub fn new(sample_rate: u32, initial_volume: f32) -> Self {
+        let gain = studio_gain(initial_volume.clamp(0.0, 1.0));
         Self {
             sample_rate: sample_rate as f32,
             eq_enabled: false,
             eq_preamp: 1.0,
             bands: [Biquad::bypass(); EQ_BANDS_COUNT],
             active_bands: Vec::with_capacity(EQ_BANDS_COUNT),
-            current_gain: studio_gain(0.5),
-            target_gain: studio_gain(0.5),
+            current_gain: gain,
+            target_gain: gain,
             play_env: 0.0,
             play_target: 0.0,
             source_frame_accum: 0.0,
         }
+    }
+
+    /// Reset the play/pause fade envelope to zero so route switches fade in cleanly without pops.
+    pub fn reset_play_env(&mut self) {
+        self.play_env = 0.0;
     }
 
     pub fn set_volume(&mut self, vol: f32, muted: bool) {
@@ -482,7 +493,7 @@ mod tests {
 
     #[test]
     fn test_32band_dsp_active_bands() {
-        let mut dsp = DspProcessor::new(OUTPUT_SAMPLE_RATE);
+        let mut dsp = DspProcessor::new(OUTPUT_SAMPLE_RATE, 1.0);
         let mut eq = EqSettings::flat();
         eq.enabled = true;
         eq.set_gain(3, 6.0); // 31.5 Hz +6 dB
@@ -495,5 +506,69 @@ mod tests {
         let mut buf = vec![0.25f32; 256];
         dsp.process_interleaved(&mut buf);
         assert!(buf.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
+    }
+
+    #[test]
+    fn test_soft_limit_untouched_below_knee_and_caps_heavy_eq_overdrive() {
+        // Signals <= 0.78 must remain completely untouched
+        for &v in &[0.0f32, 0.1, -0.5, 0.78, -0.78] {
+            assert_eq!(soft_limit(v), v);
+        }
+        // Extreme inputs and NaN/Inf stay strictly finite and <= 0.99
+        assert_eq!(soft_limit(f32::NAN), 0.0);
+        assert_eq!(soft_limit(f32::INFINITY), 0.0);
+        assert!(soft_limit(10.0) <= 0.99 && soft_limit(-10.0) >= -0.99);
+
+        // Worst-case headphone overdrive: +12 dB EQ + +6 dB preamp + volume=1.0 + 0 dBFS sine
+        let mut dsp = DspProcessor::new(OUTPUT_SAMPLE_RATE, 1.0);
+        let mut eq = EqSettings::flat();
+        eq.enabled = true;
+        eq.preamp_db = 6.0;
+        for i in 0..EQ_BANDS_COUNT {
+            eq.set_gain(i, 12.0);
+        }
+        dsp.apply_eq(&eq);
+        dsp.set_playing(true);
+
+        let frames = 2048usize;
+        let mut buf = Vec::with_capacity(frames * 2);
+        for n in 0..frames {
+            let s = 0.99 * (2.0 * PI * 100.0 * n as f32 / OUTPUT_SAMPLE_RATE as f32).sin();
+            buf.push(s);
+            buf.push(-s);
+        }
+        dsp.process_interleaved(&mut buf);
+        for (idx, &s) in buf.iter().enumerate() {
+            assert!(
+                s.is_finite() && s.abs() <= 0.99,
+                "sample {idx} exceeded safety ceiling: {s}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_initial_volume_zero_pop_from_sample_zero() {
+        for &vol in &[0.0f32, 0.15, 0.5, 1.0] {
+            let dsp = DspProcessor::new(OUTPUT_SAMPLE_RATE, vol);
+            let expected = studio_gain(vol);
+            assert!(
+                (dsp.current_gain - expected).abs() < 1e-6
+                    && (dsp.target_gain - expected).abs() < 1e-6,
+                "initial gain mismatch for vol={vol}: cur={}, tgt={}, exp={expected}",
+                dsp.current_gain,
+                dsp.target_gain
+            );
+        }
+
+        // Verify desktop low-volume (0.15) does NOT produce a sample-0 spike toward 0.5
+        let mut dsp = DspProcessor::new(OUTPUT_SAMPLE_RATE, 0.15);
+        dsp.set_playing(true);
+        let mut buf = vec![0.8f32; 64];
+        dsp.process_interleaved(&mut buf);
+        let max_expected = 0.8 * studio_gain(0.15) + 1e-5;
+        assert!(
+            buf.iter().all(|s| s.abs() <= max_expected),
+            "sample-0 gain spike detected: max_expected={max_expected}, got={buf:?}"
+        );
     }
 }

@@ -101,6 +101,8 @@ pub struct PlayerCore {
     sync_config: Arc<RwLock<CloudSyncConfig>>,
     sync_inflight: Arc<std::sync::atomic::AtomicBool>,
     sync_dirty: Arc<std::sync::atomic::AtomicBool>,
+    tick_wake: Arc<tokio::sync::Notify>,
+    last_mpris_fp: Arc<parking_lot::Mutex<Option<media_sync::MprisFingerprint>>>,
 }
 
 
@@ -321,6 +323,8 @@ impl PlayerCore {
             sync_config: Arc::new(RwLock::new(sync_cfg)),
             sync_inflight: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             sync_dirty: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            tick_wake: Arc::new(tokio::sync::Notify::new()),
+            last_mpris_fp: Arc::new(parking_lot::Mutex::new(None)),
         });
 
         // Background task 0b: Preload user-configured replacement manifests if enabled
@@ -368,12 +372,21 @@ impl PlayerCore {
         // Background task 2: core telemetry, MPRIS sync, gapless detection & auto-advance
         let core_tick = core.clone();
         tokio::spawn(async move {
-            let mut interval = tokio::time::interval(std::time::Duration::from_millis(120));
             let mut mpris_counter = 0u32;
             loop {
-                interval.tick().await;
-                core_tick.tick(mpris_counter.is_multiple_of(2)).await;
+                let active = core_tick.tick(mpris_counter.is_multiple_of(2)).await;
                 mpris_counter = mpris_counter.wrapping_add(1);
+                let delay = if active {
+                    std::time::Duration::from_millis(120)
+                } else {
+                    std::time::Duration::from_millis(1000)
+                };
+                tokio::select! {
+                    _ = tokio::time::sleep(delay) => {}
+                    _ = core_tick.tick_wake.notified() => {
+                        mpris_counter = 0;
+                    }
+                }
             }
         });
 

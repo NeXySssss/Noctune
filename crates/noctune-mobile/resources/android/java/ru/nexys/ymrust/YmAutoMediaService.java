@@ -5,10 +5,14 @@ import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.content.BroadcastReceiver;
+import android.content.ComponentCallbacks2;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.content.res.Configuration;
 import android.media.AudioAttributes;
+import android.media.AudioDeviceCallback;
+import android.media.AudioDeviceInfo;
 import android.media.AudioFocusRequest;
 import android.media.AudioManager;
 import android.content.pm.ServiceInfo;
@@ -53,11 +57,41 @@ public class YmAutoMediaService extends MediaBrowserService {
     }
 
     public static native void nativeInitHeadless(android.content.Context appContext, String dataDir);
+    public static native void nativeServiceDestroyed();
+    public static native void nativeTrimMemory(int level);
     public static native String nativeGetBrowseChildren(String parentId);
     public static native String nativeGetPlaybackState();
     public static native void nativePlayMediaId(String mediaId);
     public static native void nativeSearchAndPlay(String query);
     public static native void nativeMediaAction(String action, long arg);
+
+    private static volatile YmAutoMediaService activeInstance = null;
+    private static boolean appTrimRegistered = false;
+    private static final ComponentCallbacks2 APP_TRIM_CALLBACK = new ComponentCallbacks2() {
+        @Override
+        public void onTrimMemory(int level) {
+            try {
+                nativeTrimMemory(level);
+            } catch (Throwable ignored) {}
+        }
+
+        @Override
+        public void onConfigurationChanged(Configuration newConfig) {}
+
+        @Override
+        public void onLowMemory() {
+            try {
+                nativeTrimMemory(TRIM_MEMORY_COMPLETE);
+            } catch (Throwable ignored) {}
+        }
+    };
+
+    public static void notifyStateChanged() {
+        YmAutoMediaService inst = activeInstance;
+        if (inst != null && inst.handler != null) {
+            inst.handler.post(inst::syncPlaybackState);
+        }
+    }
 
     private MediaSession session;
     private Handler handler;
@@ -72,6 +106,8 @@ public class YmAutoMediaService extends MediaBrowserService {
     private boolean focused;
     private boolean resumeOnGain;
     private boolean stopped;
+    private boolean userPausedPending;
+    private long userPauseGraceUntilMs;
     private int shownState = -1;
     private int lastDuration = -1;
     private int lastPbState = -1;
@@ -84,26 +120,74 @@ public class YmAutoMediaService extends MediaBrowserService {
     private final BroadcastReceiver receiver = new BroadcastReceiver() {
         @Override public void onReceive(Context context, Intent intent) {
             if (AudioManager.ACTION_AUDIO_BECOMING_NOISY.equals(intent.getAction())) {
-                if (focused || resumeOnGain) pauseByUser();
+                // Always pause unconditionally to prevent speaker blast if focus wasn't granted yet
+                pauseByUser();
             } else if (commandAction.equals(intent.getAction())) {
                 String cmd = intent.getStringExtra("command");
                 if ("play".equals(cmd)) playByUser();
                 else if ("pause".equals(cmd)) pauseByUser();
-                else if ("prev".equals(cmd) || "next".equals(cmd)) nativeMediaAction(cmd, 0);
+                else if ("prev".equals(cmd) || "next".equals(cmd)) {
+                    nativeMediaAction(cmd, 0);
+                    scheduleSyncSoon();
+                }
             }
         }
     };
 
+    private static boolean isExternalPlaybackSink(AudioDeviceInfo info) {
+        if (info == null || !info.isSink()) {
+            return false;
+        }
+        int type = info.getType();
+        return type == AudioDeviceInfo.TYPE_WIRED_HEADSET
+                || type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES
+                || type == AudioDeviceInfo.TYPE_USB_DEVICE
+                || type == AudioDeviceInfo.TYPE_USB_HEADSET
+                || type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP
+                || type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO
+                || type == AudioDeviceInfo.TYPE_HEARING_AID
+                || type == AudioDeviceInfo.TYPE_BLE_HEADSET
+                || type == AudioDeviceInfo.TYPE_BLE_SPEAKER;
+    }
+
+    private final AudioDeviceCallback audioDeviceCallback = new AudioDeviceCallback() {
+        @Override
+        public void onAudioDevicesRemoved(AudioDeviceInfo[] removedDevices) {
+            if (removedDevices == null) return;
+            for (AudioDeviceInfo dev : removedDevices) {
+                if (isExternalPlaybackSink(dev)) {
+                    pauseByUser();
+                    break;
+                }
+            }
+        }
+    };
+
+    private void scheduleSyncSoon() {
+        if (handler != null) {
+            handler.removeCallbacks(syncLoop);
+            handler.postDelayed(syncLoop, 120);
+        }
+    }
+
     private void pauseByUser() {
         resumeOnGain = false;
+        prepareUntil = 0;
+        userPausedPending = true;
+        userPauseGraceUntilMs = android.os.SystemClock.elapsedRealtime() + 3000;
         nativeMediaAction("pause", 0);
         releaseFocus();
+        scheduleSyncSoon();
     }
 
     private void playByUser() {
         stopped = false;
         resumeOnGain = false;
+        userPausedPending = false;
+        userPauseGraceUntilMs = 0L;
+        prepareUntil = android.os.SystemClock.elapsedRealtime() + 5000;
         nativeMediaAction("play", 0);
+        scheduleSyncSoon();
     }
 
     private void onFocusChange(int change) {
@@ -113,10 +197,15 @@ public class YmAutoMediaService extends MediaBrowserService {
         } else if (change == AudioManager.AUDIOFOCUS_LOSS ||
                    change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT ||
                    change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK) {
-            boolean wasPlaying = focused && shownState == PlaybackState.STATE_PLAYING;
+            boolean wasPlaying = focused && (shownState == PlaybackState.STATE_PLAYING
+                    || lastPbState == PlaybackState.STATE_PLAYING
+                    || lastPbState == PlaybackState.STATE_BUFFERING);
             focused = false;
             resumeOnGain = change != AudioManager.AUDIOFOCUS_LOSS && (resumeOnGain || wasPlaying);
-            if (wasPlaying) nativeMediaAction("pause", 0);
+            if (wasPlaying) {
+                nativeMediaAction("pause", 0);
+                scheduleSyncSoon();
+            }
             if (!resumeOnGain) releaseFocus();
         }
     }
@@ -139,21 +228,28 @@ public class YmAutoMediaService extends MediaBrowserService {
         @Override
         public void run() {
             syncPlaybackState();
-            if (handler != null) {
-                handler.postDelayed(this, 500);
-            }
         }
     };
 
     @Override
     public void onCreate() {
         super.onCreate();
+        activeInstance = this;
         try {
             nativeInitHeadless(getApplicationContext(), getFilesDir().getAbsolutePath());
         } catch (Throwable t) {
             Log.e(TAG, "nativeInitHeadless failed", t);
         }
 
+        if (!appTrimRegistered) {
+            Context appCtx = getApplicationContext();
+            if (appCtx != null) {
+                appCtx.registerComponentCallbacks(APP_TRIM_CALLBACK);
+                appTrimRegistered = true;
+            }
+        }
+
+        handler = new Handler(Looper.getMainLooper());
         createNotificationChannel();
         audio = getSystemService(AudioManager.class);
         AudioAttributes attrs = new AudioAttributes.Builder()
@@ -162,6 +258,9 @@ public class YmAutoMediaService extends MediaBrowserService {
         focus = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
                 .setAudioAttributes(attrs).setOnAudioFocusChangeListener(this::onFocusChange)
                 .setWillPauseWhenDucked(true).build();
+        if (audio != null) {
+            audio.registerAudioDeviceCallback(audioDeviceCallback, handler);
+        }
         IntentFilter filter = new IntentFilter(commandAction);
         filter.addAction(AudioManager.ACTION_AUDIO_BECOMING_NOISY);
         if (Build.VERSION.SDK_INT >= 33) registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED);
@@ -187,6 +286,10 @@ public class YmAutoMediaService extends MediaBrowserService {
             @Override
             public void onStop() {
                 stopped = true;
+                userPausedPending = false;
+                userPauseGraceUntilMs = 0L;
+                prepareUntil = 0;
+                if (handler != null) handler.removeCallbacks(syncLoop);
                 nativeMediaAction("stop", 0);
                 releaseFocus();
                 stopForegroundCompat();
@@ -196,55 +299,94 @@ public class YmAutoMediaService extends MediaBrowserService {
             @Override
             public void onSkipToNext() {
                 nativeMediaAction("next", 0);
-                syncPlaybackState();
+                scheduleSyncSoon();
             }
 
             @Override
             public void onSkipToPrevious() {
                 nativeMediaAction("prev", 0);
-                syncPlaybackState();
+                scheduleSyncSoon();
             }
 
             @Override
             public void onSeekTo(long pos) {
                 nativeMediaAction("seek", pos);
-                syncPlaybackState();
+                scheduleSyncSoon();
             }
 
             @Override
             public void onPlayFromMediaId(String mediaId, Bundle extras) {
                 if (mediaId != null && !mediaId.isEmpty()) {
                     stopped = false;
+                    userPausedPending = false;
+                    userPauseGraceUntilMs = 0L;
+                    prepareUntil = android.os.SystemClock.elapsedRealtime() + 5000;
                     nativePlayMediaId(mediaId);
-                    syncPlaybackState();
+                    scheduleSyncSoon();
                 }
             }
 
             @Override
             public void onPlayFromSearch(String query, Bundle extras) {
                 stopped = false;
+                userPausedPending = false;
+                userPauseGraceUntilMs = 0L;
+                prepareUntil = android.os.SystemClock.elapsedRealtime() + 5000;
                 nativeSearchAndPlay(query != null ? query : "");
-                syncPlaybackState();
+                scheduleSyncSoon();
             }
 
             @Override
             public void onCustomAction(String action, Bundle extras) {
                 if (ACTION_TOGGLE_LIKE.equals(action)) {
                     nativeMediaAction("toggle_like", 0);
-                    syncPlaybackState();
+                    scheduleSyncSoon();
                 }
             }
         });
         session.setActive(true);
         setSessionToken(session.getSessionToken());
 
-        handler = new Handler(Looper.getMainLooper());
         handler.post(syncLoop);
     }
 
     @Override
+    public void onTrimMemory(int level) {
+        super.onTrimMemory(level);
+        if (level >= TRIM_MEMORY_MODERATE) {
+            cachedArt = null;
+            lastArtPath = "";
+        }
+        if (!appTrimRegistered) {
+            try {
+                nativeTrimMemory(level);
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    @Override
+    public void onLowMemory() {
+        super.onLowMemory();
+        cachedArt = null;
+        lastArtPath = "";
+        if (!appTrimRegistered) {
+            try {
+                nativeTrimMemory(TRIM_MEMORY_COMPLETE);
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    @Override
     public void onDestroy() {
+        if (activeInstance == this) {
+            activeInstance = null;
+        }
         unregisterReceiver(receiver);
+        if (audio != null) {
+            try {
+                audio.unregisterAudioDeviceCallback(audioDeviceCallback);
+            } catch (Throwable ignored) {}
+        }
         releaseFocus();
         if (handler != null) {
             handler.removeCallbacks(syncLoop);
@@ -253,7 +395,13 @@ public class YmAutoMediaService extends MediaBrowserService {
             session.setActive(false);
             session.release();
         }
+        cachedArt = null;
+        lastTrackId = "";
+        lastArtPath = "";
         stopForegroundCompat();
+        try {
+            nativeServiceDestroyed();
+        } catch (Throwable ignored) {}
         super.onDestroy();
     }
 
@@ -303,6 +451,9 @@ public class YmAutoMediaService extends MediaBrowserService {
 
     private void syncPlaybackState() {
         if (session == null) return;
+        if (handler != null) {
+            handler.removeCallbacks(syncLoop);
+        }
         try {
             String json = nativeGetPlaybackState();
             if (json == null || json.isEmpty()) return;
@@ -365,6 +516,13 @@ public class YmAutoMediaService extends MediaBrowserService {
                 session.setPlaybackState(pb.build());
             }
 
+            if (pbState == PlaybackState.STATE_STOPPED) {
+                cachedArt = null;
+                lastTrackId = "";
+                lastArtPath = "";
+                lastDuration = -1;
+            }
+
             boolean changed = !trackId.equals(lastTrackId) || !artUrl.equals(lastArtPath);
             if (!trackId.isEmpty() && (changed || durMs != lastDuration)) {
                 lastDuration = (int) durMs;
@@ -387,26 +545,51 @@ public class YmAutoMediaService extends MediaBrowserService {
                 session.setMetadata(md.build());
             }
 
-            if (stopped) return;
             boolean active = pbState == PlaybackState.STATE_PLAYING || pbState == PlaybackState.STATE_BUFFERING;
+            if (active) {
+                stopped = false;
+            } else {
+                userPausedPending = false;
+                userPauseGraceUntilMs = 0L;
+            }
+            if (stopped) return;
             if (active || (foregroundStarted && pbState == PlaybackState.STATE_PAUSED)) {
-                prepareUntil = 0;
+                if (active) prepareUntil = 0;
                 if (!foregroundStarted || changed || shownState != pbState) {
                     shownState = pbState;
                     updateForegroundNotification(title, artist);
                 }
-                if (active && !focused && !resumeOnGain) {
+                boolean pauseGraceActive = userPausedPending
+                        && android.os.SystemClock.elapsedRealtime() < userPauseGraceUntilMs;
+                if (!pauseGraceActive) {
+                    userPausedPending = false;
+                }
+                if (active && !focused && !resumeOnGain && !pauseGraceActive) {
                     focused = audio.requestAudioFocus(focus) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED;
                     if (!focused) nativeMediaAction("pause", 0);
                 } else if (!active && focused) {
                     releaseFocus();
                 }
+                if (handler != null) {
+                    if (pauseGraceActive && active) {
+                        handler.postDelayed(syncLoop, 200);
+                    } else if (active) {
+                        handler.postDelayed(syncLoop, 1000);
+                    } else if (prepareUntil != 0 && android.os.SystemClock.elapsedRealtime() < prepareUntil) {
+                        handler.postDelayed(syncLoop, 500);
+                    } else {
+                        prepareUntil = 0;
+                    }
+                }
             } else if (android.os.SystemClock.elapsedRealtime() >= prepareUntil &&
                     (foregroundStarted || prepareUntil != 0)) {
                 prepareUntil = 0;
+                cachedArt = null;
                 releaseFocus();
                 stopForegroundCompat();
                 stopSelf();
+            } else if (prepareUntil != 0 && android.os.SystemClock.elapsedRealtime() < prepareUntil && handler != null) {
+                handler.postDelayed(syncLoop, 500);
             }
         } catch (Throwable t) {
             Log.e(TAG, "syncPlaybackState failed", t);
@@ -418,7 +601,18 @@ public class YmAutoMediaService extends MediaBrowserService {
         try {
             File f = new File(artUrl.substring("file://".length()));
             if (f.isFile()) {
-                return BitmapFactory.decodeFile(f.getAbsolutePath());
+                String path = f.getAbsolutePath();
+                BitmapFactory.Options bounds = new BitmapFactory.Options();
+                bounds.inJustDecodeBounds = true;
+                BitmapFactory.decodeFile(path, bounds);
+                int maxDim = Math.max(bounds.outWidth, bounds.outHeight);
+                int sample = 1;
+                while (maxDim / sample > 320 && sample < 32) {
+                    sample *= 2;
+                }
+                BitmapFactory.Options opts = new BitmapFactory.Options();
+                opts.inSampleSize = sample;
+                return BitmapFactory.decodeFile(path, opts);
             }
         } catch (Throwable ignored) {}
         return null;

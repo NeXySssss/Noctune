@@ -21,6 +21,13 @@ pub struct BgPreset {
 
 pub const ACCENT_PRESETS: &[AccentPreset] = &[
     AccentPreset {
+        id: "amber",
+        label: "Янтарь",
+        primary_hex: 0xff6b2c,
+        hover_hex: 0xff8552,
+        secondary_hex: 0x38d9a9,
+    },
+    AccentPreset {
         id: "gold",
         label: "Золото",
         primary_hex: 0xffcc00,
@@ -72,6 +79,15 @@ pub const ACCENT_PRESETS: &[AccentPreset] = &[
 ];
 
 pub const BG_PRESETS: &[BgPreset] = &[
+    BgPreset {
+        id: "monolith",
+        label: "Monolith OLED",
+        outer_hex: 0x08080a,
+        island_hex: 0x08080a,
+        card_hex: 0x111114,
+        hover_hex: 0x18181c,
+        input_hex: 0x18181c,
+    },
     BgPreset {
         id: "obsidian",
         label: "OLED Чёрный",

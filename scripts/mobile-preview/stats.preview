@@ -1,0 +1,13 @@
+wait_frame
+resize 360 780
+sleep_frames 10
+wait_gpu
+query ui
+expect "Статистика"
+expect "118 BPM · 84%"
+expect "ТОП ТРЕКОВ"
+snapshot stats-360
+resize 320 680
+sleep_frames 10
+wait_gpu
+snapshot stats-320

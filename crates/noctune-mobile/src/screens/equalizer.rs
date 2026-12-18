@@ -1,10 +1,18 @@
-//! 32-band + Preamp Equalizer screen with themed response chart, presets, and +/- 0.5 dB steppers.
+//! 32-band + Preamp Equalizer screen (M11) with pure OLED response chart, range tabs, compact sliders, and PlayerRail.
 
 use crate::gestures::Contact;
 use crate::runtime;
-use crate::state::{eq_preset_ru, render_snapshot, ChoiceEntry, ChoiceValue, MobileState, NavRoute, UiAction};
+use crate::screens::{
+    apply_player_rail_palette, handle_player_rail_actions, set_player_rail_active,
+    PlayerRailTarget,
+};
+use crate::state::{
+    eq_preset_ru, render_snapshot, ChoiceEntry, ChoiceValue, MobileState, NavRoute, UiAction,
+};
 use crate::theme::ThemePalette;
-use crate::widgets::primitives::{set_seg_active, set_switch_visual, tint, tint_with_border};
+use crate::widgets::primitives::{
+    set_seg_active, set_switch_visual, set_tab_visual, tint, PLAYER_RAIL_ITEMS,
+};
 use crate::widgets::seek_bar::eq_band_gain;
 use crate::widgets::touch_pad::{contact, tapped};
 use makepad_widgets::*;
@@ -34,58 +42,165 @@ script_mod! {
     use mod.prelude.widgets.*
     use mod.widgets.*
 
-    mod.widgets.EqualizerPage = ScrollYView{
+    mod.widgets.EqualizerPage = View{
         visible: false
         width: Fill height: Fill
-        flow: Down
+        flow: Down spacing: 0
 
-        View{
-            width: Fill height: Fit
-            padding: Inset{left: 16 right: 16 top: 16 bottom: 36}
-            flow: Down spacing: 6
-
-            View{
-                width: Fill height: 48 flow: Right align: Align{y: 0.5} spacing: 12
-                btn_eq_back := GlassPill{ height: 48 content.label.text: "Назад" }
-                Label{padding: 0 text: "Эквалайзер" draw_text.color: #xffffff draw_text.text_style: theme.font_bold{font_size: 18.5}}
+        ScreenBar{
+            padding: Inset{left: 12 right: 12}
+            btn_eq_back := HeaderIcon{
+                IconBack{} press_pad.a11y_name: "Назад"
             }
-
-            eq_group := SettingsGroup{
-                pref_eq := TogglePreference{ row.name.text: "Обработка звука" press_pad.a11y_name: "Обработка звука" }
-                eq_div := SolidView{width: Fill height: 1 draw_bg.color: #x342f39}
-                pref_preset := Preference{ row.name.text: "Пресет" row.value.text: "Ровно" press_pad.a11y_name: "Пресет эквалайзера" }
+            ScreenTitle{ text: "Эквалайзер" }
+            btn_eq_reset_top := View{
+                width: Fit height: 48
+                flow: Overlay align: Center
+                cursor: MouseCursor.Hand
+                padding: Inset{left: 12 right: 12}
+                reset_top_lbl := Label{
+                    padding: 0
+                    text: "СБРОС"
+                    draw_text.color: #x9c9891
+                    draw_text.text_style: theme.font_code{font_size: 11.0}
+                }
+                press_pad := TouchPad{ width: Fill height: Fill a11y_name: "Сбросить эквалайзер" }
             }
-
-            eq_plot := HourChart{ equalizer: true height: 64 }
-            Note{text: "Диапазон частот"}
-
-            View{
-                width: Fill height: Fit flow: Right spacing: 4
-                range_eq_0 := SegBtn{ height: 48 idle.lbl.text: "16+" active.lbl.text: "16+" }
-                range_eq_1 := SegBtn{ height: 48 idle.lbl.text: "100+" active.lbl.text: "100+" }
-                range_eq_2 := SegBtn{ height: 48 idle.lbl.text: "630+" active.lbl.text: "630+" }
-                range_eq_3 := SegBtn{ height: 48 idle.lbl.text: "4k+" active.lbl.text: "4k+" }
-            }
-
-            band_0 := Band{ controls.slider.slot: 0 }
-            band_1 := Band{ controls.slider.slot: 1 }
-            band_2 := Band{ controls.slider.slot: 2 }
-            band_3 := Band{ controls.slider.slot: 3 }
-            band_4 := Band{ controls.slider.slot: 4 }
-            band_5 := Band{ controls.slider.slot: 5 }
-            band_6 := Band{ controls.slider.slot: 6 }
-            band_7 := Band{ controls.slider.slot: 7 }
-            band_pre := Band{ head.freq.text: "Предусиление" controls.slider.slot: 8 }
-
-            btn_eq_reset := SubtleBtn{ width: Fill height: 48 content.label.text: "Сбросить эквалайзер" }
         }
+
+        eq_scroll := ScrollYView{
+            width: Fill height: Fill
+            flow: Down
+
+            View{
+                width: Fill height: Fit
+                padding: Inset{left: 24 right: 24 top: 2 bottom: 20}
+                flow: Down spacing: 4
+
+                eq_group := SettingsGroup{
+                    pref_eq := TogglePreference{
+                        pref_col.row.title_col.name.text: "Обработка звука"
+                        press_pad.a11y_name: "Обработка звука"
+                    }
+                    pref_preset := Preference{
+                        pref_col.row.title_col.name.text: "Пресет"
+                        pref_col.row.value.text: "РОВНО"
+                        pref_col.row.value.draw_text.color: #xff6b2c
+                        press_pad.a11y_name: "Пресет эквалайзера"
+                    }
+                }
+
+                View{
+                    width: Fill height: 96
+                    flow: Right spacing: 6
+                    padding: Inset{top: 8 bottom: 4}
+                    View{
+                        width: 34 height: Fill
+                        flow: Down
+                        eq_axis_top := Label{
+                            width: Fill padding: 0 max_lines: 1 text: "+12"
+                            draw_text.color: #x8a8680
+                            draw_text.text_style: theme.font_code{font_size: 11.0}
+                        }
+                        Filler{}
+                        eq_axis_mid := Label{
+                            width: Fill padding: 0 max_lines: 1 text: "0"
+                            draw_text.color: #x8a8680
+                            draw_text.text_style: theme.font_code{font_size: 11.0}
+                        }
+                        Filler{}
+                        eq_axis_bot := Label{
+                            width: Fill padding: 0 max_lines: 1 text: "-12"
+                            draw_text.color: #x8a8680
+                            draw_text.text_style: theme.font_code{font_size: 11.0}
+                        }
+                    }
+                    eq_plot := HourChart{ equalizer: true width: Fill height: Fill }
+                }
+
+                View{
+                    width: Fill height: 48 flow: Right spacing: 4
+                    range_eq_0 := SegBtn{
+                        height: 48
+                        idle.lbl.text: "16+"
+                        active.lbl.text: "16+"
+                        idle.lbl.draw_text.text_style: theme.font_code{font_size: 11.0}
+                        active.lbl.draw_text.text_style: theme.font_code{font_size: 11.0}
+                        press_pad.a11y_name: "Диапазон 16 Герц и выше"
+                    }
+                    range_eq_1 := SegBtn{
+                        height: 48
+                        idle.lbl.text: "100+"
+                        active.lbl.text: "100+"
+                        idle.lbl.draw_text.text_style: theme.font_code{font_size: 11.0}
+                        active.lbl.draw_text.text_style: theme.font_code{font_size: 11.0}
+                        press_pad.a11y_name: "Диапазон 100 Герц и выше"
+                    }
+                    range_eq_2 := SegBtn{
+                        height: 48
+                        idle.lbl.text: "630+"
+                        active.lbl.text: "630+"
+                        idle.lbl.draw_text.text_style: theme.font_code{font_size: 11.0}
+                        active.lbl.draw_text.text_style: theme.font_code{font_size: 11.0}
+                        press_pad.a11y_name: "Диапазон 630 Герц и выше"
+                    }
+                    range_eq_3 := SegBtn{
+                        height: 48
+                        idle.lbl.text: "4k+"
+                        active.lbl.text: "4k+"
+                        idle.lbl.draw_text.text_style: theme.font_code{font_size: 11.0}
+                        active.lbl.draw_text.text_style: theme.font_code{font_size: 11.0}
+                        press_pad.a11y_name: "Диапазон 4 килогерца и выше"
+                    }
+                }
+
+                band_0 := Band{ controls.slider.slot: 0 }
+                band_1 := Band{ controls.slider.slot: 1 }
+                band_2 := Band{ controls.slider.slot: 2 }
+                band_3 := Band{ controls.slider.slot: 3 }
+                band_4 := Band{ controls.slider.slot: 4 }
+                band_5 := Band{ controls.slider.slot: 5 }
+                band_6 := Band{ controls.slider.slot: 6 }
+                band_7 := Band{ controls.slider.slot: 7 }
+
+                eq_pre_div := SolidView{
+                    width: Fill height: 1
+                    margin: Inset{top: 6 bottom: 4}
+                    draw_bg.color: #xffffff1c
+                }
+
+                band_pre := Band{
+                    head.freq.text: "Преамп"
+                    head.freq.draw_text.color: #xf3efe8
+                    controls.slider.slot: 8
+                }
+
+                btn_eq_reset := View{
+                    width: Fill height: 48
+                    flow: Overlay align: Center
+                    cursor: MouseCursor.Hand
+                    margin: Inset{top: 6}
+                    label := Label{
+                        padding: 0
+                        text: "Сбросить эквалайзер"
+                        draw_text.color: #xf06a6a
+                        draw_text.text_style: theme.font_regular{font_size: 13.5}
+                    }
+                    press_pad := TouchPad{ width: Fill height: Fill a11y_name: "Сбросить эквалайзер" }
+                }
+            }
+        }
+
+        eq_rail := PlayerRail{}
     }
 }
 
 pub(crate) fn sync_eq(ui: &WidgetRef, cx: &mut Cx, eq_group: usize, eq: &EqSettings) {
+    let palette = render_snapshot().read().palette;
     set_switch_visual(ui, cx, ids!(pref_eq), eq.enabled);
-    ui.label(cx, ids!(pref_preset.value))
-        .set_text(cx, eq_preset_ru(&eq.preset_name));
+    let preset_lbl = ui.label(cx, ids!(pref_preset.value));
+    preset_lbl.set_text(cx, &eq_preset_ru(&eq.preset_name).to_uppercase());
+    preset_lbl.set_text_color(cx, palette.accent_primary);
     ui.widget(cx, ids!(eq_plot)).redraw(cx);
 
     for (i, id) in RANGES.iter().enumerate() {
@@ -107,9 +222,24 @@ pub(crate) fn sync_eq(ui: &WidgetRef, cx: &mut Cx, eq_group: usize, eq: &EqSetti
             row.label(cx, ids!(freq)).set_text(cx, &formatted);
         }
         let gain = eq_band_gain(eq, eq_group, slot);
-        row.label(cx, ids!(db))
-            .set_text(cx, &format!("{gain:+.1} дБ").replace('.', ","));
+        let db_lbl = row.label(cx, ids!(db));
+        db_lbl.set_text(cx, &format!("{gain:+.1} дБ").replace('.', ","));
+        db_lbl.set_text_color(
+            cx,
+            if slot == 8 {
+                palette.mint
+            } else if gain.abs() >= 0.05 {
+                palette.accent_primary
+            } else {
+                palette.ivory
+            },
+        );
         row.redraw(cx);
+    }
+    set_player_rail_active(ui, cx, ids!(eq_rail), PlayerRailTarget::Equalizer);
+    let rail = ui.widget(cx, ids!(eq_rail));
+    for (item_id, target) in PLAYER_RAIL_ITEMS {
+        set_tab_visual(&rail, cx, item_id, target == PlayerRailTarget::Equalizer);
     }
 }
 
@@ -130,60 +260,85 @@ pub(crate) fn sync(
 }
 
 pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette) {
-    tint_with_border(
-        cx,
-        ui.widget(cx, ids!(btn_eq_back)),
-        palette.bg_elevated,
-        palette.border_subtle,
-    );
-    ui.label(cx, ids!(btn_eq_back.label))
-        .set_text_color(cx, palette.text_primary);
+    ui.label(cx, ids!(btn_eq_reset_top.reset_top_lbl))
+        .set_text_color(cx, palette.text_secondary);
 
-    tint_with_border(
-        cx,
-        ui.widget(cx, ids!(eq_group)),
-        palette.bg_card,
-        palette.border_subtle,
-    );
-    tint(cx, ui.widget(cx, ids!(eq_div)), palette.border_subtle);
     crate::screens::apply_switch_palette(ui, cx, ids!(pref_eq), palette);
+    tint(
+        cx,
+        ui.widget(cx, ids!(pref_eq.pref_col.pref_div)),
+        palette.hairline,
+    );
+    tint(
+        cx,
+        ui.widget(cx, ids!(pref_preset.pref_col.pref_div)),
+        palette.hairline,
+    );
+    ui.label(cx, ids!(pref_preset.value))
+        .set_text_color(cx, palette.accent_primary);
+
+    for id in [ids!(eq_axis_top), ids!(eq_axis_mid), ids!(eq_axis_bot)] {
+        ui.label(cx, id).set_text_color(cx, palette.text_muted);
+    }
 
     for id in RANGES {
         let seg = ui.widget(cx, id);
-        tint_with_border(
-            cx,
-            seg.widget(cx, ids!(idle)),
-            palette.bg_card,
-            palette.border_subtle,
-        );
         seg.label(cx, ids!(idle.lbl))
-            .set_text_color(cx, palette.text_secondary);
-        tint_with_border(
+            .set_text_color(cx, palette.text_muted);
+        tint(
             cx,
-            seg.widget(cx, ids!(active)),
-            palette.accent_surface,
-            palette.accent_primary,
+            seg.widget(cx, ids!(idle.base_wrap.base_line)),
+            palette.hairline,
         );
         seg.label(cx, ids!(active.lbl))
-            .set_text_color(cx, palette.text_primary);
+            .set_text_color(cx, palette.ivory);
+        tint(
+            cx,
+            seg.widget(cx, ids!(active.base_wrap.base_line)),
+            palette.hairline,
+        );
+        tint(
+            cx,
+            seg.widget(cx, ids!(active.indicator_wrap.indicator)),
+            palette.accent_primary,
+        );
     }
 
-    for id in BANDS {
+    tint(cx, ui.widget(cx, ids!(eq_pre_div)), palette.hairline_hi);
+
+    for (slot, id) in BANDS.into_iter().enumerate() {
         let row = ui.widget(cx, id);
-        row.label(cx, ids!(db))
-            .set_text_color(cx, palette.accent_primary);
+        row.label(cx, ids!(db)).set_text_color(
+            cx,
+            if slot == 8 {
+                palette.mint
+            } else {
+                palette.accent_primary
+            },
+        );
+        row.label(cx, ids!(freq)).set_text_color(
+            cx,
+            if slot == 8 {
+                palette.ivory
+            } else {
+                palette.text_secondary
+            },
+        );
         row.widget(cx, ids!(slider)).redraw(cx);
     }
 
-    tint_with_border(
-        cx,
-        ui.widget(cx, ids!(btn_eq_reset)),
-        palette.bg_hover,
-        palette.border_subtle,
-    );
     ui.label(cx, ids!(btn_eq_reset.label))
-        .set_text_color(cx, palette.text_primary);
+        .set_text_color(cx, palette.danger_fg);
     ui.widget(cx, ids!(eq_plot)).redraw(cx);
+    apply_player_rail_palette(ui, cx, ids!(eq_rail), palette);
+}
+
+fn confirm_reset_eq() -> UiAction {
+    UiAction::OpenChoices {
+        title: "Сбросить эквалайзер?".into(),
+        hint: "Настройки всех 32 полос будут заменены.".into(),
+        options: vec![ChoiceEntry::new(ChoiceValue::ResetEq, "Сбросить", false)],
+    }
 }
 
 pub(crate) fn handle_actions(
@@ -203,6 +358,9 @@ pub(crate) fn handle_actions(
 
     if tap!(btn_eq_back) {
         return vec![UiAction::GoBack];
+    }
+    if let Some(target) = handle_player_rail_actions(ui, cx, ids!(eq_rail), actions) {
+        return vec![UiAction::SwitchPlayerRail(target)];
     }
 
     let Some(core) = runtime::get_core() else {
@@ -252,12 +410,8 @@ pub(crate) fn handle_actions(
         return vec![UiAction::SyncUi];
     }
 
-    if tap!(btn_eq_reset) {
-        return vec![UiAction::OpenChoices {
-            title: "Сбросить эквалайзер?".into(),
-            hint: "Настройки всех 32 полос будут заменены.".into(),
-            options: vec![ChoiceEntry::new(ChoiceValue::ResetEq, "Сбросить", false)],
-        }];
+    if tap!(btn_eq_reset) || tap!(btn_eq_reset_top) {
+        return vec![confirm_reset_eq()];
     }
 
     if tap!(pref_preset) {

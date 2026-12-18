@@ -394,7 +394,7 @@ impl PlayerCore {
                     }
                 }
                 self.emit(CoreNotification::Toast(
-                    "Умный шафл ✦ — подбираю подходящие треки...".into(),
+                    "Умный шафл • — подбираю подходящие треки...".into(),
                 ));
                 self.inject_smart_shuffle_tracks(seed_hint).await;
             }
@@ -552,7 +552,7 @@ impl PlayerCore {
 
         if user_upcoming_count > 40 {
             self.emit(CoreNotification::Toast(format!(
-                "Умный шафл ✦: подбираю ~{needed_new} AI-треков на всю очередь ({user_upcoming_count})..."
+                "Умный шафл •: подбираю ~{needed_new} AI-треков на всю очередь ({user_upcoming_count})..."
             )));
         }
 
@@ -623,7 +623,7 @@ impl PlayerCore {
 
         if candidates.is_empty() {
             self.emit(CoreNotification::Toast(
-                "Умный шафл ✦: не удалось подобрать новые уникальные треки".into(),
+                "Умный шафл •: не удалось подобрать новые уникальные треки".into(),
             ));
             return;
         }
@@ -723,7 +723,7 @@ impl PlayerCore {
         self.save_session_now();
         self.maybe_preload_next().await;
         self.emit(CoreNotification::Toast(format!(
-            "Умный шафл ✦: +{added_count} уникальных AI-треков по всей очереди"
+            "Умный шафл •: +{added_count} уникальных AI-треков по всей очереди"
         )));
     }
 

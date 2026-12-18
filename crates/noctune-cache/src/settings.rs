@@ -356,6 +356,11 @@ pub struct AppSettings {
 }
 
 impl AppSettings {
+    /// Default accent and background presets for mobile (`"amber"`, `"monolith"`).
+    pub fn mobile_theme_defaults() -> (&'static str, &'static str) {
+        ("amber", "monolith")
+    }
+
     /// Android supplies its own media volume curve. Older mobile builds silently
     /// stored the desktop default (0.15, or -34 dB) without a volume control.
     pub fn playback_volume(&self, android: bool) -> f32 {
@@ -392,8 +397,18 @@ impl Default for AppSettings {
             discord_show_cover: true,
             discord_show_time: true,
             ui_scale: 1.0,
-            theme_accent: "gold".to_string(),
-            theme_bg: "obsidian".to_string(),
+            theme_accent: if cfg!(target_os = "android") {
+                "amber"
+            } else {
+                "gold"
+            }
+            .to_string(),
+            theme_bg: if cfg!(target_os = "android") {
+                "monolith"
+            } else {
+                "obsidian"
+            }
+            .to_string(),
             layout_mode: LayoutMode::Classic,
             holiday_lights: true,
             holiday_cat_repairs: true,
@@ -1109,6 +1124,19 @@ mod tests {
             let raw = serde_json::to_string(&s).unwrap();
             let parsed: AppSettings = serde_json::from_str(&raw).unwrap();
             assert_eq!(parsed.layout_mode, mode);
+        }
+    }
+
+    #[test]
+    fn mobile_and_desktop_theme_defaults_preserve_compatibility() {
+        assert_eq!(AppSettings::mobile_theme_defaults(), ("amber", "monolith"));
+        let defaults = AppSettings::default();
+        if cfg!(target_os = "android") {
+            assert_eq!(defaults.theme_accent, "amber");
+            assert_eq!(defaults.theme_bg, "monolith");
+        } else {
+            assert_eq!(defaults.theme_accent, "gold");
+            assert_eq!(defaults.theme_bg, "obsidian");
         }
     }
 }

@@ -3,17 +3,22 @@
 use crate::metrics::Metrics;
 use crate::motion::{CarouselMotion, KaraokeFollower, PlayerSlideMotion, SheetMotion};
 use crate::theme::ThemePalette;
+pub use crate::widgets::primitives::PlayerRailTarget;
 use noctune_api::{
     AudioQuality, LandingResponse, Playlist, SearchResponse, Track, TrackLyrics,
 };
 use noctune_audio::{DjSetMode, DjTransitionStyle, EqSettings};
 use noctune_cache::settings::CatCoat;
+use noctune_cache::RepeatMode;
 use noctune_core::{AiPlaylistRequest, PlayerUiState};
 use parking_lot::RwLock;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::{Arc, LazyLock};
+
+pub const MAX_COVER_PATHS: usize = 256;
+pub const MAX_IMAGE_CACHE_COVERS: usize = 48;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum NavRoute {
@@ -66,6 +71,12 @@ pub fn eq_preset(name: &str) -> EqSettings {
     let mut eq = EqSettings::default();
     eq.enabled = name != "flat";
     eq.preset_name = name.to_string();
+    eq.preamp_db = match name {
+        "bass" => -2.5,
+        "club" | "rock" => -2.0,
+        "vocal" => -1.5,
+        _ => 0.0,
+    };
     let bands: [f32; 32] = match name {
         "bass" => [
             5.5, 5.2, 4.8, 4.2, 3.5, 2.8, 2.0, 1.2, 0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
@@ -298,8 +309,105 @@ pub struct RenderSnapshot {
     pub lyrics_blend: f32,
 
     pub cover_paths: HashMap<String, PathBuf>,
+    pub cover_order: VecDeque<String>,
     pub cover_requests: HashMap<String, std::time::Instant>,
     pub current_cover_path: Option<PathBuf>,
+}
+
+impl RenderSnapshot {
+    /// Insert or refresh a cached cover path while keeping `cover_paths` bounded to `MAX_COVER_PATHS`.
+    /// Returns any evicted cover paths so the caller can evict them from Makepad's `ImageCache` if needed.
+    pub fn insert_cover_path(&mut self, url: String, path: PathBuf) -> Vec<PathBuf> {
+        if self.cover_paths.contains_key(&url) {
+            self.cover_order.retain(|existing| existing != &url);
+        }
+        self.cover_order.push_back(url.clone());
+        self.cover_paths.insert(url, path);
+
+        let mut evicted = Vec::new();
+        while self.cover_paths.len() > MAX_COVER_PATHS {
+            let Some(oldest) = self.cover_order.pop_front() else {
+                break;
+            };
+            if let Some(old_path) = self.cover_paths.remove(&oldest) {
+                evicted.push(old_path);
+            }
+        }
+        evicted
+    }
+
+    /// Prune `cover_paths` down to `keep_urls` (active + preloaded next track covers), returning evicted paths.
+    pub fn prune_cover_paths(&mut self, keep_urls: &HashSet<String>) -> Vec<PathBuf> {
+        self.cover_order.retain(|url| keep_urls.contains(url));
+        self.cover_requests.retain(|url, _| keep_urls.contains(url));
+        let mut evicted = Vec::new();
+        self.cover_paths.retain(|url, path| {
+            if keep_urls.contains(url) {
+                true
+            } else {
+                evicted.push(path.clone());
+                false
+            }
+        });
+        evicted
+    }
+
+    /// Clear all cached cover paths and pending requests, returning removed paths.
+    pub fn clear_cover_paths(&mut self) -> Vec<PathBuf> {
+        self.cover_order.clear();
+        self.cover_requests.clear();
+        self.cover_paths.drain().map(|(_, p)| p).collect()
+    }
+}
+
+/// Collect cover URLs that should survive background/low-memory trims (current track + preloaded next track).
+pub fn active_cover_urls(st: &PlayerUiState) -> HashSet<String> {
+    let mut urls = HashSet::new();
+    let mut push_track = |track: &Track| {
+        for size in [200, 300, 400] {
+            if let Some(url) = track.cover_url(size) {
+                urls.insert(url);
+            }
+        }
+    };
+    if let Some(ref current) = st.current_track {
+        push_track(current);
+    }
+    if let Some(ref dj_next) = st.dj_next_track {
+        push_track(dj_next);
+    }
+    if !st.queue.is_empty() {
+        let next_idx = if st.queue_index + 1 < st.queue.len() {
+            Some(st.queue_index + 1)
+        } else if st.repeat == RepeatMode::Playlist && st.queue.len() > 1 {
+            Some(0)
+        } else {
+            None
+        };
+        if let Some(next_track) = next_idx.and_then(|i| st.queue.get(i)) {
+            push_track(next_track);
+        }
+    }
+    urls
+}
+
+/// Collect local cover file paths that should remain in `ImageCache` during trims.
+pub fn active_cover_paths(st: Option<&PlayerUiState>, snap: &RenderSnapshot) -> HashSet<PathBuf> {
+    let mut paths = HashSet::new();
+    if let Some(ref p) = snap.current_cover_path {
+        paths.insert(p.clone());
+    }
+    if let Some(st) = st {
+        if let Some(ref p) = st.current_cover_path {
+            paths.insert(p.clone());
+        }
+        for url in active_cover_urls(st) {
+            if let Some(p) = snap.cover_paths.get(&url) {
+                paths.insert(p.clone());
+            }
+        }
+    }
+    paths
 }
 
 impl Default for RenderSnapshot {
@@ -343,6 +451,7 @@ impl Default for RenderSnapshot {
             previous_line: None,
             lyrics_blend: 0.0,
             cover_paths: HashMap::new(),
+            cover_order: VecDeque::new(),
             cover_requests: HashMap::new(),
             current_cover_path: None,
         }
@@ -359,6 +468,7 @@ pub fn render_snapshot() -> &'static RwLock<RenderSnapshot> {
 #[derive(Clone)]
 pub enum UiAction {
     Navigate(NavRoute),
+    SwitchPlayerRail(PlayerRailTarget),
     GoBack,
     SyncUi,
     RebuildLists,
@@ -422,6 +532,8 @@ pub struct MobileState {
     pub eq_from_player: bool,
     pub queue_origin: Option<NavRoute>,
     pub queue_from_player: bool,
+    pub rail_origin: Option<NavRoute>,
+    pub rail_from_player: bool,
     pub return_to_search: bool,
 
     pub now_playing_open: bool,
@@ -462,6 +574,7 @@ pub struct MobileState {
     pub wave_owner: Option<u64>,
     pub wave_preview: Option<Track>,
     pub covers_since_trim: usize,
+    pub recent_cover_paths: VecDeque<PathBuf>,
     pub storage_sizes: Option<(u64, u64)>,
 
     pub suspended: bool,
@@ -489,6 +602,8 @@ impl Default for MobileState {
             eq_from_player: false,
             queue_origin: None,
             queue_from_player: false,
+            rail_origin: None,
+            rail_from_player: false,
             return_to_search: false,
             now_playing_open: false,
             lyrics_open: false,
@@ -522,6 +637,7 @@ impl Default for MobileState {
             wave_owner: None,
             wave_preview: None,
             covers_since_trim: 0,
+            recent_cover_paths: VecDeque::new(),
             storage_sizes: None,
             suspended: false,
             local_date: None,
@@ -545,6 +661,17 @@ impl MobileState {
 
     pub fn active_lib_sub(&self) -> LibrarySubTab {
         self.lib_sub
+    }
+
+    pub fn note_recent_cover_path(&mut self, path: PathBuf) {
+        if self.recent_cover_paths.back() == Some(&path) {
+            return;
+        }
+        self.recent_cover_paths.retain(|p| p != &path);
+        self.recent_cover_paths.push_back(path);
+        while self.recent_cover_paths.len() > MAX_IMAGE_CACHE_COVERS {
+            self.recent_cover_paths.pop_front();
+        }
     }
 
     pub fn visible_queue_range(
@@ -1027,5 +1154,44 @@ mod tests {
         for h in handles {
             h.join().expect("concurrency stress thread panicked");
         }
+    }
+
+    #[test]
+    fn eq_presets_apply_negative_headroom_preamp_matching_desktop() {
+        assert_eq!(eq_preset("bass").preamp_db, -2.5);
+        assert_eq!(eq_preset("club").preamp_db, -2.0);
+        assert_eq!(eq_preset("rock").preamp_db, -2.0);
+        assert_eq!(eq_preset("vocal").preamp_db, -1.5);
+        assert_eq!(eq_preset("night").preamp_db, 0.0);
+        assert_eq!(eq_preset("flat").preamp_db, 0.0);
+        assert!(eq_preset("bass").enabled);
+        assert!(!eq_preset("flat").enabled);
+    }
+
+    #[test]
+    fn render_snapshot_cover_paths_evicts_oldest_at_cap_and_prunes_to_active() {
+        let mut snap = RenderSnapshot::default();
+        for i in 0..(MAX_COVER_PATHS + 10) {
+            let evicted = snap.insert_cover_path(
+                format!("https://example.com/{i}"),
+                PathBuf::from(format!("/tmp/cover_{i}.jpg")),
+            );
+            if i >= MAX_COVER_PATHS {
+                assert_eq!(evicted.len(), 1);
+            } else {
+                assert!(evicted.is_empty());
+            }
+        }
+        assert_eq!(snap.cover_paths.len(), MAX_COVER_PATHS);
+        assert!(!snap.cover_paths.contains_key("https://example.com/0"));
+        assert!(snap
+            .cover_paths
+            .contains_key(&format!("https://example.com/{}", MAX_COVER_PATHS + 9)));
+
+        let mut keep = HashSet::new();
+        keep.insert(format!("https://example.com/{}", MAX_COVER_PATHS + 9));
+        let pruned = snap.prune_cover_paths(&keep);
+        assert_eq!(pruned.len(), MAX_COVER_PATHS - 1);
+        assert_eq!(snap.cover_paths.len(), 1);
     }
 }

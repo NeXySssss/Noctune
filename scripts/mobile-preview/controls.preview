@@ -2,50 +2,50 @@ wait_frame
 resize 320 680
 sleep_frames 12
 snapshot controls
-click 132 245
+click 132 239
 sleep_frames 22
 snapshot controls-menu
-click 134 526
+click 134 515
 sleep_frames 20
 query ui
 expect "320 кбит/с"
 snapshot controls-selected
-click 126 302
+click 126 295
 sleep_frames 20
 snapshot controls-toggle
-click 125 416
+click 125 407
 sleep_frames 22
 snapshot controls-eq
-click 116 156
+click 132 136
 sleep_frames 22
 snapshot controls-presets
-click 124 354
+click 124 344
 sleep_frames 22
 query ui
 expect "+5,5 дБ"
 snapshot controls-bass
-click 279 394
+click 208 342
 sleep_frames 22
 query ui
 expect "+6,0 дБ"
 snapshot controls-custom
-click 52 40
+click 36 28
 sleep_frames 22
-click 125 545
+click 125 524
 sleep_frames 22
-click 116 354
+click 130 342
 sleep_frames 22
 query ui
 expect "Аметист"
 snapshot controls-accent
-click 125 360
+click 125 351
 sleep_frames 22
 scroll 0 170 128 440
 sleep_frames 22
 query ui
-expect "Плавный переход"
+expect "Кроссфейд"
 snapshot controls-scroll
-click 160 640
+click 160 644
 sleep_frames 22
 query ui
 expect "Аметист"

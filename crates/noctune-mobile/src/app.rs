@@ -3,18 +3,21 @@
 use crate::runtime;
 use crate::screens;
 use crate::state::{
-    eq_preset, render_snapshot, ChoiceEntry, ChoiceValue, EntryAction, LibrarySubTab, MobileState,
-    NavRoute, StorageReport, UiAction,
+    active_cover_paths, active_cover_urls, eq_preset, render_snapshot, ChoiceEntry, ChoiceValue,
+    EntryAction, LibrarySubTab, MobileState, NavRoute, PlayerRailTarget, StorageReport, UiAction,
+    MAX_IMAGE_CACHE_COVERS,
 };
 use crate::widgets::lists::visible_cover;
+use makepad_widgets::makepad_draw::image_cache::{evict_image_from_cache, ImageCache};
 use makepad_widgets::*;
 use noctune_api::{load_saved_auth, SearchResponse, Track};
 use noctune_audio::EqSettings;
 use noctune_core::{CoreNotification, JamRole};
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::{mpsc, Arc};
 
-app_main!(App);
+app_main!(App, font_set: System);
 
 script_mod! {
     use mod.prelude.widgets.*
@@ -37,6 +40,26 @@ script_mod! {
     app
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum TickCadence {
+    #[default]
+    Stopped,
+    IdleForeground,
+    Active,
+}
+
+fn image_cache_limit() -> usize {
+    if cfg!(target_os = "android") {
+        32
+    } else {
+        MAX_IMAGE_CACHE_COVERS
+    }
+}
+
+fn is_rail_route(route: NavRoute) -> bool {
+    matches!(route, NavRoute::Queue | NavRoute::DjMix | NavRoute::Equalizer)
+}
+
 #[derive(Script, ScriptHook)]
 pub struct App {
     #[live]
@@ -50,7 +73,11 @@ pub struct App {
     #[rust]
     tick_timer: Timer,
     #[rust]
+    tick_cadence: TickCadence,
+    #[rust]
     search_timer: Timer,
+    #[rust]
+    bg_sync_dirty: bool,
     #[rust]
     auth_flow: Option<crate::login::Login>,
     #[rust]
@@ -62,20 +89,188 @@ pub struct App {
 }
 
 impl App {
+    fn needs_active_tick(&self) -> bool {
+        if self.state.suspended {
+            return false;
+        }
+        if self.auth_flow.is_some()
+            || self.search_rx.is_some()
+            || self.wave_rx.is_some()
+            || self.storage_rx.is_some()
+            || self.player_driver.lyrics_rx.is_some()
+            || self.state.toast_ticks > 0
+            || self.state.metrics.enabled
+        {
+            return true;
+        }
+        runtime::get_core().is_some_and(|core| {
+            let st = core.state.read();
+            st.is_playing || st.is_buffering || st.dj_mixing
+        })
+    }
+
+    fn update_tick_timer(&mut self, cx: &mut Cx) {
+        let target = if self.state.suspended {
+            TickCadence::Stopped
+        } else if self.needs_active_tick() {
+            TickCadence::Active
+        } else {
+            TickCadence::IdleForeground
+        };
+        if target != self.tick_cadence {
+            if !self.tick_timer.is_empty() {
+                cx.stop_timer(self.tick_timer);
+                self.tick_timer = Timer::empty();
+            }
+            self.tick_cadence = target;
+            match target {
+                TickCadence::Stopped => {}
+                TickCadence::IdleForeground => self.tick_timer = cx.start_interval(1.0),
+                TickCadence::Active => self.tick_timer = cx.start_interval(0.25),
+            }
+        }
+    }
+
+    fn active_trim_sets(&self) -> (HashSet<String>, HashSet<PathBuf>) {
+        let core = runtime::get_core();
+        let st_guard = core.as_ref().map(|c| c.state.read());
+        let snap = render_snapshot().read();
+        let keep_urls = st_guard
+            .as_deref()
+            .map(active_cover_urls)
+            .unwrap_or_default();
+        let keep_paths = active_cover_paths(st_guard.as_deref(), &snap);
+        (keep_urls, keep_paths)
+    }
+
+    fn evict_image_cache_except(&self, cx: &mut Cx, keep_paths: &HashSet<PathBuf>) {
+        if !cx.has_global::<ImageCache>() {
+            return;
+        }
+        let to_evict: Vec<PathBuf> = {
+            let cache = cx.get_global::<ImageCache>();
+            cache
+                .map
+                .keys()
+                .filter(|path| !keep_paths.contains(*path))
+                .cloned()
+                .collect()
+        };
+        for path in to_evict {
+            evict_image_from_cache(cx, &path);
+        }
+    }
+
+    fn trim_image_cache_and_covers(&mut self, cx: &mut Cx, clear_all: bool) {
+        if clear_all {
+            self.state.recent_cover_paths.clear();
+            let _ = render_snapshot().write().clear_cover_paths();
+            self.evict_image_cache_except(cx, &HashSet::new());
+            return;
+        }
+        let (keep_urls, keep_paths) = self.active_trim_sets();
+        self.evict_image_cache_except(cx, &keep_paths);
+        self.state
+            .recent_cover_paths
+            .retain(|path| keep_paths.contains(path));
+        let pruned = render_snapshot().write().prune_cover_paths(&keep_urls);
+        for path in pruned {
+            if !keep_paths.contains(&path) {
+                evict_image_from_cache(cx, &path);
+            }
+        }
+    }
+
+    fn enforce_image_cache_budget(&mut self, cx: &mut Cx) {
+        if !cx.has_global::<ImageCache>() {
+            return;
+        }
+        let limit = image_cache_limit();
+        let total = cx.get_global::<ImageCache>().map.len();
+        if total <= limit {
+            return;
+        }
+        let (_, keep_paths) = self.active_trim_sets();
+        {
+            let cache = cx.get_global::<ImageCache>();
+            self.state
+                .recent_cover_paths
+                .retain(|path| cache.map.contains_key(path));
+            let tracked: HashSet<PathBuf> =
+                self.state.recent_cover_paths.iter().cloned().collect();
+            let mut newly_loaded: Vec<PathBuf> = cache
+                .map
+                .keys()
+                .filter(|path| !tracked.contains(*path))
+                .cloned()
+                .collect();
+            newly_loaded.sort();
+            self.state.recent_cover_paths.extend(newly_loaded);
+        }
+
+        let mut remaining = total.saturating_sub(limit);
+        let max_iters = self.state.recent_cover_paths.len();
+        let mut checked = 0;
+        while remaining > 0 && checked < max_iters {
+            let Some(oldest) = self.state.recent_cover_paths.pop_front() else {
+                break;
+            };
+            checked += 1;
+            if keep_paths.contains(&oldest) {
+                self.state.recent_cover_paths.push_back(oldest);
+                continue;
+            }
+            if evict_image_from_cache(cx, &oldest) {
+                remaining = remaining.saturating_sub(1);
+            }
+        }
+    }
+
+    fn show_toast(&mut self, cx: &mut Cx, msg: &str) {
+        screens::overlays::show_toast(&self.ui, cx, &mut self.state, msg);
+        screens::apply_toast_placement(&self.ui, cx, self.state.now_playing_open);
+    }
+
     fn navigate(&mut self, cx: &mut Cx, route: NavRoute) {
         if self.state.route == NavRoute::Search && route != NavRoute::Search {
             cx.stop_timer(self.search_timer);
+            self.search_timer = Timer::empty();
             cx.set_key_focus(Area::Empty);
             cx.hide_text_ime();
         }
-        let was_queue = matches!(self.state.route, NavRoute::Queue | NavRoute::DjMix);
-        let is_queue = matches!(route, NavRoute::Queue | NavRoute::DjMix);
-        if is_queue && !was_queue {
-            self.state.queue_origin = Some(self.state.route);
-            self.state.queue_from_player = self.state.now_playing_open;
-            screens::queue::show_played_queue(&self.ui, cx, &mut self.state, false);
-        } else if !is_queue {
+        let was_rail = is_rail_route(self.state.route);
+        let is_rail = is_rail_route(route);
+        if is_rail && !was_rail {
+            let origin = self
+                .state
+                .rail_origin
+                .or_else(|| {
+                    if route == NavRoute::Equalizer {
+                        self.state.eq_origin
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or(self.state.route);
+            let from_player = self.state.now_playing_open
+                || self.state.rail_from_player
+                || (route == NavRoute::Equalizer && self.state.eq_from_player);
+            self.state.rail_origin = Some(origin);
+            self.state.rail_from_player = from_player;
+            self.state.queue_origin = Some(origin);
+            self.state.queue_from_player = from_player;
+            self.state.eq_origin = Some(origin);
+            self.state.eq_from_player = from_player;
+            if route == NavRoute::Queue {
+                screens::queue::show_played_queue(&self.ui, cx, &mut self.state, false);
+            }
+        } else if !is_rail {
+            self.state.rail_origin = None;
+            self.state.rail_from_player = false;
+            self.state.queue_origin = None;
             self.state.queue_from_player = false;
+            self.state.eq_origin = None;
+            self.state.eq_from_player = false;
         }
         if route != NavRoute::Queue {
             screens::queue::close_queue_form(&self.ui, cx, &mut self.state);
@@ -114,6 +309,110 @@ impl App {
         } else {
             screens::sync_all(&self.ui, cx, &self.state, None);
             self.ui.redraw(cx);
+        }
+        self.update_tick_timer(cx);
+    }
+
+    fn switch_player_rail(&mut self, cx: &mut Cx, target: PlayerRailTarget) {
+        if self.state.now_playing_open {
+            match target {
+                PlayerRailTarget::Player => {
+                    self.state.lyrics_open = false;
+                    self.ui.view(cx, ids!(np_cover_stage)).set_visible(cx, true);
+                    self.ui.view(cx, ids!(np_lyrics_stage)).set_visible(cx, false);
+                    self.sync_ui(cx);
+                }
+                PlayerRailTarget::Lyrics => {
+                    self.state.lyrics_open = true;
+                    screens::player::follow_lyrics_now(
+                        &self.ui,
+                        cx,
+                        &mut self.state,
+                        &mut self.player_driver,
+                    );
+                    self.ui.view(cx, ids!(np_cover_stage)).set_visible(cx, false);
+                    self.ui.view(cx, ids!(np_lyrics_stage)).set_visible(cx, true);
+                    self.sync_ui(cx);
+                }
+                PlayerRailTarget::Queue | PlayerRailTarget::Dj | PlayerRailTarget::Equalizer => {
+                    let route = match target {
+                        PlayerRailTarget::Queue => NavRoute::Queue,
+                        PlayerRailTarget::Dj => NavRoute::DjMix,
+                        PlayerRailTarget::Equalizer => NavRoute::Equalizer,
+                        _ => NavRoute::Queue,
+                    };
+                    let origin = if is_rail_route(self.state.route) {
+                        self.state
+                            .rail_origin
+                            .or(self.state.queue_origin)
+                            .or(self.state.eq_origin)
+                            .unwrap_or(NavRoute::Home)
+                    } else {
+                        self.state.route
+                    };
+                    self.state.rail_origin = Some(origin);
+                    self.state.rail_from_player = true;
+                    self.state.queue_origin = Some(origin);
+                    self.state.queue_from_player = true;
+                    self.state.eq_origin = Some(origin);
+                    self.state.eq_from_player = true;
+                    self.state.now_playing_open = false;
+                    screens::player::clear_carousel(
+                        &self.ui,
+                        cx,
+                        &mut self.state,
+                        &mut self.player_driver,
+                    );
+                    screens::player::finish_slide(
+                        &self.ui,
+                        cx,
+                        &mut self.state,
+                        &mut self.player_driver,
+                    );
+                    self.navigate(cx, route);
+                }
+            }
+            return;
+        }
+
+        match target {
+            PlayerRailTarget::Player | PlayerRailTarget::Lyrics => {
+                let wants_lyrics = target == PlayerRailTarget::Lyrics;
+                self.state.lyrics_open = wants_lyrics;
+                self.ui
+                    .view(cx, ids!(np_cover_stage))
+                    .set_visible(cx, !wants_lyrics);
+                self.ui
+                    .view(cx, ids!(np_lyrics_stage))
+                    .set_visible(cx, wants_lyrics);
+                if wants_lyrics {
+                    screens::player::follow_lyrics_now(
+                        &self.ui,
+                        cx,
+                        &mut self.state,
+                        &mut self.player_driver,
+                    );
+                }
+                screens::player::slide_player(
+                    &self.ui,
+                    cx,
+                    &mut self.state,
+                    &mut self.player_driver,
+                    true,
+                );
+                self.sync_ui(cx);
+            }
+            PlayerRailTarget::Queue | PlayerRailTarget::Dj | PlayerRailTarget::Equalizer => {
+                let route = match target {
+                    PlayerRailTarget::Queue => NavRoute::Queue,
+                    PlayerRailTarget::Dj => NavRoute::DjMix,
+                    PlayerRailTarget::Equalizer => NavRoute::Equalizer,
+                    _ => NavRoute::Queue,
+                };
+                if self.state.route != route {
+                    self.navigate(cx, route);
+                }
+            }
         }
     }
 
@@ -172,18 +471,45 @@ impl App {
         }
         match self.state.route {
             NavRoute::Equalizer => {
-                let origin = self.state.eq_origin.take().unwrap_or(NavRoute::Settings);
+                let from_player = self.state.rail_from_player || self.state.eq_from_player;
+                let origin = self
+                    .state
+                    .rail_origin
+                    .or(self.state.eq_origin)
+                    .unwrap_or(NavRoute::Settings);
                 self.navigate(cx, origin);
-                if self.state.eq_from_player {
-                    self.state.eq_from_player = false;
-                    self.state.now_playing_open = true;
-                    self.ui.view(cx, ids!(shell_view)).set_visible(cx, false);
-                    self.ui
-                        .view(cx, ids!(now_playing_overlay))
-                        .set_visible(cx, true);
+                if from_player {
+                    screens::player::slide_player(
+                        &self.ui,
+                        cx,
+                        &mut self.state,
+                        &mut self.player_driver,
+                        true,
+                    );
+                    self.sync_ui(cx);
                 }
             }
-            NavRoute::DjMix => self.navigate(cx, NavRoute::Queue),
+            NavRoute::DjMix => {
+                let from_player = self.state.rail_from_player || self.state.queue_from_player;
+                if from_player {
+                    let origin = self
+                        .state
+                        .rail_origin
+                        .or(self.state.queue_origin)
+                        .unwrap_or(NavRoute::Home);
+                    self.navigate(cx, origin);
+                    screens::player::slide_player(
+                        &self.ui,
+                        cx,
+                        &mut self.state,
+                        &mut self.player_driver,
+                        true,
+                    );
+                    self.sync_ui(cx);
+                } else {
+                    self.navigate(cx, NavRoute::Queue);
+                }
+            }
             NavRoute::Queue if self.state.queue_form_open => {
                 screens::queue::close_queue_form(&self.ui, cx, &mut self.state);
             }
@@ -192,8 +518,12 @@ impl App {
                 self.sync_ui(cx);
             }
             NavRoute::Queue => {
-                let from_player = self.state.queue_from_player;
-                let origin = self.state.queue_origin.unwrap_or(NavRoute::Home);
+                let from_player = self.state.rail_from_player || self.state.queue_from_player;
+                let origin = self
+                    .state
+                    .rail_origin
+                    .or(self.state.queue_origin)
+                    .unwrap_or(NavRoute::Home);
                 self.navigate(cx, origin);
                 if from_player {
                     screens::player::slide_player(
@@ -257,22 +587,15 @@ impl App {
         };
         self.storage_rx = None;
         self.state.storage_sizes = Some(report.sizes);
-        if report.trimmed {
-            {
-                let mut snap = render_snapshot().write();
-                snap.cover_paths.clear();
-                snap.cover_requests.clear();
-            }
+        if report.cleared {
+            self.trim_image_cache_and_covers(cx, true);
+        } else if report.trimmed {
+            self.trim_image_cache_and_covers(cx, false);
         }
         if report.failed {
-            screens::overlays::show_toast(
-                &self.ui,
-                cx,
-                &mut self.state,
-                "Не все обложки удалось очистить",
-            );
+            self.show_toast(cx, "Не все обложки удалось очистить");
         } else if report.cleared {
-            screens::overlays::show_toast(&self.ui, cx, &mut self.state, "Обложки удалены");
+            self.show_toast(cx, "Обложки удалены");
         }
         screens::settings::sync(&self.ui, cx, &self.state, runtime::get_core().as_deref());
     }
@@ -370,7 +693,7 @@ impl App {
             ChoiceValue::SleepAfterTrack => {
                 core.mutate_settings(|s| s.modules.sleep_timer = true);
                 core.set_sleep_after_current(true);
-                screens::overlays::show_toast(&self.ui, cx, &mut self.state, "Пауза после трека");
+                self.show_toast(cx, "Пауза после трека");
             }
             ChoiceValue::SleepMinutes(minutes) => {
                 if minutes.is_some() {
@@ -378,19 +701,9 @@ impl App {
                 }
                 core.set_sleep_timer_mins(minutes);
                 if let Some(m) = minutes {
-                    screens::overlays::show_toast(
-                        &self.ui,
-                        cx,
-                        &mut self.state,
-                        &format!("Пауза через {m} мин"),
-                    );
+                    self.show_toast(cx, &format!("Пауза через {m} мин"));
                 } else {
-                    screens::overlays::show_toast(
-                        &self.ui,
-                        cx,
-                        &mut self.state,
-                        "Таймер выключен",
-                    );
+                    self.show_toast(cx, "Таймер выключен");
                 }
             }
             ChoiceValue::Quality(q) => core.set_quality(q),
@@ -398,8 +711,8 @@ impl App {
             ChoiceValue::Coat(coat) => core.mutate_settings(|s| s.holiday_cat_coat = coat),
             ChoiceValue::ResetEq => core.set_eq(EqSettings::flat()),
             ChoiceValue::ResetColors => {
-                let defaults = noctune_cache::AppSettings::default();
-                core.set_theme(defaults.theme_accent, defaults.theme_bg);
+                let (accent, bg) = noctune_cache::AppSettings::mobile_theme_defaults();
+                core.set_theme(accent.into(), bg.into());
             }
             ChoiceValue::Logout => {
                 self.clear_search(cx);
@@ -413,6 +726,7 @@ impl App {
                     *snap = Default::default();
                     snap.palette = palette;
                 }
+                self.trim_image_cache_and_covers(cx, true);
                 core.logout();
                 screens::overlays::show_auth_overlay(&self.ui, cx, &mut self.state, true, false);
             }
@@ -426,12 +740,7 @@ impl App {
                 if let Some(i) = found {
                     self.state.studio.room = i;
                 } else {
-                    screens::overlays::show_toast(
-                        &self.ui,
-                        cx,
-                        &mut self.state,
-                        "Комната больше недоступна",
-                    );
+                    self.show_toast(cx, "Комната больше недоступна");
                 }
                 screens::studio::sync(&self.ui, cx, &self.state, Some(&core));
             }
@@ -447,12 +756,7 @@ impl App {
                 if let Some(i) = found {
                     self.state.studio.preset = i;
                 } else {
-                    screens::overlays::show_toast(
-                        &self.ui,
-                        cx,
-                        &mut self.state,
-                        "Волна больше недоступна",
-                    );
+                    self.show_toast(cx, "Волна больше недоступна");
                 }
                 screens::studio::sync(&self.ui, cx, &self.state, Some(&core));
             }
@@ -470,12 +774,7 @@ impl App {
                 if core.state.read().jam.role == JamRole::Guest {
                     return;
                 }
-                screens::overlays::show_toast(
-                    &self.ui,
-                    cx,
-                    &mut self.state,
-                    "Запускаем волну по треку…",
-                );
+                self.show_toast(cx, "Запускаем волну по треку…");
                 let core = core.clone();
                 runtime::spawn(async move {
                     core.continue_wave_from_current_track().await;
@@ -535,18 +834,13 @@ impl App {
                     Some(_) => {}
                 });
                 if !moved {
-                    screens::overlays::show_toast(
-                        &self.ui,
-                        cx,
-                        &mut self.state,
-                        "Этой папки уже нет",
-                    );
+                    self.show_toast(cx, "Этой папки уже нет");
                     return;
                 }
                 let st = core.state.read();
                 self.state.rebuild_lists(&st);
                 drop(st);
-                screens::overlays::show_toast(&self.ui, cx, &mut self.state, "Плейлист перемещён");
+                self.show_toast(cx, "Плейлист перемещён");
             }
             ChoiceValue::NewPlaylistFolder(key) => {
                 self.state.moving_playlist = Some(key);
@@ -568,12 +862,7 @@ impl App {
                     | EntryAction::WavePreset { .. }
             )
         {
-            screens::overlays::show_toast(
-                &self.ui,
-                cx,
-                &mut self.state,
-                "В Jam ведёт хост. Добавьте трек через •••",
-            );
+            self.show_toast(cx, "В Jam ведёт хост. Добавьте трек через •••");
             return;
         }
         match action {
@@ -582,12 +871,7 @@ impl App {
                 self.navigate(cx, NavRoute::Library);
             }
             EntryAction::WavePreset { seeds, title } => {
-                screens::overlays::show_toast(
-                    &self.ui,
-                    cx,
-                    &mut self.state,
-                    &format!("Моя волна: {title}"),
-                );
+                self.show_toast(cx, &format!("Моя волна: {title}"));
                 runtime::spawn(async move {
                     core.start_wave(seeds, title).await;
                 });
@@ -608,29 +892,19 @@ impl App {
                 kind,
                 title,
             } => {
-                screens::overlays::show_toast(
-                    &self.ui,
-                    cx,
-                    &mut self.state,
-                    &format!("Открываем: {title}"),
-                );
+                self.show_toast(cx, &format!("Открываем: {title}"));
                 runtime::spawn(async move {
                     core.load_playlist(owner_uid, kind).await;
                 });
             }
             EntryAction::Artist(id) => {
-                screens::overlays::show_toast(
-                    &self.ui,
-                    cx,
-                    &mut self.state,
-                    "Загружаем популярные треки…",
-                );
+                self.show_toast(cx, "Загружаем популярные треки…");
                 runtime::spawn(async move {
                     core.load_artist(id).await;
                 });
             }
             EntryAction::Album(id) => {
-                screens::overlays::show_toast(&self.ui, cx, &mut self.state, "Загружаем альбом…");
+                self.show_toast(cx, "Загружаем альбом…");
                 runtime::spawn(async move {
                     core.load_album(id).await;
                 });
@@ -652,6 +926,7 @@ impl App {
         for act in actions {
             match act {
                 UiAction::Navigate(route) => self.navigate(cx, route),
+                UiAction::SwitchPlayerRail(target) => self.switch_player_rail(cx, target),
                 UiAction::GoBack => {
                     self.go_back(cx);
                 }
@@ -665,7 +940,7 @@ impl App {
                 }
                 UiAction::Redraw => self.ui.redraw(cx),
                 UiAction::ShowToast(msg) => {
-                    screens::overlays::show_toast(&self.ui, cx, &mut self.state, &msg);
+                    self.show_toast(cx, &msg);
                 }
                 UiAction::SlidePlayer(opening) => {
                     screens::player::slide_player(
@@ -700,12 +975,7 @@ impl App {
                 }
                 UiAction::OpenCollection { title, tracks } => {
                     if tracks.is_empty() {
-                        screens::overlays::show_toast(
-                            &self.ui,
-                            cx,
-                            &mut self.state,
-                            "Нет доступных треков",
-                        );
+                        self.show_toast(cx, "Нет доступных треков");
                     } else {
                         self.state.return_to_search = self.state.route == NavRoute::Search;
                         self.state.opened_playlist = Some((title, tracks));
@@ -863,12 +1133,7 @@ impl App {
                 }
                 UiAction::CycleShuffle => {
                     if let Some(core) = runtime::get_core() {
-                        screens::overlays::show_toast(
-                            &self.ui,
-                            cx,
-                            &mut self.state,
-                            "Перемешивание переключено",
-                        );
+                        self.show_toast(cx, "Перемешивание переключено");
                         runtime::spawn(async move {
                             core.cycle_shuffle_mode(None).await;
                         });
@@ -883,18 +1148,13 @@ impl App {
                             noctune_cache::RepeatMode::Playlist => "Повтор: плейлист",
                             noctune_cache::RepeatMode::Track => "Повтор: трек",
                         };
-                        screens::overlays::show_toast(&self.ui, cx, &mut self.state, msg);
+                        self.show_toast(cx, msg);
                         self.sync_ui(cx);
                     }
                 }
                 UiAction::DownloadOffline(track) => {
                     if let Some(core) = runtime::get_core() {
-                        screens::overlays::show_toast(
-                            &self.ui,
-                            cx,
-                            &mut self.state,
-                            "Скачиваем трек в офлайн…",
-                        );
+                        self.show_toast(cx, "Скачиваем трек в офлайн…");
                         runtime::spawn(async move {
                             core.download_offline_track(track).await;
                         });
@@ -911,27 +1171,21 @@ impl App {
                     {
                         use crate::android_auto::{open_activity, Destination};
                         if open_activity(Destination::Notifications).is_err() {
-                            screens::overlays::show_toast(
-                                &self.ui,
+                            self.show_toast(
                                 cx,
-                                &mut self.state,
                                 "Откройте настройки Android → Noctune → Уведомления",
                             );
                         }
                     }
                     #[cfg(not(target_os = "android"))]
-                    screens::overlays::show_toast(
-                        &self.ui,
-                        cx,
-                        &mut self.state,
-                        "Доступно на Android",
-                    );
+                    self.show_toast(cx, "Доступно на Android");
                 }
                 UiAction::CopyToClipboard(text) => {
                     cx.copy_to_clipboard(&text);
                 }
             }
         }
+        self.update_tick_timer(cx);
     }
 
     fn finish_auth(&mut self, cx: &mut Cx, message: &str) {
@@ -963,15 +1217,161 @@ impl App {
     fn poll_login(&mut self, cx: &mut Cx) {
         match self.auth_flow.as_mut().and_then(|login| login.next()) {
             Some(crate::login::Update::Confirm { url, code }) => {
-                self.ui
-                    .label(cx, ids!(login_hint))
-                    .set_text(cx, &format!("Код подтверждения  {code}"));
+                self.ui.label(cx, ids!(login_hint)).set_text(cx, &code);
+                self.ui.view(cx, ids!(auth_code_card)).set_visible(cx, true);
                 self.ui.view(cx, ids!(btn_open_oauth)).set_visible(cx, true);
                 self.open_login(cx, &url);
                 self.state.confirm_url = Some(url);
             }
             Some(crate::login::Update::Failed(message)) => self.finish_auth(cx, message),
             None => {}
+        }
+    }
+
+    fn drain_background_signals(&mut self) {
+        if let Some(rx) = &self.search_rx {
+            let result = rx.try_recv();
+            if !matches!(result, Err(mpsc::TryRecvError::Empty)) {
+                let response = result.unwrap_or_default();
+                self.search_rx = None;
+                self.state.search_resp = response.clone();
+                let mut snap = render_snapshot().write();
+                snap.search_in_progress = false;
+                snap.search_failed = response.is_none();
+                snap.search_has_response = response.is_some();
+                self.bg_sync_dirty = true;
+            }
+        }
+        if let Some(result) = self.wave_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            self.wave_rx = None;
+            self.state.wave_preview = result;
+            self.state.playback_stamp = None;
+            self.bg_sync_dirty = true;
+        }
+        if let Some(report) = self.storage_rx.as_ref().and_then(|r| r.try_recv().ok()) {
+            self.storage_rx = None;
+            self.state.storage_sizes = Some(report.sizes);
+            if report.cleared {
+                let _ = render_snapshot().write().clear_cover_paths();
+                self.state.recent_cover_paths.clear();
+            } else if report.trimmed {
+                let (keep_urls, _) = self.active_trim_sets();
+                let _ = render_snapshot().write().prune_cover_paths(&keep_urls);
+            }
+            self.bg_sync_dirty = true;
+        }
+        if let Some(result) = self
+            .player_driver
+            .lyrics_rx
+            .as_ref()
+            .and_then(|r| r.try_recv().ok())
+        {
+            self.player_driver.lyrics_rx = None;
+            let failed = result.is_none();
+            let mut snap = render_snapshot().write();
+            snap.lyrics_loading = false;
+            snap.lyrics_failed = failed;
+            let mut filtered =
+                result.filter(|l| Some(&l.track_id) == snap.lyrics_track_id.as_ref());
+            if let Some(lyrics) = filtered.as_mut().filter(|l| l.synced) {
+                lyrics
+                    .lines
+                    .sort_by(|a, b| a.time_secs.total_cmp(&b.time_secs));
+            }
+            snap.lyrics = filtered.map(Arc::new);
+            self.bg_sync_dirty = true;
+        }
+
+        let notifs = runtime::drain_notifications();
+        if notifs.is_empty() {
+            return;
+        }
+        self.bg_sync_dirty = true;
+        for n in notifs {
+            match n {
+                CoreNotification::AuthReady(_) => {
+                    self.state.local_access = false;
+                    self.auth_flow = None;
+                    self.state.confirm_url = None;
+                    self.state.auth_visible = false;
+                }
+                CoreNotification::AuthRequired(err) => {
+                    self.state.local_access = err.is_some()
+                        && load_saved_auth().is_some()
+                        && runtime::get_core()
+                            .is_some_and(|c| !c.state.read().offline_tracks.is_empty());
+                    self.auth_flow = None;
+                    self.state.confirm_url = None;
+                    self.state.auth_visible = true;
+                    self.state.auth_dismissible = self.state.local_access;
+                }
+                CoreNotification::LastWaveUpdated(last) => self.state.studio.last_wave = last,
+                CoreNotification::RotorCatalogLoaded {
+                    stations,
+                    last_wave,
+                    ..
+                } => {
+                    self.state.studio.last_wave = last_wave;
+                    self.state.studio.stations = stations;
+                    self.state.studio.loading = false;
+                    self.state.studio.page = 0;
+                }
+                CoreNotification::AiPlaylistGenerated(result) => {
+                    self.state.studio.busy = false;
+                    self.state.studio.status = format!(
+                        "{} · {}. {}",
+                        result.title,
+                        crate::state::plural_ru(
+                            result.tracks.len(),
+                            "трек",
+                            "трека",
+                            "треков"
+                        ),
+                        result.summary
+                    );
+                    self.state.studio.result = Some((
+                        result.title,
+                        result.tracks.into_iter().map(|t| t.track).collect(),
+                    ));
+                }
+                CoreNotification::AiPlaylistFailed(error) => {
+                    self.state.studio.busy = false;
+                    self.state.studio.status = error;
+                }
+                CoreNotification::AiPlaylistSaved {
+                    title, track_count, ..
+                } => {
+                    self.state.studio.saving = false;
+                    self.state.studio.status = format!("Сохранено в «{title}» · {track_count}");
+                }
+                CoreNotification::AiPlaylistSaveFailed(error) => {
+                    self.state.studio.saving = false;
+                    self.state.studio.status = error;
+                }
+                CoreNotification::MultivibeRoomCreated(room) => {
+                    self.state.studio.room = runtime::get_core()
+                        .and_then(|c| {
+                            c.state
+                                .read()
+                                .multivibe_rooms
+                                .iter()
+                                .position(|r| r.id == room.id)
+                        })
+                        .unwrap_or(0);
+                }
+                CoreNotification::ListeningStatsLoaded(_) => {
+                    self.state.stats_busy = false;
+                }
+                CoreNotification::LandingLoaded(landing) => {
+                    self.state.landing = Some(landing);
+                }
+                CoreNotification::CoverReady { url, path } => {
+                    let mut snap = render_snapshot().write();
+                    snap.cover_requests.remove(&url);
+                    let _ = snap.insert_cover_path(url, path);
+                }
+                _ => {}
+            }
         }
     }
 
@@ -1073,12 +1473,7 @@ impl App {
                         result.title,
                         result.tracks.into_iter().map(|t| t.track).collect(),
                     ));
-                    screens::overlays::show_toast(
-                        &self.ui,
-                        cx,
-                        &mut self.state,
-                        "AI-плейлист готов",
-                    );
+                    self.show_toast(cx, "AI-плейлист готов");
                 }
                 CoreNotification::AiPlaylistFailed(error) => {
                     self.state.studio.busy = false;
@@ -1161,14 +1556,21 @@ impl App {
                                 .any(|&size| track.cover_url(size).as_ref() == Some(&url))
                         });
                     }
-                    {
+                    let evicted = {
                         let mut snap = render_snapshot().write();
                         snap.cover_requests.remove(&url);
-                        if snap.cover_paths.len() >= 2048 {
-                            snap.cover_paths.clear();
+                        snap.insert_cover_path(url, path.clone())
+                    };
+                    if !evicted.is_empty() {
+                        let (_, keep_paths) = self.active_trim_sets();
+                        for old in evicted {
+                            if !keep_paths.contains(&old) {
+                                evict_image_from_cache(cx, &old);
+                            }
                         }
-                        snap.cover_paths.insert(url, path);
                     }
+                    self.state.note_recent_cover_path(path);
+                    self.enforce_image_cache_budget(cx);
                     screens::player::preview_cover(
                         &self.ui,
                         cx,
@@ -1178,23 +1580,13 @@ impl App {
                     self.ui.redraw(cx);
                 }
                 CoreNotification::Toast(msg) => {
-                    screens::overlays::show_toast(&self.ui, cx, &mut self.state, &msg);
+                    self.show_toast(cx, &msg);
                 }
                 CoreNotification::DownloadProgress { done, error, .. } => {
                     if let Some(e) = error {
-                        screens::overlays::show_toast(
-                            &self.ui,
-                            cx,
-                            &mut self.state,
-                            &format!("Ошибка скачивания: {e}"),
-                        );
+                        self.show_toast(cx, &format!("Ошибка скачивания: {e}"));
                     } else if done {
-                        screens::overlays::show_toast(
-                            &self.ui,
-                            cx,
-                            &mut self.state,
-                            "Трек сохранён в офлайн",
-                        );
+                        self.show_toast(cx, "Трек сохранён в офлайн");
                         need_rebuild = true;
                     }
                 }
@@ -1231,6 +1623,7 @@ impl App {
         let Some(core) = runtime::get_core() else {
             return;
         };
+        self.enforce_image_cache_budget(cx);
         screens::player::check_carousel(
             &self.ui,
             cx,
@@ -1415,6 +1808,12 @@ impl App {
         if let Some(url) = cover_url {
             let _ = visible_cover(&url);
         }
+        if let Some(p) = runtime::get_core()
+            .and_then(|c| c.state.read().current_cover_path.clone())
+        {
+            self.state.note_recent_cover_path(p);
+        }
+        self.enforce_image_cache_budget(cx);
         if let Some(id) = lyrics_id {
             screens::player::request_lyrics(
                 &self.ui,
@@ -1430,12 +1829,7 @@ impl App {
         {
             if wants_service && !self.state.media_started {
                 if crate::android_auto::start_playback_service().is_err() {
-                    screens::overlays::show_toast(
-                        &self.ui,
-                        cx,
-                        &mut self.state,
-                        "Android не разрешил управление в фоне",
-                    );
+                    self.show_toast(cx, "Android не разрешил управление в фоне");
                 }
             }
             self.state.media_started = wants_service;
@@ -1472,12 +1866,18 @@ impl MatchEvent for App {
         runtime::ensure_core_started(data_dir);
         self.state.studio.request.track_count = 25;
         self.state.stats_days = Some(7);
-        self.tick_timer = cx.start_interval(0.25);
         screens::apply_palette_all(&self.ui, cx, &self.state.palette);
         self.navigate(cx, NavRoute::Home);
     }
 
     fn handle_signal(&mut self, cx: &mut Cx) {
+        if runtime::take_ui_mem_trim() {
+            self.trim_image_cache_and_covers(cx, false);
+        }
+        if self.state.suspended {
+            self.drain_background_signals();
+            return;
+        }
         self.process_notifications(cx);
         self.poll_login(cx);
         self.update_storage(cx);
@@ -1490,6 +1890,7 @@ impl MatchEvent for App {
             core.as_deref(),
         );
         self.tick_playback(cx);
+        self.update_tick_timer(cx);
     }
 
     fn handle_actions(&mut self, cx: &mut Cx, actions: &Actions) {
@@ -1633,12 +2034,30 @@ impl AppMain for App {
         if matches!(event, Event::Resume | Event::Foreground) {
             self.state.suspended = false;
             render_snapshot().write().foreground = true;
+            if runtime::take_ui_mem_trim() {
+                self.trim_image_cache_and_covers(cx, false);
+            }
             self.state.playback_stamp = None;
+            let dirty = std::mem::take(&mut self.bg_sync_dirty);
             if let Some(core) = runtime::get_core() {
                 let st = core.state.read();
+                if dirty {
+                    self.state.rebuild_lists(&st);
+                }
                 self.state.sync_render_flags(&st, chrono::Local::now().date_naive());
+                drop(st);
+                if dirty {
+                    self.sync_ui(cx);
+                } else {
+                    self.ui.redraw(cx);
+                }
+            } else if dirty {
+                screens::sync_all(&self.ui, cx, &self.state, None);
+                self.ui.redraw(cx);
+            } else {
+                self.ui.redraw(cx);
             }
-            self.ui.redraw(cx);
+            self.update_tick_timer(cx);
         }
 
         if matches!(event, Event::Background | Event::Pause) {
@@ -1650,6 +2069,11 @@ impl AppMain for App {
             );
             self.state.suspended = true;
             render_snapshot().write().foreground = false;
+            if !self.search_timer.is_empty() {
+                cx.stop_timer(self.search_timer);
+                self.search_timer = Timer::empty();
+            }
+            self.update_tick_timer(cx);
             if self.state.player_slide.is_some() || self.state.pull_height.is_some() {
                 screens::player::finish_slide(
                     &self.ui,
@@ -1658,16 +2082,22 @@ impl AppMain for App {
                     &mut self.player_driver,
                 );
             }
+            self.trim_image_cache_and_covers(cx, false);
             if let Some(core) = runtime::get_core() {
                 core.save_session_now();
+                runtime::tokio_rt().spawn_blocking(move || core.trim_on_background());
             }
         }
 
         if self.search_timer.is_event(event).is_some() && self.state.route == NavRoute::Search {
             self.submit_search(cx, None);
+            self.update_tick_timer(cx);
         }
 
         if self.tick_timer.is_event(event).is_some() {
+            if runtime::take_ui_mem_trim() {
+                self.trim_image_cache_and_covers(cx, false);
+            }
             self.poll_login(cx);
             self.update_storage(cx);
             let core = runtime::get_core();
@@ -1697,6 +2127,7 @@ impl AppMain for App {
                 }
                 self.tick_playback(cx);
             }
+            self.update_tick_timer(cx);
         }
 
         {
@@ -1704,9 +2135,9 @@ impl AppMain for App {
                 && !self.state.now_playing_open
                 && self.state.route == NavRoute::Home
                 && !self.state.auth_visible;
-            let mut snap = render_snapshot().write();
-            if snap.wave_visible != wave_vis {
-                snap.wave_visible = wave_vis;
+            let changed = render_snapshot().read().wave_visible != wave_vis;
+            if changed {
+                render_snapshot().write().wave_visible = wave_vis;
             }
         }
 
@@ -1742,6 +2173,9 @@ impl AppMain for App {
 
         self.match_event(cx, event);
         self.ui.handle_event(cx, event, &mut Scope::empty());
+        if matches!(event, Event::Draw(_)) {
+            self.enforce_image_cache_budget(cx);
+        }
     }
 }
 
@@ -1807,5 +2241,121 @@ mod tests {
         render_snapshot().write().reduce_motion = false;
         assert!(render_snapshot().read().choice_entries.is_empty());
         assert!(!app.ui.view(&mut cx, ids!(choice_sheet)).visible());
+
+        // MonolithDeck widgets and visibility contract
+        for id in [
+            ids!(deck_top_divider) as &[LiveId],
+            ids!(mini_player),
+            ids!(bottom_nav_divider),
+            ids!(bottom_nav),
+            ids!(nav_home.selected.dot),
+        ] {
+            assert_ne!(app.ui.widget(&mut cx, id).widget_uid(), WidgetUid(0));
+        }
+        render_snapshot().write().current_track_id = Some("track_1".into());
+        app.navigate(&mut cx, NavRoute::Home);
+        assert!(app.ui.view(&mut cx, ids!(bottom_nav)).visible());
+        assert!(app.ui.view(&mut cx, ids!(mini_player)).visible());
+        assert!(app.ui.view(&mut cx, ids!(deck_top_divider)).visible());
+        assert!(app.ui.view(&mut cx, ids!(bottom_nav_divider)).visible());
+
+        app.navigate(&mut cx, NavRoute::Stats);
+        assert!(app.ui.view(&mut cx, ids!(bottom_nav)).visible());
+        assert!(!app.ui.view(&mut cx, ids!(mini_player)).visible());
+        assert!(app.ui.view(&mut cx, ids!(deck_top_divider)).visible());
+        assert!(!app.ui.view(&mut cx, ids!(bottom_nav_divider)).visible());
+
+        // Deterministic PlayerRail flow: Home -> NowPlaying -> Queue -> DjMix -> Equalizer -> Back
+        render_snapshot().write().reduce_motion = true;
+        app.navigate(&mut cx, NavRoute::Home);
+        app.state.now_playing_open = true;
+        app.switch_player_rail(&mut cx, PlayerRailTarget::Queue);
+        assert_eq!(app.state.route, NavRoute::Queue);
+        assert!(!app.state.now_playing_open);
+        assert_eq!(app.state.rail_origin, Some(NavRoute::Home));
+        assert!(app.state.rail_from_player);
+        assert!(!app.ui.view(&mut cx, ids!(bottom_nav)).visible());
+        assert!(!app.ui.view(&mut cx, ids!(mini_player)).visible());
+
+        app.switch_player_rail(&mut cx, PlayerRailTarget::Dj);
+        assert_eq!(app.state.route, NavRoute::DjMix);
+        assert_eq!(app.state.rail_origin, Some(NavRoute::Home));
+        assert!(app.state.rail_from_player);
+
+        app.switch_player_rail(&mut cx, PlayerRailTarget::Equalizer);
+        assert_eq!(app.state.route, NavRoute::Equalizer);
+        assert_eq!(app.state.rail_origin, Some(NavRoute::Home));
+        assert!(app.state.rail_from_player);
+
+        assert!(app.go_back(&mut cx));
+        assert_eq!(app.state.route, NavRoute::Home);
+        assert!(app.state.now_playing_open);
+        assert!(app.go_back(&mut cx));
+        assert!(!app.state.now_playing_open);
+
+        // Background event stops tick_timer and prunes non-active ImageCache/cover_paths
+        let active_cover = PathBuf::from("/tmp/noctune_active_cover.jpg");
+        let stale_cover = PathBuf::from("/tmp/noctune_stale_cover.jpg");
+        {
+            let mut snap = render_snapshot().write();
+            snap.current_cover_path = Some(active_cover.clone());
+            snap.insert_cover_path("https://example.com/stale".into(), stale_cover.clone());
+        }
+        if !cx.has_global::<ImageCache>() {
+            cx.set_global(ImageCache::new());
+        }
+        let active_tex = Texture::new(&mut cx);
+        let stale_tex = Texture::new(&mut cx);
+        cx.get_global::<ImageCache>()
+            .insert_loaded(active_cover.clone(), active_tex);
+        cx.get_global::<ImageCache>()
+            .insert_loaded(stale_cover.clone(), stale_tex);
+        app.handle_event(&mut cx, &Event::Background);
+        assert!(app.state.suspended);
+        assert!(app.tick_timer.is_empty());
+        assert_eq!(app.tick_cadence, TickCadence::Stopped);
+        assert!(cx.get_global::<ImageCache>().map.contains_key(&active_cover));
+        assert!(!cx.get_global::<ImageCache>().map.contains_key(&stale_cover));
+        assert!(!render_snapshot()
+            .read()
+            .cover_paths
+            .contains_key("https://example.com/stale"));
+        render_snapshot().write().current_track_id = None;
+        render_snapshot().write().current_cover_path = None;
+        render_snapshot().write().reduce_motion = false;
+
+        // 1. Toast placement moves to top safe area when NowPlayingOverlay is open
+        app.state.now_playing_open = true;
+        app.show_toast(&mut cx, "Пауза через 30 мин");
+        assert_eq!(app.ui.view(&mut cx, ids!(toast_layer)).borrow().unwrap().layout.align.y, 0.0);
+        assert_eq!(app.ui.widget(&mut cx, ids!(toast_bar)).walk(&mut cx).margin.top, 8.0);
+        app.state.now_playing_open = false;
+        app.show_toast(&mut cx, "Обычный тост");
+        assert_eq!(app.ui.view(&mut cx, ids!(toast_layer)).borrow().unwrap().layout.align.y, 1.0);
+        assert_eq!(app.ui.widget(&mut cx, ids!(toast_bar)).walk(&mut cx).margin.top, 0.0);
+
+        // 2. Proactive ImageCache budget enforcement even for covers loaded directly from cover_paths
+        app.handle_event(&mut cx, &Event::Foreground);
+        assert!(!app.state.suspended);
+        let limit = image_cache_limit();
+        for i in 0..(limit + 10) {
+            let p = PathBuf::from(format!("/tmp/noctune_scroll_cover_{i:03}.jpg"));
+            let tex = Texture::new(&mut cx);
+            cx.get_global::<ImageCache>().insert_loaded(p, tex);
+        }
+        assert!(cx.get_global::<ImageCache>().map.len() > limit);
+        app.enforce_image_cache_budget(&mut cx);
+        assert_eq!(cx.get_global::<ImageCache>().map.len(), limit);
+
+        // 3. Suspended handle_signal drains notifications/channels without redraw/sync_ui, then clears dirty on Resume
+        app.handle_event(&mut cx, &Event::Background);
+        let (tx, rx) = mpsc::channel();
+        let _ = tx.send(None);
+        app.wave_rx = Some(rx);
+        app.handle_signal(&mut cx);
+        assert!(app.bg_sync_dirty);
+        assert!(app.wave_rx.is_none());
+        app.handle_event(&mut cx, &Event::Resume);
+        assert!(!app.bg_sync_dirty);
     }
 }

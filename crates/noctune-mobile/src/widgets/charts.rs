@@ -2,6 +2,7 @@
 
 use crate::runtime;
 use crate::state::render_snapshot;
+use crate::theme::srgba;
 use makepad_widgets::*;
 
 script_mod! {
@@ -93,9 +94,14 @@ impl Widget for HourChart {
     fn handle_event(&mut self, _cx: &mut Cx, _event: &Event, _scope: &mut Scope) {}
 
     fn draw_walk(&mut self, cx: &mut Cx2d, _scope: &mut Scope, walk: Walk) -> DrawStep {
-        let (palette, counts, snap_eq) = {
+        let (palette, counts, snap_eq, eq_group) = {
             let snap = render_snapshot().read();
-            (snap.palette, snap.hourly_counts, snap.eq_settings.clone())
+            (
+                snap.palette,
+                snap.hourly_counts,
+                snap.eq_settings.clone(),
+                snap.eq_group,
+            )
         };
 
         cx.begin_turtle(walk, self.layout);
@@ -106,9 +112,9 @@ impl Widget for HourChart {
                     .map(|core| core.state.read().settings.eq.clone())
                     .unwrap_or(snap_eq);
 
-                // 0 dB centerline
+                // 0 dB hairline
                 let zero_y = eq_centerline_y(rect, 0.0);
-                self.draw_bg.color = palette.border_strong;
+                self.draw_bg.color = palette.hairline_hi;
                 self.draw_bg.draw_abs(
                     cx,
                     Rect {
@@ -117,8 +123,24 @@ impl Widget for HourChart {
                     },
                 );
 
-                // 32 EQ bands (including preamp offset)
-                let bar_color = if eq.enabled {
+                // Preamp reference line when non-zero
+                if eq.preamp_db.abs() > 0.05 {
+                    let pre_y = eq_centerline_y(rect, eq.preamp_db);
+                    self.draw_bg.color = Vec4f {
+                        w: 0.45,
+                        ..palette.mint
+                    };
+                    self.draw_bg.draw_abs(
+                        cx,
+                        Rect {
+                            pos: dvec2(rect.pos.x, pre_y - 0.5),
+                            size: dvec2(rect.size.x, 1.0),
+                        },
+                    );
+                }
+
+                // 32 EQ bands: active 8-band group in accent (#FF6B2C), others in #FFFFFF3A
+                let active_col = if eq.enabled {
                     palette.accent_primary
                 } else {
                     Vec4f {
@@ -126,34 +148,26 @@ impl Widget for HourChart {
                         ..palette.text_muted
                     }
                 };
-                self.draw_bg.color = bar_color;
+                let inactive_col = if eq.enabled {
+                    srgba(0xffffff, 0.23)
+                } else {
+                    srgba(0xffffff, 0.12)
+                };
+                let group_start = eq_group.min(3) * 8;
+                let group_end = group_start + 8;
                 for i in 0..32 {
+                    self.draw_bg.color = if (group_start..group_end).contains(&i) {
+                        active_col
+                    } else {
+                        inactive_col
+                    };
                     let gain = eq.gains_db.get(i).copied().unwrap_or_default();
                     let bar = eq_bar_geometry(rect, i, gain, eq.preamp_db);
                     self.draw_bg.draw_abs(cx, bar);
                 }
-
-                // Preamp reference line when non-zero
-                if eq.preamp_db.abs() > 0.05 {
-                    let pre_y = eq_centerline_y(rect, eq.preamp_db);
-                    self.draw_bg.color = Vec4f {
-                        w: 0.78,
-                        ..palette.accent_secondary
-                    };
-                    self.draw_bg.draw_abs(
-                        cx,
-                        Rect {
-                            pos: dvec2(rect.pos.x, pre_y - 0.75),
-                            size: dvec2(rect.size.x, 1.5),
-                        },
-                    );
-                }
             } else {
-                // High-contrast baseline and bars against the accent stats card
-                self.draw_bg.color = Vec4f {
-                    w: 0.24,
-                    ..palette.on_accent
-                };
+                // Monolith 24-hour chart: subtle baseline + amber peak bars + muted baseline bars
+                self.draw_bg.color = srgba(0xffffff, 0.08);
                 self.draw_bg.draw_abs(
                     cx,
                     Rect {
@@ -163,12 +177,15 @@ impl Widget for HourChart {
                 );
 
                 let peak = counts.iter().copied().max().unwrap_or(0).max(1);
-                self.draw_bg.color = Vec4f {
-                    w: 0.86,
-                    ..palette.on_accent
-                };
+                let peak_col = palette.accent_primary;
+                let base_col = srgba(0xffffff, 0.19);
                 for (i, &count) in counts.iter().enumerate() {
                     if let Some(bar) = stats_bar_geometry(rect, i, count, peak) {
+                        self.draw_bg.color = if count > 0 && u64::from(count) * 100 >= u64::from(peak) * 65 {
+                            peak_col
+                        } else {
+                            base_col
+                        };
                         self.draw_bg.draw_abs(cx, bar);
                     }
                 }

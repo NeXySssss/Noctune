@@ -15,9 +15,15 @@ pub mod settings;
 pub mod stats;
 pub mod studio;
 
+use crate::runtime;
 use crate::state::{render_snapshot, MobileState, NavRoute};
 use crate::theme::ThemePalette;
-use crate::widgets::primitives::{set_tab_visual, tint, tint_with_border};
+#[allow(unused_imports)]
+pub use crate::widgets::primitives::{
+    apply_player_rail_palette, handle_player_rail_actions, set_player_rail_active,
+    set_tab_visual, PlayerRailTarget,
+};
+use crate::widgets::primitives::{tint, tint_with_border};
 use crate::widgets::touch_pad::tapped;
 use makepad_widgets::*;
 use noctune_core::PlayerCore;
@@ -45,7 +51,7 @@ mod dsl {
         shell_view := SolidView{
             width: Fill height: Fill
             flow: Down spacing: 0
-            draw_bg.color: #x000000
+            draw_bg.color: #x08080a
             padding: Inset{
                 top: mod.widgets.SAFE_INSET_PAD_TOP
                 right: mod.widgets.SAFE_INSET_PAD_RIGHT
@@ -78,81 +84,186 @@ mod dsl {
                 page_eq := mod.widgets.EqualizerPage{}
             }
 
-            mini_player := mod.widgets.MiniPlayerView{}
+            monolith_deck := SolidView{
+                width: Fill height: Fit
+                flow: Down spacing: 0
+                draw_bg.color: #x08080a
 
-            bottom_nav_divider := SolidView{ width: Fill height: 1 draw_bg.color: #x18181a }
+                deck_top_divider := SolidView{
+                    visible: false
+                    width: Fill height: 1
+                    draw_bg.color: #xffffff1c
+                }
 
-            bottom_nav := SolidView{
-                new_batch: true
-                width: Fill height: 70
-                padding: Inset{left: 4 right: 4 top: 2 bottom: 2}
-                flow: Right align: Align{y: 0.5}
-                draw_bg.color: #x121212
+                mini_player := mod.widgets.MiniPlayerView{
+                    height: 58
+                    margin: 0
+                    draw_bg.color: #x08080a
+                    draw_bg.border_radius: 0.0
+                    draw_bg.border_size: 0.0
+                    draw_bg.border_color: #x00000000
+                    mini_progress.height: 2
+                }
 
-                nav_home := TabItem{
-                    idle := NavState{
-                        visible: false
-                        marker := NavMarker{ IconHomeOff{} }
-                        caption := NavCaption{ text: "Главная" }
-                    }
-                    selected := NavState{
-                        visible: true
-                        marker := NavMarker{ draw_bg.color: #x514128 IconHomeOn{} }
-                        caption := NavCaption{ text: "Главная" draw_text.color: #xffedc2 }
-                    }
-                    press_pad := TouchPad{ a11y_name: "Главная" }
+                bottom_nav_divider := SolidView{
+                    visible: false
+                    width: Fill height: 1
+                    margin: Inset{left: 24 right: 24}
+                    draw_bg.color: #xffffff0f
                 }
-                nav_search := TabItem{
-                    idle := NavState{
-                        visible: true
-                        marker := NavMarker{ IconSearchOff{} }
-                        caption := NavCaption{ text: "Поиск" }
+
+                bottom_nav := SolidView{
+                    new_batch: true
+                    width: Fill height: 54
+                    padding: Inset{left: 12 right: 12}
+                    flow: Right align: Align{y: 0.5}
+                    draw_bg.color: #x08080a
+
+                    nav_home := TabItem{
+                        height: 54
+                        idle := View{
+                            visible: false
+                            width: Fill height: Fill
+                            flow: Down spacing: 4 align: Align{x: 0.5 y: 0.5}
+                            caption := NavCaption{
+                                text: "Главная"
+                                draw_text.color: #x8a8680
+                                draw_text.text_style: theme.font_regular{font_size: 12.0}
+                            }
+                        }
+                        selected := View{
+                            visible: true
+                            width: Fill height: Fill
+                            flow: Down spacing: 4 align: Align{x: 0.5 y: 0.5}
+                            caption := NavCaption{
+                                text: "Главная"
+                                draw_text.color: #xf3efe8
+                                draw_text.text_style: theme.font_bold{font_size: 12.0}
+                            }
+                            dot := RoundedView{
+                                width: 4 height: 4
+                                draw_bg.color: #xff6b2c
+                                draw_bg.border_radius: 1.0
+                            }
+                        }
+                        press_pad := TouchPad{ width: Fill height: Fill a11y_name: "Главная" }
                     }
-                    selected := NavState{
-                        visible: false
-                        marker := NavMarker{ draw_bg.color: #x514128 IconSearchOn{} }
-                        caption := NavCaption{ text: "Поиск" draw_text.color: #xffedc2 }
+                    nav_search := TabItem{
+                        height: 54
+                        idle := View{
+                            visible: true
+                            width: Fill height: Fill
+                            flow: Down spacing: 4 align: Align{x: 0.5 y: 0.5}
+                            caption := NavCaption{
+                                text: "Поиск"
+                                draw_text.color: #x8a8680
+                                draw_text.text_style: theme.font_regular{font_size: 12.0}
+                            }
+                        }
+                        selected := View{
+                            visible: false
+                            width: Fill height: Fill
+                            flow: Down spacing: 4 align: Align{x: 0.5 y: 0.5}
+                            caption := NavCaption{
+                                text: "Поиск"
+                                draw_text.color: #xf3efe8
+                                draw_text.text_style: theme.font_bold{font_size: 12.0}
+                            }
+                            dot := RoundedView{
+                                width: 4 height: 4
+                                draw_bg.color: #xff6b2c
+                                draw_bg.border_radius: 1.0
+                            }
+                        }
+                        press_pad := TouchPad{ width: Fill height: Fill a11y_name: "Поиск" }
                     }
-                    press_pad := TouchPad{ a11y_name: "Поиск" }
-                }
-                nav_library := TabItem{
-                    idle := NavState{
-                        visible: true
-                        marker := NavMarker{ IconLibraryOff{} }
-                        caption := NavCaption{ text: "Медиа" }
+                    nav_library := TabItem{
+                        height: 54
+                        idle := View{
+                            visible: true
+                            width: Fill height: Fill
+                            flow: Down spacing: 4 align: Align{x: 0.5 y: 0.5}
+                            caption := NavCaption{
+                                text: "Медиа"
+                                draw_text.color: #x8a8680
+                                draw_text.text_style: theme.font_regular{font_size: 12.0}
+                            }
+                        }
+                        selected := View{
+                            visible: false
+                            width: Fill height: Fill
+                            flow: Down spacing: 4 align: Align{x: 0.5 y: 0.5}
+                            caption := NavCaption{
+                                text: "Медиа"
+                                draw_text.color: #xf3efe8
+                                draw_text.text_style: theme.font_bold{font_size: 12.0}
+                            }
+                            dot := RoundedView{
+                                width: 4 height: 4
+                                draw_bg.color: #xff6b2c
+                                draw_bg.border_radius: 1.0
+                            }
+                        }
+                        press_pad := TouchPad{ width: Fill height: Fill a11y_name: "Медиатека" }
                     }
-                    selected := NavState{
-                        visible: false
-                        marker := NavMarker{ draw_bg.color: #x514128 IconLibraryOn{} }
-                        caption := NavCaption{ text: "Медиа" draw_text.color: #xffedc2 }
+                    nav_jam := TabItem{
+                        height: 54
+                        idle := View{
+                            visible: true
+                            width: Fill height: Fill
+                            flow: Down spacing: 4 align: Align{x: 0.5 y: 0.5}
+                            caption := NavCaption{
+                                text: "Jam"
+                                draw_text.color: #x8a8680
+                                draw_text.text_style: theme.font_regular{font_size: 12.0}
+                            }
+                        }
+                        selected := View{
+                            visible: false
+                            width: Fill height: Fill
+                            flow: Down spacing: 4 align: Align{x: 0.5 y: 0.5}
+                            caption := NavCaption{
+                                text: "Jam"
+                                draw_text.color: #xf3efe8
+                                draw_text.text_style: theme.font_bold{font_size: 12.0}
+                            }
+                            dot := RoundedView{
+                                width: 4 height: 4
+                                draw_bg.color: #xff6b2c
+                                draw_bg.border_radius: 1.0
+                            }
+                        }
+                        press_pad := TouchPad{ width: Fill height: Fill a11y_name: "Jam" }
                     }
-                    press_pad := TouchPad{ a11y_name: "Медиатека" }
-                }
-                nav_jam := TabItem{
-                    idle := NavState{
-                        visible: true
-                        marker := NavMarker{ IconJamOff{} }
-                        caption := NavCaption{ text: "Jam" }
+                    nav_settings := TabItem{
+                        height: 54
+                        idle := View{
+                            visible: true
+                            width: Fill height: Fill
+                            flow: Down spacing: 4 align: Align{x: 0.5 y: 0.5}
+                            caption := NavCaption{
+                                text: "Опции"
+                                draw_text.color: #x8a8680
+                                draw_text.text_style: theme.font_regular{font_size: 12.0}
+                            }
+                        }
+                        selected := View{
+                            visible: false
+                            width: Fill height: Fill
+                            flow: Down spacing: 4 align: Align{x: 0.5 y: 0.5}
+                            caption := NavCaption{
+                                text: "Опции"
+                                draw_text.color: #xf3efe8
+                                draw_text.text_style: theme.font_bold{font_size: 12.0}
+                            }
+                            dot := RoundedView{
+                                width: 4 height: 4
+                                draw_bg.color: #xff6b2c
+                                draw_bg.border_radius: 1.0
+                            }
+                        }
+                        press_pad := TouchPad{ width: Fill height: Fill a11y_name: "Настройки" }
                     }
-                    selected := NavState{
-                        visible: false
-                        marker := NavMarker{ draw_bg.color: #x514128 IconJamOn{} }
-                        caption := NavCaption{ text: "Jam" draw_text.color: #xffedc2 }
-                    }
-                    press_pad := TouchPad{ a11y_name: "Jam" }
-                }
-                nav_settings := TabItem{
-                    idle := NavState{
-                        visible: true
-                        marker := NavMarker{ IconSlidersOff{} }
-                        caption := NavCaption{ text: "Опции" }
-                    }
-                    selected := NavState{
-                        visible: false
-                        marker := NavMarker{ draw_bg.color: #x514128 IconSlidersOn{} }
-                        caption := NavCaption{ text: "Опции" draw_text.color: #xffedc2 }
-                    }
-                    press_pad := TouchPad{ a11y_name: "Настройки" }
                 }
             }
         }
@@ -165,7 +276,7 @@ mod dsl {
             clip_x: true clip_y: true
             padding: Inset{
                 top: mod.widgets.SAFE_INSET_PAD_TOP
-                bottom: mod.widgets.SAFE_INSET_PAD_BOTTOM + 68.0
+                bottom: mod.widgets.SAFE_INSET_PAD_BOTTOM + 54.0
             }
             WinterLayer{bulbs: false}
         }
@@ -177,7 +288,9 @@ mod dsl {
         }
         now_playing_overlay := mod.widgets.NowPlayingOverlay{}
         track_actions := mod.widgets.TrackActionsSheet{}
-        toast_layer := mod.widgets.ToastBar{}
+        toast_layer := mod.widgets.ToastBar{
+            padding.top: mod.widgets.SAFE_INSET_PAD_TOP
+        }
         auth_overlay := mod.widgets.AuthOverlay{}
         choice_sheet := mod.widgets.ChoiceSheet{}
     }
@@ -222,27 +335,78 @@ pub(crate) fn apply_switch_palette(
     );
 }
 
-pub(crate) fn apply_palette_all(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette) {
+/// Compute `(show_mini, show_nav, show_top_div, show_nav_div)` for the OLED `MonolithDeck`.
+pub fn deck_visibility(route: NavRoute, has_current_track: bool) -> (bool, bool, bool, bool) {
+    let show_nav = matches!(
+        route,
+        NavRoute::Home
+            | NavRoute::Search
+            | NavRoute::Library
+            | NavRoute::Jam
+            | NavRoute::Stats
+            | NavRoute::Settings
+    );
+    let show_mini = has_current_track
+        && matches!(
+            route,
+            NavRoute::Home
+                | NavRoute::Search
+                | NavRoute::Library
+                | NavRoute::Jam
+                | NavRoute::Settings
+        );
+    let show_top_div = show_mini || show_nav;
+    let show_nav_div = show_mini && show_nav;
+    (show_mini, show_nav, show_top_div, show_nav_div)
+}
+
+pub(crate) fn set_tab_active(ui: &WidgetRef, cx: &mut Cx, id: &[LiveId], active: bool) {
+    set_tab_visual(ui, cx, id, active);
+}
+
+pub(crate) fn apply_monolith_deck_visibility(
+    ui: &WidgetRef,
+    cx: &mut Cx,
+    route: NavRoute,
+    has_current_track: bool,
+) {
+    let (show_mini, show_nav, show_top_div, show_nav_div) =
+        deck_visibility(route, has_current_track);
+    ui.view(cx, ids!(deck_top_divider))
+        .set_visible(cx, show_top_div);
+    ui.view(cx, ids!(mini_player)).set_visible(cx, show_mini);
+    ui.view(cx, ids!(bottom_nav_divider))
+        .set_visible(cx, show_nav_div);
+    ui.view(cx, ids!(bottom_nav)).set_visible(cx, show_nav);
+}
+
+pub(crate) fn apply_monolith_deck_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette) {
     tint(cx, ui.widget(cx, ids!(shell_view)), palette.bg_outer);
-    tint(cx, ui.widget(cx, ids!(bottom_nav)), palette.bg_island);
+    tint(cx, ui.widget(cx, ids!(monolith_deck)), palette.bg_outer);
     tint(
         cx,
-        ui.widget(cx, ids!(bottom_nav_divider)),
-        palette.border_subtle,
+        ui.widget(cx, ids!(deck_top_divider)),
+        palette.hairline_hi,
     );
+    tint_with_border(
+        cx,
+        ui.widget(cx, ids!(mini_player)),
+        palette.bg_outer,
+        Vec4f::default(),
+    );
+    tint(cx, ui.widget(cx, ids!(bottom_nav_divider)), palette.hairline);
+    tint(cx, ui.widget(cx, ids!(bottom_nav)), palette.bg_outer);
     for id in NAV_ITEMS {
         let item = ui.widget(cx, id);
-        tint(
-            cx,
-            item.widget(cx, ids!(selected.marker)),
-            palette.accent_surface,
-        );
         item.label(cx, ids!(selected.caption))
-            .set_text_color(cx, palette.text_primary);
+            .set_text_color(cx, palette.ivory);
+        tint(cx, item.widget(cx, ids!(selected.dot)), palette.accent_primary);
         item.label(cx, ids!(idle.caption))
             .set_text_color(cx, palette.text_muted);
     }
+}
 
+pub(crate) fn apply_palette_all(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette) {
     home::apply_palette(ui, cx, palette);
     search::apply_palette(ui, cx, palette);
     library::apply_palette(ui, cx, palette);
@@ -255,6 +419,7 @@ pub(crate) fn apply_palette_all(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePale
     dj::apply_palette(ui, cx, palette);
     player::apply_palette(ui, cx, palette);
     overlays::apply_palette(ui, cx, palette);
+    apply_monolith_deck_palette(ui, cx, palette);
 }
 
 pub(crate) fn apply_route_visibility(ui: &WidgetRef, cx: &mut Cx, state: &MobileState) {
@@ -280,25 +445,55 @@ pub(crate) fn apply_route_visibility(ui: &WidgetRef, cx: &mut Cx, state: &Mobile
     ui.view(cx, ids!(page_eq))
         .set_visible(cx, route == NavRoute::Equalizer);
 
-    let selected = if matches!(route, NavRoute::Queue | NavRoute::DjMix) {
-        state.queue_origin.unwrap_or(NavRoute::Home)
+    let selected = if matches!(route, NavRoute::Queue | NavRoute::DjMix | NavRoute::Equalizer) {
+        state
+            .rail_origin
+            .or(state.queue_origin)
+            .or(state.eq_origin)
+            .unwrap_or(NavRoute::Home)
     } else {
         route
     };
     let home = matches!(selected, NavRoute::Home | NavRoute::Studio | NavRoute::Stats);
-    set_tab_visual(ui, cx, ids!(nav_home), home);
-    set_tab_visual(ui, cx, ids!(nav_search), selected == NavRoute::Search);
-    set_tab_visual(ui, cx, ids!(nav_library), selected == NavRoute::Library);
-    set_tab_visual(ui, cx, ids!(nav_jam), selected == NavRoute::Jam);
-    set_tab_visual(
+    set_tab_active(ui, cx, ids!(nav_home), home);
+    set_tab_active(ui, cx, ids!(nav_search), selected == NavRoute::Search);
+    set_tab_active(ui, cx, ids!(nav_library), selected == NavRoute::Library);
+    set_tab_active(ui, cx, ids!(nav_jam), selected == NavRoute::Jam);
+    set_tab_active(
         ui,
         cx,
         ids!(nav_settings),
         matches!(selected, NavRoute::Settings | NavRoute::Equalizer),
     );
 
+    let has_track = runtime::get_core()
+        .map(|c| c.state.read().current_track.is_some())
+        .unwrap_or_else(|| render_snapshot().read().current_track_id.is_some());
+    apply_monolith_deck_visibility(ui, cx, route, has_track);
+
     render_snapshot().write().wave_visible =
         !state.suspended && route == NavRoute::Home && !state.now_playing_open && !state.auth_visible;
+}
+
+pub(crate) fn apply_toast_placement(ui: &WidgetRef, cx: &mut Cx, now_playing_open: bool) {
+    if let Some(mut layer) = ui.view(cx, ids!(toast_layer)).borrow_mut() {
+        let target_y = if now_playing_open { 0.0 } else { 1.0 };
+        if (layer.layout.align.y - target_y).abs() > 0.01 {
+            layer.layout.align.y = target_y;
+        }
+    }
+    let toast = ui.widget(cx, ids!(toast_bar));
+    let mut walk = toast.walk(cx);
+    if now_playing_open {
+        if (walk.margin.top - 8.0).abs() > 0.5 || walk.margin.bottom.abs() > 0.5 {
+            walk.margin.top = 8.0;
+            walk.margin.bottom = 0.0;
+            toast.as_view().set_walk(cx, walk);
+        }
+    } else if walk.margin.top.abs() > 0.5 {
+        walk.margin.top = 0.0;
+        toast.as_view().set_walk(cx, walk);
+    }
 }
 
 pub(crate) fn sync_all(
@@ -319,7 +514,12 @@ pub(crate) fn sync_all(
     queue::sync(ui, cx, state, core);
     dj::sync(ui, cx, state, core);
     player::sync(ui, cx, state, core);
+    let has_track = core
+        .map(|c| c.state.read().current_track.is_some())
+        .unwrap_or_else(|| render_snapshot().read().current_track_id.is_some());
+    apply_monolith_deck_visibility(ui, cx, state.route, has_track);
     overlays::sync(ui, cx, state, core);
+    apply_toast_placement(ui, cx, state.now_playing_open);
 }
 
 pub(crate) fn handle_nav_actions(
@@ -339,4 +539,42 @@ pub(crate) fn handle_nav_actions(
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn monolith_deck_visibility_contract_across_all_routes() {
+        for route in [
+            NavRoute::Home,
+            NavRoute::Search,
+            NavRoute::Library,
+            NavRoute::Jam,
+            NavRoute::Settings,
+        ] {
+            assert_eq!(deck_visibility(route, false), (false, true, true, false));
+            assert_eq!(deck_visibility(route, true), (true, true, true, true));
+        }
+
+        assert_eq!(
+            deck_visibility(NavRoute::Stats, false),
+            (false, true, true, false)
+        );
+        assert_eq!(
+            deck_visibility(NavRoute::Stats, true),
+            (false, true, true, false)
+        );
+
+        for route in [
+            NavRoute::Studio,
+            NavRoute::Queue,
+            NavRoute::DjMix,
+            NavRoute::Equalizer,
+        ] {
+            assert_eq!(deck_visibility(route, false), (false, false, false, false));
+            assert_eq!(deck_visibility(route, true), (false, false, false, false));
+        }
+    }
 }

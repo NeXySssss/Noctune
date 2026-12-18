@@ -41,6 +41,10 @@ impl CacheStore {
         conn.execute_batch(
             "PRAGMA journal_mode=WAL;
              PRAGMA synchronous=NORMAL;
+             PRAGMA cache_size=-1024;
+             PRAGMA mmap_size=0;
+             PRAGMA temp_store=MEMORY;
+             PRAGMA wal_autocheckpoint=100;
              CREATE TABLE IF NOT EXISTS kv_meta (
                  key TEXT PRIMARY KEY,
                  value TEXT NOT NULL
@@ -141,6 +145,14 @@ impl CacheStore {
 
     pub fn offline_dir(&self) -> &PathBuf {
         &self.offline_dir
+    }
+
+    pub fn trim_memory(&self) {
+        let conn = self.conn.lock();
+        let _ = conn.execute_batch(
+            "PRAGMA shrink_memory;
+             PRAGMA wal_checkpoint(PASSIVE);",
+        );
     }
 
     pub fn get_meta(&self, key: &str) -> Option<String> {
@@ -911,5 +923,22 @@ mod tests {
         let all_ratings = store.load_all_ratings();
         assert_eq!(all_ratings.get("t3"), Some(&5));
         assert!(!all_ratings.contains_key("t2"));
+    }
+
+    #[test]
+    fn sqlite_memory_pragmas_and_trim_work() {
+        let store = CacheStore::open_in_memory().unwrap();
+        {
+            let conn = store.conn.lock();
+            let cache_size: i64 = conn
+                .query_row("PRAGMA cache_size", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(cache_size, -1024);
+            let wal_auto: i64 = conn
+                .query_row("PRAGMA wal_autocheckpoint", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(wal_auto, 100);
+        }
+        store.trim_memory();
     }
 }

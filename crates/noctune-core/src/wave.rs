@@ -89,7 +89,8 @@ impl PlayerCore {
     /// into state & pre-seed AI DJ cue points so Wave tracks mix with zero guesswork.
     fn ingest_rotor_track_params(&self, sequence: &[RotorSequenceItem]) {
         let mut st = self.state.write();
-        if st.wave_track_params.len() > 256 {
+        let params_cap = if cfg!(target_os = "android") { 64 } else { 256 };
+        if st.wave_track_params.len() > params_cap {
             st.wave_track_params.clear();
         }
         for item in sequence {
@@ -119,10 +120,8 @@ impl PlayerCore {
                     let mid = (dur * 0.48)
                         .clamp(42.0, 72.0)
                         .min((dur - 12.0).max(16.0));
-                    if st.dj_analyses.len() >= 96 {
-                        st.dj_analyses.clear();
-                    }
-                    st.dj_analyses.insert(
+                    crate::dj::insert_dj_analysis_bounded(
+                        &mut st,
                         item.track.id.clone(),
                         TrackDjAnalysis {
                             bpm,

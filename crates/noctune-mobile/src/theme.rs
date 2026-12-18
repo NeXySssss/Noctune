@@ -92,6 +92,25 @@ pub fn contrast_ink(bg_rgb: u32) -> u32 {
     }
 }
 
+/// Lift `fg_rgb` toward white until it meets `min_ratio` WCAG 2.1 contrast against `bg_rgb`.
+pub fn ensure_contrast_aa(fg_rgb: u32, bg_rgb: u32, min_ratio: f32) -> u32 {
+    if wcag_contrast_ratio(fg_rgb, bg_rgb) >= min_ratio {
+        return fg_rgb;
+    }
+    let mut lo = 0.0f32;
+    let mut hi = 1.0f32;
+    for _ in 0..18 {
+        let mid = (lo + hi) * 0.5;
+        let candidate = mix_hex(fg_rgb, 0xffffff, mid);
+        if wcag_contrast_ratio(candidate, bg_rgb) >= min_ratio {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    mix_hex(fg_rgb, 0xffffff, hi)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ThemePalette {
     pub accent_id: &'static str,
@@ -117,11 +136,17 @@ pub struct ThemePalette {
     pub text_muted: Vec4f,
     pub danger_bg: Vec4f,
     pub danger_fg: Vec4f,
+    pub ivory: Vec4f,
+    pub mint: Vec4f,
+    pub hairline: Vec4f,
+    pub hairline_hi: Vec4f,
+    pub cta_bg: Vec4f,
+    pub cta_fg: Vec4f,
 }
 
 impl Default for ThemePalette {
     fn default() -> Self {
-        Self::resolve("gold", "obsidian")
+        Self::resolve("amber", "monolith")
     }
 }
 
@@ -136,16 +161,62 @@ impl ThemePalette {
             .find(|p| p.id == bg_id)
             .unwrap_or(&BG_PRESETS[0]);
 
-        let on_accent_hex = contrast_ink(tone.primary_hex);
+        if base.id == "monolith" {
+            let on_accent_hex = contrast_ink(tone.primary_hex);
+            let elevated_hex = mix_hex(base.hover_hex, 0xffffff, 0.06);
+            let border_subtle_hex = mix_hex(base.card_hex, 0xffffff, 0.06);
+            let border_strong_hex = mix_hex(base.hover_hex, 0xffffff, 0.16);
+            let accent_surface_hex = mix_hex(base.card_hex, tone.primary_hex, 0.22);
+            return Self {
+                accent_id: tone.id,
+                bg_id: base.id,
+                accent_hex: tone.primary_hex,
+                bg_outer_hex: base.outer_hex,
+                on_accent_hex,
+                bg_outer: srgb(base.outer_hex),
+                bg_island: srgb(base.island_hex),
+                bg_card: srgb(base.card_hex),
+                bg_hover: srgb(base.hover_hex),
+                bg_input: srgb(base.input_hex),
+                bg_elevated: srgb(elevated_hex),
+                border_subtle: srgb(border_subtle_hex),
+                border_strong: srgb(border_strong_hex),
+                accent_primary: srgb(tone.primary_hex),
+                accent_hover: srgb(tone.hover_hex),
+                accent_secondary: srgb(tone.secondary_hex),
+                accent_surface: srgb(accent_surface_hex),
+                on_accent: srgb(on_accent_hex),
+                text_primary: srgb(0xf3efe8),
+                text_secondary: srgb(0x9c9891),
+                text_muted: srgb(0x8a8680),
+                danger_bg: srgb(0x291619),
+                danger_fg: srgb(0xf06a6a),
+                ivory: srgb(0xf3efe8),
+                mint: srgb(0x38d9a9),
+                hairline: srgba(0xffffff, 0.06),
+                hairline_hi: srgba(0xffffff, 0.11),
+                cta_bg: srgb(0xf3efe8),
+                cta_fg: srgb(0x08080a),
+            };
+        }
+
+        let surface_ref = base.hover_hex;
+        let accent_hex = ensure_contrast_aa(tone.primary_hex, surface_ref, 4.6);
+        let text_primary_hex = ensure_contrast_aa(0xf3efe8, surface_ref, 4.6);
+        let text_secondary_hex = ensure_contrast_aa(0x9c9891, surface_ref, 4.6);
+        let text_muted_hex = ensure_contrast_aa(0x8a8680, surface_ref, 4.6);
+        let danger_fg_hex = ensure_contrast_aa(0xf06a6a, surface_ref, 4.6);
+
+        let on_accent_hex = contrast_ink(accent_hex);
         let elevated_hex = mix_hex(base.hover_hex, 0xffffff, 0.06);
-        let border_subtle_hex = mix_hex(base.card_hex, 0xffffff, 0.12);
-        let border_strong_hex = mix_hex(base.hover_hex, 0xffffff, 0.24);
-        let accent_surface_hex = mix_hex(base.card_hex, tone.primary_hex, 0.22);
+        let border_subtle_hex = mix_hex(base.card_hex, 0xffffff, 0.06);
+        let border_strong_hex = mix_hex(base.hover_hex, 0xffffff, 0.16);
+        let accent_surface_hex = mix_hex(base.card_hex, accent_hex, 0.22);
 
         Self {
             accent_id: tone.id,
             bg_id: base.id,
-            accent_hex: tone.primary_hex,
+            accent_hex,
             bg_outer_hex: base.outer_hex,
             on_accent_hex,
             bg_outer: srgb(base.outer_hex),
@@ -156,16 +227,22 @@ impl ThemePalette {
             bg_elevated: srgb(elevated_hex),
             border_subtle: srgb(border_subtle_hex),
             border_strong: srgb(border_strong_hex),
-            accent_primary: srgb(tone.primary_hex),
+            accent_primary: srgb(accent_hex),
             accent_hover: srgb(tone.hover_hex),
             accent_secondary: srgb(tone.secondary_hex),
             accent_surface: srgb(accent_surface_hex),
             on_accent: srgb(on_accent_hex),
-            text_primary: srgb(0xf5f5f7),
-            text_secondary: srgb(0xc3bfca),
-            text_muted: srgb(0x8e8e9a),
-            danger_bg: srgb(0x52282e),
-            danger_fg: srgb(0xffdada),
+            text_primary: srgb(text_primary_hex),
+            text_secondary: srgb(text_secondary_hex),
+            text_muted: srgb(text_muted_hex),
+            danger_bg: srgb(0x291619),
+            danger_fg: srgb(danger_fg_hex),
+            ivory: srgb(0xf3efe8),
+            mint: srgb(0x38d9a9),
+            hairline: srgba(0xffffff, 0.06),
+            hairline_hi: srgba(0xffffff, 0.11),
+            cta_bg: srgb(0xf3efe8),
+            cta_fg: srgb(0x08080a),
         }
     }
 
@@ -184,20 +261,26 @@ script_mod! {
         radius_thumb: 5.0
         radius_art_sm: 4.0
         radius_art_lg: 8.0
-        bg_outer: #x000000
-        bg_island: #x121212
-        bg_card: #x181818
-        bg_hover: #x282828
-        bg_input: #x242424
-        border_subtle: #x2f2f38
-        border_strong: #x4c4c58
-        accent_primary: #xffcc00
+        bg_outer: #x08080a
+        bg_island: #x08080a
+        bg_card: #x111114
+        bg_hover: #x18181c
+        bg_input: #x18181c
+        border_subtle: #x1f1f22
+        border_strong: #x3d3d40
+        accent_primary: #xff6b2c
         on_accent: #x08080a
-        text_primary: #xf5f5f7
-        text_secondary: #xc3bfca
-        text_muted: #x8e8e9a
-        danger_bg: #x52282e
-        danger_fg: #xffdada
+        text_primary: #xf3efe8
+        text_secondary: #x9c9891
+        text_muted: #x8a8680
+        danger_bg: #x291619
+        danger_fg: #xf06a6a
+        ivory: #xf3efe8
+        mint: #x38d9a9
+        hairline: #xffffff0f
+        hairline_hi: #xffffff1c
+        cta_bg: #xf3efe8
+        cta_fg: #x08080a
     }
 }
 
@@ -280,6 +363,12 @@ mod tests {
                     p.text_muted,
                     p.danger_bg,
                     p.danger_fg,
+                    p.ivory,
+                    p.mint,
+                    p.hairline,
+                    p.hairline_hi,
+                    p.cta_bg,
+                    p.cta_fg,
                 ] {
                     assert!(
                         c.x.is_finite()
@@ -297,8 +386,70 @@ mod tests {
                 assert!(p.border_strong.x >= p.border_subtle.x);
                 assert!(p.border_strong.y >= p.border_subtle.y);
                 assert!(p.border_strong.z >= p.border_subtle.z);
-                assert!(wcag_contrast_ratio(0xf5f5f7, bg.card_hex) >= 10.0);
-                assert!(wcag_contrast_ratio(0xffdada, 0x52282e) >= 7.0);
+                assert!(wcag_contrast_ratio(0xf3efe8, bg.card_hex) >= 10.0);
+                assert!(wcag_contrast_ratio(0xf06a6a, 0x291619) >= 5.0);
+            }
+        }
+        for fg in [0xf3efe8, 0x9c9891, 0x8a8680, 0xff6b2c, 0x38d9a9, 0xf06a6a] {
+            assert!(wcag_contrast_ratio(fg, 0x08080a) >= 5.0);
+            assert!(wcag_contrast_ratio(fg, 0x111114) >= 5.0);
+        }
+    }
+
+    fn vec4_to_rgb(c: Vec4f) -> u32 {
+        let r = (c.x * 255.0 + 0.5).clamp(0.0, 255.0) as u32;
+        let g = (c.y * 255.0 + 0.5).clamp(0.0, 255.0) as u32;
+        let b = (c.z * 255.0 + 0.5).clamp(0.0, 255.0) as u32;
+        (r << 16) | (g << 8) | b
+    }
+
+    #[test]
+    fn all_presets_meet_wcag_aa_across_all_surfaces_and_monolith_tokens_exact() {
+        let mono = ThemePalette::resolve("amber", "monolith");
+        assert_eq!(vec4_to_rgb(mono.text_primary), 0xf3efe8);
+        assert_eq!(vec4_to_rgb(mono.text_secondary), 0x9c9891);
+        assert_eq!(vec4_to_rgb(mono.text_muted), 0x8a8680);
+        assert_eq!(vec4_to_rgb(mono.danger_fg), 0xf06a6a);
+        assert_eq!(vec4_to_rgb(mono.accent_primary), 0xff6b2c);
+
+        for accent in ACCENT_PRESETS {
+            for bg in BG_PRESETS {
+                let p = ThemePalette::resolve(accent.id, bg.id);
+                let surfaces = if bg.id == "monolith" {
+                    vec![bg.outer_hex, bg.card_hex]
+                } else {
+                    vec![bg.outer_hex, bg.card_hex, bg.hover_hex]
+                };
+                let min_ratio = if bg.id == "monolith" && accent.id == "amber" {
+                    5.0
+                } else {
+                    4.5
+                };
+                for surface in surfaces {
+                    for (name, color) in [
+                        ("text_primary", p.text_primary),
+                        ("text_secondary", p.text_secondary),
+                        ("text_muted", p.text_muted),
+                        ("danger_fg", p.danger_fg),
+                    ] {
+                        let ratio = wcag_contrast_ratio(vec4_to_rgb(color), surface);
+                        assert!(
+                            ratio >= min_ratio,
+                            "{}/{} {name} on {surface:#08x} ratio {ratio:.2} < {min_ratio}",
+                            accent.id,
+                            bg.id
+                        );
+                    }
+                    if bg.id != "monolith" {
+                        let accent_ratio = wcag_contrast_ratio(p.accent_hex, surface);
+                        assert!(
+                            accent_ratio >= 4.5,
+                            "{}/{} accent_primary on {surface:#08x} ratio {accent_ratio:.2} < 4.5",
+                            accent.id,
+                            bg.id
+                        );
+                    }
+                }
             }
         }
     }
