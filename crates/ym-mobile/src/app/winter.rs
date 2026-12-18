@@ -58,11 +58,46 @@ pub struct Winter {
     #[rust]
     intensity: f32,
     #[rust]
-    loudness: f32,
-    #[rust]
-    pulse: f32,
+    rhythm: Rhythm,
     #[rust]
     broken: u32,
+}
+
+#[derive(Default)]
+struct Rhythm {
+    previous: Option<(u32, u32)>,
+    pulse: f32,
+    group: usize,
+    energy: [f32; 3],
+}
+
+impl Rhythm {
+    fn advance(&mut self, dt: f32, playing: bool, beat: ym_audio::AudioBeatSnapshot) {
+        if !playing {
+            *self = Self::default();
+            return;
+        }
+        let seq = (beat.kick_seq, beat.snare_seq);
+        self.pulse -= dt;
+        if let Some(old) = self.previous.replace(seq) {
+            if old != seq && self.pulse <= -0.22 {
+                self.group = if old.0 != seq.0 { 0 } else { 2 };
+                self.pulse = 0.075;
+            }
+        }
+        for (energy, target) in self.energy.iter_mut().zip(beat.bands) {
+            let speed = if target > *energy { 22.0 } else { 6.0 };
+            *energy += (target - *energy) * (1.0 - (-speed * dt).exp());
+        }
+    }
+
+    fn glow(&self, group: usize) -> f32 {
+        if group == self.group && self.pulse > 0.0 {
+            0.0
+        } else {
+            0.66 + 0.34 * self.energy[group]
+        }
+    }
 }
 
 fn bulb_count(width: f64) -> usize {
@@ -112,12 +147,11 @@ impl Winter {
             } else {
                 2.0 + (i % 3) as f32
             };
-            let gate = if i % 3 == 1 && self.pulse > 0.0 {
-                0.0
+            self.draw_bg.glow = if REDUCE_MOTION.load(Ordering::Relaxed) {
+                self.intensity
             } else {
-                1.0
+                self.intensity * self.rhythm.glow(i % 3)
             };
-            self.draw_bg.glow = self.intensity * gate * (0.78 + 0.22 * self.loudness);
             self.quad(cx, rect, u * w, sag(u) + 9.0, 13.0);
         }
     }
@@ -147,6 +181,7 @@ impl Widget for Winter {
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, _: &mut Scope) {
         if matches!(event, Event::Pause | Event::Background) {
             self.last = 0.0;
+            self.rhythm = Rhythm::default();
             self.frame = None;
             return;
         }
@@ -177,18 +212,15 @@ impl Widget for Winter {
             self.last = ne.time;
             self.clock += dt;
             if self.bulbs {
-                let (playing, level) = runtime::get_core()
-                    .map(|c| (c.state.read().is_playing, c.signal_level().clamp(0.0, 1.0)))
+                let (playing, beat) = runtime::get_core()
+                    .map(|c| (c.state.read().is_playing, c.audio_beat()))
                     .unwrap_or_default();
-                if level > self.loudness + 0.13 && self.pulse < -0.22 {
-                    self.pulse = 0.085;
-                }
-                self.pulse -= dt as f32;
-                self.loudness += (level - self.loudness) * (1.0 - (-10.0 * dt as f32).exp());
+                self.rhythm.advance(dt as f32, playing, beat);
                 let target = if playing { 1.0 } else { 0.0 };
                 self.intensity += (target - self.intensity) * (1.0 - (-6.0 * dt as f32).exp());
                 if !playing && self.intensity < 0.005 {
                     self.intensity = 0.0;
+                    self.area.redraw(cx);
                     return;
                 }
             }
@@ -223,6 +255,29 @@ impl Widget for Winter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn rhythm_skips_old_beats_and_separates_groups() {
+        let mut r = Rhythm::default();
+        let mut beat = ym_audio::AudioBeatSnapshot { kick_seq: 42, ..Default::default() };
+        r.advance(0.3, true, beat);
+        assert!(r.glow(0) > 0.0);
+        beat.kick_seq += 1;
+        r.advance(0.01, true, beat);
+        assert_eq!(r.glow(0), 0.0);
+        assert!(r.glow(2) > 0.0);
+        r.advance(0.09, true, beat);
+        assert!(r.glow(0) > 0.0);
+        beat.snare_seq += 1;
+        r.advance(0.01, true, beat);
+        assert!(r.glow(2) > 0.0);
+        beat.snare_seq += 1;
+        r.advance(0.30, true, beat);
+        assert_eq!(r.glow(2), 0.0);
+        r.advance(0.01, false, beat);
+        r.advance(0.30, true, beat);
+        assert!(r.glow(2) > 0.0);
+    }
+
     #[test]
     fn strip_bounds() {
         for width in [320.0, 360.0, 390.0, 412.0, 900.0] {

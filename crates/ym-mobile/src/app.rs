@@ -50,7 +50,6 @@ struct ListEntry {
     meta: String,
     is_ai: bool,
     cover_url: Option<String>,
-    is_active: bool,
     is_liked: bool,
     can_like: bool,
     action: EntryAction,
@@ -95,7 +94,8 @@ struct MobileListsState {
     lyrics_failed: bool,
     blend: f32,
     cover_paths: HashMap<String, PathBuf>,
-    liked_ids: HashSet<String>,
+    cover_requests: HashMap<String, std::time::Instant>,
+    queue_index: usize,
     current_track_id: Option<String>,
     hourly_counts: [u32; 24],
     progress_frac: f32,
@@ -3346,6 +3346,28 @@ fn set_tab_visual(ui: &WidgetRef, cx: &mut Cx, id: &[LiveId], active: bool) {
     tab.view(cx, ids!(selected)).set_visible(cx, active);
 }
 
+// Only materialize covers for visible rows. Failed fetches can retry after a short cooldown.
+fn visible_cover(url: &str) -> Option<PathBuf> {
+    let now = std::time::Instant::now();
+    {
+        let mut lists = LISTS.write();
+        if let Some(path) = lists.cover_paths.get(url) { return Some(path.clone()); }
+        if lists.cover_requests.get(url).is_some_and(|t| now.duration_since(*t).as_secs() < 15) {
+            return None;
+        }
+        if lists.cover_requests.len() >= 512 {
+            lists.cover_requests.retain(|_, t| now.duration_since(*t).as_secs() < 15);
+            if lists.cover_requests.len() >= 512 { return None; }
+        }
+        lists.cover_requests.insert(url.to_owned(), now);
+    }
+    if let Some(core) = runtime::get_core() {
+        let url = url.to_owned();
+        runtime::tokio_rt().spawn_blocking(move || core.request_cover(url));
+    }
+    None
+}
+
 fn draw_shelf(
     view: &mut View,
     cx: &mut Cx2d,
@@ -3363,7 +3385,7 @@ fn draw_shelf(
                 let item = list.item(cx, item_id, id!(Card));
                 item.label(cx, ids!(title)).set_text(cx, &card.title);
                 item.label(cx, ids!(subtitle)).set_text(cx, &card.subtitle);
-                let cover = card.cover_url.as_ref().and_then(|u| LISTS.read().cover_paths.get(u).cloned());
+                let cover = card.cover_url.as_deref().and_then(visible_cover);
                     item.widget(cx, ids!(art_wrap.art)).set_visible(cx, cover.is_some());
                     if let Some(ref p) = cover {
                     let _ = item
@@ -3403,7 +3425,16 @@ fn draw_flat_list(
                     let Some(entry) = entries.get(item_id) else {
                         continue;
                     };
-                    let tmpl = if entry.is_active {
+                    let active = {
+                    let lists = LISTS.read();
+                    match &entry.action {
+                        EntryAction::JumpQueue { index, .. } => *index == lists.queue_index,
+                        EntryAction::PlayTrackInList { tracks, index } => tracks.get(*index)
+                            .is_some_and(|t| Some(&t.id) == lists.current_track_id.as_ref()),
+                        _ => false,
+                    }
+                };
+                let tmpl = if active {
                         id!(ActiveItem)
                     } else {
                         id!(Item)
@@ -3412,7 +3443,7 @@ fn draw_flat_list(
                     item.label(cx, ids!(info.title)).set_text(cx, &entry.title);
                     item.label(cx, ids!(info.subtitle))
                         .set_text(cx, &entry.subtitle);
-                    if !entry.is_active {
+                    if !active {
                         item.view(cx, ids!(ai_badge)).set_visible(cx, entry.is_ai);
                         let meta = item.label(cx, ids!(meta));
                         let show_meta = !entry.can_like || cx.turtle().rect().size.x >= 370.0;
@@ -3427,7 +3458,7 @@ fn draw_flat_list(
                         .set_visible(cx, !entry.is_liked);
                     item.view(cx, ids!(like_hit.heart_on))
                         .set_visible(cx, entry.is_liked);
-                    let cover = entry.cover_url.as_ref().and_then(|u| LISTS.read().cover_paths.get(u).cloned());
+                    let cover = entry.cover_url.as_deref().and_then(visible_cover);
                     item.widget(cx, ids!(cover_wrap.cover)).set_visible(cx, cover.is_some());
                     if let Some(ref p) = cover {
                         let _ = item
@@ -3662,7 +3693,7 @@ pub struct App {
     #[rust]
     pending_track: Option<(Track, Option<(usize, u64)>)>,
     #[rust]
-    queue_snapshot: Option<(u64, usize)>,
+    queue_snapshot: Option<u64>,
 }
 
 #[derive(Default)]
@@ -3795,7 +3826,7 @@ impl App {
     fn folder_row(name: String, subtitle: String, action: EntryAction) -> ListEntry {
         ListEntry {
             title: name, subtitle, action, meta: "›".into(),
-            is_ai: false, is_active: false, can_like: false, is_liked: false, cover_url: None,
+            is_ai: false, can_like: false, is_liked: false, cover_url: None,
         }
     }
 
@@ -3960,20 +3991,9 @@ impl App {
         };
         let _rt_guard = runtime::tokio_rt().enter();
 
-        let mut pending_covers = HashSet::new();
         {
             let st = core.state.read();
             let mut lists = LISTS.write();
-            lists.liked_ids = st.liked_ids.clone();
-            lists.current_track_id = st.current_track.as_ref().map(|t| t.id.clone());
-
-            let mut cover_for = |lists: &MobileListsState, url: Option<String>| {
-                if let Some(u) = &url {
-                    if !lists.cover_paths.contains_key(u) { pending_covers.insert(u.clone()); }
-                }
-                url
-            };
-
             // 1a. Editorial Shelf ("Для вас")
             let mut editorial = Vec::new();
             let mut seen_ed = HashSet::new();
@@ -3991,7 +4011,7 @@ impl App {
                                 editorial.push(CardEntry {
                                     title: pl.title.clone(),
                                     subtitle: format!("{} треков", pl.track_count),
-                                    cover_url: cover_for(&lists, pl.cover_url(400)),
+                                    cover_url: pl.cover_url(400),
                                     action: EntryAction::OpenPlaylist {
                                         owner_uid: pl.owner_uid(),
                                         kind: pl.kind,
@@ -4007,7 +4027,7 @@ impl App {
                 editorial.push(CardEntry {
                     title: p.name.clone(),
                     subtitle: "Пресет волны".into(),
-                    cover_url: cover_for(&lists, p.cover_url.clone()),
+                    cover_url: p.cover_url.clone(),
                     action: EntryAction::WavePreset {
                         seeds: p.seeds.clone(),
                         title: p.name.clone(),
@@ -4022,7 +4042,7 @@ impl App {
                 pls.push(CardEntry {
                     title: pl.title.clone(),
                     subtitle: format!("{} треков", pl.track_count),
-                    cover_url: cover_for(&lists, pl.cover_url(400)),
+                    cover_url: pl.cover_url(400),
                     action: EntryAction::OpenPlaylist {
                         owner_uid: pl.owner_uid(),
                         kind: pl.kind,
@@ -4043,8 +4063,8 @@ impl App {
                             subtitle: t.artist_names(),
                             meta: fmt_time(t.duration_secs()),
                             is_ai: false,
-                            cover_url: cover_for(&lists, t.cover_url(200)),
-                            is_active: lists.current_track_id.as_deref() == Some(t.id.as_str()),
+                            cover_url: t.cover_url(200),
+
                             is_liked: st.liked_ids.contains(&t.id),
                             can_like: true,
                             action: EntryAction::PlayTrackInList {
@@ -4060,8 +4080,8 @@ impl App {
                             title: artist.name.clone(),
                             subtitle: "Популярные треки".into(),
                             meta: "›".into(),
-                            cover_url: cover_for(&lists, artist.cover_url(200)),
-                            is_ai: false, is_active: false, is_liked: false, can_like: false,
+                            cover_url: artist.cover_url(200),
+                            is_ai: false, is_liked: false, can_like: false,
                             action: EntryAction::Artist(artist.id.clone()),
                         });
                     }
@@ -4072,8 +4092,8 @@ impl App {
                             title: album.title.clone(),
                             subtitle: album.artist_names(),
                             meta: album.year.map(|y| y.to_string()).unwrap_or_default(),
-                            cover_url: cover_for(&lists, album.cover_url(200)),
-                            is_ai: false, is_active: false, is_liked: false, can_like: false,
+                            cover_url: album.cover_url(200),
+                            is_ai: false, is_liked: false, can_like: false,
                             action: EntryAction::Album(album.id.clone()),
                         });
                     }
@@ -4085,8 +4105,8 @@ impl App {
                             subtitle: format!("Плейлист · {} треков", pl.track_count),
                             meta: String::new(),
                             is_ai: false,
-                            cover_url: cover_for(&lists, pl.cover_url(200)),
-                            is_active: false,
+                            cover_url: pl.cover_url(200),
+
                             is_liked: false,
                             can_like: false,
                             action: EntryAction::OpenPlaylist {
@@ -4110,8 +4130,8 @@ impl App {
                         subtitle: t.artist_names(),
                         meta: fmt_time(t.duration_secs()),
                         is_ai: false,
-                        cover_url: cover_for(&lists, t.cover_url(200)),
-                        is_active: lists.current_track_id.as_deref() == Some(t.id.as_str()),
+                        cover_url: t.cover_url(200),
+
                         is_liked: st.liked_ids.contains(&t.id),
                         can_like: true,
                         action: EntryAction::PlayTrackInList {
@@ -4130,9 +4150,8 @@ impl App {
                                 subtitle: t.artist_names(),
                                 meta: fmt_time(t.duration_secs()),
                                 is_ai: false,
-                                cover_url: cover_for(&lists, t.cover_url(200)),
-                                is_active: lists.current_track_id.as_deref()
-                                    == Some(t.id.as_str()),
+                                cover_url: t.cover_url(200),
+
                                 is_liked: true,
                                 can_like: true,
                                 action: EntryAction::PlayTrackInList {
@@ -4164,8 +4183,8 @@ impl App {
                                 subtitle: format!("{} треков", pl.track_count),
                                 meta: String::new(),
                                 is_ai: false,
-                                cover_url: cover_for(&lists, pl.cover_url(200)),
-                                is_active: false,
+                                cover_url: pl.cover_url(200),
+
                                 is_liked: false,
                                 can_like: false,
                                 action: EntryAction::FiledPlaylist {
@@ -4190,9 +4209,8 @@ impl App {
                                 subtitle: t.artist_names(),
                                 meta: format!("{mb:.1} МБ"),
                                 is_ai: false,
-                                cover_url: cover_for(&lists, t.cover_url(200)),
-                                is_active: lists.current_track_id.as_deref()
-                                    == Some(t.id.as_str()),
+                                cover_url: t.cover_url(200),
+
                                 is_liked: st.liked_ids.contains(&t.id),
                                 can_like: true,
                                 action: EntryAction::PlayTrackInList {
@@ -4210,9 +4228,8 @@ impl App {
                                 subtitle: t.artist_names(),
                                 meta: fmt_time(t.duration_secs()),
                                 is_ai: false,
-                                cover_url: cover_for(&lists, t.cover_url(200)),
-                                is_active: lists.current_track_id.as_deref()
-                                    == Some(t.id.as_str()),
+                                cover_url: t.cover_url(200),
+
                                 is_liked: st.liked_ids.contains(&t.id),
                                 can_like: true,
                                 action: EntryAction::PlayTrackInList {
@@ -4229,15 +4246,14 @@ impl App {
             // 4. Queue list
             let mut queue = Vec::with_capacity(st.queue.len());
             for (i, t) in st.queue.iter().enumerate() {
-                let is_cur = i == st.queue_index;
                 let is_ai = st.ai_injected_ids.contains(&t.id);
                 queue.push(ListEntry {
                     title: t.display_title(),
                     subtitle: t.artist_names(),
                     meta: fmt_time(t.duration_secs()),
                     is_ai,
-                    cover_url: cover_for(&lists, t.cover_url(200)),
-                    is_active: is_cur,
+                    cover_url: t.cover_url(200),
+
                     is_liked: st.liked_ids.contains(&t.id),
                     can_like: true,
                     action: EntryAction::JumpQueue { index: i, revision: st.queue_revision },
@@ -4247,10 +4263,7 @@ impl App {
 
             // Lyrics belong to the current track, not to the catalog.
         }
-        // Request covers AFTER dropping `core.state` and `LISTS` locks
-        for u in pending_covers {
-            core.request_cover(u);
-        }
+
     }
 
     fn tick_playback(&mut self, cx: &mut Cx) {
@@ -4296,14 +4309,22 @@ impl App {
             return;
         };
         let live_pos = core.live_position_secs();
-        let st = core.state.read().clone();
-        self.apply_palette(cx, &st.settings.theme_accent, &st.settings.theme_bg);
-
-        if self.queue_snapshot != Some((st.queue_revision, st.queue_index)) ||
+        let mut st = core.state.read();
+        if self.queue_snapshot != Some(st.queue_revision) ||
             LISTS.read().playlist_cards.is_empty() && !st.playlists.is_empty() {
-            self.queue_snapshot = Some((st.queue_revision, st.queue_index));
+            self.queue_snapshot = Some(st.queue_revision);
+            drop(st);
             self.rebuild_lists();
+            st = core.state.read();
         }
+        {
+            let mut lists = LISTS.write();
+            lists.queue_index = st.queue_index;
+            lists.current_track_id = st.current_track.as_ref().map(|t| t.id.clone());
+        }
+        let mut cover_request = None;
+        let mut lyrics_request = None;
+        self.apply_palette(cx, &st.settings.theme_accent, &st.settings.theme_bg);
         for (i, id) in [ids!(filter_0), ids!(filter_1), ids!(filter_2), ids!(filter_3)].into_iter().enumerate() {
             set_seg_active(&self.ui, cx, id, i == self.search_filter);
         }
@@ -4345,15 +4366,7 @@ impl App {
 
         // Home Wave Hero
         #[cfg(target_os = "android")]
-        {
-            let wants_service = st.current_track.is_some() && (st.is_playing || st.is_buffering);
-            if wants_service && !self.media_started {
-                if crate::android_auto::start_playback_service().is_err() {
-                    self.show_toast(cx, "Android не разрешил управление в фоне");
-                }
-            }
-            self.media_started = wants_service;
-        }
+        let wants_service = st.current_track.is_some() && (st.is_playing || st.is_buffering);
         let wave_playing = st.wave_active && st.is_playing;
         self.ui
             .view(cx, ids!(wave_play_ico))
@@ -4484,10 +4497,7 @@ impl App {
                     .or_else(|| st.current_cover_path.clone())
             };
             if resolved_cover.is_none() {
-                if let Some(u) = tr.cover_url(400) {
-                    let _rt_guard = runtime::tokio_rt().enter();
-                    core.request_cover(u);
-                }
+                cover_request = tr.cover_url(400);
             }
             self.ui.widget(cx, ids!(mini_cover)).set_visible(cx, resolved_cover.is_some());
             self.ui.widget(cx, ids!(np_cover)).set_visible(cx, resolved_cover.is_some());
@@ -4523,7 +4533,7 @@ impl App {
                         lists.lyrics_failed = false;
                         lists.active_line = None;
                     }
-                    self.request_lyrics(cx, &core, tr.id.clone());
+                    lyrics_request = Some(tr.id.clone());
                 }
             }
         } else {
@@ -4635,7 +4645,7 @@ impl App {
                 .set_text(cx, &sub_lbl);
         }
 
-        // Settings: Account (with saved-auth fallback so it NEVER lies!)
+        if self.tab == Some(MobileTab::Settings) {
         let (acc_txt, is_logged_in) = if let Some(ref acc) = st.account {
             let name = acc
                 .account
@@ -4664,6 +4674,7 @@ impl App {
         self.ui
             .label(cx, ids!(btn_account_action.label))
             .set_text(cx, if self.logout_pending { "Точно выйти?" } else if is_logged_in { "Выйти" } else { "Войти" });
+        }
 
         // Settings: Audio Quality segmented highlight
         let q_txt = match st.settings.quality {
@@ -4713,6 +4724,19 @@ impl App {
         set_seg_active(&self.ui, cx, ids!(btn_eq_rock), active_eq == "rock");
         set_seg_active(&self.ui, cx, ids!(btn_eq_night), active_eq == "night");
 
+        // Cover lookups and service callbacks can take a write lock on the player.
+        drop(st);
+        if let Some(url) = cover_request { visible_cover(&url); }
+        if let Some(id) = lyrics_request { self.request_lyrics(cx, &core, id); }
+        #[cfg(target_os = "android")]
+        {
+            if wants_service && !self.media_started {
+                if crate::android_auto::start_playback_service().is_err() {
+                    self.show_toast(cx, "Android не разрешил управление в фоне");
+                }
+            }
+            self.media_started = wants_service;
+        }
         if self.now_playing_open && self.lyrics_open { self.sync_lyrics(cx, live_pos); }
         self.ui.redraw(cx);
     }
@@ -4832,7 +4856,12 @@ impl App {
                         sync |= core.state.read().current_track.as_ref().is_some_and(|track|
                             [200,400].iter().any(|&size| track.cover_url(size).as_ref()==Some(&url)));
                     }
-                    LISTS.write().cover_paths.insert(url, path);
+                    {
+                        let mut lists = LISTS.write();
+                        lists.cover_requests.remove(&url);
+                        if lists.cover_paths.len() >= 2048 { lists.cover_paths.clear(); }
+                        lists.cover_paths.insert(url, path);
+                    }
                     // The visible rows resolve their URL at draw time.
                     self.ui.redraw(cx);
                 }
