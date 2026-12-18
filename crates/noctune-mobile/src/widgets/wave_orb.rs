@@ -1,4 +1,4 @@
-//! Native-DPI animated WaveOrb with aspect-safe bounds, frame-1 dt guard, and 0fps idle pause.
+//! Render the soft wave into one small reusable texture. Text, controls and scrolling stay native.
 
 use crate::state::render_snapshot;
 use makepad_widgets::*;
@@ -9,42 +9,9 @@ script_mod! {
 
     set_type_default() do #(DrawWaveOrb::script_shader(vm)){
         ..mod.draw.DrawQuad
-        drift: #x00000000
-        spin: #x00000000
-
+        orb: texture_2d(float)
         pixel: fn() {
-            let uv = self.pos * 2.0 - vec2(1.0, 1.0)
-            let min_dim = max(min(self.rect_size.x, self.rect_size.y), 1.0)
-            let p = vec2(
-                uv.x * (self.rect_size.x / min_dim),
-                (uv.y + 0.08) * (self.rect_size.y / min_dim)
-            ) * 1.06
-            let radius = length(p)
-            let n = p / max(radius, 0.025)
-            let x2 = n.x * n.x - n.y * n.y
-            let y2 = 2.0 * n.x * n.y
-            let s4 = 2.0 * x2 * y2 * self.drift.x + (x2 * x2 - y2 * y2) * self.drift.y
-            let c3 = (x2 * n.x - y2 * n.y) * self.drift.z + (x2 * n.y + y2 * n.x) * self.drift.w
-            let r = radius + 0.055 * s4 + 0.037 * c3
-            let heat = 1.0 - smoothstep(0.17, 0.73, r + 0.075 * (y2 * self.drift.x + x2 * self.drift.y))
-            let rim = mix(
-                vec3(0.290, 0.094, 0.051),
-                vec3(0.78, 0.24, 0.08),
-                0.5 + 0.45 * (n.y * self.spin.x + n.x * self.spin.y)
-            )
-            let core = mix(
-                vec3(1.0, 0.420, 0.173),
-                vec3(1.0, 0.604, 0.302),
-                0.5 + 0.5 * (n.x * self.drift.x + n.y * self.drift.y)
-            )
-            let ring_outer = (1.0 - smoothstep(0.008, 0.022, abs(radius - 0.72))) * 0.08
-            let ring_inner = (1.0 - smoothstep(0.008, 0.020, abs(radius - 0.48))) * 0.22
-            let mask = (1.0 - smoothstep(0.42, 0.94, r)) * (1.0 - smoothstep(0.62, 1.0, abs(uv.y)))
-            let orb = mix(rim, core, heat) * mask
-            let rings = vec3(1.0, 0.94, 0.91) * ring_outer + vec3(1.0, 0.420, 0.173) * ring_inner
-            let col = orb + rings * (1.0 - smoothstep(0.70, 0.98, radius))
-            let alpha = clamp(mask + (ring_outer + ring_inner) * (1.0 - smoothstep(0.70, 0.98, radius)), 0.0, 1.0)
-            return vec4(col.x, col.y, col.z, alpha)
+            return self.orb.sample(self.pos)
         }
     }
 
@@ -60,10 +27,6 @@ script_mod! {
 pub struct DrawWaveOrb {
     #[deref]
     draw_super: DrawQuad,
-    #[live]
-    drift: Vec4f,
-    #[live]
-    spin: Vec4f,
 }
 
 #[derive(Script, ScriptHook, Widget)]
@@ -78,6 +41,10 @@ pub struct WaveOrb {
     #[live]
     draw_bg: DrawWaveOrb,
     #[rust]
+    texture: Option<Texture>,
+    #[rust]
+    last_sample: Option<(f32, f32)>,
+    #[rust]
     time: f32,
     #[rust]
     active: f32,
@@ -89,6 +56,76 @@ pub struct WaveOrb {
     next_frame: NextFrame,
     #[rust]
     area: Area,
+}
+
+// The glow is deliberately diffuse. Filtering a 72 x 72 premultiplied
+// texture avoids evaluating angular harmonics for a million pixels every
+// time the feed scrolls, even on a paused track.
+const SIDE: usize = 72;
+
+fn fade(a: f32, b: f32, x: f32) -> f32 {
+    let v = ((x - a) / (b - a)).clamp(0.0, 1.0);
+    1.0 - v * v * (3.0 - 2.0 * v)
+}
+
+fn paint_glow(pixels: &mut [u32], t: f32, aspect: f32) {
+    let (sin, cos) = t.sin_cos();
+    let (sin3, cos3) = (t * 1.3).sin_cos();
+    let (sin1, cos1) = (t * 0.37).sin_cos();
+    let scale_x = aspect.max(1.0) * 1.06;
+    let scale_y = (1.0 / aspect).max(1.0) * 1.06;
+    let coord = |i: usize| (2.0 * i as f32 + 1.0) / SIDE as f32 - 1.0;
+    for (row, line) in pixels.chunks_exact_mut(SIDE).enumerate() {
+        let v = coord(row);
+        let edge = fade(0.62, 1.0, v.abs());
+        let y = (v + 0.08) * scale_y;
+        for (i, pixel) in line.iter_mut().enumerate() {
+            let x = coord(i) * scale_x;
+            let radius = (x*x + y*y).sqrt();
+            if radius >= 1.04 {
+                *pixel = 0;
+                continue;
+            }
+            let inv = radius.max(0.025).recip();
+            let (nx, ny) = (x * inv, y * inv);
+            let (x2, y2) = (nx * nx - ny * ny, 2.0 * nx * ny);
+            let s4 = 2.0 * x2 * y2 * cos + (x2 * x2 - y2 * y2) * sin;
+            let c3 = (x2 * nx - y2 * ny) * cos3 + (x2 * ny + y2 * nx) * sin3;
+            let r = radius + 0.055 * s4 + 0.037 * c3;
+            let heat = fade(0.17, 0.73, r + 0.075 * (y2 * cos + x2 * sin));
+            let rim = 0.5 + 0.45 * (ny * cos1 + nx * sin1);
+            let core = 0.5 + 0.5 * (nx * cos + ny * sin);
+            let rim_r = 0.290 + 0.490 * rim;
+            let rim_g = 0.094 + 0.146 * rim;
+            let rim_b = 0.051 + 0.029 * rim;
+            let core_r = 1.0;
+            let core_g = 0.420 + 0.184 * core;
+            let core_b = 0.173 + 0.129 * core;
+
+            let mask = fade(0.42, 0.94, r) * edge;
+            let ring_fade = fade(0.70, 0.98, radius);
+            let ring_outer = fade(0.014, 0.036, (radius - 0.72).abs()) * 0.08 * ring_fade;
+            let ring_inner = fade(0.012, 0.032, (radius - 0.48).abs()) * 0.22 * ring_fade;
+
+            let alpha_f = (mask + ring_outer + ring_inner).clamp(0.0, 1.0);
+            let col_r = ((rim_r + heat * (core_r - rim_r)) * mask + ring_outer + ring_inner)
+                .clamp(0.0, alpha_f);
+            let col_g = ((rim_g + heat * (core_g - rim_g)) * mask
+                + 0.94 * ring_outer
+                + 0.420 * ring_inner)
+                .clamp(0.0, alpha_f);
+            let col_b = ((rim_b + heat * (core_b - rim_b)) * mask
+                + 0.91 * ring_outer
+                + 0.173 * ring_inner)
+                .clamp(0.0, alpha_f);
+
+            let a = (alpha_f * 255.0).round() as u32;
+            let pr = ((col_r * 255.0).round() as u32).min(a);
+            let pg = ((col_g * 255.0).round() as u32).min(a);
+            let pb = ((col_b * 255.0).round() as u32).min(a);
+            *pixel = (a << 24) | (pr << 16) | (pg << 8) | pb;
+        }
+    }
 }
 
 impl WaveOrb {
@@ -181,12 +218,27 @@ impl Widget for WaveOrb {
             self.next_frame = cx.new_next_frame();
         }
 
-        let t = self.time;
-        self.draw_bg.drift = vec4f(t.cos(), t.sin(), (1.3 * t).cos(), (1.3 * t).sin());
-        self.draw_bg.spin = vec4f((0.37 * t).cos(), (0.37 * t).sin(), 0.0, 0.0);
         cx.begin_turtle(walk, self.layout);
         let rect = cx.turtle().rect();
-        self.draw_bg.draw_abs(cx, rect);
+        if rect.size.x > 0.0 && rect.size.y > 0.0 {
+            let aspect = (rect.size.x / rect.size.y) as f32;
+            let texture = self.texture.get_or_insert_with(|| {
+                Texture::new_with_format(cx, TextureFormat::VecBGRAu8_32 {
+                    width: SIDE,
+                    height: SIDE,
+                    data: Some(vec![0; SIDE * SIDE]),
+                    updated: TextureUpdated::Full,
+                })
+            });
+            if self.last_sample != Some((self.time, aspect)) {
+                let mut pixels = texture.take_vec_u32(cx);
+                paint_glow(&mut pixels, self.time, aspect);
+                texture.put_back_vec_u32(cx, pixels, None);
+                self.last_sample = Some((self.time, aspect));
+            }
+            self.draw_bg.draw_vars.set_texture(0, texture);
+            self.draw_bg.draw_abs(cx, rect);
+        }
         cx.end_turtle_with_area(&mut self.area);
         DrawStep::done()
     }
@@ -195,6 +247,23 @@ impl Widget for WaveOrb {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn texture_is_premultiplied_and_stable_at_rest() {
+        let mut pixels = vec![0; SIDE * SIDE];
+        paint_glow(&mut pixels, 0.0, 1.0);
+        let first = pixels.clone();
+        assert_eq!(pixels[0], 0);
+        assert_eq!(pixels[SIDE * SIDE / 2 + SIDE / 2] >> 24, 255);
+        for &pixel in &pixels {
+            let a = pixel >> 24;
+            assert!([0, 8, 16].into_iter().all(|shift| (pixel >> shift) & 255 <= a));
+        }
+        paint_glow(&mut pixels, 0.0, 1.0);
+        assert_eq!(first, pixels);
+        paint_glow(&mut pixels, 1.0, 1.0);
+        assert_ne!(first, pixels);
+    }
 
     #[test]
     fn paused_orb_stops_scheduling_frames_once_settled() {

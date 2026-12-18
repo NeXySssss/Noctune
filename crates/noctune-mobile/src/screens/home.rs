@@ -17,7 +17,14 @@ script_mod! {
     mod.widgets.HomeBody = set_type_default() do mod.widgets.HomeBodyBase{
         width: Fill height: Fit
         flow: Down spacing: 0
-        padding: Inset{top: 8 bottom: 28}
+        padding: Inset{bottom: 28}
+
+        light_strip := View{
+            visible: false
+            width: Fill height: 36
+            clip_x: true clip_y: true
+            WinterLayer{bulbs: true}
+        }
 
         home_header := View{
             width: Fill height: 56
@@ -276,12 +283,14 @@ script_mod! {
         }
     }
 
+    // The entire masthead belongs to the feed, including the seasonal strip.
     mod.widgets.HomePage = ScrollYView{
         scroll_bars.scroll_bar_y.bounce_at_start: false
         scroll_bars.scroll_bar_y.bounce_at_end: false
         visible: true
         width: Fill height: Fill
         flow: Down spacing: 0
+        clip_x: true clip_y: true
         mod.widgets.HomeBody{}
     }
 }

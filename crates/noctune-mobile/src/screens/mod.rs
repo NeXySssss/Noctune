@@ -60,14 +60,6 @@ mod dsl {
                 left: mod.widgets.SAFE_INSET_PAD_LEFT
             }
 
-            light_strip := View{
-                new_batch: true
-                visible: false
-                width: Fill height: 44
-                clip_x: true clip_y: true
-                WinterLayer{bulbs: true}
-            }
-
             content_area := View{
                 new_batch: true
                 width: Fill height: Fill
@@ -512,21 +504,24 @@ pub(crate) fn sync_all(
     core: Option<&PlayerCore>,
 ) {
     apply_route_visibility(ui, cx, state);
-    if state.route == NavRoute::Tree {
-        if let Some(core) = core {
-            tree::sync(ui, cx, state, core);
+    // Each route refreshes on entry. Updating hidden lists invalidates their layouts too.
+    match state.route {
+        NavRoute::Home => home::sync(ui, cx, state, core),
+        NavRoute::Tree => {
+            if let Some(core) = core {
+                tree::sync(ui, cx, state, core);
+            }
         }
+        NavRoute::Search => search::sync(ui, cx, state, core),
+        NavRoute::Library => library::sync(ui, cx, state, core),
+        NavRoute::Studio => studio::sync(ui, cx, state, core),
+        NavRoute::Stats => stats::sync(ui, cx, state, core),
+        NavRoute::Jam => jam::sync(ui, cx, state, core),
+        NavRoute::Settings => settings::sync(ui, cx, state, core),
+        NavRoute::Equalizer => equalizer::sync(ui, cx, state, core),
+        NavRoute::Queue => queue::sync(ui, cx, state, core),
+        NavRoute::DjMix => dj::sync(ui, cx, state, core),
     }
-    home::sync(ui, cx, state, core);
-    search::sync(ui, cx, state, core);
-    library::sync(ui, cx, state, core);
-    studio::sync(ui, cx, state, core);
-    stats::sync(ui, cx, state, core);
-    jam::sync(ui, cx, state, core);
-    settings::sync(ui, cx, state, core);
-    equalizer::sync(ui, cx, state, core);
-    queue::sync(ui, cx, state, core);
-    dj::sync(ui, cx, state, core);
     player::sync(ui, cx, state, core);
     let has_track = core
         .map(|c| c.state.read().current_track.is_some())

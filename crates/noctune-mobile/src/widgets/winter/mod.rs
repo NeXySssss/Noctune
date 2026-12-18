@@ -295,7 +295,7 @@ impl Widget for Winter {
                 return;
             }
             self.frame = None;
-            if !self.running() {
+            if !self.running() || (self.bulbs && self.area.clipped_rect(cx).size.y <= 0.0) {
                 self.last = 0.0;
                 return;
             }
