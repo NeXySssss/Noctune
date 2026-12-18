@@ -168,8 +168,13 @@ pub fn trim_process_heap() {
 
 /// Check whether the HTDemucs ONNX model is already downloaded on disk (zero RAM cost!).
 pub fn is_neural_model_ready() -> bool {
-    if *MODEL_READY.lock() {
-        return true;
+    #[cfg(any(
+        target_os = "android",
+        target_os = "ios",
+        all(target_os = "macos", target_arch = "x86_64")
+    ))]
+    {
+        *MODEL_READY.lock()
     }
     #[cfg(not(any(
         target_os = "android",
@@ -177,18 +182,20 @@ pub fn is_neural_model_ready() -> bool {
         all(target_os = "macos", target_arch = "x86_64")
     )))]
     {
+        if *MODEL_READY.lock() {
+            return true;
+        }
         if let Ok(dir) = stem_splitter_core::io::paths::models_cache_dir()
-            && let Ok(entries) = std::fs::read_dir(dir) {
-                for e in entries.flatten() {
-                    let name = e.file_name();
-                    let s = name.to_string_lossy();
-                    if s.contains("htdemucs") && s.ends_with(".onnx") {
-                        return true;
-                    }
-                }
-            }
+            && let Ok(entries) = std::fs::read_dir(dir)
+        {
+            return entries.flatten().any(|e| {
+                let name = e.file_name();
+                let s = name.to_string_lossy();
+                s.contains("htdemucs") && s.ends_with(".onnx")
+            });
+        }
+        false
     }
-    false
 }
 
 /// Download (once, SHA-256 verified, cached on disk) and preload the HTDemucs v4 ONNX session.
