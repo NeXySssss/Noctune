@@ -481,6 +481,117 @@ impl CacheStore {
         out
     }
 
+    /// Load every recorded play event sorted chronologically (used for cloud sync chunking).
+    pub fn load_all_play_events(&self) -> Vec<PlayEventRecord> {
+        let conn = self.conn.lock();
+        let mut out = Vec::new();
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT track_id, title, artist, duration_secs, played_secs, skipped, bpm, played_at
+             FROM play_events
+             ORDER BY played_at ASC, id ASC",
+        ) && let Ok(rows) = stmt.query_map([], |r| {
+            Ok(PlayEventRecord {
+                track_id: r.get(0)?,
+                title: r.get(1)?,
+                artist: r.get(2)?,
+                duration_secs: r.get(3)?,
+                played_secs: r.get(4)?,
+                skipped: r.get::<_, i64>(5)? != 0,
+                bpm: r.get::<_, Option<f64>>(6)?.map(|v| v as f32),
+                played_at: r.get(7)?,
+            })
+        }) {
+            for ev in rows.flatten() {
+                out.push(ev);
+            }
+        }
+        out
+    }
+
+    /// Append-only set union of play events keyed by `(track_id, played_at)`.
+    /// Never overwrites or deletes local history; returns the number of newly inserted events.
+    pub fn merge_play_events(&self, incoming: &[PlayEventRecord]) -> Result<usize> {
+        if incoming.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        let mut existing: std::collections::HashSet<(String, i64)> =
+            std::collections::HashSet::new();
+        {
+            let mut stmt = tx.prepare("SELECT track_id, played_at FROM play_events")?;
+            let rows = stmt.query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+            })?;
+            for pair in rows.flatten() {
+                existing.insert(pair);
+            }
+        }
+        let mut inserted = 0usize;
+        {
+            let mut ins = tx.prepare(
+                "INSERT INTO play_events (track_id, title, artist, duration_secs, played_secs, skipped, bpm, played_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            )?;
+            for ev in incoming {
+                if ev.track_id.trim().is_empty() || ev.played_at <= 0 {
+                    continue;
+                }
+                if existing.insert((ev.track_id.clone(), ev.played_at)) {
+                    ins.execute(params![
+                        ev.track_id,
+                        ev.title,
+                        ev.artist,
+                        ev.duration_secs,
+                        ev.played_secs,
+                        if ev.skipped { 1i64 } else { 0i64 },
+                        ev.bpm.map(|v| v as f64),
+                        ev.played_at,
+                    ])?;
+                    inserted += 1;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(inserted)
+    }
+
+    /// Non-destructive merge of remote track tags (set union) and missing/valid ratings.
+    pub fn merge_tags_and_ratings(
+        &self,
+        tags: &HashMap<String, Vec<String>>,
+        ratings: &HashMap<String, u8>,
+    ) -> Result<usize> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        let mut changed = 0usize;
+        {
+            let mut tag_stmt = tx.prepare(
+                "INSERT OR IGNORE INTO track_tags (track_id, tag) VALUES (?1, ?2)",
+            )?;
+            for (tid, list) in tags {
+                for tag in list {
+                    let trimmed = tag.trim();
+                    if !trimmed.is_empty() {
+                        changed += tag_stmt.execute(params![tid, trimmed])?;
+                    }
+                }
+            }
+        }
+        {
+            let mut up_stmt = tx.prepare(
+                "INSERT OR IGNORE INTO track_ratings (track_id, rating) VALUES (?1, ?2)",
+            )?;
+            for (tid, &rating) in ratings {
+                if (1..=5).contains(&rating) {
+                    changed += up_stmt.execute(params![tid, rating as i64])?;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(changed)
+    }
+
     pub fn add_track_tag(&self, track_id: &str, tag: &str) -> Result<()> {
         let trimmed = tag.trim();
         if trimmed.is_empty() {
@@ -666,6 +777,22 @@ mod tests {
         let limited = store.load_play_events(0, 1);
         assert_eq!(limited.len(), 1);
         assert_eq!(limited[0].track_id, "t3");
+
+        assert_eq!(store.load_all_play_events().len(), 3);
+        let ev4 = PlayEventRecord {
+            track_id: "t4".into(),
+            title: "Song Four".into(),
+            artist: "Artist C".into(),
+            duration_secs: 210.0,
+            played_secs: 205.0,
+            skipped: false,
+            bpm: Some(132.0),
+            played_at: 4000,
+        };
+        let added = store.merge_play_events(&[ev1, ev4.clone()]).unwrap();
+        assert_eq!(added, 1);
+        assert_eq!(store.load_all_play_events().len(), 4);
+        assert_eq!(store.merge_play_events(&[ev4]).unwrap(), 0);
     }
 
     #[test]

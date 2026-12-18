@@ -596,6 +596,14 @@ impl YmApp {
                         .load_holiday_tree_artists(crate::holiday_tree::MAX_ORNAMENTS);
                 }
             }
+            CoreNotification::CloudSyncUpdated(status) => {
+                let finished_now = self.ui.cloud_sync.syncing && !status.syncing;
+                let has_err = status.last_error.is_some();
+                self.ui.cloud_sync = status;
+                if finished_now && !has_err && self.page == Page::Stats {
+                    self.reload_stats(self.stats_days, cx);
+                }
+            }
             CoreNotification::HolidayTreeArtistsLoaded(artists) => {
                 for artist in &artists {
                     self.request_cover(artist.cover_url.clone());
@@ -2168,7 +2176,29 @@ impl YmApp {
             ActiveField::ModuleBackupPath => &mut self.module_backup_path_input,
             ActiveField::ModuleCombineTitle => &mut self.combine_title_input,
             ActiveField::ModuleUncensorManifest => &mut self.module_uncensor_manifest_input,
+            ActiveField::SyncWebDavUrl => &mut self.sync_webdav_url,
+            ActiveField::SyncWebDavUser => &mut self.sync_webdav_user,
+            ActiveField::SyncWebDavPass => &mut self.sync_webdav_pass,
+            ActiveField::SyncWebDavDir => &mut self.sync_webdav_dir,
+            ActiveField::SyncNostrKey => &mut self.sync_nostr_key,
             ActiveField::None => &mut self.search_query,
+        }
+    }
+
+    pub(super) fn build_cloud_sync_config(&self) -> ym_cache::CloudSyncConfig {
+        let prev = self.core.cloud_sync_config();
+        ym_cache::CloudSyncConfig {
+            backend: self.sync_backend,
+            auto_sync: self.sync_auto,
+            sync_profile: self.sync_profile,
+            webdav_url: self.sync_webdav_url.trim().to_string(),
+            webdav_username: self.sync_webdav_user.trim().to_string(),
+            webdav_password: self.sync_webdav_pass.clone(),
+            webdav_remote_dir: self.sync_webdav_dir.trim().to_string(),
+            nostr_sync_key: self.sync_nostr_key.trim().to_string(),
+            nostr_relays: prev.nostr_relays,
+            last_sync_ts: prev.last_sync_ts,
+            last_sync_summary: prev.last_sync_summary,
         }
     }
 

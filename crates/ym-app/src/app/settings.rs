@@ -4,6 +4,7 @@ use crate::theme::{self};
 use crate::widgets::{bar_slider, macos_toggle};
 use gpui::{Context, FontWeight, SharedString, div, prelude::*, px, relative, rgb, rgba};
 use ym_api::AudioQuality;
+use ym_cache::CloudSyncBackend;
 use ym_core::updater;
 
 impl YmApp {
@@ -1508,6 +1509,7 @@ impl YmApp {
                         )
                     }),
             )
+            .child(self.render_cloud_sync_card(cx))
             .child(
                 div()
                     .p_5()
@@ -1852,5 +1854,517 @@ impl YmApp {
                             ),
                     ),
             )
+    }
+
+    fn render_cloud_sync_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let st = &self.ui.cloud_sync;
+        let is_webdav = self.sync_backend == CloudSyncBackend::WebDav;
+        let is_nostr = self.sync_backend == CloudSyncBackend::Nostr;
+        let active_backend = self.sync_backend != CloudSyncBackend::Disabled;
+        let busy = st.syncing;
+
+        let status_line = if busy {
+            "Идёт синхронизация…".to_string()
+        } else if let Some(ref err) = st.last_error {
+            format!("Ошибка: {err}")
+        } else if !st.last_summary.is_empty() {
+            let when = st
+                .last_sync_ts
+                .and_then(|ts| chrono::DateTime::from_timestamp(ts, 0))
+                .map(|dt| dt.with_timezone(&chrono::Local).format("%d.%m %H:%M").to_string())
+                .unwrap_or_default();
+            if when.is_empty() {
+                st.last_summary.clone()
+            } else {
+                format!("Последний синк ({when}): {}", st.last_summary)
+            }
+        } else {
+            "Объединяет статистику прослушиваний (без перезаписи!), теги, оценки, пресеты Волны и настройки между устройствами за 0 ₽".to_string()
+        };
+
+        let backend_btn = |id: &'static str, mode: CloudSyncBackend, cx: &mut Context<Self>| {
+            let active = self.sync_backend == mode;
+            div()
+                .id(id)
+                .px_3p5()
+                .py_1p5()
+                .rounded_full()
+                .cursor_pointer()
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .whitespace_nowrap()
+                .bg(if active {
+                    theme::white()
+                } else {
+                    theme::bg_chip()
+                })
+                .text_color(if active {
+                    theme::text_dark()
+                } else {
+                    theme::white()
+                })
+                .hover(move |s| {
+                    if active {
+                        s.bg(theme::white())
+                    } else {
+                        s.bg(theme::bg_chip_hover())
+                    }
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.sync_backend = mode;
+                    if mode == CloudSyncBackend::WebDav {
+                        if this.sync_webdav_url.trim().is_empty() {
+                            this.sync_webdav_url = "https://webdav.yandex.ru".to_string();
+                        }
+                        if this.sync_webdav_dir.trim().is_empty() {
+                            this.sync_webdav_dir = "NoctuneSync".to_string();
+                        }
+                        if this.sync_webdav_user.trim().is_empty()
+                            && let Some(ref acc) = this.ui.account
+                            && !acc.account.login.trim().is_empty()
+                        {
+                            this.sync_webdav_user = acc.account.login.clone();
+                        }
+                    } else if mode == CloudSyncBackend::Nostr
+                        && this.sync_nostr_key.trim().is_empty()
+                    {
+                        this.sync_nostr_key = ym_core::generate_nostr_sync_key();
+                    }
+                    if mode == CloudSyncBackend::Disabled {
+                        let cfg = this.build_cloud_sync_config();
+                        let _ = this.core.save_cloud_sync_config(cfg);
+                        this.show_toast("Облачная синхронизация выключена");
+                    }
+                    cx.notify();
+                }))
+                .child(mode.label())
+        };
+
+        let nostr_qr = if is_nostr && self.sync_show_qr && !self.sync_nostr_key.trim().is_empty() {
+            ym_api::auth::encode_qr_matrix(self.sync_nostr_key.trim())
+        } else {
+            None
+        };
+
+        div()
+            .p_5()
+            .rounded(px(10.))
+            .bg(theme::bg_card())
+            .flex()
+            .flex_col()
+            .gap_3p5()
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .text_base()
+                                    .font_weight(FontWeight::BOLD)
+                                    .child("Облачная синхронизация (0 ₽)"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(if st.last_error.is_some() {
+                                        theme::danger_red()
+                                    } else {
+                                        theme::text_secondary()
+                                    })
+                                    .child(status_line),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(backend_btn("sync_mode_off", CloudSyncBackend::Disabled, cx))
+                    .child(backend_btn("sync_mode_dav", CloudSyncBackend::WebDav, cx))
+                    .child(backend_btn("sync_mode_nostr", CloudSyncBackend::Nostr, cx)),
+            )
+            .when(is_webdav, |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .child(self.action_chip(
+                            "sync_dav_preset_ya",
+                            "Пресет: Яндекс.Диск",
+                            cx.listener(|this, _, _, cx| {
+                                this.sync_webdav_url = "https://webdav.yandex.ru".to_string();
+                                if this.sync_webdav_dir.trim().is_empty() {
+                                    this.sync_webdav_dir = "NoctuneSync".to_string();
+                                }
+                                if this.sync_webdav_user.trim().is_empty()
+                                    && let Some(ref acc) = this.ui.account
+                                {
+                                    this.sync_webdav_user = acc.account.login.clone();
+                                }
+                                this.show_toast("Подставлен Яндекс.Диск WebDAV");
+                                cx.notify();
+                            }),
+                        ))
+                        .child(self.action_chip(
+                            "sync_dav_preset_custom",
+                            "Свой WebDAV / Nextcloud",
+                            cx.listener(|this, _, _, cx| {
+                                if this.sync_webdav_url.contains("yandex.ru") {
+                                    this.sync_webdav_url.clear();
+                                }
+                                this.active_field = ActiveField::SyncWebDavUrl;
+                                cx.notify();
+                            }),
+                        ))
+                        .child(self.action_chip(
+                            "sync_dav_open_ya_pass",
+                            "Создать пароль приложения ↗",
+                            cx.listener(|this, _, _, cx| {
+                                let _ = open::that("https://id.yandex.ru/security/app-passwords");
+                                this.show_toast(
+                                    "Выбери «Файлы (WebDAV)» и вставь пароль в поле ниже",
+                                );
+                                cx.notify();
+                            }),
+                        )),
+                )
+                .child(
+                    div()
+                        .grid()
+                        .grid_cols(2)
+                        .gap_2p5()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme::text_secondary())
+                                        .child("URL сервера WebDAV"),
+                                )
+                                .child(self.render_input_box(
+                                    "sync_dav_url_in",
+                                    ActiveField::SyncWebDavUrl,
+                                    &self.sync_webdav_url,
+                                    "https://webdav.yandex.ru",
+                                    cx,
+                                )),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme::text_secondary())
+                                        .child("Папка на диске"),
+                                )
+                                .child(self.render_input_box(
+                                    "sync_dav_dir_in",
+                                    ActiveField::SyncWebDavDir,
+                                    &self.sync_webdav_dir,
+                                    "NoctuneSync",
+                                    cx,
+                                )),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme::text_secondary())
+                                        .child("Логин (Яндекс ID или WebDAV)"),
+                                )
+                                .child(self.render_input_box(
+                                    "sync_dav_user_in",
+                                    ActiveField::SyncWebDavUser,
+                                    &self.sync_webdav_user,
+                                    "login@yandex.ru",
+                                    cx,
+                                )),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme::text_secondary())
+                                                .child("Пароль приложения"),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("sync_dav_toggle_eye")
+                                                .text_xs()
+                                                .text_color(theme::accent_gold())
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.sync_show_secret = !this.sync_show_secret;
+                                                    cx.notify();
+                                                }))
+                                                .child(if self.sync_show_secret {
+                                                    "Скрыть"
+                                                } else {
+                                                    "Показать"
+                                                }),
+                                        ),
+                                )
+                                .child(self.render_input_box(
+                                    "sync_dav_pass_in",
+                                    ActiveField::SyncWebDavPass,
+                                    &self.sync_webdav_pass,
+                                    "Пароль приложения WebDAV...",
+                                    cx,
+                                )),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme::text_muted())
+                        .child("Для Яндекс.Диска нужен отдельный пароль приложения (раздел «Файлы»). Пароль хранится локально с правами 0600 и никогда не уходит в бэкапы."),
+                )
+            })
+            .when(is_nostr, |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme::text_secondary())
+                                        .child("Sync Key (единый E2EE-ключ для всех твоих устройств)"),
+                                )
+                                .child(
+                                    div()
+                                        .id("sync_nostr_toggle_eye")
+                                        .text_xs()
+                                        .text_color(theme::accent_gold())
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.sync_show_secret = !this.sync_show_secret;
+                                            cx.notify();
+                                        }))
+                                        .child(if self.sync_show_secret {
+                                            "Скрыть"
+                                        } else {
+                                            "Показать"
+                                        }),
+                                ),
+                        )
+                        .child(self.render_input_box(
+                            "sync_nostr_key_in",
+                            ActiveField::SyncNostrKey,
+                            &self.sync_nostr_key,
+                            "NSYNC1-... (вставь ключ с первого устройства)",
+                            cx,
+                        ))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_2()
+                                .child(self.action_chip(
+                                    "sync_nostr_gen",
+                                    "Сгенерировать ключ",
+                                    cx.listener(|this, _, _, cx| {
+                                        this.sync_nostr_key = ym_core::generate_nostr_sync_key();
+                                        this.show_toast(
+                                            "Новый E2EE Sync Key создан — скопируй его на второе устройство",
+                                        );
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(self.action_chip(
+                                    "sync_nostr_copy",
+                                    "Копировать ключ",
+                                    cx.listener(|this, _, _, cx| {
+                                        let key = this.sync_nostr_key.trim().to_string();
+                                        if key.is_empty() {
+                                            this.show_toast("Сначала сгенерируй или введи Sync Key");
+                                        } else {
+                                            cx.write_to_clipboard(
+                                                gpui::ClipboardItem::new_string(key),
+                                            );
+                                            this.show_toast("Sync Key скопирован в буфер");
+                                        }
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(self.action_chip(
+                                    "sync_nostr_qr_btn",
+                                    if self.sync_show_qr {
+                                        "Скрыть QR"
+                                    } else {
+                                        "Показать QR"
+                                    },
+                                    cx.listener(|this, _, _, cx| {
+                                        this.sync_show_qr = !this.sync_show_qr;
+                                        cx.notify();
+                                    }),
+                                )),
+                        )
+                        .when_some(nostr_qr, |q, (side, modules)| {
+                            q.child(
+                                div()
+                                    .mt_1()
+                                    .w(px(176.))
+                                    .h(px(176.))
+                                    .p(px(10.))
+                                    .rounded(px(12.))
+                                    .bg(rgb(0xffffff))
+                                    .child(super::auth::render_qr_canvas(
+                                        side,
+                                        std::sync::Arc::new(modules),
+                                    )),
+                            )
+                        })
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme::text_muted())
+                                .child("Сквозное шифрование ChaCha20-Poly1305 + BIP-340 Schnorr поверх 5 публичных Nostr-релеев (NIP-78). Релеи видят только шифротекст."),
+                        ),
+                )
+            })
+            .when(active_backend, |d| {
+                d.child(
+                    div()
+                        .id("sync_toggle_auto")
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.sync_auto = !this.sync_auto;
+                            let cfg = this.build_cloud_sync_config();
+                            let _ = this.core.save_cloud_sync_config(cfg);
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(theme::text_secondary())
+                                .child("Автосинхронизация (при запуске и после прослушиваний)"),
+                        )
+                        .child(macos_toggle("sync_auto_tog", self.sync_auto)),
+                )
+                .child(
+                    div()
+                        .id("sync_toggle_profile")
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.sync_profile = !this.sync_profile;
+                            let cfg = this.build_cloud_sync_config();
+                            let _ = this.core.save_cloud_sync_config(cfg);
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(theme::text_secondary())
+                                .child("Синхронизировать настройки, теги, оценки, папки и пресеты Волны"),
+                        )
+                        .child(macos_toggle("sync_profile_tog", self.sync_profile)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .id("sync_save_and_run")
+                                .px_4()
+                                .py_2()
+                                .rounded_full()
+                                .bg(theme::accent_gold())
+                                .hover(|s| s.bg(theme::accent_gold_hover()))
+                                .active(|s| s.opacity(0.75))
+                                .cursor_pointer()
+                                .text_xs()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(theme::text_on_accent())
+                                .whitespace_nowrap()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let cfg = this.build_cloud_sync_config();
+                                    match this.core.save_cloud_sync_config(cfg) {
+                                        Ok(()) => {
+                                            let c = this.core.clone();
+                                            this.rt.spawn(async move {
+                                                c.run_cloud_sync(false).await;
+                                            });
+                                        }
+                                        Err(e) => {
+                                            this.show_toast(format!(
+                                                "Не удалось сохранить настройки синка: {e}"
+                                            ));
+                                        }
+                                    }
+                                    cx.notify();
+                                }))
+                                .child(if busy {
+                                    "Синхронизация…"
+                                } else {
+                                    "Сохранить и синхронизировать"
+                                }),
+                        )
+                        .child(self.action_chip(
+                            "sync_test_conn",
+                            "Проверить подключение",
+                            cx.listener(|this, _, _, cx| {
+                                let cfg = this.build_cloud_sync_config();
+                                this.show_toast("Проверяю подключение…");
+                                let c = this.core.clone();
+                                this.rt.spawn(async move {
+                                    c.test_cloud_sync(cfg).await;
+                                });
+                                cx.notify();
+                            }),
+                        )),
+                )
+            })
     }
 }

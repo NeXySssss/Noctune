@@ -258,6 +258,17 @@ pub struct YmApp {
     update_checking: bool,
     update_progress: Option<f32>,
     update_status_msg: Option<String>,
+    // Zero-cost Cloud Sync (WebDAV / Yandex.Disk + Nostr NIP-78 E2EE)
+    sync_backend: ym_cache::CloudSyncBackend,
+    sync_auto: bool,
+    sync_profile: bool,
+    sync_webdav_url: String,
+    sync_webdav_user: String,
+    sync_webdav_pass: String,
+    sync_webdav_dir: String,
+    sync_nostr_key: String,
+    sync_show_secret: bool,
+    sync_show_qr: bool,
     // Spicetify-inspired Noctune Modules Pack (19 modules)
     power_bar_open: bool,
     power_bar_query: String,
@@ -368,6 +379,7 @@ impl YmApp {
         let init_ha_entity = ui.settings.modules.ha_entity.clone();
         let init_jam_url = ui.settings.modules.jam_last_url.clone();
         let init_viz_dock = ui.settings.modules.visualizer;
+        let init_sync = core.cloud_sync_config();
         let cover_cache = image_cache::LruImageCache::new(cx);
         let mut app = Self {
             core: core.clone(),
@@ -522,6 +534,16 @@ impl YmApp {
             update_checking: false,
             update_progress: None,
             update_status_msg: None,
+            sync_backend: init_sync.backend,
+            sync_auto: init_sync.auto_sync,
+            sync_profile: init_sync.sync_profile,
+            sync_webdav_url: init_sync.webdav_url,
+            sync_webdav_user: init_sync.webdav_username,
+            sync_webdav_pass: init_sync.webdav_password,
+            sync_webdav_dir: init_sync.webdav_remote_dir,
+            sync_nostr_key: init_sync.nostr_sync_key,
+            sync_show_secret: false,
+            sync_show_qr: false,
             power_bar_open: false,
             power_bar_query: String::new(),
             power_bar_selected: 0,
@@ -617,6 +639,32 @@ impl YmApp {
                         Duration::from_secs(3 * 60 * 60)
                     };
                     tokio::time::sleep(delay).await;
+                }
+            });
+        }
+
+        // Background Cloud Sync loop (WebDAV / Yandex.Disk + Nostr NIP-78 E2EE):
+        // initial sync 10s after launch, then incremental sync every 60s when dirty or every 10m.
+        {
+            let c_sync = core.clone();
+            rt.spawn(async move {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                let mut idle_ticks = 0u32;
+                let cfg0 = c_sync.cloud_sync_config();
+                if cfg0.auto_sync && cfg0.is_configured() {
+                    c_sync.run_cloud_sync(true).await;
+                }
+                loop {
+                    tokio::time::sleep(Duration::from_secs(60)).await;
+                    idle_ticks += 1;
+                    let cfg = c_sync.cloud_sync_config();
+                    if cfg.auto_sync
+                        && cfg.is_configured()
+                        && (c_sync.is_sync_dirty() || idle_ticks >= 10)
+                    {
+                        idle_ticks = 0;
+                        c_sync.run_cloud_sync(true).await;
+                    }
                 }
             });
         }
@@ -739,6 +787,7 @@ impl YmApp {
                         || snap.current_track_uncensor_badge != this.ui.current_track_uncensor_badge
                         || snap.uncensor_manifest_count != this.ui.uncensor_manifest_count
                         || snap.uncensor_manifest_statuses != this.ui.uncensor_manifest_statuses
+                        || snap.cloud_sync != this.ui.cloud_sync
                         || (snap.position_secs - this.ui.position_secs).abs() > 0.35
                     {
                         this.ui.is_playing = snap.is_playing;
@@ -813,6 +862,9 @@ impl YmApp {
                         if snap.uncensor_manifest_statuses != this.ui.uncensor_manifest_statuses {
                             this.ui.uncensor_manifest_statuses =
                                 snap.uncensor_manifest_statuses.clone();
+                        }
+                        if snap.cloud_sync != this.ui.cloud_sync {
+                            this.ui.cloud_sync = snap.cloud_sync.clone();
                         }
                         if track_changed {
                             this.ui.current_track = snap.current_track.clone();
@@ -1340,7 +1392,9 @@ impl YmApp {
         let focused = self.active_field == field;
         let selected_all = focused && self.input_select_all && !value.is_empty();
         let is_empty = value.is_empty();
-        let is_secret = field == ActiveField::AuthToken;
+        let is_secret = field == ActiveField::AuthToken
+            || (!self.sync_show_secret
+                && matches!(field, ActiveField::SyncWebDavPass | ActiveField::SyncNostrKey));
         let shown_text: String = if is_secret && !is_empty {
             let chars: Vec<char> = value.chars().collect();
             if chars.len() <= 10 {

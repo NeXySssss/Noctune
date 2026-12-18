@@ -30,6 +30,7 @@ impl PlayerCore {
             f(&mut st.settings.modules);
             let _ = st.settings.save();
         }
+        self.mark_sync_dirty();
         self.emit(CoreNotification::LibraryUpdated);
     }
 
@@ -291,6 +292,7 @@ impl PlayerCore {
             return;
         }
         let _ = self.cache.add_track_tag(track_id, trimmed);
+        self.mark_sync_dirty();
         {
             let mut st = self.state.write();
             let entry = st.track_tags.entry(track_id.to_string()).or_default();
@@ -325,6 +327,7 @@ impl PlayerCore {
             return;
         }
         let _ = self.cache.set_track_rating(track_id, rating);
+        self.mark_sync_dirty();
         {
             let mut st = self.state.write();
             if rating == 0 {

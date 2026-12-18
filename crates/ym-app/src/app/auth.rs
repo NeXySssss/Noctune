@@ -36,7 +36,7 @@ fn format_user_code(raw: &str) -> String {
     }
 }
 
-fn render_qr_canvas(side: usize, modules: Arc<Vec<bool>>) -> impl IntoElement {
+pub(super) fn render_qr_canvas(side: usize, modules: Arc<Vec<bool>>) -> impl IntoElement {
     canvas(
         |_, _, _| {},
         move |bounds: Bounds<Pixels>, _, window, _cx| {

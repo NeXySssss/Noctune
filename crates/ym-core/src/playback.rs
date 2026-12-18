@@ -580,6 +580,7 @@ impl PlayerCore {
                 played_at: chrono::Utc::now().timestamp(),
             };
             let _ = self.cache.record_play_event(&ev);
+            self.mark_sync_dirty();
         }
         let Some(cli) = self.client() else { return };
         let pid = self.play_session_id.read().clone();

@@ -658,6 +658,136 @@ pub fn session_path() -> PathBuf {
     config_dir().join("session.json")
 }
 
+pub fn sync_config_path() -> PathBuf {
+    config_dir().join("sync_config.json")
+}
+
+/// Zero-cost cloud synchronization backend for stats, tags, ratings, and preferences.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CloudSyncBackend {
+    #[default]
+    Disabled,
+    WebDav,
+    Nostr,
+}
+
+impl CloudSyncBackend {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Disabled => "Выкл",
+            Self::WebDav => "Яндекс.Диск / WebDAV",
+            Self::Nostr => "Nostr E2EE",
+        }
+    }
+}
+
+/// Stored in a dedicated `0600` file (`sync_config.json`), strictly separated from
+/// `AppSettings` and `NoctuneBackup` so WebDAV passwords & Nostr sync keys never leak.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CloudSyncConfig {
+    pub backend: CloudSyncBackend,
+    pub auto_sync: bool,
+    pub sync_profile: bool,
+    pub webdav_url: String,
+    pub webdav_username: String,
+    pub webdav_password: String,
+    pub webdav_remote_dir: String,
+    pub nostr_sync_key: String,
+    pub nostr_relays: Vec<String>,
+    pub last_sync_ts: Option<i64>,
+    pub last_sync_summary: String,
+}
+
+impl std::fmt::Debug for CloudSyncConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CloudSyncConfig")
+            .field("backend", &self.backend)
+            .field("auto_sync", &self.auto_sync)
+            .field("sync_profile", &self.sync_profile)
+            .field("webdav_url", &self.webdav_url)
+            .field("webdav_username", &self.webdav_username)
+            .field(
+                "webdav_password",
+                &if self.webdav_password.is_empty() {
+                    ""
+                } else {
+                    "<redacted>"
+                },
+            )
+            .field("webdav_remote_dir", &self.webdav_remote_dir)
+            .field(
+                "nostr_sync_key",
+                &if self.nostr_sync_key.is_empty() {
+                    ""
+                } else {
+                    "<redacted>"
+                },
+            )
+            .field("nostr_relays", &self.nostr_relays)
+            .field("last_sync_ts", &self.last_sync_ts)
+            .field("last_sync_summary", &self.last_sync_summary)
+            .finish()
+    }
+}
+
+impl Default for CloudSyncConfig {
+    fn default() -> Self {
+        Self {
+            backend: CloudSyncBackend::Disabled,
+            auto_sync: true,
+            sync_profile: true,
+            webdav_url: "https://webdav.yandex.ru".to_string(),
+            webdav_username: String::new(),
+            webdav_password: String::new(),
+            webdav_remote_dir: "NoctuneSync".to_string(),
+            nostr_sync_key: String::new(),
+            nostr_relays: Vec::new(),
+            last_sync_ts: None,
+            last_sync_summary: String::new(),
+        }
+    }
+}
+
+impl CloudSyncConfig {
+    pub fn is_configured(&self) -> bool {
+        match self.backend {
+            CloudSyncBackend::Disabled => false,
+            CloudSyncBackend::WebDav => {
+                !self.webdav_url.trim().is_empty()
+                    && !self.webdav_username.trim().is_empty()
+                    && !self.webdav_password.is_empty()
+            }
+            CloudSyncBackend::Nostr => !self.nostr_sync_key.trim().is_empty(),
+        }
+    }
+
+    pub fn load() -> Self {
+        std::fs::read_to_string(sync_config_path())
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self) -> Result<()> {
+        let p = sync_config_path();
+        if let Some(parent) = p.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let body = serde_json::to_string_pretty(self)?;
+        let tmp = p.with_extension("json.tmp");
+        std::fs::write(&tmp, body)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+        }
+        std::fs::rename(&tmp, &p)?;
+        Ok(())
+    }
+}
+
 impl AppSettings {
     pub fn load() -> Self {
         std::fs::read_to_string(settings_path())

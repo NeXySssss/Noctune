@@ -89,7 +89,7 @@ struct RankedRowArgs {
 }
 
 impl YmApp {
-    fn reload_stats(&mut self, days: Option<i64>, cx: &mut Context<Self>) {
+    pub(super) fn reload_stats(&mut self, days: Option<i64>, cx: &mut Context<Self>) {
         self.stats_days = days;
         self.stats_loading = true;
         self.core.load_listening_stats(days);
@@ -138,13 +138,88 @@ impl YmApp {
             .child(icon(Icon::Repeat, 13.0, theme::text_secondary()))
             .child(if self.stats_loading { "Обновление…" } else { "Обновить" });
 
+        let sync = &self.ui.cloud_sync;
+        let sync_sub = if sync.configured {
+            let time_txt = sync
+                .last_sync_ts
+                .and_then(|ts| chrono::DateTime::from_timestamp(ts, 0))
+                .map(|dt| dt.with_timezone(&chrono::Local).format("%H:%M").to_string());
+            if sync.syncing {
+                format!("Синхронизация ({})…", sync.backend.label())
+            } else if let Some(ref err) = sync.last_error {
+                format!("Ошибка синка ({}): {err}", sync.backend.label())
+            } else if !sync.last_summary.is_empty() {
+                match time_txt {
+                    Some(t) => format!("{} ({t}): {}", sync.backend.label(), sync.last_summary),
+                    None => format!("{}: {}", sync.backend.label(), sync.last_summary),
+                }
+            } else {
+                format!("Облачный синк: {}", sync.backend.label())
+            }
+        } else {
+            "Локальная история прослушиваний Noctune (SQLite)".to_string()
+        };
+
+        let sync_btn = if sync.configured {
+            let busy = sync.syncing;
+            div()
+                .id("stats_cloud_sync_btn")
+                .px_2p5()
+                .py_1p5()
+                .rounded(px(8.))
+                .bg(theme::with_alpha(theme::accent_gold(), 0.14))
+                .border_1()
+                .border_color(theme::with_alpha(theme::accent_gold(), 0.32))
+                .hover(|s| s.bg(theme::with_alpha(theme::accent_gold(), 0.24)))
+                .cursor_pointer()
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme::accent_gold())
+                .whitespace_nowrap()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    if this.ui.cloud_sync.syncing {
+                        return;
+                    }
+                    let c = this.core.clone();
+                    this.rt.spawn(async move { c.run_cloud_sync(false).await });
+                    cx.notify();
+                }))
+                .child(if busy { "Синхронизация…" } else { "Синхронизировать" })
+        } else {
+            div()
+                .id("stats_setup_sync_btn")
+                .px_2p5()
+                .py_1p5()
+                .rounded(px(8.))
+                .bg(theme::bg_chip())
+                .hover(|s| s.bg(theme::bg_chip_hover()))
+                .cursor_pointer()
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme::text_secondary())
+                .whitespace_nowrap()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.navigate(Page::Settings, cx);
+                }))
+                .child("Настроить синк")
+        };
+
         div().w_full().min_w_0().flex().flex_wrap().items_center().justify_between().gap_3()
             .child(
                 div().min_w_0().flex().flex_col().gap_1()
                     .child(div().text_2xl().font_weight(FontWeight::EXTRA_BOLD).text_color(theme::white()).child("Статистика прослушиваний"))
-                    .child(div().text_xs().text_color(theme::text_secondary()).child("Локальная история прослушиваний Noctune (SQLite)")),
+                    .child(div().text_xs().text_color(theme::text_secondary()).child(sync_sub)),
             )
-            .child(div().flex().flex_wrap().items_center().gap_2().child(segmented).child(refresh_btn))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(segmented)
+                    .child(sync_btn)
+                    .child(refresh_btn),
+            )
     }
 
     fn render_stats_loading(&self) -> gpui::Div {

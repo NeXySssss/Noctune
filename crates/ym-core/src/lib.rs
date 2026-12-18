@@ -10,6 +10,7 @@ mod playback;
 mod queue;
 mod settings;
 pub mod stats;
+pub mod sync;
 mod types;
 pub mod uncensor;
 pub mod updater;
@@ -21,6 +22,7 @@ pub use ai_playlist::{
 pub use jam::{JamIncomingEvent, JamRole, JamSnapshot, JamTransport, JamWireMessage};
 pub use library::{DeviceLoginPoll, MagicQrLoginPoll};
 pub use stats::{ListeningStatsReport, TopArtistStat, TopTrackStat};
+pub use sync::{generate_nostr_sync_key, CloudSyncStatus, SyncOutcome};
 pub use types::{CombineMode, CoreNotification, HolidayTreeArtist, PlayerUiState};
 pub use wave::{mood_energy_grid_to_seeds, mood_energy_label, mood_energy_to_grid};
 
@@ -38,7 +40,7 @@ use ym_audio::{
     AudioCommand, AudioEngine, DjConfig, DjSetMode,
     DjTransitionStyle, PlayTrackRequest,
 };
-use ym_cache::{AppSettings, CacheStore, PlaybackSession};
+use ym_cache::{AppSettings, CacheStore, CloudSyncConfig, PlaybackSession};
 use ym_os_media::{
     mobile_bridge, DiscordRpcClient, OsMediaController,
 };
@@ -89,6 +91,9 @@ pub struct PlayerCore {
     uncensor_manifest: Arc<RwLock<Option<uncensor::ReplacementManifest>>>,
     sleep_fade_orig_vol: Arc<RwLock<Option<f32>>>,
     unshuffled_queue: Arc<RwLock<Option<Vec<Track>>>>,
+    sync_config: Arc<RwLock<CloudSyncConfig>>,
+    sync_inflight: Arc<std::sync::atomic::AtomicBool>,
+    sync_dirty: Arc<std::sync::atomic::AtomicBool>,
 }
 
 
@@ -98,6 +103,16 @@ impl PlayerCore {
         enable_tray: bool,
     ) -> Result<(Arc<Self>, mpsc::UnboundedReceiver<CoreNotification>)> {
         let settings = AppSettings::load();
+        let sync_cfg = CloudSyncConfig::load();
+        let cloud_sync_status = CloudSyncStatus {
+            backend: sync_cfg.backend,
+            configured: sync_cfg.is_configured(),
+            auto_sync: sync_cfg.auto_sync,
+            syncing: false,
+            last_sync_ts: sync_cfg.last_sync_ts,
+            last_summary: sync_cfg.last_sync_summary.clone(),
+            last_error: None,
+        };
         let cache = Arc::new(CacheStore::open()?);
         let audio = Arc::new(AudioEngine::new(settings.volume)?);
         audio.send(AudioCommand::SetMuted(settings.muted));
@@ -222,6 +237,7 @@ impl PlayerCore {
             playback_speed: 1.0,
             pitch_semitones: 0.0,
             settings,
+            cloud_sync: cloud_sync_status,
             ..Default::default()
         };
 
@@ -262,6 +278,9 @@ impl PlayerCore {
             uncensor_manifest: Arc::new(RwLock::new(None)),
             sleep_fade_orig_vol: Arc::new(RwLock::new(None)),
             unshuffled_queue: Arc::new(RwLock::new(None)),
+            sync_config: Arc::new(RwLock::new(sync_cfg)),
+            sync_inflight: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            sync_dirty: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         });
 
         // Background task 0b: Preload user-configured replacement manifests if enabled

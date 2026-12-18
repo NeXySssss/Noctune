@@ -1,6 +1,6 @@
 pub mod crypto;
 mod lan;
-mod nostr;
+pub(crate) mod nostr;
 mod p2p;
 
 use anyhow::{Result, anyhow};

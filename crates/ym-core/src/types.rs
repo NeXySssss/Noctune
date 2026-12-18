@@ -1,6 +1,7 @@
 use crate::ai_playlist::GeneratedAiPlaylist;
 use crate::jam::JamSnapshot;
 use crate::stats::ListeningStatsReport;
+use crate::sync::CloudSyncStatus;
 use crate::updater;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -89,6 +90,7 @@ pub enum CoreNotification {
     },
     LyricsTranslationFailed,
     ListeningStatsLoaded(ListeningStatsReport),
+    CloudSyncUpdated(CloudSyncStatus),
     HolidayTreeArtistsLoaded(Vec<HolidayTreeArtist>),
     JamUpdated(JamSnapshot),
     CoverReady { url: String, path: PathBuf },
@@ -176,5 +178,6 @@ pub struct PlayerUiState {
     pub uncensor_manifest_statuses: Vec<(String, usize, Option<String>)>,
     pub unavailable_track_ids: HashSet<String>,
     pub queue_revision: u64,
+    pub cloud_sync: CloudSyncStatus,
 }
 

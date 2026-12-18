@@ -353,6 +353,11 @@ pub(super) enum ActiveField {
     ModuleBackupPath,
     ModuleCombineTitle,
     ModuleUncensorManifest,
+    SyncWebDavUrl,
+    SyncWebDavUser,
+    SyncWebDavPass,
+    SyncWebDavDir,
+    SyncNostrKey,
 }
 
 /// Inertial monitor-VSync smooth vertical scroll wrapper around GPUI's `ScrollHandle`.
