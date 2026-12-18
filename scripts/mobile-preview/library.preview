@@ -1,0 +1,19 @@
+wait_frame
+resize 360 780
+sleep_frames 8
+wait_gpu
+query ui
+snapshot library-360
+resize 320 680
+sleep_frames 8
+wait_gpu
+snapshot library-320
+click 230 146
+sleep_frames 22
+query ui
+expect "Как слушать"
+expect "Отмена"
+snapshot library-menu
+click 160 642
+sleep_frames 22
+snapshot library-return

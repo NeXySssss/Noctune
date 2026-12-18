@@ -1,0 +1,9 @@
+wait_frame
+resize 360 780
+sleep_frames 24
+wait_gpu
+snapshot eq-360
+resize 320 680
+sleep_frames 20
+wait_gpu
+snapshot eq-320

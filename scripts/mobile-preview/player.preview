@@ -1,0 +1,19 @@
+wait_frame
+resize 360 780
+sleep_frames 8
+wait_gpu
+query ui
+snapshot player-360
+resize 320 680
+sleep_frames 8
+wait_gpu
+snapshot player-320
+click 270 633
+sleep_frames 22
+query ui
+expect "Действия с треком"
+expect "Отмена"
+snapshot player-menu
+click 160 642
+sleep_frames 22
+snapshot player-return

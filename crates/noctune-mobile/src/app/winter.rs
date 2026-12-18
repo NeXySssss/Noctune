@@ -15,8 +15,9 @@ impl App {
     pub(super) fn season(&mut self, cx: &mut Cx, settings: &noctune_cache::AppSettings) {
         let date = chrono::Local::now().date_naive();
         self.local_date = Some(date);
-        let lights = settings.show_holiday_lights(date);
-        let snow = settings.snow_effect && !settings.mobile_reduce_motion;
+        let home = self.tab == Some(MobileTab::Home) && !self.now_playing_open;
+        let lights = home && settings.show_holiday_lights(date);
+        let snow = home && settings.snow_effect && !settings.mobile_reduce_motion;
         SNOW.store(snow, Ordering::Relaxed);
         LIGHTS.store(lights, Ordering::Relaxed);
         *CAT.write() = (

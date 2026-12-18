@@ -1,0 +1,16 @@
+wait_frame
+resize 360 780
+sleep_frames 8
+wait_gpu
+query ui
+expect "Тип перехода"
+expect "Синхронизация темпа"
+snapshot dj-360
+resize 320 680
+sleep_frames 8
+wait_gpu
+snapshot dj-320
+click 28 31
+wait_frame
+query ui
+expect "После дождя"

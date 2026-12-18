@@ -1,0 +1,12 @@
+wait_frame
+resize 360 780
+sleep_frames 24
+wait_gpu
+snapshot colors-360
+resize 320 680
+sleep_frames 20
+wait_gpu
+snapshot colors-320
+click 160 642
+sleep_frames 25
+snapshot colors-return

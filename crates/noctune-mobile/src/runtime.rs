@@ -174,3 +174,15 @@ pub fn ensure_core_started(storage_root: Option<PathBuf>) {
         }
     });
 }
+
+/// Exercise the production core without restoring a user session or using their settings.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn isolated_preview_core() {
+    let dir = std::env::temp_dir().join(format!("noctune-preview-{}-{}", std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+    std::fs::create_dir(&dir).unwrap();
+    noctune_api::set_auth_root(dir.clone());
+    noctune_cache::set_storage_root(dir);
+    let (core, _rx) = tokio_rt().block_on(PlayerCore::start(Some("noctune_preview"), false)).unwrap();
+    *core_slot().write() = Some(core);
+}

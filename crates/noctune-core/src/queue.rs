@@ -266,10 +266,26 @@ impl PlayerCore {
     }
 
     pub fn clear_upcoming_queue(&self) -> Vec<Track> {
+        self.clear_upcoming_queue_impl(None).unwrap_or_default()
+    }
+
+    /// The mobile confirmation must not apply to a different queue or current position.
+    pub fn clear_upcoming_queue_at(&self, revision: u64, index: usize) -> Option<Vec<Track>> {
+        self.clear_upcoming_queue_impl(Some((revision, index)))
+    }
+
+    fn clear_upcoming_queue_impl(&self, expected: Option<(u64, usize)>) -> Option<Vec<Track>> {
         let (removed, exited_wave) = {
             let mut st = self.state.write();
+            if expected.is_some_and(|(revision, index)| {
+                st.queue_revision != revision || st.queue_index != index
+                    || index.saturating_add(1) >= st.queue.len()
+                    || st.jam.role == crate::JamRole::Guest
+            }) {
+                return None;
+            }
             if st.queue.is_empty() {
-                return Vec::new();
+                return Some(Vec::new());
             }
             let cur = st.queue_index.min(st.queue.len() - 1);
             let removed = if cur + 1 < st.queue.len() {
@@ -293,7 +309,7 @@ impl PlayerCore {
         }
         self.clear_preload_sync();
         self.broadcast_jam_state_if_host();
-        removed
+        Some(removed)
     }
 
     pub async fn jump_to_queue_index(self: &Arc<Self>, index: usize) {

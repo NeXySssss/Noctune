@@ -1,0 +1,27 @@
+wait_frame
+resize 320 680
+sleep_frames 20
+click 270 633
+sleep_frames 22
+snapshot timer-menu
+click 135 565
+sleep_frames 22
+snapshot timer-options
+click 147 445
+sleep_frames 22
+query ui
+expect "Пауза через 30 мин"
+snapshot timer-set
+click 270 633
+sleep_frames 22
+snapshot timer-active
+click 135 565
+sleep_frames 22
+query ui
+expect "Таймер сна"
+snapshot timer-stop
+click 125 555
+sleep_frames 22
+query ui
+expect "Таймер выключен"
+snapshot timer-off

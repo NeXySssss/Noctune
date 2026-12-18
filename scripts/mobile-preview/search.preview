@@ -1,0 +1,26 @@
+wait_frame
+resize 360 780
+sleep_frames 8
+wait_gpu
+query ui
+snapshot search-360
+resize 320 680
+sleep_frames 8
+wait_gpu
+snapshot search-320
+click 110 92
+text "Северный свет"
+sleep_frames 6
+query ui
+expect "Очистить"
+snapshot search-typed
+sleep_frames 22
+sleep_frames 15
+query ui
+expect "Ищем…"
+snapshot search-submit
+click 272 92
+sleep_frames 6
+query ui
+expect "Начните вводить название или имя артиста"
+snapshot search-clear

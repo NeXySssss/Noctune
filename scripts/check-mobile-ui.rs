@@ -10,9 +10,13 @@ fn main() {
         include_str!("../crates/noctune-mobile/src/app/preferences.rs"),
         include_str!("../crates/noctune-mobile/src/app/choices.rs"),
         include_str!("../crates/noctune-mobile/src/app/karaoke.rs"),
+        include_str!("../crates/noctune-mobile/src/app/queue_screen.rs"),
         include_str!("../crates/noctune-mobile/src/app/winter.rs"),
     ]
     .join("\n");
+    let queue_page = app.split_once("page_queue := View{").unwrap().1
+        .split_once("page_dj := View{").unwrap().0;
+    assert!(queue_page.contains("queue_list :=") && !queue_page.contains("btn_dj_toggle :="));
     let mut declared = BTreeMap::new();
     let mut tabs = Vec::new();
     for (i, _) in src.match_indices(":=") {
@@ -36,7 +40,7 @@ fn main() {
         ]
     );
     let mut used = BTreeMap::new();
-    for call in ["ids!(", "hit!(", "caption!(", "text_at!(", "tap!("] {
+    for call in ["ids!(", "hit!(", "caption!(", "text_at!(", "tap!(", "tapped_queue!("] {
         for rest in src.split(call).skip(1) {
             let name = rest
                 .trim_start()

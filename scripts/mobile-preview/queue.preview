@@ -1,0 +1,12 @@
+wait_frame
+resize 360 780
+sleep_frames 8
+wait_gpu
+query ui
+expect "После дождя"
+expect "Сейчас играет"
+snapshot queue-360
+resize 320 680
+sleep_frames 8
+wait_gpu
+snapshot queue-320

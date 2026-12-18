@@ -1,0 +1,52 @@
+wait_frame
+resize 320 680
+sleep_frames 12
+snapshot controls
+click 132 245
+sleep_frames 22
+snapshot controls-menu
+click 134 526
+sleep_frames 20
+query ui
+expect "320 кбит/с"
+snapshot controls-selected
+click 126 302
+sleep_frames 20
+snapshot controls-toggle
+click 125 416
+sleep_frames 22
+snapshot controls-eq
+click 116 156
+sleep_frames 22
+snapshot controls-presets
+click 124 354
+sleep_frames 22
+query ui
+expect "+5,5 дБ"
+snapshot controls-bass
+click 279 394
+sleep_frames 22
+query ui
+expect "+6,0 дБ"
+snapshot controls-custom
+click 52 40
+sleep_frames 22
+click 125 545
+sleep_frames 22
+click 116 354
+sleep_frames 22
+query ui
+expect "Аметист"
+snapshot controls-accent
+click 125 360
+sleep_frames 22
+scroll 0 170 128 440
+sleep_frames 22
+query ui
+expect "Плавный переход"
+snapshot controls-scroll
+click 160 640
+sleep_frames 22
+query ui
+expect "Аметист"
+snapshot controls-cancel

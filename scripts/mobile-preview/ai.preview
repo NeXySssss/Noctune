@@ -1,0 +1,18 @@
+wait_frame
+resize 360 780
+sleep_frames 24
+wait_gpu
+snapshot ai-360
+resize 320 680
+sleep_frames 20
+wait_gpu
+snapshot ai-320
+scroll 0 440 140 470
+sleep_frames 20
+snapshot ai-middle
+scroll 0 440 140 470
+sleep_frames 20
+snapshot ai-lower
+scroll 0 760 140 470
+sleep_frames 20
+snapshot ai-end

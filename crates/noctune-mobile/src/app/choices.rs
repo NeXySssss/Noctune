@@ -1,13 +1,31 @@
 use super::*;
 
 #[derive(Clone, PartialEq)]
+pub(super) enum LibraryMode { Play, Random, Smart, Dj }
+
+#[derive(Clone, PartialEq)]
 pub(super) enum ChoiceValue {
+    Library(LibraryMode),
+    Quality(AudioQuality),
+    Preset(&'static str),
+    Coat(noctune_cache::settings::CatCoat),
+    Room(String),
+    Wave(String),
+    Logout,
+    ResetEq,
+    ResetColors,
+    TrackWave,
+    MixNow,
+    SleepMenu,
+    SleepAfterTrack,
+    SleepMinutes(Option<u64>),
     Accent(&'static str),
     Background(&'static str),
     Fade(u8),
     LyricsOffset(i32),
     CoverLimit(u64),
     ClearCovers,
+    Queue(queue_screen::QueueChoice),
     DjTransition(DjTransitionStyle),
     DjMode(DjSetMode),
     DjDuration(u8),
@@ -43,7 +61,8 @@ impl Widget for ChoiceList {
                 while let Some(index) = list.next_visible_item(cx) {
                     let Some(option) = options.get(index) else { continue };
                     let template = match (&option.value, option.current) {
-                        (ChoiceValue::ClearCovers, _) => id!(Destructive),
+                        (ChoiceValue::Accent(_) | ChoiceValue::Background(_), _) => id!(Shade),
+                        (ChoiceValue::Logout | ChoiceValue::ResetEq | ChoiceValue::ResetColors | ChoiceValue::ClearCovers | ChoiceValue::Queue(queue_screen::QueueChoice::Clear { .. } | queue_screen::QueueChoice::ReviewClear), _) => id!(Destructive),
                         (_, true) => id!(Current),
                         _ => id!(Option),
                     };
@@ -53,7 +72,19 @@ impl Widget for ChoiceList {
                     } else {
                         option.label.clone()
                     };
-                    item.set_text(cx, &text);
+                    if template == id!(Shade) {
+                        use noctune_cache::palette::{ACCENT_PRESETS, BG_PRESETS};
+                        let color = match option.value {
+                            ChoiceValue::Accent(id) => ACCENT_PRESETS.iter().find(|p| p.id == id).map(|p| p.primary_hex),
+                            ChoiceValue::Background(id) => BG_PRESETS.iter().find(|p| p.id == id).map(|p| p.outer_hex),
+                            _ => None,
+                        };
+                        let sample = item.widget(cx, ids!(sample));
+                        tint(cx, sample, srgb(color.unwrap_or(0)));
+                        item.widget(cx, ids!(select)).set_text(cx, &text);
+                    } else {
+                        item.set_text(cx, &text);
+                    }
                     item.draw_all_unscoped(cx);
                 }
             }
@@ -66,7 +97,60 @@ impl Widget for ChoiceList {
     }
 }
 
+pub(super) struct SheetMotion {
+    start: std::time::Instant,
+    frame: NextFrame,
+    from: f64,
+    closing: bool,
+}
+
+fn eased(t: f64) -> f64 {
+    1.0 - (1.0 - t.clamp(0.0, 1.0)).powi(3)
+}
+
 impl App {
+    fn place_sheet(&self, cx: &mut Cx, offset: f64) {
+        let panel = self.ui.widget(cx, ids!(choice_panel));
+        let mut walk = panel.walk(cx);
+        walk.margin.top = offset;
+        walk.margin.bottom = -offset;
+        panel.as_view().set_walk(cx, walk);
+        self.ui.redraw(cx);
+    }
+
+    fn animate_sheet(&mut self, cx: &mut Cx, from: f64, closing: bool) {
+        if REDUCE_MOTION.load(std::sync::atomic::Ordering::Relaxed) {
+            if closing { self.close_choices(cx); } else { self.place_sheet(cx, 0.0); }
+            return;
+        }
+        self.place_sheet(cx, from);
+        self.sheet_motion = Some(SheetMotion {
+            start: std::time::Instant::now(), frame: cx.new_next_frame(), from, closing,
+        });
+    }
+
+    pub(super) fn sheet_frame(&mut self, cx: &mut Cx, ne: &NextFrameEvent) {
+        let Some(m) = &mut self.sheet_motion else { return };
+        if !ne.set.contains(&m.frame) { return; }
+        let closing = m.closing;
+        let t = m.start.elapsed().as_secs_f64() / if closing { 0.14 } else { 0.21 };
+        let end = if closing { self.choice_height } else { 0.0 };
+        let y = m.from + (end - m.from) * eased(t);
+        if t >= 1.0 {
+            self.sheet_motion = None;
+            if closing { self.close_choices(cx); return; }
+        } else {
+            m.frame = cx.new_next_frame();
+        }
+        self.place_sheet(cx, y);
+    }
+
+    pub(super) fn dismiss_sheet(&mut self, cx: &mut Cx) {
+        if self.sheet_motion.as_ref().is_some_and(|m| m.closing) { return; }
+        let offset = self.ui.widget(cx, ids!(choice_panel)).walk(cx).margin.top;
+        self.animate_sheet(cx, offset, true);
+    }
+
     pub(super) fn open_choices(
         &mut self,
         cx: &mut Cx,
@@ -77,24 +161,27 @@ impl App {
         if options.is_empty() { return; }
         let current = options.iter().position(|row| row.current).unwrap_or_default();
         LISTS.write().choice_entries = Arc::new(options);
+        cx.set_key_focus(Area::Empty);
+        cx.hide_text_ime();
         self.choice_open = true;
         self.choice_height = 0.0;
-        self.resize_choices(cx);
         self.ui.label(cx, ids!(choice_title)).set_text(cx, title);
         self.ui.label(cx, ids!(choice_hint)).set_text(cx, hint);
         self.ui.label(cx, ids!(choice_hint)).set_visible(cx, !hint.is_empty());
+        self.resize_choices(cx);
         self.ui.view(cx, ids!(choice_sheet)).set_visible(cx, true);
         let list = self.ui.portal_list(cx, ids!(choice_list.list));
         list.stop_scrolling();
         list.set_first_id_and_scroll(current.saturating_sub(2), 0.0);
-        self.ui.redraw(cx);
+        self.animate_sheet(cx, self.choice_height, false);
     }
 
     pub(super) fn resize_choices(&mut self, cx: &mut Cx) {
-        let available = self.ui.widget(cx, ids!(shell_view)).area().rect(cx).size.y;
+        let surface = if self.now_playing_open { ids!(now_playing_overlay) } else { ids!(shell_view) };
+        let available = self.ui.widget(cx, surface).area().rect(cx).size.y;
         let count = LISTS.read().choice_entries.len();
-        let wanted = 180.0 + 54.0 * count as f64;
-        let height = wanted.min((available - 24.0).max(190.0)).min(510.0);
+        let wanted = (if self.ui.label(cx, ids!(choice_hint)).visible() { 192.0 } else { 144.0 }) + 56.0 * count as f64;
+        let height = wanted.min((available - 24.0).max(190.0)).min(590.0);
         if (height - self.choice_height).abs() >= 1.0 {
             self.choice_height = height;
             let mut panel = self.ui.widget(cx, ids!(choice_panel));
@@ -103,6 +190,7 @@ impl App {
     }
 
     pub(super) fn close_choices(&mut self, cx: &mut Cx) {
+        self.sheet_motion = None;
         self.choice_open = false;
         self.ui.view(cx, ids!(choice_sheet)).set_visible(cx, false);
         LISTS.write().choice_entries = Arc::new(Vec::new());
@@ -110,19 +198,39 @@ impl App {
     }
 
     pub(super) fn choice_actions(&mut self, cx: &mut Cx, actions: &Actions) {
+        if self.sheet_motion.as_ref().is_some_and(|m| m.closing) { return; }
+        match contact(self.ui.widget(cx, ids!(choice_grip.press_pad)), actions) {
+            // With reduced motion TouchPad emits a discrete swipe on lift.
+            Contact::Down => {
+                self.dismiss_sheet(cx);
+                return;
+            }
+            Contact::Pull(dy) => {
+                self.sheet_motion = None;
+                self.place_sheet(cx, (dy as f64).clamp(0.0, self.choice_height));
+                return;
+            }
+            Contact::Release(dy) => {
+                let from = self.ui.widget(cx, ids!(choice_panel)).walk(cx).margin.top;
+                self.animate_sheet(cx, from, dy as f64 > (self.choice_height * 0.24).clamp(48.0, 90.0));
+                return;
+            }
+            _ => {}
+        }
         if self.ui.button(cx, ids!(choice_cancel)).clicked(actions)
             || contact(self.ui.widget(cx, ids!(choice_scrim.press_pad)), actions) == Contact::Tap
         {
-            self.close_choices(cx);
+            self.dismiss_sheet(cx);
             return;
         }
         let list = self.ui.portal_list(cx, ids!(choice_list.list));
         for (index, item) in list.items_with_actions(actions) {
-            if !item.as_button().clicked(actions) { continue; }
+            if !item.as_button().clicked(actions) && !item.button(cx, ids!(select)).clicked(actions) { continue; }
             let selected = LISTS.read().choice_entries.get(index).map(|row| (row.value.clone(), row.current));
             if let Some((value, current)) = selected {
+                if current { self.dismiss_sheet(cx); return; }
                 self.close_choices(cx);
-                if !current { self.apply_choice(cx, value); }
+                self.apply_choice(cx, value);
                 return;
             }
         }
@@ -159,8 +267,22 @@ mod tests {
             vec![ChoiceEntry::new(ChoiceValue::Fade(0), "Выключен", true)],
         );
         assert!(app.ui.view(&mut cx, ids!(choice_sheet)).visible());
+        assert!(app.sheet_motion.is_some());
         assert!(app.go_back(&mut cx));
+        REDUCE_MOTION.store(true, std::sync::atomic::Ordering::Relaxed);
+        app.open_choices(&mut cx, "Звук", "", vec![ChoiceEntry::new(ChoiceValue::Fade(0), "Выкл", true)]);
+        assert!(app.sheet_motion.is_none());
+        app.dismiss_sheet(&mut cx);
+        REDUCE_MOTION.store(false, std::sync::atomic::Ordering::Relaxed);
         assert!(LISTS.read().choice_entries.is_empty());
         assert!(!app.ui.view(&mut cx, ids!(choice_sheet)).visible());
     }
+}
+
+
+#[test]
+fn sheet_easing_is_bounded_and_monotonic() {
+    assert_eq!(eased(-0.2), 0.0);
+    assert_eq!(eased(1.2), 1.0);
+    for i in 0..100 { assert!(eased(i as f64 / 100.0) <= eased((i + 1) as f64 / 100.0)); }
 }

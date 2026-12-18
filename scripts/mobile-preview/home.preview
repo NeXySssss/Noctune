@@ -1,0 +1,20 @@
+wait_frame
+resize 360 780
+sleep_frames 10
+wait_gpu
+snapshot home-360
+resize 320 680
+sleep_frames 10
+wait_gpu
+snapshot home-320
+scroll 0 320 145 510
+sleep_frames 12
+snapshot home-list
+click 96 644
+sleep_frames 6
+query ui
+expect "Треки"
+click 160 646
+sleep_frames 6
+query ui
+expect "Любимые"

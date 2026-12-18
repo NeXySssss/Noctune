@@ -1,0 +1,18 @@
+wait_frame
+resize 360 780
+sleep_frames 24
+wait_gpu
+snapshot settings-360
+resize 320 680
+sleep_frames 20
+wait_gpu
+snapshot settings-320
+scroll 0 510 140 470
+sleep_frames 20
+snapshot settings-middle
+scroll 0 750 140 470
+sleep_frames 20
+snapshot settings-lower
+scroll 0 760 140 470
+sleep_frames 20
+snapshot settings-end

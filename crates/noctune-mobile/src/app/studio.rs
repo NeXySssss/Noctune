@@ -1,5 +1,6 @@
 //! Mobile controls for the existing AI playlist and Rotor APIs.
 use super::*;
+use super::choices::{ChoiceEntry, ChoiceValue};
 
 impl App {
     pub(super) fn open_studio(&mut self, cx: &mut Cx, ai: bool) {
@@ -26,13 +27,12 @@ impl App {
         macro_rules! caption {
             ($id:ident, $v:expr) => { ui.label(cx, ids!($id.label)).set_text(cx, $v) };
         }
-        let toggle = |yes| if yes { "✓" } else { "○" };
         ui.view(cx, ids!(ai_options)).set_visible(cx, s.ai);
         ui.view(cx, ids!(mix_options)).set_visible(cx, !s.ai);
         ui.view(cx, ids!(wave_extras)).set_visible(cx, !s.ai);
         ui.view(cx, ids!(ai_result)).set_visible(cx, s.ai && s.result.is_some());
         text_at!(studio_title, if s.ai { "AI-плейлист" } else { "Микшер волны" });
-        caption!(studio_switch, if s.ai { "Микшер волны" } else { "AI-плейлист" });
+        caption!(studio_switch, if s.ai { "К волне" } else { "AI-плейлист" });
         for (id, value) in [(ids!(opt_balance_0), 0), (ids!(opt_balance_1), 35), (ids!(opt_balance_2), 70), (ids!(opt_balance_3), 100)] {
             set_seg_active(ui, cx, id, s.request.familiarity_pct == value);
         }
@@ -57,15 +57,20 @@ impl App {
         for (id, value) in [(ids!(opt_energy_0), 0), (ids!(opt_energy_1), 1), (ids!(opt_energy_2), 2)] {
             set_seg_active(ui, cx, id, s.energy == value);
         }
-        caption!(mix_private, &format!("{} Инкогнито", toggle(cfg.wave_incognito)));
-        caption!(mix_child, &format!("{} Детский", toggle(cfg.wave_child_safe)));
-        caption!(reduce_ai, &format!("{} Без AI-треков", toggle(if s.ai { req.ai_content_reduced } else { cfg.wave_ai_reduced })));
-        caption!(clean, &format!("{} Без мата", toggle(if s.ai { !req.allow_explicit } else { !cfg.wave_allow_explicit })));
-        caption!(anchor, &format!("{} База: {}", toggle(s.anchor), st.current_track.as_ref()
-            .map(|t| t.display_title()).unwrap_or_else(|| "текущий трек".into())));
+        for (id, enabled) in [
+            (ids!(mix_private), cfg.wave_incognito),
+            (ids!(mix_child), cfg.wave_child_safe),
+            (ids!(reduce_ai), if s.ai { req.ai_content_reduced } else { cfg.wave_ai_reduced }),
+            (ids!(clean), if s.ai { !req.allow_explicit } else { !cfg.wave_allow_explicit }),
+            (ids!(anchor), s.anchor),
+        ] { self.show_switch(cx, id, enabled); }
+        ui.widget(cx, ids!(anchor)).set_visible(cx, st.current_track.is_some());
         let chosen = s.selected.iter().map(|(_, label)| label.as_str()).collect::<Vec<_>>().join(" · ");
         text_at!(chosen, if chosen.is_empty() { "Нажмите жанр, чтобы добавить его в микс" } else { &chosen });
         let count = s.matches().count();
+        ui.view(cx, ids!(station_pages)).set_visible(cx, count > 4);
+        ui.view(cx, ids!(station_reset)).set_visible(cx, !s.selected.is_empty());
+        ui.label(cx, ids!(chosen)).set_visible(cx, count > 0 || !s.selected.is_empty());
         let mut items = s.matches().skip(s.page * 4);
         for id in [ids!(station_0), ids!(station_1), ids!(station_2), ids!(station_3)] {
             let item = items.next();
@@ -91,7 +96,12 @@ impl App {
         }
         let preset = cfg.wave_presets.iter().chain(cfg.recent_waves.iter()).nth(s.preset);
         caption!(preset_next, &preset.map(|p| format!("{}  ›", p.name)).unwrap_or_else(|| "Пока нет волн".into()));
+        ui.view(cx, ids!(preset_next)).set_visible(cx, preset.is_some());
+        text_at!(presets_title, if preset.is_some() { "Пресеты и недавние" } else { "Сохранить волну" });
+        ui.view(cx, ids!(preset_play)).set_visible(cx, preset.is_some());
+        ui.view(cx, ids!(room_next)).set_visible(cx, st.multivibe_rooms.len() > 1);
         let room = st.multivibe_rooms.get(s.room);
+        ui.view(cx, ids!(room_play)).set_visible(cx, room.is_some_and(|r| r.is_ready()));
         let info = room.map(|r| format!("{} · {} · {}", r.display_name(),
             if r.is_ready() { "Готова" } else { "Ожидаем участника" }, r.invite_url()))
             .unwrap_or_else(|| "Создайте комнату или войдите по приглашению".into());
@@ -246,7 +256,10 @@ impl App {
             if url.is_empty() { self.show_toast(cx, "Вставьте приглашение"); return; }
             runtime::spawn(async move { core.enter_multivibe_room(url).await; });
         } else if hit!(room_next) {
-            s.room = (s.room+1) % core.state.read().multivibe_rooms.len().max(1);
+            let options = core.state.read().multivibe_rooms.iter().enumerate().map(|(i, r)|
+                ChoiceEntry::new(ChoiceValue::Room(r.invite_url().to_string()), r.display_name(), i == s.room)).collect();
+            self.open_choices(cx, "Комнаты", "", options);
+            return;
         } else if hit!(room_play) || hit!(preset_play) {
             if guest { self.show_toast(cx, "Сейчас играет Jam ведущего"); return; }
             if hit!(room_play) {
@@ -266,7 +279,12 @@ impl App {
             return;
         } else if hit!(preset_next) {
             let st = core.state.read();
-            s.preset = (s.preset+1) % (st.settings.wave_presets.len()+st.settings.recent_waves.len()).max(1);
+            let options: Vec<_> = st.settings.wave_presets.iter().chain(st.settings.recent_waves.iter())
+                .enumerate().map(|(i, p)| ChoiceEntry::new(ChoiceValue::Wave(p.id.clone()), &p.name, i == s.preset)).collect();
+            drop(st);
+            if options.is_empty() { self.show_toast(cx, "Сначала запустите волну"); }
+            else { self.open_choices(cx, "Мои волны", "", options); }
+            return;
         } else if hit!(preset_save) {
             let name = self.ui.text_input(cx, ids!(preset_name)).text().trim().to_owned();
             let seeds = core.state.read().wave_seeds.clone();

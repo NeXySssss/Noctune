@@ -25,6 +25,8 @@ pub struct EqSlider {
     area: Area,
     #[rust]
     drag: Option<(f64, f64, bool)>,
+    #[rust]
+    before_drag: Option<EqSettings>,
 }
 
 fn gain_at(slot: usize, progress: f32) -> f32 {
@@ -82,7 +84,10 @@ impl Widget for EqSlider {
                     let dy = (fe.abs.y - y).abs();
                     if !locked && dy > dx && dy > 6.0 {
                         self.drag = None;
-                    } else if locked || dx > 6.0 {
+                    } else if locked || (dx > 6.0 && dx > 1.5 * dy) {
+                        if !locked {
+                            self.before_drag = runtime::get_core().map(|core| core.state.read().settings.eq.clone());
+                        }
                         self.drag = Some((x, y, true));
                         self.adjust(cx, fe.abs.x, false);
                     }
@@ -90,7 +95,14 @@ impl Widget for EqSlider {
             }
             Hit::FingerUp(fe) => {
                 if let Some((_, _, locked)) = self.drag.take() {
-                    if locked || (fe.is_over && fe.was_tap()) {
+                    let original = self.before_drag.take();
+                    if fe.cancelled || fe.is_sweep {
+                        if let (Some(eq), Some(core)) = (original, runtime::get_core()) {
+                            core.preview_mobile_eq(eq);
+                            self.area.redraw(cx);
+                            cx.widget_action(self.uid, Contact::Tap);
+                        }
+                    } else if locked || (fe.is_over && fe.was_tap()) {
                         self.adjust(cx, fe.abs.x, true);
                     }
                 }
@@ -114,9 +126,14 @@ impl Widget for EqSlider {
     }
 }
 
-fn on(b: bool) -> &'static str {
-    if b { "Вкл" } else { "Выкл" }
-}
+const COATS: [(CatCoat, &str); 5] = [
+    (CatCoat::Ginger, "Рыжий"), (CatCoat::Grey, "Серый"), (CatCoat::White, "Белый"),
+    (CatCoat::Black, "Чёрный"), (CatCoat::Random, "Случайный"),
+];
+const QUALITIES: [(AudioQuality, &str); 3] = [
+    (AudioQuality::Lossless, "FLAC"), (AudioQuality::High, "320 кбит/с"),
+    (AudioQuality::Standard, "192 кбит/с"),
+];
 
 const BANDS: [&[LiveId]; 9] = [
     ids!(band_0),
@@ -203,6 +220,24 @@ impl App {
         }
     }
 
+    pub(super) fn show_switch(&self, cx: &mut Cx, id: &[LiveId], enabled: bool) {
+        let control = self.ui.widget(cx, id);
+        control.view(cx, ids!(switch_off)).set_visible(cx, !enabled);
+        control.view(cx, ids!(switch_on)).set_visible(cx, enabled);
+    }
+
+    pub(super) fn color_picker(&mut self, cx: &mut Cx, current: &str) {
+        self.open_choices(cx, "Цвет акцента", "", ACCENT_PRESETS.iter().map(|p|
+            ChoiceEntry::new(ChoiceValue::Accent(p.id), p.label, p.id == current)
+        ).collect());
+    }
+
+    pub(super) fn quality_picker(&mut self, cx: &mut Cx, current: AudioQuality) {
+        self.open_choices(cx, "Качество звука", "Применится при следующей загрузке трека.",
+            QUALITIES.into_iter().map(|(q, label)| ChoiceEntry::new(ChoiceValue::Quality(q),
+                if q == AudioQuality::Lossless { "FLAC без потерь" } else { label }, q == current)).collect());
+    }
+
     pub(super) fn sync_preferences(&self, cx: &mut Cx, s: &noctune_cache::AppSettings) {
         REDUCE_MOTION.store(s.mobile_reduce_motion, Ordering::Relaxed);
         let accent = ACCENT_PRESETS
@@ -213,53 +248,21 @@ impl App {
             .iter()
             .find(|p| p.id == s.theme_bg)
             .unwrap_or(&BG_PRESETS[0]);
+        for (id, enabled) in [
+            (ids!(pref_snow), s.snow_effect), (ids!(pref_lights), s.holiday_lights),
+            (ids!(pref_cat), s.holiday_cat_repairs), (ids!(pref_motion), s.mobile_reduce_motion),
+            (ids!(pref_follow), s.mobile_follow_lyrics), (ids!(pref_eq), s.eq.enabled),
+            (ids!(pref_stats), s.modules.listening_stats), (ids!(pref_ynison), s.ynison_enabled),
+            (ids!(btn_norm_toggle), s.normalization), (ids!(pref_measure), self.metrics.enabled),
+        ] { self.show_switch(cx, id, enabled); }
+        self.ui.label(cx, ids!(motion_hint)).set_visible(cx, s.mobile_reduce_motion);
         for (id, value) in [
-            (ids!(pref_accent.value), accent.label),
-            (ids!(pref_bg.value), bg.label),
-            (
-                ids!(pref_snow.value),
-                if s.mobile_reduce_motion {
-                    "Пауза"
-                } else {
-                    on(s.snow_effect)
-                },
-            ),
-            (ids!(pref_lights.value), on(s.holiday_lights)),
-            (
-                ids!(pref_cat.value),
-                if s.mobile_reduce_motion {
-                    "Пауза"
-                } else {
-                    on(s.holiday_cat_repairs)
-                },
-            ),
-            (
-                ids!(pref_coat.value),
-                match s.holiday_cat_coat {
-                    CatCoat::Ginger => "Рыжий",
-                    CatCoat::Grey => "Серый",
-                    CatCoat::Black => "Чёрный",
-                    CatCoat::White => "Белый",
-                    CatCoat::Random => "Случайный",
-                },
-            ),
-            (ids!(pref_motion.value), on(s.mobile_reduce_motion)),
-            (ids!(pref_follow.value), on(s.mobile_follow_lyrics)),
-            (ids!(pref_eq.value), on(s.eq.enabled)),
-            (ids!(pref_stats.value), on(s.modules.listening_stats)),
-            (ids!(pref_ynison.value), on(s.ynison_enabled)),
-            (ids!(btn_norm_toggle.value), on(s.normalization)),
-            (
-                ids!(open_eq.value),
-                if s.eq.enabled {
-                    eq_preset_ru(&s.eq.preset_name)
-                } else {
-                    "Выкл"
-                },
-            ),
-        ] {
-            self.ui.label(cx, id).set_text(cx, value);
-        }
+            (ids!(pref_accent.value), accent.label), (ids!(pref_bg.value), bg.label),
+            (ids!(pref_coat.value), COATS.iter().find(|c| c.0 == s.holiday_cat_coat).unwrap().1),
+            (ids!(pref_quality.value), QUALITIES.iter().find(|q| q.0 == s.quality).unwrap().1),
+            (ids!(pref_preset.value), eq_preset_ru(&s.eq.preset_name)),
+            (ids!(open_eq.value), if s.eq.enabled { eq_preset_ru(&s.eq.preset_name) } else { "Выкл" }),
+        ] { self.ui.label(cx, id).set_text(cx, value); }
         self.ui
             .label(cx, ids!(pref_accent.value))
             .set_text_color(cx, srgb(accent.primary_hex));
@@ -285,10 +288,16 @@ impl App {
             let row = self.ui.widget(cx, id);
             if slot < 8 {
                 row.label(cx, ids!(freq))
-                    .set_text(cx, noctune_audio::dsp::EQ_BAND_LABELS[group * 8 + slot]);
+                    .set_text(cx, &{
+                        let label = noctune_audio::dsp::EQ_BAND_LABELS[group * 8 + slot].replace('.', ",");
+                        match label.strip_suffix('k') {
+                            Some(khz) => format!("{khz} кГц"),
+                            None => format!("{label} Гц"),
+                        }
+                    });
             }
             row.label(cx, ids!(db))
-                .set_text(cx, &format!("{:+.1}", band_gain(eq, slot)));
+                .set_text(cx, &format!("{:+.1} дБ", band_gain(eq, slot)).replace('.', ","));
             row.redraw(cx);
         }
     }
@@ -296,6 +305,68 @@ impl App {
     pub(super) fn apply_choice(&mut self, cx: &mut Cx, value: ChoiceValue) {
         let Some(core) = runtime::get_core() else { return };
         match value {
+            ChoiceValue::SleepMenu => {
+                let st = core.state.read();
+                let mut options = vec![ChoiceEntry::new(ChoiceValue::SleepAfterTrack, "После этого трека", st.sleep_after_current)];
+                options.extend([15, 30, 45, 60].map(|m| ChoiceEntry::new(
+                    ChoiceValue::SleepMinutes(Some(m)), format!("Через {m} мин"), false)));
+                if st.sleep_after_current || st.sleep_timer_end_ts.is_some() {
+                    options.push(ChoiceEntry::new(ChoiceValue::SleepMinutes(None), "Выключить таймер", false));
+                }
+                drop(st);
+                self.open_choices(cx, "Таймер сна", "Когда поставить музыку на паузу?", options);
+                return;
+            }
+            ChoiceValue::SleepAfterTrack => {
+                core.mutate_settings(|s| s.modules.sleep_timer = true);
+                core.set_sleep_after_current(true);
+                self.show_toast(cx, "Пауза после трека");
+            }
+            ChoiceValue::SleepMinutes(minutes) => {
+                if minutes.is_some() { core.mutate_settings(|s| s.modules.sleep_timer = true); }
+                core.set_sleep_timer_mins(minutes);
+                if let Some(m) = minutes { self.show_toast(cx, &format!("Пауза через {m} мин")); }
+                else { self.show_toast(cx, "Таймер выключен"); }
+            }
+            ChoiceValue::Quality(q) => core.set_quality(q),
+            ChoiceValue::Preset(name) => core.set_eq(eq_preset(name)),
+            ChoiceValue::Coat(coat) => core.mutate_settings(|s| s.holiday_cat_coat = coat),
+            ChoiceValue::ResetEq => core.set_eq(EqSettings::flat()),
+            ChoiceValue::ResetColors => {
+                let defaults = noctune_cache::AppSettings::default();
+                core.set_theme(defaults.theme_accent, defaults.theme_bg);
+            }
+            ChoiceValue::Logout => {
+                self.clear_search(cx);
+                *LISTS.write() = MobileListsState::default();
+                self.karaoke = karaoke::Karaoke::default();
+                self.last_cover_path = None;
+                self.lib_positions = Default::default();
+                core.logout();
+                self.ui.view(cx, ids!(auth_overlay)).set_visible(cx, true);
+            }
+            ChoiceValue::Room(url) => {
+                let found = core.state.read().multivibe_rooms.iter().position(|r| r.invite_url() == url);
+                if let Some(i) = found { self.studio.room = i; } else { self.show_toast(cx, "Комната больше недоступна"); }
+                self.sync_studio(cx);
+            }
+            ChoiceValue::Wave(id) => {
+                let found = {
+                    let st = core.state.read();
+                    st.settings.wave_presets.iter().chain(st.settings.recent_waves.iter()).position(|p| p.id == id)
+                };
+                if let Some(i) = found { self.studio.preset = i; } else { self.show_toast(cx, "Волна больше недоступна"); }
+                self.sync_studio(cx);
+            }
+            ChoiceValue::Library(mode) => return self.play_library(cx, mode),
+            ChoiceValue::MixNow => return self.mix_next_track(cx),
+            ChoiceValue::TrackWave => {
+                if core.state.read().jam.role == JamRole::Guest { return; }
+                self.show_toast(cx, "Запускаем волну по треку…");
+                runtime::spawn(async move { core.continue_wave_from_current_track().await; });
+                self.slide_player(cx, false);
+                return;
+            }
             ChoiceValue::Accent(id) => {
                 let bg = core.state.read().settings.theme_bg.clone();
                 core.set_theme(id.into(), bg);
@@ -311,6 +382,10 @@ impl App {
                 self.refresh_storage(false);
             }
             ChoiceValue::ClearCovers => self.refresh_storage(true),
+            ChoiceValue::Queue(choice) => {
+                self.apply_queue_choice(cx, choice);
+                return;
+            }
             ChoiceValue::DjTransition(style) => self.apply_dj_update(|c| c.style = style),
             ChoiceValue::DjMode(mode) => self.apply_dj_update(|c| c.set_mode = mode),
             ChoiceValue::DjDuration(seconds) => {
@@ -398,12 +473,8 @@ impl App {
                 {
                     let st = core.state.read();
                     self.sync_bands(cx, &st.settings.eq);
-                    self.ui
-                        .label(cx, ids!(pref_eq.value))
-                        .set_text(cx, on(st.settings.eq.enabled));
-                    self.ui
-                        .label(cx, ids!(eq_status))
-                        .set_text(cx, "Свои настройки");
+                    self.show_switch(cx, ids!(pref_eq), st.settings.eq.enabled);
+                    self.ui.label(cx, ids!(pref_preset.value)).set_text(cx, eq_preset_ru(&st.settings.eq.preset_name));
                     return true;
                 }
             }
@@ -412,16 +483,23 @@ impl App {
                 eq.enabled = !eq.enabled;
                 core.set_eq(eq);
             } else if tap!(btn_eq_reset) {
-                core.set_eq(EqSettings::flat());
+                self.open_choices(cx, "Сбросить эквалайзер?", "Настройки всех 32 полос будут заменены.",
+                    vec![ChoiceEntry::new(ChoiceValue::ResetEq, "Сбросить", false)]);
+                return true;
+            } else if tap!(pref_preset) {
+                let name = core.state.read().settings.eq.preset_name.clone();
+                self.open_choices(cx, "Пресет эквалайзера", "", ["flat","bass","club","vocal","rock","night"]
+                    .into_iter().map(|id| ChoiceEntry::new(ChoiceValue::Preset(id), eq_preset_ru(id), name == id || (id == "flat" && name == "Плоский"))).collect());
+                return true;
             } else {
                 return false;
             }
         } else if self.tab == Some(MobileTab::Settings) {
-            if tap!(pref_accent) {
-                let current = core.state.read().settings.theme_accent.clone();
-                self.open_choices(cx, "Цвет акцента", "", ACCENT_PRESETS.iter().map(|p|
-                    ChoiceEntry::new(ChoiceValue::Accent(p.id), p.label, p.id == current)
-                ).collect());
+            if tap!(pref_quality) {
+                self.quality_picker(cx, core.state.read().settings.quality);
+                return true;
+            } else if tap!(pref_accent) {
+                self.color_picker(cx, &core.state.read().settings.theme_accent);
                 return true;
             } else if tap!(pref_bg) {
                 let current = core.state.read().settings.theme_bg.clone();
@@ -430,8 +508,9 @@ impl App {
                 ).collect());
                 return true;
             } else if tap!(pref_reset_colors) {
-                let defaults = noctune_cache::AppSettings::default();
-                core.set_theme(defaults.theme_accent, defaults.theme_bg);
+                self.open_choices(cx, "Вернуть цвета?", "Фон и акцент вернутся к исходным значениям.",
+                    vec![ChoiceEntry::new(ChoiceValue::ResetColors, "Сбросить цвета", false)]);
+                return true;
             } else if tap!(pref_notifications) {
                 #[cfg(target_os = "android")]
                 {
@@ -447,15 +526,10 @@ impl App {
             } else if tap!(pref_cat) {
                 core.mutate_settings(|s| s.holiday_cat_repairs = !s.holiday_cat_repairs);
             } else if tap!(pref_coat) {
-                core.mutate_settings(|s| {
-                    s.holiday_cat_coat = match s.holiday_cat_coat {
-                        CatCoat::Ginger => CatCoat::Grey,
-                        CatCoat::Grey => CatCoat::White,
-                        CatCoat::White => CatCoat::Black,
-                        CatCoat::Black => CatCoat::Random,
-                        CatCoat::Random => CatCoat::Ginger,
-                    }
-                });
+                let current = core.state.read().settings.holiday_cat_coat;
+                self.open_choices(cx, "Окрас кота", "", COATS.into_iter().map(|(coat, label)|
+                    ChoiceEntry::new(ChoiceValue::Coat(coat), label, coat == current)).collect());
+                return true;
             } else if tap!(pref_lights) {
                 core.mutate_settings(|s| s.holiday_lights = !s.holiday_lights);
             } else if tap!(pref_motion) {
