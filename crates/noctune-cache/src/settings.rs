@@ -355,11 +355,19 @@ pub struct AppSettings {
     pub modules: ModulesConfig,
 }
 
+impl AppSettings {
+    /// Android supplies its own media volume curve. Older mobile builds silently
+    /// stored the desktop default (0.15, or -34 dB) without a volume control.
+    pub fn playback_volume(&self, android: bool) -> f32 {
+        if android && self.volume == 0.15 { 1.0 } else { self.volume }
+    }
+}
+
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
             quality: AudioQuality::Lossless,
-            volume: 0.15,
+            volume: if cfg!(target_os = "android") { 1.0 } else { 0.15 },
             muted: false,
             shuffle: false,
             smart_shuffle: false,
@@ -933,12 +941,23 @@ mod tests {
     }
 
     #[test]
+    fn android_uses_system_volume_without_losing_mute_or_desktop_gain() {
+        let mut settings = AppSettings { volume: 0.15, muted: true, ..Default::default() };
+        assert_eq!(settings.playback_volume(true), 1.0);
+        assert!(settings.muted);
+        assert_eq!(settings.playback_volume(false), 0.15);
+        settings.volume = 0.0;
+        assert_eq!(settings.playback_volume(true), 0.0);
+    }
+
+    #[test]
     fn modules_config_defaults_and_backwards_compat() {
         // Legacy settings JSON without `modules` field must deserialize with defaults
         let legacy_json = r#"{"volume": 0.42, "theme_accent": "cyan"}"#;
         let settings: AppSettings = serde_json::from_str(legacy_json).unwrap();
         assert!((settings.volume - 0.42).abs() < 1e-6);
         assert_eq!(settings.theme_accent, "cyan");
+        assert_eq!(settings.playback_volume(true), 0.42);
 
         let m = &settings.modules;
         assert!(!m.power_bar);

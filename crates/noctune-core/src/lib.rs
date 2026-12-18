@@ -121,7 +121,8 @@ impl PlayerCore {
             last_error: None,
         };
         let cache = Arc::new(CacheStore::open()?);
-        let audio = Arc::new(AudioEngine::new(settings.volume)?);
+        let volume = settings.playback_volume(cfg!(target_os = "android"));
+        let audio = Arc::new(AudioEngine::new(volume)?);
         audio.send(AudioCommand::SetMuted(settings.muted));
         audio.send(AudioCommand::SetEq(settings.eq.clone()));
         audio.send(AudioCommand::SetNormalization(settings.normalization));
@@ -253,7 +254,7 @@ impl PlayerCore {
             wave_incognito: settings.wave_incognito,
             wave_ai_reduced: settings.wave_ai_reduced,
             ai_injected_ids: init_ai_ids,
-            volume: settings.volume,
+            volume,
             muted: settings.muted,
             shuffle: settings.shuffle,
             smart_shuffle: settings.smart_shuffle,
