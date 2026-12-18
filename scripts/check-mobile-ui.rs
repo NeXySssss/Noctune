@@ -8,6 +8,7 @@ fn main() {
         app,
         studio,
         include_str!("../crates/noctune-mobile/src/app/preferences.rs"),
+        include_str!("../crates/noctune-mobile/src/app/choices.rs"),
         include_str!("../crates/noctune-mobile/src/app/karaoke.rs"),
         include_str!("../crates/noctune-mobile/src/app/winter.rs"),
     ]
@@ -27,9 +28,8 @@ fn main() {
     assert_eq!(
         tabs,
         [
-            "nav_stats",
-            "nav_search",
             "nav_home",
+            "nav_search",
             "nav_library",
             "nav_jam",
             "nav_settings"
@@ -50,7 +50,7 @@ fn main() {
             *used.entry(name).or_insert(0) += 1;
         }
     }
-    for tab in &tabs[2..] {
+    for tab in &tabs {
         assert!(used[tab] >= 2, "Missing selection or tap for {tab}");
     }
     for (&name, &ty) in &declared {
@@ -102,7 +102,6 @@ fn main() {
     for pad in [
         "press_pad",
         "row_pad",
-        "cover_pad",
         "handle_pad",
         "wave_pad",
     ] {
