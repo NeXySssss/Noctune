@@ -1,11 +1,15 @@
 use crate::dsp::{DspProcessor, EqSettings, OUTPUT_SAMPLE_RATE};
 use anyhow::Result;
 use parking_lot::Mutex;
-use ringbuf::traits::{Consumer, Split};
+use ringbuf::traits::Consumer;
+#[cfg(target_os = "linux")]
+use ringbuf::traits::Split;
 use ringbuf::HeapCons;
 use std::f32::consts::PI;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
+
+mod cpal_output;
 
 pub const SPECTRUM_BANDS: usize = 32;
 const FFT_SIZE: usize = 2048;
@@ -647,14 +651,30 @@ pub fn render_audio_block(
     out: &mut [f32],
 ) {
     let flushed = shared.flush_requested.swap(false, Ordering::AcqRel);
+    render_engine_frames(cons, shared, out, flushed);
+}
+
+fn render_engine_frames(
+    cons: &mut HeapCons<f32>,
+    shared: &OutputShared,
+    out: &mut [f32],
+    flushed: bool,
+) {
+    // Never block the device thread, even if a flush coincides with contention.
+    let Some(mut dsp) = shared.dsp.try_lock() else {
+        if flushed {
+            shared.flush_requested.store(true, Ordering::Release);
+        }
+        out.fill(0.0);
+        return;
+    };
     if flushed {
-        let _ = cons.skip(usize::MAX);
+        cons.skip(usize::MAX);
     }
     let is_playing = shared.playing.load(Ordering::Acquire);
     let vol = f32::from_bits(shared.volume_bits.load(Ordering::Relaxed));
     let muted = shared.muted.load(Ordering::Acquire);
 
-    let mut dsp = shared.dsp.lock();
     if flushed {
         dsp.reset_source_frame_accum();
         shared.reset_beat_tracker();
@@ -1036,32 +1056,17 @@ fn start_cpal_sink(
                     2usize,
                 ),
             };
-            let mut stereo_scratch = Vec::<f32>::new();
+            let mut output = match cpal_output::CpalOutput::new(config.sample_rate.0, out_channels) {
+                Ok(output) => output,
+                Err(err) => {
+                    // A disconnected receiver means the caller has already gone away.
+                    let _ = ready_tx.send(Err(err));
+                    return;
+                }
+            };
             let stream = match device.build_output_stream(
                 &config,
-                move |data: &mut [f32], _| {
-                    if out_channels == 2 {
-                        render_audio_block(&mut cons, &shared, data);
-                    } else {
-                        let frames = data.len() / out_channels;
-                        stereo_scratch.resize(frames * 2, 0.0);
-                        render_audio_block(&mut cons, &shared, &mut stereo_scratch);
-                        for f in 0..frames {
-                            let l = stereo_scratch[f * 2];
-                            let r = stereo_scratch[f * 2 + 1];
-                            let base = f * out_channels;
-                            if out_channels == 1 {
-                                data[base] = (l + r) * 0.5;
-                            } else {
-                                data[base] = l;
-                                data[base + 1] = r;
-                                for c in 2..out_channels {
-                                    data[base + c] = 0.0;
-                                }
-                            }
-                        }
-                    }
-                },
+                move |data: &mut [f32], _| output.render(&mut cons, &shared, data),
                 |err| tracing::error!("cpal audio output error: {err}"),
                 None,
             ) {
