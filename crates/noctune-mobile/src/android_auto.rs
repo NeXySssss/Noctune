@@ -221,13 +221,14 @@ pub extern "system" fn Java_ru_nexys_ymrust_YmAutoMediaService_nativeGetPlayback
         let state = core.state.read();
         if let Some(track) = state.current_track.as_ref() {
             snapshot.track_id = track.id.clone();
+            snapshot.is_liked = state.liked_ids.contains(&track.id);
+            snapshot.is_disliked = state.disliked_ids.contains(&track.id);
             snapshot.title = track.title.clone();
             snapshot.artist = track.artist_names();
             snapshot.duration_ms = (state.duration_secs * 1000.) as i64;
             snapshot.position_ms = (pos * 1000.) as i64;
             snapshot.speed = state.playback_speed;
-            snapshot.is_liked = state.liked_ids.contains(&track.id);
-            snapshot.state = if state.is_buffering {
+            snapshot.state = if state.is_playing && state.is_buffering {
                 "buffering"
             } else if state.is_playing {
                 "playing"
@@ -291,6 +292,7 @@ pub extern "system" fn Java_ru_nexys_ymrust_YmAutoMediaService_nativeMediaAction
         "prev" => Some(MobileCommand::Previous),
         "seek" => Some(MobileCommand::SeekMs(arg)),
         "toggle_like" => Some(MobileCommand::ToggleLike),
+        "toggle_dislike" => Some(MobileCommand::ToggleDislike),
         _ => None,
     };
     if let Some(c) = cmd {

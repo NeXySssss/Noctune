@@ -593,12 +593,13 @@ pub struct LyricsList {
 impl Widget for LyricsList {
     fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
         // Clone Arc<TrackLyrics> & flags and drop the RwLock read guard before any draw calls.
-        let (palette, lyrics, active_line, previous_line, blend, loading, failed) = {
+        let (palette, lyrics, active_line, active_word, previous_line, blend, loading, failed) = {
             let snap = render_snapshot().read();
             (
                 snap.palette,
                 snap.lyrics.clone(),
                 snap.active_line,
+                snap.active_word,
                 snap.previous_line,
                 snap.lyrics_blend,
                 snap.lyrics_loading,
@@ -678,6 +679,12 @@ impl Widget for LyricsList {
                             cx,
                             vec4f(ivory.x * factor, ivory.y * factor, ivory.z * factor, 1.0),
                         );
+                        if let Some((start, end)) = active_word.filter(|_| is_active) {
+                            label.set_inks(cx, &[(start, end, palette.accent_primary)]);
+                        } else {
+                            // PortalList reuses a label for different lines.
+                            label.set_inks(cx, &[]);
+                        }
                         item.draw_all_unscoped(cx);
                     }
                 }

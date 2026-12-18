@@ -25,6 +25,7 @@ pub enum NavRoute {
     Studio,
     #[default]
     Home,
+    Tree,
     Stats,
     Jam,
     Search,
@@ -305,6 +306,7 @@ pub struct RenderSnapshot {
     pub lyrics_loading: bool,
     pub lyrics_failed: bool,
     pub active_line: Option<usize>,
+    pub active_word: Option<(usize, usize)>,
     pub previous_line: Option<usize>,
     pub lyrics_blend: f32,
 
@@ -448,6 +450,7 @@ impl Default for RenderSnapshot {
             lyrics_loading: false,
             lyrics_failed: false,
             active_line: None,
+            active_word: None,
             previous_line: None,
             lyrics_blend: 0.0,
             cover_paths: HashMap::new(),
@@ -573,6 +576,7 @@ pub struct MobileState {
 
     pub wave_owner: Option<u64>,
     pub wave_preview: Option<Track>,
+    pub tree_artists: Vec<noctune_core::HolidayTreeArtist>,
     pub covers_since_trim: usize,
     pub recent_cover_paths: VecDeque<PathBuf>,
     pub storage_sizes: Option<(u64, u64)>,
@@ -636,6 +640,7 @@ impl Default for MobileState {
             eq_group: 0,
             wave_owner: None,
             wave_preview: None,
+            tree_artists: Vec::new(),
             covers_since_trim: 0,
             recent_cover_paths: VecDeque::new(),
             storage_sizes: None,

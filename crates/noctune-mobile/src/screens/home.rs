@@ -22,15 +22,17 @@ script_mod! {
         home_header := View{
             width: Fill height: 56
             padding: Inset{left: 24 right: 24}
-            flow: Right spacing: 10 align: Align{y: 0.5}
+            flow: Right spacing: 6 align: Align{y: 0.5}
             brand := Label{
-                width: Fill padding: 0 text: "Noctune"
+                width: Fill padding: 0
+                max_lines: 1 text_overflow: Ellipsis
+                text: "Noctune"
                 draw_text.color: #xf3efe8
                 draw_text.text_style: theme.font_bold{font_size: 28.0}
             }
             home_quality := View{
                 width: Fit height: Fit
-                flow: Right spacing: 6 align: Align{y: 0.5}
+                flow: Right spacing: 5 align: Align{y: 0.5}
                 home_quality_dot := RoundedView{
                     width: 5 height: 5
                     draw_bg.color: #x38d9a9
@@ -42,11 +44,23 @@ script_mod! {
                     draw_text.text_style: theme.font_code{font_size: 11.0}
                 }
             }
+            shortcut_tree := TabItem{
+                visible: false width: 48 height: 48
+                Vector{
+                    width: 24 height: 24 viewbox: vec4(0 0 32 32)
+                    Path{d: "M16 4L24 15H21L28 25Q16 30 4 25L11 15H8Z" fill: #x51d4a0 stroke: false}
+                    Path{d: "M16 5L24 15Q16 18 8 15Z" fill: #x99edbb stroke: false}
+                    Path{d: "M16 0L17.6 3.8L22 4.2L18.6 7L19.6 11L16 8.8L12.4 11L13.4 7L10 4.2L14.4 3.8Z" fill: #xffd44a stroke: false}
+                    Path{d: "M14 26V30H18V26Z" fill: #xf7c37a stroke: false}
+                    Path{d: "M12 19a2 2 0 1 0 0 4a2 2 0 1 0 0-4M20 16a2 2 0 1 0 0 4a2 2 0 1 0 0-4" fill: #xff666b stroke: false}
+                }
+                press_pad := TouchPad{ a11y_name: "Музыкальная ёлка" }
+            }
             shortcut_stats := TabItem{
                 width: Fit height: 48
                 View{
                     width: Fit height: Fit flow: Right spacing: 6 align: Center
-                    padding: Inset{left: 10 right: 0}
+                    padding: Inset{left: 6 right: 0}
                     IconStats{ width: 16 height: 16 }
                     shortcut_stats_lbl := Label{
                         padding: 0 text: "Итоги"
@@ -263,6 +277,8 @@ script_mod! {
     }
 
     mod.widgets.HomePage = ScrollYView{
+        scroll_bars.scroll_bar_y.bounce_at_start: false
+        scroll_bars.scroll_bar_y.bounce_at_end: false
         visible: true
         width: Fill height: Fill
         flow: Down spacing: 0
@@ -300,7 +316,7 @@ impl HomeBody {
             hero.walk.margin.right = gutter;
         }
         if let Some(mut brand) = self.view.label(cx, ids!(brand)).borrow_mut() {
-            brand.draw_text.text_style.font_size = if ultra_narrow { 23.0 } else { 28.0 };
+            brand.draw_text.text_style.font_size = if ultra_narrow { 21.0 } else { 28.0 };
         }
         if let Some(mut tune_wrap) = self
             .view
@@ -399,6 +415,13 @@ fn show_wave_preview(ui: &WidgetRef, cx: &mut Cx, track: Option<&Track>, liked: 
 }
 
 pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Option<&PlayerCore>) {
+    let show_tree = core.is_some_and(|c| {
+        c.state
+            .read()
+            .settings
+            .show_holiday_tree(chrono::Local::now().date_naive())
+    });
+    ui.view(cx, ids!(shortcut_tree)).set_visible(cx, show_tree);
     let (wave_active, is_playing, wave_title, current_track, liked_count, liked_preview, q_badge, q_setting) =
         if let Some(core) = core {
             let st = core.state.read();
@@ -566,6 +589,9 @@ pub(crate) fn handle_actions(
         .as_ref()
         .is_some_and(|c| c.state.read().jam.role == JamRole::Guest);
 
+    if tapped(ui.widget(cx, ids!(shortcut_tree)), actions, cx) {
+        return vec![UiAction::Navigate(NavRoute::Tree)];
+    }
     if tapped(ui.widget(cx, ids!(shortcut_stats)), actions, cx) {
         out.push(UiAction::Navigate(NavRoute::Stats));
         return out;

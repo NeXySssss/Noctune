@@ -14,6 +14,7 @@ pub mod search;
 pub mod settings;
 pub mod stats;
 pub mod studio;
+pub mod tree;
 
 use crate::runtime;
 use crate::state::{render_snapshot, MobileState, NavRoute};
@@ -74,6 +75,7 @@ mod dsl {
 
                 page_studio := mod.widgets.StudioPage{}
                 page_stats := mod.widgets.StatsPage{}
+                page_tree := mod.widgets.TreePage{}
                 page_jam := mod.widgets.JamPage{}
                 page_home := mod.widgets.HomePage{ visible: true }
                 page_search := mod.widgets.SearchPage{}
@@ -299,6 +301,7 @@ mod dsl {
 
 pub(crate) fn script_mod(vm: &mut ScriptVm) {
     crate::widgets::script_mod(vm);
+    tree::script_mod(vm);
     home::script_mod(vm);
     search::script_mod(vm);
     library::script_mod(vm);
@@ -345,6 +348,7 @@ pub fn deck_visibility(route: NavRoute, has_current_track: bool) -> (bool, bool,
             | NavRoute::Jam
             | NavRoute::Stats
             | NavRoute::Settings
+            | NavRoute::Tree
     );
     let show_mini = has_current_track
         && matches!(
@@ -354,6 +358,7 @@ pub fn deck_visibility(route: NavRoute, has_current_track: bool) -> (bool, bool,
                 | NavRoute::Library
                 | NavRoute::Jam
                 | NavRoute::Settings
+                | NavRoute::Tree
         );
     let show_top_div = show_mini || show_nav;
     let show_nav_div = show_mini && show_nav;
@@ -426,6 +431,7 @@ pub(crate) fn apply_route_visibility(ui: &WidgetRef, cx: &mut Cx, state: &Mobile
     let route = state.route;
     ui.view(cx, ids!(page_studio))
         .set_visible(cx, route == NavRoute::Studio);
+    ui.view(cx, ids!(page_tree)).set_visible(cx, route == NavRoute::Tree);
     ui.view(cx, ids!(page_stats))
         .set_visible(cx, route == NavRoute::Stats);
     ui.view(cx, ids!(page_jam))
@@ -454,7 +460,10 @@ pub(crate) fn apply_route_visibility(ui: &WidgetRef, cx: &mut Cx, state: &Mobile
     } else {
         route
     };
-    let home = matches!(selected, NavRoute::Home | NavRoute::Studio | NavRoute::Stats);
+    let home = matches!(
+        selected,
+        NavRoute::Home | NavRoute::Studio | NavRoute::Stats | NavRoute::Tree
+    );
     set_tab_active(ui, cx, ids!(nav_home), home);
     set_tab_active(ui, cx, ids!(nav_search), selected == NavRoute::Search);
     set_tab_active(ui, cx, ids!(nav_library), selected == NavRoute::Library);
@@ -503,6 +512,11 @@ pub(crate) fn sync_all(
     core: Option<&PlayerCore>,
 ) {
     apply_route_visibility(ui, cx, state);
+    if state.route == NavRoute::Tree {
+        if let Some(core) = core {
+            tree::sync(ui, cx, state, core);
+        }
+    }
     home::sync(ui, cx, state, core);
     search::sync(ui, cx, state, core);
     library::sync(ui, cx, state, core);
@@ -553,6 +567,7 @@ mod tests {
             NavRoute::Library,
             NavRoute::Jam,
             NavRoute::Settings,
+            NavRoute::Tree,
         ] {
             assert_eq!(deck_visibility(route, false), (false, true, true, false));
             assert_eq!(deck_visibility(route, true), (true, true, true, true));

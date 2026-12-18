@@ -31,6 +31,8 @@ pub struct MobilePlaybackSnapshot {
     pub duration_ms: i64,
     pub speed: f32,
     pub is_liked: bool,
+    #[serde(default)]
+    pub is_disliked: bool,
     pub can_next: bool,
     pub can_prev: bool,
     pub dj_active: bool,
@@ -48,6 +50,7 @@ pub enum MobileCommand {
     Previous,
     SeekMs(i64),
     ToggleLike,
+    ToggleDislike,
     PlayMediaId(String),
     SearchAndPlay(String),
 }

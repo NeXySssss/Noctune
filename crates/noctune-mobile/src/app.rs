@@ -296,6 +296,13 @@ impl App {
                 self.search_timer = cx.start_timeout(0.35);
             }
         }
+        if route == NavRoute::Tree {
+            self.state.tree_artists.clear();
+            screens::tree::render(&self.ui, cx, &self.state, true);
+            if let Some(core) = runtime::get_core() {
+                core.load_holiday_tree_artists(screens::tree::SLOTS);
+            }
+        }
         if route == NavRoute::Stats {
             self.request_stats(cx, self.state.stats_days);
         }
@@ -1111,7 +1118,7 @@ impl App {
                 UiAction::NextTrack => {
                     if let Some(core) = runtime::get_core() {
                         runtime::spawn(async move {
-                            core.next_track().await;
+                            core.mobile_skip(true, true).await;
                             runtime::notify_ui();
                         });
                     }
@@ -1119,7 +1126,7 @@ impl App {
                 UiAction::PrevTrack => {
                     if let Some(core) = runtime::get_core() {
                         runtime::spawn(async move {
-                            core.prev_track().await;
+                            core.mobile_skip(false, true).await;
                             runtime::notify_ui();
                         });
                     }
@@ -1359,6 +1366,11 @@ impl App {
                         })
                         .unwrap_or(0);
                 }
+                CoreNotification::HolidayTreeArtistsLoaded(artists) => {
+                    if self.state.route == NavRoute::Tree {
+                        self.state.tree_artists = artists;
+                    }
+                }
                 CoreNotification::ListeningStatsLoaded(_) => {
                     self.state.stats_busy = false;
                 }
@@ -1500,6 +1512,12 @@ impl App {
                         })
                         .unwrap_or(0);
                 }
+                CoreNotification::HolidayTreeArtistsLoaded(artists) => {
+                    if self.state.route == NavRoute::Tree {
+                        self.state.tree_artists = artists;
+                        screens::tree::render(&self.ui, cx, &self.state, false);
+                    }
+                }
                 CoreNotification::ListeningStatsLoaded(report) => {
                     self.state.stats_busy = false;
                     screens::stats::render_report(&self.ui, cx, &report);
@@ -1559,7 +1577,7 @@ impl App {
                     let evicted = {
                         let mut snap = render_snapshot().write();
                         snap.cover_requests.remove(&url);
-                        snap.insert_cover_path(url, path.clone())
+                        snap.insert_cover_path(url.clone(), path.clone())
                     };
                     if !evicted.is_empty() {
                         let (_, keep_paths) = self.active_trim_sets();
@@ -1568,6 +1586,9 @@ impl App {
                                 evict_image_from_cache(cx, &old);
                             }
                         }
+                    }
+                    if self.state.route == NavRoute::Tree {
+                        screens::tree::cover_ready(&self.ui, cx, &self.state, &url);
                     }
                     self.state.note_recent_cover_path(path);
                     self.enforce_image_cache_budget(cx);
@@ -1751,6 +1772,8 @@ impl App {
                         snap.lyrics_loading = true;
                         snap.lyrics_failed = false;
                         snap.active_line = None;
+                        snap.active_word = None;
+                        snap.previous_line = None;
                         Some(tr.id.clone())
                     } else {
                         None
@@ -1956,6 +1979,7 @@ impl MatchEvent for App {
             NavRoute::Studio => {
                 screens::studio::handle_actions(&self.ui, cx, actions, &mut self.state)
             }
+            NavRoute::Tree => screens::tree::handle_actions(&self.ui, cx, actions, &self.state),
             NavRoute::Stats => {
                 screens::stats::handle_actions(&self.ui, cx, actions, &mut self.state)
             }
@@ -2039,6 +2063,9 @@ impl AppMain for App {
             }
             self.state.playback_stamp = None;
             let dirty = std::mem::take(&mut self.bg_sync_dirty);
+            if dirty && self.state.route == NavRoute::Tree {
+                screens::tree::render(&self.ui, cx, &self.state, false);
+            }
             if let Some(core) = runtime::get_core() {
                 let st = core.state.read();
                 if dirty {
@@ -2208,6 +2235,9 @@ mod tests {
         for id in [
             ids!(nav_search.press_pad) as &[LiveId],
             ids!(nav_library.press_pad),
+            ids!(shortcut_tree.press_pad),
+            ids!(tree_star.press_pad),
+            ids!(tree_ball_5.press_pad),
             ids!(choice_list.list),
             ids!(choice_cancel),
         ] {

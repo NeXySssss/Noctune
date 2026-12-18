@@ -274,6 +274,7 @@ impl PlayerCore {
     }
 
     pub fn logout(&self) {
+        self.load_generation.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         #[cfg(target_os = "android")]
         self.play_generation.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         // Only revoke on Yandex's server if Noctune itself issued this device-bound token
@@ -1047,6 +1048,9 @@ impl PlayerCore {
                         .map(|t| t.id == track.id)
                         .unwrap_or(false);
                     if is_cur {
+                        #[cfg(target_os = "android")]
+                        self.mobile_skip(true, true).await;
+                        #[cfg(not(target_os = "android"))]
                         self.next_track().await;
                     } else if next_changed {
                         self.clear_preload_sync();

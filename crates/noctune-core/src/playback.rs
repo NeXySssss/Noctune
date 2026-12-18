@@ -270,10 +270,15 @@ impl PlayerCore {
         start_playing: bool,
         start_position_secs: f64,
     ) {
+        let my_load_gen = self
+            .load_generation
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+            + 1;
         let my_gen = self
             .play_generation
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
             + 1;
+        let mut effective_start_playing = start_playing;
         let (target_idx, track) = {
             let mut st = self.state.write();
             let len = st.queue.len();
@@ -330,8 +335,17 @@ impl PlayerCore {
 
         // Scrobble previous track if any
         self.report_previous_play(false).await;
-        if self.play_generation.load(std::sync::atomic::Ordering::Acquire) != my_gen {
+        if self.load_generation.load(std::sync::atomic::Ordering::Acquire) != my_load_gen {
             return;
+        }
+        if self.play_generation.load(std::sync::atomic::Ordering::Acquire) != my_gen {
+            let wants_play = self.state.read().is_playing;
+            if effective_start_playing && !wants_play {
+                return;
+            }
+            if !effective_start_playing && wants_play {
+                effective_start_playing = true;
+            }
         }
 
         *self.play_session_id.write() = Uuid::new_v4().to_string();
@@ -341,7 +355,8 @@ impl PlayerCore {
             let mut st = self.state.write();
             st.queue_index = target_idx.min(st.queue.len().saturating_sub(1));
             st.current_track = Some(track.clone());
-            st.is_buffering = true;
+            st.is_playing = effective_start_playing;
+            st.is_buffering = effective_start_playing;
             st.position_secs = 0.0;
             st.duration_secs = track.duration_secs();
             st.last_error = None;
@@ -357,7 +372,7 @@ impl PlayerCore {
         if let Some(cover_url) = track.cover_url(300) {
             self.request_cover(cover_url);
         }
-        if start_playing {
+        if effective_start_playing {
             noctune_os_media::mobile_bridge::request_playback_service_start();
         }
 
@@ -365,15 +380,23 @@ impl PlayerCore {
         let _ = self.cache.record_history(&track);
         self.state.write().history_tracks = self.cache.load_history(100);
 
-        match self.resolve_track_request(&track, start_playing).await {
+        match self.resolve_track_request(&track, effective_start_playing).await {
             Ok((mut req, badge, uncensor_badge)) => {
-                // Drop stale async load if the user skipped, paused, or stopped during network resolve!
-                if self.play_generation.load(std::sync::atomic::Ordering::Acquire) != my_gen {
-                    let mut st = self.state.write();
-                    if st.current_track.as_ref().is_some_and(|t| t.id == track.id) && !st.is_playing {
-                        st.is_buffering = false;
-                    }
+                // Drop stale async load if a newer skip, stop, or logout superseded us.
+                if self.load_generation.load(std::sync::atomic::Ordering::Acquire) != my_load_gen {
                     return;
+                }
+                if self.play_generation.load(std::sync::atomic::Ordering::Acquire) != my_gen {
+                    let wants_play = self.state.read().is_playing;
+                    if effective_start_playing && !wants_play {
+                        let mut st = self.state.write();
+                        if st.current_track.as_ref().is_some_and(|t| t.id == track.id) && !st.is_playing {
+                            st.is_buffering = false;
+                        }
+                        return;
+                    }
+                    effective_start_playing = wants_play;
+                    req.start_playing = wants_play;
                 }
                 if start_position_secs > 0.0 {
                     let dur = track.duration_secs();
@@ -393,7 +416,10 @@ impl PlayerCore {
                     st.quality_badge = badge;
                     st.current_track_uncensor_badge = uncensor_badge;
                     st.position_secs = start_pos;
-                    st.is_playing = start_playing;
+                    st.is_playing = effective_start_playing;
+                    if !effective_start_playing {
+                        st.is_buffering = false;
+                    }
                     st.dj_neural_status.clear();
                 }
                 *self.active_track_req.write() = Some(req.clone());
@@ -401,7 +427,7 @@ impl PlayerCore {
                 self.kill_neural_worker();
                 self.spawn_dj_analyze(&req);
                 self.audio.send(AudioCommand::LoadTrack(req));
-                if start_playing {
+                if effective_start_playing {
                     noctune_os_media::mobile_bridge::request_playback_service_start();
                 }
                 self.tick_wake.notify_one();
@@ -414,7 +440,7 @@ impl PlayerCore {
                 self.maybe_preload_next().await;
             }
             Err(e) => {
-                if self.play_generation.load(std::sync::atomic::Ordering::Acquire) != my_gen {
+                if self.load_generation.load(std::sync::atomic::Ordering::Acquire) != my_load_gen {
                     return;
                 }
                 let raw = e.to_string();
@@ -630,8 +656,23 @@ impl PlayerCore {
     }
 
     pub(super) fn play_internal(self: &Arc<Self>) {
+        if self.loading_inflight.load(std::sync::atomic::Ordering::Acquire) > 0 {
+            self.play_generation
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            {
+                let mut st = self.state.write();
+                if st.current_track.is_some() {
+                    st.is_playing = true;
+                    st.is_buffering = true;
+                }
+            }
+            noctune_os_media::mobile_bridge::request_playback_service_start();
+            self.tick_wake.notify_one();
+            return;
+        }
         if self.audio.snapshot().track_id.is_none() && self.state.read().current_track.is_some() {
             // Restored session hasn't loaded into the audio engine yet — load & play from saved timestamp!
+            let load_gen = self.load_generation.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
             let generation = self.play_generation.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
             noctune_os_media::mobile_bridge::request_playback_service_start();
             let me = self.clone();
@@ -644,7 +685,11 @@ impl PlayerCore {
                     && let Ok((mut req, badge, uncensor_badge)) =
                         me.resolve_track_request(&tr, true).await
                     {
-                        if me.play_generation.load(std::sync::atomic::Ordering::Acquire) != generation { return; }
+                        if me.load_generation.load(std::sync::atomic::Ordering::Acquire) != load_gen
+                            || me.play_generation.load(std::sync::atomic::Ordering::Acquire) != generation
+                        {
+                            return;
+                        }
                     req.start_position_secs = pos;
                         {
                             let mut st = me.state.write();
@@ -666,6 +711,8 @@ impl PlayerCore {
             });
             return;
         }
+        self.play_generation
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         self.audio.send(AudioCommand::SetPlaying(true));
         self.state.write().is_playing = true;
         noctune_os_media::mobile_bridge::request_playback_service_start();
@@ -705,6 +752,8 @@ impl PlayerCore {
     }
 
     pub fn stop(&self) {
+        self.load_generation
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         self.play_generation
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         self.clear_preload_sync();
@@ -743,7 +792,22 @@ impl PlayerCore {
             .await;
     }
 
+    /// User transport keeps the pause state. Automatic advances and explicit play
+    /// requests still use next_track, even if the decoder has just stopped.
+    pub async fn mobile_skip(self: &Arc<Self>, next: bool, restart_previous: bool) {
+        let playing = self.state.read().is_playing;
+        if next {
+            self.advance_track(playing).await;
+        } else {
+            self.previous_track(playing, restart_previous).await;
+        }
+    }
+
     pub async fn next_track(self: &Arc<Self>) {
+        self.advance_track(true).await;
+    }
+
+    async fn advance_track(self: &Arc<Self>, start_playing: bool) {
         if self.guard_jam_guest_transport() {
             return;
         }
@@ -768,11 +832,11 @@ impl PlayerCore {
         }
         if let Some(idx) = next_idx {
             self.state.write().queue_index = idx;
-            self.play_current_index(true).await;
+            self.play_current_index(start_playing).await;
             self.sync_mobile_browse_tree();
         } else {
             #[cfg(target_os = "android")]
-            if self.rotor.read().is_none() {
+            if start_playing && self.rotor.read().is_none() {
                 let station = {
                     let st = self.state.read();
                     st.wave_active.then(|| (st.wave_seeds.clone(), st.wave_title.clone()))
@@ -787,11 +851,15 @@ impl PlayerCore {
     }
 
     pub async fn prev_track(self: &Arc<Self>) {
+        self.previous_track(true, true).await;
+    }
+
+    async fn previous_track(self: &Arc<Self>, start_playing: bool, restart: bool) {
         if self.guard_jam_guest_transport() {
             return;
         }
         let pos = self.state.read().position_secs;
-        if pos > 4.0 {
+        if restart && pos > 4.0 {
             self.seek_secs(0.0).await;
             return;
         }
@@ -824,7 +892,7 @@ impl PlayerCore {
         };
         if let Some(idx) = prev_idx {
             self.state.write().queue_index = idx;
-            self.play_current_index(true).await;
+            self.play_current_index(start_playing).await;
             self.sync_mobile_browse_tree();
         } else {
             self.seek_secs(0.0).await;

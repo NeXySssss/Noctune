@@ -17,6 +17,7 @@ pub(super) struct MprisFingerprint {
     shuffle: bool,
     repeat: RepeatMode,
     is_liked: bool,
+    is_disliked: bool,
     can_next: bool,
     can_prev: bool,
     dj_active: bool,
@@ -81,9 +82,9 @@ impl PlayerCore {
             let dur_changed = snap.duration_secs > 0.0
                 && !load_busy
                 && (st.duration_secs - snap.duration_secs).abs() > 1e-6;
-            let playing_changed = st.is_playing != snap.is_playing;
+            let playing_changed = !load_busy && st.is_playing != snap.is_playing;
             let discord_changed = snap.is_playing && snap.track_id != st.discord_played_track;
-            let new_buffering = snap.is_buffering || load_busy;
+            let new_buffering = snap.is_buffering || (load_busy && st.is_playing);
             let buffering_changed = st.is_buffering != new_buffering;
             let dj_changed = st.dj_mixing != snap.dj_mixing
                 || (st.dj_mix_progress - snap.dj_mix_progress).abs() > 1e-5
@@ -153,11 +154,13 @@ impl PlayerCore {
             if snap.duration_secs > 0.0 && !load_busy {
                 st.duration_secs = snap.duration_secs;
             }
-            st.is_playing = snap.is_playing;
+            if !load_busy {
+                st.is_playing = snap.is_playing;
+            }
             if snap.is_playing && snap.track_id != st.discord_played_track {
                 st.discord_played_track.clone_from(&snap.track_id);
             }
-            st.is_buffering = snap.is_buffering || load_busy;
+            st.is_buffering = snap.is_buffering || (load_busy && st.is_playing);
             st.dj_mixing = snap.dj_mixing;
             st.dj_mix_progress = snap.dj_mix_progress;
             if st.dj_active_fx != snap.dj_active_fx {
@@ -500,15 +503,11 @@ impl PlayerCore {
             } else {
                 PlaybackStatus::Paused
             };
-            let status_code = if st.current_track.is_none() {
-                0u8
-            } else if st.is_buffering {
-                3u8
-            } else if st.is_playing {
-                1u8
-            } else {
-                2u8
-            };
+            let status_code = mobile_status_code(
+                st.current_track.is_some(),
+                st.is_playing,
+                st.is_buffering,
+            );
             let cur_track_id = st
                 .current_track
                 .as_ref()
@@ -518,6 +517,10 @@ impl PlayerCore {
                 .current_track
                 .as_ref()
                 .is_some_and(|t| st.liked_ids.contains(&t.id));
+            let is_disliked = st
+                .current_track
+                .as_ref()
+                .is_some_and(|t| st.disliked_ids.contains(&t.id));
             let playing = status == PlaybackStatus::Playing;
             let show_paused = st.settings.discord_show_paused
                 && st.discord_played_track.as_deref() == Some(cur_track_id);
@@ -539,6 +542,7 @@ impl PlayerCore {
                 shuffle: st.shuffle,
                 repeat: st.repeat,
                 is_liked,
+                is_disliked,
                 can_next: !st.queue.is_empty(),
                 can_prev: !st.queue.is_empty(),
                 dj_active: st.dj_enabled,
@@ -622,6 +626,7 @@ impl PlayerCore {
                 duration_ms: (st.duration_secs * 1000.0) as i64,
                 speed: st.playback_speed,
                 is_liked,
+                is_disliked,
                 can_next: !st.queue.is_empty(),
                 can_prev: !st.queue.is_empty(),
                 dj_active: st.dj_enabled,
@@ -776,13 +781,19 @@ impl PlayerCore {
             MobileCommand::Pause => self.pause(),
             MobileCommand::PlayPause => self.toggle_play_pause(),
             MobileCommand::Stop => self.stop(),
-            MobileCommand::Next => self.next_track().await,
-            MobileCommand::Previous => self.prev_track().await,
+            MobileCommand::Next => self.mobile_skip(true, true).await,
+            MobileCommand::Previous => self.mobile_skip(false, true).await,
             MobileCommand::SeekMs(ms) => self.seek_secs(ms.max(0) as f64 / 1000.0).await,
             MobileCommand::ToggleLike => {
                 let cur = self.state.read().current_track.clone();
                 if let Some(t) = cur {
                     self.toggle_like_track(t).await;
+                }
+            }
+            MobileCommand::ToggleDislike => {
+                let cur = self.state.read().current_track.clone();
+                if let Some(t) = cur {
+                    self.dislike_track(t).await;
                 }
             }
             MobileCommand::PlayMediaId(id) => {
@@ -877,6 +888,18 @@ impl PlayerCore {
     }
 }
 
+fn mobile_status_code(has_track: bool, is_playing: bool, is_buffering: bool) -> u8 {
+    if !has_track {
+        0
+    } else if is_playing && is_buffering {
+        3
+    } else if is_playing {
+        1
+    } else {
+        2
+    }
+}
+
 fn enrich_quality_badge(current: &str, stream_q: &str) -> Option<String> {
     if stream_q.is_empty() {
         return None;
@@ -894,7 +917,17 @@ fn enrich_quality_badge(current: &str, stream_q: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::enrich_quality_badge;
+    use super::{enrich_quality_badge, mobile_status_code};
+
+    #[test]
+    fn paused_buffering_never_emits_state_buffering() {
+        assert_eq!(mobile_status_code(false, false, false), 0); // stopped
+        assert_eq!(mobile_status_code(false, false, true), 0); // stopped
+        assert_eq!(mobile_status_code(true, false, true), 2); // paused even if buffering flag set
+        assert_eq!(mobile_status_code(true, false, false), 2); // paused
+        assert_eq!(mobile_status_code(true, true, true), 3); // buffering only when playing
+        assert_eq!(mobile_status_code(true, true, false), 1); // playing
+    }
 
     #[test]
     fn enrich_quality_badge_preserves_prefix_and_updates_detail() {

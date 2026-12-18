@@ -50,6 +50,7 @@ public class YmAutoMediaService extends MediaBrowserService {
     private static final String ROOT_ID = "root";
     private static final String CHANNEL_ID = "ym_rust_playback";
     private static final int NOTIF_ID = 7401;
+    private static final String ACTION_TOGGLE_DISLIKE = "ru.nexys.ymrust.ACTION_TOGGLE_DISLIKE";
     private static final String ACTION_TOGGLE_LIKE = "ru.nexys.ymrust.ACTION_TOGGLE_LIKE";
 
     static {
@@ -115,6 +116,7 @@ public class YmAutoMediaService extends MediaBrowserService {
     private float lastSpeed = -1.0f;
     private long lastActions = -1L;
     private boolean lastIsLiked = false;
+    private boolean lastIsDisliked = false;
     private long prepareUntil;
 
     private final BroadcastReceiver receiver = new BroadcastReceiver() {
@@ -126,7 +128,8 @@ public class YmAutoMediaService extends MediaBrowserService {
                 String cmd = intent.getStringExtra("command");
                 if ("play".equals(cmd)) playByUser();
                 else if ("pause".equals(cmd)) pauseByUser();
-                else if ("prev".equals(cmd) || "next".equals(cmd)) {
+                else if ("prev".equals(cmd) || "next".equals(cmd)
+                        || "toggle_like".equals(cmd) || "toggle_dislike".equals(cmd)) {
                     nativeMediaAction(cmd, 0);
                     scheduleSyncSoon();
                 }
@@ -338,8 +341,8 @@ public class YmAutoMediaService extends MediaBrowserService {
 
             @Override
             public void onCustomAction(String action, Bundle extras) {
-                if (ACTION_TOGGLE_LIKE.equals(action)) {
-                    nativeMediaAction("toggle_like", 0);
+                if (ACTION_TOGGLE_LIKE.equals(action) || ACTION_TOGGLE_DISLIKE.equals(action)) {
+                    nativeMediaAction(ACTION_TOGGLE_LIKE.equals(action) ? "toggle_like" : "toggle_dislike", 0);
                     scheduleSyncSoon();
                 }
             }
@@ -468,6 +471,8 @@ public class YmAutoMediaService extends MediaBrowserService {
             long posMs = st.optLong("position_ms", 0L);
             long durMs = st.optLong("duration_ms", 0L);
             boolean isLiked = st.optBoolean("is_liked", false);
+            boolean isDisliked = st.optBoolean("is_disliked", false);
+            boolean ratingChanged = isLiked != lastIsLiked || isDisliked != lastIsDisliked;
 
             int pbState;
             float speed = 0.0f;
@@ -496,12 +501,13 @@ public class YmAutoMediaService extends MediaBrowserService {
                     || posMs != lastPosMs
                     || Float.compare(speed, lastSpeed) != 0
                     || actions != lastActions
-                    || isLiked != lastIsLiked) {
+                    || ratingChanged) {
                 lastPbState = pbState;
                 lastPosMs = posMs;
                 lastSpeed = speed;
                 lastActions = actions;
                 lastIsLiked = isLiked;
+                lastIsDisliked = isDisliked;
 
                 PlaybackState.Builder pb = new PlaybackState.Builder()
                         .setActions(actions)
@@ -513,6 +519,11 @@ public class YmAutoMediaService extends MediaBrowserService {
                         isLiked ? android.R.drawable.btn_star_big_on : android.R.drawable.btn_star_big_off
                 ).build());
 
+                pb.addCustomAction(new PlaybackState.CustomAction.Builder(
+                        ACTION_TOGGLE_DISLIKE,
+                        isDisliked ? "Убрать дизлайк" : "Не нравится",
+                        isDisliked ? android.R.drawable.ic_menu_revert : android.R.drawable.ic_delete
+                ).build());
                 session.setPlaybackState(pb.build());
             }
 
@@ -555,7 +566,7 @@ public class YmAutoMediaService extends MediaBrowserService {
             if (stopped) return;
             if (active || (foregroundStarted && pbState == PlaybackState.STATE_PAUSED)) {
                 if (active) prepareUntil = 0;
-                if (!foregroundStarted || changed || shownState != pbState) {
+                if (!foregroundStarted || changed || ratingChanged || shownState != pbState) {
                     shownState = pbState;
                     updateForegroundNotification(title, artist);
                 }
@@ -657,13 +668,17 @@ public class YmAutoMediaService extends MediaBrowserService {
                 .setCategory(Notification.CATEGORY_TRANSPORT)
                 .setVisibility(Notification.VISIBILITY_PUBLIC)
                 .setOngoing(shownState != PlaybackState.STATE_PAUSED)
+                .addAction(lastIsLiked ? android.R.drawable.btn_star_big_on : android.R.drawable.btn_star_big_off,
+                        lastIsLiked ? "Убрать лайк" : "Нравится", command("toggle_like", 5))
                 .addAction(android.R.drawable.ic_media_previous, "Назад", command("prev", 1));
         if (shownState == PlaybackState.STATE_PAUSED)
             b.addAction(android.R.drawable.ic_media_play, "Играть", command("play", 2));
         else b.addAction(android.R.drawable.ic_media_pause, "Пауза", command("pause", 3));
         b.addAction(android.R.drawable.ic_media_next, "Далее", command("next", 4))
+                .addAction(lastIsDisliked ? android.R.drawable.ic_menu_revert : android.R.drawable.ic_delete,
+                        lastIsDisliked ? "Убрать дизлайк" : "Не нравится", command("toggle_dislike", 6))
                 .setStyle(new Notification.MediaStyle().setMediaSession(session.getSessionToken())
-                        .setShowActionsInCompactView(0, 1, 2));
+                        .setShowActionsInCompactView(1, 2, 3));
         if (cachedArt != null) {
             b.setLargeIcon(cachedArt);
         }

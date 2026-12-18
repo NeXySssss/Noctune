@@ -78,6 +78,7 @@ pub struct PlayerCore {
     preloaded_track_badges: Arc<RwLock<Option<PreloadedBadges>>>,
     last_finished_counter: Arc<RwLock<u64>>,
     play_generation: Arc<std::sync::atomic::AtomicU64>,
+    load_generation: Arc<std::sync::atomic::AtomicU64>,
     current_track_gen: Arc<std::sync::atomic::AtomicU64>,
     last_reported_track_gen: Arc<std::sync::atomic::AtomicU64>,
     ab_loop_last_seek_ms: Arc<std::sync::atomic::AtomicU64>,
@@ -298,6 +299,7 @@ impl PlayerCore {
             preloaded_track_badges: Arc::new(RwLock::new(None)),
             last_finished_counter: Arc::new(RwLock::new(0)),
             play_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            load_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             current_track_gen: Arc::new(std::sync::atomic::AtomicU64::new(u64::from(
                 has_restored_track,
             ))),
