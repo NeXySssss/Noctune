@@ -323,10 +323,14 @@ impl Winter {
         self.draw_bg.draw_abs(cx, rect);
     }
 
-    pub(super) fn draw_cat(&mut self, cx: &mut Cx2d, rect: Rect) {
+    pub(super) fn draw_cat(&mut self, cx: &mut Cx2d, mut rect: Rect) {
         if rect.size.x <= 0.0 || rect.size.y <= 0.0 {
             return;
         }
+        // Keep the paws on the bottom edge of the compact strip and the
+        // repair target at the true height of the bulb.
+        let lift = (44.0 - rect.size.y).max(0.0);
+        rect.pos.y -= lift;
         let cat = self.cat;
         let wire = Strip::new(rect.size.x as f32);
         if cat.can_lure() || matches!(cat.phase, CatPhase::FetchingFish | CatPhase::Eating) {
@@ -355,7 +359,7 @@ impl Winter {
         let socket_y = cat
             .target
             .map(|i| sag((i as f64 + 0.5) / wire.bulbs as f64) as f32 + 9.)
-            .unwrap_or(12.);
+            .unwrap_or(12.) + lift as f32;
         let bass_hit = self.rhythm.energy[0] * self.intensity;
         let mut oval = |x: f32, y: f32, w: f32, h: f32, color| {
             self.draw_pet_shape(cx, rect, [cat.x + cat.facing * x, y - 1., w, h], color, 6.);

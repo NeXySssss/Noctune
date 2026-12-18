@@ -13,26 +13,29 @@ script_mod! {
     use mod.prelude.widgets.*
     use mod.widgets.*
 
+    // The entire masthead belongs to the feed, including the seasonal strip.
     mod.widgets.HomePage = ScrollYView{
         scroll_bars.scroll_bar_y.bounce_at_start: false
         scroll_bars.scroll_bar_y.bounce_at_end: false
-        visible: true
-        width: Fill height: Fill
-        flow: Down spacing: 0
-
+        width: Fill height: Fill flow: Down
+        clip_x: true clip_y: true
         View{
-            width: Fill height: Fit
-            flow: Down spacing: 0
-            padding: Inset{top: 6 bottom: 28}
-
+            width: Fill height: Fit flow: Down
+            padding: Inset{bottom: 28}
+            light_strip := View{
+                visible: false
+                width: Fill height: 36
+                clip_x: true clip_y: true
+                WinterLayer{bulbs: true}
+            }
             View{
-                width: Fill height: 62
-                padding: Inset{left: 20 right: 16}
+                width: Fill height: 48
+                padding: Inset{left: 16 right: 8}
                 flow: Right align: Align{y: 0.5}
                 brand := Label{
                     width: Fill padding: 0 text: "Noctune" max_lines: 1 text_overflow: Ellipsis
                     draw_text.color: #xffcc00
-                    draw_text.text_style: theme.font_bold{font_size: 21.0}
+                    draw_text.text_style: theme.font_bold{font_size: 19.0}
                 }
                 shortcut_tree := TabItem{
                     visible: false width: 48 height: 48
@@ -71,9 +74,7 @@ script_mod! {
                 width: Fill height: Fit
                 flow: Overlay
                 align: Center
-                show_bg: true
                 cursor: MouseCursor.Hand
-                draw_bg.color: #x000000
 
                 wave_orb := WaveOrb{ width: Fill height: 360 }
 
@@ -348,7 +349,6 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
         .set_text_color(cx, palette.accent_primary);
     ui.label(cx, ids!(shortcut_stats_lbl))
         .set_text_color(cx, palette.text_primary);
-    tint(cx, ui.widget(cx, ids!(wave_stage)), palette.bg_outer);
     tint_with_border(
         cx,
         ui.widget(cx, ids!(wave_play_disc)),
