@@ -2684,6 +2684,11 @@ range_eq_0 := SegBtn{ height: 42 idle.lbl.text: "16+" active.lbl.text: "16+" }
                     }
 
                     // ===== FULLSCREEN NOW PLAYING + APPLE MUSIC KARAOKE =====
+                    player_shade := SolidView{
+                        visible: false width: Fill height: Fill
+                        draw_bg.color: #x00000077
+                        TouchPad{}
+                    }
                     now_playing_overlay := View{
                         visible: false
                         width: Fill height: Fill
@@ -2761,7 +2766,7 @@ range_eq_0 := SegBtn{ height: 42 idle.lbl.text: "16+" active.lbl.text: "16+" }
                             }
                         }
 
-                        // Center stage: 304x304 Rounded Cover Art OR Karaoke Lyrics
+                        // The stage gets the remaining height after transport and safe insets.
                         View{
                             width: Fill height: Fill
                             flow: Overlay
@@ -2775,6 +2780,12 @@ range_eq_0 := SegBtn{ height: 42 idle.lbl.text: "16+" active.lbl.text: "16+" }
                                 draw_bg.border_radius: 12.0
                                 draw_bg.border_size: 0.0
                                 draw_bg.border_color: #x272729
+                                align: Center
+                                np_placeholder := RoundedView{
+                                    width: 96 height: 96 align: Center
+                                    draw_bg.color: #x44323e draw_bg.border_radius: 24.0
+                                    IconEqGold{width: 56 height: 56}
+                                }
                                 np_cover := Image{
                                     width: Fill height: Fill
                                     fit: ImageFit.Smallest
@@ -3676,6 +3687,8 @@ pub struct App {
     #[rust]
     now_playing_open: bool,
     #[rust]
+    slide: Option<PlayerSlide>,
+    #[rust]
     lyrics_open: bool,
     #[rust]
     karaoke: karaoke::Karaoke,
@@ -3745,6 +3758,41 @@ pub struct App {
     wave_preview: Option<Track>,
     #[rust]
     wave_read: Option<std::sync::mpsc::Receiver<Option<Track>>>,
+}
+
+struct PlayerSlide {
+    frame: NextFrame,
+    start: std::time::Instant,
+    from: f64,
+    height: f64,
+}
+
+fn slide_offset(progress: f64, height: f64) -> f64 {
+    let t = progress.clamp(0.0, 1.0);
+    height * (1.0 - t * t * (3.0 - 2.0 * t))
+}
+
+impl PlayerSlide {
+    fn progress(&self, opening: bool) -> f64 {
+        let elapsed = self.start.elapsed().as_secs_f64() / 0.24;
+        (self.from + if opening { elapsed } else { -elapsed }).clamp(0.0, 1.0)
+    }
+}
+
+#[cfg(test)]
+mod transition_tests {
+    use super::slide_offset;
+
+    #[test]
+    fn slide_is_bounded_and_reversible() {
+        assert_eq!(slide_offset(-0.2, 600.0), 600.0);
+        assert_eq!(slide_offset(1.2, 600.0), 0.0);
+        for i in 0..100 {
+            let t = f64::from(i) / 100.0;
+            assert!(slide_offset(t, 600.0) >= slide_offset(t + 0.01, 600.0));
+            assert!((slide_offset(t, 600.0) + slide_offset(1.0 - t, 600.0) - 600.0).abs() < 1e-8);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -3821,7 +3869,50 @@ impl App {
         }
     }
 
+    fn move_player(&self, cx: &mut Cx, offset: f64) {
+        let player = self.ui.widget(cx, ids!(now_playing_overlay));
+        let mut walk = player.walk(cx);
+        // Opposite margins translate without shrinking the lyrics or recomputing line breaks.
+        walk.margin.top = offset;
+        walk.margin.bottom = -offset;
+        player.as_view().set_walk(cx, walk);
+    }
+
+    fn finish_slide(&mut self, cx: &mut Cx) {
+        self.slide = None;
+        self.move_player(cx, 0.0);
+        self.ui.view(cx, ids!(player_shade)).set_visible(cx, false);
+        self.ui.view(cx, ids!(shell_view)).set_visible(cx, !self.now_playing_open);
+        self.ui.view(cx, ids!(now_playing_overlay)).set_visible(cx, self.now_playing_open);
+        self.ui.redraw(cx);
+    }
+
+    fn slide_player(&mut self, cx: &mut Cx, opening: bool) {
+        let (from, height) = if let Some(slide) = &self.slide {
+            (slide.progress(self.now_playing_open), slide.height)
+        } else {
+            let source = if opening { ids!(shell_view) } else { ids!(now_playing_overlay) };
+            (if opening { 0.0 } else { 1.0 }, self.ui.widget(cx, source).area().rect(cx).size.y)
+        };
+        self.now_playing_open = opening;
+        if height <= 1.0 || self.suspended || REDUCE_MOTION.load(std::sync::atomic::Ordering::Relaxed) {
+            self.finish_slide(cx);
+            return;
+        }
+        self.ui.view(cx, ids!(shell_view)).set_visible(cx, true);
+        self.ui.view(cx, ids!(player_shade)).set_visible(cx, true);
+        self.ui.view(cx, ids!(now_playing_overlay)).set_visible(cx, true);
+        self.move_player(cx, slide_offset(from, height));
+        self.slide = Some(PlayerSlide {
+            frame: cx.new_next_frame(), start: std::time::Instant::now(), from, height,
+        });
+    }
+
     fn go_back(&mut self, cx: &mut Cx) -> bool {
+        if self.slide.is_some() {
+            if self.now_playing_open { self.slide_player(cx, false); }
+            return true;
+        }
         if self.auth_flow.is_some() {
             self.finish_auth(cx, "Вход отменён");
         } else if self.pending_track.take().is_some() {
@@ -3832,9 +3923,7 @@ impl App {
             self.ui.view(cx, ids!(np_lyrics_stage)).set_visible(cx, false);
             self.sync_ui(cx);
         } else if self.now_playing_open {
-            self.now_playing_open = false;
-            self.ui.view(cx, ids!(shell_view)).set_visible(cx, true);
-            self.ui.view(cx, ids!(now_playing_overlay)).set_visible(cx, false);
+            self.slide_player(cx, false);
         } else if self.tab == Some(MobileTab::Equalizer) {
             let origin = self.eq_origin.take().unwrap_or(MobileTab::Settings);
             self.set_tab(cx, origin);
@@ -4608,6 +4697,7 @@ impl App {
             }
             self.ui.widget(cx, ids!(mini_cover)).set_visible(cx, resolved_cover.is_some());
             self.ui.widget(cx, ids!(np_cover)).set_visible(cx, resolved_cover.is_some());
+            self.ui.view(cx, ids!(np_placeholder)).set_visible(cx, resolved_cover.is_none());
             if resolved_cover != self.last_cover_path && resolved_cover.is_some() {
                 let mut loaded = false;
                 if let Some(ref p) = resolved_cover {
@@ -5223,6 +5313,7 @@ impl MatchEvent for App {
     }
 
     fn handle_actions(&mut self, cx: &mut Cx, actions: &Actions) {
+        if self.slide.is_some() { return; }
         let _rt_guard = runtime::tokio_rt().enter();
 
         if self.pending_track.is_some() {
@@ -5750,11 +5841,7 @@ impl MatchEvent for App {
         }
         // Mini-Player & Fullscreen Now Playing Controls
         if !self.now_playing_open && (motion == Contact::Up || tapped(self.ui.widget(cx, ids!(mini_open_hit)), actions, cx)) {
-            self.now_playing_open = true;
-            self.ui.view(cx, ids!(shell_view)).set_visible(cx, false);
-            self.ui
-                .view(cx, ids!(now_playing_overlay))
-                .set_visible(cx, true);
+            self.slide_player(cx, true);
             if let Some(ref p) = self.last_cover_path {
                 let _ = self
                     .ui
@@ -5776,12 +5863,7 @@ impl MatchEvent for App {
                     runtime::spawn(async move { core.continue_wave_from_current_track().await; });
                 }
             }
-            self.now_playing_open = false;
-            self.ui.view(cx, ids!(shell_view)).set_visible(cx, true);
-            self.ui
-                .view(cx, ids!(now_playing_overlay))
-                .set_visible(cx, false);
-            self.ui.redraw(cx);
+            self.slide_player(cx, false);
             return;
         }
         if (motion == Contact::Tap && self.now_playing_open && !self.lyrics_open)
@@ -5908,7 +5990,21 @@ impl AppMain for App {
             let y = self.ui.view(cx,ids!(page_home)).scroll_extent().map(|s| s.pos.y).unwrap_or_default();
             self.metrics.draw(y);
         }
-        if let Event::NextFrame(ne) = event { self.lyrics_frame(cx, ne); }
+        if let Event::NextFrame(ne) = event {
+            self.lyrics_frame(cx, ne);
+            if let Some(slide) = &mut self.slide {
+                if ne.set.contains(&slide.frame) {
+                    let t = slide.progress(self.now_playing_open);
+                    if t == if self.now_playing_open { 1.0 } else { 0.0 } {
+                        self.finish_slide(cx);
+                    } else {
+                        slide.frame = cx.new_next_frame();
+                        let offset = slide_offset(t, slide.height);
+                        self.move_player(cx, offset);
+                    }
+                }
+            }
+        }
         if let Event::BackPressed { handled } = event {
             if !handled.get() && self.go_back(cx) { handled.set(true); return; }
         }
@@ -5916,6 +6012,7 @@ impl AppMain for App {
         if matches!(event, Event::Background | Event::Pause) {
             winter::foreground(false);
             self.suspended = true;
+            if self.slide.is_some() { self.finish_slide(cx); }
             if let Some(core) = runtime::get_core() {
                 core.save_session_now();
             }
