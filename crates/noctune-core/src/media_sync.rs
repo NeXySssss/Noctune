@@ -653,13 +653,19 @@ impl PlayerCore {
             MobileCommand::Pause => self.pause(),
             MobileCommand::PlayPause => self.toggle_play_pause(),
             MobileCommand::Stop => self.stop(),
-            MobileCommand::Next => self.next_track().await,
-            MobileCommand::Previous => self.prev_track().await,
+            MobileCommand::Next => self.mobile_skip(true, true).await,
+            MobileCommand::Previous => self.mobile_skip(false, true).await,
             MobileCommand::SeekMs(ms) => self.seek_secs(ms.max(0) as f64 / 1000.0).await,
             MobileCommand::ToggleLike => {
                 let cur = self.state.read().current_track.clone();
                 if let Some(t) = cur {
                     self.toggle_like_track(t).await;
+                }
+            }
+            MobileCommand::ToggleDislike => {
+                let cur = self.state.read().current_track.clone();
+                if let Some(t) = cur {
+                    self.dislike_track(t).await;
                 }
             }
             MobileCommand::PlayMediaId(id) => {

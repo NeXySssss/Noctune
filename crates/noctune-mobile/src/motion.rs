@@ -471,6 +471,29 @@ impl KaraokeFollower {
         self.manual_elapsed_secs.is_some()
     }
 
+    /// LRC gives us line times. Use the same character weights as the desktop
+    /// karaoke view, returning byte offsets so Unicode and wrapping stay intact.
+    pub fn word_at(lines: &[LyricLine], index: usize, time: f64) -> Option<(usize, usize)> {
+        let line = lines.get(index)?;
+        let duration = lines.get(index + 1).map_or(5.0, |next| next.time_secs - line.time_secs);
+        let elapsed = time - line.time_secs;
+        if !(0.0..duration).contains(&elapsed) {
+            return None;
+        }
+        let weight = |word: &str| word.chars().count() as f64 + 1.4;
+        let mut left = line.text.split_whitespace().map(weight).sum::<f64>() * elapsed / duration;
+        let mut cursor = 0;
+        for word in line.text.split_whitespace() {
+            let start = cursor + line.text.get(cursor..)?.find(word)?;
+            cursor = start + word.len();
+            left -= weight(word);
+            if left < 0.0 {
+                return Some((start, cursor));
+            }
+        }
+        None
+    }
+
     pub fn active_line_at(lines: &[LyricLine], position_secs: f64, offset_secs: f64) -> Option<usize> {
         let adjusted = position_secs + offset_secs;
         lines
@@ -482,6 +505,24 @@ impl KaraokeFollower {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn word_ranges_preserve_utf8_spaces_duplicates_and_seeks() {
+        let lines = [
+            LyricLine { time_secs: 1.0, text: "  всё  всё\nмир".into() },
+            LyricLine { time_secs: 4.0, text: "  ".into() },
+            LyricLine { time_secs: 4.0, text: "финал".into() },
+        ];
+        let word = |time| KaraokeFollower::word_at(&lines, 0, time);
+        assert_eq!(word(0.9), None);
+        assert_eq!(word(1.0), Some((2, 8)));
+        assert_eq!(word(2.5), Some((10, 16)));
+        assert_eq!(word(3.9), Some((17, 23)));
+        assert_eq!(word(1.2), word(1.0));
+        assert_eq!(word(4.0), None);
+        assert_eq!(KaraokeFollower::word_at(&lines, 1, 4.0), None);
+        assert_eq!(KaraokeFollower::word_at(&lines, 2, 9.0), None);
+    }
 
     #[test]
     fn slide_is_bounded_reversible_and_interruptible_mid_flight() {

@@ -716,7 +716,22 @@ impl PlayerCore {
             .await;
     }
 
+    /// User transport keeps the pause state. Automatic advances and explicit play
+    /// requests still use next_track, even if the decoder has just stopped.
+    pub async fn mobile_skip(self: &Arc<Self>, next: bool, restart_previous: bool) {
+        let playing = self.state.read().is_playing;
+        if next {
+            self.advance_track(playing).await;
+        } else {
+            self.previous_track(playing, restart_previous).await;
+        }
+    }
+
     pub async fn next_track(self: &Arc<Self>) {
+        self.advance_track(true).await;
+    }
+
+    async fn advance_track(self: &Arc<Self>, start_playing: bool) {
         if self.guard_jam_guest_transport() {
             return;
         }
@@ -741,11 +756,11 @@ impl PlayerCore {
         }
         if let Some(idx) = next_idx {
             self.state.write().queue_index = idx;
-            self.play_current_index(true).await;
+            self.play_current_index(start_playing).await;
             self.sync_mobile_browse_tree();
         } else {
             #[cfg(target_os = "android")]
-            if self.rotor.read().is_none() {
+            if start_playing && self.rotor.read().is_none() {
                 let station = {
                     let st = self.state.read();
                     st.wave_active.then(|| (st.wave_seeds.clone(), st.wave_title.clone()))
@@ -760,11 +775,15 @@ impl PlayerCore {
     }
 
     pub async fn prev_track(self: &Arc<Self>) {
+        self.previous_track(true, true).await;
+    }
+
+    async fn previous_track(self: &Arc<Self>, start_playing: bool, restart: bool) {
         if self.guard_jam_guest_transport() {
             return;
         }
         let pos = self.state.read().position_secs;
-        if pos > 4.0 {
+        if restart && pos > 4.0 {
             self.seek_secs(0.0).await;
             return;
         }
@@ -797,7 +816,7 @@ impl PlayerCore {
         };
         if let Some(idx) = prev_idx {
             self.state.write().queue_index = idx;
-            self.play_current_index(true).await;
+            self.play_current_index(start_playing).await;
             self.sync_mobile_browse_tree();
         } else {
             self.seek_secs(0.0).await;

@@ -1,4 +1,4 @@
-//! Reusable GPUI-inspired Makepad DSL primitives, buttons, cards, rows, progress hairline, and vector icons.
+//! Reusable GPUI-inspired Makepad DSL primitives, buttons, cards, rows, progress fill, and vector icons.
 
 use crate::state::render_snapshot;
 use makepad_widgets::*;
@@ -38,31 +38,20 @@ script_mod! {
     use mod.prelude.widgets.*
     use mod.widgets.*
 
-    // ===== MINI-PLAYER 2.5dp BOTTOM HAIRLINE PROGRESS BAR =====
+    // Keep progress inside the 60 dp card, underneath its artwork and controls.
     set_type_default() do #(DrawMiniProgressBar::script_shader(vm)){
         ..mod.draw.DrawQuad
         progress: 0.0
-        accent: #xffcc00
-        track_bg: #x2f2f38
         pixel: fn() {
-            let sdf = Sdf2d.viewport(self.pos * self.rect_size)
-            let w = self.rect_size.x
-            let h = self.rect_size.y
-            let bar_h = min(2.5, h)
-            let inset = if h > 8.0 min(h * 0.35, 20.0) else 0.0
-            let bar_w = max(w - inset * 2.0, 1.0)
-            let y = h - bar_h
-            let p = clamp(self.progress, 0.0, 1.0)
-
-            sdf.box(inset, y, bar_w, bar_h, bar_h * 0.25)
-            sdf.fill(self.track_bg)
-
-            if p > 0.001 {
-                let fill_w = bar_w * p
-                sdf.box(inset, y, fill_w, bar_h, bar_h * 0.25)
-                sdf.fill(self.accent)
-            }
-            return sdf.result
+            let px = self.pos * self.rect_size
+            let half = self.rect_size * 0.5
+            let radius = min(24.0, half.y)
+            let q = abs(px - half) - half + vec2(radius, radius)
+            let edge = length(max(q, vec2(0.0, 0.0)))
+            let mask = 1.0 - smoothstep(radius - 1.5, radius - 0.5, edge)
+            let fill = clamp(self.progress * self.rect_size.x - px.x + 0.5, 0.0, 1.0)
+            let alpha = fill * mask * 0.22
+            return vec4(alpha, alpha, alpha, alpha)
         }
     }
 
@@ -945,6 +934,7 @@ script_mod! {
         width: Fill height: 58 flow: Down spacing: 4 align: Center
     }
     mod.widgets.NavCaption = Label{
+        visible: false
         width: Fill padding: 0 max_lines: 1 text_overflow: Ellipsis
         align: Align{x: 0.5}
         text: "" draw_text.color: #xc3bfca
@@ -1125,10 +1115,6 @@ pub struct DrawMiniProgressBar {
     draw_super: DrawQuad,
     #[live]
     progress: f32,
-    #[live]
-    accent: Vec4f,
-    #[live]
-    track_bg: Vec4f,
 }
 
 #[derive(Script, ScriptHook, Widget)]
@@ -1150,15 +1136,7 @@ impl Widget for MiniProgressBar {
     fn handle_event(&mut self, _cx: &mut Cx, _event: &Event, _scope: &mut Scope) {}
 
     fn draw_walk(&mut self, cx: &mut Cx2d, _scope: &mut Scope, walk: Walk) -> DrawStep {
-        {
-            let snap = render_snapshot().read();
-            self.draw_bg.progress = snap.progress_frac;
-            self.draw_bg.accent = snap.palette.accent_primary;
-            self.draw_bg.track_bg = Vec4f {
-                w: 0.35,
-                ..snap.palette.border_subtle
-            };
-        }
+        self.draw_bg.progress = render_snapshot().read().progress_frac;
         cx.begin_turtle(walk, self.layout);
         let rect = cx.turtle().rect();
         if rect.size.x > 0.0 && rect.size.y > 0.0 {

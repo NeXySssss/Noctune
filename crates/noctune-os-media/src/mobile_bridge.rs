@@ -47,6 +47,7 @@ pub enum MobileCommand {
     Previous,
     SeekMs(i64),
     ToggleLike,
+    ToggleDislike,
     PlayMediaId(String),
     SearchAndPlay(String),
 }

@@ -51,7 +51,7 @@ script_mod! {
         draw_bg.border_size: 1.0
         draw_bg.border_color: #x30303c
 
-        mini_progress := mod.widgets.MiniProgressBar{}
+        mini_progress := mod.widgets.ProgressFill{}
 
         View{
             width: Fill height: 60
@@ -467,10 +467,8 @@ fn skip_track(next: bool, source_rev: u64, source_idx: usize, source_id: String,
                 return;
             }
         }
-        if next {
-            core.next_track().await;
-        } else if let Some(i) = target {
-            core.jump_to_queue_index(i).await;
+        if next || target.is_some() {
+            core.mobile_skip(next, false).await;
         }
         runtime::notify_ui();
     });
@@ -951,7 +949,16 @@ fn update_active_lyric_line(
         pos,
         state.karaoke.offset_secs,
     );
+    let word = active.and_then(|index| {
+        crate::motion::KaraokeFollower::word_at(&lyrics.lines, index, pos + state.karaoke.offset_secs)
+    });
+    let word_changed = snap.active_word != word;
+    snap.active_word = word;
     if active == snap.active_line {
+        if word_changed {
+            drop(snap);
+            ui.widget(cx, ids!(lyrics_list)).redraw(cx);
+        }
         return;
     }
     snap.previous_line = snap.active_line;

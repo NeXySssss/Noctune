@@ -161,11 +161,14 @@ pub extern "system" fn Java_ru_nexys_ymrust_YmAutoMediaService_nativeGetPlayback
 ) -> jstring {
     *LAST_POLL.lock() = Some(std::time::Instant::now());
     let mut snapshot = mobile_bridge::playback_snapshot();
+    let mut disliked = false;
     if let Some(core) = runtime::get_core() {
         let pos = core.live_position_secs();
         let state = core.state.read();
         if let Some(track) = state.current_track.as_ref() {
             snapshot.track_id = track.id.clone();
+            snapshot.is_liked = state.liked_ids.contains(&track.id);
+            disliked = state.disliked_ids.contains(&track.id);
             snapshot.title = track.title.clone();
             snapshot.artist = track.artist_names();
             snapshot.duration_ms = (state.duration_secs * 1000.) as i64;
@@ -190,6 +193,7 @@ pub extern "system" fn Java_ru_nexys_ymrust_YmAutoMediaService_nativeGetPlayback
         }
     }
     let mut data = serde_json::to_value(snapshot).unwrap_or_default();
+    data["is_disliked"] = serde_json::json!(disliked);
     if let Some(core) = runtime::get_core() {
         data["speed"] = serde_json::json!(core.state.read().playback_speed);
     }
@@ -236,6 +240,7 @@ pub extern "system" fn Java_ru_nexys_ymrust_YmAutoMediaService_nativeMediaAction
         "prev" => Some(MobileCommand::Previous),
         "seek" => Some(MobileCommand::SeekMs(arg)),
         "toggle_like" => Some(MobileCommand::ToggleLike),
+        "toggle_dislike" => Some(MobileCommand::ToggleDislike),
         _ => None,
     };
     if let Some(c) = cmd {

@@ -1050,8 +1050,30 @@ fn start_android_sink(cons: HeapCons<f32>, shared: Arc<OutputShared>) -> Result<
                     if !started { let _ = ready_tx.send(Ok(())); started = true; }
                     // Both Oboe error callbacks may fire. Only this owner may
                     // destroy or reopen the stream, never the callback itself.
+                    // Let the DSP finish its fade before parking Oboe. A brief
+                    // decoder transition must not repeatedly restart AudioTrack.
+                    let mut idle = None;
+                    let mut parked = false;
                     while !failed.load(Ordering::Acquire) {
-                        if !matches!(stop_rx.recv_timeout(Duration::from_millis(300)), Err(RecvTimeoutError::Timeout)) {
+                        let playing = shared.playing.load(Ordering::Acquire);
+                        if playing {
+                            idle = None;
+                            if parked {
+                                if stream.play().is_err() { break; }
+                                parked = false;
+                            }
+                        } else if !parked && idle.get_or_insert_with(std::time::Instant::now)
+                            .elapsed() >= Duration::from_millis(650)
+                        {
+                            if stream.pause().is_ok() {
+                                parked = true;
+                            } else {
+                                // Some routes cannot pause. Keep the stream available.
+                                idle = None;
+                            }
+                        }
+                        let wait = if parked { 32 } else { 200 };
+                        if !matches!(stop_rx.recv_timeout(Duration::from_millis(wait)), Err(RecvTimeoutError::Timeout)) {
                             return;
                         }
                     }

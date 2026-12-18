@@ -778,8 +778,11 @@ fn decoder_loop(
 
         // Drain all pending commands first
         loop {
-            let cmd = if active.is_none() {
-                match cmd_rx.recv_timeout(Duration::from_millis(25)) {
+            // A paused Android sink no longer consumes the ring. Wait for a
+            // command rather than polling free PCM capacity every 4 ms.
+            let parked = cfg!(target_os = "android") && !shared.playing.load(Ordering::Acquire);
+            let cmd = if active.is_none() || parked {
+                match cmd_rx.recv_timeout(Duration::from_millis(if parked { 120 } else { 25 })) {
                     Ok(c) => Ok(c),
                     Err(mpsc::RecvTimeoutError::Timeout) => Err(TryRecvError::Empty),
                     Err(mpsc::RecvTimeoutError::Disconnected) => Err(TryRecvError::Disconnected),
@@ -1069,6 +1072,10 @@ fn decoder_loop(
                 | Ok(AudioCommand::SetEq(_)) => {}
                 Err(TryRecvError::Empty) => break,
             }
+        }
+
+        if cfg!(target_os = "android") && !shared.playing.load(Ordering::Acquire) {
+            continue;
         }
 
         if flush_ring {

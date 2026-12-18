@@ -14,6 +14,7 @@ pub mod search;
 pub mod settings;
 pub mod stats;
 pub mod studio;
+pub mod tree;
 
 use crate::state::{render_snapshot, MobileState, NavRoute};
 use crate::theme::ThemePalette;
@@ -22,9 +23,8 @@ use crate::widgets::touch_pad::tapped;
 use makepad_widgets::*;
 use noctune_core::PlayerCore;
 
-const NAV_ITEMS: [&[LiveId]; 5] = [
+const NAV_ITEMS: [&[LiveId]; 4] = [
     ids!(nav_home),
-    ids!(nav_search),
     ids!(nav_library),
     ids!(nav_jam),
     ids!(nav_settings),
@@ -68,6 +68,7 @@ mod dsl {
 
                 page_studio := mod.widgets.StudioPage{}
                 page_stats := mod.widgets.StatsPage{}
+                page_tree := mod.widgets.TreePage{}
                 page_jam := mod.widgets.JamPage{}
                 page_home := mod.widgets.HomePage{ visible: true }
                 page_search := mod.widgets.SearchPage{}
@@ -97,23 +98,10 @@ mod dsl {
                     }
                     selected := NavState{
                         visible: true
-                        marker := NavMarker{ draw_bg.color: #x514128 IconHomeOn{} }
+                        marker := NavMarker{ IconHomeOn{} }
                         caption := NavCaption{ text: "Главная" draw_text.color: #xffedc2 }
                     }
-                    press_pad := TouchPad{ a11y_name: "Главная" }
-                }
-                nav_search := TabItem{
-                    idle := NavState{
-                        visible: true
-                        marker := NavMarker{ IconSearchOff{} }
-                        caption := NavCaption{ text: "Поиск" }
-                    }
-                    selected := NavState{
-                        visible: false
-                        marker := NavMarker{ draw_bg.color: #x514128 IconSearchOn{} }
-                        caption := NavCaption{ text: "Поиск" draw_text.color: #xffedc2 }
-                    }
-                    press_pad := TouchPad{ a11y_name: "Поиск" }
+                    press_pad := TouchPad{ press_feedback: false a11y_name: "Главная" }
                 }
                 nav_library := TabItem{
                     idle := NavState{
@@ -123,10 +111,10 @@ mod dsl {
                     }
                     selected := NavState{
                         visible: false
-                        marker := NavMarker{ draw_bg.color: #x514128 IconLibraryOn{} }
+                        marker := NavMarker{ IconLibraryOn{} }
                         caption := NavCaption{ text: "Медиа" draw_text.color: #xffedc2 }
                     }
-                    press_pad := TouchPad{ a11y_name: "Медиатека" }
+                    press_pad := TouchPad{ press_feedback: false a11y_name: "Медиатека" }
                 }
                 nav_jam := TabItem{
                     idle := NavState{
@@ -136,10 +124,10 @@ mod dsl {
                     }
                     selected := NavState{
                         visible: false
-                        marker := NavMarker{ draw_bg.color: #x514128 IconJamOn{} }
+                        marker := NavMarker{ IconJamOn{} }
                         caption := NavCaption{ text: "Jam" draw_text.color: #xffedc2 }
                     }
-                    press_pad := TouchPad{ a11y_name: "Jam" }
+                    press_pad := TouchPad{ press_feedback: false a11y_name: "Jam" }
                 }
                 nav_settings := TabItem{
                     idle := NavState{
@@ -149,10 +137,10 @@ mod dsl {
                     }
                     selected := NavState{
                         visible: false
-                        marker := NavMarker{ draw_bg.color: #x514128 IconSlidersOn{} }
+                        marker := NavMarker{ IconSlidersOn{} }
                         caption := NavCaption{ text: "Опции" draw_text.color: #xffedc2 }
                     }
-                    press_pad := TouchPad{ a11y_name: "Настройки" }
+                    press_pad := TouchPad{ press_feedback: false a11y_name: "Настройки" }
                 }
             }
         }
@@ -186,6 +174,7 @@ mod dsl {
 
 pub(crate) fn script_mod(vm: &mut ScriptVm) {
     crate::widgets::script_mod(vm);
+    tree::script_mod(vm);
     home::script_mod(vm);
     search::script_mod(vm);
     library::script_mod(vm);
@@ -232,13 +221,8 @@ pub(crate) fn apply_palette_all(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePale
     );
     for id in NAV_ITEMS {
         let item = ui.widget(cx, id);
-        tint(
-            cx,
-            item.widget(cx, ids!(selected.marker)),
-            palette.accent_surface,
-        );
         item.label(cx, ids!(selected.caption))
-            .set_text_color(cx, palette.text_primary);
+            .set_text_color(cx, palette.accent_primary);
         item.label(cx, ids!(idle.caption))
             .set_text_color(cx, palette.text_muted);
     }
@@ -261,6 +245,7 @@ pub(crate) fn apply_route_visibility(ui: &WidgetRef, cx: &mut Cx, state: &Mobile
     let route = state.route;
     ui.view(cx, ids!(page_studio))
         .set_visible(cx, route == NavRoute::Studio);
+    ui.view(cx, ids!(page_tree)).set_visible(cx, route == NavRoute::Tree);
     ui.view(cx, ids!(page_stats))
         .set_visible(cx, route == NavRoute::Stats);
     ui.view(cx, ids!(page_jam))
@@ -285,9 +270,8 @@ pub(crate) fn apply_route_visibility(ui: &WidgetRef, cx: &mut Cx, state: &Mobile
     } else {
         route
     };
-    let home = matches!(selected, NavRoute::Home | NavRoute::Studio | NavRoute::Stats);
+    let home = matches!(selected, NavRoute::Home | NavRoute::Studio | NavRoute::Stats | NavRoute::Tree | NavRoute::Search);
     set_tab_visual(ui, cx, ids!(nav_home), home);
-    set_tab_visual(ui, cx, ids!(nav_search), selected == NavRoute::Search);
     set_tab_visual(ui, cx, ids!(nav_library), selected == NavRoute::Library);
     set_tab_visual(ui, cx, ids!(nav_jam), selected == NavRoute::Jam);
     set_tab_visual(
@@ -308,6 +292,15 @@ pub(crate) fn sync_all(
     core: Option<&PlayerCore>,
 ) {
     apply_route_visibility(ui, cx, state);
+    let captions = core.is_some_and(|core| core.state.read().settings.mobile_nav_labels);
+    for id in NAV_ITEMS {
+        let tab = ui.widget(cx, id);
+        tab.widget(cx, ids!(idle.caption)).set_visible(cx, captions);
+        tab.widget(cx, ids!(selected.caption)).set_visible(cx, captions);
+    }
+    if state.route == NavRoute::Tree {
+        if let Some(core) = core { tree::sync(ui, cx, state, core); }
+    }
     home::sync(ui, cx, state, core);
     search::sync(ui, cx, state, core);
     library::sync(ui, cx, state, core);
@@ -329,7 +322,6 @@ pub(crate) fn handle_nav_actions(
 ) -> Option<NavRoute> {
     for (id, route) in [
         (ids!(nav_home), NavRoute::Home),
-        (ids!(nav_search), NavRoute::Search),
         (ids!(nav_library), NavRoute::Library),
         (ids!(nav_jam), NavRoute::Jam),
         (ids!(nav_settings), NavRoute::Settings),

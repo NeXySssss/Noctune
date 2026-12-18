@@ -29,9 +29,10 @@ pub const QUALITIES: [(AudioQuality, &str); 3] = [
     (AudioQuality::Standard, "192 кбит/с"),
 ];
 
-const SWITCH_IDS: [&[LiveId]; 9] = [
+const SWITCH_IDS: [&[LiveId]; 10] = [
     ids!(btn_norm_toggle),
     ids!(pref_motion),
+    ids!(pref_nav_labels),
     ids!(pref_follow),
     ids!(pref_ynison),
     ids!(pref_stats),
@@ -150,6 +151,7 @@ script_mod! {
                     settings_div_4 := SolidView{width: Fill height: 1 draw_bg.color: #x342f39}
                     pref_reset_colors := Preference{ row.name.text: "Цвета по умолчанию" row.value.text: "Сбросить" press_pad.a11y_name: "Цвета по умолчанию" }
                     settings_div_5 := SolidView{width: Fill height: 1 draw_bg.color: #x342f39}
+                    pref_nav_labels := TogglePreference{ row.name.text: "Подписи внизу" press_pad.a11y_name: "Подписи нижней панели" }
                     pref_motion := TogglePreference{ row.name.text: "Меньше движения" press_pad.a11y_name: "Меньше движения" }
                 }
                 motion_hint := Note{visible: false text: "Снег и анимация кота приостановлены."}
@@ -273,6 +275,7 @@ pub(crate) fn sync_preferences(
         (ids!(pref_lights), s.holiday_lights),
         (ids!(pref_cat), s.holiday_cat_repairs),
         (ids!(pref_motion), s.mobile_reduce_motion),
+        (ids!(pref_nav_labels), s.mobile_nav_labels),
         (ids!(pref_follow), s.mobile_follow_lyrics),
         (ids!(pref_stats), s.modules.listening_stats),
         (ids!(pref_ynison), s.ynison_enabled),
@@ -563,6 +566,10 @@ pub(crate) fn handle_actions(
     }
     if tap!(pref_lights) {
         core.mutate_settings(|s| s.holiday_lights = !s.holiday_lights);
+        return vec![UiAction::SyncUi];
+    }
+    if tap!(pref_nav_labels) {
+        core.mutate_settings(|s| s.mobile_nav_labels = !s.mobile_nav_labels);
         return vec![UiAction::SyncUi];
     }
     if tap!(pref_motion) {

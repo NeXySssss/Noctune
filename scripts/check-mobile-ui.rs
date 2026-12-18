@@ -46,7 +46,6 @@ fn main() {
         tabs,
         [
             "nav_home",
-            "nav_search",
             "nav_library",
             "nav_jam",
             "nav_settings"

@@ -101,6 +101,13 @@ impl App {
                 self.search_timer = cx.start_timeout(0.35);
             }
         }
+        if route == NavRoute::Tree {
+            self.state.tree_artists.clear();
+            screens::tree::render(&self.ui, cx, &self.state, true);
+            if let Some(core) = runtime::get_core() {
+                core.load_holiday_tree_artists(screens::tree::SLOTS);
+            }
+        }
         if route == NavRoute::Stats {
             self.request_stats(cx, self.state.stats_days);
         }
@@ -841,7 +848,7 @@ impl App {
                 UiAction::NextTrack => {
                     if let Some(core) = runtime::get_core() {
                         runtime::spawn(async move {
-                            core.next_track().await;
+                            core.mobile_skip(true, true).await;
                             runtime::notify_ui();
                         });
                     }
@@ -849,7 +856,7 @@ impl App {
                 UiAction::PrevTrack => {
                     if let Some(core) = runtime::get_core() {
                         runtime::spawn(async move {
-                            core.prev_track().await;
+                            core.mobile_skip(false, true).await;
                             runtime::notify_ui();
                         });
                     }
@@ -1105,6 +1112,12 @@ impl App {
                         })
                         .unwrap_or(0);
                 }
+                CoreNotification::HolidayTreeArtistsLoaded(artists) => {
+                    if self.state.route == NavRoute::Tree {
+                        self.state.tree_artists = artists;
+                        screens::tree::render(&self.ui, cx, &self.state, false);
+                    }
+                }
                 CoreNotification::ListeningStatsLoaded(report) => {
                     self.state.stats_busy = false;
                     screens::stats::render_report(&self.ui, cx, &report);
@@ -1167,7 +1180,10 @@ impl App {
                         if snap.cover_paths.len() >= 2048 {
                             snap.cover_paths.clear();
                         }
-                        snap.cover_paths.insert(url, path);
+                        snap.cover_paths.insert(url.clone(), path);
+                    }
+                    if self.state.route == NavRoute::Tree {
+                        screens::tree::cover_ready(&self.ui, cx, &self.state, &url);
                     }
                     screens::player::preview_cover(
                         &self.ui,
@@ -1358,6 +1374,8 @@ impl App {
                         snap.lyrics_loading = true;
                         snap.lyrics_failed = false;
                         snap.active_line = None;
+                        snap.active_word = None;
+                        snap.previous_line = None;
                         Some(tr.id.clone())
                     } else {
                         None
@@ -1555,6 +1573,7 @@ impl MatchEvent for App {
             NavRoute::Studio => {
                 screens::studio::handle_actions(&self.ui, cx, actions, &mut self.state)
             }
+            NavRoute::Tree => screens::tree::handle_actions(&self.ui, cx, actions, &self.state),
             NavRoute::Stats => {
                 screens::stats::handle_actions(&self.ui, cx, actions, &mut self.state)
             }
@@ -1772,7 +1791,11 @@ mod tests {
             App::script_from_value(vm, value)
         });
         for id in [
-            ids!(nav_search.press_pad) as &[LiveId],
+            ids!(shortcut_search.press_pad) as &[LiveId],
+            ids!(shortcut_tree.press_pad),
+            ids!(tree_star.press_pad),
+            ids!(tree_ball_5.press_pad),
+            ids!(pref_nav_labels.press_pad),
             ids!(nav_library.press_pad),
             ids!(choice_list.list),
             ids!(choice_cancel),

@@ -14,6 +14,8 @@ script_mod! {
     use mod.widgets.*
 
     mod.widgets.HomePage = ScrollYView{
+        scroll_bars.scroll_bar_y.bounce_at_start: false
+        scroll_bars.scroll_bar_y.bounce_at_end: false
         visible: true
         width: Fill height: Fill
         flow: Down spacing: 0
@@ -28,9 +30,21 @@ script_mod! {
                 padding: Inset{left: 20 right: 16}
                 flow: Right align: Align{y: 0.5}
                 brand := Label{
-                    width: Fill padding: 0 text: "Noctune"
+                    width: Fill padding: 0 text: "Noctune" max_lines: 1 text_overflow: Ellipsis
                     draw_text.color: #xffcc00
                     draw_text.text_style: theme.font_bold{font_size: 21.0}
+                }
+                shortcut_tree := TabItem{
+                    visible: false width: 48 height: 48
+                    Vector{
+                        width: 29 height: 29 viewbox: vec4(0 0 32 32)
+                        Path{d: "M16 4L24 15H21L28 25Q16 30 4 25L11 15H8Z" fill: #x51d4a0 stroke: false}
+                        Path{d: "M16 5L24 15Q16 18 8 15Z" fill: #x99edbb stroke: false}
+                        Path{d: "M16 0L17.6 3.8L22 4.2L18.6 7L19.6 11L16 8.8L12.4 11L13.4 7L10 4.2L14.4 3.8Z" fill: #xffd44a stroke: false}
+                        Path{d: "M14 26V30H18V26Z" fill: #xf7c37a stroke: false}
+                        Path{d: "M12 19a2 2 0 1 0 0 4a2 2 0 1 0 0-4M20 16a2 2 0 1 0 0 4a2 2 0 1 0 0-4" fill: #xff666b stroke: false}
+                    }
+                    press_pad := TouchPad{ a11y_name: "Музыкальная ёлка" }
                 }
                 shortcut_stats := TabItem{
                     width: Fit height: 48
@@ -45,6 +59,11 @@ script_mod! {
                         }
                     }
                     press_pad := TouchPad{ a11y_name: "Статистика прослушиваний" }
+                }
+                shortcut_search := TabItem{
+                    width: 48 height: 48
+                    IconSearchOn{}
+                    press_pad := TouchPad{ a11y_name: "Поиск" }
                 }
             }
 
@@ -263,6 +282,10 @@ fn show_wave_preview(ui: &WidgetRef, cx: &mut Cx, track: Option<&Track>, liked: 
 }
 
 pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Option<&PlayerCore>) {
+    let show_tree = core.is_some_and(|c| {
+        c.state.read().settings.show_holiday_tree(chrono::Local::now().date_naive())
+    });
+    ui.view(cx, ids!(shortcut_tree)).set_visible(cx, show_tree);
     let (wave_active, is_playing, wave_title, current_track, liked_count, liked_preview) =
         if let Some(core) = core {
             let st = core.state.read();
@@ -409,6 +432,12 @@ pub(crate) fn handle_actions(
         .as_ref()
         .is_some_and(|c| c.state.read().jam.role == JamRole::Guest);
 
+    if tapped(ui.widget(cx, ids!(shortcut_tree)), actions, cx) {
+        return vec![UiAction::Navigate(NavRoute::Tree)];
+    }
+    if tapped(ui.widget(cx, ids!(shortcut_search)), actions, cx) {
+        return vec![UiAction::Navigate(NavRoute::Search)];
+    }
     if tapped(ui.widget(cx, ids!(shortcut_stats)), actions, cx) {
         out.push(UiAction::Navigate(NavRoute::Stats));
         return out;
