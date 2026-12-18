@@ -17,6 +17,7 @@ mod preferences;
 mod choices;
 mod metrics;
 mod karaoke;
+mod carousel;
 mod winter;
 use winter::{DrawWinter, Winter};
 use preferences::{EqSlider, REDUCE_MOTION};
@@ -1057,6 +1058,72 @@ script_mod! {
                 draw_bg +: { color: #x52282e color_2: #x52282e }
                 draw_text +: { color: #xffdada color_hover: #xffdada }
             }
+        }
+    }
+
+    // The moving cards share typography and cover geometry with the resting player.
+    let MiniCard = View{
+        width: Fill height: Fill
+        flow: Right spacing: 6
+        align: Align{y: 0.5}
+        RoundedView{
+            width: 42 height: 42
+            draw_bg.color: #x20202a
+            draw_bg.border_radius: 3.5
+            mini_cover := Image{
+                width: 42 height: 42
+                fit: ImageFit.CropToFill
+                draw_bg.border_radius: 3.5
+            }
+        }
+        View{
+            width: Fill height: Fit
+            flow: Down spacing: 2
+            mini_title := Label{
+                width: Fill padding: 0
+                max_lines: 1 text_overflow: Ellipsis
+                text: ""
+                draw_text.color: #xffffff
+                draw_text.text_style: theme.font_bold{font_size: 12.5}
+            }
+            mini_artist := Label{
+                width: Fill padding: 0
+                max_lines: 1 text_overflow: Ellipsis
+                text: ""
+                draw_text.color: #x8e8e9a
+                draw_text.text_style: theme.font_regular{font_size: 11.5}
+            }
+        }
+    }
+    let ArtCard = View{
+        width: Fill height: Fill flow: Overlay align: Center
+        np_placeholder := RoundedView{
+            width: 96 height: 96 align: Center
+            draw_bg.color: #x44323e draw_bg.border_radius: 24.0
+            IconEqGold{width: 56 height: 56}
+        }
+        np_cover := Image{
+            width: Fill height: Fill
+            fit: ImageFit.Smallest
+            draw_bg.border_radius: 12.0
+        }
+    }
+    let CaptionCard = View{
+        width: Fill height: Fit
+        flow: Down spacing: 4
+        np_title := Label{
+            width: Fill padding: 0
+            max_lines: 1 text_overflow: Ellipsis
+            text: ""
+            draw_text.color: #xffffff
+            draw_text.text_style: theme.font_bold{font_size: 20.5}
+        }
+        np_artist := Label{
+            width: Fill padding: 0
+            max_lines: 1 text_overflow: Ellipsis
+            text: ""
+            draw_text.color: #x9898a6
+            draw_text.text_style: theme.font_regular{font_size: 14.5}
         }
     }
 
@@ -2382,43 +2449,10 @@ range_eq_0 := SegBtn{ height: 48 idle.lbl.text: "16+" active.lbl.text: "16+" }
                                 align: Align{y: 0.5}
 
                                 mini_open_hit := View{
-                                    width: Fill height: Fill flow: Overlay
-                                    View{
-                                        width: Fill height: Fill
-                                        flow: Right spacing: 6
-                                        align: Align{y: 0.5}
-                                        show_bg: true
-                                        draw_bg.color: #x00000000
-                                        RoundedView{
-                                            width: 42 height: 42
-                                            draw_bg.color: #x20202a
-                                            draw_bg.border_radius: 3.5
-                                            mini_cover := Image{
-                                                width: 42 height: 42
-                                                fit: ImageFit.CropToFill
-                                                draw_bg.border_radius: 3.5
-                                            }
-                                        }
-                                        View{
-                                            width: Fill height: Fit
-                                            flow: Down spacing: 2
-                                            mini_title := Label{
-                                                width: Fill padding: 0
-                                                max_lines: 1 text_overflow: Ellipsis
-                                                text: ""
-                                                draw_text.color: #xffffff
-                                                draw_text.text_style: theme.font_bold{font_size: 12.5}
-                                            }
-                                            mini_artist := Label{
-                                                width: Fill padding: 0
-                                                max_lines: 1 text_overflow: Ellipsis
-                                                text: ""
-                                                draw_text.color: #x8e8e9a
-                                                draw_text.text_style: theme.font_regular{font_size: 11.5}
-                                            }
-                                        }
-                                    }
-                                    press_pad := TouchPad{pull_player: true}
+                                    width: Fill height: Fill flow: Overlay clip_x: true
+                                    mini_current := MiniCard{}
+                                    mini_neighbor := MiniCard{visible: false}
+                                    press_pad := TouchPad{pull_player: true swipe_tracks: true}
                                 }
                                 btn_mini_like := TabItem{
                                     width: 48 height: 48
@@ -2677,17 +2711,10 @@ range_eq_0 := SegBtn{ height: 48 idle.lbl.text: "16+" active.lbl.text: "16+" }
                                 draw_bg.border_size: 0.0
                                 draw_bg.border_color: #x272729
                                 align: Center
-                                np_placeholder := RoundedView{
-                                    width: 96 height: 96 align: Center
-                                    draw_bg.color: #x44323e draw_bg.border_radius: 24.0
-                                    IconEqGold{width: 56 height: 56}
-                                }
-                                np_cover := Image{
-                                    width: Fill height: Fill
-                                    fit: ImageFit.Smallest
-                                    draw_bg.border_radius: 12.0
-                                }
-                                press_pad := TouchPad{pull_player: true}
+                                clip_x: true
+                                art_current := ArtCard{}
+                                art_neighbor := ArtCard{visible: false}
+                                press_pad := TouchPad{pull_player: true swipe_tracks: true}
                             }
 
                             np_lyrics_stage := View{
@@ -2705,23 +2732,10 @@ range_eq_0 := SegBtn{ height: 48 idle.lbl.text: "16+" active.lbl.text: "16+" }
                             width: Fill height: Fit
                             flow: Right spacing: 12
                             align: Align{y: 0.5}
-                            View{
-                                width: Fill height: Fit
-                                flow: Down spacing: 4
-                                np_title := Label{
-                                    width: Fill padding: 0
-                                    max_lines: 1 text_overflow: Ellipsis
-                                    text: ""
-                                    draw_text.color: #xffffff
-                                    draw_text.text_style: theme.font_bold{font_size: 20.5}
-                                }
-                                np_artist := Label{
-                                    width: Fill padding: 0
-                                    max_lines: 1 text_overflow: Ellipsis
-                                    text: ""
-                                    draw_text.color: #x9898a6
-                                    draw_text.text_style: theme.font_regular{font_size: 14.5}
-                                }
+                            caption_clip := View{
+                                width: Fill height: Fit flow: Overlay clip_x: true
+                                caption_current := CaptionCard{}
+                                caption_neighbor := CaptionCard{visible: false}
                             }
                             btn_np_like := View{
                                 flow: Overlay
@@ -3138,6 +3152,8 @@ pub struct TouchPad {
     #[live]
     pull_player: bool,
     #[live]
+    swipe_tracks: bool,
+    #[live]
     long_press_menu: bool,
     #[live]
     a11y_name: makepad_platform::ArcStringMut,
@@ -3195,6 +3211,8 @@ impl Widget for TouchPad {
                         self.axis.update(dx, dy);
                         if self.axis == Axis::Vertical {
                             cx.widget_action(self.uid, Contact::Pull(dy.round() as i32));
+                        } else if self.axis == Axis::Horizontal && self.swipe_tracks {
+                            cx.widget_action(self.uid, Contact::DragX(dx.round() as i32));
                         }
                     }
                 }
@@ -3207,8 +3225,12 @@ impl Widget for TouchPad {
             }
             Hit::FingerUp(fe) => {
                 if fe.cancelled || fe.is_sweep {
-                    if self.origin.take().is_some() && self.axis == Axis::Vertical {
-                        cx.widget_action(self.uid, Contact::Release(0));
+                    if self.origin.take().is_some() {
+                        match self.axis {
+                            Axis::Vertical => cx.widget_action(self.uid, Contact::Release(0)),
+                            Axis::Horizontal if self.swipe_tracks => cx.widget_action(self.uid, Contact::DropX(0)),
+                            _ => {}
+                        }
                     }
                     return;
                 }
@@ -3217,6 +3239,9 @@ impl Widget for TouchPad {
                     let dy = fe.abs.y-y;
                     let action = match self.axis {
                         Axis::Vertical => Contact::Release(dy.round() as i32),
+                        Axis::Horizontal if self.swipe_tracks => {
+                            Contact::DropX(if dx.abs() > dy.abs() * 1.5 { dx.round() as i32 } else { 0 })
+                        }
                         Axis::Horizontal if dx.abs() <= dy.abs() * 1.5 => Contact::None,
                         _ => classify_motion(dx, dy, self.travel.max(dx.hypot(dy)), fe.is_over),
                     };
@@ -3672,6 +3697,8 @@ pub struct App {
     #[rust]
     slide: Option<PlayerSlide>,
     #[rust]
+    carousel: Option<carousel::Swipe>,
+    #[rust]
     pull_height: Option<f64>,
     #[rust]
     lyrics_open: bool,
@@ -3890,6 +3917,7 @@ impl App {
     }
 
     fn settle_player(&mut self, cx: &mut Cx, opening: bool, from: f64, height: f64) {
+        self.clear_carousel(cx);
         self.now_playing_open = opening;
         if height <= 1.0 || self.suspended || REDUCE_MOTION.load(std::sync::atomic::Ordering::Relaxed) {
             self.finish_slide(cx);
@@ -4666,9 +4694,9 @@ impl App {
             } else {
                 tr.display_title()
             };
-            self.ui.label(cx, ids!(mini_title)).set_text(cx, &mini_title);
+            self.ui.label(cx, ids!(mini_current.mini_title)).set_text(cx, &mini_title);
             self.ui
-                .label(cx, ids!(mini_artist))
+                .label(cx, ids!(mini_current.mini_artist))
                 .set_text(cx, &tr.artist_names());
             self.ui
                 .view(cx, ids!(mini_ico_play))
@@ -4683,10 +4711,10 @@ impl App {
 
             // Fullscreen Now Playing
             self.ui
-                .label(cx, ids!(np_title))
+                .label(cx, ids!(caption_current.np_title))
                 .set_text(cx, &tr.display_title());
             self.ui
-                .label(cx, ids!(np_artist))
+                .label(cx, ids!(caption_current.np_artist))
                 .set_text(cx, &tr.artist_names());
             self.ui
                 .view(cx, ids!(np_heart_off))
@@ -4740,21 +4768,21 @@ impl App {
             if resolved_cover.is_none() {
                 cover_request = tr.cover_url(400);
             }
-            self.ui.widget(cx, ids!(mini_cover)).set_visible(cx, resolved_cover.is_some());
-            self.ui.widget(cx, ids!(np_cover)).set_visible(cx, resolved_cover.is_some());
-            self.ui.view(cx, ids!(np_placeholder)).set_visible(cx, resolved_cover.is_none());
+            self.ui.widget(cx, ids!(mini_current.mini_cover)).set_visible(cx, resolved_cover.is_some());
+            self.ui.widget(cx, ids!(art_current.np_cover)).set_visible(cx, resolved_cover.is_some());
+            self.ui.view(cx, ids!(art_current.np_placeholder)).set_visible(cx, resolved_cover.is_none());
             if resolved_cover != self.last_cover_path && resolved_cover.is_some() {
                 let mut loaded = false;
                 if let Some(ref p) = resolved_cover {
                     if self
                         .ui
-                        .image(cx, ids!(mini_cover))
+                        .image(cx, ids!(mini_current.mini_cover))
                         .load_image_file_by_path_async(cx, p)
                         .is_ok()
                     {
                         let _ = self
                             .ui
-                            .image(cx, ids!(np_cover))
+                            .image(cx, ids!(art_current.np_cover))
                             .load_image_file_by_path_async(cx, p);
                         loaded = true;
                     }
@@ -5130,6 +5158,7 @@ impl App {
                         if lists.cover_paths.len() >= 2048 { lists.cover_paths.clear(); }
                         lists.cover_paths.insert(url, path);
                     }
+                    self.preview_cover(cx);
                     // The visible rows resolve their URL at draw time.
                     self.ui.redraw(cx);
                 }
@@ -5371,7 +5400,7 @@ impl MatchEvent for App {
             self.choice_actions(cx, actions);
             return;
         }
-        if self.pull_player(cx, actions) { return; }
+        if self.track_gesture(cx, actions) || self.pull_player(cx, actions) { return; }
 
         if self.pending_track.is_some() {
             let next = tapped(self.ui.widget(cx, ids!(btn_next_up)), actions, cx);
@@ -5904,24 +5933,13 @@ impl MatchEvent for App {
         } else {
             contact(self.ui.widget(cx, ids!(mini_open_hit.press_pad)), actions)
         };
-        if matches!(motion, Contact::Left | Contact::Right) {
-            if let Some(core) = runtime::get_core() {
-                if core.state.read().jam.role != JamRole::Guest {
-                    runtime::spawn(async move {
-                        if motion == Contact::Left { core.next_track().await; }
-                        else { core.prev_track().await; }
-                    });
-                }
-            }
-            return;
-        }
         // Mini-Player & Fullscreen Now Playing Controls
         if !self.now_playing_open && (motion == Contact::Up || tapped(self.ui.widget(cx, ids!(mini_open_hit)), actions, cx)) {
             self.slide_player(cx, true);
             if let Some(ref p) = self.last_cover_path {
                 let _ = self
                     .ui
-                    .image(cx, ids!(np_cover))
+                    .image(cx, ids!(art_current.np_cover))
                     .load_image_file_by_path_async(cx, p);
             }
             self.sync_ui(cx);
@@ -6068,6 +6086,7 @@ impl AppMain for App {
         }
         if let Event::NextFrame(ne) = event {
             self.lyrics_frame(cx, ne);
+            self.carousel_frame(cx, ne);
             if let Some(slide) = &mut self.slide {
                 if ne.set.contains(&slide.frame) {
                     let t = slide.progress(self.now_playing_open);
@@ -6086,6 +6105,7 @@ impl AppMain for App {
         }
         if matches!(event, Event::Resume | Event::Foreground) { winter::foreground(true); self.suspended = false; self.playback_stamp = None; self.ui.redraw(cx); }
         if matches!(event, Event::Background | Event::Pause) {
+            self.clear_carousel(cx);
             winter::foreground(false);
             self.suspended = true;
             if self.slide.is_some() || self.pull_height.is_some() { self.finish_slide(cx); }
@@ -6094,6 +6114,7 @@ impl AppMain for App {
             }
         }
         if self.tick_timer.is_event(event).is_some() {
+            self.check_carousel(cx);
             self.poll_login(cx);
             self.update_storage(cx);
             if self.metrics.enabled {

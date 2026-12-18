@@ -8,6 +8,8 @@ pub(crate) enum Contact {
     Right,
     Up,
     Down,
+    DragX(i32),
+    DropX(i32),
     Pull(i32),
     Release(i32),
 }
