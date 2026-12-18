@@ -2471,7 +2471,7 @@ range_eq_0 := SegBtn{ height: 42 idle.lbl.text: "16+" active.lbl.text: "16+" }
                                             }
                                         }
                                     }
-                                    press_pad := TouchPad{}
+                                    press_pad := TouchPad{pull_player: true}
                                 }
                                 btn_mini_like := TabItem{
                                     width: 44 height: 48
@@ -2716,7 +2716,7 @@ range_eq_0 := SegBtn{ height: 42 idle.lbl.text: "16+" active.lbl.text: "16+" }
                         drag_handle := View{
                             width: Fill height: 26 flow: Overlay
                             align: Center
-                            handle_pad := TouchPad{}
+                            handle_pad := TouchPad{pull_player: true}
                             RoundedView{ width: 38 height: 4 draw_bg.color: #x3c3c48 draw_bg.border_radius: 1.0 }
                         }
 
@@ -2791,7 +2791,7 @@ range_eq_0 := SegBtn{ height: 42 idle.lbl.text: "16+" active.lbl.text: "16+" }
                                     fit: ImageFit.Smallest
                                     draw_bg.border_radius: 12.0
                                 }
-                                press_pad := TouchPad{}
+                                press_pad := TouchPad{pull_player: true}
                             }
 
                             np_lyrics_stage := View{
@@ -3193,7 +3193,7 @@ impl Widget for ProgressLine {
     }
 }
 
-use crate::gestures::{classify_motion, Contact};
+use crate::gestures::{classify_motion, pull_destination, pull_offset, Axis, Contact};
 
 #[derive(Script, ScriptHook)]
 #[repr(C)]
@@ -3215,6 +3215,10 @@ pub struct TouchPad {
     #[redraw]
     #[live]
     draw_bg: DrawTouchPad,
+    #[live]
+    pull_player: bool,
+    #[rust]
+    axis: Axis,
     #[rust]
     area: Area,
     #[rust]
@@ -3227,6 +3231,7 @@ impl Widget for TouchPad {
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, _scope: &mut Scope) {
         match event.hits(cx, self.area) {
             Hit::FingerDown(fe) => {
+                self.axis = Axis::Pending;
                 self.origin = Some((fe.abs.x, fe.abs.y));
                 self.travel = 0.0;
                 self.draw_bg.pressed = 1.0;
@@ -3234,7 +3239,14 @@ impl Widget for TouchPad {
             }
             Hit::FingerMove(fe) => {
                 if let Some((x,y)) = self.origin {
-                    self.travel = self.travel.max((fe.abs.x-x).hypot(fe.abs.y-y));
+                    let (dx, dy) = (fe.abs.x - x, fe.abs.y - y);
+                    self.travel = self.travel.max(dx.hypot(dy));
+                    if self.pull_player && !REDUCE_MOTION.load(std::sync::atomic::Ordering::Relaxed) {
+                        self.axis.update(dx, dy);
+                        if self.axis == Axis::Vertical {
+                            cx.widget_action(self.uid, Contact::Pull(dy.round() as i32));
+                        }
+                    }
                     if self.travel > 12.0 && self.draw_bg.pressed > 0.0 {
                         self.draw_bg.pressed = 0.0;
                         self.area.redraw(cx);
@@ -3247,7 +3259,11 @@ impl Widget for TouchPad {
                 if let Some((x,y)) = self.origin.take() {
                     let dx = fe.abs.x-x;
                     let dy = fe.abs.y-y;
-                    let action = classify_motion(dx, dy, self.travel.max(dx.hypot(dy)), fe.is_over);
+                    let action = match self.axis {
+                        Axis::Vertical => Contact::Release(dy.round() as i32),
+                        Axis::Horizontal if dx.abs() <= dy.abs() * 1.5 => Contact::None,
+                        _ => classify_motion(dx, dy, self.travel.max(dx.hypot(dy)), fe.is_over),
+                    };
                     if action != Contact::None { cx.widget_action(self.uid, action); }
                 }
             }
@@ -3689,6 +3705,8 @@ pub struct App {
     #[rust]
     slide: Option<PlayerSlide>,
     #[rust]
+    pull_height: Option<f64>,
+    #[rust]
     lyrics_open: bool,
     #[rust]
     karaoke: karaoke::Karaoke,
@@ -3772,6 +3790,11 @@ fn slide_offset(progress: f64, height: f64) -> f64 {
     height * (1.0 - t * t * (3.0 - 2.0 * t))
 }
 
+// Invert smoothstep so releasing a direct drag never jumps to a new position.
+fn slide_progress(offset: f64, height: f64) -> f64 {
+    0.5 - (((2.0 * offset / height - 1.0).clamp(-1.0, 1.0)).asin() / 3.0).sin()
+}
+
 impl PlayerSlide {
     fn progress(&self, opening: bool) -> f64 {
         let elapsed = self.start.elapsed().as_secs_f64() / 0.24;
@@ -3781,7 +3804,7 @@ impl PlayerSlide {
 
 #[cfg(test)]
 mod transition_tests {
-    use super::slide_offset;
+    use super::{slide_offset, slide_progress};
 
     #[test]
     fn slide_is_bounded_and_reversible() {
@@ -3789,6 +3812,7 @@ mod transition_tests {
         assert_eq!(slide_offset(1.2, 600.0), 0.0);
         for i in 0..100 {
             let t = f64::from(i) / 100.0;
+            assert!((slide_progress(slide_offset(t, 600.0), 600.0) - t).abs() < 1e-8);
             assert!(slide_offset(t, 600.0) >= slide_offset(t + 0.01, 600.0));
             assert!((slide_offset(t, 600.0) + slide_offset(1.0 - t, 600.0) - 600.0).abs() < 1e-8);
         }
@@ -3880,6 +3904,7 @@ impl App {
 
     fn finish_slide(&mut self, cx: &mut Cx) {
         self.slide = None;
+        self.pull_height = None;
         self.move_player(cx, 0.0);
         self.ui.view(cx, ids!(player_shade)).set_visible(cx, false);
         self.ui.view(cx, ids!(shell_view)).set_visible(cx, !self.now_playing_open);
@@ -3894,6 +3919,10 @@ impl App {
             let source = if opening { ids!(shell_view) } else { ids!(now_playing_overlay) };
             (if opening { 0.0 } else { 1.0 }, self.ui.widget(cx, source).area().rect(cx).size.y)
         };
+        self.settle_player(cx, opening, from, height);
+    }
+
+    fn settle_player(&mut self, cx: &mut Cx, opening: bool, from: f64, height: f64) {
         self.now_playing_open = opening;
         if height <= 1.0 || self.suspended || REDUCE_MOTION.load(std::sync::atomic::Ordering::Relaxed) {
             self.finish_slide(cx);
@@ -3908,7 +3937,47 @@ impl App {
         });
     }
 
+    fn pull_player(&mut self, cx: &mut Cx, actions: &Actions) -> bool {
+        let control = if self.now_playing_open { ids!(np_cover_stage.press_pad) }
+            else { ids!(mini_open_hit.press_pad) };
+        let mut action = contact(self.ui.widget(cx, control), actions);
+        if self.now_playing_open && action == Contact::None {
+            action = contact(self.ui.widget(cx, ids!(handle_pad)), actions);
+        }
+        let (Contact::Pull(dy) | Contact::Release(dy)) = action else {
+            return self.pull_height.is_some();
+        };
+        let open = self.now_playing_open;
+        let height = match self.pull_height {
+            Some(height) => height,
+            None => {
+                let source = if open { ids!(now_playing_overlay) } else { ids!(shell_view) };
+                let h = self.ui.widget(cx, source).area().rect(cx).size.y;
+                if h <= 1.0 || (open && dy <= 0) || (!open && dy >= 0) { return true; }
+                self.pull_height = Some(h);
+                self.ui.view(cx, ids!(shell_view)).set_visible(cx, true);
+                self.ui.view(cx, ids!(player_shade)).set_visible(cx, true);
+                self.ui.view(cx, ids!(now_playing_overlay)).set_visible(cx, true);
+                h
+            }
+        };
+        let offset = pull_offset(open, f64::from(dy), height);
+        if matches!(action, Contact::Release(_)) {
+            self.pull_height = None;
+            let target = pull_destination(open, f64::from(dy), height);
+            self.settle_player(cx, target, slide_progress(offset, height), height);
+            if target { self.sync_ui(cx); }
+        } else {
+            self.move_player(cx, offset);
+        }
+        true
+    }
+
     fn go_back(&mut self, cx: &mut Cx) -> bool {
+        if self.pull_height.is_some() {
+            self.finish_slide(cx);
+            return true;
+        }
         if self.slide.is_some() {
             if self.now_playing_open { self.slide_player(cx, false); }
             return true;
@@ -5315,6 +5384,7 @@ impl MatchEvent for App {
     fn handle_actions(&mut self, cx: &mut Cx, actions: &Actions) {
         if self.slide.is_some() { return; }
         let _rt_guard = runtime::tokio_rt().enter();
+        if self.pull_player(cx, actions) { return; }
 
         if self.pending_track.is_some() {
             let next = tapped(self.ui.widget(cx, ids!(btn_next_up)), actions, cx);
@@ -6012,7 +6082,7 @@ impl AppMain for App {
         if matches!(event, Event::Background | Event::Pause) {
             winter::foreground(false);
             self.suspended = true;
-            if self.slide.is_some() { self.finish_slide(cx); }
+            if self.slide.is_some() || self.pull_height.is_some() { self.finish_slide(cx); }
             if let Some(core) = runtime::get_core() {
                 core.save_session_now();
             }
