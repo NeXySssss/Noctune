@@ -409,7 +409,16 @@ impl PlayerCore {
                 let raw = e.to_string();
                 let is_no_rights =
                     raw.contains("no-rights") || raw.contains("track-download-info-error");
-                let msg = if is_no_rights {
+                let has_plus = self
+                    .state
+                    .read()
+                    .account
+                    .as_ref()
+                    .map(|a| a.has_active_plus())
+                    .unwrap_or(true);
+                let msg = if is_no_rights && !has_plus {
+                    "Для прослушивания нужна подписка Яндекс Плюс".to_string()
+                } else if is_no_rights {
                     format!(
                         "«{}» заблокирован или недоступен в Яндекс Музыке (нет прав)",
                         track.title
@@ -425,7 +434,7 @@ impl PlayerCore {
                 tracing::error!("Track load failed ({}): {raw}", track.id);
                 {
                     let mut st = self.state.write();
-                    if is_no_rights {
+                    if is_no_rights && has_plus {
                         st.unavailable_track_ids.insert(track.id.clone());
                     }
                     st.is_buffering = false;
@@ -590,7 +599,25 @@ impl PlayerCore {
         });
     }
 
+    fn guard_jam_guest_transport(&self) -> bool {
+        if self.state.read().jam.role == crate::jam::JamRole::Guest {
+            self.emit(CoreNotification::Toast(
+                "Воспроизведением управляет хост Jam · треки можно добавить в очередь".into(),
+            ));
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn play(self: &Arc<Self>) {
+        if self.guard_jam_guest_transport() {
+            return;
+        }
+        self.play_internal();
+    }
+
+    pub(super) fn play_internal(self: &Arc<Self>) {
         if self.audio.snapshot().track_id.is_none() && self.state.read().current_track.is_some() {
             // Restored session hasn't loaded into the audio engine yet — load & play from saved timestamp!
             let generation = self.play_generation.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
@@ -631,6 +658,13 @@ impl PlayerCore {
     }
 
     pub fn pause(&self) {
+        if self.guard_jam_guest_transport() {
+            return;
+        }
+        self.pause_internal();
+    }
+
+    pub(super) fn pause_internal(&self) {
         self.audio.send(AudioCommand::SetPlaying(false));
         self.state.write().is_playing = false;
         self.save_session_now();
@@ -638,11 +672,14 @@ impl PlayerCore {
     }
 
     pub fn toggle_play_pause(self: &Arc<Self>) {
+        if self.guard_jam_guest_transport() {
+            return;
+        }
         let playing = self.state.read().is_playing;
         if playing {
-            self.pause();
+            self.pause_internal();
         } else {
-            self.play();
+            self.play_internal();
         }
     }
 
@@ -656,6 +693,13 @@ impl PlayerCore {
     }
 
     pub async fn seek_secs(&self, secs: f64) {
+        if self.guard_jam_guest_transport() {
+            return;
+        }
+        self.seek_secs_internal(secs).await;
+    }
+
+    pub(super) async fn seek_secs_internal(&self, secs: f64) {
         let dur = self.state.read().duration_secs;
         let clamped = if dur > 0.0 {
             secs.clamp(0.0, dur)
@@ -672,7 +716,10 @@ impl PlayerCore {
     }
 
     pub async fn next_track(self: &Arc<Self>) {
-        let next_idx = {
+        if self.guard_jam_guest_transport() {
+            return;
+        }
+        let mut next_idx = {
             let st = self.state.read();
             if st.queue.is_empty() {
                 None
@@ -684,10 +731,17 @@ impl PlayerCore {
                 None
             }
         };
+        if next_idx.is_none() && self.state.read().wave_active {
+            self.maybe_refill_rotor().await;
+            let st = self.state.read();
+            if st.queue_index + 1 < st.queue.len() {
+                next_idx = Some(st.queue_index + 1);
+            }
+        }
         if let Some(idx) = next_idx {
             self.state.write().queue_index = idx;
             self.play_current_index(true).await;
-        self.sync_mobile_browse_tree();
+            self.sync_mobile_browse_tree();
         } else {
             #[cfg(target_os = "android")]
             if self.rotor.read().is_none() {
@@ -700,11 +754,14 @@ impl PlayerCore {
                     return;
                 }
             }
-            self.pause();
+            self.pause_internal();
         }
     }
 
     pub async fn prev_track(self: &Arc<Self>) {
+        if self.guard_jam_guest_transport() {
+            return;
+        }
         let pos = self.state.read().position_secs;
         if pos > 4.0 {
             self.seek_secs(0.0).await;

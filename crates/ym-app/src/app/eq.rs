@@ -47,6 +47,7 @@ impl YmApp {
                         }
                     })
                     .on_click(cx.listener(move |this, _, _, cx| {
+                        this.confirm_reset_eq = false;
                         let next = EqSettings {
                             enabled: nm != "Плоский",
                             preamp_db: preamp,
@@ -80,7 +81,17 @@ impl YmApp {
         let mut faders_row = div()
             .id("eq_studio_faders_scroll")
             .flex_1()
+            .min_w_0()
             .overflow_x_scroll()
+            .on_scroll(|ev: &gpui::ScrollEvent, _, cx| {
+                let (dx, dy) = match ev.delta {
+                    gpui::ScrollDelta::Lines(d) => (d.x.abs(), d.y.abs()),
+                    gpui::ScrollDelta::Pixels(p) => (f32::from(p.x).abs(), f32::from(p.y).abs()),
+                };
+                if dx > dy && dx > 0.01 {
+                    cx.stop_propagation();
+                }
+            })
             .flex()
             .items_start()
             .gap(px(4.0))
@@ -89,13 +100,14 @@ impl YmApp {
         for i in 0..EQ_BANDS_HZ.len() {
             let label = EQ_BAND_LABELS[i];
             let db = gains_norm[i];
+            let disp_db = if db.abs() < 0.05 { 0.0 } else { db };
             let norm = ((db + 12.0) / 24.0).clamp(0.0, 1.0);
             let active_band = db.abs() > 0.1;
 
             faders_row = faders_row.child(
                 div()
                     .flex_shrink_0()
-                    .w(self.spx(30.0))
+                    .w(self.spx(34.0))
                     .flex()
                     .flex_col()
                     .items_center()
@@ -103,6 +115,9 @@ impl YmApp {
                     .child(
                         div()
                             .id(SharedString::from(format!("seq_db_{i}")))
+                            .px_0p5()
+                            .rounded(px(4.))
+                            .whitespace_nowrap()
                             .text_size(self.spx(10.0))
                             .font_weight(if active_band {
                                 FontWeight::BOLD
@@ -116,8 +131,21 @@ impl YmApp {
                             } else {
                                 theme::text_muted()
                             })
+                            .hover(|s| s.bg(theme::bg_chip()).text_color(theme::white()))
                             .cursor_pointer()
                             .on_click(cx.listener(move |this, _, _, cx| {
+                                this.confirm_reset_eq = false;
+                                let cur_db = this
+                                    .ui
+                                    .settings
+                                    .eq
+                                    .normalized_gains()
+                                    .get(i)
+                                    .copied()
+                                    .unwrap_or(0.0);
+                                if cur_db.abs() < 0.05 {
+                                    return;
+                                }
                                 let mut next = this.ui.settings.eq.clone();
                                 next.set_gain(i, 0.0);
                                 next.preset_name = "Свой".into();
@@ -125,7 +153,7 @@ impl YmApp {
                                 this.ui.settings.eq = next;
                                 cx.notify();
                             }))
-                            .child(format!("{:+.0}", db)),
+                            .child(format!("{:+.1}", disp_db)),
                     )
                     .child(vertical_eq_slider(
                         SharedString::from(format!("seq_f_{i}")),
@@ -133,9 +161,22 @@ impl YmApp {
                         fader_h,
                         active_band,
                         cx.listener(move |this, &ratio: &f32, _, cx| {
+                            this.confirm_reset_eq = false;
+                            let next_db =
+                                (((ratio * 24.0 - 12.0) * 10.0).round() / 10.0).clamp(-12.0, 12.0);
+                            let cur_db = this
+                                .ui
+                                .settings
+                                .eq
+                                .normalized_gains()
+                                .get(i)
+                                .copied()
+                                .unwrap_or(0.0);
+                            if this.ui.settings.eq.enabled && (next_db - cur_db).abs() < 0.05 {
+                                return;
+                            }
                             let mut next = this.ui.settings.eq.clone();
-                            let v = ((ratio * 24.0 - 12.0) * 2.0).round() / 2.0;
-                            next.set_gain(i, v);
+                            next.set_gain(i, next_db);
                             next.enabled = true;
                             next.preset_name = "Свой".into();
                             this.core.set_eq(next.clone());
@@ -185,7 +226,7 @@ impl YmApp {
                                 div()
                                     .text_xs()
                                     .text_color(theme::text_secondary())
-                                    .child("ISO 1/3 октавы (16 Гц — 20 кГц, Q=4.32) • Зажми ЛКМ и веди по фейдерам, чтобы рисовать АЧХ • Клик по числу dB сбрасывает полосу в 0"),
+                                    .child("32-полосный графический эквалайзер (16 Гц — 20 кГц) • Зажми ЛКМ и веди по фейдерам, чтобы рисовать АЧХ • Клик по числу dB сбрасывает полосу в 0"),
                             ),
                     )
                     .child(
@@ -194,17 +235,49 @@ impl YmApp {
                             .flex()
                             .items_center()
                             .gap_3()
-                            .child(self.action_chip(
-                                "seq_reset_all",
-                                "Сбросить в 0",
-                                cx.listener(|this, _, _, cx| {
-                                    let mut next = EqSettings::flat();
-                                    next.enabled = this.ui.settings.eq.enabled;
-                                    this.core.set_eq(next.clone());
-                                    this.ui.settings.eq = next;
-                                    cx.notify();
-                                }),
-                            ))
+                            .child({
+                                let confirming = self.confirm_reset_eq;
+                                let red = theme::danger_red();
+                                div()
+                                    .id("seq_reset_all")
+                                    .px_3()
+                                    .py_1p5()
+                                    .rounded_full()
+                                    .cursor_pointer()
+                                    .whitespace_nowrap()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .bg(if confirming { red } else { theme::bg_chip() })
+                                    .text_color(theme::white())
+                                    .hover(move |s| {
+                                        s.bg(if confirming {
+                                            red
+                                        } else {
+                                            theme::bg_chip_hover()
+                                        })
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if this.confirm_reset_eq {
+                                            this.confirm_reset_eq = false;
+                                            let mut next = EqSettings::flat();
+                                            next.enabled = this.ui.settings.eq.enabled;
+                                            this.core.set_eq(next.clone());
+                                            this.ui.settings.eq = next;
+                                            this.show_toast("Эквалайзер сброшен");
+                                        } else {
+                                            this.confirm_reset_eq = true;
+                                            this.show_toast(
+                                                "Нажми «Точно сбросить?» ещё раз, чтобы обнулить эквалайзер",
+                                            );
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child(if confirming {
+                                        "Точно сбросить?"
+                                    } else {
+                                        "Сбросить в 0"
+                                    })
+                            })
                             .child(
                                 div()
                                     .id("seq_toggle")
@@ -213,6 +286,7 @@ impl YmApp {
                                     .gap_2()
                                     .cursor_pointer()
                                     .on_click(cx.listener(|this, _, _, cx| {
+                                        this.confirm_reset_eq = false;
                                         let mut next = this.ui.settings.eq.clone();
                                         next.ensure_32();
                                         next.enabled = !next.enabled;
@@ -252,11 +326,12 @@ impl YmApp {
                             .gap_3()
                             .child(
                                 div()
-                                    .w(px(64.))
+                                    .w(self.spx(72.))
+                                    .whitespace_nowrap()
                                     .text_xs()
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(theme::text_secondary())
-                                    .child("Preamp"),
+                                    .child("Усиление"),
                             )
                             .child(bar_slider(
                                 "seq_preamp_sl",
@@ -266,10 +341,20 @@ impl YmApp {
                                 theme::bg_chip(),
                                 Some(240.0),
                                 cx.listener(|this, &ratio: &f32, _, cx| {
+                                    this.confirm_reset_eq = false;
+                                    let next_db = (((ratio * 18.0 - 12.0) * 10.0).round() / 10.0)
+                                        .clamp(-12.0, 6.0);
+                                    let cur_db = this.ui.settings.eq.preamp_db;
+                                    if this.ui.settings.eq.enabled
+                                        && (next_db - cur_db).abs() < 0.05
+                                    {
+                                        return;
+                                    }
                                     let mut next = this.ui.settings.eq.clone();
                                     next.ensure_32();
-                                    next.preamp_db = ((ratio * 18.0 - 12.0) * 2.0).round() / 2.0;
+                                    next.preamp_db = next_db;
                                     next.enabled = true;
+                                    next.preset_name = "Свой".into();
                                     this.core.set_eq(next.clone());
                                     this.ui.settings.eq = next;
                                     cx.notify();
@@ -278,18 +363,36 @@ impl YmApp {
                             .child(
                                 div()
                                     .id("seq_preamp_rst")
+                                    .px_2()
+                                    .py_1()
+                                    .rounded(px(6.))
+                                    .bg(theme::bg_chip())
+                                    .hover(|s| {
+                                        s.bg(theme::bg_chip_hover())
+                                            .text_color(theme::accent_gold())
+                                    })
                                     .text_xs()
                                     .font_weight(FontWeight::BOLD)
                                     .cursor_pointer()
                                     .text_color(theme::white())
                                     .on_click(cx.listener(|this, _, _, cx| {
+                                        this.confirm_reset_eq = false;
+                                        if this.ui.settings.eq.preamp_db.abs() < 0.05 {
+                                            return;
+                                        }
                                         let mut next = this.ui.settings.eq.clone();
+                                        next.ensure_32();
                                         next.preamp_db = 0.0;
+                                        next.preset_name = "Свой".into();
                                         this.core.set_eq(next.clone());
                                         this.ui.settings.eq = next;
                                         cx.notify();
                                     }))
-                                    .child(format!("{:+.1} dB", eq.preamp_db)),
+                                    .child(if eq.preamp_db.abs() > 0.05 {
+                                        format!("{:+.1} dB · сброс", eq.preamp_db)
+                                    } else {
+                                        format!("{:+.1} dB", eq.preamp_db)
+                                    }),
                             ),
                     ),
             )
@@ -321,7 +424,8 @@ impl YmApp {
                             .flex()
                             .items_start()
                             .gap_2()
-                            .child(div().pt(px(22.)).child(scale_col))
+                            .when(!eq.enabled, |d| d.opacity(0.45))
+                            .child(div().pt(self.spx(22.)).child(scale_col))
                             .child(faders_row),
                     ),
             )

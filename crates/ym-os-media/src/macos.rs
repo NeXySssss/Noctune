@@ -165,5 +165,5 @@ impl OsMediaController {
 }
 
 fn to_cstring(s: &str) -> CString {
-    CString::new(s.replace('\0', "")).unwrap_or_else(|_| CString::new("").unwrap())
+    CString::new(s.replace('\0', "")).unwrap_or_default()
 }

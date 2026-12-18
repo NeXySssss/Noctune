@@ -383,6 +383,11 @@ impl AudioEngine {
         self.shared.spectrum()
     }
 
+    /// Lock-free audio-thread beat onset counters and adaptive linear `[bass, mid, high]` bands.
+    pub fn audio_beat(&self) -> crate::sink::AudioBeatSnapshot {
+        self.shared.audio_beat()
+    }
+
     pub fn snapshot(&self) -> AudioTelemetry {
         let mut snap = self.telemetry.lock().clone();
         let total_frames =
@@ -816,14 +821,9 @@ fn decoder_loop(
                     // If this exact track was already preloaded for gapless, grab it instantly!
                     preload_gen = preload_gen.wrapping_add(1);
                     preload_inflight_id = None;
-                    let opened = if preloaded
-                        .as_ref()
-                        .map(|p| {
-                            p.req.track_id == req.track_id && p.req.media.same_source(&req.media)
-                        })
-                        .unwrap_or(false)
-                    {
-                        let mut d = preloaded.take().unwrap();
+                    let opened = if let Some(mut d) = preloaded.take_if(|p| {
+                        p.req.track_id == req.track_id && p.req.media.same_source(&req.media)
+                    }) {
                         if d.req.dj_analysis.is_none() {
                             d.req.dj_analysis = req.dj_analysis.clone();
                         }
@@ -1100,8 +1100,7 @@ fn decoder_loop(
                             || (manual_mix_now && (dec.decoded_secs() - tr.trigger_at_secs).abs() <= 3.0))
                 },
             );
-            if neural_ready {
-                let mut tr = pending_neural.take().unwrap();
+            if neural_ready && let Some(mut tr) = pending_neural.take() {
                 manual_mix_now = false;
                 // Grab a 60ms probe from Deck A (normalized) and correlate against the first 220ms
                 // of `tr.pcm_48k` (which starts with 100% raw Track A!) for 0.00ms entry lock!
@@ -1188,11 +1187,13 @@ fn decoder_loop(
             }
         }
 
-        // 2. Fallback: engage Dual-Deck DSP Club AI DJ / Crossfade transition if neural isn't armed
+        // 2. Fallback: engage Dual-Deck DSP Club AI DJ / Crossfade transition if neural isn't armed.
+        // Never self-mix a track into itself (e.g. Repeat One) — let it gapless-loop cleanly.
         if active_neural.is_none()
             && dj_proc.is_none()
             && (dj_cfg.enabled || crossfade_secs > 0.5 || manual_mix_now)
-            && let Some(ref mut next_dec) = preloaded {
+            && let Some(ref mut next_dec) = preloaded
+            && (dec.req.track_id != next_dec.req.track_id || manual_mix_now) {
                 let dur_a = dec.req.duration_ms as f64 / 1000.0;
                 let use_dj = dj_cfg.enabled || manual_mix_now;
                 let t_secs = if use_dj {
@@ -1279,11 +1280,15 @@ fn decoder_loop(
                     let fx_name = proc.fx_label.to_string();
                     let next_tid = next_dec.req.track_id.clone();
                     dj_proc = Some(proc);
-                    let mut t = telemetry.lock();
-                    t.dj_mixing = true;
-                    t.dj_mix_progress = 0.0;
-                    t.dj_active_fx = fx_name;
-                    t.dj_next_track_id = Some(next_tid);
+                    // Only surface the "⚡ AI DJ" HUD banner when AI DJ is actually enabled;
+                    // plain crossfade blends smoothly without claiming to be AI DJ.
+                    if use_dj {
+                        let mut t = telemetry.lock();
+                        t.dj_mixing = true;
+                        t.dj_mix_progress = 0.0;
+                        t.dj_active_fx = fx_name;
+                        t.dj_next_track_id = Some(next_tid);
+                    }
                 }
             }
 
@@ -1324,7 +1329,9 @@ fn decoder_loop(
 
             // Reached the final 60ms exit needle — run sample-accurate cross-correlation against
             // Deck B (~420ms window around `resume_b_at_secs`) so exit has 0.00ms beat jump & 0.00 dB jump!
-            let finished_np = active_neural.take().unwrap();
+            let Some(finished_np) = active_neural.take() else {
+                continue;
+            };
             let tail_slice = &finished_np.transition.pcm_48k[finished_np.offset..];
 
             if let Some(mut next_dec) = preloaded.take() {

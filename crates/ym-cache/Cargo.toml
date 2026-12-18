@@ -19,3 +19,6 @@ sha2.workspace = true
 hex.workspace = true
 ym-api = { path = "../ym-api" }
 ym-audio = { path = "../ym-audio" }
+
+[lints]
+workspace = true

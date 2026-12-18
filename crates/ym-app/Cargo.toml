@@ -44,3 +44,6 @@ gpui_platform = "0.3.0"
 raw-window-handle = "0.6"
 tray-icon = { version = "0.21.3", default-features = false }
 windows-sys = { version = "0.61", features = ["Win32_UI_WindowsAndMessaging"] }
+
+[lints]
+workspace = true

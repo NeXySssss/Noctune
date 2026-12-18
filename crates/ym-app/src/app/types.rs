@@ -1,7 +1,7 @@
 use crate::icons::{icon, Icon};
 use crate::theme;
 use crate::widgets::soft_card_shadow;
-use gpui::{div, point, prelude::*, px, rgba, Context, FontWeight, ScrollHandle, Window};
+use gpui::{div, point, prelude::*, px, Context, FontWeight, ScrollHandle, Window};
 use ym_api::{Album, Playlist, Track};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -17,6 +17,7 @@ pub enum Page {
     Modules,
     Stats,
     Eq,
+    Profile,
     Settings,
 }
 
@@ -64,7 +65,7 @@ pub enum CollectionTab {
     Offline,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RightTab {
     Menu,
     Library,
@@ -72,6 +73,35 @@ pub enum RightTab {
     Queue,
     Lyrics,
     Eq,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct HistoryEntry {
+    pub(super) page: Page,
+    pub(super) scroll_y: f32,
+    pub(super) search_tab: SearchTab,
+    pub(super) track_tag_filter: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub(super) enum ToastUndoAction {
+    Dislike {
+        track: Track,
+        was_liked: bool,
+    },
+    Unlike {
+        track: Track,
+    },
+    ClearQueue {
+        upcoming: Vec<Track>,
+    },
+    RemoveQueueTrack {
+        track: Track,
+    },
+    AiPlaylistRemove {
+        track: ym_core::AiPlaylistTrack,
+        index: usize,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -141,6 +171,8 @@ pub(super) struct TrackContextMenu {
     pub(super) track: Track,
     pub(super) index: usize,
     pub(super) removable_playlist_kind: Option<u64>,
+    pub(super) queue_index: Option<usize>,
+    pub(super) queue_revision: Option<u64>,
     pub(super) x: f32,
     pub(super) y: f32,
 }
@@ -172,7 +204,7 @@ impl Render for DragPreview {
             .py_2()
             .max_w(px(240.))
             .rounded(px(9.))
-            .bg(rgba(0x282828ee))
+            .bg(theme::with_alpha(theme::bg_popover(), 0.93))
             .border_1()
             .border_color(theme::accent_gold())
             .shadow(soft_card_shadow())
@@ -226,6 +258,15 @@ pub(super) struct FolderPopover {
 #[derive(Debug, Clone)]
 pub(super) struct FolderContextMenu {
     pub(super) folder_id: String,
+    pub(super) x: f32,
+    pub(super) y: f32,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct ArtistContextMenu {
+    pub(super) artist_id: String,
+    pub(super) artist_name: String,
+    pub(super) cover_url: Option<String>,
     pub(super) x: f32,
     pub(super) y: f32,
 }
@@ -291,6 +332,9 @@ pub(super) enum ActiveField {
     None,
     Search,
     LikesFilter,
+    PlaylistFilter,
+    OfflineFilter,
+    PlaylistPickerNew,
     WaveStationSearch,
     MultivibeJoin,
     AiPlaylistPrompt,
@@ -332,7 +376,7 @@ impl SmoothScroll {
     pub(super) fn on_wheel(&mut self, ev: &gpui::ScrollEvent) -> bool {
         let dy = match ev.delta {
             gpui::ScrollDelta::Lines(d) => d.y * 68.0,
-            gpui::ScrollDelta::Pixels(p) => f32::from(p.y) * 1.15,
+            gpui::ScrollDelta::Pixels(p) => f32::from(p.y),
         };
         if dy.abs() < 0.05 {
             return false;
@@ -369,6 +413,19 @@ impl SmoothScroll {
         self.target_y = 0.0;
         self.active_y = false;
         self.handle.set_offset(point(px(0.), px(0.)));
+    }
+
+    pub(super) fn set_y(&mut self, y: f32) {
+        let clamped = y.min(0.0);
+        self.target_y = clamped;
+        self.active_y = false;
+        self.handle.set_offset(point(px(0.), px(clamped)));
+    }
+
+    pub(super) fn scroll_to_smooth(&mut self, y: f32) {
+        let cur_y = f32::from(self.handle.offset().y);
+        self.target_y = y.min(0.0);
+        self.active_y = (self.target_y - cur_y).abs() > 0.5;
     }
 }
 

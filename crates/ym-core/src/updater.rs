@@ -7,7 +7,7 @@ use std::time::Duration;
 pub const GITHUB_REPO: &str = "NeXySssss/Noctune";
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpdateInfo {
     pub version: String,
     pub tag: String,
@@ -16,9 +16,23 @@ pub struct UpdateInfo {
     pub size_bytes: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdateCheckOutcome {
+    /// A newer release with an installable asset for the current OS is ready.
+    Available(UpdateInfo),
+    /// Already on the newest published release.
+    UpToDate,
+    /// A newer tag exists on GitHub, but no matching binary/archive for this OS is uploaded yet.
+    PendingPlatformAsset { version: String },
+}
+
 #[derive(Debug, Deserialize)]
 struct GhRelease {
     tag_name: String,
+    #[serde(default)]
+    draft: bool,
+    #[serde(default)]
+    prerelease: bool,
     #[serde(default)]
     assets: Vec<GhAsset>,
 }
@@ -31,7 +45,7 @@ struct GhAsset {
     size: u64,
 }
 
-/// Remove `.old` backup left behind after a self-update on Windows/macOS.
+/// Remove `.old` / `.new` backup leftovers after a self-update on Windows/macOS.
 pub fn cleanup_old_binary() {
     let Ok(exe) = std::env::current_exe() else {
         return;
@@ -42,9 +56,11 @@ pub fn cleanup_old_binary() {
     }
     #[cfg(target_os = "macos")]
     if let Some(app_bundle) = find_macos_app_bundle(&exe) {
-        let old_app = app_bundle.with_extension("app.old");
-        if old_app.exists() {
-            let _ = std::fs::remove_dir_all(&old_app);
+        for ext in ["app.old", "app.new"] {
+            let leftover = app_bundle.with_extension(ext);
+            if leftover.exists() {
+                let _ = std::fs::remove_dir_all(&leftover);
+            }
         }
     }
 }
@@ -66,79 +82,257 @@ pub fn is_newer_version(remote_tag: &str, current: &str) -> bool {
     }
 }
 
-fn pick_platform_asset(assets: &[GhAsset]) -> Option<&GhAsset> {
-    #[cfg(target_os = "linux")]
-    {
-        assets
-            .iter()
-            .find(|a| a.name.contains("linux") && a.name.ends_with(".tar.gz"))
-            .or_else(|| assets.iter().find(|a| a.name.contains("linux")))
-    }
-    #[cfg(target_os = "windows")]
-    {
-        assets
-            .iter()
-            .find(|a| a.name.contains("windows") && a.name.ends_with(".zip"))
-            .or_else(|| assets.iter().find(|a| a.name.ends_with(".exe")))
-    }
-    #[cfg(target_os = "macos")]
-    {
-        assets
-            .iter()
-            .find(|a| a.name.contains("macos") && a.name.ends_with(".zip"))
-            .or_else(|| assets.iter().find(|a| a.name.contains("macos")))
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
-    {
-        let _ = assets;
-        None
+#[derive(Clone, Copy)]
+enum TargetPlatform {
+    Linux,
+    Windows,
+    MacOs,
+    Other,
+}
+
+fn current_platform() -> TargetPlatform {
+    match std::env::consts::OS {
+        "linux" => TargetPlatform::Linux,
+        "windows" => TargetPlatform::Windows,
+        "macos" => TargetPlatform::MacOs,
+        _ => TargetPlatform::Other,
     }
 }
 
-/// Check GitHub Releases (`releases/latest`) for a newer version matching the current OS.
-pub async fn check_for_update() -> Result<Option<UpdateInfo>> {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(15))
-        .user_agent(format!("noctune/{CURRENT_VERSION}"))
-        .build()?;
+fn pick_asset_for_platform(assets: &[GhAsset], platform: TargetPlatform) -> Option<&GhAsset> {
+    let matches = |a: &GhAsset, needle: &str, suffix: &str| {
+        let lower = a.name.to_ascii_lowercase();
+        lower.contains(needle) && lower.ends_with(suffix)
+    };
+    match platform {
+        TargetPlatform::Linux => assets
+            .iter()
+            .find(|a| matches(a, "linux", ".tar.gz"))
+            .or_else(|| {
+                assets
+                    .iter()
+                    .find(|a| a.name.to_ascii_lowercase().contains("linux"))
+            }),
+        TargetPlatform::Windows => assets
+            .iter()
+            .find(|a| matches(a, "windows", ".zip"))
+            .or_else(|| {
+                assets
+                    .iter()
+                    .find(|a| a.name.to_ascii_lowercase().ends_with(".exe"))
+            }),
+        TargetPlatform::MacOs => assets
+            .iter()
+            .find(|a| matches(a, "macos", ".zip"))
+            .or_else(|| {
+                assets
+                    .iter()
+                    .find(|a| a.name.to_ascii_lowercase().contains("macos"))
+            }),
+        TargetPlatform::Other => None,
+    }
+}
 
-    let url = format!("https://api.github.com/repos/{GITHUB_REPO}/releases/latest");
+fn candidate_asset_names(platform: TargetPlatform) -> &'static [&'static str] {
+    match platform {
+        TargetPlatform::Linux => &[
+            "noctune-linux-x86_64.tar.gz",
+            "ym-native-linux-x86_64.tar.gz",
+        ],
+        TargetPlatform::Windows => &[
+            "noctune-windows-x64-portable.zip",
+            "ym-native-windows-x64-portable.zip",
+        ],
+        TargetPlatform::MacOs => &[
+            "noctune-macos-arm64.zip",
+            "ym-native-macos-arm64.zip",
+            "ym-native-macos-universal.zip",
+        ],
+        TargetPlatform::Other => &[],
+    }
+}
+
+fn clean_version(tag: &str) -> String {
+    tag.trim().trim_start_matches(['v', 'V']).to_string()
+}
+
+fn select_best_release(
+    releases: &[GhRelease],
+    current: &str,
+    platform: TargetPlatform,
+) -> UpdateCheckOutcome {
+    let mut ranked: Vec<((u64, u64, u64), &GhRelease)> = releases
+        .iter()
+        .filter(|r| !r.draft && !r.prerelease)
+        .filter_map(|r| parse_semver(&r.tag_name).map(|sv| (sv, r)))
+        .collect();
+    ranked.sort_by_key(|a| std::cmp::Reverse(a.0));
+
+    let mut newest_pending: Option<String> = None;
+    for (_, rel) in ranked {
+        if !is_newer_version(&rel.tag_name, current) {
+            break;
+        }
+        if let Some(asset) = pick_asset_for_platform(&rel.assets, platform) {
+            return UpdateCheckOutcome::Available(UpdateInfo {
+                version: clean_version(&rel.tag_name),
+                tag: rel.tag_name.clone(),
+                asset_name: asset.name.clone(),
+                download_url: asset.browser_download_url.clone(),
+                size_bytes: asset.size,
+            });
+        }
+        if newest_pending.is_none() {
+            newest_pending = Some(clean_version(&rel.tag_name));
+        }
+    }
+
+    match newest_pending {
+        Some(version) => UpdateCheckOutcome::PendingPlatformAsset { version },
+        None => UpdateCheckOutcome::UpToDate,
+    }
+}
+
+fn parse_atom_release_tags(xml: &str) -> Vec<String> {
+    let mut tags = Vec::new();
+    let needle = "/releases/tag/";
+    let mut rest = xml;
+    while let Some(pos) = rest.find(needle) {
+        rest = &rest[pos + needle.len()..];
+        let end = rest
+            .find(['"', '\'', '<', ' ', '\n', '\r', '&', '?'])
+            .unwrap_or(rest.len());
+        let tag = rest[..end].trim();
+        if !tag.is_empty() && parse_semver(tag).is_some() && !tags.iter().any(|t| t == tag) {
+            tags.push(tag.to_string());
+        }
+        rest = &rest[end..];
+    }
+    tags.sort_by_key(|a| std::cmp::Reverse(parse_semver(a)));
+    tags
+}
+
+async fn check_via_github_api(
+    client: &reqwest::Client,
+    platform: TargetPlatform,
+) -> Result<UpdateCheckOutcome> {
+    let url = format!("https://api.github.com/repos/{GITHUB_REPO}/releases?per_page=15");
     let resp = client
         .get(&url)
         .header("Accept", "application/vnd.github+json")
         .send()
         .await
-        .context("Не удалось связаться с GitHub Releases")?;
+        .context("Не удалось связаться с GitHub API")?;
 
     if resp.status().as_u16() == 404 {
-        return Ok(None);
+        return Ok(UpdateCheckOutcome::UpToDate);
     }
     if !resp.status().is_success() {
         anyhow::bail!("GitHub API ответил статусом {}", resp.status());
     }
 
-    let rel: GhRelease = resp.json().await?;
-    if !is_newer_version(&rel.tag_name, CURRENT_VERSION) {
-        return Ok(None);
-    }
+    let releases: Vec<GhRelease> = resp.json().await?;
+    Ok(select_best_release(&releases, CURRENT_VERSION, platform))
+}
 
-    let Some(asset) = pick_platform_asset(&rel.assets) else {
-        return Ok(None);
+/// Zero-rate-limit fallback via `github.com/releases.atom` + direct asset `HEAD` probe.
+/// Keeps updates working reliably even behind shared VPN / CGNAT IPs where `api.github.com`
+/// returns HTTP 403 rate limit exceeded.
+async fn check_via_web_fallback(
+    client: &reqwest::Client,
+    platform: TargetPlatform,
+) -> Result<UpdateCheckOutcome> {
+    let atom_url = format!("https://github.com/{GITHUB_REPO}/releases.atom");
+    let mut tags = match client.get(&atom_url).send().await {
+        Ok(resp) if resp.status().is_success() => {
+            let body = resp.text().await.unwrap_or_default();
+            parse_atom_release_tags(&body)
+        }
+        _ => Vec::new(),
     };
 
-    let version = rel
-        .tag_name
-        .trim()
-        .trim_start_matches(['v', 'V'])
-        .to_string();
+    if tags.is_empty() {
+        let no_redirect = reqwest::Client::builder()
+            .timeout(Duration::from_secs(15))
+            .redirect(reqwest::redirect::Policy::none())
+            .user_agent(format!("noctune/{CURRENT_VERSION}"))
+            .build()?;
+        let latest_url = format!("https://github.com/{GITHUB_REPO}/releases/latest");
+        let resp = no_redirect
+            .head(&latest_url)
+            .send()
+            .await
+            .context("Не удалось связаться с GitHub Releases")?;
+        if let Some(loc) = resp.headers().get("location").and_then(|v| v.to_str().ok())
+            && let Some((_, tag)) = loc.rsplit_once("/releases/tag/")
+        {
+            let tag = tag.trim();
+            if parse_semver(tag).is_some() {
+                tags.push(tag.to_string());
+            }
+        }
+    }
 
-    Ok(Some(UpdateInfo {
-        version,
-        tag: rel.tag_name,
-        asset_name: asset.name.clone(),
-        download_url: asset.browser_download_url.clone(),
-        size_bytes: asset.size,
-    }))
+    let candidates = candidate_asset_names(platform);
+    let mut newest_pending: Option<String> = None;
+
+    for tag in tags
+        .into_iter()
+        .filter(|t| is_newer_version(t, CURRENT_VERSION))
+        .take(5)
+    {
+        for &asset_name in candidates {
+            let download_url =
+                format!("https://github.com/{GITHUB_REPO}/releases/download/{tag}/{asset_name}");
+            if let Ok(head) = client.head(&download_url).send().await
+                && head.status().is_success()
+            {
+                let size_bytes = head
+                    .headers()
+                    .get(reqwest::header::CONTENT_LENGTH)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or(0);
+                return Ok(UpdateCheckOutcome::Available(UpdateInfo {
+                    version: clean_version(&tag),
+                    tag,
+                    asset_name: asset_name.to_string(),
+                    download_url,
+                    size_bytes,
+                }));
+            }
+        }
+        if newest_pending.is_none() {
+            newest_pending = Some(clean_version(&tag));
+        }
+    }
+
+    Ok(match newest_pending {
+        Some(version) => UpdateCheckOutcome::PendingPlatformAsset { version },
+        None => UpdateCheckOutcome::UpToDate,
+    })
+}
+
+/// Check GitHub Releases for the newest installable version matching the current OS.
+/// Scans recent releases (so a partial/in-progress latest release without this OS's asset
+/// never hides an older installable update or lies "up to date") and automatically falls
+/// back to rate-limit-free `github.com` endpoints if `api.github.com` returns 403/429.
+pub async fn check_for_update() -> Result<UpdateCheckOutcome> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .user_agent(format!("noctune/{CURRENT_VERSION}"))
+        .build()?;
+    let platform = current_platform();
+
+    match check_via_github_api(&client, platform).await {
+        Ok(outcome) => Ok(outcome),
+        Err(api_err) => {
+            tracing::warn!("GitHub API update check failed ({api_err:#}), trying github.com fallback");
+            check_via_web_fallback(&client, platform).await.map_err(|fb_err| {
+                anyhow::anyhow!("Не удалось проверить обновления ({api_err}; fallback: {fb_err})")
+            })
+        }
+    }
 }
 
 /// Download the release asset with progress, atomically replace the running binary/app,
@@ -240,7 +434,7 @@ fn apply_archive_and_relaunch(archive_path: &Path, tmp_dir: &Path) -> Result<()>
     let staged = exe_dir.join(format!(".noctune.update.{}", std::process::id()));
     std::fs::copy(&new_bin, &staged).with_context(|| {
         format!(
-            "Нет прав на запись в {} (установите обновление вручную)",
+            "Нет прав на запись в {} (установи обновление вручную)",
             exe_dir.display()
         )
     })?;
@@ -342,12 +536,26 @@ fn apply_archive_and_relaunch(archive_path: &Path, tmp_dir: &Path) -> Result<()>
     };
 
     if let Some(cur_app) = find_macos_app_bundle(&exe) {
+        // Stage next to `cur_app` first so the final swap is always same-filesystem atomic
+        // even when `/Applications` or user's folder is on a separate volume from `/var/folders`.
+        let staged_app = cur_app.with_extension("app.new");
         let old_app = cur_app.with_extension("app.old");
+        let _ = std::fs::remove_dir_all(&staged_app);
         let _ = std::fs::remove_dir_all(&old_app);
+        let stage_status = std::process::Command::new("/usr/bin/ditto")
+            .arg(&new_app)
+            .arg(&staged_app)
+            .status()
+            .context("Нет прав на запись рядом с Noctune.app (перемести в /Applications)")?;
+        if !stage_status.success() {
+            let _ = std::fs::remove_dir_all(&staged_app);
+            anyhow::bail!("Нет прав на запись рядом с Noctune.app (перемести в /Applications)");
+        }
         std::fs::rename(&cur_app, &old_app)
-            .context("Нет прав на замену Noctune.app (переместите в /Applications)")?;
-        if let Err(e) = std::fs::rename(&new_app, &cur_app) {
+            .context("Нет прав на замену Noctune.app (перемести в /Applications)")?;
+        if let Err(e) = std::fs::rename(&staged_app, &cur_app) {
             let _ = std::fs::rename(&old_app, &cur_app);
+            let _ = std::fs::remove_dir_all(&staged_app);
             return Err(e.into());
         }
         let _ = std::fs::remove_dir_all(&old_app);
@@ -383,6 +591,14 @@ fn apply_archive_and_relaunch(archive_path: &Path, tmp_dir: &Path) -> Result<()>
 mod tests {
     use super::*;
 
+    fn mk_asset(name: &str) -> GhAsset {
+        GhAsset {
+            name: name.to_string(),
+            browser_download_url: format!("https://example.invalid/{name}"),
+            size: 1234,
+        }
+    }
+
     #[test]
     fn test_semver_comparison() {
         assert!(is_newer_version("v0.2.0", "0.1.0"));
@@ -391,5 +607,82 @@ mod tests {
         assert!(!is_newer_version("v0.2.0", "0.2.0"));
         assert!(!is_newer_version("v0.1.9", "0.2.0"));
         assert!(!is_newer_version("windows-portable", "0.1.0"));
+    }
+
+    #[test]
+    fn select_best_release_falls_back_when_latest_lacks_platform_asset() {
+        let releases = vec![
+            GhRelease {
+                tag_name: "v0.9.0".into(),
+                draft: true,
+                prerelease: false,
+                assets: vec![mk_asset("noctune-macos-arm64.zip")],
+            },
+            GhRelease {
+                tag_name: "v0.8.0".into(),
+                draft: false,
+                prerelease: false,
+                assets: vec![
+                    mk_asset("noctune-linux-x86_64.tar.gz"),
+                    mk_asset("noctune-windows-x64-portable.zip"),
+                ],
+            },
+            GhRelease {
+                tag_name: "v0.7.4".into(),
+                draft: false,
+                prerelease: false,
+                assets: vec![
+                    mk_asset("noctune-linux-x86_64.tar.gz"),
+                    mk_asset("noctune-macos-arm64.zip"),
+                    mk_asset("noctune-windows-x64-portable.zip"),
+                ],
+            },
+        ];
+
+        // macOS user on v0.5.0 must still see v0.7.4 even while v0.8.0 lacks macOS asset!
+        let from_05 = select_best_release(&releases, "0.5.0", TargetPlatform::MacOs);
+        assert!(
+            matches!(from_05, UpdateCheckOutcome::Available(ref i) if i.version == "0.7.4"),
+            "expected v0.7.4 fallback for macOS v0.5.0, got {from_05:?}"
+        );
+
+        // macOS user already on v0.7.4 must be told v0.8.0 build is pending, NOT "up to date"!
+        let from_074 = select_best_release(&releases, "0.7.4", TargetPlatform::MacOs);
+        assert_eq!(
+            from_074,
+            UpdateCheckOutcome::PendingPlatformAsset {
+                version: "0.8.0".into()
+            }
+        );
+
+        // Linux user on v0.5.0 gets v0.8.0 directly (and ignores draft v0.9.0)
+        let linux_05 = select_best_release(&releases, "0.5.0", TargetPlatform::Linux);
+        assert!(
+            matches!(linux_05, UpdateCheckOutcome::Available(ref i) if i.version == "0.8.0"),
+            "expected v0.8.0 for Linux, got {linux_05:?}"
+        );
+
+        // Linux user on v0.8.0 is genuinely up to date
+        assert_eq!(
+            select_best_release(&releases, "0.8.0", TargetPlatform::Linux),
+            UpdateCheckOutcome::UpToDate
+        );
+    }
+
+    #[test]
+    fn parse_atom_release_tags_extracts_and_sorts_semver_descending() {
+        let xml = r#"
+            <feed>
+              <entry><link href="https://github.com/NeXySssss/Noctune/releases/tag/v0.7.4"/></entry>
+              <entry><link href="https://github.com/NeXySssss/Noctune/releases/tag/v0.8.0"/></entry>
+              <entry><link href="https://github.com/NeXySssss/Noctune/releases/tag/v0.8.0"/></entry>
+              <entry><link href="https://github.com/NeXySssss/Noctune/releases/tag/nightly"/></entry>
+              <entry><link href="https://github.com/NeXySssss/Noctune/releases/tag/v0.5.0"/></entry>
+            </feed>
+        "#;
+        assert_eq!(
+            parse_atom_release_tags(xml),
+            vec!["v0.8.0", "v0.7.4", "v0.5.0"]
+        );
     }
 }

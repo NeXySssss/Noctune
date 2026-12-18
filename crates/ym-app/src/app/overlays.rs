@@ -4,12 +4,174 @@ use crate::icons::{icon, Icon};
 use crate::theme::{self};
 use crate::widgets::soft_card_shadow;
 use gpui::{
-    div, prelude::*, px, rgb, rgba,
-    Context, FontWeight, MouseButton, SharedString, Window,
+    div, prelude::*, px, rgba,
+    Context, FontWeight, Hsla, MouseButton, PathPromptOptions, SharedString, Window,
 };
-use ym_api::Track;
+use ym_api::{Album, Artist, Playlist, Track};
 
 impl YmApp {
+    fn resolve_album_for_menu(
+        &self,
+        album_id: &str,
+        original_title: &str,
+        cover_url: Option<&str>,
+    ) -> Album {
+        if let Some(alb) = self.ui.liked_albums.iter().find(|a| a.id == album_id) {
+            return alb.clone();
+        }
+        if let Some(ref d) = self.album_detail
+            && d.id == album_id
+        {
+            return Album {
+                id: d.id.clone(),
+                title: d.title.clone(),
+                year: d.year,
+                genre: d.genre.clone(),
+                track_count: Some(d.all_tracks().len() as u32),
+                cover_uri: d.cover_uri.clone(),
+                artists: d.artists.clone(),
+                ..Default::default()
+            };
+        }
+        if let Some(ref a) = self.artist_detail
+            && let Some(alb) = a
+                .albums
+                .iter()
+                .chain(a.also_albums.iter())
+                .find(|alb| alb.id == album_id)
+        {
+            return alb.clone();
+        }
+        for block in &self.landing_blocks {
+            if let HomeBlock::Albums { items, .. } = block
+                && let Some(alb) = items.iter().find(|a| a.id == album_id)
+            {
+                return alb.clone();
+            }
+        }
+        if let Some(ref sr) = self.search_result
+            && let Some(ref ab) = sr.albums
+            && let Some(alb) = ab.results.iter().find(|a| a.id == album_id)
+        {
+            return alb.clone();
+        }
+        Album {
+            id: album_id.to_string(),
+            title: original_title.to_string(),
+            og_image: cover_url.map(str::to_string),
+            ..Default::default()
+        }
+    }
+
+    fn resolve_playlist_for_menu(
+        &self,
+        owner_uid: u64,
+        kind: u64,
+        original_title: &str,
+        cover_url: Option<&str>,
+    ) -> Playlist {
+        if let Some(pl) = self
+            .ui
+            .playlists
+            .iter()
+            .find(|p| p.owner_uid() == owner_uid && p.kind == kind)
+        {
+            return pl.clone();
+        }
+        if let Some(ref pl) = self.playlist_detail
+            && pl.owner_uid() == owner_uid
+            && pl.kind == kind
+        {
+            return pl.clone();
+        }
+        for block in &self.landing_blocks {
+            if let HomeBlock::Playlists { items, .. } = block
+                && let Some(pl) = items
+                    .iter()
+                    .find(|p| p.owner_uid() == owner_uid && p.kind == kind)
+            {
+                return pl.clone();
+            }
+        }
+        if let Some(ref sr) = self.search_result
+            && let Some(ref pb) = sr.playlists
+            && let Some(pl) = pb
+                .results
+                .iter()
+                .find(|p| p.owner_uid() == owner_uid && p.kind == kind)
+        {
+            return pl.clone();
+        }
+        Playlist {
+            uid: owner_uid,
+            kind,
+            title: original_title.to_string(),
+            og_image: cover_url.map(str::to_string),
+            ..Default::default()
+        }
+    }
+
+    fn resolve_artist_for_menu(
+        &self,
+        artist_id: &str,
+        artist_name: &str,
+        cover_url: Option<&str>,
+    ) -> Artist {
+        if let Some(art) = self.ui.liked_artists.iter().find(|a| a.id == artist_id) {
+            return art.clone();
+        }
+        if let Some(ref d) = self.artist_detail {
+            if d.artist.id == artist_id {
+                return d.artist.clone();
+            }
+            if let Some(sim) = d.similar_artists.iter().find(|a| a.id == artist_id) {
+                return sim.clone();
+            }
+        }
+        if let Some(ref sr) = self.search_result
+            && let Some(ref ab) = sr.artists
+            && let Some(art) = ab.results.iter().find(|a| a.id == artist_id)
+        {
+            return art.clone();
+        }
+        Artist {
+            id: artist_id.to_string(),
+            name: artist_name.to_string(),
+            og_image: cover_url.map(str::to_string),
+            ..Default::default()
+        }
+    }
+
+    fn ensure_library_item_saved(&self, key: &str, original_title: &str, cover_url: Option<&str>) {
+        if let Some(alb_id) = key.strip_prefix("alb:") {
+            if !self.ui.liked_albums.iter().any(|a| a.id == alb_id) {
+                let alb = self.resolve_album_for_menu(alb_id, original_title, cover_url);
+                let c = self.core.clone();
+                self.rt.spawn(async move {
+                    c.ensure_album_liked(alb).await;
+                });
+            }
+        } else if let Some(rest) = key.strip_prefix("pl:")
+            && let Some((o_str, k_str)) = rest.split_once(':')
+            && let (Ok(owner), Ok(kind)) = (o_str.parse::<u64>(), k_str.parse::<u64>())
+        {
+            let my_uid = self.ui.account.as_ref().map(|a| a.account.uid);
+            if my_uid != Some(owner)
+                && !self
+                    .ui
+                    .playlists
+                    .iter()
+                    .any(|p| p.owner_uid() == owner && p.kind == kind)
+            {
+                let pl = self.resolve_playlist_for_menu(owner, kind, original_title, cover_url);
+                let c = self.core.clone();
+                self.rt.spawn(async move {
+                    c.ensure_playlist_liked(pl).await;
+                });
+            }
+        }
+    }
+
     pub(super) fn render_context_menu(
         &self,
         menu: &TrackContextMenu,
@@ -18,6 +180,12 @@ impl YmApp {
         let track = &menu.track;
         let idx = menu.index;
         let removable_playlist_kind = menu.removable_playlist_kind;
+        let removable_queue_item = menu
+            .queue_index
+            .zip(menu.queue_revision)
+            .filter(|&(qi, _)| qi != self.ui.queue_index);
+        let liked = self.ui.liked_ids.contains(&track.id);
+        let disliked = self.ui.disliked_ids.contains(&track.id);
         let offline = self.ui.offline_ids.contains(&track.id);
         let mods = &self.ui.settings.modules;
         let is_current_track = self
@@ -36,30 +204,64 @@ impl YmApp {
             .first()
             .map(|a| a.name.trim().to_string())
             .filter(|s| !s.is_empty());
+        let first_album_id = track.album_id().map(str::to_string);
         let cur_rating = self.ui.track_ratings.get(&track.id).copied().unwrap_or(0);
+        let existing_tags: Vec<String> = self
+            .ui
+            .track_tags
+            .get(&track.id)
+            .cloned()
+            .unwrap_or_default();
         let existing_override = mods
             .local_audio_overrides
             .get(&track.id)
             .cloned()
             .unwrap_or_default();
         let has_override = !existing_override.is_empty();
+        let track_blocked = mods.blocked_tracks.iter().any(|id| id == &track.id);
+        let artist_blocked = first_artist_name.as_ref().is_some_and(|art| {
+            let lower = art.trim().to_lowercase();
+            mods.blocked_artists
+                .iter()
+                .any(|b| b.trim().to_lowercase() == lower)
+        });
 
-        let menu_w = self.s(264.0);
-        let mut base_h = 252.0;
+        let menu_w = self.s(268.0);
+        let mut base_h = 310.0;
         if first_artist_id.is_some() {
             base_h += 32.0;
         }
-        if mods.tagify {
+        if first_album_id.is_some() {
             base_h += 32.0;
+        }
+        if mods.tagify {
+            base_h += 34.0;
+            if !existing_tags.is_empty() {
+                base_h += 30.0;
+            }
         }
         if mods.bookmarks_enabled && is_current_track {
             base_h += 32.0;
         }
-        // Local audio override (Uncensor / Module #19)
-        base_h += 32.0;
-        if mods.trashbin {
+        if mods.prefer_original_tracks {
             base_h += 32.0;
         }
+        if mods.trashbin {
+            base_h += 32.0;
+            if first_artist_name.is_some() {
+                base_h += 32.0;
+            }
+        }
+        if removable_queue_item.is_some() {
+            base_h += 32.0;
+        }
+        if removable_playlist_kind.is_some() {
+            base_h += 32.0;
+        }
+        if self.ui.jam.role == ym_core::JamRole::Guest {
+            base_h += 32.0;
+        }
+        let min_top = self.top_inset() + 8.0;
         let est_h = self.s(base_h);
         let left_x = menu
             .x
@@ -67,10 +269,41 @@ impl YmApp {
             .max(8.0);
         let top_y = menu
             .y
-            .min((self.viewport_h - est_h - 12.0).max(8.0))
-            .max(8.0);
+            .min((self.viewport_h - est_h - 12.0).max(min_top))
+            .max(min_top);
 
         type MenuClick = Box<dyn Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static>;
+        let item_row_styled = |id: &'static str,
+                               ic: Icon,
+                               ic_col: Hsla,
+                               fg: Hsla,
+                               label: &'static str,
+                               hover_bg: u32,
+                               on_click: MenuClick| {
+            div()
+                .id(id)
+                .flex()
+                .items_center()
+                .gap_2p5()
+                .px_2p5()
+                .py_1p5()
+                .rounded(px(6.))
+                .cursor_pointer()
+                .hover(move |s| s.bg(rgba(hover_bg)))
+                .active(|s| s.opacity(0.75))
+                .on_click(move |ev, win, app| on_click(ev, win, app))
+                .child(icon(ic, self.s(14.0), ic_col))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(fg)
+                        .child(label),
+                )
+        };
         let item_row = |id: &'static str,
                         ic: Icon,
                         label: &'static str,
@@ -86,31 +319,11 @@ impl YmApp {
             } else {
                 theme::text_secondary()
             };
-            div()
-                .id(id)
-                .flex()
-                .items_center()
-                .gap_2p5()
-                .px_2p5()
-                .py_1p5()
-                .rounded(px(6.))
-                .cursor_pointer()
-                .hover(|s| s.bg(rgba(0xffffff16)))
-                .active(|s| s.opacity(0.75))
-                .on_click(move |ev, win, app| on_click(ev, win, app))
-                .child(icon(ic, self.s(14.0), ic_col))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_size(px(12.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(fg)
-                        .child(label),
-                )
+            let hover_bg = if danger { 0xff4d4f18 } else { 0xffffff16 };
+            item_row_styled(id, ic, ic_col, fg, label, hover_bg, on_click)
         };
 
+        let tr_like = track.clone();
         let tr1 = track.clone();
         let tr_tail = track.clone();
         let tr_jam = track.clone();
@@ -120,7 +333,7 @@ impl YmApp {
         let tr4 = track.clone();
         let tr5 = track.clone();
         let tr6 = track.clone();
-        let menu_max_h = (self.viewport_h - 16.0).max(180.0);
+        let menu_max_h = (self.viewport_h - top_y - 12.0).max(160.0);
 
         let mut card = div()
             .id("ctx_menu_card")
@@ -145,6 +358,35 @@ impl YmApp {
             .on_mouse_down(MouseButton::Right, |_, _, cx| {
                 cx.stop_propagation();
             })
+            .child(item_row_styled(
+                "ctx_like",
+                if liked {
+                    Icon::HeartFilled
+                } else {
+                    Icon::HeartOutline
+                },
+                if liked {
+                    theme::heart_red()
+                } else {
+                    theme::text_secondary()
+                },
+                theme::white(),
+                if liked {
+                    "Убрать из любимых"
+                } else {
+                    "Лайкнуть"
+                },
+                0xffffff16,
+                Box::new(cx.listener(move |this, _, _, cx| {
+                    this.context_menu = None;
+                    let c = this.core.clone();
+                    let t = tr_like.clone();
+                    this.rt.spawn(async move {
+                        c.toggle_like_track(t).await;
+                    });
+                    cx.notify();
+                })),
+            ))
             .child(item_row(
                 "ctx_next",
                 Icon::Queue,
@@ -157,7 +399,6 @@ impl YmApp {
                     this.rt.spawn(async move {
                         c.enqueue_next(t).await;
                     });
-                    this.show_toast("Добавлено следующим в очередь");
                     cx.notify();
                 })),
             ))
@@ -169,7 +410,6 @@ impl YmApp {
                 Box::new(cx.listener(move |this, _, _, cx| {
                     this.context_menu = None;
                     this.core.enqueue_tail(tr_tail.clone());
-                    this.show_toast("Добавлено в конец очереди");
                     cx.notify();
                 })),
             ))
@@ -227,21 +467,32 @@ impl YmApp {
                 false,
                 Box::new(cx.listener(move |this, _, _, cx| {
                     this.context_menu = None;
+                    this.modal_scroll.reset();
+                    this.playlist_picker_new_name.clear();
                     this.playlist_picker_track = Some(tr3.clone());
                     cx.notify();
                 })),
             ))
             .child(item_row(
                 "ctx_off",
-                Icon::Offline,
-                if offline { "Скачано ✓" } else { "Скачать офлайн" },
+                if offline { Icon::Trash } else { Icon::Offline },
+                if offline {
+                    "Удалить из офлайн"
+                } else {
+                    "Скачать офлайн"
+                },
                 false,
                 Box::new(cx.listener(move |this, _, _, cx| {
                     this.context_menu = None;
-                    this.show_toast(format!("Скачиваю «{}»...", tr4.title));
-                    let c = this.core.clone();
-                    let t = tr4.clone();
-                    this.rt.spawn(async move { c.download_offline_track(t).await });
+                    if offline {
+                        this.ui.offline_ids.remove(&tr4.id);
+                        this.core.remove_offline_track(&tr4.id);
+                    } else {
+                        this.show_toast(format!("Скачиваю «{}»...", tr4.title));
+                        let c = this.core.clone();
+                        let t = tr4.clone();
+                        this.rt.spawn(async move { c.download_offline_track(t).await });
+                    }
                     cx.notify();
                 })),
             ))
@@ -271,7 +522,25 @@ impl YmApp {
             ));
         }
 
-        card = card.child(div().my_1().h(px(1.)).bg(theme::hairline()));
+        if let Some(alb_id) = first_album_id {
+            card = card.child(item_row(
+                "ctx_alb",
+                Icon::Disc,
+                "Перейти к альбому",
+                false,
+                Box::new(cx.listener(move |this, _, _, cx| {
+                    this.context_menu = None;
+                    this.navigate(Page::Album(alb_id.clone()), cx);
+                })),
+            ));
+        }
+
+        let has_mid_section = mods.tagify
+            || (mods.bookmarks_enabled && is_current_track)
+            || mods.prefer_original_tracks;
+        if has_mid_section {
+            card = card.child(div().my_1().h(px(1.)).bg(theme::hairline()));
+        }
 
         if mods.tagify {
             let tag_tid = track.id.clone();
@@ -357,13 +626,56 @@ impl YmApp {
                             .child("+Тег"),
                     ),
             );
+            if !existing_tags.is_empty() {
+                let mut pills = div().px_2p5().pb_1p5().flex().flex_wrap().gap_1();
+                for (ti, tag) in existing_tags.into_iter().enumerate() {
+                    let rm_tid = track.id.clone();
+                    let rm_tag = tag.clone();
+                    pills = pills.child(
+                        div()
+                            .id(SharedString::from(format!("ctx_tag_rm_{ti}")))
+                            .px_1p5()
+                            .py_0p5()
+                            .rounded(px(4.))
+                            .bg(rgba(0xffffff10))
+                            .hover(|s| s.bg(rgba(0xff4d4f28)).text_color(theme::white()))
+                            .active(|s| s.opacity(0.75))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .text_xs()
+                            .text_color(theme::text_secondary())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.core.remove_track_tag(&rm_tid, &rm_tag);
+                                if let Some(entry) = this.ui.track_tags.get_mut(&rm_tid) {
+                                    entry.retain(|t| t != &rm_tag);
+                                    if entry.is_empty() {
+                                        this.ui.track_tags.remove(&rm_tid);
+                                    }
+                                }
+                                this.show_toast(format!("Тег «{rm_tag}» удалён"));
+                                cx.notify();
+                            }))
+                            .child(format!("#{tag}"))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(theme::text_muted())
+                                    .child("×"),
+                            ),
+                    );
+                }
+                card = card.child(pills);
+            }
         }
 
         if mods.bookmarks_enabled && is_current_track {
             card = card.child(item_row(
                 "ctx_bookmark",
-                Icon::Pin,
-                "Закладка на текущий момент",
+                Icon::Bookmark,
+                "Сохранить закладку",
                 false,
                 Box::new(cx.listener(|this, _, window, cx| {
                     this.open_input_modal(InputModal::AddBookmark, String::new(), window, cx);
@@ -371,7 +683,7 @@ impl YmApp {
             ));
         }
 
-        {
+        if mods.prefer_original_tracks {
             let ov_tid = track.id.clone();
             let ov_title = track.display_title();
             let ov_init = existing_override.clone();
@@ -412,7 +724,7 @@ impl YmApp {
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .text_size(px(12.5))
+                            .text_xs()
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(if has_override {
                                 theme::accent_gold()
@@ -428,69 +740,95 @@ impl YmApp {
 
         if mods.trashbin {
             let blk_tid = track.id.clone();
-            let danger_muted = theme::with_alpha(theme::danger_red(), 0.85);
-            let mut trash_row = div()
-                .flex()
-                .items_center()
-                .gap_1()
-                .px_1()
-                .py_0p5()
-                .child(
-                    div()
-                        .id("ctx_block_track")
-                        .flex_1()
-                        .min_w_0()
-                        .py_1p5()
-                        .px_2()
-                        .rounded(px(6.))
-                        .cursor_pointer()
-                        .hover(|s| s.bg(rgba(0xff4d4f18)))
-                        .active(|s| s.opacity(0.75))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(danger_muted)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.context_menu = None;
-                            this.core.block_track(blk_tid.clone());
-                            cx.notify();
-                        }))
-                        .child("Скрыть трек"),
-                );
+            let blk_label = Some(format!("{} — {}", track.artist_names(), track.display_title()));
+            card = card.child(item_row_styled(
+                "ctx_block_track",
+                if track_blocked { Icon::Check } else { Icon::Trash },
+                if track_blocked {
+                    theme::accent_gold()
+                } else {
+                    theme::with_alpha(theme::danger_red(), 0.85)
+                },
+                if track_blocked {
+                    theme::accent_gold()
+                } else {
+                    theme::with_alpha(theme::danger_red(), 0.85)
+                },
+                if track_blocked {
+                    "Вернуть трек из Trashbin"
+                } else {
+                    "Скрыть трек"
+                },
+                if track_blocked { 0xffffff16 } else { 0xff4d4f18 },
+                Box::new(cx.listener(move |this, _, _, cx| {
+                    this.context_menu = None;
+                    if track_blocked {
+                        this.core.unblock_track(&blk_tid);
+                    } else {
+                        this.core.block_track(blk_tid.clone(), blk_label.clone());
+                    }
+                    cx.notify();
+                })),
+            ));
             if let Some(artist_name) = first_artist_name {
-                trash_row = trash_row
-                    .child(div().w(px(1.)).h(px(14.)).bg(theme::hairline()))
-                    .child(
-                        div()
-                            .id("ctx_block_artist")
-                            .flex_1()
-                            .min_w_0()
-                            .py_1p5()
-                            .px_2()
-                            .rounded(px(6.))
-                            .cursor_pointer()
-                            .hover(|s| s.bg(rgba(0xff4d4f18)))
-                            .active(|s| s.opacity(0.75))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(danger_muted)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.context_menu = None;
-                                this.core.block_artist(artist_name.clone());
-                                cx.notify();
-                            }))
-                            .child("Скрыть артиста"),
-                    );
+                card = card.child(item_row_styled(
+                    "ctx_block_artist",
+                    if artist_blocked {
+                        Icon::Check
+                    } else {
+                        Icon::Trash
+                    },
+                    if artist_blocked {
+                        theme::accent_gold()
+                    } else {
+                        theme::with_alpha(theme::danger_red(), 0.85)
+                    },
+                    if artist_blocked {
+                        theme::accent_gold()
+                    } else {
+                        theme::with_alpha(theme::danger_red(), 0.85)
+                    },
+                    if artist_blocked {
+                        "Вернуть артиста из Trashbin"
+                    } else {
+                        "Скрыть артиста"
+                    },
+                    if artist_blocked { 0xffffff16 } else { 0xff4d4f18 },
+                    Box::new(cx.listener(move |this, _, _, cx| {
+                        this.context_menu = None;
+                        if artist_blocked {
+                            this.core.unblock_artist(&artist_name);
+                        } else {
+                            this.core.block_artist(artist_name.clone());
+                        }
+                        cx.notify();
+                    })),
+                ));
             }
-            card = card.child(trash_row);
+        }
+
+        if let Some((qi, rev)) = removable_queue_item {
+            card = card.child(item_row(
+                "ctx_rem_queue",
+                Icon::Close,
+                "Удалить из очереди",
+                true,
+                Box::new(cx.listener(move |this, _, _, cx| {
+                    this.context_menu = None;
+                    if let Some(removed) = this.core.remove_at_revision(qi, rev) {
+                        let title = removed.display_title();
+                        this.show_toast_with_undo(
+                            format!("«{title}» убран из очереди"),
+                            ToastUndoAction::RemoveQueueTrack { track: removed },
+                        );
+                    }
+                    cx.notify();
+                })),
+            ));
         }
 
         if let Some(kind) = removable_playlist_kind {
+            let track_id_rem = track.id.clone();
             card = card.child(item_row(
                 "ctx_rem",
                 Icon::Close,
@@ -499,26 +837,31 @@ impl YmApp {
                 Box::new(cx.listener(move |this, _, _, cx| {
                     this.context_menu = None;
                     let c = this.core.clone();
+                    let tid = track_id_rem.clone();
                     this.rt
-                        .spawn(async move { c.remove_track_from_playlist(kind, idx).await });
-                    cx.notify();
-                })),
-            ));
-        } else {
-            card = card.child(item_row(
-                "ctx_dis",
-                Icon::Dislike,
-                "Не нравится",
-                true,
-                Box::new(cx.listener(move |this, _, _, cx| {
-                    this.context_menu = None;
-                    let c = this.core.clone();
-                    let t = tr6.clone();
-                    this.rt.spawn(async move { c.dislike_track(t).await });
+                        .spawn(async move { c.remove_track_from_playlist(kind, idx, Some(tid)).await });
                     cx.notify();
                 })),
             ));
         }
+
+        card = card.child(item_row(
+            "ctx_dis",
+            Icon::Dislike,
+            if disliked {
+                "Убрать дизлайк"
+            } else {
+                "Не нравится"
+            },
+            !disliked,
+            Box::new(cx.listener(move |this, _, _, cx| {
+                this.context_menu = None;
+                let c = this.core.clone();
+                let t = tr6.clone();
+                this.rt.spawn(async move { c.dislike_track(t).await });
+                cx.notify();
+            })),
+        ));
 
         div()
             .id("ctx_menu_backdrop")
@@ -552,19 +895,70 @@ impl YmApp {
         let has_custom = self.ui.settings.custom_names.contains_key(&menu.key);
         let cur_folder_id = self.ui.settings.item_folder_id(&menu.key).map(|s| s.to_string());
         let display_name = self.item_display_name(&menu.key, &menu.original_title);
+        let parsed_alb_id = menu.key.strip_prefix("alb:").map(str::to_string);
+        let parsed_pl = menu.key.strip_prefix("pl:").and_then(|rest| {
+            let (o, k) = rest.split_once(':')?;
+            Some((o.parse::<u64>().ok()?, k.parse::<u64>().ok()?))
+        });
+        let my_uid = self.ui.account.as_ref().map(|a| a.account.uid);
+        let own_deletable_pl = parsed_pl.filter(|&(owner, kind)| my_uid == Some(owner) && kind != 3);
+        let lib_toggle_saved: Option<bool> = if let Some(ref alb_id) = parsed_alb_id {
+            Some(self.ui.liked_albums.iter().any(|a| a.id == *alb_id))
+        } else if let Some((owner, kind)) = parsed_pl {
+            if my_uid == Some(owner) {
+                None
+            } else {
+                Some(
+                    self.ui
+                        .playlists
+                        .iter()
+                        .any(|p| p.owner_uid() == owner && p.kind == kind),
+                )
+            }
+        } else {
+            None
+        };
 
-        let menu_w = self.s(252.0);
-        let est_h = self.s(260.0 + (self.ui.settings.folders.len() as f32) * 34.0);
+        let min_top = self.top_inset() + 8.0;
+        let menu_w = self.s(260.0);
+        let item_url = if let Some(ref alb_id) = parsed_alb_id {
+            Some(format!("https://music.yandex.ru/album/{alb_id}"))
+        } else if let Some((owner, kind)) = parsed_pl {
+            Some(format!(
+                "https://music.yandex.ru/users/{owner}/playlists/{kind}"
+            ))
+        } else {
+            None
+        };
+        let mut base_h = 296.0 + (self.ui.settings.folders.len() as f32) * 34.0;
+        if lib_toggle_saved.is_some() {
+            base_h += 36.0;
+        }
+        if own_deletable_pl.is_some() {
+            base_h += 44.0;
+        }
+        if has_custom {
+            base_h += 36.0;
+        }
+        if cur_folder_id.is_some() {
+            base_h += 34.0;
+        }
+        let est_h = self.s(base_h);
         let left_x = menu
             .x
             .min((self.viewport_w - menu_w - 12.0).max(8.0))
             .max(8.0);
         let top_y = menu
             .y
-            .min((self.viewport_h - est_h - 12.0).max(8.0))
-            .max(8.0);
+            .min((self.viewport_h - est_h - 12.0).max(min_top))
+            .max(min_top);
 
         let key_pin = menu.key.clone();
+        let orig_pin = menu.original_title.clone();
+        let cov_pin = menu.cover_url.clone();
+        let key_save = menu.key.clone();
+        let orig_save = menu.original_title.clone();
+        let cov_save = menu.cover_url.clone();
         let key_ren = menu.key.clone();
         let orig_ren = menu.original_title.clone();
         let disp_ren = display_name.clone();
@@ -580,7 +974,7 @@ impl YmApp {
         );
         let wave_cover = menu.cover_url.clone();
 
-        let lib_max_h = (self.viewport_h - 16.0).max(180.0);
+        let lib_max_h = (self.viewport_h - top_y - 12.0).max(160.0);
         let mut card = div()
             .id("lib_ctx_card")
             .absolute()
@@ -600,6 +994,75 @@ impl YmApp {
             .gap_0p5()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .when_some(lib_toggle_saved, |d, is_saved| {
+                d.child(
+                    div()
+                        .id("lctx_save_lib")
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .px_3()
+                        .py_2()
+                        .rounded(px(6.))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgba(0xffffff16)))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.lib_context_menu = None;
+                            this.confirm_delete_playlist = None;
+                            if let Some(alb_id) = key_save.strip_prefix("alb:") {
+                                let alb = this.resolve_album_for_menu(
+                                    alb_id,
+                                    &orig_save,
+                                    cov_save.as_deref(),
+                                );
+                                let c = this.core.clone();
+                                this.rt.spawn(async move {
+                                    c.toggle_like_album(alb).await;
+                                });
+                            } else if let Some(rest) = key_save.strip_prefix("pl:")
+                                && let Some((o_str, k_str)) = rest.split_once(':')
+                                && let (Ok(owner), Ok(kind)) =
+                                    (o_str.parse::<u64>(), k_str.parse::<u64>())
+                            {
+                                let pl = this.resolve_playlist_for_menu(
+                                    owner,
+                                    kind,
+                                    &orig_save,
+                                    cov_save.as_deref(),
+                                );
+                                let c = this.core.clone();
+                                this.rt.spawn(async move {
+                                    c.toggle_like_playlist(pl).await;
+                                });
+                            }
+                            cx.notify();
+                        }))
+                        .child(icon(
+                            if is_saved {
+                                Icon::HeartFilled
+                            } else {
+                                Icon::HeartOutline
+                            },
+                            self.s(15.0),
+                            if is_saved {
+                                theme::heart_red()
+                            } else {
+                                theme::text_secondary()
+                            },
+                        ))
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme::white())
+                                .child(if is_saved {
+                                    "Убрать из медиатеки"
+                                } else {
+                                    "Сохранить в медиатеку"
+                                }),
+                        ),
+                )
+            })
             .child(
                 div()
                     .id("lctx_pin")
@@ -613,11 +1076,15 @@ impl YmApp {
                     .hover(|s| s.bg(rgba(0xffffff16)))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.lib_context_menu = None;
+                        this.confirm_delete_playlist = None;
                         let k = key_pin.clone();
                         let mut now_pinned = false;
                         this.core.mutate_settings(|s| {
                             now_pinned = s.toggle_pin(&k);
                         });
+                        if now_pinned {
+                            this.ensure_library_item_saved(&k, &orig_pin, cov_pin.as_deref());
+                        }
                         this.show_toast(if now_pinned { "Закреплено" } else { "Откреплено" });
                         cx.notify();
                     }))
@@ -646,6 +1113,7 @@ impl YmApp {
                     .cursor_pointer()
                     .hover(|s| s.bg(rgba(0xffffff16)))
                     .on_click(cx.listener(move |this, _, window, cx| {
+                        this.confirm_delete_playlist = None;
                         this.open_input_modal(
                             InputModal::RenameLibraryItem {
                                 key: key_ren.clone(),
@@ -679,6 +1147,7 @@ impl YmApp {
                         .hover(|s| s.bg(rgba(0xffffff16)))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.lib_context_menu = None;
+                            this.confirm_delete_playlist = None;
                             let k = key_rst.clone();
                             this.core.mutate_settings(|s| {
                                 s.custom_names.remove(&k);
@@ -707,6 +1176,7 @@ impl YmApp {
                     .cursor_pointer()
                     .hover(|s| s.bg(rgba(0xffffff16)))
                     .on_click(cx.listener(move |this, _, _, cx| {
+                        this.confirm_delete_playlist = None;
                         this.start_wave_full(
                             vec![wave_seed.clone()],
                             wave_title.clone(),
@@ -728,6 +1198,35 @@ impl YmApp {
                             }),
                     ),
             )
+            .when_some(item_url, |d, url| {
+                d.child(
+                    div()
+                        .id("lctx_copy_link")
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .px_3()
+                        .py_2()
+                        .rounded(px(6.))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgba(0xffffff16)))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.lib_context_menu = None;
+                            this.confirm_delete_playlist = None;
+                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(url.clone()));
+                            this.show_toast("Ссылка скопирована");
+                            cx.notify();
+                        }))
+                        .child(icon(Icon::Link, self.s(15.0), theme::text_secondary()))
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme::white())
+                                .child("Скопировать ссылку"),
+                        ),
+                )
+            })
             .child(div().h(px(1.)).my_1().bg(rgba(0xffffff14)))
             .child(
                 div()
@@ -744,6 +1243,8 @@ impl YmApp {
             let fid = folder.id.clone();
             let fname = folder.name.clone();
             let k = menu.key.clone();
+            let orig_fld = menu.original_title.clone();
+            let cov_fld = menu.cover_url.clone();
             card = card.child(
                 div()
                     .id(SharedString::from(format!("lctx_fld_{fi}")))
@@ -757,6 +1258,7 @@ impl YmApp {
                     .hover(|s| s.bg(rgba(0xffffff16)))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.lib_context_menu = None;
+                        this.confirm_delete_playlist = None;
                         let key_m = k.clone();
                         let fid_m = fid.clone();
                         if in_this {
@@ -768,6 +1270,11 @@ impl YmApp {
                             this.core.mutate_settings(|s| {
                                 s.move_item_to_folder(&key_m, &fid_m);
                             });
+                            this.ensure_library_item_saved(
+                                &key_m,
+                                &orig_fld,
+                                cov_fld.as_deref(),
+                            );
                             this.show_toast(format!("Перенесено в папку «{fname}»"));
                         }
                         cx.notify();
@@ -811,6 +1318,7 @@ impl YmApp {
                     .hover(|s| s.bg(rgba(0xffffff16)))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.lib_context_menu = None;
+                        this.confirm_delete_playlist = None;
                         let k = key_rm_fld.clone();
                         this.core.mutate_settings(|s| {
                             s.remove_item_from_folders(&k);
@@ -840,6 +1348,7 @@ impl YmApp {
                 .cursor_pointer()
                 .hover(|s| s.bg(rgba(0xffffff16)))
                 .on_click(cx.listener(move |this, _, window, cx| {
+                    this.confirm_delete_playlist = None;
                     this.open_input_modal(
                         InputModal::CreateFolder {
                             initial_item: Some(key_new_fld.clone()),
@@ -859,6 +1368,75 @@ impl YmApp {
                 ),
         );
 
+        if let Some((owner, kind)) = own_deletable_pl {
+            let confirming_del = self.confirm_delete_playlist == Some((owner, kind));
+            card = card
+                .child(div().h(px(1.)).my_1().bg(rgba(0xffffff14)))
+                .child(
+                    div()
+                        .id("lctx_del_pl")
+                        .flex()
+                        .items_center()
+                        .gap_2p5()
+                        .px_3()
+                        .py_2()
+                        .rounded(px(6.))
+                        .bg(if confirming_del {
+                            theme::danger_red()
+                        } else {
+                            rgba(0x00000000).into()
+                        })
+                        .hover(move |s| {
+                            if confirming_del {
+                                s.bg(theme::danger_red())
+                            } else {
+                                s.bg(rgba(0xff4d4f18))
+                            }
+                        })
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if this.confirm_delete_playlist == Some((owner, kind)) {
+                                this.confirm_delete_playlist = None;
+                                this.lib_context_menu = None;
+                                let c = this.core.clone();
+                                this.rt.spawn(async move {
+                                    c.delete_playlist(kind).await;
+                                });
+                            } else {
+                                this.confirm_delete_playlist = Some((owner, kind));
+                                this.show_toast(
+                                    "Нажми «Точно удалить?» ещё раз для удаления плейлиста",
+                                );
+                            }
+                            cx.notify();
+                        }))
+                        .child(icon(
+                            Icon::Trash,
+                            self.s(14.0),
+                            if confirming_del {
+                                theme::white()
+                            } else {
+                                theme::danger_red()
+                            },
+                        ))
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(if confirming_del {
+                                    theme::white()
+                                } else {
+                                    theme::danger_red()
+                                })
+                                .child(if confirming_del {
+                                    "Точно удалить?"
+                                } else {
+                                    "Удалить плейлист"
+                                }),
+                        ),
+                );
+        }
+
         div()
             .id("lib_ctx_backdrop")
             .absolute()
@@ -869,6 +1447,7 @@ impl YmApp {
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
                     this.lib_context_menu = None;
+                    this.confirm_delete_playlist = None;
                     cx.notify();
                 }),
             )
@@ -876,6 +1455,7 @@ impl YmApp {
                 MouseButton::Right,
                 cx.listener(|this, _, _, cx| {
                     this.lib_context_menu = None;
+                    this.confirm_delete_playlist = None;
                     cx.notify();
                 }),
             )
@@ -901,9 +1481,9 @@ impl YmApp {
         let fname_ren = folder.name.clone();
         let fid_del = folder.id.clone();
         let fname_del = folder.name.clone();
-        let fid_drop = folder.id.clone();
-        let fname_drop = folder.name.clone();
+        let confirming_del = self.confirm_delete_folder.as_deref() == Some(folder.id.as_str());
 
+        let min_top = self.top_inset() + 8.0;
         let pop_w = self.s(300.0);
         let max_h = self.s(420.0);
         let left_x = pop
@@ -912,20 +1492,19 @@ impl YmApp {
             .max(10.0);
         let top_y = pop
             .y
-            .min((self.viewport_h - max_h - 90.0).max(12.0))
-            .max(12.0);
+            .min((self.viewport_h - max_h - 90.0).max(min_top))
+            .max(min_top);
 
-        let mut rows = div()
-            .id("fld_pop_scroll")
-            .track_scroll(&self.folder_scroll)
+        let rows_max_h = (self.viewport_h - top_y - 110.0).clamp(140.0, self.s(340.0));
+        let mut rows_inner = div()
+            .w_full()
+            .min_h_full()
             .on_scroll(cx.listener(|this, ev: &gpui::ScrollEvent, _, cx| {
                 cx.stop_propagation();
                 if this.folder_scroll.on_wheel(ev) {
                     cx.notify();
                 }
             }))
-            .max_h(px(self.s(340.0)))
-            .overflow_y_scroll()
             .flex()
             .flex_col()
             .gap_1();
@@ -944,7 +1523,7 @@ impl YmApp {
                     let cov = alb.cover_url(300);
                     let wave_seed = format!("album:{aid}");
 
-                    rows = rows.child(
+                    rows_inner = rows_inner.child(
                         div()
                             .id(SharedString::from(format!("fpop_item_{idx}")))
                             .flex()
@@ -1007,6 +1586,7 @@ impl YmApp {
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         cx.stop_propagation();
                                         let key_m = k_rm.clone();
+                                        this.ui.settings.remove_item_from_folders(&key_m);
                                         this.core.mutate_settings(|s| {
                                             s.remove_item_from_folders(&key_m);
                                         });
@@ -1035,7 +1615,7 @@ impl YmApp {
                             let cov = pl.cover_url(300);
                             let wave_seed = format!("playlist:{owner}_{kind}");
 
-                            rows = rows.child(
+                            rows_inner = rows_inner.child(
                                 div()
                                     .id(SharedString::from(format!("fpop_item_{idx}")))
                                     .flex()
@@ -1104,6 +1684,7 @@ impl YmApp {
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 cx.stop_propagation();
                                                 let key_m = k_rm.clone();
+                                                this.ui.settings.remove_item_from_folders(&key_m);
                                                 this.core.mutate_settings(|s| {
                                                     s.remove_item_from_folders(&key_m);
                                                 });
@@ -1121,16 +1702,23 @@ impl YmApp {
         }
 
         if shown == 0 {
-            rows = rows.child(
+            rows_inner = rows_inner.child(
                 div()
                     .py_6()
                     .px_3()
                     .text_xs()
                     .text_color(theme::text_muted())
                     .text_center()
-                    .child("Папка пуста — перетащи сюда альбом/плейлист или добавь через ПКМ"),
+                    .child("Папка пуста — перетащи альбом/плейлист на папку в медиатеке или добавь через ПКМ"),
             );
         }
+
+        let rows = div()
+            .id("fld_pop_scroll")
+            .track_scroll(&self.folder_scroll)
+            .max_h(px(rows_max_h))
+            .overflow_y_scroll()
+            .child(rows_inner);
 
         let card = div()
             .id("fld_pop_card")
@@ -1140,21 +1728,13 @@ impl YmApp {
             .w(px(pop_w))
             .p_3()
             .rounded(px(12.))
-            .bg(rgb(0x242424))
+            .bg(theme::bg_popover())
             .border_1()
             .border_color(rgba(0xffffff20))
             .shadow(soft_card_shadow())
             .flex()
             .flex_col()
             .gap_2p5()
-            .drag_over::<DragLibraryItem>(|s, _, _, _| s.border_color(theme::accent_gold()))
-            .on_drop(cx.listener(move |this, dragged: &DragLibraryItem, _, cx| {
-                let k = dragged.key.clone();
-                let f = fid_drop.clone();
-                this.core.mutate_settings(|s| s.move_item_to_folder(&k, &f));
-                this.show_toast(format!("«{}» → папка «{}»", dragged.title, fname_drop));
-                cx.notify();
-            }))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
             .on_scroll(|_, _, cx| cx.stop_propagation())
@@ -1197,6 +1777,7 @@ impl YmApp {
                                     .cursor_pointer()
                                     .hover(|s| s.bg(rgba(0xffffff18)))
                                     .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.confirm_delete_folder = None;
                                         this.open_input_modal(
                                             InputModal::RenameFolder {
                                                 folder_id: fid_ren.clone(),
@@ -1211,20 +1792,45 @@ impl YmApp {
                             .child(
                                 div()
                                     .id("fpop_del")
-                                    .p_1p5()
-                                    .rounded_full()
+                                    .when(confirming_del, |d| {
+                                        d.px_2p5()
+                                            .py_1()
+                                            .rounded_full()
+                                            .bg(theme::danger_red())
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme::white())
+                                            .whitespace_nowrap()
+                                    })
+                                    .when(!confirming_del, |d| {
+                                        d.p_1p5()
+                                            .rounded_full()
+                                            .hover(|s| s.bg(rgba(0xff4d4f20)))
+                                    })
                                     .cursor_pointer()
-                                    .hover(|s| s.bg(rgba(0xffffff18)))
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.folder_popover = None;
-                                        let f = fid_del.clone();
-                                        this.core.mutate_settings(|s| {
-                                            s.folders.retain(|x| x.id != f);
-                                        });
-                                        this.show_toast(format!("Папка «{fname_del}» удалена"));
+                                        if this.confirm_delete_folder.as_deref()
+                                            == Some(fid_del.as_str())
+                                        {
+                                            this.confirm_delete_folder = None;
+                                            this.folder_popover = None;
+                                            let f = fid_del.clone();
+                                            this.core.mutate_settings(|s| {
+                                                s.folders.retain(|x| x.id != f);
+                                            });
+                                            this.show_toast(format!("Папка «{fname_del}» удалена"));
+                                        } else {
+                                            this.confirm_delete_folder = Some(fid_del.clone());
+                                            this.show_toast(
+                                                "Нажми «Точно удалить?» ещё раз для удаления папки",
+                                            );
+                                        }
                                         cx.notify();
                                     }))
-                                    .child(icon(Icon::Trash, self.s(13.0), theme::danger_red())),
+                                    .when(confirming_del, |d| d.child("Точно удалить?"))
+                                    .when(!confirming_del, |d| {
+                                        d.child(icon(Icon::Trash, self.s(13.0), theme::danger_red()))
+                                    }),
                             ),
                     ),
             )
@@ -1240,6 +1846,7 @@ impl YmApp {
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
                     this.folder_popover = None;
+                    this.confirm_delete_folder = None;
                     cx.notify();
                 }),
             )
@@ -1247,6 +1854,306 @@ impl YmApp {
                 MouseButton::Right,
                 cx.listener(|this, _, _, cx| {
                     this.folder_popover = None;
+                    this.confirm_delete_folder = None;
+                    cx.notify();
+                }),
+            )
+            .child(card)
+    }
+
+    pub(super) fn render_artist_context_menu(
+        &self,
+        menu: &ArtistContextMenu,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let min_top = self.top_inset() + 8.0;
+        let menu_w = self.s(254.0);
+        let trashbin_on = self.ui.settings.modules.trashbin;
+        let artist_liked = self.ui.liked_artists.iter().any(|a| a.id == menu.artist_id);
+        let artist_blocked = {
+            let lower = menu.artist_name.trim().to_lowercase();
+            self.ui
+                .settings
+                .modules
+                .blocked_artists
+                .iter()
+                .any(|b| b.trim().to_lowercase() == lower)
+        };
+        let est_h = self.s(if trashbin_on { 256.0 } else { 212.0 });
+        let left_x = menu
+            .x
+            .min((self.viewport_w - menu_w - 12.0).max(8.0))
+            .max(8.0);
+        let top_y = menu
+            .y
+            .min((self.viewport_h - est_h - 12.0).max(min_top))
+            .max(min_top);
+
+        let aid_open = menu.artist_id.clone();
+        let aid_like = menu.artist_id.clone();
+        let name_like = menu.artist_name.clone();
+        let cov_like = menu.cover_url.clone();
+        let aid_wave = menu.artist_id.clone();
+        let name_wave = menu.artist_name.clone();
+        let cov_wave = menu.cover_url.clone();
+        let aid_mix = menu.artist_id.clone();
+        let name_mix = menu.artist_name.clone();
+        let artist_url = format!("https://music.yandex.ru/artist/{}", menu.artist_id);
+        let name_block = menu.artist_name.clone();
+
+        let card = div()
+            .id("actx_card")
+            .absolute()
+            .left(px(left_x))
+            .top(px(top_y))
+            .w(px(menu_w))
+            .p_1p5()
+            .rounded(px(10.))
+            .bg(theme::bg_popover())
+            .border_1()
+            .border_color(rgba(0xffffff1c))
+            .shadow(soft_card_shadow())
+            .flex()
+            .flex_col()
+            .gap_0p5()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .id("actx_open")
+                    .flex()
+                    .items_center()
+                    .gap_2p5()
+                    .px_3()
+                    .py_2()
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgba(0xffffff16)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.artist_context_menu = None;
+                        this.navigate(Page::Artist(aid_open.clone()), cx);
+                    }))
+                    .child(icon(Icon::Artist, self.s(15.0), theme::text_secondary()))
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme::white())
+                            .child("Открыть артиста"),
+                    ),
+            )
+            .child(
+                div()
+                    .id("actx_like")
+                    .flex()
+                    .items_center()
+                    .gap_2p5()
+                    .px_3()
+                    .py_2()
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgba(0xffffff16)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.artist_context_menu = None;
+                        let art = this.resolve_artist_for_menu(
+                            &aid_like,
+                            &name_like,
+                            cov_like.as_deref(),
+                        );
+                        let c = this.core.clone();
+                        this.rt.spawn(async move {
+                            c.toggle_like_artist(art).await;
+                        });
+                        cx.notify();
+                    }))
+                    .child(icon(
+                        if artist_liked {
+                            Icon::HeartFilled
+                        } else {
+                            Icon::HeartOutline
+                        },
+                        self.s(15.0),
+                        if artist_liked {
+                            theme::heart_red()
+                        } else {
+                            theme::text_secondary()
+                        },
+                    ))
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme::white())
+                            .child(if artist_liked {
+                                "Убрать из любимых"
+                            } else {
+                                "В любимые артисты"
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .id("actx_wave")
+                    .flex()
+                    .items_center()
+                    .gap_2p5()
+                    .px_3()
+                    .py_2()
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgba(0xffffff16)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.start_wave_full(
+                            vec![format!("artist:{aid_wave}")],
+                            format!("Похоже на {name_wave}"),
+                            Some(format!("По артисту • {name_wave}")),
+                            cov_wave.clone(),
+                            cx,
+                        );
+                    }))
+                    .child(icon(Icon::Wave, self.s(15.0), theme::accent_gold()))
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme::white())
+                            .child("Волна по артисту"),
+                    ),
+            )
+            .child(
+                div()
+                    .id("actx_wave_mix")
+                    .flex()
+                    .items_center()
+                    .gap_2p5()
+                    .px_3()
+                    .py_2()
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgba(0xffffff16)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.artist_context_menu = None;
+                        this.wave_base_seed = Some((
+                            format!("artist:{aid_mix}"),
+                            format!("Артист: {name_mix}"),
+                        ));
+                        this.navigate(Page::Wave, cx);
+                        this.show_toast(format!("«{name_mix}» добавлен базой в конструктор Волны"));
+                    }))
+                    .child(icon(Icon::Plus, self.s(15.0), theme::text_secondary()))
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme::white())
+                            .child("В конструктор волны"),
+                    ),
+            )
+            .child(
+                div()
+                    .id("actx_link")
+                    .flex()
+                    .items_center()
+                    .gap_2p5()
+                    .px_3()
+                    .py_2()
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgba(0xffffff16)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.artist_context_menu = None;
+                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(artist_url.clone()));
+                        this.show_toast("Ссылка скопирована");
+                        cx.notify();
+                    }))
+                    .child(icon(Icon::Link, self.s(15.0), theme::text_secondary()))
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme::white())
+                            .child("Скопировать ссылку"),
+                    ),
+            )
+            .when(trashbin_on, |d| {
+                d.child(div().h(px(1.)).my_1().bg(rgba(0xffffff14)))
+                    .child(
+                        div()
+                            .id("actx_block")
+                            .flex()
+                            .items_center()
+                            .gap_2p5()
+                            .px_3()
+                            .py_2()
+                            .rounded(px(6.))
+                            .cursor_pointer()
+                            .hover(move |s| {
+                                if artist_blocked {
+                                    s.bg(rgba(0xffffff16))
+                                } else {
+                                    s.bg(rgba(0xff4d4f18))
+                                }
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.artist_context_menu = None;
+                                if artist_blocked {
+                                    this.core.unblock_artist(&name_block);
+                                } else {
+                                    this.core.block_artist(name_block.clone());
+                                }
+                                cx.notify();
+                            }))
+                            .child(icon(
+                                if artist_blocked {
+                                    Icon::Check
+                                } else {
+                                    Icon::Trash
+                                },
+                                self.s(14.0),
+                                if artist_blocked {
+                                    theme::accent_gold()
+                                } else {
+                                    theme::danger_red()
+                                },
+                            ))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_sm()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(if artist_blocked {
+                                        theme::accent_gold()
+                                    } else {
+                                        theme::danger_red()
+                                    })
+                                    .child(if artist_blocked {
+                                        "Вернуть артиста из Trashbin"
+                                    } else {
+                                        "Скрыть артиста"
+                                    }),
+                            ),
+                    )
+            });
+
+        div()
+            .id("actx_backdrop")
+            .absolute()
+            .inset_0()
+            .occlude()
+            .on_scroll(|_, _, cx| cx.stop_propagation())
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.artist_context_menu = None;
+                    cx.notify();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, _, _, cx| {
+                    this.artist_context_menu = None;
                     cx.notify();
                 }),
             )
@@ -1271,7 +2178,9 @@ impl YmApp {
         let fname_ren = folder.name.clone();
         let fid_del = folder.id.clone();
         let fname_del = folder.name.clone();
+        let confirming_del = self.confirm_delete_folder.as_deref() == Some(folder.id.as_str());
 
+        let min_top = self.top_inset() + 8.0;
         let menu_w = self.s(210.0);
         let left_x = menu
             .x
@@ -1279,8 +2188,8 @@ impl YmApp {
             .max(8.0);
         let top_y = menu
             .y
-            .min((self.viewport_h - self.s(110.0) - 12.0).max(8.0))
-            .max(8.0);
+            .min((self.viewport_h - self.s(110.0) - 12.0).max(min_top))
+            .max(min_top);
 
         let card = div()
             .id("fctx_card")
@@ -1290,7 +2199,7 @@ impl YmApp {
             .w(px(menu_w))
             .p_1p5()
             .rounded(px(10.))
-            .bg(rgb(0x282828))
+            .bg(theme::bg_popover())
             .border_1()
             .border_color(rgba(0xffffff1c))
             .shadow(soft_card_shadow())
@@ -1311,6 +2220,7 @@ impl YmApp {
                     .cursor_pointer()
                     .hover(|s| s.bg(rgba(0xffffff16)))
                     .on_click(cx.listener(move |this, _, window, cx| {
+                        this.confirm_delete_folder = None;
                         this.open_input_modal(
                             InputModal::RenameFolder {
                                 folder_id: fid_ren.clone(),
@@ -1332,19 +2242,64 @@ impl YmApp {
                     .px_3()
                     .py_2()
                     .rounded(px(6.))
+                    .bg(if confirming_del {
+                        theme::danger_red()
+                    } else {
+                        rgba(0x00000000).into()
+                    })
                     .cursor_pointer()
-                    .hover(|s| s.bg(rgba(0xffffff16)))
+                    .hover(move |s| {
+                        if confirming_del {
+                            s.bg(theme::danger_red())
+                        } else {
+                            s.bg(rgba(0xff4d4f18))
+                        }
+                    })
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.folder_context_menu = None;
-                        let f = fid_del.clone();
-                        this.core.mutate_settings(|s| {
-                            s.folders.retain(|x| x.id != f);
-                        });
-                        this.show_toast(format!("Папка «{fname_del}» удалена"));
+                        if this.confirm_delete_folder.as_deref() == Some(fid_del.as_str()) {
+                            this.confirm_delete_folder = None;
+                            this.folder_context_menu = None;
+                            let f = fid_del.clone();
+                            this.core.mutate_settings(|s| {
+                                s.folders.retain(|x| x.id != f);
+                            });
+                            this.show_toast(format!("Папка «{fname_del}» удалена"));
+                        } else {
+                            this.confirm_delete_folder = Some(fid_del.clone());
+                            this.show_toast(
+                                "Нажми «Точно удалить?» ещё раз для удаления папки",
+                            );
+                        }
                         cx.notify();
                     }))
-                    .child(icon(Icon::Trash, self.s(14.0), theme::danger_red()))
-                    .child(div().text_sm().text_color(theme::danger_red()).child("Удалить папку")),
+                    .child(icon(
+                        Icon::Trash,
+                        self.s(14.0),
+                        if confirming_del {
+                            theme::white()
+                        } else {
+                            theme::danger_red()
+                        },
+                    ))
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(if confirming_del {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(if confirming_del {
+                                theme::white()
+                            } else {
+                                theme::danger_red()
+                            })
+                            .child(if confirming_del {
+                                "Точно удалить?"
+                            } else {
+                                "Удалить папку"
+                            }),
+                    ),
             );
 
         div()
@@ -1357,6 +2312,7 @@ impl YmApp {
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
                     this.folder_context_menu = None;
+                    this.confirm_delete_folder = None;
                     cx.notify();
                 }),
             )
@@ -1364,6 +2320,7 @@ impl YmApp {
                 MouseButton::Right,
                 cx.listener(|this, _, _, cx| {
                     this.folder_context_menu = None;
+                    this.confirm_delete_folder = None;
                     cx.notify();
                 }),
             )
@@ -1371,6 +2328,7 @@ impl YmApp {
     }
 
     pub(super) fn render_input_modal(&self, modal: &InputModal, cx: &mut Context<Self>) -> impl IntoElement {
+        let is_local_override = matches!(modal, InputModal::SetLocalAudioOverride { .. });
         let (title, subtitle, placeholder, action_label): (
             &'static str,
             Option<String>,
@@ -1466,9 +2424,10 @@ impl YmApp {
             .child(
                 div()
                     .w(self.spx(420.))
+                    .max_w(px((self.viewport_w - 32.0).max(280.0)))
                     .p_5()
                     .rounded(px(14.))
-                    .bg(rgb(0x242424))
+                    .bg(theme::bg_popover())
                     .border_1()
                     .border_color(rgba(0xffffff1e))
                     .shadow(soft_card_shadow())
@@ -1534,6 +2493,71 @@ impl YmApp {
                             .items_center()
                             .justify_end()
                             .gap_2()
+                            .when(is_local_override, |d| {
+                                d.child(
+                                    div()
+                                        .id("modal_pick_file_btn")
+                                        .mr_auto()
+                                        .px_3()
+                                        .py_2()
+                                        .rounded_full()
+                                        .bg(theme::bg_chip())
+                                        .hover(|s| s.bg(theme::bg_chip_hover()))
+                                        .active(|s| s.opacity(0.75))
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme::white())
+                                        .whitespace_nowrap()
+                                        .on_click(cx.listener(|_this, _, _, cx| {
+                                            let rx = cx.prompt_for_paths(PathPromptOptions {
+                                                files: true,
+                                                directories: false,
+                                                multiple: false,
+                                                prompt: Some(SharedString::from(
+                                                    "Выбрать аудиофайл",
+                                                )),
+                                            });
+                                            cx.spawn(async move |this, cx| {
+                                                match rx.await {
+                                                    Ok(Ok(Some(paths))) => {
+                                                        if let Some(path) =
+                                                            paths.into_iter().next()
+                                                        {
+                                                            let _ = this.update(cx, |this, cx| {
+                                                                this.modal_input = path
+                                                                    .to_string_lossy()
+                                                                    .to_string();
+                                                                this.active_field =
+                                                                    ActiveField::ModalInput;
+                                                                cx.notify();
+                                                            });
+                                                        }
+                                                    }
+                                                    Ok(Err(e)) => {
+                                                        let _ = this.update(cx, |this, cx| {
+                                                            this.show_toast(format!(
+                                                                "Не удалось открыть выбор файла: {e}"
+                                                            ));
+                                                            cx.notify();
+                                                        });
+                                                    }
+                                                    _ => {}
+                                                }
+                                            })
+                                            .detach();
+                                        }))
+                                        .child(icon(
+                                            Icon::Folder,
+                                            self.s(13.0),
+                                            theme::accent_gold(),
+                                        ))
+                                        .child("Выбрать файл…"),
+                                )
+                            })
                             .child(
                                 div()
                                     .id("modal_cancel_btn")
@@ -1579,17 +2603,15 @@ impl YmApp {
     pub(super) fn render_playlist_picker(&self, track: &Track, cx: &mut Context<Self>) -> impl IntoElement {
         let my_uid = self.ui.account.as_ref().map(|a| a.account.uid).unwrap_or(0);
         let list_max_h = (self.viewport_h - 180.0).clamp(160.0, 360.0);
-        let mut list = div()
-            .id("picker_scroll")
-            .track_scroll(&self.modal_scroll)
+        let mut list_inner = div()
+            .w_full()
+            .min_h_full()
             .on_scroll(cx.listener(|this, ev: &gpui::ScrollEvent, _, cx| {
                 cx.stop_propagation();
                 if this.modal_scroll.on_wheel(ev) {
                     cx.notify();
                 }
             }))
-            .max_h(px(list_max_h))
-            .overflow_y_scroll()
             .flex()
             .flex_col()
             .gap_1();
@@ -1601,7 +2623,8 @@ impl YmApp {
             editable_count += 1;
             let kind = pl.kind;
             let tr = track.clone();
-            list = list.child(
+            let disp_title = self.item_display_name(&playlist_key(pl.owner_uid(), pl.kind), &pl.title);
+            list_inner = list_inner.child(
                 div()
                     .id(SharedString::from(format!("pick_pl_{i}")))
                     .flex()
@@ -1613,6 +2636,10 @@ impl YmApp {
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.playlist_picker_track = None;
+                        this.playlist_picker_new_name.clear();
+                        if this.active_field == ActiveField::PlaylistPickerNew {
+                            this.active_field = ActiveField::None;
+                        }
                         let c = this.core.clone();
                         let t = tr.clone();
                         this.rt
@@ -1620,23 +2647,115 @@ impl YmApp {
                         cx.notify();
                     }))
                     .child(self.cover_img(pl.cover_url(100), 38.0, 5.0))
-                    .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(pl.title.clone())),
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(disp_title),
+                    ),
             );
         }
         if editable_count == 0 {
-            list = list.child(
+            list_inner = list_inner.child(
                 div()
-                    .py_6()
+                    .py_5()
                     .text_sm()
                     .text_color(theme::text_muted())
-                    .child("Нет своих плейлистов. Создай новый в боковой панели."),
+                    .child("Нет своих плейлистов — создай новый выше и трек добавится сразу."),
             );
         }
+        let list = div()
+            .id("picker_scroll")
+            .track_scroll(&self.modal_scroll)
+            .max_h(px(list_max_h))
+            .overflow_y_scroll()
+            .child(list_inner);
+
+        let tr_new = track.clone();
+        let can_create_new = !self.playlist_picker_new_name.trim().is_empty();
+        let create_row = div()
+            .w_full()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(div().flex_1().min_w_0().child(self.render_input_box(
+                "pl_picker_new_inp",
+                ActiveField::PlaylistPickerNew,
+                &self.playlist_picker_new_name,
+                "Новый плейлист...",
+                cx,
+            )))
+            .child(
+                div()
+                    .id("pl_picker_new_btn")
+                    .flex_shrink_0()
+                    .px_3()
+                    .h(self.spx(36.))
+                    .rounded(px(8.))
+                    .bg(if can_create_new {
+                        theme::accent_gold()
+                    } else {
+                        theme::bg_chip()
+                    })
+                    .when(can_create_new, |d| {
+                        d.hover(|s| s.bg(theme::accent_gold_hover()))
+                    })
+                    .when(!can_create_new, |d| {
+                        d.hover(|s| s.bg(theme::bg_chip_hover()))
+                    })
+                    .active(|s| s.opacity(0.75))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .text_xs()
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(if can_create_new {
+                        theme::text_on_accent()
+                    } else {
+                        theme::text_secondary()
+                    })
+                    .whitespace_nowrap()
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        let name = this.playlist_picker_new_name.trim().to_string();
+                        if name.is_empty() {
+                            this.active_field = ActiveField::PlaylistPickerNew;
+                            this.focus_handle.focus(window, cx);
+                            cx.notify();
+                            return;
+                        }
+                        this.playlist_picker_track = None;
+                        this.playlist_picker_new_name.clear();
+                        if this.active_field == ActiveField::PlaylistPickerNew {
+                            this.active_field = ActiveField::None;
+                        }
+                        let c = this.core.clone();
+                        let t = tr_new.clone();
+                        this.rt
+                            .spawn(async move { c.create_playlist_with_track(name, t).await });
+                        cx.notify();
+                    }))
+                    .child(icon(
+                        Icon::Plus,
+                        self.s(12.0),
+                        if can_create_new {
+                            theme::text_on_accent()
+                        } else {
+                            theme::text_secondary()
+                        },
+                    ))
+                    .child("Создать и добавить"),
+            );
 
         div()
             .id("picker_backdrop")
             .absolute()
             .inset_0()
+            .occlude()
+            .on_scroll(|_, _, cx| cx.stop_propagation())
             .bg(rgba(0x000000aa))
             .flex()
             .items_center()
@@ -1644,13 +2763,30 @@ impl YmApp {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
                     this.playlist_picker_track = None;
+                    this.playlist_picker_new_name.clear();
+                    if this.active_field == ActiveField::PlaylistPickerNew {
+                        this.active_field = ActiveField::None;
+                    }
+                    cx.notify();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.playlist_picker_track = None;
+                    this.playlist_picker_new_name.clear();
+                    if this.active_field == ActiveField::PlaylistPickerNew {
+                        this.active_field = ActiveField::None;
+                    }
                     cx.notify();
                 }),
             )
             .child(
                 div()
-                    .w(px(400.))
+                    .w(px(440.))
                     .max_w(px((self.viewport_w - 32.0).max(280.0)))
                     .p_5()
                     .rounded(px(12.))
@@ -1662,31 +2798,43 @@ impl YmApp {
                     .flex_col()
                     .gap_3()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .justify_between()
+                            .gap_2()
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
                                     .text_base()
                                     .font_weight(FontWeight::BOLD)
-                                    .child(format!("Добавить «{}»", truncate(&track.title, 24))),
+                                    .child(format!("Добавить «{}»", track.display_title())),
                             )
                             .child(
                                 div()
                                     .id("pick_close")
+                                    .flex_shrink_0()
                                     .p_1()
                                     .rounded_full()
                                     .hover(|s| s.bg(theme::bg_row_hover()))
                                     .cursor_pointer()
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.playlist_picker_track = None;
+                                        this.playlist_picker_new_name.clear();
+                                        if this.active_field == ActiveField::PlaylistPickerNew {
+                                            this.active_field = ActiveField::None;
+                                        }
                                         cx.notify();
                                     }))
                                     .child(icon(Icon::Close, 15.0, theme::text_secondary())),
                             ),
                     )
+                    .child(create_row)
+                    .child(div().h(px(1.)).bg(theme::hairline()))
                     .child(list),
             )
     }

@@ -16,7 +16,6 @@ impl YmApp {
 
     pub(super) fn render_home(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let default_wave_playing = self.is_default_wave_active() && self.ui.is_playing;
-        let wave_playing = self.ui.wave_active && self.ui.is_playing;
 
         // 1. YT Music-style mood chips row + unmistakable 1-click "▶ Моя волна" button!
         let moods: &[(&str, &[&str])] = &[
@@ -41,7 +40,7 @@ impl YmApp {
                     .items_center()
                     .gap_2()
                     .px_4()
-                    .h(px(36.))
+                    .h(self.spx(36.))
                     .rounded_full()
                     .bg(theme::accent_gold())
                     .hover(|s| s.bg(theme::accent_gold_hover()))
@@ -52,9 +51,9 @@ impl YmApp {
                         div()
                             .flex()
                             .items_center()
-                            .child(eq_bars(true, theme::text_on_accent(), 14.0))
+                            .child(eq_bars(true, theme::text_on_accent(), self.s(14.0)))
                     } else {
-                        div().child(icon(Icon::Play, 15.0, theme::text_on_accent()))
+                        div().child(icon(Icon::Play, self.s(15.0), theme::text_on_accent()))
                     })
                     .child(
                         div()
@@ -76,7 +75,7 @@ impl YmApp {
                 div()
                     .id(SharedString::from(format!("mood_chip_{i}")))
                     .px_3p5()
-                    .h(px(34.))
+                    .h(self.spx(34.))
                     .rounded(px(8.))
                     .bg(theme::bg_chip())
                     .hover(|s| s.bg(theme::bg_chip_hover()))
@@ -97,7 +96,7 @@ impl YmApp {
             div()
                 .id("mood_tune_btn")
                 .px_3()
-                .h(px(34.))
+                .h(self.spx(34.))
                 .rounded(px(8.))
                 .bg(theme::bg_chip())
                 .hover(|s| s.bg(theme::bg_chip_hover()))
@@ -108,12 +107,12 @@ impl YmApp {
                 .text_xs()
                 .text_color(theme::text_secondary())
                 .on_click(cx.listener(|this, _, _, cx| this.navigate(Page::Wave, cx)))
-                .child(icon(Icon::Sliders, 13.0, theme::text_secondary()))
+                .child(icon(Icon::Sliders, self.s(13.0), theme::text_secondary()))
                 .child("Настроить"),
         );
 
         // 2. Responsive Spotify Quick-Access Grid (3 cols when wide, 2 cols when narrow!)
-        let cols_per_row = if self.center_w() < 560.0 { 2 } else { 3 };
+        let cols_per_row = if self.center_w() < self.s(560.0) { 2 } else { 3 };
         let mut quick_tiles: Vec<gpui::AnyElement> = Vec::with_capacity(6);
 
         // Tile 0: Моя волна
@@ -133,11 +132,14 @@ impl YmApp {
                 .items_center()
                 .gap_3()
                 .pr_3()
-                .on_click(cx.listener(|this, _, _, cx| this.start_default_wave(cx)))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.navigate(Page::Wave, cx);
+                }))
                 .child(
                     div()
                         .size(self.spx(58.))
                         .flex_shrink_0()
+                        .rounded_l(px(6.))
                         .bg(linear_gradient(
                             135.0,
                             linear_color_stop(rgb(0xffcc00), 0.0),
@@ -160,22 +162,32 @@ impl YmApp {
                 )
                 .child(
                     div()
+                        .id("qtile_wave_play")
                         .flex_shrink_0()
                         .size(self.spx(34.))
                         .rounded_full()
                         .bg(theme::accent_gold())
+                        .hover(|s| s.bg(theme::accent_gold_hover()))
+                        .active(|s| s.opacity(0.8))
                         .shadow(soft_card_shadow())
+                        .opacity(if default_wave_playing { 1.0 } else { 0.0 })
+                        .group_hover("qt_wave", |s| s.opacity(1.0))
+                        .cursor_pointer()
                         .flex()
                         .items_center()
                         .justify_center()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.start_default_wave(cx);
+                        }))
                         .child(icon(
-                            if wave_playing {
+                            if default_wave_playing {
                                 Icon::Pause
                             } else {
                                 Icon::Play
                             },
                             self.s(14.0),
-                            theme::text_dark(),
+                            theme::text_on_accent(),
                         )),
                 )
                 .into_any_element(),
@@ -201,7 +213,7 @@ impl YmApp {
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.navigate(Page::Collection(CollectionTab::Likes), cx);
                 }))
-                .child(self.liked_gradient_cover(58.0, 0.0))
+                .child(self.liked_gradient_cover_left_rounded(58.0, 6.0))
                 .child(
                     div()
                         .flex_1()
@@ -228,7 +240,7 @@ impl YmApp {
                             cx.stop_propagation();
                             this.play_source(TrackSource::LikedAll, 0, false, cx);
                         }))
-                        .child(icon(Icon::Play, self.s(14.0), theme::text_dark())),
+                        .child(icon(Icon::Play, self.s(14.0), theme::text_on_accent())),
                 )
                 .into_any_element(),
         );
@@ -238,10 +250,15 @@ impl YmApp {
             let owner = pl.owner_uid();
             let kind = pl.kind;
             let grp = SharedString::from(format!("qt_pl_{idx}"));
+            let rmb_key = playlist_key(owner, kind);
+            let display_title = self.item_display_name(&rmb_key, &pl.title);
+            let rmb_orig = pl.title.clone();
+            let rmb_cover = pl.cover_url(300);
+            let wave_seed = format!("playlist:{owner}_{kind}");
             quick_tiles.push(
                 div()
                     .id(SharedString::from(format!("qtile_pl_{idx}")))
-                    .group(grp)
+                    .group(grp.clone())
                     .flex_1()
                     .min_w_0()
                     .h(self.spx(58.))
@@ -254,6 +271,24 @@ impl YmApp {
                     .items_center()
                     .gap_3()
                     .pr_3()
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            this.open_lib_context_menu(
+                                LibraryContextMenu {
+                                    key: rmb_key.clone(),
+                                    original_title: rmb_orig.clone(),
+                                    cover_url: rmb_cover.clone(),
+                                    is_album: false,
+                                    wave_seed: wave_seed.clone(),
+                                    x: f32::from(ev.position.x),
+                                    y: f32::from(ev.position.y),
+                                },
+                                cx,
+                            );
+                        }),
+                    )
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.navigate(
                             Page::Playlist {
@@ -263,7 +298,7 @@ impl YmApp {
                             cx,
                         );
                     }))
-                    .child(self.cover_img(pl.cover_url(100), 58.0, 0.0))
+                    .child(self.cover_img_left_rounded(pl.cover_url(100), 58.0, 6.0))
                     .child(
                         div()
                             .flex_1()
@@ -272,7 +307,32 @@ impl YmApp {
                             .text_sm()
                             .font_weight(FontWeight::BOLD)
                             .text_color(theme::white())
-                            .child(pl.title.clone()),
+                            .child(display_title),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("qtile_pl_play_{idx}")))
+                            .flex_shrink_0()
+                            .size(self.spx(34.))
+                            .rounded_full()
+                            .bg(theme::accent_gold())
+                            .hover(|s| s.bg(theme::accent_gold_hover()))
+                            .active(|s| s.opacity(0.8))
+                            .opacity(0.0)
+                            .group_hover(grp, |s| s.opacity(1.0))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                let c = this.core.clone();
+                                this.rt.spawn(async move {
+                                    c.play_playlist_by_id(owner, kind).await;
+                                });
+                                cx.notify();
+                            }))
+                            .child(icon(Icon::Play, self.s(14.0), theme::text_on_accent())),
                     )
                     .into_any_element(),
             );
@@ -290,13 +350,68 @@ impl YmApp {
             quick_grid = quick_grid.child(row);
         }
 
-        let mut body = div()
-            .flex()
-            .flex_col()
-            .gap_6()
-            .px_6()
-            .pb_8()
-            .child(mood_bar);
+        let show_no_plus_banner =
+            !self.auth_busy && self.ui.account.as_ref().is_some_and(|a| !a.has_active_plus());
+
+        let mut body = div().flex().flex_col().gap_6().px_6().pb_8();
+        if show_no_plus_banner {
+            body = body.child(
+                div()
+                    .px_4()
+                    .py_2p5()
+                    .rounded(px(10.))
+                    .bg(theme::with_alpha(theme::accent_gold(), 0.10))
+                    .border_1()
+                    .border_color(theme::with_alpha(theme::accent_gold(), 0.28))
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(icon(Icon::Star, self.s(15.0), theme::accent_gold()))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme::text_primary())
+                                    .child(
+                                        "Подписка Яндекс Плюс неактивна — часть треков и Lossless могут быть недоступны",
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("home_plus_profile_btn")
+                            .flex_shrink_0()
+                            .px_3()
+                            .h(self.spx(28.))
+                            .rounded_full()
+                            .bg(theme::with_alpha(theme::accent_gold(), 0.20))
+                            .hover(|s| s.bg(theme::with_alpha(theme::accent_gold(), 0.32)))
+                            .active(|s| s.opacity(0.8))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .text_xs()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(theme::accent_gold())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.navigate(Page::Profile, cx);
+                            }))
+                            .child("Профиль"),
+                    ),
+            );
+        }
+        body = body.child(mood_bar);
 
         // Saved user Wave Presets strip right on Home for 1-click launch!
         if !self.ui.settings.wave_presets.is_empty() {
@@ -314,11 +429,11 @@ impl YmApp {
                         .child("МОИ ПРЕСЕТЫ:"),
                 );
             for (pi, pr) in self.ui.settings.wave_presets.iter().enumerate() {
-                let seeds = pr.seeds.clone();
-                let name = pr.name.clone();
-                let sub = pr.subtitle.clone();
-                let cov = pr.cover_url.clone();
-                let active_now = self.ui.wave_active && self.active_wave_seeds == pr.seeds;
+                let pr_clone = pr.clone();
+                let active_now = self.ui.wave_active
+                    && (self.active_wave_preset_id.as_deref() == Some(pr.id.as_str())
+                        || (self.active_wave_preset_id.is_none()
+                            && self.active_wave_seeds == pr.seeds));
                 preset_row = preset_row.child(
                     div()
                         .id(SharedString::from(format!("home_wp_{pi}")))
@@ -326,29 +441,23 @@ impl YmApp {
                         .items_center()
                         .gap_1p5()
                         .px_3()
-                        .h(px(32.))
+                        .h(self.spx(32.))
                         .rounded_full()
                         .bg(if active_now {
-                            rgba(0xffcc0028)
+                            theme::with_alpha(theme::accent_gold(), 0.16)
                         } else {
-                            rgba(0xffcc0014)
+                            theme::with_alpha(theme::accent_gold(), 0.08)
                         })
                         .border_1()
                         .border_color(if active_now {
                             theme::accent_gold()
                         } else {
-                            rgba(0xffcc0038).into()
+                            theme::with_alpha(theme::accent_gold(), 0.22)
                         })
-                        .hover(|s| s.bg(rgba(0xffcc002a)))
+                        .hover(|s| s.bg(theme::with_alpha(theme::accent_gold(), 0.17)))
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.start_wave_full(
-                                seeds.clone(),
-                                name.clone(),
-                                Some(sub.clone()),
-                                cov.clone(),
-                                cx,
-                            );
+                            this.launch_wave_preset(pr_clone.clone(), cx);
                         }))
                         .child(icon(Icon::StarFilled, self.s(12.0), theme::accent_gold()))
                         .child(
@@ -366,239 +475,820 @@ impl YmApp {
         body = body.child(quick_grid);
 
         // 3. Pre-parsed Landing blocks from Yandex Music API (ZERO JSON parsing per frame!)
-        if self.landing_loaded {
-            for (bi, block) in self.landing_blocks.iter().enumerate() {
-                match block {
-                    HomeBlock::Playlists { title, items } => {
-                        let mut shelf = div()
-                            .id(SharedString::from(format!("shelf_pl_{bi}")))
-                            .flex()
-                            .gap_4()
-                            .overflow_x_scroll()
-                            .pb_2();
-                        for (ei, pl) in items.iter().take(8).enumerate() {
-                            let owner = pl.owner_uid();
-                            let kind = pl.kind;
-                            let grp = SharedString::from(format!("card_pl_{bi}_{ei}"));
-                            shelf = shelf.child(
-                                div()
-                                    .id(SharedString::from(format!("c_pl_{bi}_{ei}")))
-                                    .group(grp.clone())
-                                    .w(self.spx(178.))
-                                    .flex_shrink_0()
-                                    .p_2p5()
-                                    .rounded(px(8.))
-                                    .bg(theme::bg_card())
-                                    .hover(|s| s.bg(theme::bg_card_hover()))
-                                    .cursor_pointer()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_2p5()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.navigate(
-                                            Page::Playlist {
-                                                owner_uid: owner,
-                                                kind,
-                                            },
-                                            cx,
-                                        );
-                                    }))
-                                    .child(
-                                        div()
-                                            .relative()
-                                            .size(self.spx(158.))
-                                            .shadow(soft_card_shadow())
-                                            .child(self.cover_img(pl.cover_url(300), 158.0, 7.0))
-                                            .child(
-                                                div()
-                                                    .absolute()
-                                                    .right_2()
-                                                    .bottom_2()
-                                                    .size(self.spx(42.))
-                                                    .rounded_full()
-                                                    .bg(theme::accent_gold())
-                                                    .shadow(soft_card_shadow())
-                                                    .opacity(0.0)
-                                                    .group_hover(grp, |s| s.opacity(1.0))
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_center()
-                                                    .child(icon(
-                                                        Icon::Play,
-                                                        self.s(18.0),
-                                                        theme::text_dark(),
-                                                    )),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_col()
-                                            .gap_0p5()
-                                            .child(
-                                                div()
-                                                    .text_sm()
-                                                    .font_weight(FontWeight::BOLD)
-                                                    .text_color(theme::white())
-                                                    .child(truncate(&pl.title, 20)),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(theme::text_secondary())
-                                                    .child(format!("{} треков", pl.track_count)),
-                                            ),
-                                    ),
-                            );
-                        }
-                        body = body.child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap_3()
-                                .child(
-                                    div()
-                                        .text_xl()
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(theme::white())
-                                        .child(title.clone()),
-                                )
-                                .child(shelf),
-                        );
-                    }
-                    HomeBlock::Albums { title, items } => {
-                        let mut shelf = div()
-                            .id(SharedString::from(format!("shelf_nr_{bi}")))
-                            .flex()
-                            .gap_4()
-                            .overflow_x_scroll()
-                            .pb_2();
-                        for (ei, alb) in items.iter().take(10).enumerate() {
-                            let aid = alb.id.clone();
-                            let grp = SharedString::from(format!("card_nr_{bi}_{ei}"));
-                            shelf = shelf.child(
-                                div()
-                                    .id(SharedString::from(format!("c_nr_{bi}_{ei}")))
-                                    .group(grp.clone())
-                                    .w(self.spx(178.))
-                                    .flex_shrink_0()
-                                    .p_2p5()
-                                    .rounded(px(8.))
-                                    .bg(theme::bg_card())
-                                    .hover(|s| s.bg(theme::bg_card_hover()))
-                                    .cursor_pointer()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_2p5()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.navigate(Page::Album(aid.clone()), cx);
-                                    }))
-                                    .child(
-                                        div()
-                                            .relative()
-                                            .size(self.spx(158.))
-                                            .shadow(soft_card_shadow())
-                                            .child(self.cover_img(alb.cover_url(300), 158.0, 7.0))
-                                            .child(
-                                                div()
-                                                    .absolute()
-                                                    .right_2()
-                                                    .bottom_2()
-                                                    .size(self.spx(42.))
-                                                    .rounded_full()
-                                                    .bg(theme::accent_gold())
-                                                    .shadow(soft_card_shadow())
-                                                    .opacity(0.0)
-                                                    .group_hover(grp, |s| s.opacity(1.0))
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_center()
-                                                    .child(icon(
-                                                        Icon::Play,
-                                                        self.s(18.0),
-                                                        theme::text_dark(),
-                                                    )),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_col()
-                                            .gap_0p5()
-                                            .child(
-                                                div()
-                                                    .text_sm()
-                                                    .font_weight(FontWeight::BOLD)
-                                                    .text_color(theme::white())
-                                                    .child(truncate(&alb.title, 20)),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(theme::text_secondary())
-                                                    .child(truncate(&alb.artist_names(), 22)),
-                                            ),
-                                    ),
-                            );
-                        }
-                        body = body.child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap_3()
-                                .child(
-                                    div()
-                                        .text_xl()
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(theme::white())
-                                        .child(title.clone()),
-                                )
-                                .child(shelf),
-                        );
-                    }
-                    HomeBlock::Chart { title, tracks } => {
-                        let mut left_col = div().flex_1().flex().flex_col().gap_1();
-                        let mut right_col = div().flex_1().flex().flex_col().gap_1();
-                        let src = TrackSource::HomeChart(bi);
-                        for (i, tr) in tracks.iter().enumerate() {
-                            let row_el = self.render_compact_home_track(tr, i, src, cx);
-                            if i < 6 {
-                                left_col = left_col.child(row_el);
-                            } else {
-                                right_col = right_col.child(row_el);
-                            }
-                        }
-                        body = body.child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap_3()
-                                .child(
-                                    div()
-                                        .text_xl()
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(theme::white())
-                                        .child(title.clone()),
-                                )
-                                .child(div().flex().gap_4().child(left_col).child(right_col)),
-                        );
-                    }
+        // Mount the New Year spruce strictly beside the compact top shelf ("Собираем для вас", 3 items)
+        // so "Новые релизы" and all shelves below always keep 100% of the window width.
+        if self.tree_visible && self.center_w() >= self.s(900.0) {
+            let mut left_col = div().flex_1().min_w_0().flex().flex_col().gap_6();
+            if let Some(ref err) = self.landing_error
+                && self.landing_blocks.is_empty()
+            {
+                left_col = left_col.child(self.render_landing_error(err, cx));
+            } else if self.landing_loaded {
+                if let Some(first) = self.landing_blocks.first() {
+                    left_col = left_col.child(self.render_home_block(0, first, cx));
+                }
+            } else {
+                left_col = left_col.child(
+                    div()
+                        .text_sm()
+                        .text_color(theme::text_muted())
+                        .child("Загружаю рекомендации..."),
+                );
+            }
+            body = body.child(
+                div()
+                    .flex()
+                    .items_start()
+                    .gap_6()
+                    .child(left_col)
+                    .child(self.render_holiday_tree_card(cx)),
+            );
+            if self.landing_loaded {
+                for (bi, block) in self.landing_blocks.iter().enumerate().skip(1) {
+                    body = body.child(self.render_home_block(bi, block, cx));
                 }
             }
         } else {
-            body = body.child(
-                div()
-                    .text_sm()
-                    .text_color(theme::text_muted())
-                    .child("Загружаю рекомендации..."),
-            );
+            if self.tree_visible {
+                body = body.child(
+                    div()
+                        .flex()
+                        .justify_center()
+                        .child(self.render_holiday_tree_card(cx)),
+                );
+            }
+            if let Some(ref err) = self.landing_error
+                && self.landing_blocks.is_empty()
+            {
+                body = body.child(self.render_landing_error(err, cx));
+            } else if self.landing_loaded {
+                for (bi, block) in self.landing_blocks.iter().enumerate() {
+                    body = body.child(self.render_home_block(bi, block, cx));
+                }
+            } else {
+                body = body.child(
+                    div()
+                        .text_sm()
+                        .text_color(theme::text_muted())
+                        .child("Загружаю рекомендации..."),
+                );
+            }
         }
 
         body
     }
 
+    fn render_landing_error(&self, err: &str, cx: &mut Context<Self>) -> gpui::Div {
+        div()
+            .p_4()
+            .rounded(px(12.))
+            .bg(theme::bg_card())
+            .border_1()
+            .border_color(theme::with_alpha(theme::danger_red(), 0.35))
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(theme::white())
+                            .child("Не удалось загрузить рекомендации"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme::text_secondary())
+                            .child(err.to_string()),
+                    ),
+            )
+            .child(
+                div()
+                    .id("home_landing_retry")
+                    .px_4()
+                    .h(self.spx(34.))
+                    .rounded_full()
+                    .bg(theme::accent_gold())
+                    .hover(|s| s.bg(theme::accent_gold_hover()))
+                    .active(|s| s.opacity(0.78))
+                    .cursor_pointer()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .text_xs()
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(theme::text_on_accent())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.landing_loaded = false;
+                        this.reload_current_page(cx);
+                    }))
+                    .child("Повторить"),
+            )
+    }
+
+    fn render_holiday_tree_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        use crate::holiday_tree::{
+            self, CANVAS_H, CANVAS_W, MAX_ORNAMENTS, ORNAMENTS, STAR_CENTER, STAR_SIZE, TreeHover,
+        };
+
+        let scale = self.ui_scale;
+        let default_wave_playing = self.is_default_wave_active() && self.ui.is_playing;
+        let artists = &self.holiday_tree_artists;
+        let decorative_count = if artists.is_empty() {
+            MAX_ORNAMENTS
+        } else {
+            artists.len().min(MAX_ORNAMENTS)
+        };
+
+        let mut scene = div()
+            .relative()
+            .w(px(CANVAS_W * scale))
+            .h(px(CANVAS_H * scale))
+            .child(holiday_tree::render_tree_backdrop(
+                scale,
+                self.anim_clock,
+                default_wave_playing,
+                self.ui.is_playing,
+                decorative_count,
+                self.holiday_tree_hover,
+            ));
+
+        // 1. Clickable "My Wave" star topper on the crooked tree crown
+        let star_hovered = self.holiday_tree_hover == Some(TreeHover::Star);
+        let star_left = (STAR_CENTER.0 - STAR_SIZE * 0.5) * scale;
+        let star_top = (STAR_CENTER.1 - STAR_SIZE * 0.5) * scale;
+        scene = scene.child(
+            div()
+                .id("holiday_tree_star")
+                .absolute()
+                .left(px(star_left))
+                .top(px(star_top))
+                .size(px(STAR_SIZE * scale))
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .justify_center()
+                .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                    let next = if *hovered {
+                        Some(TreeHover::Star)
+                    } else if this.holiday_tree_hover == Some(TreeHover::Star) {
+                        None
+                    } else {
+                        return;
+                    };
+                    if this.holiday_tree_hover != next {
+                        this.holiday_tree_hover = next;
+                        cx.notify();
+                    }
+                }))
+                .on_click(cx.listener(|this, _, _, cx| this.start_default_wave(cx)))
+                .child(holiday_tree::render_wave_star(
+                    scale,
+                    self.anim_clock,
+                    default_wave_playing,
+                    star_hovered,
+                ))
+                .child(
+                    div()
+                        .relative()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(if default_wave_playing {
+                            eq_bars(true, theme::text_dark(), self.s(11.0)).into_any_element()
+                        } else {
+                            icon(Icon::Wave, self.s(13.0), theme::text_dark()).into_any_element()
+                        }),
+                ),
+        );
+
+        // 2. Glossy artist baubles hanging across the tree canopy
+        if !artists.is_empty() {
+            for (idx, artist) in artists.iter().take(MAX_ORNAMENTS).enumerate() {
+                let slot = ORNAMENTS[idx];
+                let hovered = self.holiday_tree_hover == Some(TreeHover::Artist(idx));
+                let active_artist_wave = self.ui.wave_active
+                    && !artist.artist_id.is_empty()
+                    && self.active_wave_seeds.len() == 1
+                    && self.active_wave_seeds[0] == format!("artist:{}", artist.artist_id);
+                let lift = if hovered { -1.5 } else { 0.0 };
+                let d = slot.diameter;
+                let inner = (d - 3.0).max(16.0);
+                let left = (slot.x - d * 0.5) * scale;
+                let top = (slot.y - d * 0.5 + lift) * scale;
+
+                let art_id = artist.artist_id.clone();
+                let art_name = artist.name.clone();
+                let art_cover = artist.cover_url.clone();
+                let rmb_id = artist.artist_id.clone();
+                let rmb_name = artist.name.clone();
+                let rmb_cover = artist.cover_url.clone();
+
+                let body_el = if artist.cover_url.is_some() {
+                    self.cover_img(artist.cover_url.clone(), inner, inner * 0.5)
+                        .into_any_element()
+                } else {
+                    div()
+                        .size(self.spx(inner))
+                        .rounded_full()
+                        .bg(linear_gradient(
+                            140.0,
+                            linear_color_stop(rgb(slot.rim_hex), 0.0),
+                            linear_color_stop(theme::bg_card(), 1.0),
+                        ))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_xs()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(theme::white())
+                        .child(holiday_tree::artist_initials(&artist.name))
+                        .into_any_element()
+                };
+
+                let rim_color: gpui::Hsla = if active_artist_wave || hovered {
+                    theme::accent_gold()
+                } else {
+                    theme::with_alpha(rgb(slot.rim_hex).into(), 0.78)
+                };
+
+                scene = scene.child(
+                    div()
+                        .id(SharedString::from(format!("holiday_bauble_{idx}")))
+                        .absolute()
+                        .left(px(left))
+                        .top(px(top))
+                        .size(px(d * scale))
+                        .rounded_full()
+                        .border_1()
+                        .border_color(rim_color)
+                        .bg(theme::bg_recessed())
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .on_hover(cx.listener(move |this, is_over: &bool, _, cx| {
+                            let target = TreeHover::Artist(idx);
+                            let next = if *is_over {
+                                Some(target)
+                            } else if this.holiday_tree_hover == Some(target) {
+                                None
+                            } else {
+                                return;
+                            };
+                            if this.holiday_tree_hover != next {
+                                this.holiday_tree_hover = next;
+                                cx.notify();
+                            }
+                        }))
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                                if !rmb_id.is_empty() {
+                                    cx.stop_propagation();
+                                    this.open_artist_context_menu(
+                                        rmb_id.clone(),
+                                        rmb_name.clone(),
+                                        rmb_cover.clone(),
+                                        ev.position,
+                                        cx,
+                                    );
+                                }
+                            }),
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if !art_id.is_empty() {
+                                this.start_wave_full(
+                                    vec![format!("artist:{art_id}")],
+                                    format!("Похоже на {art_name}"),
+                                    Some(format!("Ёлка • Волна по {art_name}")),
+                                    art_cover.clone(),
+                                    cx,
+                                );
+                            } else {
+                                this.show_toast(format!("Запускаю Я.Волну по {art_name}…"));
+                                this.core.start_artist_wave_by_name(art_name.clone());
+                            }
+                        }))
+                        .child(
+                            div()
+                                .relative()
+                                .size(self.spx(inner))
+                                .rounded_full()
+                                .overflow_hidden()
+                                .child(body_el)
+                                // Delicate curved specular highlight at upper-left of glass sphere
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .left(px(inner * 0.16 * scale))
+                                        .top(px(inner * 0.10 * scale))
+                                        .w(px(inner * 0.30 * scale))
+                                        .h(px(inner * 0.13 * scale))
+                                        .rounded_full()
+                                        .bg(rgba(0xffffff33)),
+                                )
+                                .when(active_artist_wave && self.ui.is_playing, |el| {
+                                    el.child(
+                                        div()
+                                            .absolute()
+                                            .inset_0()
+                                            .rounded_full()
+                                            .bg(rgba(0x00000078))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(eq_bars(true, theme::accent_gold(), self.s(12.0))),
+                                    )
+                                }),
+                        ),
+                );
+            }
+        } else {
+            for slot in ORNAMENTS.iter().take(decorative_count) {
+                let d = slot.diameter;
+                let left = (slot.x - d * 0.5) * scale;
+                let top = (slot.y - d * 0.5) * scale;
+                scene = scene.child(
+                    div()
+                        .absolute()
+                        .left(px(left))
+                        .top(px(top))
+                        .size(px(d * scale))
+                        .rounded_full()
+                        .border_1()
+                        .border_color(rgba(0xffffff48))
+                        .bg(linear_gradient(
+                            135.0,
+                            linear_color_stop(rgb(slot.rim_hex), 0.0),
+                            linear_color_stop(theme::bg_card(), 1.0),
+                        ))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(icon(Icon::Note, self.s(14.0), rgba(0xffffffcc).into())),
+                );
+            }
+        }
+
+        let active_bauble = artists.iter().find(|a| {
+            self.ui.wave_active
+                && !a.artist_id.is_empty()
+                && self.active_wave_seeds.len() == 1
+                && self.active_wave_seeds[0] == format!("artist:{}", a.artist_id)
+        });
+
+        let (caption_title, caption_sub, caption_accent) = match self.holiday_tree_hover {
+            Some(TreeHover::Star) => (
+                "Моя волна".to_string(),
+                if default_wave_playing {
+                    "Сейчас играет • клик — пауза".to_string()
+                } else {
+                    "Нажми на звезду, чтобы запустить".to_string()
+                },
+                true,
+            ),
+            Some(TreeHover::Artist(idx)) => match artists.get(idx) {
+                Some(a) => (
+                    a.name.clone(),
+                    format!(
+                        "{} • клик — Я.Волна",
+                        holiday_tree::format_artist_badge(a.plays, a.from_history)
+                    ),
+                    false,
+                ),
+                None => (
+                    "Новогодняя ёлка".to_string(),
+                    "Клик по шарику — Я.Волна по артисту".to_string(),
+                    false,
+                ),
+            },
+            None => {
+                if let Some(a) = active_bauble {
+                    (
+                        format!("Волна • {}", a.name),
+                        "Кликни другой шарик или звезду сверху".to_string(),
+                        true,
+                    )
+                } else if default_wave_playing {
+                    (
+                        "Играет Моя волна".to_string(),
+                        "Шарики — твои частые исполнители".to_string(),
+                        true,
+                    )
+                } else if artists.is_empty() {
+                    (
+                        "Новогодняя ёлка".to_string(),
+                        "Послушай треки — на ветках появятся любимые артисты".to_string(),
+                        false,
+                    )
+                } else {
+                    (
+                        "Ёлка твоих хитов".to_string(),
+                        "Звезда — Моя волна • Шарики — Волна по артисту".to_string(),
+                        false,
+                    )
+                }
+            }
+        };
+
+        div()
+            .relative()
+            .w(px((CANVAS_W + 12.0) * scale))
+            .flex_shrink_0()
+            .rounded(px(14.0))
+            .bg(rgba(0xffffff06))
+            .border_1()
+            .border_color(rgba(0xffffff10))
+            .px_1p5()
+            .pt_1()
+            .pb_2()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap_1()
+            .child(scene)
+            .child(
+                div()
+                    .w_full()
+                    .h(self.spx(42.0))
+                    .px_2p5()
+                    .rounded(px(9.0))
+                    .bg(rgba(0xffffff08))
+                    .border_1()
+                    .border_color(if caption_accent {
+                        theme::with_alpha(theme::accent_gold(), 0.21)
+                    } else {
+                        rgba(0xffffff0c).into()
+                    })
+                    .flex()
+                    .flex_col()
+                    .justify_center()
+                    .gap_0p5()
+                    .child(
+                        div()
+                            .truncate()
+                            .text_xs()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(if caption_accent {
+                                theme::accent_gold()
+                            } else {
+                                theme::white()
+                            })
+                            .child(caption_title),
+                    )
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(self.spx(11.0))
+                            .text_color(theme::text_secondary())
+                            .child(caption_sub),
+                    ),
+            )
+    }
+
+    fn render_home_block(
+        &self,
+        bi: usize,
+        block: &HomeBlock,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        match block {
+            HomeBlock::Playlists { title, items } => {
+                let mut shelf = div()
+                    .id(SharedString::from(format!("shelf_pl_{bi}")))
+                    .flex()
+                    .gap_4()
+                    .overflow_x_scroll()
+                    .pb_2();
+                for (ei, pl) in items.iter().take(8).enumerate() {
+                    let owner = pl.owner_uid();
+                    let kind = pl.kind;
+                    let grp = SharedString::from(format!("card_pl_{bi}_{ei}"));
+                    let rmb_key = playlist_key(owner, kind);
+                    let display_title = self.item_display_name(&rmb_key, &pl.title);
+                    let track_count_label = format!(
+                        "{} {}",
+                        pl.track_count,
+                        theme::plural_ru(pl.track_count as i64, "трек", "трека", "треков")
+                    );
+                    let rmb_orig = pl.title.clone();
+                    let rmb_cover = pl.cover_url(300);
+                    let wave_seed = format!("playlist:{owner}_{kind}");
+                    shelf = shelf.child(
+                        div()
+                            .id(SharedString::from(format!("c_pl_{bi}_{ei}")))
+                            .group(grp.clone())
+                            .w(self.spx(178.))
+                            .flex_shrink_0()
+                            .overflow_hidden()
+                            .p_2p5()
+                            .rounded(px(8.))
+                            .bg(theme::bg_card())
+                            .hover(|s| s.bg(theme::bg_card_hover()))
+                            .cursor_pointer()
+                            .flex()
+                            .flex_col()
+                            .gap_2p5()
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    this.open_lib_context_menu(
+                                        LibraryContextMenu {
+                                            key: rmb_key.clone(),
+                                            original_title: rmb_orig.clone(),
+                                            cover_url: rmb_cover.clone(),
+                                            is_album: false,
+                                            wave_seed: wave_seed.clone(),
+                                            x: f32::from(ev.position.x),
+                                            y: f32::from(ev.position.y),
+                                        },
+                                        cx,
+                                    );
+                                }),
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.navigate(
+                                    Page::Playlist {
+                                        owner_uid: owner,
+                                        kind,
+                                    },
+                                    cx,
+                                );
+                            }))
+                            .child(
+                                div()
+                                    .relative()
+                                    .size(self.spx(158.))
+                                    .shadow(soft_card_shadow())
+                                    .child(self.cover_img(pl.cover_url(300), 158.0, 7.0))
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!("c_pl_play_{bi}_{ei}")))
+                                            .absolute()
+                                            .right_2()
+                                            .bottom_2()
+                                            .size(self.spx(42.))
+                                            .rounded_full()
+                                            .bg(theme::accent_gold())
+                                            .hover(|s| s.bg(theme::accent_gold_hover()))
+                                            .active(|s| s.opacity(0.8))
+                                            .shadow(soft_card_shadow())
+                                            .opacity(0.0)
+                                            .group_hover(grp, |s| s.opacity(1.0))
+                                            .cursor_pointer()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                let c = this.core.clone();
+                                                this.rt.spawn(async move {
+                                                    c.play_playlist_by_id(owner, kind).await;
+                                                });
+                                                cx.notify();
+                                            }))
+                                            .child(icon(
+                                                Icon::Play,
+                                                self.s(18.0),
+                                                theme::text_on_accent(),
+                                            )),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .truncate()
+                                            .text_sm()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(theme::white())
+                                            .child(display_title),
+                                    )
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .truncate()
+                                            .text_xs()
+                                            .text_color(theme::text_secondary())
+                                            .child(track_count_label),
+                                    ),
+                            ),
+                    );
+                }
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_xl()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(theme::white())
+                            .child(title.clone()),
+                    )
+                    .child(shelf)
+                    .into_any_element()
+            }
+            HomeBlock::Albums { title, items } => {
+                let mut shelf = div()
+                    .id(SharedString::from(format!("shelf_nr_{bi}")))
+                    .flex()
+                    .gap_4()
+                    .overflow_x_scroll()
+                    .pb_2();
+                for (ei, alb) in items.iter().take(10).enumerate() {
+                    let aid = alb.id.clone();
+                    let alb_id_play = alb.id.clone();
+                    let grp = SharedString::from(format!("card_nr_{bi}_{ei}"));
+                    let rmb_key = album_key(&alb.id);
+                    let display_title = self.item_display_name(&rmb_key, &alb.title);
+                    let rmb_orig = alb.title.clone();
+                    let rmb_cover = alb.cover_url(300);
+                    let wave_seed = format!("album:{}", alb.id);
+                    shelf = shelf.child(
+                        div()
+                            .id(SharedString::from(format!("c_nr_{bi}_{ei}")))
+                            .group(grp.clone())
+                            .w(self.spx(178.))
+                            .flex_shrink_0()
+                            .overflow_hidden()
+                            .p_2p5()
+                            .rounded(px(8.))
+                            .bg(theme::bg_card())
+                            .hover(|s| s.bg(theme::bg_card_hover()))
+                            .cursor_pointer()
+                            .flex()
+                            .flex_col()
+                            .gap_2p5()
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    this.open_lib_context_menu(
+                                        LibraryContextMenu {
+                                            key: rmb_key.clone(),
+                                            original_title: rmb_orig.clone(),
+                                            cover_url: rmb_cover.clone(),
+                                            is_album: true,
+                                            wave_seed: wave_seed.clone(),
+                                            x: f32::from(ev.position.x),
+                                            y: f32::from(ev.position.y),
+                                        },
+                                        cx,
+                                    );
+                                }),
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.navigate(Page::Album(aid.clone()), cx);
+                            }))
+                            .child(
+                                div()
+                                    .relative()
+                                    .size(self.spx(158.))
+                                    .shadow(soft_card_shadow())
+                                    .child(self.cover_img(alb.cover_url(300), 158.0, 7.0))
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!("c_nr_play_{bi}_{ei}")))
+                                            .absolute()
+                                            .right_2()
+                                            .bottom_2()
+                                            .size(self.spx(42.))
+                                            .rounded_full()
+                                            .bg(theme::accent_gold())
+                                            .hover(|s| s.bg(theme::accent_gold_hover()))
+                                            .active(|s| s.opacity(0.8))
+                                            .shadow(soft_card_shadow())
+                                            .opacity(0.0)
+                                            .group_hover(grp, |s| s.opacity(1.0))
+                                            .cursor_pointer()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                let c = this.core.clone();
+                                                let alb_id = alb_id_play.clone();
+                                                this.rt.spawn(async move {
+                                                    c.play_album_by_id(alb_id).await;
+                                                });
+                                                cx.notify();
+                                            }))
+                                            .child(icon(
+                                                Icon::Play,
+                                                self.s(18.0),
+                                                theme::text_on_accent(),
+                                            )),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .truncate()
+                                            .text_sm()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(theme::white())
+                                            .child(display_title),
+                                    )
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .truncate()
+                                            .text_xs()
+                                            .text_color(theme::text_secondary())
+                                            .child(alb.artist_names()),
+                                    ),
+                            ),
+                    );
+                }
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_xl()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(theme::white())
+                            .child(title.clone()),
+                    )
+                    .child(shelf)
+                    .into_any_element()
+            }
+            HomeBlock::Chart { title, tracks } => {
+                let single_col = self.center_w() < self.s(700.0);
+                let src = TrackSource::HomeChart(bi);
+                let grid = if single_col {
+                    let mut col = div().w_full().min_w_0().flex().flex_col().gap_1();
+                    for (i, tr) in tracks.iter().enumerate() {
+                        col = col.child(self.render_compact_home_track(bi, tr, i, src, cx));
+                    }
+                    col
+                } else {
+                    let mut left_col = div().flex_1().min_w_0().flex().flex_col().gap_1();
+                    let mut right_col = div().flex_1().min_w_0().flex().flex_col().gap_1();
+                    for (i, tr) in tracks.iter().enumerate() {
+                        let row_el = self.render_compact_home_track(bi, tr, i, src, cx);
+                        if i < 6 {
+                            left_col = left_col.child(row_el);
+                        } else {
+                            right_col = right_col.child(row_el);
+                        }
+                    }
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .flex()
+                        .gap_4()
+                        .child(left_col)
+                        .child(right_col)
+                };
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_xl()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(theme::white())
+                            .child(title.clone()),
+                    )
+                    .child(grid)
+                    .into_any_element()
+            }
+        }
+    }
+
     pub(super) fn render_compact_home_track(
         &self,
+        bi: usize,
         track: &Track,
         idx: usize,
         source: TrackSource,
@@ -612,12 +1302,9 @@ impl YmApp {
             .unwrap_or(false);
         let liked = self.ui.liked_ids.contains(&track.id);
 
-        let chart_alb_id = track
-            .albums
-            .first()
-            .map(|a| a.id.clone())
-            .filter(|s| !s.is_empty());
         let mut chart_artists = div()
+            .w_full()
+            .min_w_0()
             .flex()
             .items_center()
             .overflow_hidden()
@@ -628,12 +1315,13 @@ impl YmApp {
         } else {
             for (ai, art) in track.artists.iter().enumerate() {
                 if ai > 0 {
-                    chart_artists = chart_artists.child(div().mr_1().child(","));
+                    chart_artists = chart_artists.child(div().flex_shrink_0().mr_1().child(","));
                 }
                 let aid = art.id.clone();
                 chart_artists = chart_artists.child(
                     div()
-                        .id(SharedString::from(format!("hc_art_{idx}_{ai}")))
+                        .id(SharedString::from(format!("hc_art_{bi}_{idx}_{ai}")))
+                        .min_w_0()
                         .truncate()
                         .when(!aid.is_empty(), |d| {
                             d.cursor_pointer()
@@ -650,9 +1338,15 @@ impl YmApp {
 
         let is_blocked_ym = self.is_track_blocked_by_ym(track);
         let red = theme::danger_red();
+        let menu_open = self
+            .context_menu
+            .as_ref()
+            .is_some_and(|m| m.track.id == track.id && m.index == idx);
 
         div()
-            .id(SharedString::from(format!("hchart_{idx}")))
+            .id(SharedString::from(format!("hchart_{bi}_{idx}")))
+            .w_full()
+            .min_w_0()
             .flex()
             .items_center()
             .gap_3()
@@ -664,7 +1358,9 @@ impl YmApp {
                     .border_1()
                     .border_color(theme::with_alpha(red, 0.36))
             })
-            .when(!is_blocked_ym && is_cur, |d| d.bg(theme::bg_row_active()))
+            .when(!is_blocked_ym && (is_cur || menu_open), |d| {
+                d.bg(theme::bg_row_active())
+            })
             .hover(move |s| {
                 if is_blocked_ym {
                     s.bg(theme::with_alpha(red, 0.19))
@@ -686,6 +1382,7 @@ impl YmApp {
             .child(
                 div()
                     .w(self.spx(20.))
+                    .flex_shrink_0()
                     .flex()
                     .items_center()
                     .justify_center()
@@ -730,7 +1427,7 @@ impl YmApp {
                             .gap_1p5()
                             .child(
                                 div()
-                                    .id(SharedString::from(format!("hc_tit_{idx}")))
+                                    .id(SharedString::from(format!("hc_tit_{bi}_{idx}")))
                                     .min_w_0()
                                     .truncate()
                                     .text_sm()
@@ -742,14 +1439,6 @@ impl YmApp {
                                     } else {
                                         theme::white()
                                     })
-                                    .when_some(chart_alb_id, |d, aid| {
-                                        d.cursor_pointer()
-                                            .hover(|s| s.underline())
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                cx.stop_propagation();
-                                                this.navigate(Page::Album(aid.clone()), cx);
-                                            }))
-                                    })
                                     .child(track.display_title()),
                             )
                             .when(is_blocked_ym, |d| d.child(self.blocked_track_badge())),
@@ -758,7 +1447,8 @@ impl YmApp {
             )
             .child(
                 div()
-                    .id(SharedString::from(format!("hchart_like_{idx}")))
+                    .id(SharedString::from(format!("hchart_like_{bi}_{idx}")))
+                    .flex_shrink_0()
                     .p_1p5()
                     .rounded_full()
                     .hover(|s| s.bg(theme::bg_row_hover()))
@@ -782,9 +1472,36 @@ impl YmApp {
             )
             .child(
                 div()
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
                     .text_xs()
                     .text_color(theme::text_muted())
                     .child(format_mmss(track.duration_secs())),
+            )
+            .child(
+                div()
+                    .id(SharedString::from(format!("hchart_menu_{bi}_{idx}")))
+                    .flex_shrink_0()
+                    .p_1()
+                    .rounded_full()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme::bg_chip()))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            this.open_track_menu_from_source(source, idx, None, ev.position, cx);
+                        }),
+                    )
+                    .child(icon(
+                        Icon::More,
+                        self.s(15.0),
+                        if menu_open {
+                            theme::white()
+                        } else {
+                            theme::text_muted()
+                        },
+                    )),
             )
     }
 

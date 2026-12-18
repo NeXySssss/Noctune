@@ -4,7 +4,7 @@ use crate::{
 };
 use anyhow::{Context, Result};
 use chrono::{Local, Utc};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use uuid::Uuid;
@@ -16,6 +16,11 @@ impl PlayerCore {
     /// 32-band real-time FFT spectrum from the audio engine (`0.0..=1.0`).
     pub fn spectrum(&self) -> [f32; 32] {
         self.audio.spectrum()
+    }
+
+    /// Lock-free audio-thread beat onset counters and adaptive linear `[bass, mid, high]` energy.
+    pub fn audio_beat(&self) -> ym_audio::AudioBeatSnapshot {
+        self.audio.audio_beat()
     }
 
     /// Mutate and persist `settings.modules` atomically, notifying listeners.
@@ -200,13 +205,24 @@ impl PlayerCore {
         self.emit(CoreNotification::LibraryUpdated);
     }
 
-    pub fn block_track(self: &Arc<Self>, track_id: String) {
+    pub fn block_track(self: &Arc<Self>, track_id: String, label: Option<String>) {
         let trimmed = track_id.trim().to_string();
         if trimmed.is_empty() {
             return;
         }
         let (added, cur_blocked) = {
             let mut st = self.state.write();
+            let resolved_label = label
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    st.current_track
+                        .iter()
+                        .chain(st.queue.iter())
+                        .chain(st.liked_tracks.iter())
+                        .chain(st.history_tracks.iter())
+                        .find(|t| t.id == trimmed)
+                        .map(|t| format!("{} — {}", t.artist_names(), t.display_title()))
+                });
             let added = if !st
                 .settings
                 .modules
@@ -214,7 +230,13 @@ impl PlayerCore {
                 .iter()
                 .any(|id| id == &trimmed)
             {
-                st.settings.modules.blocked_tracks.push(trimmed);
+                st.settings.modules.blocked_tracks.push(trimmed.clone());
+                if let Some(lbl) = resolved_label {
+                    st.settings
+                        .modules
+                        .blocked_track_labels
+                        .insert(trimmed, lbl);
+                }
                 let _ = st.settings.save();
                 true
             } else {
@@ -254,9 +276,13 @@ impl PlayerCore {
                 .modules
                 .blocked_tracks
                 .retain(|id| id != trimmed);
+            st.settings.modules.blocked_track_labels.remove(trimmed);
             let _ = st.settings.save();
         }
         self.emit(CoreNotification::LibraryUpdated);
+        self.emit(CoreNotification::Toast(
+            "Трек возвращён из чёрного списка".into(),
+        ));
     }
 
     pub fn add_track_tag(&self, track_id: &str, tag: &str) {
@@ -408,6 +434,7 @@ impl PlayerCore {
 
     pub async fn translate_lyrics(&self, track_id: String, lines: Vec<String>) {
         let Some(cli) = self.client() else {
+            self.emit(CoreNotification::LyricsTranslationFailed);
             self.emit(CoreNotification::Toast("Сначала войди в аккаунт".into()));
             return;
         };
@@ -445,6 +472,120 @@ impl PlayerCore {
             let events = me.cache.load_play_events(since_ts, 100_000);
             let report = stats::build_stats_report(&events);
             me.emit(CoreNotification::ListeningStatsLoaded(report));
+        });
+    }
+
+    /// Build the top-listened artists for the Home Holiday Tree (history first, then likes),
+    /// emitting local matches immediately and enriching missing portraits/IDs in the background.
+    pub fn load_holiday_tree_artists(self: &Arc<Self>, limit: usize) {
+        let me = self.clone();
+        self.rt_handle.spawn(async move {
+            let cache = me.cache.clone();
+            let events = tokio::task::spawn_blocking(move || cache.load_play_events(0, 100_000))
+                .await
+                .unwrap_or_default();
+            let (liked_artists, liked_tracks, history_tracks, queue) = {
+                let st = me.state.read();
+                (
+                    st.liked_artists.clone(),
+                    st.liked_tracks.clone(),
+                    st.history_tracks.clone(),
+                    st.queue.clone(),
+                )
+            };
+            let (mut items, needs_portrait) = build_holiday_tree_candidates(
+                &events,
+                &liked_artists,
+                &liked_tracks,
+                &history_tracks,
+                &queue,
+                limit,
+            );
+            me.emit(CoreNotification::HolidayTreeArtistsLoaded(items.clone()));
+
+            let Some(cli) = me.client() else { return };
+            let mut join_set = tokio::task::JoinSet::new();
+            for (idx, item) in items.iter().enumerate() {
+                let need_id = item.artist_id.is_empty();
+                let need_face = needs_portrait.get(idx).copied().unwrap_or(false);
+                if !need_id && !need_face {
+                    continue;
+                }
+                let cli = cli.clone();
+                let id = item.artist_id.clone();
+                let name = item.name.clone();
+                join_set.spawn(async move {
+                    if !need_id {
+                        if let Ok(info) = cli.get_artist_brief(&id).await {
+                            let cov = info.artist.cover_url(200);
+                            return (idx, Some(info.artist.id), cov);
+                        }
+                    } else if let Ok(res) = cli.search(&name, "artist", 0).await
+                        && let Some(bucket) = res.artists
+                    {
+                        let needle = name.trim().to_lowercase();
+                        let picked = bucket
+                            .results
+                            .iter()
+                            .find(|a| a.name.trim().to_lowercase() == needle)
+                            .or_else(|| bucket.results.first());
+                        if let Some(artist) = picked {
+                            return (idx, Some(artist.id.clone()), artist.cover_url(200));
+                        }
+                    }
+                    (idx, None, None)
+                });
+            }
+
+            let mut changed = false;
+            while let Some(Ok((idx, resolved_id, resolved_cover))) = join_set.join_next().await {
+                if let Some(entry) = items.get_mut(idx) {
+                    if entry.artist_id.is_empty()
+                        && let Some(id) = resolved_id
+                        && !id.is_empty()
+                    {
+                        entry.artist_id = id;
+                        changed = true;
+                    }
+                    if let Some(url) = resolved_cover
+                        && entry.cover_url.as_deref() != Some(url.as_str())
+                    {
+                        entry.cover_url = Some(url);
+                        changed = true;
+                    }
+                }
+            }
+            if changed {
+                me.emit(CoreNotification::HolidayTreeArtistsLoaded(items));
+            }
+        });
+    }
+
+    /// Resolve an artist by name and start Yandex Wave for that artist when no ID was cached yet.
+    pub fn start_artist_wave_by_name(self: &Arc<Self>, artist_name: String) {
+        let me = self.clone();
+        self.rt_handle.spawn(async move {
+            let Some(cli) = me.client() else { return };
+            let needle = artist_name.trim().to_lowercase();
+            let resolved = cli.search(&artist_name, "artist", 0).await.ok().and_then(|r| {
+                let bucket = r.artists?;
+                bucket
+                    .results
+                    .iter()
+                    .find(|a| a.name.trim().to_lowercase() == needle)
+                    .or_else(|| bucket.results.first())
+                    .map(|a| (a.id.clone(), a.name.clone()))
+            });
+            if let Some((id, name)) = resolved
+                && !id.is_empty()
+            {
+                me.start_wave(vec![format!("artist:{id}")], format!("Похоже на {name}"))
+                    .await;
+            } else {
+                me.emit(CoreNotification::Toast(format!(
+                    "Не удалось найти исполнителя «{artist_name}»"
+                )));
+            }
         });
     }
 
@@ -676,14 +817,14 @@ impl PlayerCore {
         }
     }
 
-    /// Starts the default global free Hybrid room (Nostr E2E + lazy `iroh` P2P QUIC),
-    /// returning the generated room code (`NOCT-XXXX-XXXX`) on success.
+    /// Starts the default global free Hybrid room, returning `NOCT-XXXX-XXXX` on success.
     pub fn start_jam_host(self: &Arc<Self>) -> Option<String> {
-        if !self.state.read().settings.modules.jam_enabled {
-            self.emit(CoreNotification::Toast(
-                "Сначала включи модуль «Noctune Jam»".into(),
-            ));
-            return None;
+        {
+            let mut st = self.state.write();
+            if !st.settings.modules.jam_enabled {
+                st.settings.modules.jam_enabled = true;
+                let _ = st.settings.save();
+            }
         }
         let initial = self.build_jam_sync_msg();
         match self
@@ -705,18 +846,16 @@ impl PlayerCore {
         }
     }
 
-    /// Starts a LAN-only WebSocket host on the configured `jam_port`.
+    /// Starts a local-network Jam host on the configured `jam_port`.
     pub fn start_jam_lan_host(self: &Arc<Self>) {
-        let (jam_on, port) = {
-            let st = self.state.read();
-            (st.settings.modules.jam_enabled, st.settings.modules.jam_port)
+        let port = {
+            let mut st = self.state.write();
+            if !st.settings.modules.jam_enabled {
+                st.settings.modules.jam_enabled = true;
+                let _ = st.settings.save();
+            }
+            st.settings.modules.jam_port
         };
-        if !jam_on {
-            self.emit(CoreNotification::Toast(
-                "Сначала включи модуль «Noctune Jam»".into(),
-            ));
-            return;
-        }
         let initial = self.build_jam_sync_msg();
         match self
             .jam
@@ -726,34 +865,29 @@ impl PlayerCore {
                 self.state.write().jam = snap.clone();
                 self.emit(CoreNotification::JamUpdated(snap.clone()));
                 self.emit(CoreNotification::Toast(format!(
-                    "LAN Jam запущен: {}",
+                    "Локальный Jam запущен: {}",
                     snap.room_url
                 )));
             }
             Err(e) => {
                 self.emit(CoreNotification::Toast(format!(
-                    "Не удалось запустить LAN Jam: {e}"
+                    "Не удалось запустить локальный Jam: {e}"
                 )));
             }
         }
     }
 
     pub fn join_jam_room(self: &Arc<Self>, url_or_code: String) {
-        if !self.state.read().settings.modules.jam_enabled {
-            self.emit(CoreNotification::Toast(
-                "Сначала включи модуль «Noctune Jam»".into(),
-            ));
-            return;
-        }
         let trimmed = url_or_code.trim().to_string();
         if trimmed.is_empty() {
             self.emit(CoreNotification::Toast(
-                "Введи код комнаты (NOCT-XXXX-XXXX) или ws:// адрес".into(),
+                "Введи код комнаты (NOCT-XXXX-XXXX) или адрес локальной комнаты".into(),
             ));
             return;
         }
         {
             let mut st = self.state.write();
+            st.settings.modules.jam_enabled = true;
             st.settings.modules.jam_last_url = trimmed.clone();
             let _ = st.settings.save();
         }
@@ -851,7 +985,7 @@ impl PlayerCore {
                         if is_playing {
                             let elapsed = synced_at.elapsed().as_secs_f64();
                             if elapsed >= 0.45 {
-                                self.seek_secs(position_secs + elapsed).await;
+                                self.seek_secs_internal(position_secs + elapsed).await;
                             }
                         }
                     } else {
@@ -885,12 +1019,12 @@ impl PlayerCore {
                         self.maybe_preload_next().await;
                     }
                     if is_playing && !cur_playing {
-                        self.play();
+                        self.play_internal();
                     } else if !is_playing && cur_playing {
-                        self.pause();
+                        self.pause_internal();
                     }
                     if (cur_pos - position_secs).abs() >= 0.9 {
-                        self.seek_secs(position_secs).await;
+                        self.seek_secs_internal(position_secs).await;
                     }
                 }
             }
@@ -949,58 +1083,59 @@ impl PlayerCore {
         }
 
         let count = combined.len();
-        self.play_queue(combined.clone(), 0, false).await;
+        let save_clean = save_title
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty());
 
-        if let Some(title) = save_title {
-            let clean = title.trim().to_string();
-            if !clean.is_empty() {
-                match cli.create_playlist(&clean, "private").await {
-                    Ok(mut pl) => {
-                        let mut inserted = 0usize;
-                        for chunk in combined.chunks(50) {
-                            let refs: Vec<(&str, Option<&str>)> = chunk
-                                .iter()
-                                .map(|t| (t.id.as_str(), t.album_id()))
-                                .collect();
-                            match cli
-                                .playlist_add_tracks_batch(pl.kind, pl.revision, &refs, inserted)
-                                .await
-                            {
-                                Ok(updated) => {
-                                    pl = updated;
-                                    inserted += chunk.len();
-                                }
-                                Err(e) => {
-                                    self.emit(CoreNotification::Toast(format!(
-                                        "Сохранено {inserted} треков, затем ошибка: {e}"
-                                    )));
-                                    break;
-                                }
+        if let Some(clean) = save_clean {
+            match cli.create_playlist(&clean, "private").await {
+                Ok(mut pl) => {
+                    let mut inserted = 0usize;
+                    for chunk in combined.chunks(50) {
+                        let refs: Vec<(&str, Option<&str>)> = chunk
+                            .iter()
+                            .map(|t| (t.id.as_str(), t.album_id()))
+                            .collect();
+                        match cli
+                            .playlist_add_tracks_batch(pl.kind, pl.revision, &refs, inserted)
+                            .await
+                        {
+                            Ok(updated) => {
+                                pl = updated;
+                                inserted += chunk.len();
+                            }
+                            Err(e) => {
+                                self.emit(CoreNotification::Toast(format!(
+                                    "Сохранено {inserted} треков, затем ошибка: {e}"
+                                )));
+                                break;
                             }
                         }
-                        self.sync_library().await;
-                        self.emit(CoreNotification::Toast(format!(
-                            "Плейлист «{clean}» сохранён ({inserted} треков)"
-                        )));
-                        return;
                     }
-                    Err(e) => {
-                        self.emit(CoreNotification::Toast(format!(
-                            "Очередь запущена ({count} треков), но не удалось создать плейлист: {e}"
-                        )));
-                        return;
-                    }
+                    self.sync_library().await;
+                    self.emit(CoreNotification::PlaylistLoaded(pl));
+                    self.emit(CoreNotification::Toast(format!(
+                        "Плейлист «{clean}» сохранён ({inserted} треков)"
+                    )));
+                    return;
+                }
+                Err(e) => {
+                    self.emit(CoreNotification::Toast(format!(
+                        "Не удалось создать плейлист: {e}"
+                    )));
+                    return;
                 }
             }
         }
 
+        self.play_queue(combined, 0, false).await;
         self.emit(CoreNotification::Toast(format!(
-            "Объединено треков: {count}"
+            "Запущено объединённых треков: {count}"
         )));
     }
 
     pub fn export_backup_to_downloads(&self) -> Result<PathBuf> {
-        let (settings, track_tags, track_ratings) = {
+        let (mut settings, track_tags, track_ratings) = {
             let st = self.state.read();
             (
                 st.settings.clone(),
@@ -1008,6 +1143,8 @@ impl PlayerCore {
                 st.track_ratings.clone(),
             )
         };
+        // Never write Home Assistant access tokens in plaintext to a portable Downloads backup.
+        settings.modules.ha_token.clear();
         let backup = NoctuneBackup {
             version: 1,
             exported_at: Utc::now().timestamp(),
@@ -1146,6 +1283,161 @@ pub(crate) fn compute_combined_tracks(
     }
 }
 
+#[derive(Default)]
+struct ArtistLookup {
+    id: Option<String>,
+    portrait: Option<String>,
+    track_cover: Option<String>,
+}
+
+fn build_holiday_tree_candidates(
+    events: &[ym_cache::PlayEventRecord],
+    liked_artists: &[ym_api::Artist],
+    liked_tracks: &[Track],
+    history_tracks: &[Track],
+    queue: &[Track],
+    limit: usize,
+) -> (Vec<crate::HolidayTreeArtist>, Vec<bool>) {
+    if limit == 0 {
+        return (Vec::new(), Vec::new());
+    }
+    let mut meta: HashMap<String, ArtistLookup> = HashMap::new();
+    for artist in liked_artists {
+        let key = artist.name.trim().to_lowercase();
+        if key.is_empty() {
+            continue;
+        }
+        let entry = meta.entry(key).or_default();
+        if entry.id.is_none() && !artist.id.is_empty() {
+            entry.id = Some(artist.id.clone());
+        }
+        if entry.portrait.is_none() {
+            entry.portrait = artist.cover_url(200);
+        }
+    }
+    for track in liked_tracks
+        .iter()
+        .chain(history_tracks.iter())
+        .chain(queue.iter())
+    {
+        let fallback_cover = track.cover_url(200);
+        for artist in &track.artists {
+            let key = artist.name.trim().to_lowercase();
+            if key.is_empty() {
+                continue;
+            }
+            let entry = meta.entry(key).or_default();
+            if entry.id.is_none() && !artist.id.is_empty() {
+                entry.id = Some(artist.id.clone());
+            }
+            if entry.portrait.is_none() {
+                entry.portrait = artist.cover_url(200);
+            }
+            if entry.track_cover.is_none() {
+                entry.track_cover = fallback_cover.clone();
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(limit);
+    let mut needs_portrait = Vec::with_capacity(limit);
+    let mut seen: HashSet<String> = HashSet::new();
+
+    let push_candidate = |name: String,
+                          plays: u32,
+                          from_history: bool,
+                          out: &mut Vec<crate::HolidayTreeArtist>,
+                          needs_portrait: &mut Vec<bool>,
+                          seen: &mut HashSet<String>| {
+        let trimmed = name.trim();
+        let key = trimmed.to_lowercase();
+        if key.is_empty() || !seen.insert(key.clone()) {
+            return;
+        }
+        let lookup = meta.get(&key);
+        let artist_id = lookup.and_then(|l| l.id.clone()).unwrap_or_default();
+        let portrait = lookup.and_then(|l| l.portrait.clone());
+        let has_portrait = portrait.is_some();
+        let cover_url = portrait.or_else(|| lookup.and_then(|l| l.track_cover.clone()));
+        out.push(crate::HolidayTreeArtist {
+            artist_id,
+            name: trimmed.to_string(),
+            cover_url,
+            plays,
+            from_history,
+        });
+        needs_portrait.push(!has_portrait);
+    };
+
+    // 1. Primary source: actual listening history (most played artists).
+    let report = stats::build_stats_report(events);
+    for stat in report.top_artists {
+        if out.len() >= limit {
+            break;
+        }
+        push_candidate(
+            stat.artist,
+            stat.plays,
+            true,
+            &mut out,
+            &mut needs_portrait,
+            &mut seen,
+        );
+    }
+
+    // 2. Fallback: top artists by count of liked tracks (great for fresh installs).
+    if out.len() < limit {
+        let mut liked_counts: HashMap<String, (String, u32)> = HashMap::new();
+        for track in liked_tracks {
+            for artist in &track.artists {
+                let trimmed = artist.name.trim();
+                let key = trimmed.to_lowercase();
+                if key.is_empty() || seen.contains(&key) {
+                    continue;
+                }
+                let entry = liked_counts
+                    .entry(key)
+                    .or_insert_with(|| (trimmed.to_string(), 0));
+                entry.1 += 1;
+            }
+        }
+        let mut ranked: Vec<(String, u32)> = liked_counts.into_values().collect();
+        ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        for (name, count) in ranked {
+            if out.len() >= limit {
+                break;
+            }
+            push_candidate(
+                name,
+                count,
+                false,
+                &mut out,
+                &mut needs_portrait,
+                &mut seen,
+            );
+        }
+    }
+
+    // 3. Final fallback: liked artists directly.
+    if out.len() < limit {
+        for artist in liked_artists {
+            if out.len() >= limit {
+                break;
+            }
+            push_candidate(
+                artist.name.clone(),
+                0,
+                false,
+                &mut out,
+                &mut needs_portrait,
+                &mut seen,
+            );
+        }
+    }
+
+    (out, needs_portrait)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1212,5 +1504,61 @@ mod tests {
 
         st.settings.modules.trashbin = false;
         assert!(!PlayerCore::is_track_blocked_in_state(&st, &make_track("99", "Кино")));
+    }
+
+    #[test]
+    fn holiday_tree_candidates_prioritize_history_and_fill_from_likes() {
+        let events = vec![
+            ym_cache::PlayEventRecord {
+                track_id: "1".into(),
+                title: "A".into(),
+                artist: "ЛСП".into(),
+                duration_secs: 180.0,
+                played_secs: 170.0,
+                skipped: false,
+                bpm: None,
+                played_at: 100,
+            },
+            ym_cache::PlayEventRecord {
+                track_id: "2".into(),
+                title: "B".into(),
+                artist: "ЛСП, BOOKER".into(),
+                duration_secs: 180.0,
+                played_secs: 170.0,
+                skipped: false,
+                bpm: None,
+                played_at: 200,
+            },
+        ];
+        let liked_artists = vec![Artist {
+            id: "777".into(),
+            name: "ЛСП".into(),
+            og_image: Some("avatars.yandex.net/get-music-content/1/lsp/%%".into()),
+            ..Default::default()
+        }];
+        let liked_tracks = vec![
+            make_track("10", "Wisp"),
+            make_track("11", "Wisp"),
+            make_track("12", "BOOKER"),
+        ];
+
+        let (items, needs_portrait) =
+            build_holiday_tree_candidates(&events, &liked_artists, &liked_tracks, &[], &[], 4);
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0].name, "ЛСП");
+        assert_eq!(items[0].artist_id, "777");
+        assert_eq!(items[0].plays, 2);
+        assert!(items[0].from_history);
+        assert!(items[0].cover_url.as_deref().is_some_and(|u| u.contains("/200x200")));
+        assert!(!needs_portrait[0]);
+
+        assert_eq!(items[1].name, "BOOKER");
+        assert_eq!(items[1].artist_id, "a-BOOKER");
+        assert!(items[1].from_history);
+        assert!(needs_portrait[1]);
+
+        assert_eq!(items[2].name, "Wisp");
+        assert_eq!(items[2].plays, 2);
+        assert!(!items[2].from_history);
     }
 }

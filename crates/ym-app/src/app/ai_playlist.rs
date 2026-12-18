@@ -5,7 +5,7 @@ use crate::theme::{self};
 use crate::widgets::compact_toggle;
 use gpui::{
     canvas, div, fill, linear_color_stop, linear_gradient, point, prelude::*, px, rgba, size,
-    Bounds, Context, FontWeight, SharedString,
+    Bounds, Context, FontWeight, MouseButton, SharedString,
 };
 use ym_api::Track;
 use ym_core::{AiPlaylistRequest, BpmBand, EnergyArc};
@@ -169,13 +169,14 @@ impl YmApp {
         // ── 02. Prompt & Parameters Studio Card ──
         let prompt_row = div()
             .flex()
+            .flex_wrap()
             .items_center()
             .gap_2p5()
             .child(
                 div()
                     .id("ai_pl_prompt_input")
                     .flex_1()
-                    .min_w_0()
+                    .min_w(px(220.))
                     .h(px(44.))
                     .px_3p5()
                     .rounded(px(9.))
@@ -187,11 +188,16 @@ impl YmApp {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.active_field = ActiveField::AiPlaylistPrompt;
-                        this.focus_handle.focus(window, cx);
-                        cx.notify();
-                    }))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.active_field = ActiveField::AiPlaylistPrompt;
+                            this.input_select_all = false;
+                            this.focus_handle.focus(window, cx);
+                            cx.notify();
+                        }),
+                    )
                     .child(icon(Icon::Search, 14.5, theme::text_muted()))
                     .child(
                         div()
@@ -224,9 +230,15 @@ impl YmApp {
                                 .rounded(px(5.))
                                 .hover(|s| s.bg(rgba(0xffffff1a)))
                                 .cursor_pointer()
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     cx.stop_propagation();
                                     this.ai_pl_prompt.clear();
+                                    this.input_select_all = false;
+                                    if this.ai_pl_result.is_some() {
+                                        this.ai_pl_params_dirty = true;
+                                        this.ai_pl_saved_playlist = None;
+                                    }
                                     cx.notify();
                                 }))
                                 .child(icon(Icon::Close, 11.5, theme::text_muted())),
@@ -251,7 +263,7 @@ impl YmApp {
                             accent_hover
                         })
                     })
-                    .cursor_pointer()
+                    .when(!self.ai_pl_generating, |d| d.cursor_pointer())
                     .flex()
                     .items_center()
                     .gap_2()
@@ -284,6 +296,7 @@ impl YmApp {
             ("Тренировка 130+", "качалка энергичный драйв 130-160 bpm"),
             ("Грустный инди", "меланхоличный инди-рок и дрим-поп на вечер"),
         ];
+        let busy = self.ai_pl_generating;
         let mut starter_row = div().flex().flex_wrap().items_center().gap_1p5();
         for (si, (label, text)) in starters.iter().enumerate() {
             let p_str = (*text).to_string();
@@ -294,12 +307,17 @@ impl YmApp {
                     .py_1()
                     .rounded(px(6.))
                     .bg(surface_2)
-                    .hover(|s| s.bg(theme::bg_chip_hover()))
-                    .cursor_pointer()
+                    .when(busy, |d| d.opacity(0.5))
+                    .when(!busy, |d| {
+                        d.hover(|s| s.bg(theme::bg_chip_hover())).cursor_pointer()
+                    })
                     .whitespace_nowrap()
                     .text_xs()
                     .text_color(theme::text_secondary())
                     .on_click(cx.listener(move |this, _, _, cx| {
+                        if this.ai_pl_generating {
+                            return;
+                        }
                         this.ai_pl_prompt = p_str.clone();
                         this.trigger_ai_playlist_generate(cx);
                     }))
@@ -323,12 +341,13 @@ impl YmApp {
                         .text_color(theme::text_muted())
                         .child(label),
                 )
-                .child(seg_el)
+                .child(seg_el.flex_1().min_w_0())
         };
 
         // 1. Track count
         let mut count_seg = div()
             .flex()
+            .flex_wrap()
             .items_center()
             .gap_0p5()
             .p(px(3.))
@@ -346,11 +365,12 @@ impl YmApp {
                     .bg(if active { theme::white() } else { rgba(0x00000000).into() })
                     .hover(move |s| s.bg(if active { theme::white() } else { rgba(0xffffff0c).into() }))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        let changed = this.ai_pl_count != n;
-                        this.ai_pl_count = n;
-                        if changed && this.ai_pl_result.is_some() && !this.ai_pl_generating {
-                            this.trigger_ai_playlist_generate(cx);
-                        } else {
+                        if this.ai_pl_count != n {
+                            this.ai_pl_count = n;
+                            if this.ai_pl_result.is_some() {
+                                this.ai_pl_params_dirty = true;
+                                this.ai_pl_saved_playlist = None;
+                            }
                             cx.notify();
                         }
                     }))
@@ -389,11 +409,12 @@ impl YmApp {
                     .bg(if active { theme::white() } else { rgba(0x00000000).into() })
                     .hover(move |s| s.bg(if active { theme::white() } else { rgba(0xffffff0c).into() }))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        let changed = this.ai_pl_familiarity != pct;
-                        this.ai_pl_familiarity = pct;
-                        if changed && this.ai_pl_result.is_some() && !this.ai_pl_generating {
-                            this.trigger_ai_playlist_generate(cx);
-                        } else {
+                        if this.ai_pl_familiarity != pct {
+                            this.ai_pl_familiarity = pct;
+                            if this.ai_pl_result.is_some() {
+                                this.ai_pl_params_dirty = true;
+                                this.ai_pl_saved_playlist = None;
+                            }
                             cx.notify();
                         }
                     }))
@@ -437,11 +458,12 @@ impl YmApp {
                     .bg(if active { theme::white() } else { rgba(0x00000000).into() })
                     .hover(move |s| s.bg(if active { theme::white() } else { rgba(0xffffff0c).into() }))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        let changed = this.ai_pl_arc != arc;
-                        this.ai_pl_arc = arc;
-                        if changed && this.ai_pl_result.is_some() && !this.ai_pl_generating {
-                            this.trigger_ai_playlist_generate(cx);
-                        } else {
+                        if this.ai_pl_arc != arc {
+                            this.ai_pl_arc = arc;
+                            if this.ai_pl_result.is_some() {
+                                this.ai_pl_params_dirty = true;
+                                this.ai_pl_saved_playlist = None;
+                            }
                             cx.notify();
                         }
                     }))
@@ -480,11 +502,12 @@ impl YmApp {
                     .bg(if active { theme::white() } else { rgba(0x00000000).into() })
                     .hover(move |s| s.bg(if active { theme::white() } else { rgba(0xffffff0c).into() }))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        let changed = this.ai_pl_bpm != band;
-                        this.ai_pl_bpm = band;
-                        if changed && this.ai_pl_result.is_some() && !this.ai_pl_generating {
-                            this.trigger_ai_playlist_generate(cx);
-                        } else {
+                        if this.ai_pl_bpm != band {
+                            this.ai_pl_bpm = band;
+                            if this.ai_pl_result.is_some() {
+                                this.ai_pl_params_dirty = true;
+                                this.ai_pl_saved_playlist = None;
+                            }
                             cx.notify();
                         }
                     }))
@@ -515,6 +538,10 @@ impl YmApp {
                     .cursor_pointer()
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.ai_pl_ai_reduced = !this.ai_pl_ai_reduced;
+                        if this.ai_pl_result.is_some() {
+                            this.ai_pl_params_dirty = true;
+                            this.ai_pl_saved_playlist = None;
+                        }
                         cx.notify();
                     }))
                     .child(compact_toggle("ai_pl_sw_noai", self.ai_pl_ai_reduced))
@@ -539,6 +566,10 @@ impl YmApp {
                     .cursor_pointer()
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.ai_pl_allow_explicit = !this.ai_pl_allow_explicit;
+                        if this.ai_pl_result.is_some() {
+                            this.ai_pl_params_dirty = true;
+                            this.ai_pl_saved_playlist = None;
+                        }
                         cx.notify();
                     }))
                     .child(compact_toggle("ai_pl_sw_exp", !self.ai_pl_allow_explicit))
@@ -570,6 +601,10 @@ impl YmApp {
                     .cursor_pointer()
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.ai_pl_anchor_current = !this.ai_pl_anchor_current;
+                        if this.ai_pl_result.is_some() {
+                            this.ai_pl_params_dirty = true;
+                            this.ai_pl_saved_playlist = None;
+                        }
                         cx.notify();
                     }))
                     .child(compact_toggle("ai_pl_sw_cur", self.ai_pl_anchor_current))
@@ -588,7 +623,7 @@ impl YmApp {
             );
         }
 
-        let wide = self.center_w() >= 760.0;
+        let wide = self.center_w() >= self.s(980.0);
         let params_grid = if wide {
             div()
                 .flex()
@@ -596,6 +631,7 @@ impl YmApp {
                 .child(
                     div()
                         .flex_1()
+                        .min_w_0()
                         .flex()
                         .flex_col()
                         .gap_2()
@@ -605,6 +641,7 @@ impl YmApp {
                 .child(
                     div()
                         .flex_1()
+                        .min_w_0()
                         .flex()
                         .flex_col()
                         .gap_2()
@@ -656,6 +693,10 @@ impl YmApp {
                             if !this.ai_pl_pinned_seeds.iter().any(|(s, _)| s == &seed_c) {
                                 this.ai_pl_pinned_seeds
                                     .push((seed_c.clone(), name_c.clone()));
+                                if this.ai_pl_result.is_some() {
+                                    this.ai_pl_params_dirty = true;
+                                    this.ai_pl_saved_playlist = None;
+                                }
                             }
                             cx.notify();
                         }))
@@ -739,12 +780,17 @@ impl YmApp {
                     .py_1()
                     .rounded(px(6.))
                     .bg(accent)
+                    .hover(move |s| s.bg(accent_hover))
                     .cursor_pointer()
                     .flex()
                     .items_center()
                     .gap_1p5()
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.ai_pl_pinned_seeds.retain(|(s, _)| s != &s_rm);
+                        if this.ai_pl_result.is_some() {
+                            this.ai_pl_params_dirty = true;
+                            this.ai_pl_saved_playlist = None;
+                        }
                         cx.notify();
                     }))
                     .child(
@@ -792,6 +838,10 @@ impl YmApp {
                         } else {
                             this.ai_pl_pinned_seeds
                                 .push((s_tog.clone(), l_tog.clone()));
+                        }
+                        if this.ai_pl_result.is_some() {
+                            this.ai_pl_params_dirty = true;
+                            this.ai_pl_saved_playlist = None;
                         }
                         cx.notify();
                     }))
@@ -853,6 +903,10 @@ impl YmApp {
                                         .hover(|s| s.text_color(theme::white()))
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.ai_pl_pinned_seeds.clear();
+                                            if this.ai_pl_result.is_some() {
+                                                this.ai_pl_params_dirty = true;
+                                                this.ai_pl_saved_playlist = None;
+                                            }
                                             cx.notify();
                                         }))
                                         .child("Сбросить"),
@@ -875,11 +929,16 @@ impl YmApp {
                             .flex()
                             .items_center()
                             .gap_2()
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.active_field = ActiveField::AiPlaylistGenreSearch;
-                                this.focus_handle.focus(window, cx);
-                                cx.notify();
-                            }))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.active_field = ActiveField::AiPlaylistGenreSearch;
+                                    this.input_select_all = false;
+                                    this.focus_handle.focus(window, cx);
+                                    cx.notify();
+                                }),
+                            )
                             .child(icon(Icon::Search, 12.0, theme::text_muted()))
                             .child(
                                 div()
@@ -912,9 +971,13 @@ impl YmApp {
                                         .rounded(px(4.))
                                         .hover(|s| s.bg(rgba(0xffffff1a)))
                                         .cursor_pointer()
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation();
+                                        })
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             cx.stop_propagation();
                                             this.ai_pl_genre_query.clear();
+                                            this.input_select_all = false;
                                             cx.notify();
                                         }))
                                         .child(icon(Icon::Close, 10.5, theme::text_muted())),
@@ -961,8 +1024,80 @@ impl YmApp {
             );
         }
 
+        if self.ai_pl_generating && self.ai_pl_result.is_none() {
+            body = body.child(
+                div()
+                    .p_6()
+                    .rounded(px(12.))
+                    .bg(surface)
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(icon(Icon::Wave, 18.0, accent))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme::white())
+                                    .child("Собираю плейлист..."),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme::text_secondary())
+                                    .child("Подбираю треки по твоему описанию, лайкам, станциям и BPM"),
+                            ),
+                    ),
+            );
+        }
+
         // ── 03. Generated Playlist Preview + Energy Curve + Save to Yandex Music ──
         if let Some(ref gen_pl) = self.ai_pl_result {
+            let track_count = gen_pl.tracks.len();
+            let has_tracks = track_count > 0;
+            let can_save = has_tracks && !self.ai_pl_saving;
+            let total_secs: f64 = gen_pl.tracks.iter().map(|t| t.track.duration_secs()).sum();
+            let mins = (total_secs / 60.0).round() as u64;
+            let dur_str = if mins >= 60 {
+                format!("{} ч {} мин", mins / 60, mins % 60)
+            } else {
+                format!("{mins} мин")
+            };
+            let labels_str = if gen_pl.seed_labels.is_empty() {
+                "Персональный профиль Яндекса".to_string()
+            } else {
+                gen_pl
+                    .seed_labels
+                    .iter()
+                    .take(4)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(" · ")
+            };
+            let live_summary = if !has_tracks {
+                format!("{labels_str} · 0 треков")
+            } else {
+                let track_word =
+                    theme::plural_ru(track_count as i64, "трек", "трека", "треков");
+                let lib_cnt = gen_pl.tracks.iter().filter(|t| t.from_library).count();
+                let lib_pct = (lib_cnt * 100) / track_count;
+                let bpm_vals: Vec<f32> = gen_pl.tracks.iter().filter_map(|t| t.bpm).collect();
+                let avg_bpm_str = if bpm_vals.is_empty() {
+                    String::new()
+                } else {
+                    let avg = bpm_vals.iter().sum::<f32>() / bpm_vals.len() as f32;
+                    format!(" · ~{} BPM", avg.round() as u32)
+                };
+                format!(
+                    "{labels_str} · {track_count} {track_word} · {lib_pct}% из медиатеки{avg_bpm_str} · {dur_str}"
+                )
+            };
+
             let energies: Vec<f32> = gen_pl
                 .tracks
                 .iter()
@@ -973,14 +1108,6 @@ impl YmApp {
                         .clamp(0.08, 1.0)
                 })
                 .collect();
-
-            let total_secs: f64 = gen_pl.tracks.iter().map(|t| t.track.duration_secs()).sum();
-            let mins = (total_secs / 60.0).round() as u64;
-            let dur_str = if mins >= 60 {
-                format!("{} ч {} мин", mins / 60, mins % 60)
-            } else {
-                format!("{mins} мин")
-            };
 
             let energy_curve = canvas(
                 |_, _, _| (),
@@ -1026,6 +1153,46 @@ impl YmApp {
 
                 let is_blocked_ym = self.is_track_blocked_by_ym(tr);
                 let red = theme::danger_red();
+                let liked = self.ui.liked_ids.contains(&tr.id);
+                let pinned_track = self.ai_pl_pinned_track_ids.contains(&tr.id);
+                let tr_like = tr.clone();
+                let pin_tid = tr.id.clone();
+
+                let mut row_artists = div()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .overflow_hidden()
+                    .text_size(px(11.0))
+                    .text_color(theme::text_secondary());
+                if tr.artists.is_empty() {
+                    row_artists = row_artists.child(tr.artist_names());
+                } else {
+                    for (ai, art) in tr.artists.iter().enumerate() {
+                        if ai > 0 {
+                            row_artists =
+                                row_artists.child(div().flex_shrink_0().mr_1().child(","));
+                        }
+                        let aid = art.id.clone();
+                        row_artists = row_artists.child(
+                            div()
+                                .id(SharedString::from(format!("ai_tr_art_{idx}_{ai}")))
+                                .truncate()
+                                .when(!aid.is_empty(), |d| {
+                                    d.cursor_pointer()
+                                        .hover(|s| s.text_color(theme::white()).underline())
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation()
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.navigate(Page::Artist(aid.clone()), cx);
+                                        }))
+                                })
+                                .child(art.name.clone()),
+                        );
+                    }
+                }
 
                 list = list.child(
                     div()
@@ -1050,6 +1217,20 @@ impl YmApp {
                         .flex()
                         .items_center()
                         .gap_3()
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                                cx.stop_propagation();
+                                if let Some(track) = this
+                                    .ai_pl_result
+                                    .as_ref()
+                                    .and_then(|res| res.tracks.get(idx))
+                                    .map(|item| item.track.clone())
+                                {
+                                    this.open_track_context_menu(track, idx, None, ev.position, cx);
+                                }
+                            }),
+                        )
                         .on_click(cx.listener(move |this, _, _, cx| {
                             let Some(ref res) = this.ai_pl_result else {
                                 return;
@@ -1061,7 +1242,7 @@ impl YmApp {
                         }))
                         .child(
                             div()
-                                .w(px(22.))
+                                .w(self.spx(22.))
                                 .flex_shrink_0()
                                 .text_xs()
                                 .text_color(if is_blocked_ym {
@@ -1112,21 +1293,84 @@ impl YmApp {
                                             d.child(self.blocked_track_badge())
                                         }),
                                 )
-                                .child(
-                                    div()
-                                        .truncate()
-                                        .text_size(px(11.0))
-                                        .text_color(theme::text_secondary())
-                                        .child(tr.artist_names()),
-                                ),
+                                .child(row_artists),
                         )
-                        .when(self.ui.liked_ids.contains(&tr.id), |d| {
-                            d.child(icon(Icon::HeartFilled, 12.0, theme::accent_gold()))
-                        })
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("ai_tr_pin_{idx}")))
+                                .flex_shrink_0()
+                                .p_1()
+                                .rounded(px(5.))
+                                .bg(if pinned_track {
+                                    theme::with_alpha(accent, 0.16)
+                                } else {
+                                    rgba(0x00000000).into()
+                                })
+                                .opacity(if pinned_track { 1.0 } else { 0.45 })
+                                .hover(move |s| {
+                                    s.opacity(1.0).bg(if pinned_track {
+                                        theme::with_alpha(accent, 0.28)
+                                    } else {
+                                        rgba(0xffffff16).into()
+                                    })
+                                })
+                                .cursor_pointer()
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    if !this.ai_pl_pinned_track_ids.remove(&pin_tid) {
+                                        this.ai_pl_pinned_track_ids.insert(pin_tid.clone());
+                                        this.show_toast(
+                                            "Трек закреплён — останется сверху при пересборке",
+                                        );
+                                    }
+                                    cx.notify();
+                                }))
+                                .child(icon(
+                                    Icon::Pin,
+                                    self.s(12.0),
+                                    if pinned_track {
+                                        accent
+                                    } else {
+                                        theme::text_muted()
+                                    },
+                                )),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("ai_tr_lk_{idx}")))
+                                .flex_shrink_0()
+                                .p_1()
+                                .rounded_full()
+                                .opacity(if liked { 1.0 } else { 0.45 })
+                                .hover(|s| s.opacity(1.0).bg(theme::bg_chip()))
+                                .cursor_pointer()
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    let c = this.core.clone();
+                                    let t = tr_like.clone();
+                                    this.rt.spawn(async move { c.toggle_like_track(t).await });
+                                    cx.notify();
+                                }))
+                                .child(icon(
+                                    if liked {
+                                        Icon::HeartFilled
+                                    } else {
+                                        Icon::HeartOutline
+                                    },
+                                    self.s(13.5),
+                                    if liked {
+                                        theme::heart_red()
+                                    } else {
+                                        theme::text_muted()
+                                    },
+                                )),
+                        )
                         .when(!bpm_txt.is_empty(), |d| {
                             d.child(
                                 div()
-                                    .w(px(58.))
+                                    .w(self.spx(58.))
                                     .flex_shrink_0()
                                     .text_size(px(11.0))
                                     .text_color(theme::text_muted())
@@ -1135,7 +1379,7 @@ impl YmApp {
                         })
                         .child(
                             div()
-                                .w(px(38.))
+                                .w(self.spx(38.))
                                 .flex_shrink_0()
                                 .text_xs()
                                 .text_color(theme::text_muted())
@@ -1148,12 +1392,23 @@ impl YmApp {
                                 .rounded(px(5.))
                                 .hover(|s| s.bg(rgba(0xffffff1a)))
                                 .cursor_pointer()
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     cx.stop_propagation();
-                                    if let Some(ref mut res) = this.ai_pl_result
-                                        && idx < res.tracks.len() {
-                                            res.tracks.remove(idx);
-                                        }
+                                    let removed = this.ai_pl_result.as_mut().and_then(|res| {
+                                        (idx < res.tracks.len()).then(|| res.tracks.remove(idx))
+                                    });
+                                    if let Some(removed) = removed {
+                                        this.ai_pl_saved_playlist = None;
+                                        let title = removed.track.display_title();
+                                        this.show_toast_with_undo(
+                                            format!("Убрано: {title}"),
+                                            ToastUndoAction::AiPlaylistRemove {
+                                                track: removed,
+                                                index: idx,
+                                            },
+                                        );
+                                    }
                                     cx.notify();
                                 }))
                                 .child(icon(Icon::Close, 11.0, theme::text_muted())),
@@ -1161,7 +1416,11 @@ impl YmApp {
                 );
             }
 
-            let preview_card = div()
+            let saved_pl = self.ai_pl_saved_playlist;
+            let can_save_btn = saved_pl.is_some() || can_save;
+            let regen_dirty = self.ai_pl_params_dirty && !busy;
+
+            let mut preview_card = div()
                 .p_5()
                 .rounded(px(12.))
                 .bg(surface)
@@ -1188,27 +1447,72 @@ impl YmApp {
                                         .px_2p5()
                                         .py_1()
                                         .rounded(px(7.))
-                                        .bg(if title_focused { recessed } else { rgba(0x00000000).into() })
+                                        .bg(if title_focused {
+                                            recessed
+                                        } else {
+                                            rgba(0x00000000).into()
+                                        })
                                         .when(title_focused, |d| {
                                             d.border_1()
                                                 .border_color(theme::with_alpha(accent, 0.55))
                                         })
                                         .hover(|s| s.bg(rgba(0xffffff0a)))
                                         .cursor_text()
-                                        .text_lg()
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(theme::white())
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.active_field = ActiveField::AiPlaylistTitle;
-                                            this.focus_handle.focus(window, cx);
-                                            cx.notify();
-                                        }))
-                                        .child(if title_focused {
-                                            format!("{}|", self.ai_pl_title_input)
-                                        } else if self.ai_pl_title_input.is_empty() {
-                                            gen_pl.title.clone()
-                                        } else {
-                                            self.ai_pl_title_input.clone()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, window, cx| {
+                                                cx.stop_propagation();
+                                                this.active_field = ActiveField::AiPlaylistTitle;
+                                                this.input_select_all = false;
+                                                this.focus_handle.focus(window, cx);
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_lg()
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(theme::white())
+                                                .child(if title_focused {
+                                                    format!("{}|", self.ai_pl_title_input)
+                                                } else if self.ai_pl_title_input.is_empty() {
+                                                    gen_pl.title.clone()
+                                                } else {
+                                                    self.ai_pl_title_input.clone()
+                                                }),
+                                        )
+                                        .when(!self.ai_pl_title_input.is_empty(), |d| {
+                                            d.child(
+                                                div()
+                                                    .id("ai_pl_title_clear")
+                                                    .p_1()
+                                                    .rounded(px(5.))
+                                                    .hover(|s| s.bg(rgba(0xffffff1a)))
+                                                    .cursor_pointer()
+                                                    .flex_shrink_0()
+                                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                        cx.stop_propagation()
+                                                    })
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.ai_pl_title_input.clear();
+                                                        this.ai_pl_title_dirty = false;
+                                                        this.ai_pl_saved_playlist = None;
+                                                        this.input_select_all = false;
+                                                        cx.notify();
+                                                    }))
+                                                    .child(icon(
+                                                        Icon::Close,
+                                                        11.0,
+                                                        theme::text_muted(),
+                                                    )),
+                                            )
                                         }),
                                 )
                                 .child(
@@ -1216,7 +1520,7 @@ impl YmApp {
                                         .px_2p5()
                                         .text_xs()
                                         .text_color(theme::text_secondary())
-                                        .child(format!("{} · {}", gen_pl.summary, dur_str)),
+                                        .child(live_summary),
                                 ),
                         )
                         .child(
@@ -1231,31 +1535,51 @@ impl YmApp {
                                         .h(px(36.))
                                         .px_4()
                                         .rounded(px(8.))
-                                        .bg(accent)
-                                        .hover(move |s| s.bg(accent_hover))
-                                        .cursor_pointer()
+                                        .bg(if has_tracks { accent } else { surface_2 })
+                                        .when(!has_tracks, |d| d.opacity(0.45))
+                                        .when(has_tracks, |d| {
+                                            d.hover(move |s| s.bg(accent_hover)).cursor_pointer()
+                                        })
                                         .flex()
                                         .items_center()
                                         .gap_1p5()
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             let Some(q) = this.ai_pl_result.as_ref().map(|r| {
-                                                r.tracks.iter().map(|t| t.track.clone()).collect::<Vec<_>>()
+                                                r.tracks
+                                                    .iter()
+                                                    .map(|t| t.track.clone())
+                                                    .collect::<Vec<_>>()
                                             }) else {
                                                 return;
                                             };
+                                            if q.is_empty() {
+                                                return;
+                                            }
                                             let c = this.core.clone();
                                             this.rt.spawn(async move {
                                                 c.play_queue(q, 0, false).await;
                                             });
                                             cx.notify();
                                         }))
-                                        .child(icon(Icon::Play, 11.5, ink))
+                                        .child(icon(
+                                            Icon::Play,
+                                            11.5,
+                                            if has_tracks {
+                                                ink
+                                            } else {
+                                                theme::text_muted()
+                                            },
+                                        ))
                                         .child(
                                             div()
                                                 .whitespace_nowrap()
                                                 .text_xs()
                                                 .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(ink)
+                                                .text_color(if has_tracks {
+                                                    ink
+                                                } else {
+                                                    theme::text_muted()
+                                                })
                                                 .child("Слушать"),
                                         ),
                                 )
@@ -1265,22 +1589,57 @@ impl YmApp {
                                         .h(px(36.))
                                         .px_3p5()
                                         .rounded(px(8.))
-                                        .bg(surface_2)
-                                        .hover(|s| s.bg(theme::bg_chip_hover()))
-                                        .cursor_pointer()
+                                        .bg(if saved_pl.is_some() {
+                                            theme::with_alpha(theme::badge_green(), 0.16)
+                                        } else {
+                                            surface_2
+                                        })
+                                        .when(saved_pl.is_some(), |d| {
+                                            d.border_1().border_color(theme::with_alpha(
+                                                theme::badge_green(),
+                                                0.40,
+                                            ))
+                                        })
+                                        .when(!can_save_btn, |d| d.opacity(0.45))
+                                        .when(can_save_btn, |d| {
+                                            d.hover(move |s| {
+                                                s.bg(if saved_pl.is_some() {
+                                                    theme::with_alpha(theme::badge_green(), 0.26)
+                                                } else {
+                                                    theme::bg_chip_hover()
+                                                })
+                                            })
+                                            .cursor_pointer()
+                                        })
                                         .flex()
                                         .items_center()
                                         .gap_1p5()
                                         .on_click(cx.listener(|this, _, _, cx| {
+                                            if let Some((owner_uid, kind)) =
+                                                this.ai_pl_saved_playlist
+                                            {
+                                                this.navigate(
+                                                    Page::Playlist { owner_uid, kind },
+                                                    cx,
+                                                );
+                                                return;
+                                            }
                                             if this.ai_pl_saving {
                                                 return;
                                             }
                                             let Some(trs) = this.ai_pl_result.as_ref().map(|r| {
-                                                r.tracks.iter().map(|t| t.track.clone()).collect::<Vec<_>>()
+                                                r.tracks
+                                                    .iter()
+                                                    .map(|t| t.track.clone())
+                                                    .collect::<Vec<_>>()
                                             }) else {
                                                 return;
                                             };
-                                            let title = if this.ai_pl_title_input.trim().is_empty() {
+                                            if trs.is_empty() {
+                                                return;
+                                            }
+                                            let title = if this.ai_pl_title_input.trim().is_empty()
+                                            {
                                                 this.ai_pl_result
                                                     .as_ref()
                                                     .map(|r| r.title.clone())
@@ -1298,14 +1657,38 @@ impl YmApp {
                                             });
                                             cx.notify();
                                         }))
-                                        .child(icon(Icon::Plus, 12.0, accent))
+                                        .child(icon(
+                                            if saved_pl.is_some() {
+                                                Icon::Check
+                                            } else {
+                                                Icon::Plus
+                                            },
+                                            12.0,
+                                            if saved_pl.is_some() {
+                                                theme::badge_green()
+                                            } else if has_tracks {
+                                                accent
+                                            } else {
+                                                theme::text_muted()
+                                            },
+                                        ))
                                         .child(
                                             div()
                                                 .whitespace_nowrap()
                                                 .text_xs()
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(theme::white())
-                                                .child(if self.ai_pl_saving {
+                                                .font_weight(if saved_pl.is_some() {
+                                                    FontWeight::SEMIBOLD
+                                                } else {
+                                                    FontWeight::MEDIUM
+                                                })
+                                                .text_color(if saved_pl.is_some() || has_tracks {
+                                                    theme::white()
+                                                } else {
+                                                    theme::text_muted()
+                                                })
+                                                .child(if saved_pl.is_some() {
+                                                    "Сохранено ✓ · Открыть плейлист"
+                                                } else if self.ai_pl_saving {
                                                     "Сохраняю..."
                                                 } else {
                                                     "Сохранить в Яндекс Музыку"
@@ -1316,60 +1699,130 @@ impl YmApp {
                                     div()
                                         .id("ai_pl_regen")
                                         .h(px(36.))
-                                        .px_3()
+                                        .px_3p5()
                                         .rounded(px(8.))
-                                        .bg(rgba(0xffffff0a))
-                                        .hover(|s| s.bg(rgba(0xffffff16)))
-                                        .cursor_pointer()
+                                        .bg(if regen_dirty {
+                                            accent
+                                        } else {
+                                            rgba(0xffffff0a).into()
+                                        })
+                                        .when(busy, |d| d.opacity(0.5))
+                                        .when(!busy, |d| {
+                                            d.hover(move |s| {
+                                                s.bg(if regen_dirty {
+                                                    accent_hover
+                                                } else {
+                                                    rgba(0xffffff16).into()
+                                                })
+                                            })
+                                            .cursor_pointer()
+                                        })
                                         .flex()
                                         .items_center()
                                         .gap_1p5()
                                         .on_click(cx.listener(|this, _, _, cx| {
+                                            if this.ai_pl_generating {
+                                                return;
+                                            }
                                             this.trigger_ai_playlist_generate(cx);
                                         }))
-                                        .child(icon(Icon::Repeat, 12.0, theme::text_secondary()))
+                                        .child(icon(
+                                            Icon::Repeat,
+                                            12.0,
+                                            if regen_dirty {
+                                                ink
+                                            } else {
+                                                theme::text_secondary()
+                                            },
+                                        ))
                                         .child(
                                             div()
                                                 .whitespace_nowrap()
                                                 .text_xs()
-                                                .text_color(theme::text_secondary())
-                                                .child("Обновить"),
+                                                .font_weight(if regen_dirty {
+                                                    FontWeight::SEMIBOLD
+                                                } else {
+                                                    FontWeight::NORMAL
+                                                })
+                                                .text_color(if regen_dirty {
+                                                    ink
+                                                } else {
+                                                    theme::text_secondary()
+                                                })
+                                                .child(if busy {
+                                                    "Пересобираю..."
+                                                } else if self.ai_pl_params_dirty {
+                                                    "Пересобрать с новыми параметрами"
+                                                } else {
+                                                    "Пересобрать"
+                                                }),
                                         ),
                                 ),
                         ),
-                )
-                .child(
+                );
+
+            if has_tracks {
+                preview_card = preview_card
+                    .child(
+                        div()
+                            .p_3()
+                            .rounded(px(9.))
+                            .bg(recessed)
+                            .flex()
+                            .flex_col()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(theme::text_muted())
+                                            .child(format!(
+                                                "Кривая энергии · {}",
+                                                gen_pl.energy_arc.label()
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(theme::text_muted())
+                                            .child("Клик по названию сверху чтобы переименовать перед сохранением"),
+                                    ),
+                            )
+                            .child(energy_curve),
+                    )
+                    .child(list);
+            } else {
+                preview_card = preview_card.child(
                     div()
-                        .p_3()
+                        .py_6()
+                        .px_4()
                         .rounded(px(9.))
                         .bg(recessed)
                         .flex()
                         .flex_col()
-                        .gap_1p5()
+                        .items_center()
+                        .gap_1()
                         .child(
                             div()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .child(
-                                    div()
-                                        .text_size(px(11.0))
-                                        .text_color(theme::text_muted())
-                                        .child(format!(
-                                            "Кривая энергии · {}",
-                                            gen_pl.energy_arc.label()
-                                        )),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(11.0))
-                                        .text_color(theme::text_muted())
-                                        .child("Клик по названию сверху чтобы переименовать перед сохранением"),
-                                ),
+                                .text_sm()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme::text_secondary())
+                                .child("Все треки удалены из подборки"),
                         )
-                        .child(energy_curve),
-                )
-                .child(list);
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme::text_muted())
+                                .child("Нажми «Пересобрать» выше, чтобы собрать новый список"),
+                        ),
+                );
+            }
 
             body = body.child(preview_card);
         }

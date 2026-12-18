@@ -4,8 +4,8 @@ use crate::icons::{icon, Icon};
 use crate::theme::{self};
 use crate::widgets::compact_toggle;
 use gpui::{
-    canvas, div, fill, linear_color_stop, linear_gradient, point, prelude::*, px, rgb, rgba, size,
-    Bounds, Context, FontWeight, Hsla, PathBuilder, SharedString,
+    canvas, div, fill, linear_color_stop, linear_gradient, point, prelude::*, px, rgba, size,
+    Bounds, Context, FontWeight, Hsla, MouseButton, PathBuilder, SharedString,
 };
 use ym_api::RotorStationItem;
 
@@ -64,7 +64,6 @@ impl YmApp {
         let recessed = theme::bg_recessed();
 
         let wave_playing = self.ui.wave_active && self.ui.is_playing;
-        let default_wave_playing = self.is_default_wave_active() && self.ui.is_playing;
         let has_mix = !self.selected_wave_seeds.is_empty() || self.wave_base_seed.is_some();
         let can_save_preset =
             has_mix || (self.ui.wave_active && !self.ui.wave_generative_active);
@@ -127,12 +126,15 @@ impl YmApp {
                         format!("Волна: {sub}")
                     };
                     this.start_wave_full(seeds, title, Some(sub), None, cx);
+                } else if this.ui.wave_active && this.ui.current_track.is_some() {
+                    this.core.toggle_play_pause();
+                    cx.notify();
                 } else {
                     this.start_default_wave(cx);
                 }
             }))
             .child(icon(
-                if default_wave_playing && !has_mix {
+                if wave_playing && !has_mix {
                     Icon::Pause
                 } else {
                     Icon::Play
@@ -149,7 +151,7 @@ impl YmApp {
                         let n = self.selected_wave_seeds.len()
                             + usize::from(self.wave_base_seed.is_some());
                         format!("Запустить ({n})")
-                    } else if default_wave_playing {
+                    } else if wave_playing {
                         "Пауза".into()
                     } else {
                         "Слушать".into()
@@ -488,12 +490,16 @@ impl YmApp {
                     .gap_4()
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
                             .flex()
                             .items_center()
                             .gap_4()
                             .child(hero_disc)
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w_0()
                                     .flex()
                                     .flex_col()
                                     .gap_1()
@@ -576,7 +582,7 @@ impl YmApp {
 
                 // Dark machined squircle tile
                 window.paint_quad(
-                    fill(bounds, rgb(0x131317))
+                    fill(bounds, theme::bg_recessed())
                         .corner_radii(px(16.)),
                 );
 
@@ -634,7 +640,7 @@ impl YmApp {
                     point(cx - px(hub_r), cy - px(hub_r)),
                     size(px(hub_r * 2.0), px(hub_r * 2.0)),
                 );
-                window.paint_quad(fill(hub_bounds, rgb(0x0c0c0f)).corner_radii(px(hub_r)));
+                window.paint_quad(fill(hub_bounds, theme::bg_outer()).corner_radii(px(hub_r)));
             },
         )
         .w(px(74.))
@@ -675,7 +681,13 @@ impl YmApp {
                     .py_1()
                     .rounded(px(6.))
                     .bg(if anchored { accent } else { surface_2 })
-                    .hover(|s| s.bg(theme::bg_chip_hover()))
+                    .hover(move |s| {
+                        s.bg(if anchored {
+                            accent_hover
+                        } else {
+                            theme::bg_chip_hover()
+                        })
+                    })
                     .cursor_pointer()
                     .flex()
                     .items_center()
@@ -724,6 +736,12 @@ impl YmApp {
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.selected_wave_seeds.clear();
                         this.wave_base_seed = None;
+                        this.ui.settings.wave_mood_level = 2;
+                        this.ui.settings.wave_energy_level = 2;
+                        this.core.mutate_settings(|s| {
+                            s.wave_mood_level = 2;
+                            s.wave_energy_level = 2;
+                        });
                         cx.notify();
                     }))
                     .child("Сбросить"),
@@ -750,6 +768,7 @@ impl YmApp {
                     .py_1()
                     .rounded(px(6.))
                     .bg(accent)
+                    .hover(move |s| s.bg(accent_hover))
                     .cursor_pointer()
                     .flex()
                     .items_center()
@@ -796,6 +815,25 @@ impl YmApp {
                         .gap_1p5()
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.selected_wave_seeds.remove(&s_rm);
+                            if s_rm.starts_with("settingMoodEnergy:")
+                                || s_rm.starts_with("moodEnergy:")
+                            {
+                                let (m, e) = this
+                                    .selected_wave_seeds
+                                    .iter()
+                                    .find_map(|x| {
+                                        x.strip_prefix("settingMoodEnergy:")
+                                            .or_else(|| x.strip_prefix("moodEnergy:"))
+                                    })
+                                    .map(ym_core::mood_energy_to_grid)
+                                    .unwrap_or((2, 2));
+                                this.ui.settings.wave_mood_level = m;
+                                this.ui.settings.wave_energy_level = e;
+                                this.core.mutate_settings(move |s| {
+                                    s.wave_mood_level = m;
+                                    s.wave_energy_level = e;
+                                });
+                            }
                             cx.notify();
                         }))
                         .child(
@@ -842,6 +880,8 @@ impl YmApp {
         let mut mod_stack = div().flex().flex_col().gap_2();
         for (gi, (label, items)) in modifiers.iter().enumerate() {
             let mut seg = div()
+                .flex_1()
+                .min_w_0()
                 .flex()
                 .flex_wrap()
                 .items_center()
@@ -891,6 +931,10 @@ impl YmApp {
                                 };
                                 this.ui.settings.wave_mood_level = m;
                                 this.ui.settings.wave_energy_level = e;
+                                this.core.mutate_settings(move |st| {
+                                    st.wave_mood_level = m;
+                                    st.wave_energy_level = e;
+                                });
                             }
                             cx.notify();
                         }))
@@ -1033,6 +1077,16 @@ impl YmApp {
     ) -> gpui::Div {
         let cur_m = self.ui.settings.wave_mood_level.clamp(1, 4);
         let cur_e = self.ui.settings.wave_energy_level.clamp(1, 4);
+        let is_multivibe = self.ui.wave_active
+            && !self.ui.wave_generative_active
+            && (self.ui.wave_seeds.iter().any(|s| s.starts_with("multivibe:"))
+                || self
+                    .active_wave_seeds
+                    .iter()
+                    .any(|s| s.starts_with("multivibe:")));
+        let has_mix = !self.selected_wave_seeds.is_empty() || self.wave_base_seed.is_some();
+        let live_steering =
+            self.ui.wave_active && !self.ui.wave_generative_active && !is_multivibe && !has_mix;
 
         // Tactile GPU-rendered XY field + invisible 4x4 clickable hit-grid on top!
         let xy_canvas = canvas(
@@ -1120,25 +1174,49 @@ impl YmApp {
                         .id(SharedString::from(format!("wxy_{e_val}_{m_val}")))
                         .flex_1()
                         .h_full()
-                        .cursor_pointer()
                         .rounded(px(4.))
-                        .hover(|s| s.bg(rgba(0xffffff07)))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.ui.settings.wave_mood_level = m_val;
-                            this.ui.settings.wave_energy_level = e_val;
-                            this.selected_wave_seeds.retain(|x| {
-                                !x.starts_with("settingMoodEnergy:") && !x.starts_with("moodEnergy:")
-                            });
-                            let (_, mood_seeds) = ym_core::mood_energy_grid_to_seeds(m_val, e_val);
-                            for ms in mood_seeds {
-                                this.selected_wave_seeds.insert(ms.to_string());
-                            }
-                            let c = this.core.clone();
-                            this.rt.spawn(async move {
-                                c.set_wave_mood_energy_grid(m_val, e_val).await;
-                            });
-                            cx.notify();
-                        })),
+                        .when(!is_multivibe, |d| {
+                            d.cursor_pointer()
+                                .hover(|s| s.bg(rgba(0xffffff07)))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let mv_now = this.ui.wave_active
+                                        && !this.ui.wave_generative_active
+                                        && (this
+                                            .ui
+                                            .wave_seeds
+                                            .iter()
+                                            .any(|s| s.starts_with("multivibe:"))
+                                            || this
+                                                .active_wave_seeds
+                                                .iter()
+                                                .any(|s| s.starts_with("multivibe:")));
+                                    if mv_now {
+                                        return;
+                                    }
+                                    let draft_mix = !this.selected_wave_seeds.is_empty()
+                                        || this.wave_base_seed.is_some();
+                                    let live_wave =
+                                        this.ui.wave_active && !this.ui.wave_generative_active;
+                                    this.ui.settings.wave_mood_level = m_val;
+                                    this.ui.settings.wave_energy_level = e_val;
+                                    if !live_wave || draft_mix {
+                                        this.selected_wave_seeds.retain(|x| {
+                                            !x.starts_with("settingMoodEnergy:")
+                                                && !x.starts_with("moodEnergy:")
+                                        });
+                                        let (_, mood_seeds) =
+                                            ym_core::mood_energy_grid_to_seeds(m_val, e_val);
+                                        for ms in mood_seeds {
+                                            this.selected_wave_seeds.insert(ms.to_string());
+                                        }
+                                    }
+                                    let c = this.core.clone();
+                                    this.rt.spawn(async move {
+                                        c.set_wave_mood_energy_grid(m_val, e_val).await;
+                                    });
+                                    cx.notify();
+                                }))
+                        }),
                 );
             }
             hit_rows = hit_rows.child(row);
@@ -1151,6 +1229,7 @@ impl YmApp {
             .rounded(px(10.))
             .bg(recessed)
             .overflow_hidden()
+            .when(is_multivibe, |d| d.opacity(0.42))
             .child(xy_canvas)
             // Quiet edge labels
             .child(
@@ -1233,7 +1312,12 @@ impl YmApp {
                     ),
             )
             .child(xy_field)
-            .child(
+            .child(if is_multivibe {
+                div()
+                    .text_xs()
+                    .text_color(theme::text_muted())
+                    .child("Настройка настроения недоступна в совместной волне")
+            } else {
                 div()
                     .flex()
                     .items_center()
@@ -1248,10 +1332,18 @@ impl YmApp {
                     .child(
                         div()
                             .text_xs()
-                            .text_color(theme::text_muted())
-                            .child("Моя волна"),
-                    ),
-            )
+                            .text_color(if live_steering {
+                                accent
+                            } else {
+                                theme::text_muted()
+                            })
+                            .child(if live_steering {
+                                "В эфире"
+                            } else {
+                                "Моя волна"
+                            }),
+                    )
+            })
     }
 
     fn render_underline_tab(
@@ -1373,78 +1465,87 @@ impl YmApp {
                 } else {
                     for (pi, pr) in self.ui.settings.wave_presets.iter().enumerate() {
                         let pr_launch = pr.clone();
+                        let pr_edit = pr.clone();
                         let pid_ren = pr.id.clone();
                         let name_ren = pr.name.clone();
                         let pid_del = pr.id.clone();
                         let name_del = pr.name.clone();
+                        let confirming_del =
+                            self.confirm_delete_preset.as_deref() == Some(pr.id.as_str());
                         let active_now = self.ui.wave_active
-                            && ((self.ui.wave_session_id.is_some()
-                                && self.ui.wave_session_id == pr.session_id)
-                                || self.active_wave_seeds == pr.seeds);
+                            && (self.active_wave_preset_id.as_deref() == Some(pr.id.as_str())
+                                || (self.active_wave_preset_id.is_none()
+                                    && ((self.ui.wave_session_id.is_some()
+                                        && self.ui.wave_session_id == pr.session_id)
+                                        || self.active_wave_seeds == pr.seeds)));
                         let meta = if !pr.saved_feedbacks.is_empty() {
                             format!("{} сигн.", pr.saved_feedbacks.len())
                         } else if pr.incognito {
                             "Инкогнито".to_string()
                         } else {
-                            format!("{} сид.", pr.seeds.len())
+                            let n = pr
+                                .seeds
+                                .iter()
+                                .filter(|s| s.as_str() != "user:onyourwave")
+                                .count();
+                            if n == 0 {
+                                "Моя волна".to_string()
+                            } else {
+                                format!(
+                                    "{n} {}",
+                                    theme::plural_ru(n as i64, "фильтр", "фильтра", "фильтров")
+                                )
+                            }
                         };
 
                         grid = grid.child(
                             div()
                                 .id(SharedString::from(format!("wp_card_{pi}")))
-                                .w(self.spx(278.))
+                                .w(self.spx(296.))
                                 .flex_shrink_0()
-                                .p_2p5()
+                                .p_3()
                                 .rounded(px(10.))
                                 .bg(if active_now { surface_2 } else { surface })
+                                .when(active_now, |d| {
+                                    d.border_1().border_color(theme::with_alpha(accent, 0.42))
+                                })
                                 .hover(|s| s.bg(theme::bg_card_hover()))
                                 .cursor_pointer()
                                 .flex()
-                                .items_center()
-                                .gap_3()
+                                .flex_col()
+                                .gap_2()
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.close_all_popovers();
-                                    this.active_wave_seeds = pr_launch.seeds.clone();
-                                    this.active_wave_title = pr_launch.name.clone();
-                                    this.active_wave_subtitle = pr_launch.subtitle.clone();
-                                    this.active_wave_cover = pr_launch.cover_url.clone();
-                                    this.show_toast(format!("Запускаю «{}»...", pr_launch.name));
-                                    let c = this.core.clone();
-                                    let p = pr_launch.clone();
-                                    this.rt.spawn(async move { c.start_wave_preset(p).await });
-                                    cx.notify();
+                                    this.confirm_delete_preset = None;
+                                    this.launch_wave_preset(pr_launch.clone(), cx);
                                 }))
-                                .child(if let Some(ref url) = pr.cover_url {
-                                    self.cover_img(Some(url.clone()), 48.0, 7.0)
-                                } else {
-                                    div()
-                                        .size(self.spx(48.))
-                                        .flex_shrink_0()
-                                        .rounded(px(7.))
-                                        .bg(surface_2)
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .child(icon(Icon::Wave, self.s(18.0), accent))
-                                })
                                 .child(
                                     div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .overflow_hidden()
                                         .flex()
-                                        .flex_col()
-                                        .gap_1()
-                                        .child(
+                                        .items_center()
+                                        .gap_3()
+                                        .child(if let Some(ref url) = pr.cover_url {
+                                            self.cover_img(Some(url.clone()), 44.0, 7.0)
+                                        } else {
                                             div()
+                                                .size(self.spx(44.))
+                                                .flex_shrink_0()
+                                                .rounded(px(7.))
+                                                .bg(surface_2)
                                                 .flex()
                                                 .items_center()
-                                                .justify_between()
-                                                .gap_2()
+                                                .justify_center()
+                                                .child(icon(Icon::Wave, self.s(17.0), accent))
+                                        })
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .overflow_hidden()
+                                                .flex()
+                                                .flex_col()
+                                                .gap_0p5()
                                                 .child(
                                                     div()
-                                                        .flex_1()
-                                                        .min_w_0()
                                                         .truncate()
                                                         .text_sm()
                                                         .font_weight(FontWeight::SEMIBOLD)
@@ -1457,70 +1558,340 @@ impl YmApp {
                                                 )
                                                 .child(
                                                     div()
-                                                        .flex_shrink_0()
-                                                        .text_size(px(10.5))
-                                                        .text_color(theme::text_muted())
-                                                        .child(meta),
+                                                        .truncate()
+                                                        .text_xs()
+                                                        .text_color(theme::text_secondary())
+                                                        .child(pr.subtitle.clone()),
                                                 ),
-                                        )
-                                        .child(
-                                            div()
-                                                .truncate()
-                                                .text_xs()
-                                                .text_color(theme::text_secondary())
-                                                .child(pr.subtitle.clone()),
                                         ),
                                 )
                                 .child(
                                     div()
                                         .flex()
                                         .items_center()
-                                        .gap_0p5()
+                                        .justify_between()
+                                        .gap_2()
                                         .child(
                                             div()
-                                                .id(SharedString::from(format!("wp_ren_{pi}")))
-                                                .p_1p5()
-                                                .rounded(px(6.))
-                                                .hover(|s| s.bg(rgba(0xffffff18)))
-                                                .on_click(cx.listener(move |this, _, window, cx| {
-                                                    cx.stop_propagation();
-                                                    this.open_input_modal(
-                                                        InputModal::RenameWavePreset {
-                                                            preset_id: pid_ren.clone(),
-                                                        },
-                                                        name_ren.clone(),
-                                                        window,
-                                                        cx,
-                                                    );
-                                                }))
-                                                .child(icon(
-                                                    Icon::Edit,
-                                                    self.s(12.5),
-                                                    theme::text_muted(),
-                                                )),
+                                                .text_size(px(10.5))
+                                                .text_color(theme::text_muted())
+                                                .child(meta),
                                         )
                                         .child(
                                             div()
-                                                .id(SharedString::from(format!("wp_del_{pi}")))
-                                                .p_1p5()
-                                                .rounded(px(6.))
-                                                .hover(|s| s.bg(rgba(0xffffff18)))
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    cx.stop_propagation();
-                                                    let id = pid_del.clone();
-                                                    this.core.mutate_settings(|s| {
-                                                        s.wave_presets.retain(|p| p.id != id);
-                                                    });
-                                                    this.show_toast(format!(
-                                                        "Пресет «{name_del}» удалён"
-                                                    ));
-                                                    cx.notify();
-                                                }))
-                                                .child(icon(
-                                                    Icon::Trash,
-                                                    self.s(12.5),
-                                                    theme::text_muted(),
-                                                )),
+                                                .flex()
+                                                .items_center()
+                                                .gap_1()
+                                                .child(
+                                                    div()
+                                                        .id(SharedString::from(format!(
+                                                            "wp_edit_{pi}"
+                                                        )))
+                                                        .px_2()
+                                                        .py_0p5()
+                                                        .rounded(px(6.))
+                                                        .bg(rgba(0xffffff0e))
+                                                        .hover(|s| s.bg(rgba(0xffffff1c)))
+                                                        .cursor_pointer()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap_1()
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                cx.stop_propagation();
+                                                                this.confirm_delete_preset = None;
+                                                                this.selected_wave_seeds.clear();
+                                                                this.wave_base_seed = None;
+                                                                let mut mood_grid: Option<(u8, u8)> =
+                                                                    None;
+                                                                for raw_seed in &pr_edit.seeds {
+                                                                    let s = raw_seed.trim();
+                                                                    if s.is_empty()
+                                                                        || s == "user:onyourwave"
+                                                                    {
+                                                                        continue;
+                                                                    }
+                                                                    if this.wave_base_seed.is_none()
+                                                                        && (s.starts_with("track:")
+                                                                            || s.starts_with(
+                                                                                "artist:",
+                                                                            )
+                                                                            || s.starts_with(
+                                                                                "album:",
+                                                                            )
+                                                                            || s.starts_with(
+                                                                                "playlist:",
+                                                                            ))
+                                                                    {
+                                                                        let base_lbl = if let Some(
+                                                                            tid,
+                                                                        ) =
+                                                                            s.strip_prefix("track:")
+                                                                        {
+                                                                            this.ui
+                                                                                .current_track
+                                                                                .as_ref()
+                                                                                .filter(|t| {
+                                                                                    t.id == tid
+                                                                                })
+                                                                                .map(|t| {
+                                                                                    format!(
+                                                                                        "Трек: {}",
+                                                                                        t.title
+                                                                                    )
+                                                                                })
+                                                                                .or_else(|| {
+                                                                                    this.ui
+                                                                                        .liked_tracks
+                                                                                        .iter()
+                                                                                        .chain(
+                                                                                            this.ui
+                                                                                                .queue
+                                                                                                .iter(),
+                                                                                        )
+                                                                                        .chain(
+                                                                                            this.ui
+                                                                                                .history_tracks
+                                                                                                .iter(),
+                                                                                        )
+                                                                                        .find(|t| {
+                                                                                            t.id
+                                                                                                == tid
+                                                                                        })
+                                                                                        .map(|t| {
+                                                                                            format!(
+                                                                                                "Трек: {}",
+                                                                                                t.title
+                                                                                            )
+                                                                                        })
+                                                                                })
+                                                                                .unwrap_or_else(
+                                                                                    || {
+                                                                                        this.describe_wave_seeds(
+                                                                                            std::slice::from_ref(raw_seed),
+                                                                                        )
+                                                                                    },
+                                                                                )
+                                                                        } else {
+                                                                            this.describe_wave_seeds(
+                                                                                std::slice::from_ref(
+                                                                                    raw_seed,
+                                                                                ),
+                                                                            )
+                                                                        };
+                                                                        this.wave_base_seed = Some(
+                                                                            (
+                                                                                s.to_string(),
+                                                                                base_lbl,
+                                                                            ),
+                                                                        );
+                                                                        continue;
+                                                                    }
+                                                                    let normalized =
+                                                                        if let Some(val) = s
+                                                                            .strip_prefix(
+                                                                                "diversity:",
+                                                                            )
+                                                                        {
+                                                                            match val {
+                                                                                "diverse"
+                                                                                | "discover" => Some(
+                                                                                    "settingDiversity:discover"
+                                                                                        .to_string(),
+                                                                                ),
+                                                                                "favorite" => Some(
+                                                                                    "settingDiversity:favorite"
+                                                                                        .to_string(),
+                                                                                ),
+                                                                                "popular" => Some(
+                                                                                    "settingDiversity:popular"
+                                                                                        .to_string(),
+                                                                                ),
+                                                                                _ => None,
+                                                                            }
+                                                                        } else if let Some(val) = s
+                                                                            .strip_prefix(
+                                                                                "moodEnergy:",
+                                                                            )
+                                                                        {
+                                                                            match val {
+                                                                                "active" | "fun"
+                                                                                | "calm" | "sad" => {
+                                                                                    Some(format!(
+                                                                                        "settingMoodEnergy:{val}"
+                                                                                    ))
+                                                                                }
+                                                                                _ => None,
+                                                                            }
+                                                                        } else if let Some(val) = s
+                                                                            .strip_prefix(
+                                                                                "language:",
+                                                                            )
+                                                                        {
+                                                                            match val {
+                                                                                "russian"
+                                                                                | "not-russian"
+                                                                                | "without-words" => {
+                                                                                    Some(format!(
+                                                                                        "settingLanguage:{val}"
+                                                                                    ))
+                                                                                }
+                                                                                _ => None,
+                                                                            }
+                                                                        } else {
+                                                                            Some(s.to_string())
+                                                                        };
+                                                                    if let Some(seed) = normalized {
+                                                                        if let Some(val) = seed
+                                                                            .strip_prefix(
+                                                                                "settingMoodEnergy:",
+                                                                            )
+                                                                        {
+                                                                            mood_grid = Some(
+                                                                                ym_core::mood_energy_to_grid(val),
+                                                                            );
+                                                                        }
+                                                                        this.selected_wave_seeds
+                                                                            .insert(seed);
+                                                                    }
+                                                                }
+                                                                let (m, e) =
+                                                                    mood_grid.unwrap_or((2, 2));
+                                                                this.ui.settings.wave_mood_level =
+                                                                    m;
+                                                                this.ui.settings.wave_energy_level =
+                                                                    e;
+                                                                this.core.mutate_settings(
+                                                                    move |st| {
+                                                                        st.wave_mood_level = m;
+                                                                        st.wave_energy_level = e;
+                                                                    },
+                                                                );
+                                                                this.center_scroll
+                                                                    .scroll_to_smooth(0.0);
+                                                                this.show_toast(format!(
+                                                                    "Фильтры «{}» загружены в микшер",
+                                                                    pr_edit.name
+                                                                ));
+                                                                cx.notify();
+                                                            },
+                                                        ))
+                                                        .child(icon(
+                                                            Icon::Sliders,
+                                                            self.s(11.0),
+                                                            theme::text_secondary(),
+                                                        ))
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(10.5))
+                                                                .font_weight(FontWeight::MEDIUM)
+                                                                .text_color(theme::white())
+                                                                .whitespace_nowrap()
+                                                                .child("Изменить"),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id(SharedString::from(format!(
+                                                            "wp_ren_{pi}"
+                                                        )))
+                                                        .p_1p5()
+                                                        .rounded(px(6.))
+                                                        .hover(|s| s.bg(rgba(0xffffff18)))
+                                                        .on_click(cx.listener(
+                                                            move |this, _, window, cx| {
+                                                                cx.stop_propagation();
+                                                                this.confirm_delete_preset = None;
+                                                                this.open_input_modal(
+                                                                    InputModal::RenameWavePreset {
+                                                                        preset_id: pid_ren.clone(),
+                                                                    },
+                                                                    name_ren.clone(),
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        ))
+                                                        .child(icon(
+                                                            Icon::Edit,
+                                                            self.s(12.0),
+                                                            theme::text_muted(),
+                                                        )),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id(SharedString::from(format!(
+                                                            "wp_del_{pi}"
+                                                        )))
+                                                        .when(confirming_del, |d| {
+                                                            d.px_2().py_1().bg(theme::danger_red())
+                                                        })
+                                                        .when(!confirming_del, |d| d.p_1p5())
+                                                        .rounded(px(6.))
+                                                        .hover(move |s| {
+                                                            s.bg(if confirming_del {
+                                                                theme::danger_red()
+                                                            } else {
+                                                                rgba(0xffffff18).into()
+                                                            })
+                                                        })
+                                                        .cursor_pointer()
+                                                        .flex()
+                                                        .items_center()
+                                                        .flex_shrink_0()
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                cx.stop_propagation();
+                                                                if this
+                                                                    .confirm_delete_preset
+                                                                    .as_deref()
+                                                                    == Some(pid_del.as_str())
+                                                                {
+                                                                    this.confirm_delete_preset =
+                                                                        None;
+                                                                    let id = pid_del.clone();
+                                                                    this.ui
+                                                                        .settings
+                                                                        .wave_presets
+                                                                        .retain(|p| p.id != id);
+                                                                    this.core.mutate_settings(
+                                                                        |s| {
+                                                                            s.wave_presets
+                                                                                .retain(|p| {
+                                                                                    p.id != id
+                                                                                });
+                                                                        },
+                                                                    );
+                                                                    this.show_toast(format!(
+                                                                        "Пресет «{name_del}» удалён"
+                                                                    ));
+                                                                } else {
+                                                                    this.confirm_delete_preset =
+                                                                        Some(pid_del.clone());
+                                                                    this.show_toast(format!(
+                                                                        "Нажми «Точно?» ещё раз, чтобы удалить «{name_del}»"
+                                                                    ));
+                                                                }
+                                                                cx.notify();
+                                                            },
+                                                        ))
+                                                        .child(if confirming_del {
+                                                            div()
+                                                                .text_xs()
+                                                                .font_weight(FontWeight::BOLD)
+                                                                .text_color(theme::white())
+                                                                .whitespace_nowrap()
+                                                                .child("Точно?")
+                                                                .into_any_element()
+                                                        } else {
+                                                            icon(
+                                                                Icon::Trash,
+                                                                self.s(12.0),
+                                                                theme::text_muted(),
+                                                            )
+                                                            .into_any_element()
+                                                        }),
+                                                ),
                                         ),
                                 ),
                         );
@@ -1715,11 +2086,16 @@ impl YmApp {
             .flex()
             .items_center()
             .gap_2()
-            .on_click(cx.listener(|this, _, window, cx| {
-                this.active_field = ActiveField::WaveStationSearch;
-                this.focus_handle.focus(window, cx);
-                cx.notify();
-            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.active_field = ActiveField::WaveStationSearch;
+                    this.input_select_all = false;
+                    this.focus_handle.focus(window, cx);
+                    cx.notify();
+                }),
+            )
             .child(icon(Icon::Search, 13.0, theme::text_muted()))
             .child(
                 div()
@@ -1752,9 +2128,11 @@ impl YmApp {
                         .rounded(px(5.))
                         .hover(|s| s.bg(rgba(0xffffff1a)))
                         .cursor_pointer()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(|this, _, _, cx| {
                             cx.stop_propagation();
                             this.wave_station_search.clear();
+                            this.input_select_all = false;
                             cx.notify();
                         }))
                         .child(icon(Icon::Close, 11.0, theme::text_secondary())),
@@ -1807,12 +2185,12 @@ impl YmApp {
                         .id(SharedString::from(format!("{prefix}_{gi}")))
                         .flex_1()
                         .min_w(px(185.))
-                        .h(px(90.))
+                        .min_h(self.spx(90.))
                         .p_3p5()
                         .rounded(px(10.))
                         .bg(linear_gradient(
                             165.0,
-                            linear_color_stop(rgb(0x18181d), 0.0),
+                            linear_color_stop(surface, 0.0),
                             linear_color_stop(rgba(*tone_rgba), 1.0),
                         ))
                         .when(active, |d| {
@@ -1890,7 +2268,7 @@ impl YmApp {
                                 .px_3p5()
                                 .py_2p5()
                                 .rounded(px(9.))
-                                .bg(if in_mix { surface_2 } else { rgb(0x17171b).into() })
+                                .bg(if in_mix { surface_2 } else { surface })
                                 .hover(|s| s.bg(theme::bg_card_hover()))
                                 .cursor_pointer()
                                 .flex()
@@ -2240,7 +2618,7 @@ impl YmApp {
                         div()
                             .text_xs()
                             .text_color(theme::text_muted())
-                            .child("Бленд вкусов Яндекса + бесплатная синхронизация треков и таймкода через Noctune Jam"),
+                            .child("1. Совместный вкус (ссылка Яндекса) · 2. Живой синхрон (код NOCT-…)"),
                     ),
             )
             .child(
@@ -2324,11 +2702,16 @@ impl YmApp {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.active_field = ActiveField::MultivibeJoin;
-                        this.focus_handle.focus(window, cx);
-                        cx.notify();
-                    }))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.active_field = ActiveField::MultivibeJoin;
+                            this.input_select_all = false;
+                            this.focus_handle.focus(window, cx);
+                            cx.notify();
+                        }),
+                    )
                     .child(icon(Icon::Link, 13.0, theme::text_muted()))
                     .child(
                         div()
@@ -2356,9 +2739,14 @@ impl YmApp {
                             div()
                                 .id("mv_join_clear")
                                 .p_0p5()
+                                .rounded(px(5.))
+                                .hover(|s| s.bg(theme::bg_chip_hover()))
                                 .cursor_pointer()
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                 .on_click(cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
                                     this.multivibe_join_input.clear();
+                                    this.input_select_all = false;
                                     cx.notify();
                                 }))
                                 .child(icon(Icon::Close, 11.0, theme::text_muted())),
@@ -2400,9 +2788,9 @@ impl YmApp {
                 ym_core::JamRole::Off => String::new(),
             };
             let (badge_lbl, badge_col) = match jam.transport {
-                ym_core::JamTransport::HybridP2p => ("P2P QUIC", theme::badge_green()),
-                ym_core::JamTransport::HybridNostr => ("Nostr E2E", accent),
-                ym_core::JamTransport::LanWs => ("LAN WS", theme::text_secondary()),
+                ym_core::JamTransport::HybridP2p => ("Прямая связь", theme::badge_green()),
+                ym_core::JamTransport::HybridNostr => ("По коду", accent),
+                ym_core::JamTransport::LanWs => ("Локальная сеть", theme::text_secondary()),
                 ym_core::JamTransport::Off => ("Jam", theme::text_secondary()),
             };
             let share_code = jam.room_url.clone();
@@ -2537,7 +2925,7 @@ impl YmApp {
                 .child(if !self.rotor_catalog_loaded {
                     "Загружаю совместные волны…"
                 } else {
-                    "Пока нет совместных волн — нажми «Создать на двоих» и отправь ссылку другу."
+                    "Пока нет совместных волн — создай волну и отправь ссылку другу (шаг 1), а затем нажми «Вместе (Jam)» для живого синхрона (шаг 2)."
                 })
         } else {
             let mut grid = div().flex().flex_wrap().gap_2p5();
@@ -2568,7 +2956,7 @@ impl YmApp {
                     .flex_shrink_0()
                     .child(
                         div()
-                            .size(px(36.))
+                            .size(self.spx(36.))
                             .rounded_full()
                             .overflow_hidden()
                             .border_2()
@@ -2580,13 +2968,13 @@ impl YmApp {
                             .child(if first_av.is_some() {
                                 self.cover_img(first_av.clone(), 34.0, 17.0).into_any_element()
                             } else {
-                                icon(Icon::Artist, 15.0, accent).into_any_element()
+                                icon(Icon::Artist, self.s(15.0), accent).into_any_element()
                             }),
                     )
                     .child(
                         div()
-                            .ml(px(-10.))
-                            .size(px(36.))
+                            .ml(self.spx(-10.))
+                            .size(self.spx(36.))
                             .rounded_full()
                             .overflow_hidden()
                             .border_2()
@@ -2598,7 +2986,8 @@ impl YmApp {
                             .child(if second_av.is_some() {
                                 self.cover_img(second_av, 34.0, 17.0).into_any_element()
                             } else {
-                                icon(Icon::Plus, 13.0, theme::text_muted()).into_any_element()
+                                icon(Icon::Plus, self.s(13.0), theme::text_muted())
+                                    .into_any_element()
                             }),
                     );
 
@@ -2606,6 +2995,9 @@ impl YmApp {
                 let room_id_rename = room.id.clone();
                 let room_title_rename = title.clone();
                 let room_id_exit = room.id.clone();
+                let room_title_exit = title.clone();
+                let confirming_exit =
+                    self.confirm_exit_multivibe.as_deref() == Some(room.id.as_str());
                 let play_title = title.clone();
                 let play_seeds = seeds.clone();
                 let play_cov = first_av.clone();
@@ -2613,7 +3005,12 @@ impl YmApp {
                 let jam_seeds = seeds.clone();
                 let jam_cov = first_av;
 
-                let mut card_actions = div().flex().items_center().gap_1p5().flex_shrink_0();
+                let mut card_actions = div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_1p5()
+                    .flex_shrink_0();
                 if ready {
                     card_actions = card_actions
                         .child(
@@ -2767,28 +3164,58 @@ impl YmApp {
                     .child(
                         div()
                             .id(SharedString::from(format!("mv_exit_{ri}")))
-                            .size(px(28.))
+                            .h(px(28.))
+                            .when(confirming_exit, |d| d.px_2p5().bg(theme::danger_red()))
+                            .when(!confirming_exit, |d| {
+                                d.w(px(28.))
+                                    .bg(theme::with_alpha(theme::danger_red(), 0.14))
+                            })
                             .rounded(px(7.))
-                            .bg(theme::with_alpha(theme::danger_red(), 0.14))
-                            .hover(|s| s.bg(theme::with_alpha(theme::danger_red(), 0.28)))
+                            .hover(move |s| {
+                                s.bg(if confirming_exit {
+                                    theme::danger_red()
+                                } else {
+                                    theme::with_alpha(theme::danger_red(), 0.28)
+                                })
+                            })
                             .cursor_pointer()
                             .flex()
                             .items_center()
                             .justify_center()
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                let c = this.core.clone();
-                                let rid = room_id_exit.clone();
-                                this.rt.spawn(async move { c.exit_multivibe_room(rid).await });
+                                if this.confirm_exit_multivibe.as_deref()
+                                    == Some(room_id_exit.as_str())
+                                {
+                                    this.confirm_exit_multivibe = None;
+                                    let c = this.core.clone();
+                                    let rid = room_id_exit.clone();
+                                    this.rt.spawn(async move { c.exit_multivibe_room(rid).await });
+                                } else {
+                                    this.confirm_exit_multivibe = Some(room_id_exit.clone());
+                                    this.show_toast(format!(
+                                        "Нажми «Точно?» ещё раз, чтобы выйти из «{room_title_exit}»"
+                                    ));
+                                }
                                 cx.notify();
                             }))
-                            .child(icon(Icon::Trash, 12.0, theme::white())),
+                            .child(if confirming_exit {
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(theme::white())
+                                    .whitespace_nowrap()
+                                    .child("Точно?")
+                                    .into_any_element()
+                            } else {
+                                icon(Icon::Trash, 12.0, theme::white()).into_any_element()
+                            }),
                     );
 
                 grid = grid.child(
                     div()
                         .id(SharedString::from(format!("mv_card_{ri}")))
                         .flex_1()
-                        .min_w(px(300.))
+                        .min_w(px(260.))
                         .p_3()
                         .rounded(px(10.))
                         .bg(theme::bg_recessed())
@@ -2799,13 +3226,15 @@ impl YmApp {
                             theme::hairline()
                         })
                         .flex()
+                        .flex_wrap()
                         .items_center()
                         .justify_between()
                         .gap_3()
                         .child(
                             div()
                                 .flex_1()
-                                .min_w_0()
+                                .min_w(self.spx(180.))
+                                .max_w_full()
                                 .flex()
                                 .items_center()
                                 .gap_2p5()

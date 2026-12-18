@@ -432,9 +432,11 @@ pub fn plan_dj_mix_order(
     order.push(first);
 
     while order.len() < n {
-        let prev = *order.last().unwrap();
+        let Some(&prev) = order.last() else {
+            break;
+        };
         let prev_a = analyses[prev].as_ref();
-        let next = (0..n)
+        let Some(next) = (0..n)
             .filter(|&i| !used[i])
             .min_by(|&i, &j| {
                 let ca = match (prev_a, analyses[i].as_ref()) {
@@ -447,7 +449,9 @@ pub fn plan_dj_mix_order(
                 };
                 ca.partial_cmp(&cb).unwrap_or(std::cmp::Ordering::Equal)
             })
-            .unwrap();
+        else {
+            break;
+        };
         used[next] = true;
         order.push(next);
     }

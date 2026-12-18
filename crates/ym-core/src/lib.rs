@@ -21,7 +21,7 @@ pub use ai_playlist::{
 pub use jam::{JamIncomingEvent, JamRole, JamSnapshot, JamTransport, JamWireMessage};
 pub use library::{DeviceLoginPoll, MagicQrLoginPoll};
 pub use stats::{ListeningStatsReport, TopArtistStat, TopTrackStat};
-pub use types::{CombineMode, CoreNotification, PlayerUiState};
+pub use types::{CombineMode, CoreNotification, HolidayTreeArtist, PlayerUiState};
 pub use wave::{mood_energy_grid_to_seeds, mood_energy_label, mood_energy_to_grid};
 
 use anyhow::Result;
@@ -95,6 +95,7 @@ pub struct PlayerCore {
     uncensor_cache: Arc<RwLock<HashMap<String, Option<Track>>>>,
     uncensor_manifest: Arc<RwLock<Option<uncensor::ReplacementManifest>>>,
     sleep_fade_orig_vol: Arc<RwLock<Option<f32>>>,
+    unshuffled_queue: Arc<RwLock<Option<Vec<Track>>>>,
 }
 
 
@@ -299,6 +300,7 @@ impl PlayerCore {
             uncensor_cache: Arc::new(RwLock::new(HashMap::new())),
             uncensor_manifest: Arc::new(RwLock::new(None)),
             sleep_fade_orig_vol: Arc::new(RwLock::new(None)),
+            unshuffled_queue: Arc::new(RwLock::new(None)),
         });
 
         // Background task 0b: Preload user-configured replacement manifests if enabled

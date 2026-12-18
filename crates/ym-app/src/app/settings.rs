@@ -30,7 +30,14 @@ impl YmApp {
                     .mutate_settings(|settings| *option(settings) = next);
                 cx.notify();
             }))
-            .child(div().text_sm().text_color(theme::text_secondary()).child(label))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_sm()
+                    .text_color(theme::text_secondary())
+                    .child(label),
+            )
             .child(macos_toggle(SharedString::from(format!("{id}_tog")), enabled))
     }
 
@@ -47,16 +54,41 @@ impl YmApp {
             },
         );
 
+        let plus_inactive = self
+            .ui
+            .account
+            .as_ref()
+            .is_some_and(|a| !a.has_active_plus());
+        let dj_active = self.ui.dj_enabled;
+        let in_holiday_season =
+            ym_cache::AppSettings::is_holiday_event(chrono::Local::now().date_naive());
+        let panel_widths_label = if self.layout_mode() == ym_cache::LayoutMode::MobileHub {
+            format!(
+                "правая панель: {:.0} px (тяни границу мышкой)",
+                self.right_panel_width
+            )
+        } else {
+            format!(
+                "Ширина панелей: левая {:.0} px • правая {:.0} px (тяни границу мышкой)",
+                self.sidebar_width, self.right_panel_width
+            )
+        };
+
         let q_btn = |q: AudioQuality, active: AudioQuality, cx: &mut Context<Self>| {
             let is_a = q == active;
+            let is_lossless = q == AudioQuality::Lossless;
             div()
                 .id(SharedString::from(format!("q_{}", q.api_str())))
                 .px_4()
                 .py_2()
                 .rounded_full()
                 .cursor_pointer()
+                .flex()
+                .items_center()
+                .gap_1p5()
                 .text_xs()
                 .font_weight(FontWeight::SEMIBOLD)
+                .whitespace_nowrap()
                 .bg(if is_a {
                     theme::white()
                 } else {
@@ -67,23 +99,74 @@ impl YmApp {
                 } else {
                     theme::white()
                 })
+                .hover(move |s| {
+                    if is_a {
+                        s.bg(theme::white())
+                    } else {
+                        s.bg(theme::bg_chip_hover())
+                    }
+                })
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.core.set_quality(q);
                     this.ui.settings.quality = q;
-                    this.show_toast(format!("Качество: {}", q.label()));
+                    this.show_toast(format!(
+                        "Качество: {} (применится со следующего трека)",
+                        q.label()
+                    ));
                     cx.notify();
                 }))
                 .child(q.label())
+                .when(is_lossless, |d| {
+                    let badge_label = if plus_inactive {
+                        "Нужен Плюс"
+                    } else {
+                        "Плюс"
+                    };
+                    d.child(
+                        div()
+                            .px_1p5()
+                            .py(px(1.))
+                            .rounded_full()
+                            .bg(if is_a {
+                                rgba(0x00000018).into()
+                            } else {
+                                theme::with_alpha(theme::accent_gold(), 0.2)
+                            })
+                            .text_xs()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(if is_a {
+                                theme::text_dark()
+                            } else {
+                                theme::accent_gold()
+                            })
+                            .child(badge_label),
+                    )
+                })
         };
 
+        let resolve_ynison_track = |track_id: &str| -> String {
+            self.ui
+                .current_track
+                .iter()
+                .chain(self.ui.queue.iter())
+                .chain(self.ui.liked_tracks.iter())
+                .chain(self.ui.history_tracks.iter())
+                .chain(self.stats_resolved_tracks.values())
+                .find(|t| t.id == track_id)
+                .map(|t| format!("{} — {}", t.artist_names(), t.display_title()))
+                .unwrap_or_else(|| track_id.to_string())
+        };
         let ynison_info = match &self.ui.ynison {
             Some(y) => format!(
                 "Устройств: {} • Активное: {} • Трек: {}",
                 y.device_count,
                 y.active_device_name.as_deref().unwrap_or("нет"),
-                y.current_track_id.as_deref().unwrap_or("—")
+                y.current_track_id
+                    .as_deref()
+                    .map(resolve_ynison_track)
+                    .unwrap_or_else(|| "—".into())
             ),
-            None => "Нажми «Синхронизировать», чтобы проверить устройства".into(),
+            None => "Нажми «Проверить», чтобы увидеть активные устройства".into(),
         };
 
         div()
@@ -93,6 +176,112 @@ impl YmApp {
             .px_6()
             .pb_8()
             .child(div().text_2xl().font_weight(FontWeight::BOLD).child("Настройки"))
+            .when_some(self.available_update.clone(), |d, upd| {
+                let busy = self.update_progress.is_some();
+                d.child(
+                    div()
+                        .p_4()
+                        .rounded(px(10.))
+                        .bg(theme::with_alpha(theme::accent_gold(), 0.12))
+                        .border_1()
+                        .border_color(theme::with_alpha(theme::accent_gold(), 0.38))
+                        .flex()
+                        .flex_col()
+                        .gap_3()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .justify_between()
+                                .gap_3()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_0p5()
+                                        .child(
+                                            div()
+                                                .text_base()
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(theme::accent_gold())
+                                                .child(format!(
+                                                    "Доступно обновление Noctune v{}",
+                                                    upd.version
+                                                )),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme::text_secondary())
+                                                .child(format!(
+                                                    "Установлена v{} • архив {}",
+                                                    updater::CURRENT_VERSION,
+                                                    upd.asset_name
+                                                )),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id("set_top_install_upd")
+                                        .px_4()
+                                        .py_2()
+                                        .rounded_full()
+                                        .bg(theme::accent_gold())
+                                        .hover(|s| s.bg(theme::accent_gold_hover()))
+                                        .active(|s| s.opacity(0.75))
+                                        .cursor_pointer()
+                                        .text_xs()
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(theme::text_on_accent())
+                                        .whitespace_nowrap()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if this.update_progress.is_some() {
+                                                return;
+                                            }
+                                            this.update_progress = Some(0.0);
+                                            this.update_status_msg = Some(format!(
+                                                "Скачиваю {}...",
+                                                upd.asset_name
+                                            ));
+                                            let c = this.core.clone();
+                                            let info = upd.clone();
+                                            this.rt.spawn(async move {
+                                                c.install_update(info).await;
+                                            });
+                                            cx.notify();
+                                        }))
+                                        .child(if busy {
+                                            format!(
+                                                "Установка {:.0}%...",
+                                                self.update_progress.unwrap_or(0.0) * 100.0
+                                            )
+                                        } else {
+                                            "Установить и перезапустить".into()
+                                        }),
+                                ),
+                        )
+                        .when_some(self.update_progress, |bar, frac| {
+                            bar.child(
+                                div()
+                                    .w_full()
+                                    .h(px(6.))
+                                    .rounded_full()
+                                    .bg(theme::bg_chip())
+                                    .overflow_hidden()
+                                    .child(
+                                        div()
+                                            .h_full()
+                                            .w(relative(frac.clamp(0.0, 1.0)))
+                                            .rounded_full()
+                                            .bg(theme::accent_gold()),
+                                    ),
+                            )
+                        }),
+                )
+            })
             .child(
                 div()
                     .p_5()
@@ -102,9 +291,24 @@ impl YmApp {
                     .flex_col()
                     .gap_4()
                     .child(div().text_base().font_weight(FontWeight::BOLD).child("Качество звука"))
+                    .when(plus_inactive, |d| {
+                        d.child(
+                            div()
+                                .px_3()
+                                .py_2()
+                                .rounded(px(8.))
+                                .bg(theme::with_alpha(theme::accent_gold(), 0.12))
+                                .border_1()
+                                .border_color(theme::with_alpha(theme::accent_gold(), 0.3))
+                                .text_xs()
+                                .text_color(theme::accent_gold())
+                                .child("Яндекс Плюс не активен — Lossless (FLAC) и максимальный битрейт могут быть недоступны."),
+                        )
+                    })
                     .child(
                         div()
                             .flex()
+                            .flex_wrap()
                             .gap_2()
                             .child(q_btn(AudioQuality::Lossless, s.quality, cx))
                             .child(q_btn(AudioQuality::High, s.quality, cx))
@@ -116,6 +320,7 @@ impl YmApp {
                             .flex()
                             .items_center()
                             .justify_between()
+                            .gap_3()
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, _, cx| {
                                 let next = !this.ui.settings.normalization;
@@ -125,38 +330,113 @@ impl YmApp {
                             }))
                             .child(
                                 div()
-                                    .text_sm()
-                                    .text_color(theme::text_primary())
-                                    .child("Нормализация громкости (R128 / ReplayGain -14 LUFS)"),
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme::text_primary())
+                                            .child("Нормализация громкости"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme::text_muted())
+                                            .child("Выравнивает громкость тихих и громких треков"),
+                                    ),
                             )
                             .child(macos_toggle("set_norm_tog", s.normalization)),
                     )
                     .child(
                         div()
                             .flex()
-                            .items_center()
-                            .gap_4()
+                            .flex_col()
+                            .gap_2()
                             .child(
                                 div()
-                                    .w(px(150.))
-                                    .text_sm()
-                                    .text_color(theme::text_secondary())
-                                    .child(format!("Кроссфейд: {:.0} сек", s.crossfade_secs)),
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_3()
+                                    .when(dj_active, |d| d.opacity(0.45))
+                                    .child(
+                                        div()
+                                            .w(self.spx(150.))
+                                            .text_sm()
+                                            .text_color(theme::text_secondary())
+                                            .child(format!(
+                                                "Кроссфейд: {:.0} сек",
+                                                s.crossfade_secs
+                                            )),
+                                    )
+                                    .child(bar_slider(
+                                        "xfade_sl",
+                                        s.crossfade_secs / 10.0,
+                                        18.0,
+                                        theme::accent_gold(),
+                                        theme::bg_chip(),
+                                        Some(220.0),
+                                        cx.listener(|this, &ratio: &f32, _, cx| {
+                                            let rounded = (ratio * 10.0).round();
+                                            let cur = this.ui.settings.crossfade_secs;
+                                            if (rounded - cur).abs() < 0.05 {
+                                                return;
+                                            }
+                                            this.core.set_crossfade(rounded);
+                                            this.ui.settings.crossfade_secs = rounded;
+                                            cx.notify();
+                                        }),
+                                    )),
                             )
-                            .child(bar_slider(
-                                "xfade_sl",
-                                s.crossfade_secs / 10.0,
-                                18.0,
-                                theme::accent_gold(),
-                                theme::bg_chip(),
-                                Some(220.0),
-                                cx.listener(|this, &ratio: &f32, _, cx| {
-                                    let secs = (ratio * 10.0).round();
-                                    this.core.set_crossfade(secs);
-                                    this.ui.settings.crossfade_secs = secs;
-                                    cx.notify();
-                                }),
-                            )),
+                            .when(dj_active, |d| {
+                                d.child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .px_2p5()
+                                                .py_1()
+                                                .rounded_full()
+                                                .bg(theme::with_alpha(theme::accent_gold(), 0.15))
+                                                .border_1()
+                                                .border_color(theme::with_alpha(
+                                                    theme::accent_gold(),
+                                                    0.35,
+                                                ))
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme::accent_gold())
+                                                .child("Управляется Club AI DJ"),
+                                        )
+                                        .child(self.action_chip(
+                                            "set_disable_ai_dj",
+                                            "Выключить AI DJ",
+                                            cx.listener(|this, _, _, cx| {
+                                                this.ui.dj_enabled = false;
+                                                this.ui.settings.dj_enabled = false;
+                                                let c = this.core.clone();
+                                                let st = this.ui.dj_style;
+                                                let sm = this.ui.dj_set_mode;
+                                                let sc = this.ui.dj_transition_secs;
+                                                let bm = this.ui.dj_beatmatch;
+                                                this.rt.spawn(async move {
+                                                    c.set_dj_config(false, st, sm, sc, bm).await;
+                                                });
+                                                this.show_toast(
+                                                    "Club AI DJ выключен — работает обычный кроссфейд",
+                                                );
+                                                cx.notify();
+                                            }),
+                                        )),
+                                )
+                            }),
                     ),
             )
             .child(
@@ -170,125 +450,15 @@ impl YmApp {
                     .child(div().text_base().font_weight(FontWeight::BOLD).child("Интерфейс и масштаб"))
                     .child(
                         div()
-                            .id("set_holiday_lights")
                             .flex()
+                            .flex_wrap()
                             .items_center()
                             .justify_between()
-                            .gap_4()
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                let enabled = !this.ui.settings.holiday_lights;
-                                this.ui.settings.holiday_lights = enabled;
-                                this.core.mutate_settings(|settings| settings.holiday_lights = enabled);
-                                this.refresh_holiday_lights();
-                                cx.notify();
-                            }))
-                            .child(
-                                div().flex_1().min_w_0().flex().flex_col().gap_1()
-                                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD)
-                                        .child("Новогодняя гирлянда"))
-                                    .child(div().text_xs().text_color(theme::text_muted())
-                                        .child("С 15 декабря по 15 января. Лампочки переливаются в такт музыке и лопаются по нажатию. 31 декабря и в новогоднюю полночь появится салют.")),
-                            )
-                            .child(macos_toggle("set_lights_tog", s.holiday_lights)),
-                    )
-                    .child(
-                        div()
-                            .id("set_holiday_cat")
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_4()
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                let enabled = !this.ui.settings.holiday_cat_repairs;
-                                this.ui.settings.holiday_cat_repairs = enabled;
-                                this.core.mutate_settings(|settings| settings.holiday_cat_repairs = enabled);
-                                cx.notify();
-                            }))
-                            .child(
-                                div().flex_1().min_w_0().flex().flex_col().gap_1()
-                                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD)
-                                        .child("Кот-ремонтник"))
-                                    .child(div().text_xs().text_color(theme::text_muted())
-                                        .child("Кот чинит разбитые лампочки. Нажми на него, чтобы прогнать, а потом на рыбку, чтобы позвать обратно.")),
-                            )
-                            .child(macos_toggle("set_cat_tog", s.holiday_cat_repairs)),
-                    )
-                    .when(s.holiday_cat_repairs, |d| {
-                        use ym_cache::settings::CatCoat::*;
-                        let coats = [
-                            (Ginger, "Рыжий", 0xf49a48),
-                            (Grey, "Серый", 0x9caec9),
-                            (White, "Белый", 0xfaf5eb),
-                            (Black, "Чёрный", 0x383748),
-                            (Random, "Случайный", 0x91e4cd),
-                        ];
-                        d.child(div().flex().flex_col().gap_2()
-                            .child(div().text_sm().text_color(theme::text_secondary()).child("Окрас кота"))
-                            .child(div().flex().flex_wrap().gap_2().children(
-                                coats.into_iter().enumerate().map(|(i, (coat, label, swatch))| {
-                                    let selected = s.holiday_cat_coat == coat;
-                                    div().id(("cat-coat", i)).flex().items_center().gap_2()
-                                        .px_3().py_2().rounded_full().bg(theme::bg_chip())
-                                        .border_1().border_color(if selected { theme::accent_gold() } else { theme::bg_chip() })
-                                        .cursor_pointer().text_xs()
-                                        .child(div().size(px(13.)).rounded_full().bg(rgb(swatch))
-                                            .border_1().border_color(rgba(0xffffff45)))
-                                        .child(label)
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.ui.settings.holiday_cat_coat = coat;
-                                            this.core.mutate_settings(|settings| settings.holiday_cat_coat = coat);
-                                            cx.notify();
-                                        }))
-                                })
-                            )))
-                    })
-                    .child(
-                        div()
-                            .id("set_snow_effect")
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_4()
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                let enabled = !this.ui.settings.snow_effect;
-                                this.ui.settings.snow_effect = enabled;
-                                this.core
-                                    .mutate_settings(|settings| settings.snow_effect = enabled);
-                                cx.notify();
-                            }))
+                            .gap_3()
                             .child(
                                 div()
                                     .flex_1()
                                     .min_w_0()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_1()
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .child("Снегопад и сугробы"),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(theme::text_muted())
-                                            .child("Снег идёт и на паузе, и когда ты работаешь в другом окне."),
-                                    ),
-                            )
-                            .child(macos_toggle("set_snow_tog", s.snow_effect)),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_4()
-                            .child(
-                                div()
                                     .flex()
                                     .flex_col()
                                     .child(
@@ -310,6 +480,7 @@ impl YmApp {
                             .child(
                                 div()
                                     .flex()
+                                    .flex_wrap()
                                     .items_center()
                                     .gap_2()
                                     .child(self.action_chip(
@@ -693,16 +864,17 @@ impl YmApp {
                     .child(
                         div()
                             .flex()
+                            .flex_wrap()
                             .items_center()
                             .justify_between()
+                            .gap_3()
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w_0()
                                     .text_xs()
                                     .text_color(theme::text_secondary())
-                                    .child(format!(
-                                        "Ширина панелей: левая {:.0} px • правая {:.0} px (тяни границу мышкой)",
-                                        self.sidebar_width, self.right_panel_width
-                                    )),
+                                    .child(panel_widths_label),
                             )
                             .child(self.action_chip(
                                 "reset_panels",
@@ -724,6 +896,311 @@ impl YmApp {
                                     cx.notify();
                                 }),
                             )),
+                    )
+                    .child(
+                        div()
+                            .pt_2()
+                            .border_t_1()
+                            .border_color(theme::hairline())
+                            .flex()
+                            .flex_col()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .id("set_holiday_drawer_toggle")
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .py_1()
+                                    .rounded(px(8.))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.holiday_section_open = !this.holiday_section_open;
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_wrap()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(theme::text_primary())
+                                                    .child("Сезонное оформление (15 дек — 15 янв)"),
+                                            )
+                                            .when(!in_holiday_season, |d| {
+                                                d.child(
+                                                    div()
+                                                        .px_2()
+                                                        .py_0p5()
+                                                        .rounded_full()
+                                                        .bg(theme::bg_chip())
+                                                        .text_xs()
+                                                        .text_color(theme::text_muted())
+                                                        .whitespace_nowrap()
+                                                        .child("Сейчас вне сезона"),
+                                                )
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme::text_secondary())
+                                            .whitespace_nowrap()
+                                            .child(if self.holiday_section_open {
+                                                "Свернуть ▲"
+                                            } else {
+                                                "Развернуть ▼"
+                                            }),
+                                    ),
+                            )
+                            .when(self.holiday_section_open, |d| {
+                                d.child(
+                                    div()
+                                        .id("set_holiday_lights")
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_4()
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            let enabled = !this.ui.settings.holiday_lights;
+                                            this.ui.settings.holiday_lights = enabled;
+                                            this.core.mutate_settings(|settings| {
+                                                settings.holiday_lights = enabled
+                                            });
+                                            this.refresh_holiday_event();
+                                            cx.notify();
+                                        }))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .flex()
+                                                .flex_col()
+                                                .gap_1()
+                                                .child(
+                                                    div()
+                                                        .text_sm()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .child("Новогодняя гирлянда"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(theme::text_muted())
+                                                        .child("С 15 декабря по 15 января. Лампочки переливаются в такт музыке и лопаются по нажатию. 31 декабря и в новогоднюю полночь появится салют."),
+                                                ),
+                                        )
+                                        .child(macos_toggle("set_lights_tog", s.holiday_lights)),
+                                )
+                                .when(s.holiday_lights, |d| {
+                                    d.child(
+                                        div()
+                                            .id("set_holiday_cat")
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_4()
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                let enabled = !this.ui.settings.holiday_cat_repairs;
+                                                this.ui.settings.holiday_cat_repairs = enabled;
+                                                this.core.mutate_settings(|settings| {
+                                                    settings.holiday_cat_repairs = enabled
+                                                });
+                                                cx.notify();
+                                            }))
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap_1()
+                                                    .child(
+                                                        div()
+                                                            .text_sm()
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .child("Кот-ремонтник"),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(theme::text_muted())
+                                                            .child("Кот чинит разбитые лампочки. Нажми на него, чтобы прогнать, а потом на рыбку, чтобы позвать обратно."),
+                                                    ),
+                                            )
+                                            .child(macos_toggle(
+                                                "set_cat_tog",
+                                                s.holiday_cat_repairs,
+                                            )),
+                                    )
+                                    .when(s.holiday_cat_repairs, |d| {
+                                        use ym_cache::settings::CatCoat::*;
+                                        let coats = [
+                                            (Ginger, "Рыжий", 0xf49a48),
+                                            (Grey, "Серый", 0x9caec9),
+                                            (White, "Белый", 0xfaf5eb),
+                                            (Black, "Чёрный", 0x383748),
+                                            (Random, "Случайный", 0x91e4cd),
+                                        ];
+                                        d.child(
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .gap_2()
+                                                .child(
+                                                    div()
+                                                        .text_sm()
+                                                        .text_color(theme::text_secondary())
+                                                        .child("Окрас кота"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .flex_wrap()
+                                                        .gap_2()
+                                                        .children(coats.into_iter().enumerate().map(
+                                                            |(i, (coat, label, swatch))| {
+                                                                let selected =
+                                                                    s.holiday_cat_coat == coat;
+                                                                div()
+                                                                    .id(("cat-coat", i))
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .gap_2()
+                                                                    .px_3()
+                                                                    .py_2()
+                                                                    .rounded_full()
+                                                                    .bg(theme::bg_chip())
+                                                                    .border_1()
+                                                                    .border_color(if selected {
+                                                                        theme::accent_gold()
+                                                                    } else {
+                                                                        theme::bg_chip()
+                                                                    })
+                                                                    .hover(|s| {
+                                                                        s.bg(theme::bg_chip_hover())
+                                                                    })
+                                                                    .cursor_pointer()
+                                                                    .text_xs()
+                                                                    .child(
+                                                                        div()
+                                                                            .size(px(13.))
+                                                                            .rounded_full()
+                                                                            .bg(rgb(swatch))
+                                                                            .border_1()
+                                                                            .border_color(rgba(
+                                                                                0xffffff45,
+                                                                            )),
+                                                                    )
+                                                                    .child(label)
+                                                                    .on_click(cx.listener(
+                                                                        move |this, _, _, cx| {
+                                                                            this.ui
+                                                                                .settings
+                                                                                .holiday_cat_coat =
+                                                                                coat;
+                                                                            this.core.mutate_settings(
+                                                                                |settings| {
+                                                                                    settings.holiday_cat_coat = coat
+                                                                                },
+                                                                            );
+                                                                            cx.notify();
+                                                                        },
+                                                                    ))
+                                                            },
+                                                        )),
+                                                ),
+                                        )
+                                    })
+                                })
+                                .child(
+                                    div()
+                                        .id("set_holiday_tree")
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_4()
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            let enabled = !this.ui.settings.holiday_tree;
+                                            this.ui.settings.holiday_tree = enabled;
+                                            this.core.mutate_settings(|settings| {
+                                                settings.holiday_tree = enabled
+                                            });
+                                            this.refresh_holiday_event();
+                                            cx.notify();
+                                        }))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .flex()
+                                                .flex_col()
+                                                .gap_1()
+                                                .child(
+                                                    div()
+                                                        .text_sm()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .child("Новогодняя ёлка на главной"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(theme::text_muted())
+                                                        .child("С 15 декабря по 15 января. На звезде — «Моя волна», а на ветках висят твои частые исполнители (клик запускает Волну по артисту)."),
+                                                ),
+                                        )
+                                        .child(macos_toggle("set_tree_tog", s.holiday_tree)),
+                                )
+                                .child(
+                                    div()
+                                        .id("set_snow_effect")
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_4()
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            let enabled = !this.ui.settings.snow_effect;
+                                            this.ui.settings.snow_effect = enabled;
+                                            this.core.mutate_settings(|settings| {
+                                                settings.snow_effect = enabled
+                                            });
+                                            this.refresh_holiday_event();
+                                            cx.notify();
+                                        }))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .flex()
+                                                .flex_col()
+                                                .gap_1()
+                                                .child(
+                                                    div()
+                                                        .text_sm()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .child("Снегопад и сугробы"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(theme::text_muted())
+                                                        .child("С 15 декабря по 15 января. Снег идёт и на паузе, и когда ты работаешь в другом окне."),
+                                                ),
+                                        )
+                                        .child(macos_toggle("set_snow_tog", s.snow_effect)),
+                                )
+                            }),
                     ),
             )
             .child(
@@ -735,22 +1212,31 @@ impl YmApp {
                     .flex_col()
                     .gap_4()
                     .child(div().text_base().font_weight(FontWeight::BOLD).child("Система и Ynison"))
-                    .child(
-                        div()
-                            .id("set_tray")
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                let next = !this.ui.settings.minimize_to_tray;
-                                this.core.set_minimize_to_tray(next);
-                                this.ui.settings.minimize_to_tray = next;
-                                cx.notify();
-                            }))
-                            .child(div().text_sm().child("Скрывать в трей при закрытии окна"))
-                            .child(macos_toggle("set_tray_tog", s.minimize_to_tray)),
-                    )
+                    .when(cfg!(target_os = "windows"), |d| {
+                        d.child(
+                            div()
+                                .id("set_tray")
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_3()
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let next = !this.ui.settings.minimize_to_tray;
+                                    this.core.set_minimize_to_tray(next);
+                                    this.ui.settings.minimize_to_tray = next;
+                                    cx.notify();
+                                }))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_sm()
+                                        .child("Скрывать в трей при закрытии окна"),
+                                )
+                                .child(macos_toggle("set_tray_tog", s.minimize_to_tray)),
+                        )
+                    })
                     .when(cfg!(target_os = "macos"), |d| {
                         d.child(
                             div()
@@ -807,7 +1293,7 @@ impl YmApp {
                                 .child(div().text_sm().font_weight(FontWeight::SEMIBOLD)
                                     .child("Discord Rich Presence"))
                                 .child(div().text_xs().text_color(theme::text_muted())
-                                    .child("Показывать трек и исполнителя в профиле Discord. Для этого откройте Discord на компьютере.")))
+                                    .child("Показывать трек и исполнителя в профиле Discord. Для этого открой Discord на компьютере.")))
                             .child(macos_toggle("set_rpc_tog", s.discord_rpc_enabled)),
                     )
                     .when(s.discord_rpc_enabled, |d| {
@@ -843,7 +1329,8 @@ impl YmApp {
                         d.child(
                             div().id("copy-obs-url").mx_2().px_3().py_2()
                                 .rounded(px(10.)).bg(theme::bg_chip())
-                                .flex().flex_wrap().items_center().justify_between().gap_2()
+                                .hover(|s| s.bg(theme::bg_chip_hover()))
+                                .flex().flex_wrap().items_center().justify_between().gap_3()
                                 .cursor_pointer()
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     cx.write_to_clipboard(gpui::ClipboardItem::new_string(
@@ -852,10 +1339,22 @@ impl YmApp {
                                     this.show_toast("Ссылка для OBS скопирована");
                                     cx.notify();
                                 }))
-                                .child(div().text_xs().text_color(theme::text_secondary())
-                                    .child(crate::stream_widget::url()))
-                                .child(div().text_sm().font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme::accent_gold()).child("Скопировать ссылку для OBS")),
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_xs()
+                                        .text_color(theme::text_secondary())
+                                        .child(crate::stream_widget::url()),
+                                )
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme::accent_gold())
+                                        .whitespace_nowrap()
+                                        .child("Скопировать ссылку для OBS"),
+                                ),
                         )
                         .child(
                             div()
@@ -946,33 +1445,68 @@ impl YmApp {
                             .flex()
                             .items_center()
                             .justify_between()
+                            .gap_3()
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, _, cx| {
                                 let next = !this.ui.settings.ynison_enabled;
                                 this.core.set_ynison_enabled(next);
                                 this.ui.settings.ynison_enabled = next;
+                                if next {
+                                    let c = this.core.clone();
+                                    this.rt.spawn(async move { c.refresh_ynison(true).await });
+                                }
                                 cx.notify();
                             }))
-                            .child(div().text_sm().child("Синхронизация устройств (Ynison WebSocket)"))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child("Проверка активных устройств Яндекса"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme::text_muted())
+                                            .child("Показывает, на каком устройстве сейчас открыта Яндекс Музыка (только просмотр)"),
+                                    ),
+                            )
                             .child(macos_toggle("set_yn_tog", s.ynison_enabled)),
                     )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(div().text_xs().text_color(theme::text_secondary()).child(ynison_info))
-                            .child(self.action_chip(
-                                "yn_sync_now",
-                                "Синхронизировать",
-                                cx.listener(|this, _, _, cx| {
-                                    this.show_toast("Синхронизация Ynison...");
-                                    let c = this.core.clone();
-                                    this.rt.spawn(async move { c.refresh_ynison().await });
-                                    cx.notify();
-                                }),
-                            )),
-                    ),
+                    .when(s.ynison_enabled, |d| {
+                        d.child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .justify_between()
+                                .gap_3()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_xs()
+                                        .text_color(theme::text_secondary())
+                                        .child(ynison_info),
+                                )
+                                .child(self.action_chip(
+                                    "yn_sync_now",
+                                    "Проверить",
+                                    cx.listener(|this, _, _, cx| {
+                                        this.show_toast("Проверяю активные устройства...");
+                                        let c = this.core.clone();
+                                        this.rt.spawn(async move { c.refresh_ynison(true).await });
+                                        cx.notify();
+                                    }),
+                                )),
+                        )
+                    }),
             )
             .child(
                 div()
@@ -985,10 +1519,14 @@ impl YmApp {
                     .child(
                         div()
                             .flex()
+                            .flex_wrap()
                             .items_center()
                             .justify_between()
+                            .gap_3()
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w_0()
                                     .flex()
                                     .flex_col()
                                     .gap_0p5()
@@ -1007,10 +1545,7 @@ impl YmApp {
                                             .text_color(theme::text_secondary())
                                             .child(
                                                 self.update_status_msg.clone().unwrap_or_else(|| {
-                                                    format!(
-                                                        "Источник: github.com/{}/releases",
-                                                        updater::GITHUB_REPO
-                                                    )
+                                                    "Проверка новых релизов Noctune".into()
                                                 }),
                                             ),
                                     ),
@@ -1018,11 +1553,11 @@ impl YmApp {
                             .child(
                                 div()
                                     .flex()
+                                    .flex_wrap()
                                     .items_center()
                                     .gap_2()
                                     .when_some(self.available_update.clone(), |d, upd| {
                                         let busy = self.update_progress.is_some();
-                                        let ver_label = upd.version.clone();
                                         d.child(
                                             div()
                                                 .id("set_install_upd")
@@ -1036,6 +1571,7 @@ impl YmApp {
                                                 .text_xs()
                                                 .font_weight(FontWeight::BOLD)
                                                 .text_color(theme::text_on_accent())
+                                                .whitespace_nowrap()
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     if this.update_progress.is_some() {
                                                         return;
@@ -1058,7 +1594,7 @@ impl YmApp {
                                                         self.update_progress.unwrap_or(0.0) * 100.0
                                                     )
                                                 } else {
-                                                    format!("Установить v{ver_label}")
+                                                    "Установить и перезапустить".into()
                                                 }),
                                         )
                                     })
@@ -1075,7 +1611,7 @@ impl YmApp {
                                             }
                                             this.update_checking = true;
                                             this.update_status_msg =
-                                                Some("Проверяю GitHub Releases...".into());
+                                                Some("Проверяю наличие обновлений...".into());
                                             let c = this.core.clone();
                                             this.rt.spawn(async move {
                                                 c.check_for_updates(false).await;
@@ -1109,71 +1645,211 @@ impl YmApp {
                     .rounded(px(10.))
                     .bg(theme::bg_card())
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
+                    .gap_3()
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
                             .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(div().text_base().font_weight(FontWeight::BOLD).child("Кеш и аккаунт"))
+                            .items_center()
+                            .gap_3()
+                            .child(self.user_avatar_el(36.0))
                             .child(
                                 div()
-                                    .text_xs()
-                                    .text_color(theme::text_secondary())
-                                    .child(format!(
-                                        "{usage} • {}",
-                                        self.ui
-                                            .account
-                                            .as_ref()
-                                            .map(|a| format!("{} (UID {})", a.account.login, a.account.uid))
-                                            .unwrap_or_default()
-                                    )),
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_base()
+                                            .font_weight(FontWeight::BOLD)
+                                            .child("Кеш и аккаунт"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme::text_secondary())
+                                            .child(format!(
+                                                "{usage} • {}",
+                                                self.ui
+                                                    .account
+                                                    .as_ref()
+                                                    .map(|a| format!(
+                                                        "{} (UID {})",
+                                                        a.account.login, a.account.uid
+                                                    ))
+                                                    .unwrap_or_default()
+                                            )),
+                                    ),
                             ),
                     )
                     .child(
                         div()
                             .flex()
+                            .flex_wrap()
+                            .items_center()
                             .gap_2()
+                            .child(self.action_chip(
+                                "open_prof_from_set",
+                                "Профиль и Плюс",
+                                cx.listener(|this, _, _, cx| {
+                                    this.navigate(Page::Profile, cx);
+                                }),
+                            ))
                             .child(self.action_chip(
                                 "clear_cov",
                                 "Очистить обложки",
                                 cx.listener(|this, _, window, cx| {
-                                    let _ = this.core.clear_cover_cache();
-                                    this.scan_cache_usage(cx);
-                                    this.cover_paths.clear();
-                                    this.cover_ambients.clear();
-                                    this.requested_covers.borrow_mut().clear();
-                                    this.pending_covers.borrow_mut().clear();
-                                    this.cover_cache.update(cx, |cache, cx| {
-                                        cache.clear(window, cx);
-                                    });
-                                    this.show_toast("Кеш обложек очищен");
-                                    cx.notify();
+                                    let core = this.core.clone();
+                                    let clear = cx
+                                        .background_executor()
+                                        .spawn(async move { core.clear_cover_cache() });
+                                    cx.spawn_in(window, async move |this, cx| {
+                                        let res = clear.await;
+                                        let _ = cx.update(|window, app| {
+                                            if let Some(entity) = this.upgrade() {
+                                                entity.update(app, |this, cx| {
+                                                    match res {
+                                                        Ok(()) => {
+                                                            this.cover_paths.clear();
+                                                            this.cover_ambients.clear();
+                                                            this.requested_covers
+                                                                .borrow_mut()
+                                                                .clear();
+                                                            this.pending_covers
+                                                                .borrow_mut()
+                                                                .clear();
+                                                            this.cover_cache.update(
+                                                                cx,
+                                                                |cache, cx| {
+                                                                    cache.clear(window, cx);
+                                                                },
+                                                            );
+                                                            this.scan_cache_usage(cx);
+                                                            this.show_toast("Кеш обложек очищен");
+                                                        }
+                                                        Err(e) => {
+                                                            this.show_toast(format!(
+                                                                "Не удалось очистить кеш обложек: {e}"
+                                                            ));
+                                                        }
+                                                    }
+                                                    cx.notify();
+                                                });
+                                            }
+                                        });
+                                    })
+                                    .detach();
                                 }),
                             ))
-                            .child(self.action_chip(
-                                "btn_logout",
-                                if self.confirm_logout {
-                                    "Точно выйти?"
-                                } else {
-                                    "Выйти"
-                                },
-                                cx.listener(|this, _, _, cx| {
-                                    if this.confirm_logout {
-                                        this.confirm_logout = false;
-                                        this.core.logout();
-                                        this.auth_required = true;
-                                        this.auth_tab = super::auth::AuthTab::Qr;
-                                        this.active_field = ActiveField::None;
-                                        this.start_magic_qr_auth(true, cx);
+                            .child(
+                                div()
+                                    .id("clear_offline_btn")
+                                    .px_3()
+                                    .py_1()
+                                    .rounded_full()
+                                    .bg(if self.confirm_clear_offline {
+                                        theme::danger_red()
                                     } else {
-                                        this.confirm_logout = true;
-                                        this.show_toast("Нажми «Точно выйти?» ещё раз для выхода");
-                                    }
-                                    cx.notify();
-                                }),
-                            )),
+                                        theme::bg_chip()
+                                    })
+                                    .hover(|s| {
+                                        s.bg(if self.confirm_clear_offline {
+                                            theme::danger_red()
+                                        } else {
+                                            theme::bg_chip_hover()
+                                        })
+                                    })
+                                    .active(|s| s.opacity(0.72))
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme::white())
+                                    .whitespace_nowrap()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if this.confirm_clear_offline {
+                                            this.confirm_clear_offline = false;
+                                            let c = this.core.clone();
+                                            let handle = this.rt.spawn(async move {
+                                                c.clear_all_offline_tracks().await;
+                                            });
+                                            cx.spawn(async move |this, cx| {
+                                                let _ = handle.await;
+                                                let _ = this.update(cx, |this, cx| {
+                                                    this.scan_cache_usage(cx);
+                                                    cx.notify();
+                                                });
+                                            })
+                                            .detach();
+                                        } else {
+                                            this.confirm_clear_offline = true;
+                                            this.show_toast(
+                                                "Нажми «Точно очистить?» ещё раз, чтобы удалить все офлайн-треки",
+                                            );
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child(if self.confirm_clear_offline {
+                                        "Точно очистить?"
+                                    } else {
+                                        "Очистить офлайн"
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .id("btn_logout")
+                                    .px_3()
+                                    .py_1()
+                                    .rounded_full()
+                                    .bg(if self.confirm_logout {
+                                        theme::danger_red()
+                                    } else {
+                                        rgba(0xff4d4f18).into()
+                                    })
+                                    .hover(|s| {
+                                        s.bg(if self.confirm_logout {
+                                            theme::danger_red()
+                                        } else {
+                                            rgba(0xff4d4f2c).into()
+                                        })
+                                    })
+                                    .active(|s| s.opacity(0.72))
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(if self.confirm_logout {
+                                        theme::white()
+                                    } else {
+                                        theme::danger_red()
+                                    })
+                                    .whitespace_nowrap()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if this.confirm_logout {
+                                            this.confirm_logout = false;
+                                            this.core.logout();
+                                            this.auth_required = true;
+                                            this.auth_tab = super::auth::AuthTab::Qr;
+                                            this.active_field = ActiveField::None;
+                                            this.start_magic_qr_auth(true, cx);
+                                        } else {
+                                            this.confirm_logout = true;
+                                            this.show_toast(
+                                                "Нажми «Точно выйти?» ещё раз для выхода",
+                                            );
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child(if self.confirm_logout {
+                                        "Точно выйти?"
+                                    } else {
+                                        "Выйти"
+                                    }),
+                            ),
                     ),
             )
     }

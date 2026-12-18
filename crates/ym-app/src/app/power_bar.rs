@@ -19,6 +19,11 @@ pub(super) enum PowerAction {
     ToggleFullscreen,
     TogglePipLyrics,
     ToggleCycleAbLoop,
+    SetSleepTimerMins(u64),
+    SetSleepAfterCurrent,
+    CancelSleepTimer,
+    SaveBookmark,
+    ResetSpeedPitch,
     ExportBackup,
     StartJamHost,
     OpenSearch(String),
@@ -118,11 +123,12 @@ fn station_kind_label(item_type: &str) -> &'static str {
 }
 
 impl YmApp {
-    fn close_power_bar(&mut self) {
+    pub(super) fn close_power_bar(&mut self) {
         self.power_bar_open = false;
         self.power_bar_query.clear();
         self.power_bar_selected = 0;
         self.active_field = ActiveField::None;
+        self.input_select_all = false;
     }
 
     pub(super) fn power_bar_items(&self) -> Vec<PowerBarItem> {
@@ -147,23 +153,48 @@ impl YmApp {
         };
 
         let m = &self.ui.settings.modules;
+        let sleep_active = self.ui.sleep_timer_end_ts.is_some() || self.ui.sleep_after_current;
+        let speed_pitch_modified = (self.ui.playback_speed - 1.0).abs() > 0.01
+            || self.ui.pitch_semitones.abs() > 0.05;
+        let bookmark_sub = self
+            .ui
+            .current_track
+            .as_ref()
+            .map(|t| format!("{} · {}", t.display_title(), theme::format_mmss(self.live_pos_secs)))
+            .unwrap_or_else(|| "Сохранить текущий момент трека".into());
+        let speed_pitch_sub = format!(
+            "Сейчас: {:.2}× · {:+.1} ст.",
+            self.ui.playback_speed, self.ui.pitch_semitones
+        );
         let commands = [
             (true, None, "Главная", "Главная", "главная home main старт рекомендации витрина", "Рекомендации, чарты и новые релизы".into(), Icon::Home, PowerAction::Navigate(Page::Home)),
             (true, Some(0), "Моя волна", "Запустить Мою волну", "моя волна wave поток запустить слушать без настроек чистая", "Сразу включить чистую Мою волну без фильтров".into(), Icon::Play, PowerAction::StartDefaultWave),
             (true, None, "Настройки волны", "Настройки Моей волны", "моя волна настройки конструктор радио станции rotor", "Конструктор, пресеты и 700+ станций".into(), Icon::Wave, PowerAction::Navigate(Page::Wave)),
-            (true, Some(3), "AI-плейлист", "AI-плейлист", "ai-плейлист ai playlist ии генерация плейлист студия", "Генерация плейлиста по текстовому описанию".into(), Icon::Star, PowerAction::Navigate(Page::AiPlaylist)),
+            (true, Some(3), "AI-плейлист", "AI-плейлист", "ai-плейлист ai playlist ии генерация плейлист студия", "Генерация плейлиста по текстовому описанию".into(), Icon::Sparkles, PowerAction::Navigate(Page::AiPlaylist)),
+            (true, None, "Мне нравится", "Мне нравится", "мне нравится лайки любимые треки коллекция likes favorites heart", "Твои любимые треки".into(), Icon::HeartFilled, PowerAction::Navigate(Page::Collection(CollectionTab::Likes))),
+            (true, None, "Плейлисты", "Плейлисты", "плейлисты playlists коллекция списки медиатека", "Свои и сохранённые плейлисты".into(), Icon::Playlist, PowerAction::Navigate(Page::Collection(CollectionTab::Playlists))),
+            (true, None, "Альбомы", "Альбомы", "альбомы albums релизы коллекция медиатека", "Сохранённые альбомы в медиатеке".into(), Icon::Disc, PowerAction::Navigate(Page::Collection(CollectionTab::Albums))),
+            (true, None, "Артисты", "Артисты", "артисты исполнители artists коллекция медиатека", "Любимые исполнители".into(), Icon::Artist, PowerAction::Navigate(Page::Collection(CollectionTab::Artists))),
+            (true, None, "История", "История", "история history недавние прослушанные", "Недавно прослушанные треки".into(), Icon::History, PowerAction::Navigate(Page::Collection(CollectionTab::History))),
+            (true, None, "Офлайн", "Офлайн", "офлайн скачанные загрузки offline downloads cache", "Треки, сохранённые на устройстве".into(), Icon::Offline, PowerAction::Navigate(Page::Collection(CollectionTab::Offline))),
             (true, Some(1), "Модули", "Модули", "модули modules плагины расширения spicetify", "Настройка расширений и функций Noctune".into(), Icon::Sliders, PowerAction::Navigate(Page::Modules)),
-            (m.listening_stats, Some(2), "Статистика", "Статистика", "статистика stats аналитика история топ прослушивания", "История и аналитика прослушиваний".into(), Icon::History, PowerAction::Navigate(Page::Stats)),
+            (m.listening_stats, Some(2), "Статистика", "Статистика", "статистика stats аналитика история топ прослушивания", "История и аналитика прослушиваний".into(), Icon::ChartBar, PowerAction::Navigate(Page::Stats)),
+            (true, None, "Профиль", "Профиль и Яндекс Плюс", "профиль аккаунт плюс подписка profile plus subscription аватар", "Статус Яндекс Плюса, срок действия, опции и медиатека".into(), Icon::Artist, PowerAction::Navigate(Page::Profile)),
             (true, Some(5), "Настройки", "Настройки", "настройки settings параметры тема кэш качество звук", "Звук, тема оформления, кэш и аккаунт".into(), Icon::Settings, PowerAction::Navigate(Page::Settings)),
-            (true, Some(4), "Эквалайзер", "Эквалайзер", "эквалайзер eq equalizer звук частоты бас пресеты", "10-полосный параметрический EQ".into(), Icon::Eq, PowerAction::Navigate(Page::Eq)),
+            (true, Some(4), "Эквалайзер", "Эквалайзер", "эквалайзер eq equalizer звук частоты бас пресеты", "32-полосный эквалайзер и пресеты".into(), Icon::Eq, PowerAction::Navigate(Page::Eq)),
             (true, Some(6), play_title, play_title, "пауза воспроизвести играть стоп play pause toggle", play_sub, play_icon, PowerAction::TogglePlayPause),
             (true, None, "Следующий трек", "Следующий трек", "следующий трек пропустить скип next skip track", "Переключить на следующий трек в очереди".into(), Icon::Next, PowerAction::NextTrack),
             (true, None, "Случайный порядок", "Случайный порядок", "случайный порядок перемешать шафл shuffle smart", shuffle_sub.into(), Icon::Shuffle, PowerAction::ToggleShuffle),
             (true, Some(7), "Полный экран", "Полноэкранный режим", "полный экран полноэкранный режим fullscreen f11 караоке", "Обложка и синхронный текст во всё окно".into(), Icon::Fullscreen, PowerAction::ToggleFullscreen),
             (m.pip_lyrics, Some(8), "PiP текст", "PiP текст", "pip текст лирика мини окно плавающий текст lyrics", "Плавающее мини-окно с текстом песни".into(), Icon::Lyrics, PowerAction::TogglePipLyrics),
             (m.ab_loop, None, "A–B петля", "A–B петля", "a–b петля a-b ab loop повтор отрезок цикл фрагмент", ab_sub, Icon::Repeat, PowerAction::ToggleCycleAbLoop),
+            (m.sleep_timer, None, "Таймер сна — 30 мин", "Таймер сна — 30 мин", "таймер сна sleep timer 30 мин пауза выключить", "Остановить воспроизведение через 30 минут".into(), Icon::History, PowerAction::SetSleepTimerMins(30)),
+            (m.sleep_timer, None, "Таймер сна — после трека", "Таймер сна — после трека", "таймер сна после трека sleep after track конец", "Поставить на паузу после текущего трека".into(), Icon::History, PowerAction::SetSleepAfterCurrent),
+            (m.sleep_timer && sleep_active, None, "Отменить таймер сна", "Отменить таймер сна", "отменить сбросить таймер сна cancel sleep timer", "Отключить активный таймер сна".into(), Icon::Close, PowerAction::CancelSleepTimer),
+            (m.bookmarks_enabled && self.ui.current_track.is_some(), None, "Сохранить закладку таймкода", "Сохранить закладку таймкода", "закладка таймкод bookmark момент сохранить", bookmark_sub, Icon::Bookmark, PowerAction::SaveBookmark),
+            (m.speed_pitch && speed_pitch_modified, None, "Сбросить скорость и тон (1.0×)", "Сбросить скорость и тон (1.0×)", "сбросить скорость тон speed pitch reset 1.0", speed_pitch_sub, Icon::Sliders, PowerAction::ResetSpeedPitch),
             (true, Some(9), "Бэкап", "Сохранить бэкап", "бэкап backup экспорт сохранить резервная копия json", "Экспорт настроек, тегов и оценок в JSON".into(), Icon::Offline, PowerAction::ExportBackup),
-            (m.jam_enabled, Some(10), "Jam комната", "Создать Jam-комнату", "jam комната джем совместное прослушивание хост сеть nostr p2p quic", "Бесплатная комната по коду (Nostr E2E + P2P QUIC)".into(), Icon::Link, PowerAction::StartJamHost),
+            (m.jam_enabled, Some(10), "Jam комната", "Создать Jam-комнату", "jam комната джем совместное прослушивание хост сеть", "Совместное прослушивание в реальном времени".into(), Icon::Link, PowerAction::StartJamHost),
         ];
 
         if query.is_empty() {
@@ -266,7 +297,7 @@ impl YmApp {
                     (true, Some(y)) => format!("Альбом · {y}"),
                     (true, None) => "Альбом".into(),
                 };
-                matched_albums.push((best, PowerBarItem::new(Icon::Library, display, sub, "Альбом", PowerAction::Navigate(Page::Album(alb.id.clone())))));
+                matched_albums.push((best, PowerBarItem::new(Icon::Disc, display, sub, "Альбом", PowerAction::Navigate(Page::Album(alb.id.clone())))));
             }
         }
         push_top(&mut items, matched_albums, 2);
@@ -329,7 +360,35 @@ impl YmApp {
 
         match action {
             PowerAction::Navigate(page) => self.navigate(page, cx),
-            PowerAction::PlayTrack(track) => self.play_list(vec![*track], 0, cx),
+            PowerAction::PlayTrack(track) => {
+                let track = *track;
+                if self.ui.jam.role == ym_core::JamRole::Guest {
+                    let c = self.core.clone();
+                    self.rt.spawn(async move {
+                        c.enqueue_next(track).await;
+                    });
+                    cx.notify();
+                } else if self.ui.queue.is_empty() {
+                    self.play_list(vec![track], 0, cx);
+                } else if self
+                    .ui
+                    .current_track
+                    .as_ref()
+                    .is_some_and(|cur| cur.id == track.id)
+                {
+                    if !self.ui.is_playing {
+                        self.core.toggle_play_pause();
+                    }
+                    cx.notify();
+                } else {
+                    let c = self.core.clone();
+                    self.rt.spawn(async move {
+                        c.enqueue_next(track).await;
+                        c.next_track().await;
+                    });
+                    cx.notify();
+                }
+            }
             PowerAction::StartWaveStation { seed, title } => self.start_wave(vec![seed], title, cx),
             PowerAction::TogglePlayPause => { self.core.toggle_play_pause(); cx.notify(); }
             PowerAction::StartDefaultWave => { self.start_default_wave(cx); }
@@ -361,6 +420,38 @@ impl YmApp {
                 }
                 cx.notify();
             }
+            PowerAction::SetSleepTimerMins(mins) => {
+                self.core.set_sleep_timer_mins(Some(mins));
+                self.ui.sleep_timer_end_ts = self.core.state.read().sleep_timer_end_ts;
+                self.ui.sleep_after_current = false;
+                self.show_toast(format!("Таймер сна: {mins} мин"));
+                cx.notify();
+            }
+            PowerAction::SetSleepAfterCurrent => {
+                self.core.set_sleep_after_current(true);
+                self.ui.sleep_after_current = true;
+                self.ui.sleep_timer_end_ts = None;
+                self.show_toast("Пауза после текущего трека");
+                cx.notify();
+            }
+            PowerAction::CancelSleepTimer => {
+                self.core.set_sleep_timer_mins(None);
+                self.ui.sleep_timer_end_ts = None;
+                self.ui.sleep_after_current = false;
+                self.show_toast("Таймер сна отменён");
+                cx.notify();
+            }
+            PowerAction::SaveBookmark => {
+                self.core.add_current_bookmark(String::new());
+                cx.notify();
+            }
+            PowerAction::ResetSpeedPitch => {
+                self.core.set_speed_pitch(1.0, 0.0);
+                self.ui.playback_speed = 1.0;
+                self.ui.pitch_semitones = 0.0;
+                self.show_toast("Скорость и тон сброшены (1.0×)");
+                cx.notify();
+            }
             PowerAction::ExportBackup => {
                 let c = self.core.clone();
                 self.rt.spawn(async move {
@@ -377,9 +468,7 @@ impl YmApp {
                 }
                 if let Some(code) = self.core.start_jam_host() {
                     cx.write_to_clipboard(gpui::ClipboardItem::new_string(code.clone()));
-                    self.show_toast(format!(
-                        "Jam-комната {code} создана и скопирована (Nostr E2E + P2P)"
-                    ));
+                    self.show_toast(format!("Jam-комната {code} создана и скопирована"));
                 }
                 cx.notify();
             }
@@ -417,9 +506,80 @@ impl YmApp {
         let items = self.power_bar_items();
         let selected_idx = if items.is_empty() { 0 } else { self.power_bar_selected.min(items.len() - 1) };
         let query_empty = self.power_bar_query.is_empty();
+        let focused = self.active_field == ActiveField::PowerBar;
+        let selected_all = focused && self.input_select_all && !query_empty;
         let accent = theme::accent_gold();
         let max_modal_w = (self.viewport_w - 32.0).max(320.0);
+        let top_margin = self.top_inset() + 56.0;
+        let list_max_h = (self.viewport_h - top_margin - 130.0).clamp(160.0, 440.0);
         let caret = || div().w(px(1.5)).h(px(18.)).flex_shrink_0().rounded_full().bg(accent);
+
+        let input_content = if query_empty {
+            div()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .flex()
+                .items_center()
+                .gap(px(1.))
+                .when(focused, |d| d.child(caret()))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .when(focused, |d| d.ml(px(4.)))
+                        .truncate()
+                        .text_base()
+                        .text_color(theme::text_muted())
+                        .child("Команды, треки, теги, плейлисты и станции..."),
+                )
+        } else if focused {
+            div()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .flex()
+                .items_center()
+                .justify_end()
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .min_w_full()
+                        .flex()
+                        .items_center()
+                        .gap(px(1.))
+                        .child(
+                            div()
+                                .whitespace_nowrap()
+                                .text_base()
+                                .font_weight(FontWeight::MEDIUM)
+                                .when(selected_all, |d| {
+                                    d.px_1()
+                                        .rounded(px(3.))
+                                        .bg(theme::with_alpha(accent, 0.28))
+                                })
+                                .text_color(theme::white())
+                                .child(self.power_bar_query.clone()),
+                        )
+                        .child(caret()),
+                )
+        } else {
+            div()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .flex()
+                .items_center()
+                .child(
+                    div()
+                        .w_full()
+                        .truncate()
+                        .text_base()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme::white())
+                        .child(self.power_bar_query.clone()),
+                )
+        };
 
         let search_header = div().id("power_bar_input").w_full().px_4().py(px(14.))
             .flex().items_center().gap_3().cursor_text()
@@ -427,25 +587,20 @@ impl YmApp {
                 cx.stop_propagation();
                 this.focus_handle.focus(window, cx);
                 this.active_field = ActiveField::PowerBar;
+                this.input_select_all = false;
                 cx.notify();
             }))
             .child(icon(Icon::Search, 17.0, if query_empty { theme::text_secondary() } else { accent }))
-            .child(
-                div().flex_1().min_w_0().overflow_hidden().flex().items_center().gap(px(1.))
-                    .when(query_empty, |d| {
-                        d.child(caret()).child(div().ml(px(4.)).truncate().text_base().text_color(theme::text_muted()).child("Команды, треки, теги, плейлисты и станции..."))
-                    })
-                    .when(!query_empty, |d| {
-                        d.child(div().truncate().text_base().font_weight(FontWeight::MEDIUM).text_color(theme::white()).child(self.power_bar_query.clone()))
-                            .child(caret())
-                    }),
-            )
+            .child(input_content)
             .when(!query_empty, |d| {
                 d.child(
                     div().id("power_bar_clear").p_1().rounded(px(6.)).cursor_pointer().hover(|s| s.bg(rgba(0xffffff14)))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
                             this.power_bar_query.clear();
                             this.power_bar_selected = 0;
+                            this.input_select_all = false;
                             cx.notify();
                         }))
                         .child(icon(Icon::Close, 13.0, theme::text_muted())),
@@ -453,7 +608,7 @@ impl YmApp {
             })
             .child(div().flex_shrink_0().text_xs().font_weight(FontWeight::MEDIUM).text_color(theme::text_muted()).whitespace_nowrap().child("Esc"));
 
-        let mut list = div().id("power_bar_list").track_scroll(&self.power_bar_scroll).w_full().max_h(px(440.)).overflow_y_scroll()
+        let mut list = div().id("power_bar_list").track_scroll(&self.power_bar_scroll).w_full().max_h(px(list_max_h)).overflow_y_scroll()
             .p_1p5().flex().flex_col().gap_0p5();
 
         for (idx, item) in items.into_iter().enumerate() {
@@ -487,13 +642,19 @@ impl YmApp {
             );
         }
 
-        let footer = div().w_full().px_4().py_2().bg(theme::bg_recessed())
+        let footer = div().w_full().px_4().py_2().rounded_b(px(13.)).bg(theme::bg_recessed())
             .border_t_1().border_color(theme::hairline())
             .flex().items_center().justify_between().gap_3()
             .child(div().text_xs().text_color(theme::text_muted()).whitespace_nowrap().child("↑↓ выбор · Enter открыть · Esc закрыть"))
-            .child(div().text_xs().text_color(theme::text_muted()).whitespace_nowrap().child("Ctrl+K"));
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme::text_muted())
+                    .whitespace_nowrap()
+                    .child(if cfg!(target_os = "macos") { "⌘K" } else { "Ctrl+K" }),
+            );
 
-        let modal_card = div().w(px(580.)).max_w(px(max_modal_w)).mt(px(88.))
+        let modal_card = div().w(px(580.)).max_w(px(max_modal_w)).mt(px(top_margin))
             .rounded(px(14.)).bg(theme::bg_popover()).border_1().border_color(theme::hairline())
             .shadow(soft_card_shadow()).overflow_hidden().flex().flex_col()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())

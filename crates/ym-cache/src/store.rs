@@ -396,6 +396,43 @@ impl CacheStore {
         Ok(())
     }
 
+    /// Clear account-scoped library/history cache on logout so switching accounts never shows
+    /// stale data from the previous user.
+    pub fn clear_account_data(&self) -> Result<()> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM liked_tracks", [])?;
+        tx.execute("DELETE FROM playlists", [])?;
+        tx.execute("DELETE FROM history", [])?;
+        tx.execute("DELETE FROM kv_meta WHERE key = 'likes_revision'", [])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Remove all downloaded offline tracks and their files from disk.
+    pub fn clear_all_offline_tracks(&self) -> Result<usize> {
+        let paths: Vec<PathBuf> = {
+            let conn = self.conn.lock();
+            let mut stmt = conn.prepare("SELECT file_path FROM offline_tracks")?;
+            stmt.query_map([], |r| r.get::<_, String>(0))?
+                .flatten()
+                .map(PathBuf::from)
+                .collect()
+        };
+        let count = paths.len();
+        for p in paths {
+            let _ = std::fs::remove_file(p);
+        }
+        if let Ok(entries) = std::fs::read_dir(&self.offline_dir) {
+            for e in entries.flatten() {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+        let conn = self.conn.lock();
+        conn.execute("DELETE FROM offline_tracks", [])?;
+        Ok(count)
+    }
+
     pub fn record_play_event(&self, ev: &PlayEventRecord) -> Result<()> {
         let conn = self.conn.lock();
         conn.execute(

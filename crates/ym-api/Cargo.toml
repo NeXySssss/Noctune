@@ -24,3 +24,6 @@ aes.workspace = true
 ctr.workspace = true
 tokio-tungstenite.workspace = true
 qrcode = { version = "0.14", default-features = false }
+
+[lints]
+workspace = true

@@ -24,10 +24,18 @@ impl PlayerCore {
         });
     }
 
-    pub fn set_quality(&self, q: AudioQuality) {
-        let mut st = self.state.write();
-        st.settings.quality = q;
-        let _ = st.settings.save();
+    pub fn set_quality(self: &Arc<Self>, q: AudioQuality) {
+        {
+            let mut st = self.state.write();
+            st.settings.quality = q;
+            let _ = st.settings.save();
+        }
+        // Drop any preloaded next track so the next track immediately uses the new quality.
+        self.clear_preload_sync();
+        let me = self.clone();
+        self.rt_handle.spawn(async move {
+            me.maybe_preload_next().await;
+        });
     }
 
     pub fn set_normalization(&self, enabled: bool) {
@@ -99,22 +107,37 @@ impl PlayerCore {
         self.emit(CoreNotification::LibraryUpdated);
     }
 
-    pub async fn check_for_updates(self: &Arc<Self>, silent: bool) {
+    /// Check for a newer Noctune release. Returns `true` when the caller should retry soon
+    /// (transient network/API error or a newer release whose platform asset is still building).
+    pub async fn check_for_updates(self: &Arc<Self>, silent: bool) -> bool {
         match updater::check_for_update().await {
-            Ok(Some(info)) => {
+            Ok(updater::UpdateCheckOutcome::Available(info)) => {
                 self.emit(CoreNotification::UpdateAvailable(info));
+                false
             }
-            Ok(None) => {
+            Ok(updater::UpdateCheckOutcome::UpToDate) => {
                 if !silent {
                     self.emit(CoreNotification::UpdateUpToDate);
                 }
+                false
+            }
+            Ok(updater::UpdateCheckOutcome::PendingPlatformAsset { version }) => {
+                if !silent {
+                    self.emit(CoreNotification::UpdatePendingBuild(version));
+                } else {
+                    tracing::info!(
+                        "Release v{version} exists on GitHub, but asset for this OS is not ready yet"
+                    );
+                }
+                true
             }
             Err(e) => {
                 if !silent {
                     self.emit(CoreNotification::UpdateFailed(e.to_string()));
                 } else {
-                    tracing::debug!("Silent update check failed: {e:#}");
+                    tracing::warn!("Silent update check failed: {e:#}");
                 }
+                true
             }
         }
     }
@@ -152,19 +175,56 @@ impl PlayerCore {
     }
 
     pub fn set_wave_options(
-        &self,
+        self: &Arc<Self>,
         ai_reduced: bool,
         incognito: bool,
         allow_explicit: bool,
         child_safe: bool,
     ) {
-        let mut st = self.state.write();
-        st.settings.wave_ai_reduced = ai_reduced;
-        st.settings.wave_incognito = incognito;
-        st.settings.wave_allow_explicit = allow_explicit;
-        st.settings.wave_child_safe = child_safe;
-        st.wave_ai_reduced = ai_reduced;
-        st.wave_incognito = incognito;
-        let _ = st.settings.save();
+        let need_refresh = {
+            let mut st = self.state.write();
+            let tightened = (!allow_explicit && st.settings.wave_allow_explicit)
+                || (child_safe && !st.settings.wave_child_safe)
+                || (ai_reduced && !st.settings.wave_ai_reduced);
+            st.settings.wave_ai_reduced = ai_reduced;
+            st.settings.wave_incognito = incognito;
+            st.settings.wave_allow_explicit = allow_explicit;
+            st.settings.wave_child_safe = child_safe;
+            st.wave_ai_reduced = ai_reduced;
+            st.wave_incognito = incognito;
+            let _ = st.settings.save();
+            if st.wave_active && tightened {
+                let start = (st.queue_index + 1).min(st.queue.len());
+                let before = st.queue.len();
+                if start < st.queue.len() {
+                    let tail: Vec<_> = st
+                        .queue
+                        .drain(start..)
+                        .filter(|t| {
+                            if !allow_explicit || child_safe {
+                                !t.is_explicit()
+                            } else {
+                                true
+                            }
+                        })
+                        .collect();
+                    st.queue.extend(tail);
+                }
+                if st.queue.len() != before {
+                    st.queue_revision = st.queue_revision.wrapping_add(1);
+                }
+                true
+            } else {
+                false
+            }
+        };
+        if need_refresh {
+            self.clear_preload_sync();
+            let me = self.clone();
+            self.rt_handle.spawn(async move {
+                me.maybe_refill_rotor().await;
+                me.maybe_preload_next().await;
+            });
+        }
     }
 }

@@ -30,7 +30,16 @@ impl YmApp {
                 .cursor_pointer()
                 .when(active, |d| d.bg(theme::bg_row_active()))
                 .hover(|s| s.bg(theme::bg_row_hover()))
-                .on_click(cx.listener(move |this, _, _, cx| this.navigate(target.clone(), cx)))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    let is_search = target == Page::Search;
+                    this.navigate(target.clone(), cx);
+                    if is_search {
+                        this.active_field = ActiveField::Search;
+                        this.input_select_all = !this.search_query.is_empty();
+                        this.focus_handle.focus(window, cx);
+                        cx.notify();
+                    }
+                }))
                 .child(icon(
                     ic,
                     19.0,
@@ -42,6 +51,9 @@ impl YmApp {
                 ))
                 .child(
                     div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
                         .text_sm()
                         .font_weight(if active {
                             FontWeight::BOLD
@@ -91,6 +103,7 @@ impl YmApp {
                         div()
                             .id("nav_wave")
                             .flex_1()
+                            .min_w_0()
                             .flex()
                             .items_center()
                             .gap_3()
@@ -104,12 +117,13 @@ impl YmApp {
                             .child(if wave_playing {
                                 div()
                                     .w(px(19.))
+                                    .flex_shrink_0()
                                     .flex()
                                     .items_center()
                                     .justify_center()
                                     .child(eq_bars(true, theme::accent_gold(), 15.0))
                             } else {
-                                div().child(icon(
+                                div().flex_shrink_0().child(icon(
                                     Icon::Wave,
                                     19.0,
                                     if self.ui.wave_active || self.page == Page::Wave {
@@ -121,6 +135,9 @@ impl YmApp {
                             })
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
                                     .text_sm()
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(if self.ui.wave_active || self.page == Page::Wave {
@@ -135,6 +152,7 @@ impl YmApp {
                         div()
                             .id("nav_wave_play")
                             .size(px(30.))
+                            .flex_shrink_0()
                             .rounded_full()
                             .bg(theme::accent_gold())
                             .hover(|s| s.bg(theme::accent_gold_hover()))
@@ -173,7 +191,7 @@ impl YmApp {
             .when(self.ui.settings.modules.listening_stats, |d| {
                 d.child(nav_item(
                     "nav_stats",
-                    Icon::Eq,
+                    Icon::ChartBar,
                     "Статистика",
                     Page::Stats,
                     self.page == Page::Stats,
@@ -184,7 +202,7 @@ impl YmApp {
         let (sb_w, _, _) = self.effective_pane_widths();
         let lib_island = self.render_library_panel(false, cx);
 
-        let snow = self.ui.settings.snow_effect;
+        let snow = self.snow_visible;
         div()
             .w(px(sb_w))
             .flex_shrink_0()
@@ -222,7 +240,9 @@ impl YmApp {
             let active = self.sidebar_filter == f;
             div()
                 .id(id)
-                .when(embedded_in_hub, |d| d.flex_1().h(px(28.)).rounded(px(7.)))
+                .when(embedded_in_hub, |d| {
+                    d.flex_1().min_w_0().px_1().h(self.spx(26.)).rounded(px(7.))
+                })
                 .when(!embedded_in_hub, |d| d.px_3().py_1().rounded_full())
                 .flex()
                 .items_center()
@@ -276,24 +296,21 @@ impl YmApp {
                     }
                     cx.notify();
                 }))
-                .child(label)
+                .child(div().min_w_0().max_w_full().truncate().child(label))
         };
 
         let mut lib_list = div()
-            .id("sidebar_lib_scroll")
-            .track_scroll(&self.sidebar_scroll)
+            .w_full()
+            .min_h_full()
             .on_scroll(cx.listener(|this, ev: &gpui::ScrollEvent, _, cx| {
                 if this.sidebar_scroll.on_wheel(ev) {
                     cx.stop_propagation();
                     cx.notify();
                 }
             }))
-            .flex_1()
-            .min_h_0()
             .flex()
             .flex_col()
             .gap_1()
-            .overflow_y_scroll()
             .pr_1();
 
         let likes_active = self.page == Page::Collection(CollectionTab::Likes);
@@ -385,14 +402,14 @@ impl YmApp {
                             }))
                             .child(
                                 div()
-                                    .size(px(32.))
+                                    .size(self.spx(32.))
                                     .flex_shrink_0()
-                                    .rounded(px(7.))
+                                    .rounded(self.spx(7.))
                                     .bg(rgb(0x163826))
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .child(icon(Icon::Offline, 15.0, theme::badge_green())),
+                                    .child(icon(Icon::Offline, self.s(15.0), theme::badge_green())),
                             )
                             .child(
                                 div()
@@ -439,11 +456,13 @@ impl YmApp {
                     .child(
                         div()
                             .flex_1()
+                            .min_w_0()
                             .overflow_hidden()
                             .flex()
                             .flex_col()
                             .child(
                                 div()
+                                    .truncate()
                                     .text_sm()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(if likes_active {
@@ -455,6 +474,7 @@ impl YmApp {
                             )
                             .child(
                                 div()
+                                    .truncate()
                                     .text_xs()
                                     .text_color(theme::text_secondary())
                                     .child(format!("Плейлист • {} треков", self.ui.liked_tracks.len())),
@@ -478,30 +498,37 @@ impl YmApp {
                     }))
                     .child(
                         div()
-                            .size(px(46.))
+                            .size(self.spx(46.))
                             .flex_shrink_0()
-                            .rounded(px(7.))
+                            .rounded(self.spx(7.))
                             .bg(rgb(0x163826))
                             .flex()
                             .items_center()
                             .justify_center()
-                            .child(icon(Icon::Offline, 20.0, theme::badge_green())),
+                            .child(icon(Icon::Offline, self.s(20.0), theme::badge_green())),
                     )
                     .child(
                         div()
                             .flex_1()
+                            .min_w_0()
                             .overflow_hidden()
                             .flex()
                             .flex_col()
                             .child(
                                 div()
+                                    .truncate()
                                     .text_sm()
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme::text_primary())
+                                    .text_color(if off_active {
+                                        theme::accent_gold()
+                                    } else {
+                                        theme::text_primary()
+                                    })
                                     .child("Офлайн"),
                             )
                             .child(
                                 div()
+                                    .truncate()
                                     .text_xs()
                                     .text_color(theme::text_secondary())
                                     .child(format!("Скачано • {}", self.ui.offline_tracks.len())),
@@ -511,7 +538,11 @@ impl YmApp {
         }
 
         let (sb_w_raw, _, rp_w_raw) = self.effective_pane_widths();
-        let sb_w = if embedded_in_hub { rp_w_raw } else { sb_w_raw };
+        let pop_x = if embedded_in_hub {
+            (self.viewport_w - rp_w_raw - self.s(300.0) - 24.0).max(12.0)
+        } else {
+            sb_w_raw + 16.0
+        };
 
         // Folders (visible in Playlists & Albums views; click opens floating popover, drop moves item in!)
         if matches!(
@@ -519,6 +550,13 @@ impl YmApp {
             SidebarFilter::Playlists | SidebarFilter::Albums
         ) && !self.ui.settings.folders.is_empty()
         {
+            let valid_keys: std::collections::HashSet<String> = self
+                .ui
+                .playlists
+                .iter()
+                .map(|pl| playlist_key(pl.owner_uid(), pl.kind))
+                .chain(self.ui.liked_albums.iter().map(|alb| album_key(&alb.id)))
+                .collect();
             for (fi, folder) in self.ui.settings.folders.iter().enumerate() {
                 let fid = folder.id.clone();
                 let fid_click = fid.clone();
@@ -526,7 +564,11 @@ impl YmApp {
                 let fid_drop = fid.clone();
                 let fname = folder.name.clone();
                 let fname_drop = fname.clone();
-                let item_count = folder.items.len();
+                let item_count = folder
+                    .items
+                    .iter()
+                    .filter(|k| valid_keys.contains(k.as_str()))
+                    .count();
                 let is_open = self
                     .folder_popover
                     .as_ref()
@@ -582,9 +624,10 @@ impl YmApp {
                                     .unwrap_or(false);
                                 this.close_all_popovers();
                                 if !already {
+                                    this.folder_scroll.reset();
                                     this.folder_popover = Some(FolderPopover {
                                         folder_id: fid_click.clone(),
-                                        x: sb_w + 16.0,
+                                        x: pop_x,
                                         y: f32::from(ev.position.y) - 24.0,
                                     });
                                 }
@@ -892,6 +935,10 @@ impl YmApp {
             SidebarFilter::Artists => {
                 for (i, a) in self.ui.liked_artists.iter().enumerate() {
                     let aid = a.id.clone();
+                    let active = matches!(&self.page, Page::Artist(id) if id == &aid);
+                    let rmb_id = a.id.clone();
+                    let rmb_name = a.name.clone();
+                    let rmb_cov = a.cover_url(300);
                     lib_list = lib_list.child(
                         div()
                             .id(SharedString::from(format!("sb_art_{i}")))
@@ -901,7 +948,21 @@ impl YmApp {
                             .p_2()
                             .rounded(px(8.))
                             .cursor_pointer()
+                            .when(active, |d| d.bg(theme::bg_row_active()))
                             .hover(|s| s.bg(theme::bg_row_hover()))
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    this.open_artist_context_menu(
+                                        rmb_id.clone(),
+                                        rmb_name.clone(),
+                                        rmb_cov.clone(),
+                                        ev.position,
+                                        cx,
+                                    );
+                                }),
+                            )
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.navigate(Page::Artist(aid.clone()), cx);
                             }))
@@ -909,18 +970,25 @@ impl YmApp {
                             .child(
                                 div()
                                     .flex_1()
+                                    .min_w_0()
                                     .overflow_hidden()
                                     .flex()
                                     .flex_col()
                                     .child(
                                         div()
+                                            .truncate()
                                             .text_sm()
                                             .font_weight(FontWeight::MEDIUM)
-                                            .text_color(theme::text_primary())
-                                            .child(truncate(&a.name, 22)),
+                                            .text_color(if active {
+                                                theme::accent_gold()
+                                            } else {
+                                                theme::text_primary()
+                                            })
+                                            .child(a.name.clone()),
                                     )
                                     .child(
                                         div()
+                                            .truncate()
                                             .text_xs()
                                             .text_color(theme::text_secondary())
                                             .child("Исполнитель"),
@@ -975,23 +1043,28 @@ impl YmApp {
                     .flex()
                     .items_center()
                     .justify_between()
+                    .gap_2()
                     .px_2()
                     .pt_1()
                     .child(
                         div()
                             .id("lib_header_btn")
+                            .flex_1()
+                            .min_w_0()
                             .flex()
                             .items_center()
                             .gap_2()
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.navigate(Page::Collection(CollectionTab::Artists), cx);
+                                this.navigate(Page::Collection(CollectionTab::Playlists), cx);
                             }))
                             .when(!embedded_in_hub, |d| {
                                 d.child(icon(Icon::Library, 18.0, theme::text_secondary()))
                             })
                             .child(
                                 div()
+                                    .min_w_0()
+                                    .truncate()
                                     .when(embedded_in_hub, |d| {
                                         d.text_base().text_color(theme::white())
                                     })
@@ -1004,6 +1077,7 @@ impl YmApp {
                     )
                     .child(
                         div()
+                            .flex_shrink_0()
                             .flex()
                             .items_center()
                             .gap_1()
@@ -1017,7 +1091,7 @@ impl YmApp {
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.navigate(Page::Collection(CollectionTab::Albums), cx);
                                     }))
-                                    .child(icon(Icon::Playlist, 15.0, theme::text_secondary())),
+                                    .child(icon(Icon::Disc, 15.0, theme::text_secondary())),
                             )
                             .child(
                                 div()
@@ -1072,32 +1146,96 @@ impl YmApp {
             .child(filter_row);
 
         if self.creating_playlist {
+            let can_create = !self.new_playlist_name.trim().is_empty();
             lib_island = lib_island.child(
-                div().px_2().child(self.render_input_box(
-                    "new_pl_input",
-                    ActiveField::NewPlaylist,
-                    &self.new_playlist_name,
-                    "Название плейлиста (Enter)...",
-                    cx,
-                )),
+                div()
+                    .px_2()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(self.render_input_box(
+                                "new_pl_input",
+                                ActiveField::NewPlaylist,
+                                &self.new_playlist_name,
+                                "Название плейлиста...",
+                                cx,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .id("btn_new_pl_submit")
+                            .flex_shrink_0()
+                            .h(self.spx(36.))
+                            .px_3()
+                            .rounded_full()
+                            .bg(if can_create {
+                                theme::accent_gold()
+                            } else {
+                                theme::bg_chip()
+                            })
+                            .hover(move |s| {
+                                if can_create {
+                                    s.bg(theme::accent_gold_hover())
+                                } else {
+                                    s.bg(theme::bg_chip_hover())
+                                }
+                            })
+                            .active(|s| s.opacity(0.75))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_xs()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(if can_create {
+                                theme::text_on_accent()
+                            } else {
+                                theme::text_muted()
+                            })
+                            .whitespace_nowrap()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                let name = this.new_playlist_name.trim().to_string();
+                                if name.is_empty() {
+                                    this.focus_handle.focus(window, cx);
+                                    this.active_field = ActiveField::NewPlaylist;
+                                    this.show_toast("Введи название плейлиста");
+                                    cx.notify();
+                                    return;
+                                }
+                                this.creating_playlist = false;
+                                this.new_playlist_name.clear();
+                                this.active_field = ActiveField::None;
+                                this.input_select_all = false;
+                                let c = this.core.clone();
+                                this.rt.spawn(async move { c.create_playlist(name).await });
+                                cx.notify();
+                            }))
+                            .child("Создать"),
+                    ),
             );
         }
 
-        lib_island.child(lib_list)
+        lib_island.child(
+            div()
+                .id("sidebar_lib_scroll")
+                .track_scroll(&self.sidebar_scroll)
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .child(lib_list),
+        )
     }
 
     // ─────────────────────────── Top Bar inside Center Island ───────────────────────────
 
     pub(super) fn render_center_topbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let login = self
-            .ui
-            .account
-            .as_ref()
-            .map(|a| a.account.login.clone())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "Яндекс".into());
-
-        let narrow_top = self.center_w() < 480.0;
+        let is_mobile_hub = self.layout_mode() == ym_cache::LayoutMode::MobileHub;
+        let narrow_top = self.center_w() < self.s(480.0);
         div()
             .flex()
             .items_center()
@@ -1208,48 +1346,111 @@ impl YmApp {
                                 .text_color(theme::text_on_accent())
                                 .whitespace_nowrap()
                                 .on_click(cx.listener(|this, _, _, cx| {
+                                    let already = this.page == Page::Settings;
                                     this.navigate(Page::Settings, cx);
+                                    if already {
+                                        this.center_scroll.scroll_to_smooth(0.0);
+                                    } else {
+                                        this.center_scroll.set_y(0.0);
+                                    }
+                                    cx.notify();
                                 }))
                                 .child(label),
                         )
                     })
-                    .child(
-                        div()
-                            .id("top_settings_btn")
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .px(px(if narrow_top { 8.0 } else { 12.0 }))
-                            .h(self.spx(34.))
-                            .rounded_full()
-                            .bg(rgba(0x00000075))
-                            .hover(|s| s.bg(rgba(0x000000b8)))
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.navigate(Page::Settings, cx);
-                            }))
-                            .when(!narrow_top, |d| {
-                                d.child(
+                    .when(!is_mobile_hub, |d| {
+                        let login = self
+                            .ui
+                            .account
+                            .as_ref()
+                            .map(|a| a.account.login.clone())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| "Яндекс".into());
+                        let profile_active = self.page == Page::Profile;
+                        let settings_active = self.page == Page::Settings;
+                        d.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .h(self.spx(34.))
+                                .rounded_full()
+                                .bg(rgba(0x00000075))
+                                .border_1()
+                                .border_color(if profile_active || settings_active {
+                                    theme::with_alpha(theme::accent_gold(), 0.36)
+                                } else {
+                                    rgba(0xffffff10).into()
+                                })
+                                .overflow_hidden()
+                                .child(
                                     div()
-                                        .size(self.spx(22.))
-                                        .rounded_full()
-                                        .bg(theme::accent_gold())
+                                        .id("top_profile_btn")
+                                        .h_full()
+                                        .rounded_l_full()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .pl(px(4.0))
+                                        .pr(px(if narrow_top { 7.0 } else { 10.0 }))
+                                        .when(profile_active, |d| {
+                                            d.bg(theme::with_alpha(theme::accent_gold(), 0.16))
+                                        })
+                                        .hover(|s| s.bg(rgba(0xffffff16)))
+                                        .active(|s| s.opacity(0.78))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.navigate(Page::Profile, cx);
+                                        }))
+                                        .child(self.user_avatar_el(24.0))
+                                        .when(!narrow_top, |d| {
+                                            d.child(
+                                                div()
+                                                    .max_w(self.spx(130.))
+                                                    .truncate()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(if profile_active {
+                                                        theme::accent_gold()
+                                                    } else {
+                                                        theme::white()
+                                                    })
+                                                    .whitespace_nowrap()
+                                                    .child(login),
+                                            )
+                                        }),
+                                )
+                                .child(div().w(px(1.)).h(self.spx(16.)).bg(rgba(0xffffff18)))
+                                .child(
+                                    div()
+                                        .id("top_settings_btn")
+                                        .h_full()
+                                        .rounded_r_full()
+                                        .pl(px(8.0))
+                                        .pr(px(10.0))
                                         .flex()
                                         .items_center()
                                         .justify_center()
-                                        .child(icon(Icon::Note, self.s(12.0), theme::text_on_accent())),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(theme::white())
-                                        .whitespace_nowrap()
-                                        .child(login),
-                                )
-                            })
-                            .child(icon(Icon::Settings, self.s(15.0), theme::text_secondary())),
-                    )
+                                        .when(settings_active, |d| {
+                                            d.bg(theme::with_alpha(theme::accent_gold(), 0.16))
+                                        })
+                                        .hover(|s| s.bg(rgba(0xffffff16)))
+                                        .active(|s| s.opacity(0.78))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.navigate(Page::Settings, cx);
+                                        }))
+                                        .child(icon(
+                                            Icon::Settings,
+                                            self.s(15.0),
+                                            if settings_active {
+                                                theme::accent_gold()
+                                            } else {
+                                                theme::text_secondary()
+                                            },
+                                        )),
+                                ),
+                        )
+                    })
                     .when(
                         self.layout_mode() != ym_cache::LayoutMode::Classic && !self.right_open,
                         |d| {
@@ -1306,9 +1507,7 @@ impl YmApp {
                                             .hover(|s| s.opacity(0.82))
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.right_open = true;
-                                                this.right_tab = RightTab::NowPlaying;
-                                                this.right_tab_anim = 0.0;
-                                                cx.notify();
+                                                this.switch_right_tab(RightTab::NowPlaying, cx);
                                             }))
                                             .text_xs()
                                             .font_weight(FontWeight::SEMIBOLD)
@@ -1319,42 +1518,44 @@ impl YmApp {
                             )
                         },
                     )
-                    .child(
-                        div()
-                            .id("top_toggle_dock")
-                            .size(self.spx(34.))
-                            .rounded(px(8.))
-                            .bg(if self.right_open {
-                                theme::with_alpha(theme::accent_gold(), 0.16)
-                            } else {
-                                rgba(0x00000075).into()
-                            })
-                            .border_1()
-                            .border_color(if self.right_open {
-                                theme::with_alpha(theme::accent_gold(), 0.36)
-                            } else {
-                                theme::hairline()
-                            })
-                            .hover(|s| s.bg(theme::bg_chip_hover()))
-                            .active(|s| s.opacity(0.72))
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.right_open = !this.right_open;
-                                cx.notify();
-                            }))
-                            .child(icon(
-                                Icon::PanelRight,
-                                self.s(15.0),
-                                if self.right_open {
-                                    theme::accent_gold()
+                    .when(!is_mobile_hub, |d| {
+                        d.child(
+                            div()
+                                .id("top_toggle_dock")
+                                .size(self.spx(34.))
+                                .rounded(px(8.))
+                                .bg(if self.right_open {
+                                    theme::with_alpha(theme::accent_gold(), 0.16)
                                 } else {
-                                    theme::text_secondary()
-                                },
-                            )),
-                    ),
+                                    rgba(0x00000075).into()
+                                })
+                                .border_1()
+                                .border_color(if self.right_open {
+                                    theme::with_alpha(theme::accent_gold(), 0.36)
+                                } else {
+                                    theme::hairline()
+                                })
+                                .hover(|s| s.bg(theme::bg_chip_hover()))
+                                .active(|s| s.opacity(0.72))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.right_open = !this.right_open;
+                                    cx.notify();
+                                }))
+                                .child(icon(
+                                    Icon::PanelRight,
+                                    self.s(15.0),
+                                    if self.right_open {
+                                        theme::accent_gold()
+                                    } else {
+                                        theme::text_secondary()
+                                    },
+                                )),
+                        )
+                    }),
             )
     }
 

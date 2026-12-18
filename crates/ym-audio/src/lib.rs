@@ -25,5 +25,5 @@ pub use neural_dj::{
     system_memory_mib, trim_process_heap, write_transition_file, NeuralTransitionInput,
     NeuralWorkerJob,
 };
-pub use sink::{SpectrumAnalyzer, SPECTRUM_BANDS};
+pub use sink::{AudioBeatSnapshot, BeatTracker, SpectrumAnalyzer, SPECTRUM_BANDS};
 pub use source::TrackMediaInput;

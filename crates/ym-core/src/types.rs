@@ -19,12 +19,24 @@ pub enum CombineMode {
     Difference,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HolidayTreeArtist {
+    pub artist_id: String,
+    pub name: String,
+    pub cover_url: Option<String>,
+    pub plays: u32,
+    pub from_history: bool,
+}
+
 #[derive(Debug, Clone)]
 pub enum CoreNotification {
     AuthReady(AccountStatus),
+    AccountUpdated(AccountStatus),
+    AccountUpdateFailed(String),
     AuthRequired(Option<String>),
     LibraryUpdated,
     LandingLoaded(LandingResponse),
+    LandingLoadFailed(String),
     WaveSettingsLoaded(WaveSettingsResponse),
     RotorCatalogLoaded {
         stations: Vec<RotorStationItem>,
@@ -38,14 +50,35 @@ pub enum CoreNotification {
     MultivibeRoomCreated(MultivibeRoom),
     AiPlaylistGenerated(GeneratedAiPlaylist),
     AiPlaylistFailed(String),
-    AiPlaylistSaved { title: String, track_count: usize },
+    AiPlaylistSaved {
+        owner_uid: u64,
+        kind: u64,
+        title: String,
+        track_count: usize,
+    },
     AiPlaylistSaveFailed(String),
+    PlaylistDeleted {
+        owner_uid: u64,
+        kind: u64,
+    },
+    DislikedTrack {
+        track: Track,
+        was_liked: bool,
+    },
+    UnlikedTrack {
+        track: Track,
+    },
+    StatsTracksResolved(Vec<Track>),
     SearchLoaded(SearchResponse),
+    SearchFailed(String),
     ArtistLoaded(ArtistBriefInfo),
+    ArtistLoadFailed { artist_id: String, error: String },
     AlbumLoaded(AlbumWithTracks),
+    AlbumLoadFailed { album_id: String, error: String },
     PlaylistLoaded(Playlist),
+    PlaylistLoadFailed { owner_uid: u64, kind: u64, error: String },
     LyricsLoaded(TrackLyrics),
-    LyricsFailed(String),
+    LyricsFailed { track_id: String, error: String },
     TrackCreditsLoaded {
         track_id: String,
         credits: Vec<TrackCreditItem>,
@@ -56,11 +89,13 @@ pub enum CoreNotification {
     },
     LyricsTranslationFailed,
     ListeningStatsLoaded(ListeningStatsReport),
+    HolidayTreeArtistsLoaded(Vec<HolidayTreeArtist>),
     JamUpdated(JamSnapshot),
     CoverReady { url: String, path: PathBuf },
     DownloadProgress { track_id: String, done: bool, error: Option<String> },
     YnisonUpdated(YnisonSnapshot),
     UpdateAvailable(updater::UpdateInfo),
+    UpdatePendingBuild(String),
     UpdateUpToDate,
     UpdateProgress(f32),
     UpdateFailed(String),
@@ -122,6 +157,8 @@ pub struct PlayerUiState {
     pub offline_tracks: Vec<(Track, u64)>,
     pub settings: AppSettings,
     pub account: Option<AccountStatus>,
+    pub auth_method: String,
+    pub token_expires_at: Option<u64>,
     pub ynison: Option<YnisonSnapshot>,
     pub last_error: Option<String>,
     pub playback_speed: f32,

@@ -11,8 +11,14 @@ members = [
 ]
 
 [workspace.package]
-version = "0.7.4"
+version = "0.8.1"
 edition = "2024"
+
+[workspace.lints.clippy]
+todo = "deny"
+dbg_macro = "deny"
+unimplemented = "deny"
+unwrap_used = "deny"
 
 [workspace.dependencies]
 anyhow = "1"
