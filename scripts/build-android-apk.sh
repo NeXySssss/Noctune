@@ -20,13 +20,13 @@ cargo makepad android \
   --app-label="Noctune" \
   --no-icon \
   build \
-  -p ym-mobile \
+  -p noctune-mobile \
   --release
 
 APK_DIR=""
 for cand in \
-  "$ROOT_DIR/target/android/makepad-android-apk/ym_mobile/apk" \
-  "$ROOT_DIR/target/makepad-android-apk/ym_mobile/apk"; do
+  "$ROOT_DIR/target/android/makepad-android-apk/noctune_mobile/apk" \
+  "$ROOT_DIR/target/makepad-android-apk/noctune_mobile/apk"; do
   if [[ -d "$cand" ]]; then
     APK_DIR="$cand"
     break
@@ -80,7 +80,7 @@ else
 fi
 
 echo "==> [2/4] Compiling pure-SDK YmAutoMediaService.java (Android Auto bridge)..."
-WORK_DIR="$ROOT_DIR/target/makepad-android-apk/ym_mobile/auto-merge"
+WORK_DIR="$ROOT_DIR/target/makepad-android-apk/noctune_mobile/auto-merge"
 rm -rf "$WORK_DIR"
 mkdir -p "$WORK_DIR/classes" "$WORK_DIR/dex" "$WORK_DIR/apk"
 
@@ -89,7 +89,7 @@ mkdir -p "$WORK_DIR/classes" "$WORK_DIR/dex" "$WORK_DIR/apk"
   -source 1.8 -target 1.8 \
   -classpath "$ANDROID_JAR" \
   -d "$WORK_DIR/classes" \
-  "$ROOT_DIR/crates/ym-mobile/resources/android/java/ru/nexys/ymrust/YmAutoMediaService.java"
+  "$ROOT_DIR/crates/noctune-mobile/resources/android/java/ru/nexys/ymrust/YmAutoMediaService.java"
 
 echo "==> [3/4] Merging YmAutoMediaService into classes.dex via d8..."
 unzip -q -o "$RAW_APK" classes.dex -d "$WORK_DIR/apk"

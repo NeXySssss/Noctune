@@ -1,0 +1,42 @@
+[package]
+name = "noctune-mobile"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+name = "noctune_mobile"
+path = "src/lib.rs"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "noctune-mobile"
+path = "src/main.rs"
+
+[package.metadata.makepad.android]
+identifier = "ru.nexys.ymrust"
+label = "Noctune"
+version_code = 36
+version_name = "0.8.1-f"
+min_sdk_version = 28
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+noctune-api = { path = "../noctune-api" }
+noctune-audio = { path = "../noctune-audio" }
+noctune-cache = { path = "../noctune-cache" }
+noctune-core = { path = "../noctune-core" }
+noctune-os-media = { path = "../noctune-os-media" }
+makepad-widgets = { git = "https://github.com/makepad/makepad", rev = "15cf31c3a0f67f762acf7c382b8322554b6415d3", default-features = false, features = ["vector"] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21"
+ndk-context = "0.1"
+makepad-android-state = { git = "https://github.com/makepad/makepad", rev = "15cf31c3a0f67f762acf7c382b8322554b6415d3" }
+
+[lints]

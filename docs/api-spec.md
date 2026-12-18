@@ -13,7 +13,7 @@
 ## OAuth (Desktop)
 - Authorize URL: `https://oauth.yandex.ru/authorize?response_type=token&client_id=97fe03033fa34407ac9bcf91d5afed5b&scope=music:content+music:read+music:write`
 - Local auto-import sources (Linux):
-  1. `~/.config/ym-native/auth.json`
+  1. `~/.config/noctune/auth.json` (с авто-миграцией из `~/.config/ym-native/auth.json`)
   2. `/tmp/cider_ctl_ym_auth_<uid>.json`
   3. `~/.config/YandexMusic/Local Storage/leveldb/*.ldb` / `*.log` (regex `y0_[A-Za-z0-9_-]{30,}`)
 

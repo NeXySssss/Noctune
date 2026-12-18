@@ -1,0 +1,2924 @@
+use super::types::*;
+use super::NoctuneApp;
+use crate::icons::{icon, Icon};
+use crate::theme::{self, format_mmss};
+use crate::widgets::{
+    bar_slider, eq_bars, macos_toggle, soft_card_shadow,
+};
+use gpui::{
+    div, prelude::*, px, relative, rgb, rgba,
+    Context, FontWeight, MouseButton, SharedString,
+};
+use noctune_audio::{DjSetMode, DjTransitionStyle, EqSettings, EQ_BANDS_HZ, EQ_BAND_LABELS};
+use noctune_cache::RepeatMode;
+
+thread_local! {
+    static DJ_SETTINGS_OPEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+impl NoctuneApp {
+    // ─────────────────────────── Right Island (Spotify Now Playing / Queue / Lyrics / EQ) ───────────────────────────
+
+    pub(super) fn render_right_island(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let mode = self.layout_mode();
+        let effective_tab = if mode != noctune_cache::LayoutMode::MobileHub
+            && matches!(self.right_tab, RightTab::Library | RightTab::Menu)
+        {
+            RightTab::NowPlaying
+        } else {
+            self.right_tab
+        };
+        let tab_btn = |id: &'static str, label: &'static str, t: RightTab, seg: bool, cx: &mut Context<Self>| {
+            let active = effective_tab == t;
+            div()
+                .id(id)
+                .when(seg, |d| d.flex_1().min_w_0().px_1().h(self.spx(28.)).rounded(px(7.)))
+                .when(!seg, |d| d.px_2p5().py_1().rounded_full())
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .bg(if active {
+                    theme::white()
+                } else if seg {
+                    rgba(0x00000000).into()
+                } else {
+                    theme::bg_chip()
+                })
+                .text_color(if active {
+                    theme::text_dark()
+                } else {
+                    theme::text_secondary()
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.switch_right_tab(t, cx);
+                }))
+                .child(div().min_w_0().max_w_full().truncate().child(label))
+        };
+
+        let header: Option<gpui::Div> = match mode {
+            noctune_cache::LayoutMode::Classic => Some(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .px_4()
+                    .pt_4()
+                    .pb_3()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_1p5()
+                            .child(tab_btn("rt_np", "Трек", RightTab::NowPlaying, false, cx))
+                            .child(tab_btn("rt_q", "Очередь", RightTab::Queue, false, cx))
+                            .child(tab_btn("rt_l", "Текст", RightTab::Lyrics, false, cx))
+                            .child(tab_btn("rt_eq", "EQ", RightTab::Eq, false, cx)),
+                    )
+                    .child(
+                        div()
+                            .id("rt_close")
+                            .p_1()
+                            .rounded_full()
+                            .hover(|s| s.bg(theme::bg_row_hover()))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.right_open = false;
+                                cx.notify();
+                            }))
+                            .child(icon(Icon::Close, 14.0, theme::text_secondary())),
+                    ),
+            ),
+            noctune_cache::LayoutMode::RightPlayer => Some(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .px_3()
+                    .pt_3()
+                    .pb_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .p(px(3.))
+                            .rounded(px(9.))
+                            .bg(theme::bg_recessed())
+                            .border_1()
+                            .border_color(theme::hairline())
+                            .flex()
+                            .items_center()
+                            .gap_0p5()
+                            .child(tab_btn("rt_np", "Плеер", RightTab::NowPlaying, true, cx))
+                            .child(tab_btn("rt_q", "Очередь", RightTab::Queue, true, cx))
+                            .child(tab_btn("rt_l", "Текст", RightTab::Lyrics, true, cx))
+                            .child(tab_btn("rt_eq", "EQ", RightTab::Eq, true, cx)),
+                    ),
+            ),
+            noctune_cache::LayoutMode::MobileHub => match self.right_tab {
+                RightTab::Menu | RightTab::Library | RightTab::NowPlaying => None,
+                RightTab::Queue => Some(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .px_4()
+                        .pt_4()
+                        .pb_2()
+                        .child(
+                            div()
+                                .text_base()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(theme::white())
+                                .child("Очередь"),
+                        ),
+                ),
+                RightTab::Lyrics | RightTab::Eq => Some(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .px_3()
+                        .pt_3()
+                        .pb_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .p(px(3.))
+                                .rounded(px(9.))
+                                .bg(theme::bg_recessed())
+                                .border_1()
+                                .border_color(theme::hairline())
+                                .flex()
+                                .items_center()
+                                .gap_0p5()
+                                .child(tab_btn("rt_l", "Текст", RightTab::Lyrics, true, cx))
+                                .child(tab_btn("rt_eq", "Эквалайзер", RightTab::Eq, true, cx)),
+                        ),
+                ),
+            },
+        };
+
+        let content: gpui::Div = match effective_tab {
+            RightTab::Menu => self.render_mobile_menu_tab(cx),
+            RightTab::Library => div(),
+            RightTab::NowPlaying => {
+                let speed_pitch_card = if self.ui.settings.modules.speed_pitch {
+                    let cur_speed = if self.ui.playback_speed > 0.0 {
+                        self.ui.playback_speed
+                    } else {
+                        1.0
+                    };
+                    let cur_pitch = self.ui.pitch_semitones;
+                    let modified = (cur_speed - 1.0).abs() > 0.01 || cur_pitch.abs() > 0.05;
+                    let expanded = self.np_speed_expanded;
+                    let summary = if cur_pitch.abs() > 0.05 {
+                        format!("{:.2}× · {:+.0} пт", cur_speed, cur_pitch)
+                    } else {
+                        format!("{:.2}×", cur_speed)
+                    };
+
+                    let mut section = div()
+                        .pt_3()
+                        .border_t_1()
+                        .border_color(theme::hairline())
+                        .flex()
+                        .flex_col()
+                        .gap_2p5()
+                        .child(
+                            div()
+                                .id("np_speed_toggle")
+                                .h(px(32.))
+                                .px_1()
+                                .rounded(px(6.))
+                                .hover(|s| s.bg(theme::bg_row_hover()))
+                                .active(|s| s.opacity(0.75))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.np_speed_expanded = !this.np_speed_expanded;
+                                    cx.notify();
+                                }))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme::white())
+                                        .child("Скорость и тон"),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .whitespace_nowrap()
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(if modified {
+                                            theme::accent_gold()
+                                        } else {
+                                            theme::text_muted()
+                                        })
+                                        .child(summary)
+                                        .child(
+                                            div()
+                                                .text_color(theme::text_muted())
+                                                .child(if expanded { "▴" } else { "▾" }),
+                                        ),
+                                ),
+                        );
+
+                    if expanded {
+                        let presets: [(&'static str, f32, f32); 3] = [
+                            ("Slowed 0.85×", 0.85, 0.0),
+                            ("Норма 1.0×", 1.0, 0.0),
+                            ("Nightcore 1.2× +2 пт", 1.2, 2.0),
+                        ];
+                        let mut preset_row = div().flex().flex_wrap().items_center().gap_1p5();
+                        for (pi, (label, p_spd, p_pitch)) in presets.into_iter().enumerate() {
+                            let sel = (cur_speed - p_spd).abs() < 0.01
+                                && (cur_pitch - p_pitch).abs() < 0.1;
+                            preset_row = preset_row.child(
+                                div()
+                                    .id(SharedString::from(format!("np_sp_pre_{pi}")))
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded(px(5.))
+                                    .whitespace_nowrap()
+                                    .bg(if sel {
+                                        theme::with_alpha(theme::accent_gold(), 0.18)
+                                    } else {
+                                        rgba(0xffffff0e).into()
+                                    })
+                                    .hover(|s| s.bg(theme::bg_chip_hover()))
+                                    .active(|s| s.opacity(0.75))
+                                    .cursor_pointer()
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(if sel {
+                                        theme::accent_gold()
+                                    } else {
+                                        theme::text_secondary()
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.core.set_speed_pitch(p_spd, p_pitch);
+                                        this.ui.playback_speed = p_spd;
+                                        this.ui.pitch_semitones = p_pitch;
+                                        cx.notify();
+                                    }))
+                                    .child(label),
+                            );
+                        }
+
+                        fn sp_step_btn(
+                            id: &'static str,
+                            text: &'static str,
+                            on_click: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App)
+                                + 'static,
+                        ) -> impl IntoElement {
+                            div()
+                                .id(id)
+                                .w(px(24.))
+                                .h(px(22.))
+                                .rounded(px(6.))
+                                .bg(theme::bg_chip())
+                                .hover(|s| s.bg(theme::bg_chip_hover()))
+                                .active(|s| s.opacity(0.75))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_xs()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(theme::white())
+                                .on_click(on_click)
+                                .child(text)
+                        }
+
+                        section = section.child(preset_row).child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_1p5()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .text_size(px(11.0))
+                                                .text_color(theme::text_secondary())
+                                                .whitespace_nowrap()
+                                                .child("Скорость"),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap_1p5()
+                                                .child(sp_step_btn(
+                                                    "np_spd_dec",
+                                                    "−",
+                                                    cx.listener(|this, _, _, cx| {
+                                                        let cur = if this.ui.playback_speed > 0.0 {
+                                                            this.ui.playback_speed
+                                                        } else {
+                                                            1.0
+                                                        };
+                                                        let next = (((cur - 0.05) * 20.0).round()
+                                                            / 20.0)
+                                                            .clamp(0.5, 2.0);
+                                                        let pitch = this.ui.pitch_semitones;
+                                                        this.core.set_speed_pitch(next, pitch);
+                                                        this.ui.playback_speed = next;
+                                                        cx.notify();
+                                                    }),
+                                                ))
+                                                .child(
+                                                    div()
+                                                        .min_w(px(42.))
+                                                        .text_center()
+                                                        .whitespace_nowrap()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(theme::white())
+                                                        .child(format!("{:.2}×", cur_speed)),
+                                                )
+                                                .child(sp_step_btn(
+                                                    "np_spd_inc",
+                                                    "+",
+                                                    cx.listener(|this, _, _, cx| {
+                                                        let cur = if this.ui.playback_speed > 0.0 {
+                                                            this.ui.playback_speed
+                                                        } else {
+                                                            1.0
+                                                        };
+                                                        let next = (((cur + 0.05) * 20.0).round()
+                                                            / 20.0)
+                                                            .clamp(0.5, 2.0);
+                                                        let pitch = this.ui.pitch_semitones;
+                                                        this.core.set_speed_pitch(next, pitch);
+                                                        this.ui.playback_speed = next;
+                                                        cx.notify();
+                                                    }),
+                                                )),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .text_size(px(11.0))
+                                                .text_color(theme::text_secondary())
+                                                .whitespace_nowrap()
+                                                .child("Тон"),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap_1p5()
+                                                .child(sp_step_btn(
+                                                    "np_pit_dec",
+                                                    "−",
+                                                    cx.listener(|this, _, _, cx| {
+                                                        let spd = if this.ui.playback_speed > 0.0 {
+                                                            this.ui.playback_speed
+                                                        } else {
+                                                            1.0
+                                                        };
+                                                        let next = (this.ui.pitch_semitones - 1.0)
+                                                            .round()
+                                                            .clamp(-6.0, 6.0);
+                                                        this.core.set_speed_pitch(spd, next);
+                                                        this.ui.pitch_semitones = next;
+                                                        cx.notify();
+                                                    }),
+                                                ))
+                                                .child(
+                                                    div()
+                                                        .min_w(px(42.))
+                                                        .text_center()
+                                                        .whitespace_nowrap()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(theme::white())
+                                                         .child(format!("{:+.0} пт", cur_pitch)),
+                                                )
+                                                .child(sp_step_btn(
+                                                    "np_pit_inc",
+                                                    "+",
+                                                    cx.listener(|this, _, _, cx| {
+                                                        let spd = if this.ui.playback_speed > 0.0 {
+                                                            this.ui.playback_speed
+                                                        } else {
+                                                            1.0
+                                                        };
+                                                        let next = (this.ui.pitch_semitones + 1.0)
+                                                            .round()
+                                                            .clamp(-6.0, 6.0);
+                                                        this.core.set_speed_pitch(spd, next);
+                                                        this.ui.pitch_semitones = next;
+                                                        cx.notify();
+                                                    }),
+                                                )),
+                                        ),
+                                ),
+                        );
+                    }
+
+                    Some(section)
+                } else {
+                    None
+                };
+
+                let mut col = div()
+                    .flex()
+                    .flex_col()
+                    .gap_4()
+                    .px_4()
+                    .when(mode == noctune_cache::LayoutMode::MobileHub, |d| d.pt_3())
+                    .pb_4();
+                if mode != noctune_cache::LayoutMode::Classic {
+                    col = col.child(self.render_mobile_player_section(
+                        mode == noctune_cache::LayoutMode::MobileHub,
+                        cx,
+                    ));
+                }
+                if let Some(ref cur) = self.ui.current_track {
+                    if mode == noctune_cache::LayoutMode::Classic {
+                        let liked = self.ui.liked_ids.contains(&cur.id);
+                        let tr_like = cur.clone();
+                        let (_, _, eff_rp_w) = self.effective_pane_widths();
+                        let inner_w = (eff_rp_w - self.s(36.0).max(40.0)).max(96.0);
+                        let np_cover = (inner_w / self.ui_scale)
+                            .min(320.0)
+                            .max(96.0 / self.ui_scale);
+                        let np_album_id = cur
+                            .albums
+                            .first()
+                            .map(|a| a.id.clone())
+                            .filter(|s| !s.is_empty());
+                        let mut np_artists_row = div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .text_sm()
+                            .text_color(theme::text_secondary());
+                        if cur.artists.is_empty() {
+                            np_artists_row = np_artists_row.child(cur.artist_names());
+                        } else {
+                            for (ai, art) in cur.artists.iter().enumerate() {
+                                if ai > 0 {
+                                    np_artists_row = np_artists_row.child(div().mr_1().child(","));
+                                }
+                                let aid = art.id.clone();
+                                np_artists_row = np_artists_row.child(
+                                    div()
+                                        .id(SharedString::from(format!("np_art_{ai}")))
+                                        .when(!aid.is_empty(), |d| {
+                                            d.cursor_pointer()
+                                                .hover(|s| s.text_color(theme::white()).underline())
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.navigate(Page::Artist(aid.clone()), cx);
+                                                }))
+                                        })
+                                        .child(art.name.clone()),
+                                );
+                            }
+                        }
+                        col = col
+                            .child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .justify_center()
+                                    .child(
+                                        div()
+                                            .id("np_cover_fs")
+                                            .rounded(self.spx(10.))
+                                            .cursor_pointer()
+                                            .shadow(soft_card_shadow())
+                                            .on_mouse_down(
+                                                MouseButton::Right,
+                                                cx.listener(|this, ev: &gpui::MouseDownEvent, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.open_current_track_menu(ev.position, cx);
+                                                }),
+                                            )
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.fullscreen = true;
+                                                this.ensure_lyrics_for_current();
+                                                cx.notify();
+                                            }))
+                                            .child(self.cover_img(cur.cover_url(300), np_cover, 10.0)),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .id("np_track_meta")
+                                            .flex_1()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_0p5()
+                                            .on_mouse_down(
+                                                MouseButton::Right,
+                                                cx.listener(|this, ev: &gpui::MouseDownEvent, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.open_current_track_menu(ev.position, cx);
+                                                }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("np_track_title")
+                                                    .truncate()
+                                                    .text_lg()
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(theme::white())
+                                                    .when_some(np_album_id, |d, aid| {
+                                                        d.cursor_pointer()
+                                                            .hover(|s| s.underline())
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    this.navigate(
+                                                                        Page::Album(aid.clone()),
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            ))
+                                                    })
+                                                    .child(cur.display_title()),
+                                            )
+                                            .child(np_artists_row),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .id("np_like")
+                                                    .p_2()
+                                                    .rounded_full()
+                                                    .hover(|s| s.bg(theme::bg_row_hover()))
+                                                    .cursor_pointer()
+                                                    .on_click(cx.listener(move |this, _, _, _| {
+                                                        let c = this.core.clone();
+                                                        let t = tr_like.clone();
+                                                        this.rt.spawn(async move {
+                                                            c.toggle_like_track(t).await
+                                                        });
+                                                    }))
+                                                    .child(icon(
+                                                        if liked {
+                                                            Icon::HeartFilled
+                                                        } else {
+                                                            Icon::HeartOutline
+                                                        },
+                                                        18.0,
+                                                        if liked {
+                                                            theme::heart_red()
+                                                        } else {
+                                                            theme::text_secondary()
+                                                        },
+                                                    )),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("np_more")
+                                                    .p_2()
+                                                    .rounded_full()
+                                                    .hover(|s| s.bg(theme::bg_row_hover()))
+                                                    .active(|s| s.opacity(0.72))
+                                                    .cursor_pointer()
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(
+                                                            |this,
+                                                             ev: &gpui::MouseDownEvent,
+                                                             _,
+                                                             cx| {
+                                                                cx.stop_propagation();
+                                                                this.open_current_track_menu(
+                                                                    ev.position,
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        ),
+                                                    )
+                                                    .child(icon(
+                                                        Icon::More,
+                                                        17.0,
+                                                        theme::text_secondary(),
+                                                    )),
+                                            ),
+                                    ),
+                            );
+                    }
+
+                    // Live Wave 999% control card right in Now Playing (Save warm session / Clone / Seamless continue)
+                    if self.ui.wave_active && !self.ui.wave_generative_active {
+                        let w_title = if !self.ui.wave_title.is_empty() {
+                            self.ui.wave_title.clone()
+                        } else if !self.active_wave_title.is_empty() {
+                            self.active_wave_title.clone()
+                        } else {
+                            "Моя волна".to_string()
+                        };
+                        let mut meta_parts = Vec::new();
+                        if self.ui.wave_feedback_count > 0 {
+                            meta_parts.push(format!("{} сигналов", self.ui.wave_feedback_count));
+                        }
+                        if self.ui.wave_ai_reduced {
+                            meta_parts.push("Без AI".to_string());
+                        }
+                        if self.ui.wave_incognito {
+                            meta_parts.push("Инкогнито".to_string());
+                        }
+                        let meta_line = if meta_parts.is_empty() {
+                            "Персональный поток Волны".to_string()
+                        } else {
+                            meta_parts.join(" · ")
+                        };
+                        let classic_wave_btns = mode == noctune_cache::LayoutMode::Classic;
+                        col = col.child(
+                            div()
+                                .p_3()
+                                .rounded(px(10.))
+                                .bg(theme::with_alpha(theme::accent_gold(), 0.08))
+                                .border_1()
+                                .border_color(theme::with_alpha(theme::accent_gold(), 0.24))
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(icon(Icon::Wave, 14.0, theme::accent_gold()))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .overflow_hidden()
+                                                .flex()
+                                                .flex_col()
+                                                .child(
+                                                    div()
+                                                        .truncate()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::BOLD)
+                                                        .text_color(theme::accent_gold())
+                                                        .child(w_title),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .truncate()
+                                                        .text_size(px(10.5))
+                                                        .text_color(theme::text_secondary())
+                                                        .child(meta_line),
+                                                ),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .when(classic_wave_btns, |d| {
+                                            d.child(
+                                                div()
+                                                    .id("np_wave_save_btn")
+                                                    .flex_1()
+                                                    .py_1()
+                                                    .px_2()
+                                                    .rounded(px(7.))
+                                                    .bg(theme::with_alpha(theme::accent_gold(), 0.16))
+                                                    .hover(|s| {
+                                                        s.bg(theme::with_alpha(
+                                                            theme::accent_gold(),
+                                                            0.25,
+                                                        ))
+                                                    })
+                                                    .cursor_pointer()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .gap_1()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(theme::accent_gold())
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        this.open_save_current_wave_modal(
+                                                            window, cx,
+                                                        );
+                                                    }))
+                                                    .child(icon(
+                                                        Icon::StarFilled,
+                                                        12.0,
+                                                        theme::accent_gold(),
+                                                    ))
+                                                    .child("Сохранить"),
+                                            )
+                                        })
+                                        .child(
+                                            div()
+                                                .id("np_wave_clone_btn")
+                                                .flex_1()
+                                                .py_1()
+                                                .px_2()
+                                                .rounded(px(7.))
+                                                .bg(theme::bg_chip())
+                                                .hover(|s| s.bg(theme::bg_chip_hover()))
+                                                .cursor_pointer()
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme::white())
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    let c = this.core.clone();
+                                                    this.rt.spawn(async move {
+                                                        c.clone_current_wave().await;
+                                                    });
+                                                    cx.notify();
+                                                }))
+                                                .child("⟳ Клон"),
+                                        ),
+                                ),
+                        );
+                    } else if !self.ui.wave_generative_active
+                        && mode == noctune_cache::LayoutMode::Classic
+                    {
+                        col = col.child(
+                            div()
+                                .id("np_seamless_wave_btn")
+                                .w_full()
+                                .py_1p5()
+                                .px_3()
+                                .rounded(px(8.))
+                                .bg(theme::bg_card())
+                                .border_1()
+                                .border_color(rgba(0xffffff14))
+                                .hover(|s| s.bg(theme::bg_card_hover()))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .gap_1p5()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme::text_secondary())
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let c = this.core.clone();
+                                    this.rt.spawn(async move {
+                                        c.continue_wave_from_current_track().await;
+                                    });
+                                    cx.notify();
+                                }))
+                                .child(icon(Icon::Wave, 13.0, theme::accent_gold()))
+                                .child("Бесшовно продолжить волной"),
+                        );
+                    }
+
+                    // Inline Rating, Tags & Bookmark section
+                    if self.ui.settings.modules.tagify || self.ui.settings.modules.bookmarks_enabled
+                    {
+                        let cur_id = cur.id.clone();
+                        let cur_title = cur.display_title();
+                        let tagify_on = self.ui.settings.modules.tagify;
+                        let bookmarks_on = self.ui.settings.modules.bookmarks_enabled;
+                        let rating = self.ui.track_ratings.get(&cur.id).copied().unwrap_or(0);
+                        let tags = if tagify_on {
+                            self.ui.track_tags.get(&cur.id).cloned().unwrap_or_default()
+                        } else {
+                            Vec::new()
+                        };
+
+                        let mut stars_row = div().flex().items_center().gap_0p5();
+                        if tagify_on {
+                            for star in 1u8..=5 {
+                                let filled = star <= rating;
+                                let tid = cur_id.clone();
+                                stars_row = stars_row.child(
+                                    div()
+                                        .id(SharedString::from(format!("np_star_{star}")))
+                                        .p_0p5()
+                                        .rounded(px(4.))
+                                        .hover(|s| s.bg(theme::bg_row_hover()))
+                                        .active(|s| s.opacity(0.7))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            let cur_r = this
+                                                .ui
+                                                .track_ratings
+                                                .get(&tid)
+                                                .copied()
+                                                .unwrap_or(0);
+                                            let next_r = if cur_r == star { 0 } else { star };
+                                            this.core.set_track_rating(&tid, next_r);
+                                            if next_r == 0 {
+                                                this.ui.track_ratings.remove(&tid);
+                                            } else {
+                                                this.ui.track_ratings.insert(tid.clone(), next_r);
+                                            }
+                                            cx.notify();
+                                        }))
+                                        .child(icon(
+                                            if filled { Icon::StarFilled } else { Icon::Star },
+                                            14.0,
+                                            if filled {
+                                                theme::accent_gold()
+                                            } else {
+                                                theme::text_muted()
+                                            },
+                                        )),
+                                );
+                            }
+                        }
+
+                        let mut tags_wrap = div().flex().flex_wrap().items_center().gap_1p5();
+                        for (ti, tag) in tags.iter().enumerate() {
+                            let tid = cur_id.clone();
+                            let t_val = tag.clone();
+                            tags_wrap = tags_wrap.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded(px(5.))
+                                    .bg(rgba(0xffffff0e))
+                                    .text_size(px(11.0))
+                                    .text_color(theme::white())
+                                    .child(div().whitespace_nowrap().child(format!("#{tag}")))
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!("np_tag_rm_{ti}")))
+                                            .px_0p5()
+                                            .rounded(px(4.))
+                                            .hover(|s| {
+                                                s.bg(rgba(0xffffff1a)).text_color(theme::white())
+                                            })
+                                            .cursor_pointer()
+                                            .text_color(theme::text_muted())
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.core.remove_track_tag(&tid, &t_val);
+                                                if let Some(list) =
+                                                    this.ui.track_tags.get_mut(&tid)
+                                                {
+                                                    list.retain(|x| x != &t_val);
+                                                    if list.is_empty() {
+                                                        this.ui.track_tags.remove(&tid);
+                                                    }
+                                                }
+                                                cx.notify();
+                                            }))
+                                            .child("×"),
+                                    ),
+                            );
+                        }
+
+                        let track_bookmarks: Vec<noctune_cache::TrackBookmark> = if bookmarks_on {
+                            self.ui
+                                .settings
+                                .modules
+                                .bookmarks
+                                .iter()
+                                .filter(|b| b.track.id == cur_id)
+                                .cloned()
+                                .collect()
+                        } else {
+                            Vec::new()
+                        };
+                        let mut bm_list = div().flex().flex_col().gap_1();
+                        for (bi, bm) in track_bookmarks.iter().enumerate() {
+                            let pos = bm.position_secs;
+                            let bm_id = bm.id.clone();
+                            let note_lbl = if bm.note.trim().is_empty() {
+                                "Закладка".to_string()
+                            } else {
+                                bm.note.clone()
+                            };
+                            bm_list = bm_list.child(
+                                div()
+                                    .id(SharedString::from(format!("np_bm_row_{bi}")))
+                                    .w_full()
+                                    .px_2()
+                                    .py_1()
+                                    .rounded(px(6.))
+                                    .bg(rgba(0xffffff0a))
+                                    .hover(|s| s.bg(theme::bg_row_hover()))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.live_pos_secs = pos;
+                                        this.ui.position_secs = pos;
+                                        this.lyrics_user_cooldown = 0.0;
+                                        let c = this.core.clone();
+                                        this.rt.spawn(async move { c.seek_secs(pos).await });
+                                        cx.notify();
+                                    }))
+                                    .child(icon(Icon::Bookmark, 11.5, theme::accent_gold()))
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .whitespace_nowrap()
+                                            .text_size(px(11.0))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(theme::accent_gold())
+                                            .child(format_mmss(pos)),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(px(11.0))
+                                            .text_color(theme::text_secondary())
+                                            .child(note_lbl),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!("np_bm_del_{bi}")))
+                                            .p_0p5()
+                                            .rounded(px(4.))
+                                            .hover(|s| {
+                                                s.bg(rgba(0xffffff1a)).text_color(theme::white())
+                                            })
+                                            .cursor_pointer()
+                                            .text_xs()
+                                            .text_color(theme::text_muted())
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                cx.stop_propagation();
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.core.remove_bookmark(&bm_id);
+                                                this.ui
+                                                    .settings
+                                                    .modules
+                                                    .bookmarks
+                                                    .retain(|b| b.id != bm_id);
+                                                this.show_toast("Закладка удалена");
+                                                cx.notify();
+                                            }))
+                                            .child("×"),
+                                    ),
+                            );
+                        }
+
+                        let tid_add = cur_id.clone();
+                        let ttitle_add = cur_title.clone();
+                        col = col.child(
+                            div()
+                                .pt_3()
+                                .border_t_1()
+                                .border_color(theme::hairline())
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .child(stars_row)
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap_2()
+                                                .when(tagify_on, |d| {
+                                                    d.child(
+                                                        div()
+                                                            .id("np_add_tag_btn")
+                                                            .px_1()
+                                                            .py_0p5()
+                                                            .cursor_pointer()
+                                                            .whitespace_nowrap()
+                                                            .text_xs()
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(theme::text_muted())
+                                                            .hover(|s| {
+                                                                s.text_color(theme::accent_gold())
+                                                            })
+                                                            .active(|s| s.opacity(0.75))
+                                                            .on_click(cx.listener(
+                                                                move |this, _, window, cx| {
+                                                                    this.open_input_modal(
+                                                                        InputModal::AddTrackTag {
+                                                                            track_id: tid_add
+                                                                                .clone(),
+                                                                            track_title: ttitle_add
+                                                                                .clone(),
+                                                                        },
+                                                                        String::new(),
+                                                                        window,
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            ))
+                                                            .child("+ Тег"),
+                                                    )
+                                                })
+                                                .when(bookmarks_on, |d| {
+                                                    d.child(
+                                                        div()
+                                                            .id("np_bookmark_btn")
+                                                            .group("np_bm")
+                                                            .p_1()
+                                                            .rounded(px(5.))
+                                                            .hover(|s| s.bg(theme::bg_row_hover()))
+                                                            .active(|s| s.opacity(0.7))
+                                                            .cursor_pointer()
+                                                            .on_click(cx.listener(
+                                                                |this, _, window, cx| {
+                                                                    this.open_input_modal(
+                                                                        InputModal::AddBookmark,
+                                                                        String::new(),
+                                                                        window,
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            ))
+                                                            .child(
+                                                                icon(
+                                                                    Icon::Bookmark,
+                                                                    self.s(13.5),
+                                                                    theme::text_muted(),
+                                                                )
+                                                                .group_hover("np_bm", |s| {
+                                                                    s.text_color(
+                                                                        theme::accent_gold(),
+                                                                    )
+                                                                }),
+                                                            ),
+                                                    )
+                                                }),
+                                        ),
+                                )
+                                .when(!tags.is_empty(), |d| d.child(tags_wrap))
+                                .when(!track_bookmarks.is_empty(), |d| d.child(bm_list)),
+                        );
+                    }
+
+                    // Speed & Pitch section
+                    if let Some(sp_card) = speed_pitch_card {
+                        col = col.child(sp_card);
+                    }
+
+                    // DJ Info & Track Credits section
+                    if self.ui.settings.modules.dj_info_credits {
+                        let dj_text = self
+                            .ui
+                            .dj_analyses
+                            .get(&cur.id)
+                            .filter(|a| a.bpm > 0.0)
+                            .map(|a| {
+                                if a.camelot.is_empty() {
+                                    format!("{:.0} BPM", a.bpm)
+                                } else {
+                                    format!("{:.0} BPM · {}", a.bpm, a.camelot)
+                                }
+                            });
+                        let credits_loaded =
+                            self.track_credits_id.as_deref() == Some(cur.id.as_str());
+
+                        let mut credits_section = div()
+                            .pt_3()
+                            .border_t_1()
+                            .border_color(theme::hairline())
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme::white())
+                                            .child("Об авторах"),
+                                    )
+                                    .when_some(dj_text, |d, txt| {
+                                        d.child(
+                                            div()
+                                                .whitespace_nowrap()
+                                                .text_size(px(11.0))
+                                                .text_color(theme::text_muted())
+                                                .child(txt),
+                                        )
+                                    }),
+                            );
+
+                        if self.track_credits_loading {
+                            credits_section = credits_section.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme::text_muted())
+                                    .child("Загружаю сведения…"),
+                            );
+                        } else if credits_loaded {
+                            if self.track_credits.is_empty() {
+                                credits_section = credits_section.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme::text_muted())
+                                        .child("Сведения об авторах отсутствуют"),
+                                );
+                            } else {
+                                let mut list = div().flex().flex_col().gap_1p5();
+                                for item in &self.track_credits {
+                                    if item.title.is_empty() && item.value.is_empty() {
+                                        continue;
+                                    }
+                                    list = list.child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(1.))
+                                            .child(
+                                                div()
+                                                    .text_size(px(10.5))
+                                                    .text_color(theme::text_muted())
+                                                    .child(item.title.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(theme::white())
+                                                    .child(item.value.clone()),
+                                            ),
+                                    );
+                                }
+                                credits_section = credits_section.child(list);
+                            }
+                        } else {
+                            credits_section = credits_section.child(
+                                div()
+                                    .id("np_load_credits_btn")
+                                    .cursor_pointer()
+                                    .whitespace_nowrap()
+                                    .text_xs()
+                                    .text_color(theme::text_muted())
+                                    .hover(|s| s.text_color(theme::white()))
+                                    .active(|s| s.opacity(0.75))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.ensure_credits_for_current();
+                                        cx.notify();
+                                    }))
+                                    .child("Показать авторов"),
+                            );
+                        }
+
+                        col = col.child(credits_section);
+                    }
+
+                    // "Далее в очереди" card (respects RepeatMode::Track & RepeatMode::Playlist wrap-around)
+                    let next_entry: Option<(usize, &noctune_api::Track, &'static str)> =
+                        match self.ui.repeat {
+                            RepeatMode::Track => Some((self.ui.queue_index, cur, "Повтор трека")),
+                            RepeatMode::Playlist => self
+                                .ui
+                                .queue
+                                .get(self.ui.queue_index + 1)
+                                .map(|t| (self.ui.queue_index + 1, t, "Далее в очереди"))
+                                .or_else(|| {
+                                    self.ui
+                                        .queue
+                                        .first()
+                                        .map(|t| (0, t, "Далее (по кругу)"))
+                                }),
+                            RepeatMode::None => self
+                                .ui
+                                .queue
+                                .get(self.ui.queue_index + 1)
+                                .map(|t| (self.ui.queue_index + 1, t, "Далее в очереди")),
+                        };
+                    if let Some((next_idx, next_tr, next_heading)) = next_entry {
+                        let next_tr_rmb = next_tr.clone();
+                        col = col.child(
+                            div()
+                                .p_3()
+                                .rounded(px(10.))
+                                .bg(theme::bg_card())
+                                .flex()
+                                .flex_col()
+                                .gap_2p5()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(theme::white())
+                                                .child(next_heading),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("np_open_q")
+                                                .text_xs()
+                                                .text_color(theme::text_secondary())
+                                                .cursor_pointer()
+                                                .hover(|s| s.text_color(theme::white()))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.switch_right_tab(RightTab::Queue, cx);
+                                                }))
+                                                .child("Открыть"),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id("np_next_item")
+                                        .flex()
+                                        .items_center()
+                                        .gap_2p5()
+                                        .p_1p5()
+                                        .rounded(px(6.))
+                                        .hover(|s| s.bg(theme::bg_row_hover()))
+                                        .cursor_pointer()
+                                        .on_mouse_down(
+                                            MouseButton::Right,
+                                            cx.listener(
+                                                move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.open_track_context_menu(
+                                                        next_tr_rmb.clone(),
+                                                        next_idx,
+                                                        None,
+                                                        ev.position,
+                                                        cx,
+                                                    );
+                                                },
+                                            ),
+                                        )
+                                        .on_click(cx.listener(move |this, _, _, _| {
+                                            let c = this.core.clone();
+                                            this.rt.spawn(async move {
+                                                c.jump_to_queue_index(next_idx).await
+                                            });
+                                        }))
+                                        .child(self.cover_img(next_tr.cover_url(100), 42.0, 5.0))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .overflow_hidden()
+                                                .flex()
+                                                .flex_col()
+                                                .child(
+                                                    div()
+                                                        .min_w_0()
+                                                        .truncate()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(theme::white())
+                                                        .child(next_tr.display_title()),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .min_w_0()
+                                                        .truncate()
+                                                        .text_xs()
+                                                        .text_color(theme::text_secondary())
+                                                        .child(next_tr.artist_names()),
+                                                ),
+                                        ),
+                                ),
+                        );
+                    }
+                } else {
+                    if mode == noctune_cache::LayoutMode::Classic {
+                        col = col.child(
+                            div()
+                                .py_12()
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .gap_3()
+                                .child(self.cover_img(None, 160.0, 12.0))
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .text_color(theme::text_secondary())
+                                        .child("Ничего не играет"),
+                                )
+                                .child(self.action_chip(
+                                    "np_wave_go",
+                                    "Включить Мою волну",
+                                    cx.listener(|this, _, _, cx| this.start_default_wave(cx)),
+                                )),
+                        );
+                    }
+                    if let Some(sp_card) = speed_pitch_card {
+                        col = col.child(sp_card);
+                    }
+                }
+                col
+            }
+            RightTab::Queue => {
+                let dj_on = self.ui.dj_enabled;
+                let dj_style = self.ui.dj_style;
+                let dj_set_mode = self.ui.dj_set_mode;
+                let dj_secs = self.ui.dj_transition_secs;
+                let dj_bm = self.ui.dj_beatmatch;
+
+                let cur_dj = self
+                    .ui
+                    .current_track
+                    .as_ref()
+                    .and_then(|t| self.ui.dj_analyses.get(&t.id));
+                let next_dj = self
+                    .ui
+                    .queue
+                    .get(self.ui.queue_index + 1)
+                    .and_then(|t| self.ui.dj_analyses.get(&t.id));
+
+                let deck_summary = match (cur_dj, next_dj) {
+                    (Some(a), Some(b)) => format!(
+                        "{:.0} BPM {}  →  {:.0} BPM {}",
+                        a.bpm, a.camelot, b.bpm, b.camelot
+                    ),
+                    (Some(a), None) if a.bpm > 0.0 => {
+                        format!("Сейчас: {:.0} BPM {}", a.bpm, a.camelot)
+                    }
+                    _ => "Плавное сведение с разделением вокала".to_string(),
+                };
+                let dj_settings_open = DJ_SETTINGS_OPEN.with(std::cell::Cell::get);
+
+                let mut dj_card = div()
+                    .mb_2()
+                    .p_3()
+                    .rounded(px(10.))
+                    .bg(if dj_on {
+                        theme::with_alpha(theme::accent_gold(), 0.08)
+                    } else {
+                        theme::bg_card()
+                    })
+                    .border_1()
+                    .border_color(if self.ui.dj_mixing {
+                        theme::accent_gold()
+                    } else if dj_on {
+                        theme::with_alpha(theme::accent_gold(), 0.28)
+                    } else {
+                        rgba(0xffffff12).into()
+                    })
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(icon(
+                                        Icon::Sparkles,
+                                        self.s(14.0),
+                                        if dj_on {
+                                            theme::accent_gold()
+                                        } else {
+                                            theme::text_secondary()
+                                        },
+                                    ))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(if dj_on {
+                                                theme::accent_gold()
+                                            } else {
+                                                theme::white()
+                                            })
+                                            .child(if self.ui.dj_mixing {
+                                                let fx = if self.ui.dj_active_fx.is_empty() {
+                                                    "СВЕДЕНИЕ"
+                                                } else {
+                                                    self.ui.dj_active_fx.as_str()
+                                                };
+                                                format!(
+                                                    "⚡ {fx} {}%",
+                                                    (self.ui.dj_mix_progress * 100.0).round() as u32
+                                                )
+                                            } else {
+                                                "Club AI DJ".to_string()
+                                            }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("dj_hud_toggle")
+                                    .px_2p5()
+                                    .py_0p5()
+                                    .rounded_full()
+                                    .bg(if dj_on {
+                                        theme::accent_gold()
+                                    } else {
+                                        theme::bg_chip()
+                                    })
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(if dj_on {
+                                        theme::text_on_accent()
+                                    } else {
+                                        theme::text_secondary()
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let next = !this.ui.dj_enabled;
+                                        this.ui.dj_enabled = next;
+                                        let c = this.core.clone();
+                                        let st = this.ui.dj_style;
+                                        let sm = this.ui.dj_set_mode;
+                                        let sc = this.ui.dj_transition_secs;
+                                        let bm = this.ui.dj_beatmatch;
+                                        this.rt.spawn(async move {
+                                            c.set_dj_config(next, st, sm, sc, bm).await;
+                                        });
+                                        this.show_toast(if next {
+                                            format!(
+                                                "Club AI DJ включён ({} • {})",
+                                                sm.label(),
+                                                st.label()
+                                            )
+                                        } else {
+                                            "Club AI DJ выключен".to_string()
+                                        });
+                                        cx.notify();
+                                    }))
+                                    .child(if dj_on { "ВКЛ" } else { "ВЫКЛ" }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme::text_secondary())
+                            .child(deck_summary),
+                    );
+
+                if dj_on && !self.ui.dj_neural_status.is_empty() && !self.ui.dj_mixing {
+                    let is_ready = self.ui.dj_neural_status.starts_with('✓');
+                    dj_card = dj_card.child(
+                        div()
+                            .px_2()
+                            .py_0p5()
+                            .rounded(px(6.))
+                            .bg(if is_ready {
+                                theme::with_alpha(theme::badge_green(), 0.14)
+                            } else {
+                                theme::with_alpha(theme::accent_secondary(), 0.14)
+                            })
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(if is_ready {
+                                rgb(0x4ade80).into()
+                            } else {
+                                theme::accent_secondary()
+                            })
+                            .child(self.ui.dj_neural_status.clone()),
+                    );
+                }
+
+                if self.ui.dj_mixing {
+                    dj_card = dj_card.child(
+                        div()
+                            .w_full()
+                            .h(px(4.))
+                            .rounded_full()
+                            .bg(rgba(0xffffff1a))
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .h_full()
+                                    .w(relative(self.ui.dj_mix_progress.clamp(0.02, 1.0)))
+                                    .rounded_full()
+                                    .bg(theme::accent_gold()),
+                            ),
+                    );
+                }
+
+                if dj_on {
+                    // Instant Pioneer CDJ "Drop / Mix Now!" button
+                    dj_card = dj_card.child(
+                        div()
+                            .id("dj_mix_now_btn")
+                            .w_full()
+                            .py_1p5()
+                            .rounded(px(8.))
+                            .bg(theme::accent_gold())
+                            .hover(|s| s.bg(theme::accent_gold_hover()))
+                            .active(|s| s.opacity(0.8))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .gap_1p5()
+                            .text_xs()
+                            .font_weight(FontWeight::EXTRA_BOLD)
+                            .text_color(theme::text_on_accent())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let c = this.core.clone();
+                                this.rt.spawn(async move { c.trigger_dj_mix_now().await });
+                                cx.notify();
+                            }))
+                            .child("⚡ Свести сейчас в следующий трек"),
+                    );
+
+                    // Toggleable advanced DJ settings row so queue tracks stay visible above the fold
+                    let dj_cfg_summary = format!(
+                        "{} · {} · {}с",
+                        dj_set_mode.label(),
+                        dj_style.label(),
+                        dj_secs as u32
+                    );
+                    dj_card = dj_card.child(
+                        div()
+                            .id("dj_settings_toggle")
+                            .w_full()
+                            .px_2()
+                            .py_1()
+                            .rounded(px(6.))
+                            .bg(rgba(0xffffff0a))
+                            .hover(|s| s.bg(rgba(0xffffff14)))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .on_click(cx.listener(|_, _, _, cx| {
+                                DJ_SETTINGS_OPEN.with(|open| open.set(!open.get()));
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme::white())
+                                    .child(if dj_settings_open {
+                                        "Настройки DJ ▴"
+                                    } else {
+                                        "Настройки DJ ▾"
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(10.5))
+                                    .text_color(theme::text_muted())
+                                    .child(dj_cfg_summary),
+                            ),
+                    );
+
+                    if dj_settings_open {
+                        // Set pacing mode: Party (mid-track!) vs Full Track
+                        let mode_row = div().flex().items_center().gap_1().children(
+                            [DjSetMode::Party, DjSetMode::FullTrack]
+                                .into_iter()
+                                .enumerate()
+                                .map(|(mi, mode)| {
+                                    let sel = dj_set_mode == mode;
+                                    div()
+                                        .id(SharedString::from(format!("dj_mode_{mi}")))
+                                        .flex_1()
+                                        .py_1()
+                                        .rounded(px(6.))
+                                        .bg(if sel {
+                                            theme::with_alpha(theme::accent_gold(), 0.18)
+                                        } else {
+                                            theme::bg_chip()
+                                        })
+                                        .border_1()
+                                        .border_color(if sel {
+                                            theme::accent_gold()
+                                        } else {
+                                            rgba(0x00000000).into()
+                                        })
+                                        .cursor_pointer()
+                                        .text_center()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(if sel {
+                                            theme::accent_gold()
+                                        } else {
+                                            theme::text_secondary()
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.ui.dj_enabled = true;
+                                            this.ui.dj_set_mode = mode;
+                                            let c = this.core.clone();
+                                            let st = this.ui.dj_style;
+                                            let sc = this.ui.dj_transition_secs;
+                                            let bm = this.ui.dj_beatmatch;
+                                            this.rt.spawn(async move {
+                                                c.set_dj_config(true, st, mode, sc, bm).await;
+                                            });
+                                            cx.notify();
+                                        }))
+                                        .child(mode.label())
+                                }),
+                        );
+
+                        let styles = [
+                            DjTransitionStyle::Auto,
+                            DjTransitionStyle::RollDrop,
+                            DjTransitionStyle::EchoDrop,
+                            DjTransitionStyle::ClubPhrase,
+                            DjTransitionStyle::FilterSweep,
+                        ];
+                        let mut st_row = div().flex().flex_wrap().gap_1();
+                        for (si, s_opt) in styles.into_iter().enumerate() {
+                            let sel = dj_style == s_opt;
+                            st_row = st_row.child(
+                                div()
+                                    .id(SharedString::from(format!("dj_st_{si}")))
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded(px(6.))
+                                    .bg(if sel { theme::white() } else { theme::bg_chip() })
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(if sel {
+                                        theme::text_dark()
+                                    } else {
+                                        theme::text_secondary()
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.ui.dj_enabled = true;
+                                        this.ui.dj_style = s_opt;
+                                        let c = this.core.clone();
+                                        let sm = this.ui.dj_set_mode;
+                                        let sc = this.ui.dj_transition_secs;
+                                        let bm = this.ui.dj_beatmatch;
+                                        this.rt.spawn(async move {
+                                            c.set_dj_config(true, s_opt, sm, sc, bm).await;
+                                        });
+                                        cx.notify();
+                                    }))
+                                    .child(s_opt.label()),
+                            );
+                        }
+
+                        let mut len_row = div().flex().items_center().justify_between().gap_1().child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .children([6.0f32, 8.0, 12.0].into_iter().enumerate().map(
+                                    |(li, sec)| {
+                                        let sel = (dj_secs - sec).abs() < 1.5;
+                                        div()
+                                            .id(SharedString::from(format!("dj_len_{li}")))
+                                            .px_2()
+                                            .py_0p5()
+                                            .rounded(px(6.))
+                                            .bg(if sel {
+                                                theme::with_alpha(theme::accent_gold(), 0.20)
+                                            } else {
+                                                theme::bg_chip()
+                                            })
+                                            .cursor_pointer()
+                                            .text_xs()
+                                            .text_color(if sel {
+                                                theme::accent_gold()
+                                            } else {
+                                                theme::text_secondary()
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.ui.dj_enabled = true;
+                                                this.ui.dj_transition_secs = sec;
+                                                let c = this.core.clone();
+                                                let st = this.ui.dj_style;
+                                                let sm = this.ui.dj_set_mode;
+                                                let bm = this.ui.dj_beatmatch;
+                                                this.rt.spawn(async move {
+                                                    c.set_dj_config(true, st, sm, sec, bm).await;
+                                                });
+                                                cx.notify();
+                                            }))
+                                            .child(format!("{}с", sec as u32))
+                                    },
+                                )),
+                        );
+
+                        len_row = len_row.child(
+                            div()
+                                .id("dj_bm_btn")
+                                .px_2()
+                                .py_0p5()
+                                .rounded(px(6.))
+                                .bg(if dj_bm {
+                                    theme::with_alpha(theme::accent_gold(), 0.16)
+                                } else {
+                                    theme::bg_chip()
+                                })
+                                .cursor_pointer()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(if dj_bm {
+                                    theme::accent_gold()
+                                } else {
+                                    theme::text_muted()
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let next_bm = !this.ui.dj_beatmatch;
+                                    this.ui.dj_enabled = true;
+                                    this.ui.dj_beatmatch = next_bm;
+                                    let c = this.core.clone();
+                                    let st = this.ui.dj_style;
+                                    let sm = this.ui.dj_set_mode;
+                                    let sc = this.ui.dj_transition_secs;
+                                    this.rt.spawn(async move {
+                                        c.set_dj_config(true, st, sm, sc, next_bm).await;
+                                    });
+                                    cx.notify();
+                                }))
+                                .child(if dj_bm { "BPM Sync ✓" } else { "BPM Sync" }),
+                        );
+
+                        dj_card = dj_card
+                            .child(mode_row)
+                            .child(st_row)
+                            .child(len_row)
+                            .child(
+                                div()
+                                    .id("dj_sort_btn")
+                                    .w_full()
+                                    .py_1p5()
+                                    .rounded(px(7.))
+                                    .bg(rgba(0xffffff12))
+                                    .hover(|s| s.bg(rgba(0xffffff20)))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .gap_1p5()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme::white())
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        let c = this.core.clone();
+                                        this.rt
+                                            .spawn(async move { c.sort_queue_for_dj_mix().await });
+                                        cx.notify();
+                                    }))
+                                    .child(if self.ui.dj_sorting {
+                                        "Анализирую треки..."
+                                    } else {
+                                        "Упорядочить по темпу и гармонии"
+                                    }),
+                            );
+                    }
+                }
+
+                let queue_time_banner =
+                    if self.ui.settings.modules.queue_time && !self.ui.queue.is_empty() {
+                        let cur_rem = (self.ui.duration_secs - self.live_pos_secs).max(0.0);
+                        let upcoming = self
+                            .ui
+                            .queue
+                            .get(self.ui.queue_index.saturating_add(1)..)
+                            .unwrap_or(&[]);
+                        let upcoming_secs: f64 = upcoming
+                            .iter()
+                            .filter(|t| !noctune_core::PlayerCore::is_track_blocked_in_state(&self.ui, t))
+                            .map(|t| t.duration_secs())
+                            .sum();
+                        let speed = (self.ui.playback_speed as f64).max(0.5);
+                        let rem_secs = ((cur_rem + upcoming_secs) / speed).max(0.0);
+                        let total_secs = rem_secs.round() as u64;
+                        let hours = total_secs / 3600;
+                        let mins = (total_secs % 3600) / 60;
+                        let secs = total_secs % 60;
+                        let dur_text = if hours > 0 {
+                            format!("{hours} ч {mins:02} мин")
+                        } else if mins > 0 {
+                            format!("{mins} мин {secs:02} с")
+                        } else {
+                            format!("{secs} с")
+                        };
+                        let finish_at =
+                            (chrono::Local::now() + chrono::Duration::seconds(total_secs as i64))
+                                .format("%H:%M")
+                                .to_string();
+                        Some((dur_text, finish_at))
+                    } else {
+                        None
+                    };
+                let has_queue_time = queue_time_banner.is_some();
+
+                let q_total = self.ui.queue.len();
+                let q_row_h: f32 = self.s(54.0);
+                let header_est: f32 = self.s(if dj_on && dj_settings_open {
+                    355.0
+                } else if dj_on {
+                    200.0
+                } else {
+                    145.0
+                }) + if has_queue_time { self.s(20.0) } else { 0.0 };
+
+                let mut col = div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .px_3()
+                    .pb_4()
+                    .child(dj_card)
+                    .when_some(queue_time_banner, |d, (dur_text, finish_at)| {
+                        d.child(
+                            div()
+                                .px_1()
+                                .pb_0p5()
+                                .truncate()
+                                .text_size(px(11.0))
+                                .text_color(theme::text_muted())
+                                .child(format!("Осталось {dur_text} · до {finish_at}")),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap_1p5()
+                            .px_1()
+                            .pb_2()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(theme::text_secondary())
+                                            .child(format!("В очереди: {q_total}")),
+                                    )
+                                    .when(q_total > 8, |d| {
+                                        d.child(
+                                            div()
+                                                .id("q_jump_cur")
+                                                .px_1p5()
+                                                .py_0p5()
+                                                .rounded(px(5.))
+                                                .bg(theme::with_alpha(theme::accent_gold(), 0.14))
+                                                .hover(|s| {
+                                                    s.bg(theme::with_alpha(
+                                                        theme::accent_gold(),
+                                                        0.24,
+                                                    ))
+                                                })
+                                                .active(|s| s.opacity(0.75))
+                                                .cursor_pointer()
+                                                .whitespace_nowrap()
+                                                .text_size(px(10.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme::accent_gold())
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    let target = if this.ui.queue_index == 0 {
+                                                        0.0
+                                                    } else {
+                                                        -(header_est
+                                                            + (this.ui.queue_index.saturating_sub(1))
+                                                                as f32
+                                                                * q_row_h)
+                                                    };
+                                                    this.right_scroll.scroll_to_smooth(target);
+                                                    cx.notify();
+                                                }))
+                                                .child("К текущему"),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(self.action_chip(
+                                        "q_smart_add",
+                                        "✦ +AI",
+                                        cx.listener(|this, _, _, cx| {
+                                            let c = this.core.clone();
+                                            this.rt.spawn(async move {
+                                                c.inject_smart_shuffle_tracks(None).await;
+                                            });
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(self.action_chip(
+                                        "q_to_playlist",
+                                        "+ Плейлист",
+                                        cx.listener(|this, _, window, cx| {
+                                            let def = if this.ui.wave_active
+                                                && !this.ui.wave_title.is_empty()
+                                            {
+                                                this.ui.wave_title.clone()
+                                            } else {
+                                                "Мой микс Noctune".to_string()
+                                            };
+                                            this.open_input_modal(
+                                                InputModal::SaveQueueAsPlaylist,
+                                                def,
+                                                window,
+                                                cx,
+                                            );
+                                        }),
+                                    ))
+                                    .child(self.action_chip(
+                                        "q_clear",
+                                        "Очистить",
+                                        cx.listener(|this, _, _, cx| {
+                                            let removed = this.core.clear_upcoming_queue();
+                                            if !removed.is_empty() {
+                                                let count = removed.len();
+                                                let snap = this.core.state.read();
+                                                this.ui.queue = snap.queue.clone();
+                                                this.ui.queue_index = snap.queue_index;
+                                                this.ui.queue_revision = snap.queue_revision;
+                                                this.ui.wave_active = snap.wave_active;
+                                                this.ui.wave_generative_active =
+                                                    snap.wave_generative_active;
+                                                drop(snap);
+                                                this.show_toast_with_undo(
+                                                    format!("Очередь очищена ({count} треков)"),
+                                                    ToastUndoAction::ClearQueue {
+                                                        upcoming: removed,
+                                                    },
+                                                );
+                                            }
+                                            cx.notify();
+                                        }),
+                                    )),
+                            ),
+                    );
+                // Dynamically virtualize Queue list so even 1,000+ tracks only render ~22 visible rows
+                // (prevents decoding hundreds of off-screen cover textures into RAM!)
+                let q_rev = self.ui.queue_revision;
+                let scroll_y = (-f32::from(self.right_scroll.offset().y)).max(0.0);
+                let vp_h = f32::from(self.right_scroll.bounds().size.height).max(700.0);
+                let list_scroll = (scroll_y - header_est).max(0.0);
+                let overscan = 6usize;
+                let q_start = ((list_scroll / q_row_h).floor() as usize)
+                    .saturating_sub(overscan)
+                    .min(q_total);
+                let q_vis = ((vp_h / q_row_h).ceil() as usize) + overscan * 2 + 4;
+                let q_end = (q_start + q_vis).min(q_total);
+                let q_top_pad = q_start as f32 * q_row_h;
+                let q_bot_pad = (q_total - q_end) as f32 * q_row_h;
+
+                // Dedicated gap_0 container keeps total virtualized height invariant across q_start transitions
+                let mut q_list = div().w_full().flex().flex_col().gap_0();
+                if q_top_pad > 0.5 {
+                    q_list = q_list.child(div().h(px(q_top_pad)).flex_shrink_0());
+                }
+                for i in q_start..q_end {
+                    let tr = &self.ui.queue[i];
+                    let played = i < self.ui.queue_index;
+                    let cur = i == self.ui.queue_index;
+                    let upcoming = i > self.ui.queue_index;
+                    let can_up = upcoming && i > self.ui.queue_index + 1;
+                    let can_down = upcoming && i + 1 < q_total;
+                    let is_blocked = !cur && noctune_core::PlayerCore::is_track_blocked_in_state(&self.ui, tr);
+                    let is_ai = self.ui.ai_injected_ids.contains(&tr.id);
+                    let row_grp = SharedString::from(format!("qrow_g_{i}"));
+                    let dj_tag = self.ui.dj_analyses.get(&tr.id).and_then(|a| {
+                        if a.bpm > 0.0 {
+                            Some(format!("{:.0} {}", a.bpm, a.camelot))
+                        } else {
+                            None
+                        }
+                    });
+                    q_list = q_list.child(
+                        div()
+                            .w_full()
+                            .h(px(q_row_h))
+                            .flex_shrink_0()
+                            .py_0p5()
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("qrow_{i}")))
+                                    .group(row_grp.clone())
+                                    .h_full()
+                                    .w_full()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2p5()
+                                    .px_1p5()
+                                    .rounded(px(6.))
+                                    .when(self.is_track_blocked_by_ym(tr), |d| {
+                                        let red = theme::danger_red();
+                                        d.bg(theme::with_alpha(red, 0.11))
+                                            .border_1()
+                                            .border_color(theme::with_alpha(red, 0.36))
+                                    })
+                                    .when(!self.is_track_blocked_by_ym(tr) && cur, |d| {
+                                        d.bg(theme::bg_row_active())
+                                    })
+                                    .when(is_blocked, |d| d.opacity(0.45))
+                                    .when(!is_blocked && played, |d| d.opacity(0.55))
+                                    .hover(|s| s.bg(theme::bg_row_hover()))
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Right,
+                                        cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                                            cx.stop_propagation();
+                                            if let Some(t) = this.ui.queue.get(i).cloned() {
+                                                this.open_queue_track_context_menu(
+                                                    t,
+                                                    i,
+                                                    q_rev,
+                                                    ev.position,
+                                                    cx,
+                                                );
+                                            }
+                                        }),
+                                    )
+                                    .on_click(cx.listener(move |this, _, _, _| {
+                                        let c = this.core.clone();
+                                        this.rt.spawn(async move { c.jump_to_queue_index(i).await });
+                                    }))
+                                    .child(self.cover_img(tr.cover_url(100), 38.0, 5.0))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .flex()
+                                            .flex_col()
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_1()
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .truncate()
+                                                            .text_xs()
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(if self.is_track_blocked_by_ym(tr) {
+                                                                theme::danger_red()
+                                                            } else if cur {
+                                                                theme::accent_gold()
+                                                            } else {
+                                                                theme::white()
+                                                            })
+                                                            .child(tr.display_title()),
+                                                    )
+                                                    .when(self.is_track_blocked_by_ym(tr), |d| {
+                                                        d.child(self.blocked_track_badge())
+                                                    })
+                                                    .when(is_ai, |d| {
+                                                        d.child(
+                                                            div()
+                                                                .flex_shrink_0()
+                                                                .px_1()
+                                                                .rounded(px(4.))
+                                                                .bg(theme::with_alpha(
+                                                                    theme::accent_secondary(),
+                                                                    0.16,
+                                                                ))
+                                                                .text_size(px(9.5))
+                                                                .font_weight(FontWeight::BOLD)
+                                                                .text_color(theme::accent_secondary())
+                                                                .child("✦ AI"),
+                                                        )
+                                                    }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_1p5()
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .truncate()
+                                                            .text_xs()
+                                                            .text_color(theme::text_secondary())
+                                                            .child(tr.artist_names()),
+                                                    )
+                                                    .when_some(dj_tag, |d, tag| {
+                                                        d.child(
+                                                            div()
+                                                                .flex_shrink_0()
+                                                                .text_size(px(9.5))
+                                                                .font_weight(FontWeight::MEDIUM)
+                                                                .text_color(theme::accent_gold())
+                                                                .child(tag),
+                                                        )
+                                                    }),
+                                            ),
+                                    )
+                                    .when(cur && self.ui.is_playing, |d| {
+                                        d.child(
+                                            div()
+                                                .pr_1()
+                                                .child(eq_bars(
+                                                    true,
+                                                    theme::accent_gold(),
+                                                    14.0,
+                                                )),
+                                        )
+                                    })
+                                    .when(upcoming && (can_up || can_down), |d| {
+                                        d.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .flex()
+                                                .items_center()
+                                                .gap_0p5()
+                                                .opacity(0.0)
+                                                .group_hover(row_grp.clone(), |s| s.opacity(1.0))
+                                                .when(can_up, |r| {
+                                                    r.child(
+                                                        div()
+                                                            .id(SharedString::from(format!(
+                                                                "qup_{i}"
+                                                            )))
+                                                            .size(px(20.))
+                                                            .rounded(px(5.))
+                                                            .hover(|s| {
+                                                                s.bg(theme::bg_chip())
+                                                                    .text_color(theme::white())
+                                                            })
+                                                            .active(|s| s.opacity(0.7))
+                                                            .cursor_pointer()
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .text_xs()
+                                                            .font_weight(FontWeight::BOLD)
+                                                            .text_color(theme::text_muted())
+                                                            .on_mouse_down(
+                                                                MouseButton::Left,
+                                                                |_, _, cx| cx.stop_propagation(),
+                                                            )
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    cx.stop_propagation();
+                                                                    if this
+                                                                        .core
+                                                                        .move_queue_item(i, i - 1)
+                                                                    {
+                                                                        let snap =
+                                                                            this.core.state.read();
+                                                                        this.ui.queue =
+                                                                            snap.queue.clone();
+                                                                        this.ui.queue_index =
+                                                                            snap.queue_index;
+                                                                        this.ui.queue_revision =
+                                                                            snap.queue_revision;
+                                                                        drop(snap);
+                                                                        cx.notify();
+                                                                    }
+                                                                },
+                                                            ))
+                                                            .child("↑"),
+                                                    )
+                                                })
+                                                .when(can_down, |r| {
+                                                    r.child(
+                                                        div()
+                                                            .id(SharedString::from(format!(
+                                                                "qdn_{i}"
+                                                            )))
+                                                            .size(px(20.))
+                                                            .rounded(px(5.))
+                                                            .hover(|s| {
+                                                                s.bg(theme::bg_chip())
+                                                                    .text_color(theme::white())
+                                                            })
+                                                            .active(|s| s.opacity(0.7))
+                                                            .cursor_pointer()
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .text_xs()
+                                                            .font_weight(FontWeight::BOLD)
+                                                            .text_color(theme::text_muted())
+                                                            .on_mouse_down(
+                                                                MouseButton::Left,
+                                                                |_, _, cx| cx.stop_propagation(),
+                                                            )
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    cx.stop_propagation();
+                                                                    if this
+                                                                        .core
+                                                                        .move_queue_item(i, i + 1)
+                                                                    {
+                                                                        let snap =
+                                                                            this.core.state.read();
+                                                                        this.ui.queue =
+                                                                            snap.queue.clone();
+                                                                        this.ui.queue_index =
+                                                                            snap.queue_index;
+                                                                        this.ui.queue_revision =
+                                                                            snap.queue_revision;
+                                                                        drop(snap);
+                                                                        cx.notify();
+                                                                    }
+                                                                },
+                                                            ))
+                                                            .child("↓"),
+                                                    )
+                                                }),
+                                        )
+                                    })
+                                    .when(!cur, |d| {
+                                        d.child(
+                                            div()
+                                                .id(SharedString::from(format!("qrm_{i}")))
+                                                .p_1()
+                                                .rounded_full()
+                                                .hover(|s| s.bg(theme::bg_chip()))
+                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                    cx.stop_propagation();
+                                                })
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    if let Some(removed) =
+                                                        this.core.remove_at_revision(i, q_rev)
+                                                    {
+                                                        let title = removed.display_title();
+                                                        let snap = this.core.state.read();
+                                                        this.ui.queue = snap.queue.clone();
+                                                        this.ui.queue_index = snap.queue_index;
+                                                        this.ui.queue_revision =
+                                                            snap.queue_revision;
+                                                        drop(snap);
+                                                        this.show_toast_with_undo(
+                                                            format!("Убрано из очереди: {title}"),
+                                                            ToastUndoAction::RemoveQueueTrack {
+                                                                track: removed,
+                                                            },
+                                                        );
+                                                        cx.notify();
+                                                    }
+                                                }))
+                                                .child(icon(Icon::Close, 12.0, theme::text_muted())),
+                                        )
+                                    }),
+                            ),
+                    );
+                }
+                if q_bot_pad > 0.5 {
+                    q_list = q_list.child(div().h(px(q_bot_pad)).flex_shrink_0());
+                }
+                col = col.child(q_list);
+                col
+            }
+            RightTab::Lyrics => div(),
+            RightTab::Eq => {
+                let eq = &self.ui.settings.eq;
+                let gains_norm = eq.normalized_gains();
+
+                // 9 Studio 32-band presets
+                let mut presets = div().flex().flex_wrap().gap_1p5();
+                for (pi, (name, preamp, gains)) in EqSettings::presets().into_iter().enumerate() {
+                    let active = eq.preset_name == name;
+                    let nm = name.to_string();
+                    presets = presets.child(
+                        div()
+                            .id(SharedString::from(format!("eqp_{pi}")))
+                            .px_2p5()
+                            .py_1()
+                            .rounded_full()
+                            .cursor_pointer()
+                            .text_xs()
+                            .bg(if active {
+                                theme::white()
+                            } else {
+                                theme::bg_chip()
+                            })
+                            .text_color(if active {
+                                theme::text_dark()
+                            } else {
+                                theme::white()
+                            })
+                            .hover(|s| {
+                                if active {
+                                    s.bg(theme::white())
+                                } else {
+                                    s.bg(theme::bg_chip_hover())
+                                }
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.confirm_reset_eq = false;
+                                let next = EqSettings {
+                                    enabled: nm != "Плоский",
+                                    preamp_db: preamp,
+                                    gains_db: gains.to_vec(),
+                                    preset_name: nm.clone(),
+                                };
+                                this.core.set_eq(next.clone());
+                                this.ui.settings.eq = next;
+                                cx.notify();
+                            }))
+                            .child(name),
+                    );
+                }
+
+                // Mini 32-band frequency curve + live RTA spectrum backdrop right inside the side panel
+                let mut curve_bars = div()
+                    .relative()
+                    .h(px(52.))
+                    .px_2()
+                    .py_1p5()
+                    .rounded(px(8.))
+                    .bg(theme::bg_card())
+                    .overflow_hidden()
+                    .flex()
+                    .items_center()
+                    .gap(px(2.0))
+                    .when(self.ui.settings.modules.visualizer, |d| {
+                        d.child(crate::visualizer::render_eq_rta(
+                            &self.visualizer_state,
+                            theme::accent_gold(),
+                        ))
+                    });
+                for &db in &gains_norm {
+                    let n = ((db + 12.0) / 24.0).clamp(0.0, 1.0);
+                    let (top_f, h_f, col) = if n >= 0.5 {
+                        let h = (n - 0.5).max(0.05);
+                        (0.5 - h, h, theme::accent_gold())
+                    } else {
+                        let h = (0.5 - n).max(0.05);
+                        (0.5, h, rgb(0x4ea8ff).into())
+                    };
+                    curve_bars = curve_bars.child(
+                        div()
+                            .flex_1()
+                            .h_full()
+                            .relative()
+                            .child(
+                                div()
+                                    .absolute()
+                                    .left_0()
+                                    .right_0()
+                                    .top(relative(top_f))
+                                    .h(relative(h_f))
+                                    .rounded_full()
+                                    .bg(if eq.enabled {
+                                        col
+                                    } else {
+                                        theme::text_muted()
+                                    }),
+                            ),
+                    );
+                }
+
+                // Preamp ("Усиление") control (-12 .. +6 dB)
+                let preamp_norm = ((eq.preamp_db + 12.0) / 18.0).clamp(0.0, 1.0);
+                let preamp_row = div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .w(self.spx(60.))
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::text_secondary())
+                            .child("Усиление"),
+                    )
+                    .child(bar_slider(
+                        "eq_preamp_sl",
+                        preamp_norm,
+                        16.0,
+                        theme::white(),
+                        theme::bg_chip(),
+                        None,
+                        cx.listener(|this, &ratio: &f32, _, cx| {
+                            this.confirm_reset_eq = false;
+                            let mut next = this.ui.settings.eq.clone();
+                            next.ensure_32();
+                            next.preamp_db = ((ratio * 18.0 - 12.0) * 2.0).round() / 2.0;
+                            next.enabled = true;
+                            next.preset_name = "Свой".into();
+                            this.core.set_eq(next.clone());
+                            this.ui.settings.eq = next;
+                            cx.notify();
+                        }),
+                    ))
+                    .child(
+                        div()
+                            .id("eq_preamp_rst")
+                            .w(self.spx(38.))
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
+                            .text_xs()
+                            .cursor_pointer()
+                            .text_color(if eq.preamp_db.abs() > 0.1 {
+                                theme::white()
+                            } else {
+                                theme::text_muted()
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.confirm_reset_eq = false;
+                                let mut next = this.ui.settings.eq.clone();
+                                next.preamp_db = 0.0;
+                                next.preset_name = "Свой".into();
+                                this.core.set_eq(next.clone());
+                                this.ui.settings.eq = next;
+                                cx.notify();
+                            }))
+                            .child(format!("{:+.1}", eq.preamp_db)),
+                    );
+
+                // All 32 ISO 1/3-octave bands (16 Hz .. 20 kHz)
+                let mut bands = div().flex().flex_col().gap_1p5();
+                for i in 0..EQ_BANDS_HZ.len() {
+                    let label = EQ_BAND_LABELS[i];
+                    let db = gains_norm[i];
+                    let norm = ((db + 12.0) / 24.0).clamp(0.0, 1.0);
+                    bands = bands.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .w(self.spx(36.))
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
+                                    .text_xs()
+                                    .text_color(theme::text_secondary())
+                                    .child(label),
+                            )
+                            .child(bar_slider(
+                                SharedString::from(format!("eq_b_{i}")),
+                                norm,
+                                16.0,
+                                if db < -0.05 {
+                                    rgb(0x4ea8ff).into()
+                                } else {
+                                    theme::accent_gold()
+                                },
+                                theme::bg_chip(),
+                                None,
+                                cx.listener(move |this, &ratio: &f32, _, cx| {
+                                    this.confirm_reset_eq = false;
+                                    let mut next = this.ui.settings.eq.clone();
+                                    let v = ((ratio * 24.0 - 12.0) * 2.0).round() / 2.0;
+                                    next.set_gain(i, v);
+                                    next.enabled = true;
+                                    next.preset_name = "Свой".into();
+                                    this.core.set_eq(next.clone());
+                                    this.ui.settings.eq = next;
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("eq_rst_{i}")))
+                                    .w(self.spx(36.))
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
+                                    .text_xs()
+                                    .cursor_pointer()
+                                    .text_color(if db > 0.1 {
+                                        theme::accent_gold()
+                                    } else if db < -0.1 {
+                                        rgb(0x4ea8ff).into()
+                                    } else {
+                                        theme::text_muted()
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.confirm_reset_eq = false;
+                                        let mut next = this.ui.settings.eq.clone();
+                                        next.set_gain(i, 0.0);
+                                        next.preset_name = "Свой".into();
+                                        this.core.set_eq(next.clone());
+                                        this.ui.settings.eq = next;
+                                        cx.notify();
+                                    }))
+                                    .child(format!("{:+.1}", db)),
+                            ),
+                    );
+                }
+
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .px_4()
+                    .pb_6()
+                    .child(
+                        div()
+                            .id("eq_toggle_row")
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let mut next = this.ui.settings.eq.clone();
+                                next.ensure_32();
+                                next.enabled = !next.enabled;
+                                this.core.set_eq(next.clone());
+                                this.ui.settings.eq = next;
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::BOLD)
+                                    .child("32-полосный EQ"),
+                            )
+                            .child(macos_toggle("rp_eq_toggle", eq.enabled)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .child(self.action_chip(
+                                "eq_open_studio",
+                                "Консоль 32 полос ↗",
+                                cx.listener(|this, _, _, cx| {
+                                    this.navigate(Page::Eq, cx);
+                                }),
+                            ))
+                            .child({
+                                let confirming = self.confirm_reset_eq;
+                                div()
+                                    .id("eq_reset_all")
+                                    .px_3()
+                                    .py_1()
+                                    .rounded_full()
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .whitespace_nowrap()
+                                    .bg(if confirming {
+                                        theme::danger_red()
+                                    } else {
+                                        theme::bg_chip()
+                                    })
+                                    .text_color(theme::white())
+                                    .hover(move |s| {
+                                        if confirming {
+                                            s.opacity(0.88)
+                                        } else {
+                                            s.bg(theme::bg_chip_hover())
+                                        }
+                                    })
+                                    .active(|s| s.opacity(0.75))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if this.confirm_reset_eq {
+                                            this.confirm_reset_eq = false;
+                                            let mut next = EqSettings::flat();
+                                            next.enabled = this.ui.settings.eq.enabled;
+                                            this.core.set_eq(next.clone());
+                                            this.ui.settings.eq = next;
+                                            this.show_toast("Эквалайзер сброшен в 0");
+                                        } else {
+                                            this.confirm_reset_eq = true;
+                                            this.show_toast(
+                                                "Нажми «Точно сбросить?» ещё раз, чтобы обнулить EQ",
+                                            );
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child(if confirming {
+                                        "Точно сбросить?"
+                                    } else {
+                                        "Сбросить в 0"
+                                    })
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme::text_muted())
+                                    .child("Кривая EQ"),
+                            )
+                            .child(curve_bars),
+                    )
+                    .child(preamp_row)
+                    .child(presets)
+                    .child(bands)
+            }
+        };
+
+        let slide = theme::smoothstep(self.right_width_anim);
+        let tab_fade = 0.45 + 0.55 * theme::smoothstep(self.right_tab_anim);
+        let (_, _, width) = self.effective_pane_widths();
+
+        let body: gpui::AnyElement =
+            if mode == noctune_cache::LayoutMode::MobileHub && effective_tab == RightTab::Library {
+                self.render_library_panel(true, cx).into_any_element()
+            } else if effective_tab == RightTab::Lyrics {
+            let show_translate = self.ui.settings.modules.lyrics_plus;
+            let show_pip = self.ui.settings.modules.pip_lyrics;
+            let translate_active = self.lyrics_translate_enabled || self.lyrics_translating;
+            let translate_label = if self.lyrics_translating {
+                "Перевожу…"
+            } else {
+                "Перевод"
+            };
+            let pip_active = self.pip_window.is_some();
+            let has_lyrics_text = self
+                .lyrics
+                .as_ref()
+                .is_some_and(|l| l.lines.iter().any(|x| !x.text.trim().is_empty()));
+
+            let lyrics_view = self.render_lyrics_scroll(
+                "right_lyrics_scroll",
+                &self.lyrics_scroll,
+                false,
+                false,
+                cx,
+            );
+
+            div()
+                .flex_1()
+                .min_h_0()
+                .overflow_hidden()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .px_3()
+                        .py_1p5()
+                        .border_b_1()
+                        .border_color(theme::hairline())
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_2()
+                                .when(has_lyrics_text, |d| {
+                                    d.child(
+                                        div()
+                                            .id("lyr_copy_btn")
+                                            .px_2()
+                                            .py_0p5()
+                                            .rounded(px(6.))
+                                            .bg(theme::bg_chip())
+                                            .hover(|s| {
+                                                s.bg(theme::bg_chip_hover())
+                                                    .text_color(theme::white())
+                                            })
+                                            .active(|s| s.opacity(0.75))
+                                            .cursor_pointer()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .whitespace_nowrap()
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme::text_secondary())
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                if let Some(ref lyr) = this.lyrics {
+                                                    let text: String = lyr
+                                                        .lines
+                                                        .iter()
+                                                        .map(|l| l.text.trim())
+                                                        .filter(|s| !s.is_empty())
+                                                        .collect::<Vec<_>>()
+                                                        .join("\n");
+                                                    if !text.is_empty() {
+                                                        cx.write_to_clipboard(
+                                                            gpui::ClipboardItem::new_string(text),
+                                                        );
+                                                        this.show_toast("Текст скопирован");
+                                                        cx.notify();
+                                                    }
+                                                }
+                                            }))
+                                            .child(icon(Icon::Copy, 12.0, theme::text_secondary()))
+                                            .child("Копировать"),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .id("lyr_fs_btn")
+                                        .px_2()
+                                        .py_0p5()
+                                        .rounded(px(6.))
+                                        .bg(theme::bg_chip())
+                                        .hover(|s| {
+                                            s.bg(theme::bg_chip_hover())
+                                                .text_color(theme::white())
+                                        })
+                                        .active(|s| s.opacity(0.75))
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .whitespace_nowrap()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme::text_secondary())
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.fullscreen = true;
+                                            this.karaoke_focus = true;
+                                            this.lyrics_user_cooldown = 0.0;
+                                            this.ensure_lyrics_for_current();
+                                            cx.notify();
+                                        }))
+                                        .child(icon(Icon::Fullscreen, 12.0, theme::text_secondary()))
+                                        .child("Во весь экран"),
+                                ),
+                        )
+                        .when(show_translate || show_pip, |d| {
+                            d.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2p5()
+                                    .when(show_translate, |r| {
+                                        r.child(
+                                            div()
+                                                .id("lyr_translate_btn")
+                                                .whitespace_nowrap()
+                                                .py_0p5()
+                                                .cursor_pointer()
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(if translate_active {
+                                                    theme::accent_gold()
+                                                } else {
+                                                    theme::text_muted()
+                                                })
+                                                .when(translate_active, |d| d.underline())
+                                                .hover(|s| {
+                                                    if translate_active {
+                                                        s
+                                                    } else {
+                                                        s.text_color(theme::white())
+                                                    }
+                                                })
+                                                .active(|s| s.opacity(0.75))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.request_lyrics_translation(cx);
+                                                }))
+                                                .child(translate_label),
+                                        )
+                                    })
+                                    .when(show_pip, |r| {
+                                        r.child(
+                                            div()
+                                                .id("lyr_pip_btn")
+                                                .whitespace_nowrap()
+                                                .py_0p5()
+                                                .cursor_pointer()
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(if pip_active {
+                                                    theme::accent_gold()
+                                                } else {
+                                                    theme::text_muted()
+                                                })
+                                                .when(pip_active, |d| d.underline())
+                                                .hover(|s| {
+                                                    if pip_active {
+                                                        s
+                                                    } else {
+                                                        s.text_color(theme::white())
+                                                    }
+                                                })
+                                                .active(|s| s.opacity(0.75))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.toggle_pip_lyrics(cx);
+                                                }))
+                                                .child("PiP"),
+                                        )
+                                    }),
+                            )
+                        }),
+                )
+                .child(lyrics_view)
+                .into_any_element()
+        } else {
+            div()
+                .id("right_panel_scroll")
+                .track_scroll(&self.right_scroll)
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .child(
+                    div()
+                        .w_full()
+                        .min_h_full()
+                        .on_scroll(cx.listener(|this, ev: &gpui::ScrollEvent, _, cx| {
+                            if this.right_scroll.on_wheel(ev) {
+                                cx.stop_propagation();
+                                cx.notify();
+                            }
+                        }))
+                        .opacity(tab_fade)
+                        .child(content),
+                )
+                .into_any_element()
+        };
+
+        let show_mini_player = mode != noctune_cache::LayoutMode::Classic
+            && effective_tab != RightTab::NowPlaying;
+        let show_mobile_tabs = mode == noctune_cache::LayoutMode::MobileHub;
+
+        let snow = self.snow_visible;
+        div()
+            .relative()
+            .w(px(width))
+            .flex_shrink_0()
+            .h_full()
+            .opacity(slide)
+            .child(
+                div()
+                    .size_full()
+                    .rounded(px(10.))
+                    .bg(theme::bg_island())
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .when_some(header, |d, h| d.child(h))
+                    .child(body)
+                    .when(show_mini_player, |d| {
+                        d.child(self.render_mobile_mini_player(cx))
+                    })
+                    .when(show_mobile_tabs, |d| {
+                        d.child(self.render_mobile_bottom_tabs(cx))
+                    }),
+            )
+            .when(snow && slide > 0.15, |d| {
+                d.child(crate::snow::render_snow_cap(71, 8.5, 10.0))
+            })
+    }
+
+}

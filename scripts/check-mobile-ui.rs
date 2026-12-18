@@ -2,14 +2,14 @@
 use std::collections::BTreeMap;
 
 fn main() {
-    let app = include_str!("../crates/ym-mobile/src/app.rs");
-    let studio = include_str!("../crates/ym-mobile/src/app/studio.rs");
+    let app = include_str!("../crates/noctune-mobile/src/app.rs");
+    let studio = include_str!("../crates/noctune-mobile/src/app/studio.rs");
     let src = [
         app,
         studio,
-        include_str!("../crates/ym-mobile/src/app/preferences.rs"),
-        include_str!("../crates/ym-mobile/src/app/karaoke.rs"),
-        include_str!("../crates/ym-mobile/src/app/winter.rs"),
+        include_str!("../crates/noctune-mobile/src/app/preferences.rs"),
+        include_str!("../crates/noctune-mobile/src/app/karaoke.rs"),
+        include_str!("../crates/noctune-mobile/src/app/winter.rs"),
     ]
     .join("\n");
     let mut declared = BTreeMap::new();

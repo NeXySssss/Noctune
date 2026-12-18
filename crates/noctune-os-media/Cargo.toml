@@ -1,0 +1,24 @@
+[package]
+name = "noctune-os-media"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+noctune-cache = { path = "../noctune-cache" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus = { version = "5", default-features = false, features = ["tokio"] }
+ksni = "0.2"
+
+[target.'cfg(target_os = "macos")'.build-dependencies]
+cc = "1"
+
+[lints]
+workspace = true

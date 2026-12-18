@@ -1,13 +1,13 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/ym-api",
-    "crates/ym-audio",
-    "crates/ym-cache",
-    "crates/ym-os-media",
-    "crates/ym-core",
-    "crates/ym-app",
-    "crates/ym-mobile",
+    "crates/noctune-api",
+    "crates/noctune-audio",
+    "crates/noctune-cache",
+    "crates/noctune-os-media",
+    "crates/noctune-core",
+    "crates/noctune-app",
+    "crates/noctune-mobile",
 ]
 
 [workspace.package]
@@ -59,6 +59,6 @@ codegen-units = 1
 strip = true
 panic = "abort"
 
-[profile.release.package.ym-app]
+[profile.release.package.noctune-app]
 opt-level = "s"
 strip = true
