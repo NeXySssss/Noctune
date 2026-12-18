@@ -2,7 +2,7 @@ use crate::dsp::{DspProcessor, EqSettings, OUTPUT_SAMPLE_RATE};
 use anyhow::Result;
 use parking_lot::Mutex;
 use ringbuf::traits::Consumer;
-#[cfg(any(test, target_os = "linux"))]
+#[cfg(target_os = "linux")]
 use ringbuf::traits::Split;
 use ringbuf::HeapCons;
 use std::f32::consts::PI;

@@ -2326,7 +2326,7 @@ script_mod! {
                                     pref_stats := Preference{ row.name.text: "История для итогов" row.value.text: "" }
                                     SectionTitle{text: "Android Auto"}
                                     Note{text: "Подключите телефон к автомобилю и выберите Noctune в списке медиаприложений."}
-                                    Note{text: "Noctune  ·  0.7.4"}
+                                    Note{text: "Noctune  ·  0.8.1"}
                                 }
                             }
                             page_eq := ScrollYView{
@@ -5089,7 +5089,7 @@ impl MatchEvent for App {
                         }
                     } else if remove {
                         if let Some((index, revision)) = slot {
-                            if core.remove_at_revision(index, revision) {
+                            if core.remove_at_revision(index, revision).is_some() {
                                 self.show_toast(cx, "Трек убран из очереди");
                             } else {
                                 self.show_toast(cx, "Очередь изменилась. Выберите трек ещё раз");

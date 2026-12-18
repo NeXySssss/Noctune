@@ -1,7 +1,9 @@
 use anyhow::{Context, Result};
 use futures_util::StreamExt;
 use serde::Deserialize;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::path::PathBuf;
 use std::time::Duration;
 
 pub const GITHUB_REPO: &str = "NeXySssss/Noctune";
