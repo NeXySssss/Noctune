@@ -74,6 +74,11 @@ public class YmAutoMediaService extends MediaBrowserService {
     private boolean stopped;
     private int shownState = -1;
     private int lastDuration = -1;
+    private int lastPbState = -1;
+    private long lastPosMs = -1L;
+    private float lastSpeed = -1.0f;
+    private long lastActions = -1L;
+    private boolean lastIsLiked = false;
     private long prepareUntil;
 
     private final BroadcastReceiver receiver = new BroadcastReceiver() {
@@ -336,17 +341,29 @@ public class YmAutoMediaService extends MediaBrowserService {
                     | PlaybackState.ACTION_PLAY_FROM_MEDIA_ID
                     | PlaybackState.ACTION_PLAY_FROM_SEARCH;
 
-            PlaybackState.Builder pb = new PlaybackState.Builder()
-                    .setActions(actions)
-                    .setState(pbState, posMs, speed);
+            if (pbState != lastPbState
+                    || posMs != lastPosMs
+                    || Float.compare(speed, lastSpeed) != 0
+                    || actions != lastActions
+                    || isLiked != lastIsLiked) {
+                lastPbState = pbState;
+                lastPosMs = posMs;
+                lastSpeed = speed;
+                lastActions = actions;
+                lastIsLiked = isLiked;
 
-            pb.addCustomAction(new PlaybackState.CustomAction.Builder(
-                    ACTION_TOGGLE_LIKE,
-                    isLiked ? "Убрать лайк" : "Нравится",
-                    isLiked ? android.R.drawable.btn_star_big_on : android.R.drawable.btn_star_big_off
-            ).build());
+                PlaybackState.Builder pb = new PlaybackState.Builder()
+                        .setActions(actions)
+                        .setState(pbState, posMs, speed);
 
-            session.setPlaybackState(pb.build());
+                pb.addCustomAction(new PlaybackState.CustomAction.Builder(
+                        ACTION_TOGGLE_LIKE,
+                        isLiked ? "Убрать лайк" : "Нравится",
+                        isLiked ? android.R.drawable.btn_star_big_on : android.R.drawable.btn_star_big_off
+                ).build());
+
+                session.setPlaybackState(pb.build());
+            }
 
             boolean changed = !trackId.equals(lastTrackId) || !artUrl.equals(lastArtPath);
             if (!trackId.isEmpty() && (changed || durMs != lastDuration)) {

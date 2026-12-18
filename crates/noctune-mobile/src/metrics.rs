@@ -1,9 +1,10 @@
-//! Optional local counters. No track, account or request data.
+//! Optional local frame and performance counters. No track, account, or request data.
+
 use std::cell::Cell;
 use std::time::Instant;
 
 #[derive(Default)]
-pub(super) struct Metrics {
+pub struct Metrics {
     pub enabled: bool,
     pub lists: Cell<u32>,
     pub covers: u32,
@@ -18,6 +19,16 @@ pub(super) struct Metrics {
 }
 
 impl Metrics {
+    pub fn reset_enabled(&mut self, enabled: bool) {
+        let blocks = noctune_audio::sink::OUTPUT_SHORT_BLOCKS
+            .load(std::sync::atomic::Ordering::Relaxed);
+        *self = Self {
+            enabled,
+            blocks,
+            ..Default::default()
+        };
+    }
+
     pub fn draw(&mut self, scroll: f64) {
         let now = Instant::now();
         self.start.get_or_insert(now);
@@ -36,9 +47,10 @@ impl Metrics {
         if self.start?.elapsed().as_secs() < 5 {
             return None;
         }
-        let blocks = noctune_audio::sink::OUTPUT_SHORT_BLOCKS.load(std::sync::atomic::Ordering::Relaxed);
+        let blocks = noctune_audio::sink::OUTPUT_SHORT_BLOCKS
+            .load(std::sync::atomic::Ordering::Relaxed);
         let text = format!(
-            "{} кадров · >20 мс {} · макс {:.0} мс\nUI {} · списки {} · обложки {} · Y {:.0} · аудио {}",
+            "{} кадров · >20 мс {} · макс {:.0} мс · UI {} · списки {} · обложки {} · Y {:.0} · аудио {}",
             self.frames,
             self.slow,
             self.longest,

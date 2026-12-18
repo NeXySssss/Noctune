@@ -1,22 +1,35 @@
 //! Standalone preflight. Run with rustc --edition 2024 scripts/check-mobile-ui.rs.
 use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+fn collect_rs(dir: &Path, out: &mut Vec<PathBuf>) {
+    let mut entries: Vec<PathBuf> = fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    entries.sort();
+    for path in entries {
+        if path.is_dir() {
+            collect_rs(&path, out);
+        } else if path.extension().and_then(|s| s.to_str()) == Some("rs") {
+            out.push(path);
+        }
+    }
+}
 
 fn main() {
-    let app = include_str!("../crates/noctune-mobile/src/app.rs");
-    let studio = include_str!("../crates/noctune-mobile/src/app/studio.rs");
-    let src = [
-        app,
-        studio,
-        include_str!("../crates/noctune-mobile/src/app/preferences.rs"),
-        include_str!("../crates/noctune-mobile/src/app/choices.rs"),
-        include_str!("../crates/noctune-mobile/src/app/karaoke.rs"),
-        include_str!("../crates/noctune-mobile/src/app/queue_screen.rs"),
-        include_str!("../crates/noctune-mobile/src/app/winter.rs"),
-    ]
-    .join("\n");
-    let queue_page = app.split_once("page_queue := View{").unwrap().1
-        .split_once("page_dj := View{").unwrap().0;
+    let mut files = Vec::new();
+    collect_rs(Path::new("crates/noctune-mobile/src"), &mut files);
+    let src = files
+        .iter()
+        .map(|p| fs::read_to_string(p).unwrap())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let studio = include_str!("../crates/noctune-mobile/src/screens/studio.rs");
+    let queue_page = include_str!("../crates/noctune-mobile/src/screens/queue.rs");
     assert!(queue_page.contains("queue_list :=") && !queue_page.contains("btn_dj_toggle :="));
+
     let mut declared = BTreeMap::new();
     let mut tabs = Vec::new();
     for (i, _) in src.match_indices(":=") {
@@ -49,7 +62,7 @@ fn main() {
                 .unwrap();
             if name.is_empty() {
                 continue;
-            } // macro argument
+            }
             assert!(declared.contains_key(name), "Missing widget {name}");
             *used.entry(name).or_insert(0) += 1;
         }
@@ -103,14 +116,11 @@ fn main() {
             }
         }
     }
-    for pad in [
-        "press_pad",
-        "row_pad",
-        "handle_pad",
-        "wave_pad",
-    ] {
+    for pad in ["press_pad", "row_pad", "handle_pad", "wave_pad"] {
+        let pad_ty = declared.get(pad).copied().unwrap_or("");
         assert!(
-            used.contains_key(pad) && declared.get(pad) == Some(&"TouchPad"),
+            used.contains_key(pad)
+                && (pad_ty == "TouchPad" || pad_ty == "mod.widgets.TouchPad"),
             "Missing {pad}"
         );
     }
@@ -128,6 +138,6 @@ fn main() {
             "Missing {event}"
         );
     }
-    assert!(std::path::Path::new("docs/noctune-mobile.png").is_file());
+    assert!(Path::new("docs/noctune-mobile.png").is_file());
     println!("Mobile UI checks passed, {} widget names", declared.len());
 }

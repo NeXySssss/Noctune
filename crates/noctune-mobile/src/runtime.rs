@@ -91,6 +91,11 @@ fn notif_queue() -> &'static Mutex<VecDeque<CoreNotification>> {
     PENDING_NOTIFS.get_or_init(|| Mutex::new(VecDeque::with_capacity(64)))
 }
 
+/// Wake the Makepad UI event loop so `App::handle_signal` drains pending channel updates immediately.
+pub(crate) fn notify_ui() {
+    SignalToUI::set_ui_signal();
+}
+
 pub fn get_core() -> Option<Arc<PlayerCore>> {
     core_slot().read().clone()
 }
@@ -135,7 +140,7 @@ pub fn ensure_core_started(storage_root: Option<PathBuf>) {
         match PlayerCore::start(Some("noctune_mobile"), false).await {
             Ok((core, mut rx)) => {
                 *core_slot().write() = Some(core.clone());
-                SignalToUI::set_ui_signal();
+                notify_ui();
 
                 // Forward notifications to Makepad UI thread
                 tokio::spawn(async move {
@@ -147,7 +152,7 @@ pub fn ensure_core_started(storage_root: Option<PathBuf>) {
                             }
                             q.push_back(notif);
                         }
-                        SignalToUI::set_ui_signal();
+                        notify_ui();
                     }
                 });
 

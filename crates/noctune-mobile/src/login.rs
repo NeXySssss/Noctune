@@ -5,12 +5,12 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use noctune_core::DeviceLoginPoll;
 
-pub(super) enum Update {
+pub(crate) enum Update {
     Confirm { url: String, code: String },
     Failed(&'static str),
 }
 
-pub(super) struct Login {
+pub(crate) struct Login {
     events: mpsc::UnboundedReceiver<Update>,
     task: tokio::task::JoinHandle<()>,
 }
@@ -31,6 +31,7 @@ impl Login {
         let task = runtime::tokio_rt().spawn(async move {
             let fail = |msg| {
                 let _ = tx.send(Update::Failed(msg));
+                runtime::notify_ui();
             };
             let Some(core) = runtime::get_core() else {
                 return fail("Плеер ещё запускается. Повторите вход.");
@@ -61,6 +62,7 @@ impl Login {
             {
                 return;
             }
+            runtime::notify_ui();
             let started = Instant::now();
             let timeout = Duration::from_secs(device.expires_in_secs.min(1800));
             let mut interval = device.interval_secs.max(2);

@@ -1,5 +1,6 @@
 //! The desktop repair animation adapted to the mobile strip and its broken-bulb bit mask.
-use super::{Winter, bulb_count, sag, srgb};
+
+use super::{bulb_count, sag, srgb, Winter};
 use makepad_widgets::{Cx2d, Rect};
 use noctune_cache::settings::CatCoat;
 use std::f32::consts::TAU;
@@ -13,10 +14,11 @@ struct Strip {
 impl Strip {
     fn new(width: f32) -> Self {
         Self {
-            width,
+            width: width.max(1.0),
             bulbs: bulb_count(width as f64),
         }
     }
+
     fn socket(self, index: usize) -> f32 {
         (index as f32 + 0.5) * self.width / self.bulbs as f32
     }
@@ -136,7 +138,7 @@ impl RepairCat {
             });
         if let Some(i) = self.target {
             let socket = wire.socket(i);
-            // Keep the cat inside the window even at the outermost sockets.
+            // Keep the cat inside the strip even at the outermost sockets.
             self.work_side = if socket < 2. * REACH {
                 -1.
             } else if socket > wire.width - 2. * REACH {
@@ -164,6 +166,9 @@ impl RepairCat {
     }
 
     fn step(&mut self, width: f32, dt: f32, wire: Strip, broken: &mut u32, enabled: bool) -> bool {
+        if width <= 0.0 {
+            return false;
+        }
         if enabled && !self.enabled {
             self.scared = false;
         }
@@ -275,12 +280,18 @@ impl RepairCat {
     }
 
     pub(super) fn advance(&mut self, width: f32, dt: f32, broken: &mut u32) {
+        if width <= 0.0 {
+            return;
+        }
         let wire = Strip::new(width);
         *broken &= (1 << wire.bulbs) - 1;
         self.step(width, dt, wire, broken, self.enabled);
     }
 
     pub(super) fn tap(&mut self, width: f32, x: f32, y: f32) -> bool {
+        if width <= 0.0 {
+            return false;
+        }
         if self.visible() && (x - self.x).abs() < 26.0 && y > 5.0 {
             self.scare();
             return true;
@@ -313,6 +324,9 @@ impl Winter {
     }
 
     pub(super) fn draw_cat(&mut self, cx: &mut Cx2d, rect: Rect) {
+        if rect.size.x <= 0.0 || rect.size.y <= 0.0 {
+            return;
+        }
         let cat = self.cat;
         let wire = Strip::new(rect.size.x as f32);
         if cat.can_lure() || matches!(cat.phase, CatPhase::FetchingFish | CatPhase::Eating) {
@@ -392,7 +406,6 @@ impl Winter {
             );
         }
         oval(tip.0, tip.1, 5.5, 5.5, cream);
-        // Diagonal paws swing together. The planted pair travels backwards under the body.
         for (offset, phase, far) in [
             (-8., 0., true),
             (7., 0.5, true),
@@ -422,7 +435,6 @@ impl Winter {
         oval(8., y - 0.5, 13., 4.3, 0xd62947);
         oval(11., y + 2., 3., 3., 0xffdb53);
 
-        // Ears flatten at the top of the startled jump.
         for side in [-1., 1.] {
             let x = 11. + side * 6.;
             for i in 0..5 {
@@ -484,6 +496,7 @@ impl Winter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
     fn both_sides_repair_multiple_bulbs_even_when_paused() {
         for first in [0, 10] {
@@ -500,6 +513,7 @@ mod tests {
             assert!(!cat.active(broken));
         }
     }
+
     #[test]
     fn scare_then_feed_and_resume() {
         let mut cat = RepairCat::default();
@@ -517,6 +531,39 @@ mod tests {
         assert!(cat.tap(360., cat.fish_x(Strip::new(360.)), 30.));
         for _ in 0..360 {
             cat.advance(360., 0.016, &mut broken);
+        }
+        assert_eq!(broken, 0);
+        assert!(!cat.visible());
+    }
+
+    #[test]
+    fn zero_width_strip_guards_against_division_or_panics() {
+        let mut cat = RepairCat::default();
+        cat.configure(true, CatCoat::Ginger);
+        let mut broken = 0b101;
+        cat.advance(0.0, 0.016, &mut broken);
+        assert!(!cat.tap(0.0, 10.0, 20.0));
+        assert!(!cat.visible());
+    }
+
+    #[test]
+    fn mid_repair_zero_width_and_narrow_resize_recovers_cleanly() {
+        let mut cat = RepairCat::default();
+        cat.configure(true, CatCoat::White);
+        let mut broken = 1 << 10;
+        for _ in 0..20 {
+            cat.advance(412.0, 0.016, &mut broken);
+        }
+        assert!(cat.visible());
+
+        // Collapse to zero width mid-walk: must guard cleanly and keep finite state.
+        cat.advance(0.0, 0.016, &mut broken);
+        assert!(!cat.tap(0.0, 10.0, 20.0));
+        assert!(cat.x.is_finite() && cat.speed.is_finite());
+
+        // Narrow resize prunes out-of-range bulb bits and lets cat leave cleanly.
+        for _ in 0..240 {
+            cat.advance(180.0, 0.016, &mut broken);
         }
         assert_eq!(broken, 0);
         assert!(!cat.visible());

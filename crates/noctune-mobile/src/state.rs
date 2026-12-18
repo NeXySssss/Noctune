@@ -1,0 +1,1031 @@
+//! Single source of truth for mobile UI state, actions, render snapshots, and Russian pluralization.
+
+use crate::metrics::Metrics;
+use crate::motion::{CarouselMotion, KaraokeFollower, PlayerSlideMotion, SheetMotion};
+use crate::theme::ThemePalette;
+use noctune_api::{
+    AudioQuality, LandingResponse, Playlist, SearchResponse, Track, TrackLyrics,
+};
+use noctune_audio::{DjSetMode, DjTransitionStyle, EqSettings};
+use noctune_cache::settings::CatCoat;
+use noctune_core::{AiPlaylistRequest, PlayerUiState};
+use parking_lot::RwLock;
+use std::collections::{HashMap, HashSet};
+use std::ops::Range;
+use std::path::PathBuf;
+use std::sync::{Arc, LazyLock};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NavRoute {
+    Studio,
+    #[default]
+    Home,
+    Stats,
+    Jam,
+    Search,
+    Library,
+    Queue,
+    DjMix,
+    Equalizer,
+    Settings,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LibrarySubTab {
+    #[default]
+    Likes,
+    Playlists,
+    Offline,
+    History,
+}
+
+/// Format an integer count with the proper Russian singular/paucal/plural noun form.
+pub fn plural_ru(n: usize, one: &str, few: &str, many: &str) -> String {
+    let rem100 = n % 100;
+    let rem10 = n % 10;
+    let word = if (11..=14).contains(&rem100) {
+        many
+    } else {
+        match rem10 {
+            1 => one,
+            2..=4 => few,
+            _ => many,
+        }
+    };
+    format!("{n} {word}")
+}
+
+pub fn fmt_time(secs: f64) -> String {
+    let total = secs.max(0.0).floor() as u64;
+    let m = total / 60;
+    let s = total % 60;
+    format!("{m}:{s:02}")
+}
+
+pub fn eq_preset(name: &str) -> EqSettings {
+    let mut eq = EqSettings::default();
+    eq.enabled = name != "flat";
+    eq.preset_name = name.to_string();
+    let bands: [f32; 32] = match name {
+        "bass" => [
+            5.5, 5.2, 4.8, 4.2, 3.5, 2.8, 2.0, 1.2, 0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+            0.0, 0.0, 0.2, 0.5, 0.8, 1.0, 1.2, 1.2, 1.0, 0.8, 0.5, 0.3, 0.0, 0.0, 0.0,
+        ],
+        "club" => [
+            4.8, 4.5, 4.0, 3.2, 2.4, 1.5, 0.5, -0.5, -1.0, -1.0, -0.8, -0.5, 0.0, 0.5, 1.0, 1.5,
+            2.0, 2.2, 2.5, 2.8, 3.0, 3.2, 3.0, 2.8, 2.5, 2.2, 2.0, 1.8, 1.5, 1.2, 1.0, 0.8,
+        ],
+        "vocal" => [
+            -2.0, -2.0, -1.5, -1.0, -0.5, 0.0, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 3.8, 4.0, 4.0,
+            3.8, 3.5, 3.0, 2.5, 2.0, 1.5, 1.0, 0.5, 0.0, -0.5, -0.8, -1.0, -1.0, -1.2, -1.5, -1.5,
+        ],
+        "rock" => [
+            3.5, 3.2, 2.8, 2.2, 1.5, 0.8, 0.0, -0.8, -1.2, -1.5, -1.2, -0.8, 0.0, 0.8, 1.5, 2.0,
+            2.5, 3.0, 3.2, 3.5, 3.5, 3.2, 3.0, 2.8, 2.5, 2.2, 2.0, 1.8, 1.5, 1.2, 1.0, 0.8,
+        ],
+        "night" => [
+            -3.0, -2.5, -2.0, -1.5, -1.0, -0.5, 0.0, 0.5, 1.0, 1.2, 1.5, 1.5, 1.5, 1.2, 1.0, 0.8,
+            0.5, 0.2, 0.0, -0.3, -0.6, -1.0, -1.5, -2.0, -2.2, -2.5, -2.8, -3.0, -3.2, -3.5, -3.5,
+            -3.8,
+        ],
+        _ => [0.0; 32],
+    };
+    eq.gains_db = bands.to_vec();
+    eq
+}
+
+pub fn eq_preset_ru(name: &str) -> &'static str {
+    match name {
+        "custom" => "Свои",
+        "bass" => "Бас",
+        "club" => "Клуб",
+        "vocal" => "Вокал",
+        "rock" => "Рок",
+        "night" => "Ночь",
+        _ => "Ровно",
+    }
+}
+
+pub fn dj_style_name(style: DjTransitionStyle) -> &'static str {
+    match style {
+        DjTransitionStyle::Auto => "Авто",
+        DjTransitionStyle::ClubPhrase => "Обмен басом",
+        DjTransitionStyle::EchoDrop => "Затухание с эхом",
+        DjTransitionStyle::FilterSweep => "Через фильтр",
+        DjTransitionStyle::RollDrop => "Быстрый",
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ListEntry {
+    pub title: String,
+    pub subtitle: String,
+    pub meta: String,
+    pub is_ai: bool,
+    pub cover_url: Option<String>,
+    pub is_liked: bool,
+    pub can_like: bool,
+    pub action: EntryAction,
+}
+
+#[derive(Clone, Debug)]
+pub struct CardEntry {
+    pub title: String,
+    pub subtitle: String,
+    pub cover_url: Option<String>,
+    pub action: EntryAction,
+}
+
+#[derive(Clone, Debug)]
+pub enum EntryAction {
+    FiledPlaylist { owner_uid: u64, kind: u64, title: String },
+    Folder(String),
+    WavePreset { seeds: Vec<String>, title: String },
+    PlayTrackInList { tracks: Arc<Vec<Track>>, index: usize },
+    OpenPlaylist { owner_uid: u64, kind: u64, title: String },
+    Artist(String),
+    Album(String),
+    JumpQueue { index: usize, revision: u64 },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LibraryMode {
+    Play,
+    Random,
+    Smart,
+    Dj,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum QueueChoice {
+    Save,
+    AddRecommendations,
+    ShowPlayed(bool),
+    ReviewClear,
+    Clear { revision: u64, index: usize },
+}
+
+#[derive(Clone, PartialEq)]
+pub enum ChoiceValue {
+    Library(LibraryMode),
+    Quality(AudioQuality),
+    Preset(&'static str),
+    Coat(CatCoat),
+    Room(String),
+    Wave(String),
+    Logout,
+    ResetEq,
+    ResetColors,
+    TrackWave,
+    MixNow,
+    SleepMenu,
+    SleepAfterTrack,
+    SleepMinutes(Option<u64>),
+    Accent(&'static str),
+    Background(&'static str),
+    Fade(u8),
+    LyricsOffset(i32),
+    CoverLimit(u64),
+    ClearCovers,
+    Queue(QueueChoice),
+    DjTransition(DjTransitionStyle),
+    DjMode(DjSetMode),
+    DjDuration(u8),
+    MovePlaylist(String, Option<String>),
+    NewPlaylistFolder(String),
+}
+
+#[derive(Clone)]
+pub struct ChoiceEntry {
+    pub value: ChoiceValue,
+    pub label: String,
+    pub current: bool,
+}
+
+impl ChoiceEntry {
+    pub fn new(value: ChoiceValue, label: impl Into<String>, current: bool) -> Self {
+        Self {
+            value,
+            label: label.into(),
+            current,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct StorageReport {
+    pub sizes: (u64, u64),
+    pub cleared: bool,
+    pub trimmed: bool,
+    pub failed: bool,
+}
+
+#[derive(Default)]
+pub struct StudioState {
+    pub ai: bool,
+    pub request: AiPlaylistRequest,
+    pub anchor: bool,
+    pub busy: bool,
+    pub saving: bool,
+    pub result: Option<(String, Vec<Track>)>,
+    pub status: String,
+    pub last_wave: Option<noctune_api::RotorLastWave>,
+    pub stations: Vec<noctune_api::RotorStationItem>,
+    pub loading: bool,
+    pub query: String,
+    pub page: usize,
+    pub selected: Vec<(String, String)>,
+    pub diversity: usize,
+    pub language: usize,
+    pub mood: usize,
+    pub energy: usize,
+    pub room: usize,
+    pub preset: usize,
+}
+
+impl StudioState {
+    pub fn matches(&self) -> impl Iterator<Item = &noctune_api::RotorStationItem> {
+        self.stations.iter().filter(|item| {
+            self.query.is_empty()
+                || item.station.name.to_lowercase().contains(&self.query)
+                || item.seed().to_lowercase().contains(&self.query)
+        })
+    }
+}
+
+/// Shared draw-time snapshot read by `PortalList`, `SeekBar`, `EqSlider`, `HourChart`,
+/// `WaveOrb`, and `Winter` widgets.
+pub struct RenderSnapshot {
+    pub palette: ThemePalette,
+    pub reduce_motion: bool,
+    pub foreground: bool,
+    pub wave_visible: bool,
+    pub is_playing: bool,
+    pub is_buffering: bool,
+    pub snow_enabled: bool,
+    pub lights_enabled: bool,
+    pub cat_enabled: bool,
+    pub cat_coat: CatCoat,
+
+    pub progress_frac: f32,
+    pub seek_dragging: bool,
+    pub seek_preview_frac: f32,
+    pub eq_group: usize,
+    pub eq_settings: EqSettings,
+    pub hourly_counts: [u32; 24],
+
+    pub editorial_cards: Arc<Vec<CardEntry>>,
+    pub playlist_cards: Arc<Vec<CardEntry>>,
+    pub search_entries: Arc<Vec<ListEntry>>,
+    pub library_entries: Arc<Vec<ListEntry>>,
+    pub queue_entries: Arc<Vec<ListEntry>>,
+    pub choice_entries: Arc<Vec<ChoiceEntry>>,
+    pub queue_show_played: bool,
+    pub queue_has_current: bool,
+    pub queue_index: usize,
+    pub current_track_id: Option<String>,
+    pub library_empty_message: &'static str,
+    pub search_in_progress: bool,
+    pub search_failed: bool,
+    pub search_has_response: bool,
+
+    pub lyrics: Option<Arc<TrackLyrics>>,
+    pub lyrics_track_id: Option<String>,
+    pub lyrics_loading: bool,
+    pub lyrics_failed: bool,
+    pub active_line: Option<usize>,
+    pub previous_line: Option<usize>,
+    pub lyrics_blend: f32,
+
+    pub cover_paths: HashMap<String, PathBuf>,
+    pub cover_requests: HashMap<String, std::time::Instant>,
+    pub current_cover_path: Option<PathBuf>,
+}
+
+impl Default for RenderSnapshot {
+    fn default() -> Self {
+        Self {
+            palette: ThemePalette::default(),
+            reduce_motion: false,
+            foreground: true,
+            wave_visible: true,
+            is_playing: false,
+            is_buffering: false,
+            snow_enabled: false,
+            lights_enabled: false,
+            cat_enabled: true,
+            cat_coat: CatCoat::Ginger,
+            progress_frac: 0.0,
+            seek_dragging: false,
+            seek_preview_frac: 0.0,
+            eq_group: 0,
+            eq_settings: EqSettings::default(),
+            hourly_counts: [0; 24],
+            editorial_cards: Arc::default(),
+            playlist_cards: Arc::default(),
+            search_entries: Arc::default(),
+            library_entries: Arc::default(),
+            queue_entries: Arc::default(),
+            choice_entries: Arc::default(),
+            queue_show_played: false,
+            queue_has_current: false,
+            queue_index: 0,
+            current_track_id: None,
+            library_empty_message: "",
+            search_in_progress: false,
+            search_failed: false,
+            search_has_response: false,
+            lyrics: None,
+            lyrics_track_id: None,
+            lyrics_loading: false,
+            lyrics_failed: false,
+            active_line: None,
+            previous_line: None,
+            lyrics_blend: 0.0,
+            cover_paths: HashMap::new(),
+            cover_requests: HashMap::new(),
+            current_cover_path: None,
+        }
+    }
+}
+
+static RENDER_SNAPSHOT: LazyLock<RwLock<RenderSnapshot>> =
+    LazyLock::new(|| RwLock::new(RenderSnapshot::default()));
+
+pub fn render_snapshot() -> &'static RwLock<RenderSnapshot> {
+    &RENDER_SNAPSHOT
+}
+
+#[derive(Clone)]
+pub enum UiAction {
+    Navigate(NavRoute),
+    GoBack,
+    SyncUi,
+    RebuildLists,
+    Redraw,
+    ShowToast(String),
+    SlidePlayer(bool),
+    ToggleLyrics,
+    OpenStudio { ai: bool },
+    OpenCollection { title: String, tracks: Vec<Track> },
+    OpenChoices { title: String, hint: String, options: Vec<ChoiceEntry> },
+    CloseChoices,
+    ApplyChoice(ChoiceValue),
+    ShowAuthOverlay { visible: bool, dismissible: bool },
+    StartAuth,
+    CancelAuth(String),
+    OpenOAuthUrl(String),
+    EnterLocalAccess,
+    ExecuteEntry(EntryAction),
+    OpenTrackActions { track: Track, slot: Option<(usize, u64)> },
+    CloseTrackActions,
+    RequestStats(Option<i64>),
+    RequestSearch(String),
+    ScheduleSearchDebounce,
+    ClearSearch,
+    RefreshStorage { clear: bool },
+    RequestLyrics { track_id: String },
+    FollowLyricsNow,
+    SeekFraction(f64),
+    TogglePlayPause,
+    NextTrack,
+    PrevTrack,
+    ToggleLike(Track),
+    CycleShuffle,
+    CycleRepeat,
+    DownloadOffline(Track),
+    RemoveOffline(String),
+    OpenNotificationsSettings,
+    CopyToClipboard(String),
+}
+
+pub type PlaybackStamp = (
+    u64,
+    usize,
+    Option<String>,
+    bool,
+    bool,
+    bool,
+    usize,
+    usize,
+    usize,
+    usize,
+    usize,
+    Option<PathBuf>,
+);
+
+pub struct MobileState {
+    pub route: NavRoute,
+    pub lib_sub: LibrarySubTab,
+    pub lib_positions: [(usize, f64); 4],
+    pub eq_origin: Option<NavRoute>,
+    pub eq_from_player: bool,
+    pub queue_origin: Option<NavRoute>,
+    pub queue_from_player: bool,
+    pub return_to_search: bool,
+
+    pub now_playing_open: bool,
+    pub lyrics_open: bool,
+    pub player_slide: Option<PlayerSlideMotion>,
+    pub pull_height: Option<f64>,
+    pub carousel: Option<CarouselMotion>,
+    pub karaoke: KaraokeFollower,
+
+    pub choice_open: bool,
+    pub choice_height: f64,
+    pub sheet_motion: Option<SheetMotion>,
+    pub pending_track: Option<(Track, Option<(usize, u64)>)>,
+    pub confirm_download_removal: bool,
+
+    pub auth_visible: bool,
+    pub auth_dismissible: bool,
+    pub local_access: bool,
+    pub confirm_url: Option<String>,
+
+    pub search_query: String,
+    pub search_filter: usize,
+    pub search_resp: Option<SearchResponse>,
+    pub landing: Option<LandingResponse>,
+    pub opened_playlist: Option<(String, Vec<Track>)>,
+    pub folder: Option<String>,
+    pub moving_playlist: Option<String>,
+
+    pub queue_form_open: bool,
+    pub queue_show_played: bool,
+    pub queue_snapshot: Option<u64>,
+
+    pub stats_days: Option<i64>,
+    pub stats_busy: bool,
+    pub studio: StudioState,
+    pub eq_group: usize,
+
+    pub wave_owner: Option<u64>,
+    pub wave_preview: Option<Track>,
+    pub covers_since_trim: usize,
+    pub storage_sizes: Option<(u64, u64)>,
+
+    pub suspended: bool,
+    pub local_date: Option<chrono::NaiveDate>,
+    pub palette_key: Option<(u32, u32)>,
+    pub palette: ThemePalette,
+    pub playback_stamp: Option<PlaybackStamp>,
+    pub toast_message: Option<String>,
+    pub toast_ticks: u32,
+    pub media_started: bool,
+    pub service_status: Option<bool>,
+    pub metrics: Metrics,
+    pub perf_summary: Option<String>,
+}
+
+impl Default for MobileState {
+    fn default() -> Self {
+        let mut studio = StudioState::default();
+        studio.request.track_count = 25;
+        Self {
+            route: NavRoute::Home,
+            lib_sub: LibrarySubTab::Likes,
+            lib_positions: [(0, 0.0); 4],
+            eq_origin: None,
+            eq_from_player: false,
+            queue_origin: None,
+            queue_from_player: false,
+            return_to_search: false,
+            now_playing_open: false,
+            lyrics_open: false,
+            player_slide: None,
+            pull_height: None,
+            carousel: None,
+            karaoke: KaraokeFollower::default(),
+            choice_open: false,
+            choice_height: 0.0,
+            sheet_motion: None,
+            pending_track: None,
+            confirm_download_removal: false,
+            auth_visible: false,
+            auth_dismissible: false,
+            local_access: false,
+            confirm_url: None,
+            search_query: String::new(),
+            search_filter: 0,
+            search_resp: None,
+            landing: None,
+            opened_playlist: None,
+            folder: None,
+            moving_playlist: None,
+            queue_form_open: false,
+            queue_show_played: false,
+            queue_snapshot: None,
+            stats_days: Some(7),
+            stats_busy: false,
+            studio,
+            eq_group: 0,
+            wave_owner: None,
+            wave_preview: None,
+            covers_since_trim: 0,
+            storage_sizes: None,
+            suspended: false,
+            local_date: None,
+            palette_key: None,
+            palette: ThemePalette::default(),
+            playback_stamp: None,
+            toast_message: None,
+            toast_ticks: 0,
+            media_started: false,
+            service_status: None,
+            metrics: Metrics::default(),
+            perf_summary: None,
+        }
+    }
+}
+
+impl MobileState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn active_lib_sub(&self) -> LibrarySubTab {
+        self.lib_sub
+    }
+
+    pub fn visible_queue_range(
+        len: usize,
+        index: usize,
+        has_current: bool,
+        played: bool,
+    ) -> Range<usize> {
+        let current = has_current.then_some(index).filter(|&i| i < len);
+        if played {
+            0..current.unwrap_or_default()
+        } else {
+            current.map_or(0, |i| i + 1)..len
+        }
+    }
+
+    pub fn current_in_queue(st: &PlayerUiState) -> bool {
+        st.current_track.as_ref().is_some_and(|track| {
+            st.queue
+                .get(st.queue_index)
+                .is_some_and(|queued| queued.id == track.id)
+        })
+    }
+
+    /// Resolve and apply theme palette. Returns `true` if the resolved palette changed.
+    pub fn apply_palette(&mut self, accent_id: &str, bg_id: &str) -> bool {
+        let resolved = ThemePalette::resolve(accent_id, bg_id);
+        let key = resolved.key();
+        if self.palette_key == Some(key) {
+            return false;
+        }
+        self.palette_key = Some(key);
+        self.palette = resolved;
+        render_snapshot().write().palette = resolved;
+        true
+    }
+
+    pub fn sync_render_flags(&self, st: &PlayerUiState, date: chrono::NaiveDate) {
+        let home = self.route == NavRoute::Home && !self.now_playing_open;
+        let lights = home && st.settings.show_holiday_lights(date);
+        let snow = home && st.settings.snow_effect && !st.settings.mobile_reduce_motion;
+        let wave_visible = !self.suspended && home && !self.auth_visible;
+
+        let mut snap = render_snapshot().write();
+        snap.reduce_motion = st.settings.mobile_reduce_motion;
+        snap.foreground = !self.suspended;
+        snap.wave_visible = wave_visible;
+        snap.is_playing = st.is_playing;
+        snap.is_buffering = st.is_buffering;
+        snap.snow_enabled = snow;
+        snap.lights_enabled = lights;
+        snap.cat_enabled = st.settings.holiday_cat_repairs && !st.settings.mobile_reduce_motion;
+        snap.cat_coat = st.settings.holiday_cat_coat;
+        snap.eq_group = self.eq_group;
+        snap.eq_settings = st.settings.eq.clone();
+        snap.queue_index = st.queue_index;
+        snap.queue_show_played = self.queue_show_played;
+        snap.queue_has_current = Self::current_in_queue(st);
+        snap.current_track_id = st.current_track.as_ref().map(|t| t.id.clone());
+        snap.current_cover_path = st.current_cover_path.clone();
+    }
+
+    pub fn rebuild_lists(&self, st: &PlayerUiState) {
+        if self.metrics.enabled {
+            self.metrics.lists.set(self.metrics.lists.get() + 1);
+        }
+
+        // 1a. Editorial Shelf
+        let mut editorial = Vec::new();
+        let mut seen_ed = HashSet::new();
+        if let Some(ref landing) = self.landing {
+            for block in &landing.blocks {
+                for ent in &block.entities {
+                    let pl_opt: Option<Playlist> = ent
+                        .data
+                        .get("data")
+                        .cloned()
+                        .and_then(|v| serde_json::from_value(v).ok())
+                        .or_else(|| serde_json::from_value(ent.data.clone()).ok());
+                    if let Some(pl) = pl_opt.filter(|p| !p.title.is_empty() && p.kind > 0) {
+                        if seen_ed.insert((pl.owner_uid(), pl.kind)) {
+                            editorial.push(CardEntry {
+                                title: pl.title.clone(),
+                                subtitle: plural_ru(pl.track_count as usize, "трек", "трека", "треков"),
+                                cover_url: pl.cover_url(400),
+                                action: EntryAction::OpenPlaylist {
+                                    owner_uid: pl.owner_uid(),
+                                    kind: pl.kind,
+                                    title: pl.title.clone(),
+                                },
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        for p in &st.settings.wave_presets {
+            editorial.push(CardEntry {
+                title: p.name.clone(),
+                subtitle: "Пресет волны".into(),
+                cover_url: p.cover_url.clone(),
+                action: EntryAction::WavePreset {
+                    seeds: p.seeds.clone(),
+                    title: p.name.clone(),
+                },
+            });
+        }
+
+        // 1b. Personal Playlists Shelf
+        let mut pls = Vec::with_capacity(st.playlists.len());
+        for pl in &st.playlists {
+            pls.push(CardEntry {
+                title: pl.title.clone(),
+                subtitle: plural_ru(pl.track_count as usize, "трек", "трека", "треков"),
+                cover_url: pl.cover_url(400),
+                action: EntryAction::OpenPlaylist {
+                    owner_uid: pl.owner_uid(),
+                    kind: pl.kind,
+                    title: pl.title.clone(),
+                },
+            });
+        }
+
+        // 2. Search list
+        let mut search = Vec::new();
+        if let Some(ref resp) = self.search_resp {
+            if let Some(trs) = resp.tracks.as_ref().filter(|_| self.search_filter == 0) {
+                let all_tracks = Arc::new(trs.results.clone());
+                for (i, t) in trs.results.iter().enumerate() {
+                    search.push(ListEntry {
+                        title: t.display_title(),
+                        subtitle: t.artist_names(),
+                        meta: fmt_time(t.duration_secs()),
+                        is_ai: false,
+                        cover_url: t.cover_url(200),
+                        is_liked: st.liked_ids.contains(&t.id),
+                        can_like: true,
+                        action: EntryAction::PlayTrackInList {
+                            tracks: Arc::clone(&all_tracks),
+                            index: i,
+                        },
+                    });
+                }
+            }
+            if let Some(bucket) = resp.artists.as_ref().filter(|_| self.search_filter == 1) {
+                for artist in &bucket.results {
+                    search.push(ListEntry {
+                        title: artist.name.clone(),
+                        subtitle: "Популярные треки".into(),
+                        meta: "›".into(),
+                        cover_url: artist.cover_url(200),
+                        is_ai: false,
+                        is_liked: false,
+                        can_like: false,
+                        action: EntryAction::Artist(artist.id.clone()),
+                    });
+                }
+            }
+            if let Some(bucket) = resp.albums.as_ref().filter(|_| self.search_filter == 2) {
+                for album in &bucket.results {
+                    search.push(ListEntry {
+                        title: album.title.clone(),
+                        subtitle: album.artist_names(),
+                        meta: album.year.map(|y| y.to_string()).unwrap_or_default(),
+                        cover_url: album.cover_url(200),
+                        is_ai: false,
+                        is_liked: false,
+                        can_like: false,
+                        action: EntryAction::Album(album.id.clone()),
+                    });
+                }
+            }
+            if let Some(pls_bucket) = resp.playlists.as_ref().filter(|_| self.search_filter == 3) {
+                for pl in &pls_bucket.results {
+                    search.push(ListEntry {
+                        title: pl.title.clone(),
+                        subtitle: format!(
+                            "Плейлист · {}",
+                            plural_ru(pl.track_count as usize, "трек", "трека", "треков")
+                        ),
+                        meta: String::new(),
+                        is_ai: false,
+                        cover_url: pl.cover_url(200),
+                        is_liked: false,
+                        can_like: false,
+                        action: EntryAction::OpenPlaylist {
+                            owner_uid: pl.owner_uid(),
+                            kind: pl.kind,
+                            title: pl.title.clone(),
+                        },
+                    });
+                }
+            }
+        }
+
+        // 3. Library list
+        let mut lib = Vec::new();
+        if let Some((_, ref pl_tracks)) = self.opened_playlist {
+            let all_tracks = Arc::new(pl_tracks.clone());
+            for (i, t) in pl_tracks.iter().enumerate() {
+                lib.push(ListEntry {
+                    title: t.display_title(),
+                    subtitle: t.artist_names(),
+                    meta: fmt_time(t.duration_secs()),
+                    is_ai: false,
+                    cover_url: t.cover_url(200),
+                    is_liked: st.liked_ids.contains(&t.id),
+                    can_like: true,
+                    action: EntryAction::PlayTrackInList {
+                        tracks: Arc::clone(&all_tracks),
+                        index: i,
+                    },
+                });
+            }
+        } else {
+            match self.lib_sub {
+                LibrarySubTab::Likes => {
+                    let all_tracks = Arc::new(st.liked_tracks.clone());
+                    for (i, t) in st.liked_tracks.iter().enumerate() {
+                        lib.push(ListEntry {
+                            title: t.display_title(),
+                            subtitle: t.artist_names(),
+                            meta: fmt_time(t.duration_secs()),
+                            is_ai: false,
+                            cover_url: t.cover_url(200),
+                            is_liked: true,
+                            can_like: true,
+                            action: EntryAction::PlayTrackInList {
+                                tracks: Arc::clone(&all_tracks),
+                                index: i,
+                            },
+                        });
+                    }
+                }
+                LibrarySubTab::Playlists => {
+                    let choosing = self.moving_playlist.is_some();
+                    if !choosing && self.folder.is_none() {
+                        for folder in &st.settings.folders {
+                            let count = folder.items.iter().filter(|k| k.starts_with("pl:")).count();
+                            let hint = format!(
+                                "Папка · {}",
+                                plural_ru(count, "плейлист", "плейлиста", "плейлистов")
+                            );
+                            lib.push(ListEntry {
+                                title: folder.name.clone(),
+                                subtitle: hint,
+                                meta: "›".into(),
+                                is_ai: false,
+                                cover_url: None,
+                                is_liked: false,
+                                can_like: false,
+                                action: EntryAction::Folder(folder.id.clone()),
+                            });
+                        }
+                    }
+                    for pl in &st.playlists {
+                        let key = format!("pl:{}:{}", pl.owner_uid(), pl.kind);
+                        if choosing || st.settings.item_folder_id(&key) != self.folder.as_deref() {
+                            continue;
+                        }
+                        lib.push(ListEntry {
+                            title: pl.title.clone(),
+                            subtitle: plural_ru(pl.track_count as usize, "трек", "трека", "треков"),
+                            meta: String::new(),
+                            is_ai: false,
+                            cover_url: pl.cover_url(200),
+                            is_liked: false,
+                            can_like: false,
+                            action: EntryAction::FiledPlaylist {
+                                owner_uid: pl.owner_uid(),
+                                kind: pl.kind,
+                                title: pl.title.clone(),
+                            },
+                        });
+                    }
+                }
+                LibrarySubTab::Offline => {
+                    let all_tracks = Arc::new(
+                        st.offline_tracks
+                            .iter()
+                            .map(|(t, _)| t.clone())
+                            .collect::<Vec<_>>(),
+                    );
+                    for (i, (t, sz)) in st.offline_tracks.iter().enumerate() {
+                        let mb = *sz as f64 / (1024.0 * 1024.0);
+                        lib.push(ListEntry {
+                            title: t.display_title(),
+                            subtitle: t.artist_names(),
+                            meta: format!("{mb:.1} МБ"),
+                            is_ai: false,
+                            cover_url: t.cover_url(200),
+                            is_liked: st.liked_ids.contains(&t.id),
+                            can_like: true,
+                            action: EntryAction::PlayTrackInList {
+                                tracks: Arc::clone(&all_tracks),
+                                index: i,
+                            },
+                        });
+                    }
+                }
+                LibrarySubTab::History => {
+                    let all_tracks = Arc::new(st.history_tracks.clone());
+                    for (i, t) in st.history_tracks.iter().enumerate() {
+                        lib.push(ListEntry {
+                            title: t.display_title(),
+                            subtitle: t.artist_names(),
+                            meta: fmt_time(t.duration_secs()),
+                            is_ai: false,
+                            cover_url: t.cover_url(200),
+                            is_liked: st.liked_ids.contains(&t.id),
+                            can_like: true,
+                            action: EntryAction::PlayTrackInList {
+                                tracks: Arc::clone(&all_tracks),
+                                index: i,
+                            },
+                        });
+                    }
+                }
+            }
+        }
+
+        // 4. Queue list
+        let mut queue = Vec::with_capacity(st.queue.len());
+        for (i, t) in st.queue.iter().enumerate() {
+            let is_ai = st.ai_injected_ids.contains(&t.id);
+            queue.push(ListEntry {
+                title: t.display_title(),
+                subtitle: t.artist_names(),
+                meta: fmt_time(t.duration_secs()),
+                is_ai,
+                cover_url: t.cover_url(200),
+                is_liked: st.liked_ids.contains(&t.id),
+                can_like: true,
+                action: EntryAction::JumpQueue {
+                    index: i,
+                    revision: st.queue_revision,
+                },
+            });
+        }
+
+        let mut snap = render_snapshot().write();
+        snap.editorial_cards = Arc::new(editorial);
+        snap.playlist_cards = Arc::new(pls);
+        snap.search_entries = Arc::new(search);
+        snap.search_has_response = self.search_resp.is_some();
+        snap.library_entries = Arc::new(lib);
+        snap.queue_entries = Arc::new(queue);
+        snap.queue_index = st.queue_index;
+        snap.queue_show_played = self.queue_show_played;
+        snap.queue_has_current = Self::current_in_queue(st);
+        snap.current_track_id = st.current_track.as_ref().map(|t| t.id.clone());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plural_ru_handles_all_russian_declension_buckets() {
+        let cases = [
+            (0, "0 треков"),
+            (1, "1 трек"),
+            (2, "2 трека"),
+            (3, "3 трека"),
+            (4, "4 трека"),
+            (5, "5 треков"),
+            (10, "10 треков"),
+            (11, "11 треков"),
+            (12, "12 треков"),
+            (13, "13 треков"),
+            (14, "14 треков"),
+            (20, "20 треков"),
+            (21, "21 трек"),
+            (22, "22 трека"),
+            (25, "25 треков"),
+            (101, "101 трек"),
+            (111, "111 треков"),
+            (114, "114 треков"),
+            (821, "821 трек"),
+            (1004, "1004 трека"),
+        ];
+        for (n, expected) in cases {
+            assert_eq!(plural_ru(n, "трек", "трека", "треков"), expected);
+        }
+        assert_eq!(plural_ru(2, "устройство", "устройства", "устройств"), "2 устройства");
+        assert_eq!(plural_ru(5, "плейлист", "плейлиста", "плейлистов"), "5 плейлистов");
+    }
+
+    #[test]
+    fn visible_queue_range_handles_played_and_upcoming() {
+        assert_eq!(MobileState::visible_queue_range(5, 2, true, false), 3..5);
+        assert_eq!(MobileState::visible_queue_range(5, 2, true, true), 0..2);
+        assert_eq!(MobileState::visible_queue_range(1, 0, true, false), 1..1);
+        assert_eq!(MobileState::visible_queue_range(0, 99, true, false), 0..0);
+        assert_eq!(MobileState::visible_queue_range(4, 99, true, false), 0..4);
+        assert_eq!(MobileState::visible_queue_range(4, 1, false, false), 0..4);
+        assert_eq!(MobileState::visible_queue_range(4, 1, false, true), 0..0);
+    }
+
+    #[test]
+    fn mobile_state_palette_and_list_projection_use_plural_ru() {
+        let mut state = MobileState::new();
+        assert!(state.apply_palette("crimson", "midnight"));
+        assert!(!state.apply_palette("crimson", "midnight"));
+
+        let mut ui = PlayerUiState::default();
+        ui.playlists.push(Playlist {
+            kind: 1,
+            title: "Избранное".into(),
+            track_count: 821,
+            ..Default::default()
+        });
+        state.rebuild_lists(&ui);
+        let snap = render_snapshot().read();
+        assert_eq!(snap.playlist_cards.len(), 1);
+        assert_eq!(snap.playlist_cards[0].subtitle, "821 трек");
+    }
+
+    #[test]
+    fn plural_ru_exhaustive_0_to_1000_and_concurrent_snapshot_stress() {
+        fn ref_plural_ru(n: usize) -> String {
+            let mod100 = n % 100;
+            let mod10 = n % 10;
+            let w = if (11..=14).contains(&mod100) {
+                "треков"
+            } else if mod10 == 1 {
+                "трек"
+            } else if (2..=4).contains(&mod10) {
+                "трека"
+            } else {
+                "треков"
+            };
+            format!("{n} {w}")
+        }
+        for n in 0..=1000 {
+            assert_eq!(plural_ru(n, "трек", "трека", "треков"), ref_plural_ru(n));
+        }
+        assert_eq!(
+            plural_ru(usize::MAX, "трек", "трека", "треков"),
+            ref_plural_ru(usize::MAX)
+        );
+
+        let barrier = Arc::new(std::sync::Barrier::new(6));
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let b = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                for i in 0..400 {
+                    let (entries, lyrics, cards) = {
+                        let snap = render_snapshot().read();
+                        (
+                            snap.library_entries.clone(),
+                            snap.lyrics.clone(),
+                            snap.editorial_cards.clone(),
+                        )
+                    };
+                    let _ = (entries.len(), lyrics.is_some(), cards.len());
+                    let mut snap = render_snapshot().write();
+                    snap.cover_requests
+                        .insert(format!("https://example.com/{i}"), std::time::Instant::now());
+                    if snap.cover_requests.len() > 64 {
+                        snap.cover_requests.clear();
+                    }
+                }
+            }));
+        }
+        for _ in 0..2 {
+            let b = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                let state = MobileState::new();
+                let ui = PlayerUiState::default();
+                for _ in 0..400 {
+                    state.rebuild_lists(&ui);
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("concurrency stress thread panicked");
+        }
+    }
+}

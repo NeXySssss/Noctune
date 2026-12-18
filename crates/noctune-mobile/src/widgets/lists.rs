@@ -1,0 +1,875 @@
+//! PortalList-backed carousels, track lists, queue, lyrics, and choice sheets.
+
+use crate::runtime;
+use crate::state::{
+    render_snapshot, CardEntry, ChoiceValue, EntryAction, ListEntry, MobileState, QueueChoice,
+};
+use crate::theme::srgb;
+use crate::widgets::primitives::{tint, tint_with_border};
+use crate::widgets::touch_pad::TouchPad;
+use makepad_widgets::*;
+use noctune_cache::palette::{ACCENT_PRESETS, BG_PRESETS};
+use std::path::PathBuf;
+
+script_mod! {
+    use mod.prelude.widgets.*
+    use mod.widgets.*
+
+    mod.widgets.EditorialCarouselBase = #(EditorialCarousel::register_widget(vm))
+    mod.widgets.EditorialCarousel = set_type_default() do mod.widgets.EditorialCarouselBase{
+        width: Fill height: 198
+        list := PortalList{
+            width: Fill height: 198
+            flow: Right
+            spacing: 0
+            padding: Inset{left: 16 right: 16}
+            Card := mod.widgets.ShelfCard{}
+        }
+    }
+
+    mod.widgets.PlaylistsCarouselBase = #(PlaylistsCarousel::register_widget(vm))
+    mod.widgets.PlaylistsCarousel = set_type_default() do mod.widgets.PlaylistsCarouselBase{
+        width: Fill height: 198
+        list := PortalList{
+            width: Fill height: 198
+            flow: Right
+            spacing: 0
+            padding: Inset{left: 16 right: 16}
+            Card := mod.widgets.ShelfCard{}
+        }
+    }
+
+    mod.widgets.SearchListBase = #(SearchList::register_widget(vm))
+    mod.widgets.SearchList = set_type_default() do mod.widgets.SearchListBase{
+        width: Fill height: Fill
+        list := PortalList{
+            width: Fill height: Fill
+            spacing: 0
+            scroll_bar: ScrollBar{}
+            Item := mod.widgets.FlatTrackRow{}
+            ActiveItem := mod.widgets.ActiveTrackRow{}
+            Empty := CachedView{mod.widgets.EmptyRow{}}
+        }
+    }
+
+    mod.widgets.LibraryListBase = #(LibraryList::register_widget(vm))
+    mod.widgets.LibraryList = set_type_default() do mod.widgets.LibraryListBase{
+        width: Fill height: Fill
+        list := PortalList{
+            width: Fill height: Fill
+            spacing: 0
+            scroll_bar: ScrollBar{}
+            Item := mod.widgets.FlatTrackRow{}
+            ActiveItem := mod.widgets.ActiveTrackRow{}
+            Empty := CachedView{mod.widgets.EmptyRow{}}
+        }
+    }
+
+    mod.widgets.QueueListBase = #(QueueList::register_widget(vm))
+    mod.widgets.QueueList = set_type_default() do mod.widgets.QueueListBase{
+        width: Fill height: Fill
+        list := PortalList{
+            width: Fill height: Fill
+            spacing: 0
+            scroll_bar: ScrollBar{}
+            Item := mod.widgets.FlatTrackRow{}
+            ActiveItem := mod.widgets.ActiveTrackRow{}
+            Empty := CachedView{mod.widgets.EmptyRow{}}
+        }
+    }
+
+    mod.widgets.LyricsListBase = #(LyricsList::register_widget(vm))
+    mod.widgets.LyricsList = set_type_default() do mod.widgets.LyricsListBase{
+        width: Fill height: Fill
+        list := PortalList{
+            width: Fill height: Fill
+            spacing: 2
+            scroll_bar: ScrollBar{}
+            Line := mod.widgets.LyricsRow{}
+            Empty := CachedView{mod.widgets.EmptyRow{}}
+        }
+    }
+
+    mod.widgets.ChoiceListBase = #(ChoiceList::register_widget(vm))
+    mod.widgets.ChoiceList = set_type_default() do mod.widgets.ChoiceListBase{
+        width: Fill height: Fill
+        list := PortalList{
+            width: Fill height: Fill spacing: 4
+            scroll_bar: ScrollBar{}
+            Shade := mod.widgets.ShadeOption{}
+            Option := mod.widgets.ChoiceButton{}
+            Current := mod.widgets.ChoiceButton{
+                draw_bg.color: #x514128
+                draw_bg.border_color: #x8a6d38
+                content.label.draw_text.color: #xffedc2
+            }
+            Destructive := mod.widgets.ChoiceButton{
+                draw_bg.color: #x52282e
+                draw_bg.border_color: #x7a3a43
+                content.label.draw_text.color: #xffdada
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FlatRowProjection {
+    pub subtitle: String,
+    pub meta: String,
+    pub show_meta: bool,
+    pub show_like: bool,
+    pub show_more: bool,
+    pub motif: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChoiceTemplateKind {
+    Shade,
+    Option,
+    Current,
+    Destructive,
+}
+
+pub fn project_flat_row(entry: &ListEntry, row_width: f64) -> FlatRowProjection {
+    let base_subtitle = if entry.is_ai {
+        format!("AI · {}", entry.subtitle)
+    } else {
+        entry.subtitle.clone()
+    };
+    let narrow = row_width > 0.0 && row_width < 390.0;
+    let fold_meta = narrow && entry.can_like && !entry.meta.is_empty();
+    let subtitle = if fold_meta {
+        if base_subtitle.is_empty() {
+            entry.meta.clone()
+        } else {
+            format!("{base_subtitle} · {}", entry.meta)
+        }
+    } else {
+        base_subtitle
+    };
+    let show_meta = !entry.meta.is_empty() && !fold_meta;
+    let show_like = entry.can_like && !matches!(entry.action, EntryAction::JumpQueue { .. });
+    let show_more = entry.can_like || matches!(entry.action, EntryAction::FiledPlaylist { .. });
+    let motif = (entry
+        .title
+        .bytes()
+        .fold(0u32, |acc, b| acc.wrapping_mul(31).wrapping_add(u32::from(b)))
+        % 3) as usize;
+    FlatRowProjection {
+        subtitle,
+        meta: entry.meta.clone(),
+        show_meta,
+        show_like,
+        show_more,
+        motif,
+    }
+}
+
+pub fn is_entry_active(
+    entry: &ListEntry,
+    queue_index: usize,
+    current_track_id: Option<&str>,
+) -> bool {
+    match &entry.action {
+        EntryAction::JumpQueue { index, .. } => *index == queue_index,
+        EntryAction::PlayTrackInList { tracks, index } => tracks
+            .get(*index)
+            .is_some_and(|t| current_track_id.is_some_and(|id| id == t.id)),
+        _ => false,
+    }
+}
+
+pub fn search_empty_message(in_progress: bool, failed: bool, has_response: bool) -> &'static str {
+    if in_progress {
+        "Ищем…"
+    } else if failed {
+        "Не удалось найти музыку. Повторите поиск с клавиатуры"
+    } else if has_response {
+        "В этой категории ничего не найдено"
+    } else {
+        "Начните вводить название или имя артиста"
+    }
+}
+
+pub fn queue_empty_message(show_played: bool, has_current: bool) -> &'static str {
+    if show_played {
+        "Пока нет сыгранных треков"
+    } else if has_current {
+        "Следующих треков нет"
+    } else {
+        "Очередь пуста. Включите трек или добавьте его через меню ⋯."
+    }
+}
+
+pub fn lyrics_empty_message(loading: bool, failed: bool) -> &'static str {
+    if loading {
+        "Загружаем текст…"
+    } else if failed {
+        "Не удалось загрузить текст"
+    } else {
+        "Текст для этого трека не найден"
+    }
+}
+
+pub fn lyrics_line_brightness(
+    synced: bool,
+    is_active: bool,
+    is_previous: bool,
+    blend: f32,
+) -> f32 {
+    let weight = if !synced {
+        0.86
+    } else if is_active {
+        blend.clamp(0.0, 1.0)
+    } else if is_previous {
+        1.0 - blend.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    0.46 + weight * 0.54
+}
+
+pub fn choice_template_kind(value: &ChoiceValue, current: bool) -> ChoiceTemplateKind {
+    match (value, current) {
+        (ChoiceValue::Accent(_) | ChoiceValue::Background(_), _) => ChoiceTemplateKind::Shade,
+        (
+            ChoiceValue::Logout
+            | ChoiceValue::ResetEq
+            | ChoiceValue::ResetColors
+            | ChoiceValue::ClearCovers
+            | ChoiceValue::Queue(QueueChoice::Clear { .. } | QueueChoice::ReviewClear),
+            _,
+        ) => ChoiceTemplateKind::Destructive,
+        (_, true) => ChoiceTemplateKind::Current,
+        _ => ChoiceTemplateKind::Option,
+    }
+}
+
+/// Only materialize covers for visible rows. Failed fetches can retry after a short cooldown.
+pub fn visible_cover(url: &str) -> Option<PathBuf> {
+    let now = std::time::Instant::now();
+    {
+        let mut snap = render_snapshot().write();
+        if let Some(path) = snap.cover_paths.get(url) {
+            return Some(path.clone());
+        }
+        if snap
+            .cover_requests
+            .get(url)
+            .is_some_and(|t| now.duration_since(*t).as_secs() < 15)
+        {
+            return None;
+        }
+        if snap.cover_requests.len() >= 512 {
+            snap.cover_requests
+                .retain(|_, t| now.duration_since(*t).as_secs() < 15);
+            if snap.cover_requests.len() >= 512 {
+                return None;
+            }
+        }
+        snap.cover_requests.insert(url.to_owned(), now);
+    }
+    if let Some(core) = runtime::get_core() {
+        let url = url.to_owned();
+        runtime::tokio_rt().spawn_blocking(move || core.request_cover(url));
+    }
+    None
+}
+
+fn draw_shelf(
+    view: &mut View,
+    cx: &mut Cx2d,
+    scope: &mut Scope,
+    walk: Walk,
+    cards: &[CardEntry],
+) -> DrawStep {
+    while let Some(step) = view.draw_walk(cx, scope, walk).step() {
+        if let Some(mut list) = step.as_portal_list().borrow_mut() {
+            list.set_item_range(cx, 0, cards.len());
+            while let Some(item_id) = list.next_visible_item(cx) {
+                let Some(card) = cards.get(item_id) else {
+                    continue;
+                };
+                let item = list.item(cx, item_id, id!(Card));
+                item.label(cx, ids!(title)).set_text(cx, &card.title);
+                item.label(cx, ids!(subtitle)).set_text(cx, &card.subtitle);
+                let cover = card.cover_url.as_deref().and_then(visible_cover);
+                item.view(cx, ids!(art_wrap.placeholder))
+                    .set_visible(cx, cover.is_none());
+                item.widget(cx, ids!(art_wrap.art))
+                    .set_visible(cx, cover.is_some());
+                if let Some(ref p) = cover {
+                    let _ = item
+                        .image(cx, ids!(art_wrap.art))
+                        .load_image_file_by_path_async(cx, p);
+                }
+                item.draw_all_unscoped(cx);
+            }
+        }
+    }
+    DrawStep::done()
+}
+
+fn draw_flat_list(
+    view: &mut View,
+    cx: &mut Cx2d,
+    scope: &mut Scope,
+    walk: Walk,
+    entries: &[ListEntry],
+    empty_msg: &str,
+    queue_index: usize,
+    current_track_id: Option<&str>,
+) -> DrawStep {
+    while let Some(step) = view.draw_walk(cx, scope, walk).step() {
+        if let Some(mut list) = step.as_portal_list().borrow_mut() {
+            if entries.is_empty() {
+                list.set_item_range(cx, 0, 1);
+                while let Some(item_id) = list.next_visible_item(cx) {
+                    if item_id != 0 {
+                        continue;
+                    }
+                    let item = list.item(cx, item_id, id!(Empty));
+                    item.label(cx, ids!(empty_label)).set_text(cx, empty_msg);
+                    item.draw_all_unscoped(cx);
+                }
+            } else {
+                list.set_item_range(cx, 0, entries.len());
+                while let Some(item_id) = list.next_visible_item(cx) {
+                    let Some(entry) = entries.get(item_id) else {
+                        continue;
+                    };
+                    let active = is_entry_active(entry, queue_index, current_track_id);
+                    let tmpl = if active {
+                        id!(ActiveItem)
+                    } else {
+                        id!(Item)
+                    };
+                    let row_width = cx.turtle().rect().size.x;
+                    let proj = project_flat_row(entry, row_width);
+                    let item = list.item(cx, item_id, tmpl);
+                    item.label(cx, ids!(info.title)).set_text(cx, &entry.title);
+                    item.label(cx, ids!(info.subtitle))
+                        .set_text(cx, &proj.subtitle);
+                    let meta = item.label(cx, ids!(main.row_content.meta));
+                    meta.set_visible(cx, proj.show_meta);
+                    meta.set_text(cx, &proj.meta);
+                    item.view(cx, ids!(more_hit)).set_visible(cx, proj.show_more);
+                    item.view(cx, ids!(like_hit)).set_visible(cx, proj.show_like);
+                    item.view(cx, ids!(like_hit.heart_off))
+                        .set_visible(cx, !entry.is_liked);
+                    item.view(cx, ids!(like_hit.heart_on))
+                        .set_visible(cx, entry.is_liked);
+
+                    let cover = entry.cover_url.as_deref().and_then(visible_cover);
+                    for (n, id) in [
+                        ids!(cover_wrap.disc),
+                        ids!(cover_wrap.horizon),
+                        ids!(cover_wrap.pulse),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        item.view(cx, id)
+                            .set_visible(cx, cover.is_none() && n == proj.motif);
+                    }
+                    item.widget(cx, ids!(cover_wrap.cover))
+                        .set_visible(cx, cover.is_some());
+                    if let Some(ref p) = cover {
+                        let _ = item
+                            .image(cx, ids!(cover_wrap.cover))
+                            .load_image_file_by_path_async(cx, p);
+                    }
+                    item.draw_all_unscoped(cx);
+                }
+            }
+        }
+    }
+    DrawStep::done()
+}
+
+#[derive(Script, ScriptHook, Widget)]
+pub struct EditorialCarousel {
+    #[deref]
+    view: View,
+}
+
+impl Widget for EditorialCarousel {
+    fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
+        let cards = render_snapshot().read().editorial_cards.clone();
+        draw_shelf(&mut self.view, cx, scope, walk, &cards)
+    }
+
+    fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
+        self.view.handle_event(cx, event, scope);
+    }
+}
+
+#[derive(Script, ScriptHook, Widget)]
+pub struct PlaylistsCarousel {
+    #[deref]
+    view: View,
+}
+
+impl Widget for PlaylistsCarousel {
+    fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
+        let cards = render_snapshot().read().playlist_cards.clone();
+        draw_shelf(&mut self.view, cx, scope, walk, &cards)
+    }
+
+    fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
+        self.view.handle_event(cx, event, scope);
+    }
+}
+
+#[derive(Script, ScriptHook, Widget)]
+pub struct SearchList {
+    #[deref]
+    view: View,
+}
+
+impl Widget for SearchList {
+    fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
+        let (entries, message, queue_index, current_track_id) = {
+            let snap = render_snapshot().read();
+            let message = search_empty_message(
+                snap.search_in_progress,
+                snap.search_failed,
+                snap.search_has_response,
+            );
+            (
+                snap.search_entries.clone(),
+                message,
+                snap.queue_index,
+                snap.current_track_id.clone(),
+            )
+        };
+        draw_flat_list(
+            &mut self.view,
+            cx,
+            scope,
+            walk,
+            &entries,
+            message,
+            queue_index,
+            current_track_id.as_deref(),
+        )
+    }
+
+    fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
+        self.view.handle_event(cx, event, scope);
+    }
+}
+
+#[derive(Script, ScriptHook, Widget)]
+pub struct LibraryList {
+    #[deref]
+    view: View,
+}
+
+impl Widget for LibraryList {
+    fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
+        let (entries, message, queue_index, current_track_id) = {
+            let snap = render_snapshot().read();
+            (
+                snap.library_entries.clone(),
+                snap.library_empty_message,
+                snap.queue_index,
+                snap.current_track_id.clone(),
+            )
+        };
+        draw_flat_list(
+            &mut self.view,
+            cx,
+            scope,
+            walk,
+            &entries,
+            message,
+            queue_index,
+            current_track_id.as_deref(),
+        )
+    }
+
+    fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
+        self.view.handle_event(cx, event, scope);
+    }
+}
+
+#[derive(Script, ScriptHook, Widget)]
+pub struct QueueList {
+    #[deref]
+    view: View,
+}
+
+impl Widget for QueueList {
+    fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
+        let (entries, visible, message, queue_index, current_track_id) = {
+            let snap = render_snapshot().read();
+            let visible = MobileState::visible_queue_range(
+                snap.queue_entries.len(),
+                snap.queue_index,
+                snap.queue_has_current,
+                snap.queue_show_played,
+            );
+            let message = queue_empty_message(snap.queue_show_played, snap.queue_has_current);
+            (
+                snap.queue_entries.clone(),
+                visible,
+                message,
+                snap.queue_index,
+                snap.current_track_id.clone(),
+            )
+        };
+        draw_flat_list(
+            &mut self.view,
+            cx,
+            scope,
+            walk,
+            &entries[visible],
+            message,
+            queue_index,
+            current_track_id.as_deref(),
+        )
+    }
+
+    fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
+        self.view.handle_event(cx, event, scope);
+    }
+}
+
+#[derive(Script, ScriptHook, Widget)]
+pub struct LyricsList {
+    #[deref]
+    view: View,
+}
+
+impl Widget for LyricsList {
+    fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
+        // Clone Arc<TrackLyrics> & flags and drop the RwLock read guard before any draw calls.
+        let (lyrics, active_line, previous_line, blend, loading, failed) = {
+            let snap = render_snapshot().read();
+            (
+                snap.lyrics.clone(),
+                snap.active_line,
+                snap.previous_line,
+                snap.lyrics_blend,
+                snap.lyrics_loading,
+                snap.lyrics_failed,
+            )
+        };
+        let lines = lyrics
+            .as_ref()
+            .map(|l| l.lines.as_slice())
+            .unwrap_or_default();
+        let synced = lyrics.as_ref().is_some_and(|l| l.synced);
+
+        while let Some(step) = self.view.draw_walk(cx, scope, walk).step() {
+            if let Some(mut list) = step.as_portal_list().borrow_mut() {
+                if lines.is_empty() {
+                    list.set_item_range(cx, 0, 1);
+                    while let Some(item_id) = list.next_visible_item(cx) {
+                        if item_id != 0 {
+                            continue;
+                        }
+                        let item = list.item(cx, item_id, id!(Empty));
+                        item.label(cx, ids!(empty_label))
+                            .set_text(cx, lyrics_empty_message(loading, failed));
+                        item.draw_all_unscoped(cx);
+                    }
+                } else {
+                    list.set_item_range(cx, 0, lines.len());
+                    while let Some(item_id) = list.next_visible_item(cx) {
+                        let Some(line) = lines.get(item_id) else {
+                            continue;
+                        };
+                        let item = list.item(cx, item_id, id!(Line));
+                        if let Some(mut pad) = item.widget(cx, ids!(press_pad)).borrow_mut::<TouchPad>()
+                        {
+                            pad.set_press_feedback(cx, synced);
+                        }
+                        let label = item.label(cx, ids!(line));
+                        label.set_text(cx, &line.text);
+                        let c = lyrics_line_brightness(
+                            synced,
+                            active_line == Some(item_id),
+                            previous_line == Some(item_id),
+                            blend,
+                        );
+                        label.set_text_color(cx, vec4f(c, c, c, 1.0));
+                        item.draw_all_unscoped(cx);
+                    }
+                }
+            }
+        }
+        DrawStep::done()
+    }
+
+    fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
+        self.view.handle_event(cx, event, scope);
+    }
+}
+
+#[derive(Script, ScriptHook, Widget)]
+pub struct ChoiceList {
+    #[deref]
+    view: View,
+}
+
+impl Widget for ChoiceList {
+    fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
+        let (options, palette) = {
+            let snap = render_snapshot().read();
+            (snap.choice_entries.clone(), snap.palette)
+        };
+        while let Some(step) = self.view.draw_walk(cx, scope, walk).step() {
+            if let Some(mut list) = step.as_portal_list().borrow_mut() {
+                list.set_item_range(cx, 0, options.len());
+                while let Some(index) = list.next_visible_item(cx) {
+                    let Some(option) = options.get(index) else {
+                        continue;
+                    };
+                    let kind = choice_template_kind(&option.value, option.current);
+                    let template = match kind {
+                        ChoiceTemplateKind::Shade => id!(Shade),
+                        ChoiceTemplateKind::Destructive => id!(Destructive),
+                        ChoiceTemplateKind::Current => id!(Current),
+                        ChoiceTemplateKind::Option => id!(Option),
+                    };
+                    let item = list.item(cx, index, template);
+                    let text = if option.current {
+                        format!("✓  {}", option.label)
+                    } else {
+                        option.label.clone()
+                    };
+                    if template == id!(Shade) {
+                        let color = match option.value {
+                            ChoiceValue::Accent(id) => ACCENT_PRESETS
+                                .iter()
+                                .find(|p| p.id == id)
+                                .map(|p| p.primary_hex),
+                            ChoiceValue::Background(id) => BG_PRESETS
+                                .iter()
+                                .find(|p| p.id == id)
+                                .map(|p| p.outer_hex),
+                            _ => None,
+                        };
+                        let sample = item.widget(cx, ids!(sample));
+                        tint(cx, sample, srgb(color.unwrap_or(0)));
+                        let select = item.widget(cx, ids!(select));
+                        if option.current {
+                            tint_with_border(
+                                cx,
+                                select,
+                                palette.accent_surface,
+                                palette.accent_secondary,
+                            );
+                        } else {
+                            tint_with_border(cx, select, palette.bg_hover, palette.border_subtle);
+                        }
+                        let label = item.label(cx, ids!(select.content.label));
+                        label.set_text_color(cx, palette.text_primary);
+                        label.set_text(cx, &text);
+                    } else {
+                        let (bg, border, fg) = match kind {
+                            ChoiceTemplateKind::Current => (
+                                palette.accent_surface,
+                                palette.accent_secondary,
+                                palette.text_primary,
+                            ),
+                            ChoiceTemplateKind::Destructive => {
+                                (palette.danger_bg, palette.danger_fg, palette.danger_fg)
+                            }
+                            ChoiceTemplateKind::Option | ChoiceTemplateKind::Shade => {
+                                (palette.bg_hover, palette.border_subtle, palette.text_primary)
+                            }
+                        };
+                        tint_with_border(cx, item.clone(), bg, border);
+                        let label = item.label(cx, ids!(content.label));
+                        label.set_text_color(cx, fg);
+                        label.set_text(cx, &text);
+                    }
+                    item.draw_all_unscoped(cx);
+                }
+            }
+        }
+        DrawStep::done()
+    }
+
+    fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
+        self.view.handle_event(cx, event, scope);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use noctune_api::Track;
+    use std::sync::Arc;
+
+    fn sample_track(id: &str, title: &str, artist: &str) -> Track {
+        Track {
+            id: id.into(),
+            title: title.into(),
+            artists: vec![noctune_api::Artist {
+                id: "a1".into(),
+                name: artist.into(),
+                ..Default::default()
+            }],
+            duration_ms: 185_000,
+            available: true,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn flat_row_folds_meta_below_390dp_and_keeps_like_and_more_visible() {
+        let track = Arc::new(vec![sample_track("t1", "Song", "Artist")]);
+        let entry = ListEntry {
+            title: "Song".into(),
+            subtitle: "Artist".into(),
+            meta: "3:05".into(),
+            is_ai: true,
+            cover_url: None,
+            is_liked: true,
+            can_like: true,
+            action: EntryAction::PlayTrackInList {
+                tracks: track,
+                index: 0,
+            },
+        };
+
+        let wide = project_flat_row(&entry, 412.0);
+        assert_eq!(wide.subtitle, "AI · Artist");
+        assert!(wide.show_meta);
+        assert!(wide.show_like);
+        assert!(wide.show_more);
+
+        let narrow = project_flat_row(&entry, 320.0);
+        assert_eq!(narrow.subtitle, "AI · Artist · 3:05");
+        assert!(!narrow.show_meta);
+        assert!(narrow.show_like);
+        assert!(narrow.show_more);
+
+        let folder = ListEntry {
+            title: "Chill".into(),
+            subtitle: "Папка · 2 плейлиста".into(),
+            meta: "›".into(),
+            is_ai: false,
+            cover_url: None,
+            is_liked: false,
+            can_like: false,
+            action: EntryAction::Folder("f1".into()),
+        };
+        let folder_narrow = project_flat_row(&folder, 320.0);
+        assert_eq!(folder_narrow.subtitle, "Папка · 2 плейлиста");
+        assert!(folder_narrow.show_meta);
+        assert!(!folder_narrow.show_like);
+        assert!(!folder_narrow.show_more);
+    }
+
+    #[test]
+    fn active_entry_and_empty_messages_and_lyrics_brightness_behave_cleanly() {
+        let tracks = Arc::new(vec![
+            sample_track("t1", "One", "A"),
+            sample_track("t2", "Two", "B"),
+        ]);
+        let play_second = ListEntry {
+            title: "Two".into(),
+            subtitle: "B".into(),
+            meta: "3:05".into(),
+            is_ai: false,
+            cover_url: None,
+            is_liked: false,
+            can_like: true,
+            action: EntryAction::PlayTrackInList {
+                tracks,
+                index: 1,
+            },
+        };
+        assert!(is_entry_active(&play_second, 0, Some("t2")));
+        assert!(!is_entry_active(&play_second, 0, Some("t1")));
+
+        let queue_entry = ListEntry {
+            title: "Two".into(),
+            subtitle: "B".into(),
+            meta: "3:05".into(),
+            is_ai: false,
+            cover_url: None,
+            is_liked: false,
+            can_like: true,
+            action: EntryAction::JumpQueue {
+                index: 4,
+                revision: 9,
+            },
+        };
+        assert!(is_entry_active(&queue_entry, 4, None));
+        assert!(!is_entry_active(&queue_entry, 3, None));
+
+        assert_eq!(lyrics_empty_message(true, false), "Загружаем текст…");
+        assert_eq!(lyrics_empty_message(false, true), "Не удалось загрузить текст");
+        assert_eq!(
+            lyrics_empty_message(false, false),
+            "Текст для этого трека не найден"
+        );
+
+        assert_eq!(
+            search_empty_message(false, false, false),
+            "Начните вводить название или имя артиста"
+        );
+        assert_eq!(
+            queue_empty_message(false, true),
+            "Следующих треков нет"
+        );
+
+        let unsynced = lyrics_line_brightness(false, false, false, 0.0);
+        assert!((unsynced - (0.46 + 0.86 * 0.54)).abs() < 1e-6);
+        assert_eq!(lyrics_line_brightness(true, true, false, 1.0), 1.0);
+        assert_eq!(lyrics_line_brightness(true, false, true, 1.0), 0.46);
+    }
+
+    #[test]
+    fn choice_template_classification_covers_swatches_and_destructive_actions() {
+        assert_eq!(
+            choice_template_kind(&ChoiceValue::Accent("gold"), true),
+            ChoiceTemplateKind::Shade
+        );
+        assert_eq!(
+            choice_template_kind(&ChoiceValue::Logout, false),
+            ChoiceTemplateKind::Destructive
+        );
+        assert_eq!(
+            choice_template_kind(&ChoiceValue::Fade(5), true),
+            ChoiceTemplateKind::Current
+        );
+        assert_eq!(
+            choice_template_kind(&ChoiceValue::Fade(5), false),
+            ChoiceTemplateKind::Option
+        );
+    }
+
+    #[test]
+    fn project_flat_row_width_boundaries_319_320_389_9_390_412() {
+        let tracks = Arc::new(vec![sample_track("t1", "Song", "Artist")]);
+        let entry = ListEntry {
+            title: "Song".into(),
+            subtitle: "Artist".into(),
+            meta: "3:05".into(),
+            is_ai: false,
+            cover_url: None,
+            is_liked: false,
+            can_like: true,
+            action: EntryAction::PlayTrackInList { tracks, index: 0 },
+        };
+        for w in [319.0, 320.0, 389.9] {
+            let p = project_flat_row(&entry, w);
+            assert_eq!(p.subtitle, "Artist · 3:05", "width {w}");
+            assert!(!p.show_meta, "width {w}");
+            assert!(p.show_like && p.show_more);
+        }
+        for w in [0.0, 390.0, 412.0] {
+            let p = project_flat_row(&entry, w);
+            assert_eq!(p.subtitle, "Artist", "width {w}");
+            assert!(p.show_meta, "width {w}");
+            assert!(p.show_like && p.show_more);
+        }
+    }
+}
