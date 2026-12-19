@@ -27,19 +27,25 @@ fn station_category_label(item_type: &str) -> &'static str {
 }
 
 /// Choose a responsive column count for "Моя волна на двоих" cards so every card has enough
-/// horizontal room for all primary + utility buttons without overflowing its border.
+/// horizontal room for all primary + utility buttons without overflowing its border at any scale.
 fn multivibe_grid_cols(center_w: f32, ui_scale: f32, room_count: usize) -> usize {
-    if room_count <= 1 {
+    if room_count <= 1 || !center_w.is_finite() {
         return 1;
     }
-    let scale = ui_scale.clamp(0.75, 1.50);
-    let avail_w = (center_w - 96.0 * scale).max(220.0);
+    let scale = if ui_scale.is_finite() {
+        ui_scale.clamp(0.75, 1.50)
+    } else {
+        1.0
+    };
+    let avail_w = (center_w - 96.0 * scale).max(0.0);
     let gap = 10.0 * scale;
-    // Fixed icon buttons (🔗, ✎, 🗑) + scaled primary CTA buttons ("Слушать", "Вместе (Jam)").
-    let min_card_w = (116.0 + 232.0 * scale).max(310.0);
+    // All card paddings, gaps, fonts, icons, and buttons scale linearly with `ui_scale`.
+    // At 1.0x: "Слушать" (~89) + gap (6) + "Вместе (Jam)" (~119) + gap (6) + 3 icons (92)
+    // + card padding/border (26) ≈ 338px; 360px provides safety margin across OS font metrics.
+    let min_card_w = 360.0 * scale;
     let max_fit = (((avail_w + gap) / (min_card_w + gap)).floor() as usize).clamp(1, 4);
     let cols = max_fit.min(room_count);
-    // For 4 rooms on standard desktop widths where only 3 fit per row, prefer a balanced 2×2 grid
+    // For 4 rooms on desktop widths where only 3 fit per row, prefer a balanced 2×2 grid
     // over a 3+1 layout with two empty trailing slots.
     if room_count == 4 && cols == 3 {
         2
@@ -50,7 +56,7 @@ fn multivibe_grid_cols(center_w: f32, ui_scale: f32, room_count: usize) -> usize
 
 /// Strip redundant transport prefixes from `jam.status` when the Jam banner already displays
 /// the corresponding transport badge and participant count.
-fn jam_banner_status_detail(jam: &noctune_core::JamSnapshot) -> Option<String> {
+pub(super) fn jam_banner_status_detail(jam: &noctune_core::JamSnapshot) -> Option<String> {
     let raw = jam.status.trim();
     if raw.is_empty() {
         return None;
@@ -58,25 +64,24 @@ fn jam_banner_status_detail(jam: &noctune_core::JamSnapshot) -> Option<String> {
     match jam.transport {
         noctune_core::JamTransport::HybridP2p => {
             if let Some(rest) = raw.strip_prefix("Прямое соединение") {
-                let rest = rest.trim();
-                if rest.is_empty() {
-                    return None;
+                let mut rest = rest.trim();
+                let mut has_count_paren = false;
+                if let Some(after_open) = rest.strip_prefix('(')
+                    && let Some((_, after_close)) = after_open.split_once(')')
+                {
+                    has_count_paren = true;
+                    rest = after_close.trim();
                 }
-                // Host format: "Прямое соединение (N)" — redundant with the "Прямая связь" badge
-                // and "участников: N". Only surface a split when some peers aren't direct P2P.
-                if rest.starts_with('(') && rest.ends_with(')') {
-                    return if jam.p2p_peers > 0 && jam.p2p_peers < jam.peer_count {
-                        Some(format!("напрямую: {}/{}", jam.p2p_peers, jam.peer_count))
-                    } else {
-                        None
-                    };
-                }
-                // Guest format: "Прямое соединение · 18 мс" -> keep only the useful latency suffix.
                 let detail = rest.trim_start_matches(['·', '-', '—', ':']).trim();
-                return if detail.is_empty() {
-                    None
-                } else {
-                    Some(detail.to_string())
+                let partial_ratio = (has_count_paren
+                    && jam.p2p_peers > 0
+                    && jam.p2p_peers < jam.peer_count)
+                    .then(|| format!("напрямую: {}/{}", jam.p2p_peers, jam.peer_count));
+                return match (partial_ratio, (!detail.is_empty()).then_some(detail)) {
+                    (Some(ratio), Some(extra)) => Some(format!("{ratio} · {extra}")),
+                    (Some(ratio), None) => Some(ratio),
+                    (None, Some(extra)) => Some(extra.to_string()),
+                    (None, None) => None,
                 };
             }
             Some(raw.to_string())
@@ -2650,8 +2655,18 @@ impl NoctuneApp {
         let accent_hover = theme::accent_gold_hover();
         let rooms = &self.ui.multivibe_rooms;
         let jam = &self.ui.jam;
+        // Available inner width inside the wave page (`px_7` = 56) + section card (`p_5` = 40).
+        // Clamp responsive `min_w` hints to `section_inner_w` so `min_width` can never override
+        // `max_w_full()` and overflow on ultra-narrow panes.
+        let section_inner_w = (center_w - self.s(96.0)).max(0.0);
+        let banner_inner_w = (section_inner_w - self.s(24.0) - 2.0).max(0.0);
+        let join_input_min_w = self.s(180.0).min(section_inner_w);
+        let qr_box_side = self.s(144.0).min(banner_inner_w.max(64.0));
+        let qr_desc_min_w = self.s(140.0).min(banner_inner_w);
 
         let header = div()
+            .w_full()
+            .min_w_0()
             .flex()
             .flex_wrap()
             .items_center()
@@ -2659,13 +2674,17 @@ impl NoctuneApp {
             .gap_3()
             .child(
                 div()
+                    .flex_1()
                     .min_w_0()
+                    .max_w_full()
                     .flex()
                     .flex_col()
                     .gap_0p5()
                     .child(
                         div()
+                            .min_w_0()
                             .flex()
+                            .flex_wrap()
                             .items_center()
                             .gap_2()
                             .child(
@@ -2682,7 +2701,7 @@ impl NoctuneApp {
                                         .py(px(1.))
                                         .rounded(px(5.))
                                         .bg(theme::with_alpha(accent, 0.16))
-                                        .text_size(px(10.5))
+                                        .text_size(self.spx(10.5))
                                         .font_weight(FontWeight::BOLD)
                                         .text_color(accent)
                                         .child(rooms.len().to_string()),
@@ -2691,6 +2710,8 @@ impl NoctuneApp {
                     )
                     .child(
                         div()
+                            .min_w_0()
+                            .max_w_full()
                             .text_xs()
                             .text_color(theme::text_muted())
                             .child("1. Совместный вкус (ссылка Яндекса) · 2. Живой синхрон (код NOCT-…)"),
@@ -2698,13 +2719,19 @@ impl NoctuneApp {
             )
             .child(
                 div()
+                    .min_w_0()
+                    .max_w_full()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .gap_2()
                     .child(
                         div()
                             .id("mv_create_btn")
-                            .h(px(30.))
+                            .h(self.spx(30.))
+                            .flex_shrink_0()
+                            .max_w_full()
+                            .overflow_hidden()
                             .px_3()
                             .rounded(px(7.))
                             .bg(accent)
@@ -2720,7 +2747,7 @@ impl NoctuneApp {
                                 this.rt.spawn(async move { c.create_multivibe_room().await });
                                 cx.notify();
                             }))
-                            .child(icon(Icon::Plus, 13.0, ink))
+                            .child(icon(Icon::Plus, self.s(13.0), ink).flex_shrink_0())
                             .child(
                                 div()
                                     .text_xs()
@@ -2733,7 +2760,8 @@ impl NoctuneApp {
                     .child(
                         div()
                             .id("mv_refresh_btn")
-                            .size(px(30.))
+                            .size(self.spx(30.))
+                            .flex_shrink_0()
                             .rounded(px(7.))
                             .bg(surface_2)
                             .hover(|s| s.bg(theme::bg_chip_hover()))
@@ -2747,13 +2775,15 @@ impl NoctuneApp {
                                 this.rt.spawn(async move { c.refresh_multivibe_rooms().await });
                                 cx.notify();
                             }))
-                            .child(icon(Icon::Repeat, 13.0, theme::text_secondary())),
+                            .child(icon(Icon::Repeat, self.s(13.0), theme::text_secondary())),
                     ),
             );
 
         // Join by friend's invite link (`https://music.yandex.ru/multivibe/<uuid>`)
         let join_focused = self.active_field == ActiveField::MultivibeJoin;
         let join_row = div()
+            .w_full()
+            .min_w_0()
             .flex()
             .flex_wrap()
             .items_center()
@@ -2762,9 +2792,10 @@ impl NoctuneApp {
                 div()
                     .id("mv_join_input")
                     .flex_1()
-                    .min_w(px(180.))
+                    .min_w(px(join_input_min_w))
                     .max_w_full()
-                    .h(px(32.))
+                    .overflow_hidden()
+                    .h(self.spx(32.))
                     .px_3()
                     .rounded(px(7.))
                     .bg(theme::bg_input())
@@ -2788,7 +2819,7 @@ impl NoctuneApp {
                             cx.notify();
                         }),
                     )
-                    .child(icon(Icon::Link, 13.0, theme::text_muted()))
+                    .child(icon(Icon::Link, self.s(13.0), theme::text_muted()).flex_shrink_0())
                     .child(
                         div()
                             .flex_1()
@@ -2814,6 +2845,7 @@ impl NoctuneApp {
                         d.child(
                             div()
                                 .id("mv_join_clear")
+                                .flex_shrink_0()
                                 .p_0p5()
                                 .rounded(px(5.))
                                 .hover(|s| s.bg(theme::bg_chip_hover()))
@@ -2825,14 +2857,17 @@ impl NoctuneApp {
                                     this.input_select_all = false;
                                     cx.notify();
                                 }))
-                                .child(icon(Icon::Close, 11.0, theme::text_muted())),
+                                .child(icon(Icon::Close, self.s(11.0), theme::text_muted())),
                         )
                     }),
             )
             .child(
                 div()
                     .id("mv_join_btn")
-                    .h(px(32.))
+                    .h(self.spx(32.))
+                    .flex_shrink_0()
+                    .max_w_full()
+                    .overflow_hidden()
                     .px_3()
                     .rounded(px(7.))
                     .bg(surface_2)
@@ -2845,7 +2880,7 @@ impl NoctuneApp {
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.submit_multivibe_or_jam_join(cx);
                     }))
-                    .child(icon(Icon::Wave, 13.0, accent))
+                    .child(icon(Icon::Wave, self.s(13.0), accent).flex_shrink_0())
                     .child(
                         div()
                             .text_xs()
@@ -2897,14 +2932,16 @@ impl NoctuneApp {
                             .gap_2()
                             .child(
                                 div()
-                                    .h(px(20.))
+                                    .h(self.spx(20.))
                                     .px_2()
                                     .rounded(px(5.))
                                     .bg(theme::with_alpha(badge_col, 0.18))
                                     .flex()
                                     .items_center()
                                     .flex_shrink_0()
-                                    .text_size(px(10.5))
+                                    .max_w_full()
+                                    .overflow_hidden()
+                                    .text_size(self.spx(10.5))
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(badge_col)
                                     .whitespace_nowrap()
@@ -2912,16 +2949,19 @@ impl NoctuneApp {
                             )
                             .child(
                                 div()
+                                    .min_w_0()
+                                    .max_w_full()
+                                    .truncate()
                                     .text_xs()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme::white())
-                                    .whitespace_nowrap()
                                     .child(role_lbl),
                             )
                             .when_some(status_detail, |d, detail| {
                                 d.child(
                                     div()
                                         .min_w_0()
+                                        .max_w_full()
                                         .text_xs()
                                         .text_color(theme::text_secondary())
                                         .child(detail),
@@ -2940,9 +2980,10 @@ impl NoctuneApp {
                                 d.child(
                                     div()
                                         .id("mv_jam_copy_code")
-                                        .h(px(26.))
+                                        .h(self.spx(26.))
                                         .min_w_0()
                                         .max_w_full()
+                                        .overflow_hidden()
                                         .px_2p5()
                                         .rounded(px(6.))
                                         .bg(theme::bg_input())
@@ -2960,7 +3001,7 @@ impl NoctuneApp {
                                             this.show_toast("Код Jam-комнаты скопирован");
                                             cx.notify();
                                         }))
-                                        .child(icon(Icon::Link, 11.5, accent).flex_shrink_0())
+                                        .child(icon(Icon::Link, self.s(11.5), accent).flex_shrink_0())
                                         .child(
                                             div()
                                                 .min_w_0()
@@ -2974,7 +3015,7 @@ impl NoctuneApp {
                                 .child(
                                     div()
                                         .id("mv_jam_qr_btn")
-                                        .h(px(26.))
+                                        .h(self.spx(26.))
                                         .flex_shrink_0()
                                         .px_2p5()
                                         .rounded(px(6.))
@@ -3010,8 +3051,10 @@ impl NoctuneApp {
                             .child(
                                 div()
                                     .id("mv_jam_stop_btn")
-                                    .h(px(26.))
+                                    .h(self.spx(26.))
                                     .flex_shrink_0()
+                                    .max_w_full()
+                                    .overflow_hidden()
                                     .px_2p5()
                                     .rounded(px(6.))
                                     .bg(theme::with_alpha(theme::danger_red(), 0.16))
@@ -3025,7 +3068,7 @@ impl NoctuneApp {
                                         this.core.stop_jam();
                                         cx.notify();
                                     }))
-                                    .child(icon(Icon::Close, 11.0, theme::white()).flex_shrink_0())
+                                    .child(icon(Icon::Close, self.s(11.0), theme::white()).flex_shrink_0())
                                     .child(
                                         div()
                                             .text_xs()
@@ -3051,9 +3094,9 @@ impl NoctuneApp {
                                     .gap_3()
                                     .child(
                                         div()
-                                            .w(px(144.))
-                                            .h(px(144.))
-                                            .p(px(8.))
+                                            .w(px(qr_box_side))
+                                            .h(px(qr_box_side))
+                                            .p(self.spx(8.))
                                             .rounded(px(8.))
                                             .bg(gpui::rgb(0xffffff))
                                             .flex_shrink_0()
@@ -3065,7 +3108,8 @@ impl NoctuneApp {
                                     .child(
                                         div()
                                             .flex_1()
-                                            .min_w(px(140.))
+                                            .min_w(px(qr_desc_min_w))
+                                            .max_w_full()
                                             .text_xs()
                                             .text_color(theme::text_secondary())
                                             .child("Отсканируй в Noctune на телефоне (Jam → Сканировать QR), чтобы мгновенно войти в комнату."),
@@ -3184,8 +3228,10 @@ impl NoctuneApp {
                                 .child(
                                     div()
                                         .id(SharedString::from(format!("mv_play_{ri}")))
-                                        .h(px(28.))
+                                        .h(self.spx(28.))
                                         .flex_shrink_0()
+                                        .max_w_full()
+                                        .overflow_hidden()
                                         .px_2p5()
                                         .rounded(px(7.))
                                         .bg(accent)
@@ -3216,7 +3262,7 @@ impl NoctuneApp {
                                                 } else {
                                                     Icon::Play
                                                 },
-                                                11.0,
+                                                self.s(11.0),
                                                 ink,
                                             )
                                             .flex_shrink_0(),
@@ -3237,8 +3283,10 @@ impl NoctuneApp {
                                 .child(
                                     div()
                                         .id(SharedString::from(format!("mv_jam_{ri}")))
-                                        .h(px(28.))
+                                        .h(self.spx(28.))
                                         .flex_shrink_0()
+                                        .max_w_full()
+                                        .overflow_hidden()
                                         .px_2p5()
                                         .rounded(px(7.))
                                         .bg(theme::with_alpha(accent, 0.16))
@@ -3287,7 +3335,7 @@ impl NoctuneApp {
                                             }
                                             cx.notify();
                                         }))
-                                        .child(icon(Icon::Wave, 11.5, accent).flex_shrink_0())
+                                        .child(icon(Icon::Wave, self.s(11.5), accent).flex_shrink_0())
                                         .child(
                                             div()
                                                 .text_xs()
@@ -3303,6 +3351,7 @@ impl NoctuneApp {
                     };
 
                     let util_actions = div()
+                        .min_w_0()
                         .max_w_full()
                         .flex()
                         .flex_wrap()
@@ -3312,7 +3361,7 @@ impl NoctuneApp {
                         .child(
                             div()
                                 .id(SharedString::from(format!("mv_copy_{ri}")))
-                                .size(px(28.))
+                                .size(self.spx(28.))
                                 .flex_shrink_0()
                                 .rounded(px(7.))
                                 .bg(surface_2)
@@ -3328,12 +3377,12 @@ impl NoctuneApp {
                                     this.show_toast("Ссылка на волну скопирована");
                                     cx.notify();
                                 }))
-                                .child(icon(Icon::Link, 12.5, theme::text_secondary())),
+                                .child(icon(Icon::Link, self.s(12.5), theme::text_secondary())),
                         )
                         .child(
                             div()
                                 .id(SharedString::from(format!("mv_ren_{ri}")))
-                                .size(px(28.))
+                                .size(self.spx(28.))
                                 .flex_shrink_0()
                                 .rounded(px(7.))
                                 .bg(surface_2)
@@ -3352,16 +3401,18 @@ impl NoctuneApp {
                                         cx,
                                     );
                                 }))
-                                .child(icon(Icon::Edit, 12.5, theme::text_secondary())),
+                                .child(icon(Icon::Edit, self.s(12.5), theme::text_secondary())),
                         )
                         .child(
                             div()
                                 .id(SharedString::from(format!("mv_exit_{ri}")))
-                                .h(px(28.))
+                                .h(self.spx(28.))
                                 .flex_shrink_0()
+                                .max_w_full()
+                                .overflow_hidden()
                                 .when(confirming_exit, |d| d.px_2p5().bg(theme::danger_red()))
                                 .when(!confirming_exit, |d| {
-                                    d.w(px(28.))
+                                    d.w(self.spx(28.))
                                         .bg(theme::with_alpha(theme::danger_red(), 0.14))
                                 })
                                 .rounded(px(7.))
@@ -3402,17 +3453,19 @@ impl NoctuneApp {
                                         .child("Точно?")
                                         .into_any_element()
                                 } else {
-                                    icon(Icon::Trash, 12.0, theme::white()).into_any_element()
+                                    icon(Icon::Trash, self.s(12.0), theme::white()).into_any_element()
                                 }),
                         );
 
+                    let has_primary = primary_actions.is_some();
                     let card_actions = div()
                         .w_full()
                         .min_w_0()
                         .flex()
                         .flex_wrap()
                         .items_center()
-                        .justify_between()
+                        .when(has_primary, |d| d.justify_between())
+                        .when(!has_primary, |d| d.justify_end())
                         .gap_1p5()
                         .when_some(primary_actions, |d, primary| d.child(primary))
                         .child(util_actions);
@@ -3542,22 +3595,55 @@ mod tests {
 
     #[test]
     fn multivibe_grid_cols_prevents_cramped_four_column_cards_on_desktop() {
-        // Screenshot-like 1024-1300px center pane with 4 rooms must NOT pack 4 narrow cards per row
+        // Standard 1024-1300px center pane with 4 rooms prefers a balanced 2×2 grid
         assert_eq!(multivibe_grid_cols(1024.0, 1.0, 4), 2);
         assert_eq!(multivibe_grid_cols(1200.0, 1.0, 4), 2);
         assert_eq!(multivibe_grid_cols(1300.0, 1.0, 4), 2);
-        // Ultrawide pane with ample room per card (>= 348px each) allows 4 columns
+        // Screenshot 2 exact geometry (~1680px center pane at 1.30x scale): 4 cols would overflow,
+        // so it switches cleanly to a 2×2 grid (~771px cards).
+        assert_eq!(multivibe_grid_cols(1680.0, 1.30, 4), 2);
+        // Ultrawide pane with ample room per card (>= 360px * scale each) allows 4 columns
         assert_eq!(multivibe_grid_cols(1600.0, 1.0, 4), 4);
+        assert_eq!(multivibe_grid_cols(2050.0, 1.30, 4), 4);
         // Narrow pane collapses cleanly to 1 column
         assert_eq!(multivibe_grid_cols(560.0, 1.0, 4), 1);
         assert_eq!(multivibe_grid_cols(360.0, 1.0, 4), 1);
-        // 3 rooms on 1200px uses 3 columns; 1 room always uses 1 column
+        assert_eq!(multivibe_grid_cols(260.0, 1.50, 4), 1);
+        // Non-finite or zero widths fail safe to 1 column
+        assert_eq!(multivibe_grid_cols(f32::NAN, 1.0, 4), 1);
+        assert_eq!(multivibe_grid_cols(1200.0, f32::NAN, 4), 2);
+        assert_eq!(multivibe_grid_cols(0.0, 1.0, 4), 1);
+        // 3 rooms on 1200px uses 3 columns; 1 or 0 rooms always uses 1 column
         assert_eq!(multivibe_grid_cols(1200.0, 1.0, 3), 3);
         assert_eq!(multivibe_grid_cols(1600.0, 1.0, 1), 1);
         assert_eq!(multivibe_grid_cols(1600.0, 1.0, 0), 1);
         // Higher UI scale reduces column count proportionally
         assert_eq!(multivibe_grid_cols(1600.0, 1.25, 4), 2);
         assert_eq!(multivibe_grid_cols(900.0, 1.50, 4), 1);
+        // Compact 0.75x scale allows 4 columns once >= 1170px center width
+        assert_eq!(multivibe_grid_cols(1200.0, 0.75, 4), 4);
+
+        // Invariant sweep: whenever cols > 1, every card is guaranteed >= 360 * scale wide.
+        for scale_pct in (75..=150).step_by(5) {
+            let scale = scale_pct as f32 / 100.0;
+            for cw in (260..=2400).step_by(20) {
+                let center_w = cw as f32;
+                for rooms in 1..=6 {
+                    let cols = multivibe_grid_cols(center_w, scale, rooms);
+                    assert!((1..=rooms.min(4)).contains(&cols));
+                    if cols > 1 {
+                        let avail_w = (center_w - 96.0 * scale).max(0.0);
+                        let gap = 10.0 * scale;
+                        let card_w = (avail_w - gap * (cols as f32 - 1.0)) / cols as f32;
+                        assert!(
+                            card_w + 0.01 >= 360.0 * scale,
+                            "card_w={card_w:.1} < min {} at center_w={center_w}, scale={scale}, rooms={rooms}, cols={cols}",
+                            360.0 * scale
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -3585,6 +3671,20 @@ mod tests {
         assert_eq!(
             jam_banner_status_detail(&host_partial_p2p),
             Some("напрямую: 1/3".to_string())
+        );
+
+        // Host with count + latency keeps both partial ratio and RTT without repeating "Прямое соединение"
+        let host_partial_rtt = JamSnapshot {
+            role: JamRole::Host,
+            transport: JamTransport::HybridP2p,
+            peer_count: 3,
+            p2p_peers: 2,
+            status: "Прямое соединение (2) · 14 мс".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(
+            jam_banner_status_detail(&host_partial_rtt),
+            Some("напрямую: 2/3 · 14 мс".to_string())
         );
 
         // Guest P2P with RTT keeps only latency, drops redundant "Прямое соединение"
@@ -3638,6 +3738,15 @@ mod tests {
             jam_banner_status_detail(&lan_host),
             Some("192.168.1.10:9876".to_string())
         );
+
+        let lan_plain = JamSnapshot {
+            role: JamRole::Host,
+            transport: JamTransport::LanWs,
+            peer_count: 1,
+            status: "Локальная сеть".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(jam_banner_status_detail(&lan_plain), None);
 
         // Nostr keeps status intact
         let nostr_host = JamSnapshot {

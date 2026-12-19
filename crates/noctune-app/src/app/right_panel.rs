@@ -16,11 +16,21 @@ thread_local! {
     static DJ_SETTINGS_OPEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-const QUEUE_BPM_ONLY_COL_W: f32 = 30.0;
-const QUEUE_BPM_CAMELOT_COL_W: f32 = 54.0;
+const QUEUE_BPM_COL_W: f32 = 30.0;
+const QUEUE_CAMELOT_COL_W: f32 = 24.0;
+const QUEUE_CAMELOT_GAP_W: f32 = 4.0;
+const QUEUE_BPM_TO_TRAILING_GAP_W: f32 = 6.0;
 const QUEUE_TRAILING_SLOT_W: f32 = 22.0;
+const QUEUE_ROW_PX_W: f32 = 6.0; // matches `.px_1p5()` (0.375rem = 6px * ui_scale)
+const QUEUE_REORD_GAP_W: f32 = 4.0;
 
-fn format_queue_dj_tag(bpm: f32, camelot: &str) -> Option<String> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct QueueDjCells {
+    bpm: String,
+    camelot: Option<String>,
+}
+
+fn parse_queue_dj_cells(bpm: f32, camelot: &str) -> Option<QueueDjCells> {
     if !bpm.is_finite() || bpm <= 0.0 {
         return None;
     }
@@ -29,32 +39,58 @@ fn format_queue_dj_tag(bpm: f32, camelot: &str) -> Option<String> {
         return None;
     }
     let cam = camelot.trim();
-    if cam.is_empty() {
-        Some(bpm_int.to_string())
-    } else {
-        Some(format!("{bpm_int} {cam}"))
-    }
+    Some(QueueDjCells {
+        bpm: bpm_int.to_string(),
+        camelot: (!cam.is_empty()).then(|| cam.to_string()),
+    })
 }
 
-fn queue_bpm_column_width(
-    queue: &[noctune_api::Track],
-    analyses: &std::collections::HashMap<String, noctune_audio::TrackDjAnalysis>,
-) -> f32 {
-    let mut has_bpm = false;
-    for tr in queue {
-        if let Some(a) = analyses.get(&tr.id)
-            && format_queue_dj_tag(a.bpm, &a.camelot).is_some()
-        {
-            has_bpm = true;
-            if !a.camelot.trim().is_empty() {
-                return QUEUE_BPM_CAMELOT_COL_W;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct QueueDjColumns {
+    show_bpm: bool,
+    show_camelot: bool,
+}
+
+impl QueueDjColumns {
+    fn from_queue(
+        queue: &[noctune_api::Track],
+        analyses: &std::collections::HashMap<String, noctune_audio::TrackDjAnalysis>,
+    ) -> Self {
+        let mut show_bpm = false;
+        let mut show_camelot = false;
+        for tr in queue {
+            if let Some(a) = analyses.get(&tr.id)
+                && let Some(cells) = parse_queue_dj_cells(a.bpm, &a.camelot)
+            {
+                show_bpm = true;
+                if cells.camelot.is_some() {
+                    show_camelot = true;
+                    break;
+                }
             }
         }
+        Self {
+            show_bpm,
+            show_camelot,
+        }
     }
-    if has_bpm {
-        QUEUE_BPM_ONLY_COL_W
-    } else {
-        0.0
+
+    /// Total unscaled width of the fixed right cluster (`BPM [+ Camelot] + trailing slot`).
+    fn right_cluster_width(self) -> f32 {
+        let mut w = QUEUE_TRAILING_SLOT_W;
+        if self.show_bpm {
+            w += QUEUE_BPM_COL_W + QUEUE_BPM_TO_TRAILING_GAP_W;
+            if self.show_camelot {
+                w += QUEUE_CAMELOT_GAP_W + QUEUE_CAMELOT_COL_W;
+            }
+        }
+        w
+    }
+
+    /// Unscaled right offset (inside `qrow_{i}`'s padding box) where the floating hover
+    /// `↑`/`↓` pill docks cleanly to the left of `right_cluster`.
+    fn reorder_overlay_right_offset(self) -> f32 {
+        QUEUE_ROW_PX_W + self.right_cluster_width() + QUEUE_REORD_GAP_W
     }
 }
 
@@ -2064,7 +2100,7 @@ impl NoctuneApp {
                 let q_bot_pad = (q_total - q_end) as f32 * q_row_h;
 
                 // Dedicated gap_0 container keeps total virtualized height invariant across q_start transitions
-                let bpm_col_w = queue_bpm_column_width(&self.ui.queue, &self.ui.dj_analyses);
+                let dj_cols = QueueDjColumns::from_queue(&self.ui.queue, &self.ui.dj_analyses);
                 let mut q_list = div().w_full().flex().flex_col().gap_0();
                 if q_top_pad > 0.5 {
                     q_list = q_list.child(div().h(px(q_top_pad)).flex_shrink_0());
@@ -2076,25 +2112,22 @@ impl NoctuneApp {
                     let upcoming = i > self.ui.queue_index;
                     let can_up = upcoming && i > self.ui.queue_index + 1;
                     let can_down = upcoming && i + 1 < q_total;
+                    let is_blocked_ym = self.is_track_blocked_by_ym(tr);
                     let is_blocked = !cur && noctune_core::PlayerCore::is_track_blocked_in_state(&self.ui, tr);
                     let is_ai = self.ui.ai_injected_ids.contains(&tr.id);
                     let row_grp = SharedString::from(format!("qrow_g_{i}"));
-                    let dj_tag = self
+                    let dj_cells = self
                         .ui
                         .dj_analyses
                         .get(&tr.id)
-                        .and_then(|a| format_queue_dj_tag(a.bpm, &a.camelot));
-                    let reorder_btn_count = usize::from(can_up) + usize::from(can_down);
-                    let reorder_w_scaled = self.s(
-                        reorder_btn_count as f32 * 20.0
-                            + if reorder_btn_count > 1 { 2.0 } else { 0.0 },
-                    );
-                    let reorder_gap_scaled = self.s(6.0);
+                        .and_then(|a| parse_queue_dj_cells(a.bpm, &a.camelot));
 
                     let trailing_slot = div()
                         .size(self.spx(QUEUE_TRAILING_SLOT_W))
                         .flex_shrink_0()
-                        .when(bpm_col_w > 0.0, |d| d.ml(self.spx(6.0)))
+                        .when(dj_cols.show_bpm, |d| {
+                            d.ml(self.spx(QUEUE_BPM_TO_TRAILING_GAP_W))
+                        })
                         .flex()
                         .items_center()
                         .justify_center()
@@ -2147,125 +2180,168 @@ impl NoctuneApp {
                         .flex_shrink_0()
                         .flex()
                         .items_center()
-                        .when(upcoming && (can_up || can_down), |d| {
+                        .when(dj_cols.show_bpm, |d| {
+                            let bpm_text = dj_cells.as_ref().map(|c| c.bpm.clone());
+                            let cam_text = dj_cells.as_ref().and_then(|c| c.camelot.clone());
                             d.child(
                                 div()
-                                    .id(SharedString::from(format!("qreord_{i}")))
-                                    .flex_shrink_0()
-                                    .min_w_0()
-                                    .w(px(0.))
-                                    .h(self.spx(20.))
-                                    .mr(px(0.))
-                                    .overflow_hidden()
-                                    .flex()
-                                    .items_center()
-                                    .gap_0p5()
-                                    .opacity(0.0)
-                                    .group_hover(row_grp.clone(), move |s| {
-                                        s.w(px(reorder_w_scaled))
-                                            .mr(px(reorder_gap_scaled))
-                                            .opacity(1.0)
-                                    })
-                                    .when(can_up, |r| {
-                                        r.child(
-                                            div()
-                                                .id(SharedString::from(format!("qup_{i}")))
-                                                .size(self.spx(20.))
-                                                .flex_shrink_0()
-                                                .rounded(px(5.))
-                                                .hover(|s| {
-                                                    s.bg(theme::bg_chip())
-                                                        .text_color(theme::white())
-                                                })
-                                                .active(|s| s.opacity(0.7))
-                                                .cursor_pointer()
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .text_xs()
-                                                .font_weight(FontWeight::BOLD)
-                                                .text_color(theme::text_muted())
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    |_, _, cx| cx.stop_propagation(),
-                                                )
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    cx.stop_propagation();
-                                                    if this.core.move_queue_item(i, i - 1) {
-                                                        let snap = this.core.state.read();
-                                                        this.ui.queue = snap.queue.clone();
-                                                        this.ui.queue_index = snap.queue_index;
-                                                        this.ui.queue_revision =
-                                                            snap.queue_revision;
-                                                        drop(snap);
-                                                        cx.notify();
-                                                    }
-                                                }))
-                                                .child("↑"),
-                                        )
-                                    })
-                                    .when(can_down, |r| {
-                                        r.child(
-                                            div()
-                                                .id(SharedString::from(format!("qdn_{i}")))
-                                                .size(self.spx(20.))
-                                                .flex_shrink_0()
-                                                .rounded(px(5.))
-                                                .hover(|s| {
-                                                    s.bg(theme::bg_chip())
-                                                        .text_color(theme::white())
-                                                })
-                                                .active(|s| s.opacity(0.7))
-                                                .cursor_pointer()
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .text_xs()
-                                                .font_weight(FontWeight::BOLD)
-                                                .text_color(theme::text_muted())
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    |_, _, cx| cx.stop_propagation(),
-                                                )
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    cx.stop_propagation();
-                                                    if this.core.move_queue_item(i, i + 1) {
-                                                        let snap = this.core.state.read();
-                                                        this.ui.queue = snap.queue.clone();
-                                                        this.ui.queue_index = snap.queue_index;
-                                                        this.ui.queue_revision =
-                                                            snap.queue_revision;
-                                                        drop(snap);
-                                                        cx.notify();
-                                                    }
-                                                }))
-                                                .child("↓"),
-                                        )
-                                    }),
-                            )
-                        })
-                        .when(bpm_col_w > 0.0, |d| {
-                            d.child(
-                                div()
-                                    .w(self.spx(bpm_col_w))
+                                    .w(self.spx(QUEUE_BPM_COL_W))
                                     .flex_shrink_0()
                                     .flex()
                                     .items_center()
                                     .justify_end()
                                     .overflow_hidden()
-                                    .when_some(dj_tag, |b, tag| {
+                                    .when_some(bpm_text, |b, bpm| {
                                         b.child(
                                             div()
                                                 .whitespace_nowrap()
                                                 .text_size(self.spx(10.0))
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .text_color(theme::accent_gold())
-                                                .child(tag),
+                                                .child(bpm),
                                         )
                                     }),
                             )
+                            .when(dj_cols.show_camelot, |d| {
+                                d.child(
+                                    div()
+                                        .w(self.spx(QUEUE_CAMELOT_COL_W))
+                                        .ml(self.spx(QUEUE_CAMELOT_GAP_W))
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .items_center()
+                                        .justify_end()
+                                        .overflow_hidden()
+                                        .when_some(cam_text, |b, cam| {
+                                            b.child(
+                                                div()
+                                                    .whitespace_nowrap()
+                                                    .text_size(self.spx(9.5))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(theme::accent_gold())
+                                                    .child(cam),
+                                            )
+                                        }),
+                                )
+                            })
                         })
                         .child(trailing_slot);
+
+                    // Floating hover-only reorder pill: positioned outside flex flow so BPM and
+                    // track titles never shift on hover, and `.invisible().group_hover(...visible())`
+                    // evaluates GroupHitboxes live on every paint frame (including wheel scroll).
+                    let reorder_overlay = if upcoming && (can_up || can_down) {
+                        Some(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .bottom_0()
+                                .right(self.spx(dj_cols.reorder_overlay_right_offset()))
+                                .flex()
+                                .items_center()
+                                .invisible()
+                                .group_hover(row_grp.clone(), |s| s.visible())
+                                .child(
+                                    div()
+                                        .px_0p5()
+                                        .py_0p5()
+                                        .rounded(px(6.))
+                                        .bg(theme::bg_popover())
+                                        .border_1()
+                                        .border_color(theme::hairline())
+                                        .flex()
+                                        .items_center()
+                                        .gap_0p5()
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation();
+                                        })
+                                        .when(can_up, |r| {
+                                            r.child(
+                                                div()
+                                                    .id(SharedString::from(format!("qup_{i}")))
+                                                    .size(self.spx(20.))
+                                                    .flex_shrink_0()
+                                                    .rounded(px(5.))
+                                                    .hover(|s| {
+                                                        s.bg(theme::bg_chip())
+                                                            .text_color(theme::white())
+                                                    })
+                                                    .active(|s| s.opacity(0.7))
+                                                    .cursor_pointer()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(theme::text_muted())
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        |_, _, cx| cx.stop_propagation(),
+                                                    )
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            if this.core.move_queue_item(i, i - 1) {
+                                                                let snap = this.core.state.read();
+                                                                this.ui.queue = snap.queue.clone();
+                                                                this.ui.queue_index =
+                                                                    snap.queue_index;
+                                                                this.ui.queue_revision =
+                                                                    snap.queue_revision;
+                                                                drop(snap);
+                                                                cx.notify();
+                                                            }
+                                                        },
+                                                    ))
+                                                    .child("↑"),
+                                            )
+                                        })
+                                        .when(can_down, |r| {
+                                            r.child(
+                                                div()
+                                                    .id(SharedString::from(format!("qdn_{i}")))
+                                                    .size(self.spx(20.))
+                                                    .flex_shrink_0()
+                                                    .rounded(px(5.))
+                                                    .hover(|s| {
+                                                        s.bg(theme::bg_chip())
+                                                            .text_color(theme::white())
+                                                    })
+                                                    .active(|s| s.opacity(0.7))
+                                                    .cursor_pointer()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(theme::text_muted())
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        |_, _, cx| cx.stop_propagation(),
+                                                    )
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            if this.core.move_queue_item(i, i + 1) {
+                                                                let snap = this.core.state.read();
+                                                                this.ui.queue = snap.queue.clone();
+                                                                this.ui.queue_index =
+                                                                    snap.queue_index;
+                                                                this.ui.queue_revision =
+                                                                    snap.queue_revision;
+                                                                drop(snap);
+                                                                cx.notify();
+                                                            }
+                                                        },
+                                                    ))
+                                                    .child("↓"),
+                                            )
+                                        }),
+                                ),
+                        )
+                    } else {
+                        None
+                    };
 
                     q_list = q_list.child(
                         div()
@@ -2277,6 +2353,7 @@ impl NoctuneApp {
                                 div()
                                     .id(SharedString::from(format!("qrow_{i}")))
                                     .group(row_grp.clone())
+                                    .relative()
                                     .h_full()
                                     .w_full()
                                     .overflow_hidden()
@@ -2285,13 +2362,16 @@ impl NoctuneApp {
                                     .gap_2()
                                     .px_1p5()
                                     .rounded(px(6.))
-                                    .when(self.is_track_blocked_by_ym(tr), |d| {
-                                        let red = theme::danger_red();
-                                        d.bg(theme::with_alpha(red, 0.11))
-                                            .border_1()
-                                            .border_color(theme::with_alpha(red, 0.36))
+                                    .border_1()
+                                    .border_color(if is_blocked_ym {
+                                        theme::with_alpha(theme::danger_red(), 0.36)
+                                    } else {
+                                        rgba(0x00000000).into()
                                     })
-                                    .when(!self.is_track_blocked_by_ym(tr) && cur, |d| {
+                                    .when(is_blocked_ym, |d| {
+                                        d.bg(theme::with_alpha(theme::danger_red(), 0.11))
+                                    })
+                                    .when(!is_blocked_ym && cur, |d| {
                                         d.bg(theme::bg_row_active())
                                     })
                                     .when(is_blocked, |d| d.opacity(0.45))
@@ -2340,7 +2420,7 @@ impl NoctuneApp {
                                                             .truncate()
                                                             .text_xs()
                                                             .font_weight(FontWeight::SEMIBOLD)
-                                                            .text_color(if self.is_track_blocked_by_ym(tr) {
+                                                            .text_color(if is_blocked_ym {
                                                                 theme::danger_red()
                                                             } else if cur {
                                                                 theme::accent_gold()
@@ -2349,7 +2429,7 @@ impl NoctuneApp {
                                                             })
                                                             .child(tr.display_title()),
                                                     )
-                                                    .when(self.is_track_blocked_by_ym(tr), |d| {
+                                                    .when(is_blocked_ym, |d| {
                                                         d.child(self.blocked_track_badge())
                                                     })
                                                     .when(is_ai, |d| {
@@ -2362,7 +2442,7 @@ impl NoctuneApp {
                                                                     theme::accent_secondary(),
                                                                     0.16,
                                                                 ))
-                                                                .text_size(px(9.5))
+                                                                .text_size(self.spx(9.5))
                                                                 .font_weight(FontWeight::BOLD)
                                                                 .text_color(theme::accent_secondary())
                                                                 .child("✦ AI"),
@@ -2379,7 +2459,8 @@ impl NoctuneApp {
                                                     .child(tr.artist_names()),
                                             ),
                                     )
-                                    .child(right_cluster),
+                                    .child(right_cluster)
+                                    .when_some(reorder_overlay, |d, pill| d.child(pill)),
                             ),
                     );
                 }
@@ -3007,32 +3088,84 @@ mod tests {
     }
 
     #[test]
-    fn format_queue_dj_tag_trims_empty_camelot_and_rejects_invalid_bpm() {
-        assert_eq!(format_queue_dj_tag(115.0, ""), Some("115".to_string()));
-        assert_eq!(format_queue_dj_tag(115.4, "   "), Some("115".to_string()));
-        assert_eq!(format_queue_dj_tag(127.6, "8A"), Some("128 8A".to_string()));
-        assert_eq!(format_queue_dj_tag(95.0, " 11B "), Some("95 11B".to_string()));
-        assert_eq!(format_queue_dj_tag(0.0, "8A"), None);
-        assert_eq!(format_queue_dj_tag(-120.0, ""), None);
-        assert_eq!(format_queue_dj_tag(0.2, ""), None);
-        assert_eq!(format_queue_dj_tag(f32::NAN, "8A"), None);
-        assert_eq!(format_queue_dj_tag(f32::INFINITY, ""), None);
+    fn parse_queue_dj_cells_splits_bpm_and_camelot_and_rejects_invalid_bpm() {
+        assert_eq!(
+            parse_queue_dj_cells(115.0, ""),
+            Some(QueueDjCells {
+                bpm: "115".into(),
+                camelot: None,
+            })
+        );
+        assert_eq!(
+            parse_queue_dj_cells(115.4, "   "),
+            Some(QueueDjCells {
+                bpm: "115".into(),
+                camelot: None,
+            })
+        );
+        assert_eq!(
+            parse_queue_dj_cells(127.6, "8A"),
+            Some(QueueDjCells {
+                bpm: "128".into(),
+                camelot: Some("8A".into()),
+            })
+        );
+        assert_eq!(
+            parse_queue_dj_cells(95.0, " 11B "),
+            Some(QueueDjCells {
+                bpm: "95".into(),
+                camelot: Some("11B".into()),
+            })
+        );
+        assert_eq!(parse_queue_dj_cells(0.0, "8A"), None);
+        assert_eq!(parse_queue_dj_cells(-120.0, ""), None);
+        assert_eq!(parse_queue_dj_cells(0.2, ""), None);
+        assert_eq!(parse_queue_dj_cells(f32::NAN, "8A"), None);
+        assert_eq!(parse_queue_dj_cells(f32::INFINITY, ""), None);
     }
 
     #[test]
-    fn queue_bpm_column_width_is_stable_across_empty_bpm_only_and_camelot_queues() {
+    fn queue_dj_columns_keep_separate_bpm_and_camelot_slots_and_exact_overlay_offset() {
         let queue = vec![dummy_track("1"), dummy_track("2"), dummy_track("3")];
         let mut analyses = HashMap::new();
-        assert_eq!(queue_bpm_column_width(&queue, &analyses), 0.0);
+
+        let empty = QueueDjColumns::from_queue(&queue, &analyses);
+        assert!(!empty.show_bpm && !empty.show_camelot);
+        assert_eq!(empty.right_cluster_width(), QUEUE_TRAILING_SLOT_W);
+        assert_eq!(
+            empty.reorder_overlay_right_offset(),
+            QUEUE_ROW_PX_W + QUEUE_TRAILING_SLOT_W + QUEUE_REORD_GAP_W
+        );
 
         analyses.insert("1".into(), dummy_analysis(0.0, ""));
         analyses.insert("2".into(), dummy_analysis(f32::NAN, "8A"));
-        assert_eq!(queue_bpm_column_width(&queue, &analyses), 0.0);
+        assert_eq!(QueueDjColumns::from_queue(&queue, &analyses), empty);
 
+        // BPM-only queue (e.g. Rotor Wave tracks without Camelot) allocates only BPM column
         analyses.insert("2".into(), dummy_analysis(115.0, ""));
-        assert_eq!(queue_bpm_column_width(&queue, &analyses), QUEUE_BPM_ONLY_COL_W);
+        let bpm_only = QueueDjColumns::from_queue(&queue, &analyses);
+        assert!(bpm_only.show_bpm && !bpm_only.show_camelot);
+        assert_eq!(
+            bpm_only.right_cluster_width(),
+            QUEUE_BPM_COL_W + QUEUE_BPM_TO_TRAILING_GAP_W + QUEUE_TRAILING_SLOT_W
+        );
 
+        // Mixed queue (BPM-only + Camelot tracks) allocates separate Camelot column so BPM digits
+        // stay in one fixed vertical column instead of shifting by Camelot text width.
         analyses.insert("3".into(), dummy_analysis(128.0, "8A"));
-        assert_eq!(queue_bpm_column_width(&queue, &analyses), QUEUE_BPM_CAMELOT_COL_W);
+        let mixed = QueueDjColumns::from_queue(&queue, &analyses);
+        assert!(mixed.show_bpm && mixed.show_camelot);
+        assert_eq!(
+            mixed.right_cluster_width(),
+            QUEUE_BPM_COL_W
+                + QUEUE_CAMELOT_GAP_W
+                + QUEUE_CAMELOT_COL_W
+                + QUEUE_BPM_TO_TRAILING_GAP_W
+                + QUEUE_TRAILING_SLOT_W
+        );
+        assert_eq!(
+            mixed.reorder_overlay_right_offset(),
+            QUEUE_ROW_PX_W + mixed.right_cluster_width() + QUEUE_REORD_GAP_W
+        );
     }
 }

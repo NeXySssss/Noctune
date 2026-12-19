@@ -1501,8 +1501,8 @@ impl NoctuneApp {
                     )
                 }),
         );
-        if !jam.status.is_empty() {
-            hdr = hdr.child(mut_t(jam.status.clone()));
+        if let Some(detail) = super::wave::jam_banner_status_detail(jam) {
+            hdr = hdr.child(mut_t(detail));
         }
 
         let mut sh = drawer().child(hdr);
