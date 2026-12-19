@@ -36,6 +36,7 @@ pub enum NavRoute {
     DjMix,
     Equalizer,
     Settings,
+    Profile,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -225,6 +226,7 @@ pub enum ChoiceValue {
     DjDuration(u8),
     MovePlaylist(String, Option<String>),
     NewPlaylistFolder(String),
+    CloudSyncBackend(noctune_cache::CloudSyncBackend),
 }
 
 #[derive(Clone)]
@@ -545,6 +547,16 @@ pub enum UiAction {
     CompleteOnboarding,
     OpenStylePicker,
     CopyAuthCode,
+    RefreshAccountProfile,
+    OpenExternalUrl(String),
+    OpenLibraryTab { tab: LibrarySubTab, artists_mode: bool },
+    OpenQrScanner,
+    SyncCloudNow,
+    PasteCloudSyncCode,
+    ToggleCloudAutoSync,
+    ToggleCloudSyncProfile,
+    RequestNotificationPermission,
+    RequestCameraPermission,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -687,6 +699,9 @@ pub struct MobileState {
     pub pending_detail_load: Option<PendingDetailLoad>,
     pub media_started: bool,
     pub service_status: Option<bool>,
+    pub notif_granted: Option<bool>,
+    pub camera_granted: Option<bool>,
+    pub notif_prompted_session: bool,
     pub metrics: Metrics,
     pub perf_summary: Option<String>,
 }
@@ -768,6 +783,9 @@ impl Default for MobileState {
             pending_detail_load: None,
             media_started: false,
             service_status: None,
+            notif_granted: None,
+            camera_granted: None,
+            notif_prompted_session: false,
             metrics: Metrics::default(),
             perf_summary: None,
         }

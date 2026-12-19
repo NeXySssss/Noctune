@@ -2884,6 +2884,40 @@ impl NoctuneApp {
                                                 .child(share_code),
                                         ),
                                 )
+                                .child(
+                                    div()
+                                        .id("mv_jam_qr_btn")
+                                        .h(px(26.))
+                                        .px_2p5()
+                                        .rounded(px(6.))
+                                        .bg(if self.jam_show_qr {
+                                            theme::with_alpha(accent, 0.22)
+                                        } else {
+                                            theme::bg_input()
+                                        })
+                                        .border_1()
+                                        .border_color(if self.jam_show_qr {
+                                            accent
+                                        } else {
+                                            theme::hairline()
+                                        })
+                                        .hover(|s| s.border_color(accent))
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.jam_show_qr = !this.jam_show_qr;
+                                            cx.notify();
+                                        }))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme::white())
+                                                .whitespace_nowrap()
+                                                .child("QR"),
+                                        ),
+                                )
                             })
                             .child(
                                 div()
@@ -2898,6 +2932,7 @@ impl NoctuneApp {
                                     .items_center()
                                     .gap_1()
                                     .on_click(cx.listener(|this, _, _, cx| {
+                                        this.jam_show_qr = false;
                                         this.core.stop_jam();
                                         cx.notify();
                                     }))
@@ -2911,7 +2946,44 @@ impl NoctuneApp {
                                             .child("Стоп Jam"),
                                     ),
                             ),
-                    ),
+                    )
+                    .when(self.jam_show_qr, |card| {
+                        if let Some(qr_uri) =
+                            noctune_cache::format_jam_pairing_uri(&jam.room_code, &jam.room_url)
+                            && let Some((side, modules)) = noctune_api::auth::encode_qr_matrix(&qr_uri)
+                        {
+                            card.child(
+                                div()
+                                    .w_full()
+                                    .pt_2()
+                                    .flex()
+                                    .items_center()
+                                    .gap_3()
+                                    .child(
+                                        div()
+                                            .w(px(144.))
+                                            .h(px(144.))
+                                            .p(px(8.))
+                                            .rounded(px(8.))
+                                            .bg(gpui::rgb(0xffffff))
+                                            .flex_shrink_0()
+                                            .child(super::auth::render_qr_canvas(
+                                                side,
+                                                std::sync::Arc::new(modules),
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .text_xs()
+                                            .text_color(theme::text_secondary())
+                                            .child("Отсканируй в Noctune на телефоне (Jam → Сканировать QR), чтобы мгновенно войти в комнату."),
+                                    ),
+                            )
+                        } else {
+                            card
+                        }
+                    }),
             )
         } else {
             None

@@ -1499,44 +1499,109 @@ impl NoctuneApp {
             };
             sh = sh.child(
                 div()
-                    .id("mod_jam_code_box")
                     .w_full()
-                    .px_3()
-                    .py_2()
-                    .rounded(px(8.))
-                    .bg(theme::bg_input())
-                    .border_1()
-                    .border_color(theme::hairline())
-                    .hover(|s| s.border_color(theme::with_alpha(theme::accent_gold(), 0.45)))
-                    .cursor_pointer()
                     .flex()
                     .items_center()
-                    .justify_between()
                     .gap_2()
-                    .on_click(cx.listener(move |t, _, _, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(copy_val.clone()));
-                        t.show_toast(copy_toast);
-                        cx.notify();
-                    }))
                     .child(
                         div()
+                            .id("mod_jam_code_box")
                             .flex_1()
                             .min_w_0()
-                            .truncate()
-                            .when(is_code, |d| {
-                                d.text_sm()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(theme::accent_gold())
-                            })
-                            .when(!is_code, |d| {
-                                d.text_xs()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(theme::white())
-                            })
-                            .child(share_val),
+                            .px_3()
+                            .py_2()
+                            .rounded(px(8.))
+                            .bg(theme::bg_input())
+                            .border_1()
+                            .border_color(theme::hairline())
+                            .hover(|s| s.border_color(theme::with_alpha(theme::accent_gold(), 0.45)))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .on_click(cx.listener(move |t, _, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(copy_val.clone()));
+                                t.show_toast(copy_toast);
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .when(is_code, |d| {
+                                        d.text_sm()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(theme::accent_gold())
+                                    })
+                                    .when(!is_code, |d| {
+                                        d.text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme::white())
+                                    })
+                                    .child(share_val),
+                            )
+                            .child(mut_t("Скопировать")),
                     )
-                    .child(mut_t("Нажми, чтобы скопировать")),
+                    .child(self.chip(
+                        "mod_jam_qr_toggle",
+                        if self.jam_show_qr { "Скрыть QR" } else { "QR" },
+                        None,
+                        cx.listener(|t, _, _, cx| {
+                            t.jam_show_qr = !t.jam_show_qr;
+                            cx.notify();
+                        }),
+                    )),
             );
+            if self.jam_show_qr
+                && let Some(qr_uri) =
+                    noctune_cache::format_jam_pairing_uri(&jam.room_code, &jam.room_url)
+                && let Some((side, modules)) = noctune_api::auth::encode_qr_matrix(&qr_uri)
+            {
+                sh = sh.child(
+                    div()
+                        .w_full()
+                        .p_3()
+                        .rounded(px(10.))
+                        .bg(theme::bg_recessed())
+                        .border_1()
+                        .border_color(theme::hairline())
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .child(
+                            div()
+                                .w(px(156.))
+                                .h(px(156.))
+                                .p(px(8.))
+                                .rounded(px(8.))
+                                .bg(gpui::rgb(0xffffff))
+                                .flex_shrink_0()
+                                .child(super::auth::render_qr_canvas(
+                                    side,
+                                    std::sync::Arc::new(modules),
+                                )),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(theme::white())
+                                        .child("Зайти в Jam с телефона"),
+                                )
+                                .child(mut_t(
+                                    "Открой в Noctune на телефоне вкладку Jam → «Сканировать QR» и наведи камеру.",
+                                )),
+                        ),
+                );
+            }
         }
 
         let ctrl = match jam.role {

@@ -1029,6 +1029,7 @@ impl NoctuneApiClient {
 
 pub fn parse_lrc(lrc: &str) -> Vec<LyricLine> {
     let mut lines = Vec::new();
+    let mut offset_secs = 0.0f64;
     for raw in lrc.lines() {
         let mut rest = raw.trim();
         let mut timestamps = Vec::new();
@@ -1043,6 +1044,14 @@ pub fn parse_lrc(lrc: &str) -> Vec<LyricLine> {
                 timestamps.push(mins * 60.0 + secs);
                 rest = rest[close + 1..].trim_start();
             } else {
+                // Support standard LRC `[offset:±ms]` header (positive shifts lyrics earlier).
+                if timestamps.is_empty()
+                    && let Some((key, val)) = tag.split_once(':')
+                    && key.trim().eq_ignore_ascii_case("offset")
+                    && let Ok(ms) = val.trim().parse::<f64>()
+                {
+                    offset_secs = ms / 1000.0;
+                }
                 // Stop if this leading tag is metadata like [ar:...] or malformed
                 if timestamps.is_empty() {
                     rest = "";
@@ -1054,7 +1063,7 @@ pub fn parse_lrc(lrc: &str) -> Vec<LyricLine> {
             let text = rest.trim();
             for t in timestamps {
                 lines.push(LyricLine {
-                    time_secs: t,
+                    time_secs: (t - offset_secs).max(0.0),
                     text: text.to_string(),
                 });
             }
@@ -1232,6 +1241,12 @@ mod tests {
         assert!((parsed[1].time_secs - 20.25).abs() < 1e-6);
         assert_eq!(parsed[2].text, "Repeated chorus");
         assert!((parsed[2].time_secs - 65.5).abs() < 1e-6);
+
+        let with_offset = "[offset:500]\n[00:10.00]Shifted earlier\n[00:00.20]Clamped to zero";
+        let shifted = parse_lrc(with_offset);
+        assert_eq!(shifted.len(), 2);
+        assert!((shifted[0].time_secs - 0.0).abs() < 1e-6);
+        assert!((shifted[1].time_secs - 9.5).abs() < 1e-6);
     }
 
     #[test]

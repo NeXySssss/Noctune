@@ -914,6 +914,7 @@ impl PlayerCore {
 
     pub(crate) fn broadcast_jam_state_if_host(&self) {
         if self.jam.snapshot().role == JamRole::Host {
+            *self.jam_last_heartbeat_at.write() = Some(std::time::Instant::now());
             self.jam.broadcast_host_state(self.build_jam_sync_msg());
         }
     }
@@ -921,8 +922,16 @@ impl PlayerCore {
     pub(crate) async fn handle_jam_event(self: &Arc<Self>, ev: jam::JamIncomingEvent) {
         match ev {
             jam::JamIncomingEvent::SnapshotChanged(snap) => {
-                self.state.write().jam = snap.clone();
+                let peer_joined_host = {
+                    let mut st = self.state.write();
+                    let prev_peers = st.jam.peer_count;
+                    st.jam = snap.clone();
+                    snap.role == JamRole::Host && snap.peer_count > prev_peers
+                };
                 self.emit(CoreNotification::JamUpdated(snap));
+                if peer_joined_host {
+                    self.broadcast_jam_state_if_host();
+                }
             }
             jam::JamIncomingEvent::GuestAddedTrack(track) => {
                 let title = track.display_title();
@@ -947,9 +956,14 @@ impl PlayerCore {
                 is_playing,
                 queue,
                 queue_index,
+                received_at,
             } => {
-                let synced_at = std::time::Instant::now();
-                let cur_pos = self.live_position_secs();
+                let queue_age = if is_playing {
+                    received_at.elapsed().as_secs_f64()
+                } else {
+                    0.0
+                };
+                let target_pos = position_secs + queue_age;
                 let (cur_track_id, cur_playing) = {
                     let st = self.state.read();
                     (
@@ -982,13 +996,13 @@ impl PlayerCore {
                             st.queue_index = new_idx;
                             st.queue_revision = st.queue_revision.wrapping_add(1);
                         }
-                        self.play_current_index_at(is_playing, position_secs).await;
+                        self.play_current_index_at(is_playing, target_pos).await;
                         // Compensate for guest track download / decoder startup time so both
-                        // listeners land on the exact same beat without a 0.0s intro blip!
+                        // listeners land on the exact same beat without an intro lag!
                         if is_playing {
-                            let elapsed = synced_at.elapsed().as_secs_f64();
-                            if elapsed >= 0.45 {
-                                self.seek_secs_internal(position_secs + elapsed).await;
+                            let total_elapsed = received_at.elapsed().as_secs_f64();
+                            if (total_elapsed - queue_age) >= 0.25 {
+                                self.seek_secs_internal(position_secs + total_elapsed).await;
                             }
                         }
                     } else {
@@ -1026,8 +1040,21 @@ impl PlayerCore {
                     } else if !is_playing && cur_playing {
                         self.pause_internal();
                     }
-                    if (cur_pos - position_secs).abs() >= 0.9 {
-                        self.seek_secs_internal(position_secs).await;
+                    let load_busy = self
+                        .loading_inflight
+                        .load(std::sync::atomic::Ordering::Acquire)
+                        > 0;
+                    if !load_busy {
+                        let expected_pos = if is_playing {
+                            position_secs + received_at.elapsed().as_secs_f64()
+                        } else {
+                            position_secs
+                        };
+                        let cur_pos = self.live_position_secs();
+                        let threshold = if is_playing { 0.55 } else { 0.20 };
+                        if (cur_pos - expected_pos).abs() >= threshold {
+                            self.seek_secs_internal(expected_pos).await;
+                        }
                     }
                 }
             }

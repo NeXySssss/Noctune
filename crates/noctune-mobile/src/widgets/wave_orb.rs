@@ -1,4 +1,5 @@
-//! Render the soft wave into one small reusable texture. Text, controls and scrolling stay native.
+//! Crisp analytical GPU wave field for the Home hero card.
+//! Zero CPU texture blits, resolution-independent at any DPI, and 0 FPS while idle.
 
 use crate::state::render_snapshot;
 use makepad_widgets::*;
@@ -9,9 +10,109 @@ script_mod! {
 
     set_type_default() do #(DrawWaveOrb::script_shader(vm)){
         ..mod.draw.DrawQuad
-        orb: texture_2d(float)
+        phase: 0.0
+        energy: 0.0
+        classic_mode: 0.0
+        accent_col: #xff6b2c
+        secondary_col: #x38d9a9
         pixel: fn() {
-            return self.orb.sample(self.pos)
+            let size = max(self.rect_size, vec2(1.0, 1.0))
+            let p = self.pos * size
+            let accent = self.accent_col.rgb
+            let secondary = self.secondary_col.rgb
+            let t = self.phase
+            let e = clamp(self.energy, 0.0, 1.0)
+
+            if self.classic_mode > 0.5 {
+                let center = vec2(size.x * 0.5, size.y * 0.44)
+                let d = p - center
+                let dist = length(d)
+                let dir = d / max(dist, 0.001)
+                let scale = max(min(size.x, size.y), 80.0)
+
+                let c1 = cos(t * 0.8)
+                let s1 = sin(t * 0.8)
+                let drift = vec2(c1, s1) * (scale * 0.06 * (0.3 + e))
+                let d_warm = length(p - (center + drift))
+                let d_cool = length(p - (center - drift * 1.3))
+
+                let warm_glow = exp(-d_warm * d_warm / (scale * scale * 0.34)) * (0.42 + 0.14 * e)
+                let cool_glow = exp(-d_cool * d_cool / (scale * scale * 0.55)) * (0.24 + 0.08 * e)
+
+                let r1 = scale * (0.28 + 0.015 * e * sin(t * 2.2))
+                let r2 = scale * (0.42 + 0.02 * e * cos(t * 1.7))
+                let arc1 = smoothstep(-0.35, 0.85, dir.x * c1 + dir.y * s1)
+                let arc2 = smoothstep(-0.20, 0.90, -dir.x * s1 + dir.y * c1)
+
+                let ring1 = (1.0 - smoothstep(0.0, 1.35, abs(dist - r1))) * (0.10 + 0.36 * arc1)
+                let ring2 = (1.0 - smoothstep(0.0, 1.25, abs(dist - r2))) * (0.06 + 0.20 * arc2)
+
+                let col = accent * (warm_glow + ring1) + secondary * (cool_glow + ring2 * 0.7)
+                let alpha = clamp(warm_glow * 0.85 + cool_glow * 0.65 + ring1 + ring2, 0.0, 0.92)
+                return vec4(col, alpha)
+            }
+
+            // Monolith editorial wave: crisp vinyl-inspired orbital rings centered on the right Play disc
+            let center = vec2(size.x - 49.0, size.y * 0.5)
+            let d = p - center
+            let dist = length(d)
+            let dir = d / max(dist, 0.001)
+
+            // Smooth atmospheric gradient bleeding softly from the Play disc across the matte card
+            let core_glow = exp(-dist * dist / (76.0 * 76.0)) * (0.34 + 0.14 * e)
+            let wide_glow = exp(-dist * dist / (190.0 * 190.0)) * (0.16 + 0.06 * e)
+
+            // Subtle breathing amplitude while playing
+            let breath = sin(t * 2.1) * (1.8 * e)
+            let r1 = 37.0 + breath * 0.6
+            let r2 = 54.0 + breath * 1.0
+            let r3 = 74.0 + breath * 1.3
+            let r4 = 98.0
+
+            let c1 = cos(t * 0.85 - 0.6)
+            let s1 = sin(t * 0.85 - 0.6)
+            let c2 = cos(-t * 0.55 + 1.4)
+            let s2 = sin(-t * 0.55 + 1.4)
+
+            // Smooth glowing arc segments (zero atan seam, crisp sub-pixel 1.2dp strokes)
+            let arc1 = smoothstep(-0.25, 0.82, dir.x * c1 + dir.y * s1)
+            let arc2 = smoothstep(0.05, 0.92, dir.x * c2 + dir.y * s2)
+
+            let stroke1 = 1.0 - smoothstep(0.0, 1.45, abs(dist - r1))
+            let halo1 = exp(-abs(dist - r1) * 0.24) * 0.14 * arc1 * (0.65 + 0.55 * e)
+            let ring1 = stroke1 * (0.12 + 0.58 * arc1) + halo1
+
+            let stroke2 = 1.0 - smoothstep(0.0, 1.20, abs(dist - r2))
+            let ring2 = stroke2 * (0.07 + 0.26 * arc2)
+
+            let stroke3 = 1.0 - smoothstep(0.0, 1.05, abs(dist - r3))
+            let ring3 = stroke3 * (0.045 + 0.08 * arc1)
+
+            let stroke4 = 1.0 - smoothstep(0.0, 1.0, abs(dist - r4))
+            let ring4 = stroke4 * 0.03
+
+            let warm_ivory = vec3(0.953, 0.937, 0.910)
+            let col = accent * (core_glow + wide_glow + ring1 + ring2 * 0.85)
+                + warm_ivory * (ring3 + ring4 + stroke1 * arc1 * 0.16)
+            let alpha = clamp(core_glow + wide_glow + ring1 + ring2 + ring3 + ring4, 0.0, 0.95)
+
+            // Match WaveHero's 18dp rounded top corners (inset 1dp inside 1dp hairline border)
+            // and softly dissolve the bottom edge into #111114 so there is no horizontal seam.
+            let cr = 17.5
+            let mut corner_mask = 1.0
+            if p.y < cr {
+                if p.x < cr {
+                    corner_mask = 1.0 - smoothstep(cr - 1.2, cr + 0.3, length(p - vec2(cr, cr)))
+                } else if p.x > size.x - cr {
+                    corner_mask = 1.0 - smoothstep(cr - 1.2, cr + 0.3, length(p - vec2(size.x - cr, cr)))
+                }
+            }
+            let edge_mask = smoothstep(0.5, 2.0, p.x)
+                * smoothstep(0.5, 2.0, size.x - p.x)
+                * smoothstep(0.5, 2.0, p.y)
+            let bottom_fade = smoothstep(0.0, 34.0, size.y - p.y)
+            let mask = corner_mask * edge_mask * bottom_fade
+            return vec4(col * mask, alpha * mask)
         }
     }
 
@@ -27,6 +128,16 @@ script_mod! {
 pub struct DrawWaveOrb {
     #[deref]
     draw_super: DrawQuad,
+    #[live]
+    phase: f32,
+    #[live]
+    energy: f32,
+    #[live]
+    classic_mode: f32,
+    #[live]
+    accent_col: Vec4f,
+    #[live]
+    secondary_col: Vec4f,
 }
 
 #[derive(Script, ScriptHook, Widget)]
@@ -40,12 +151,8 @@ pub struct WaveOrb {
     #[redraw]
     #[live]
     draw_bg: DrawWaveOrb,
-    #[rust]
-    texture: Option<Texture>,
     #[live]
     classic: bool,
-    #[rust]
-    last_sample: Option<(f32, f32)>,
     #[rust]
     time: f32,
     #[rust]
@@ -58,85 +165,6 @@ pub struct WaveOrb {
     next_frame: NextFrame,
     #[rust]
     area: Area,
-}
-
-// The glow is deliberately diffuse. Filtering a 72 x 72 premultiplied
-// texture avoids evaluating angular harmonics for a million pixels every
-// time the feed scrolls, even on a paused track.
-const SIDE: usize = 72;
-
-fn fade(a: f32, b: f32, x: f32) -> f32 {
-    let v = ((x - a) / (b - a)).clamp(0.0, 1.0);
-    1.0 - v * v * (3.0 - 2.0 * v)
-}
-
-fn paint_glow(pixels: &mut [u32], t: f32, aspect: f32, classic: bool) {
-    let (sin, cos) = t.sin_cos();
-    let (sin3, cos3) = (t * 1.3).sin_cos();
-    let (sin1, cos1) = (t * 0.37).sin_cos();
-    let scale_x = aspect.max(1.0) * 1.06;
-    let scale_y = (1.0 / aspect).max(1.0) * 1.06;
-    let coord = |i: usize| (2.0 * i as f32 + 1.0) / SIDE as f32 - 1.0;
-    for (row, line) in pixels.chunks_exact_mut(SIDE).enumerate() {
-        let v = coord(row);
-        let edge = fade(0.62, 1.0, v.abs());
-        let y = (v + 0.08) * scale_y;
-        for (i, pixel) in line.iter_mut().enumerate() {
-            let x = coord(i) * scale_x;
-            let radius = (x*x + y*y).sqrt();
-            if radius >= 1.04 {
-                *pixel = 0;
-                continue;
-            }
-            let inv = radius.max(0.025).recip();
-            let (nx, ny) = (x * inv, y * inv);
-            let (x2, y2) = (nx * nx - ny * ny, 2.0 * nx * ny);
-            let s4 = 2.0 * x2 * y2 * cos + (x2 * x2 - y2 * y2) * sin;
-            let c3 = (x2 * nx - y2 * ny) * cos3 + (x2 * ny + y2 * nx) * sin3;
-            let r = radius + 0.055 * s4 + 0.037 * c3;
-            let heat = fade(0.17, 0.73, r + 0.075 * (y2 * cos + x2 * sin));
-            let rim = 0.5 + 0.45 * (ny * cos1 + nx * sin1);
-            let core = 0.5 + 0.5 * (nx * cos + ny * sin);
-            if classic {
-                let alpha = fade(0.42, 0.94, r) * edge * 255.0;
-                let channel = |cold: f32, hot: f32| ((cold + heat * (hot - cold)) * alpha).round() as u32;
-                *pixel = (alpha.round() as u32) << 24
-                    | channel(0.62 + 0.38 * rim, 1.0) << 16
-                    | channel(0.02 + 0.14 * rim, 0.52 + 0.27 * core) << 8
-                    | channel(0.52 - 0.34 * rim, 0.08 + 0.07 * core);
-                continue;
-            }
-            let rim_r = 0.290 + 0.490 * rim;
-            let rim_g = 0.094 + 0.146 * rim;
-            let rim_b = 0.051 + 0.029 * rim;
-            let core_r = 1.0;
-            let core_g = 0.420 + 0.184 * core;
-            let core_b = 0.173 + 0.129 * core;
-
-            let mask = fade(0.42, 0.94, r) * edge;
-            let ring_fade = fade(0.70, 0.98, radius);
-            let ring_outer = fade(0.014, 0.036, (radius - 0.72).abs()) * 0.08 * ring_fade;
-            let ring_inner = fade(0.012, 0.032, (radius - 0.48).abs()) * 0.22 * ring_fade;
-
-            let alpha_f = (mask + ring_outer + ring_inner).clamp(0.0, 1.0);
-            let col_r = ((rim_r + heat * (core_r - rim_r)) * mask + ring_outer + ring_inner)
-                .clamp(0.0, alpha_f);
-            let col_g = ((rim_g + heat * (core_g - rim_g)) * mask
-                + 0.94 * ring_outer
-                + 0.420 * ring_inner)
-                .clamp(0.0, alpha_f);
-            let col_b = ((rim_b + heat * (core_b - rim_b)) * mask
-                + 0.91 * ring_outer
-                + 0.173 * ring_inner)
-                .clamp(0.0, alpha_f);
-
-            let a = (alpha_f * 255.0).round() as u32;
-            let pr = ((col_r * 255.0).round() as u32).min(a);
-            let pg = ((col_g * 255.0).round() as u32).min(a);
-            let pb = ((col_b * 255.0).round() as u32).min(a);
-            *pixel = (a << 24) | (pr << 16) | (pg << 8) | pb;
-        }
-    }
 }
 
 impl WaveOrb {
@@ -196,7 +224,7 @@ impl Widget for WaveOrb {
             let dt = Self::step_dt(&mut self.last_time, ne.time);
             let target = if is_playing { 1.0 } else { 0.0 };
             self.active += (target - self.active) * (1.0 - (-6.0 * dt).exp());
-            self.time += dt * (0.50 + self.active * 0.56);
+            self.time = (self.time + dt * (0.42 + self.active * 0.58)) % std::f32::consts::TAU;
 
             if !is_playing && self.active < 0.005 {
                 self.active = 0.0;
@@ -218,13 +246,14 @@ impl Widget for WaveOrb {
             cx.walk_turtle_with_area(&mut self.area, walk);
             return DrawStep::done();
         }
-        let (visible, foreground, reduce_motion, is_playing) = {
+        let (visible, foreground, reduce_motion, is_playing, palette) = {
             let snap = render_snapshot().read();
             (
                 snap.wave_visible,
                 snap.foreground,
                 snap.reduce_motion,
                 snap.is_playing,
+                snap.palette,
             )
         };
         if !self.animating
@@ -238,22 +267,11 @@ impl Widget for WaveOrb {
         cx.begin_turtle(walk, self.layout);
         let rect = cx.turtle().rect();
         if rect.size.x > 0.0 && rect.size.y > 0.0 {
-            let aspect = (rect.size.x / rect.size.y) as f32;
-            let texture = self.texture.get_or_insert_with(|| {
-                Texture::new_with_format(cx, TextureFormat::VecBGRAu8_32 {
-                    width: SIDE,
-                    height: SIDE,
-                    data: Some(vec![0; SIDE * SIDE]),
-                    updated: TextureUpdated::Full,
-                })
-            });
-            if self.last_sample != Some((self.time, aspect)) {
-                let mut pixels = texture.take_vec_u32(cx);
-                paint_glow(&mut pixels, self.time, aspect, self.classic);
-                texture.put_back_vec_u32(cx, pixels, None);
-                self.last_sample = Some((self.time, aspect));
-            }
-            self.draw_bg.draw_vars.set_texture(0, texture);
+            self.draw_bg.phase = self.time;
+            self.draw_bg.energy = self.active;
+            self.draw_bg.classic_mode = if self.classic { 1.0 } else { 0.0 };
+            self.draw_bg.accent_col = palette.accent_primary;
+            self.draw_bg.secondary_col = palette.accent_secondary;
             self.draw_bg.draw_abs(cx, rect);
         }
         cx.end_turtle_with_area(&mut self.area);
@@ -264,23 +282,6 @@ impl Widget for WaveOrb {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn texture_is_premultiplied_and_stable_at_rest() {
-        let mut pixels = vec![0; SIDE * SIDE];
-        paint_glow(&mut pixels, 0.0, 1.0, false);
-        let first = pixels.clone();
-        assert_eq!(pixels[0], 0);
-        assert_eq!(pixels[SIDE * SIDE / 2 + SIDE / 2] >> 24, 255);
-        for &pixel in &pixels {
-            let a = pixel >> 24;
-            assert!([0, 8, 16].into_iter().all(|shift| (pixel >> shift) & 255 <= a));
-        }
-        paint_glow(&mut pixels, 0.0, 1.0, false);
-        assert_eq!(first, pixels);
-        paint_glow(&mut pixels, 1.0, 1.0, false);
-        assert_ne!(first, pixels);
-    }
 
     #[test]
     fn paused_orb_stops_scheduling_frames_once_settled() {

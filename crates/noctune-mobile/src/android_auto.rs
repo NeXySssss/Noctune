@@ -95,6 +95,7 @@ pub(crate) fn notify_or_start_playback_service() -> anyhow::Result<()> {
 pub(crate) enum Destination<'a> {
     Notifications,
     Login(&'a str),
+    ExternalUrl(&'a str),
 }
 
 pub(crate) fn open_activity(destination: Destination<'_>) -> anyhow::Result<()> {
@@ -109,30 +110,57 @@ pub(crate) fn open_activity(destination: Destination<'_>) -> anyhow::Result<()> 
         let context = unsafe { JObject::from_raw(ctx.context().cast()) };
         let action = env.new_string(match destination {
             Destination::Notifications => "android.settings.APP_NOTIFICATION_SETTINGS",
-            Destination::Login(_) => "android.intent.action.VIEW",
+            Destination::Login(_) | Destination::ExternalUrl(_) => "android.intent.action.VIEW",
         })?;
-        let intent = env.new_object("android/content/Intent", "(Ljava/lang/String;)V",
-                                    &[JValue::Object(&action)])?;
+        let intent = env.new_object(
+            "android/content/Intent",
+            "(Ljava/lang/String;)V",
+            &[JValue::Object(&action)],
+        )?;
         match destination {
             Destination::Notifications => {
                 let key = env.new_string("android.provider.extra.APP_PACKAGE")?;
-                let package = env.call_method(&context, "getPackageName", "()Ljava/lang/String;", &[])?.l()?;
-                env.call_method(&intent, "putExtra",
+                let package = env
+                    .call_method(&context, "getPackageName", "()Ljava/lang/String;", &[])?
+                    .l()?;
+                env.call_method(
+                    &intent,
+                    "putExtra",
                     "(Ljava/lang/String;Ljava/lang/String;)Landroid/content/Intent;",
-                    &[JValue::Object(&key), JValue::Object(&package)])?;
+                    &[JValue::Object(&key), JValue::Object(&package)],
+                )?;
             }
-            Destination::Login(url) => {
+            Destination::Login(url) | Destination::ExternalUrl(url) => {
                 let link = env.new_string(url)?;
-                let uri = env.call_static_method("android/net/Uri", "parse",
-                    "(Ljava/lang/String;)Landroid/net/Uri;", &[JValue::Object(&link)])?.l()?;
-                env.call_method(&intent, "setData", "(Landroid/net/Uri;)Landroid/content/Intent;",
-                    &[JValue::Object(&uri)])?;
+                let uri = env
+                    .call_static_method(
+                        "android/net/Uri",
+                        "parse",
+                        "(Ljava/lang/String;)Landroid/net/Uri;",
+                        &[JValue::Object(&link)],
+                    )?
+                    .l()?;
+                env.call_method(
+                    &intent,
+                    "setData",
+                    "(Landroid/net/Uri;)Landroid/content/Intent;",
+                    &[JValue::Object(&uri)],
+                )?;
             }
         }
         // FLAG_ACTIVITY_NEW_TASK is required when launching from an Application.
-        env.call_method(&intent, "addFlags", "(I)Landroid/content/Intent;", &[JValue::Int(0x10000000)])?;
-        env.call_method(&context, "startActivity", "(Landroid/content/Intent;)V",
-            &[JValue::Object(&intent)])?;
+        env.call_method(
+            &intent,
+            "addFlags",
+            "(I)Landroid/content/Intent;",
+            &[JValue::Int(0x10000000)],
+        )?;
+        env.call_method(
+            &context,
+            "startActivity",
+            "(Landroid/content/Intent;)V",
+            &[JValue::Object(&intent)],
+        )?;
         Ok(())
     });
     if env.exception_check()? {
@@ -140,6 +168,255 @@ pub(crate) fn open_activity(destination: Destination<'_>) -> anyhow::Result<()> 
         anyhow::bail!("Android could not open this activity");
     }
     Ok(result?)
+}
+
+pub(crate) fn check_permission_granted(permission: &str) -> bool {
+    use jni::objects::{JObject, JValue};
+    if !runtime::has_android_context() {
+        return true;
+    }
+    let ctx = ndk_context::android_context();
+    // SAFETY: application context and JavaVM live for the process lifetime.
+    let Ok(vm) = (unsafe { jni::JavaVM::from_raw(ctx.vm().cast()) }) else {
+        return true;
+    };
+    let Ok(mut env) = vm.attach_current_thread() else {
+        return true;
+    };
+    let granted = env
+        .with_local_frame(16, |env| -> jni::errors::Result<bool> {
+            let context = unsafe { JObject::from_raw(ctx.context().cast()) };
+            let sdk = env
+                .get_static_field("android/os/Build$VERSION", "SDK_INT", "I")?
+                .i()?;
+            if permission == "android.permission.POST_NOTIFICATIONS" && sdk < 33 {
+                let svc_name = env.new_string("notification")?;
+                let mgr = env
+                    .call_method(
+                        &context,
+                        "getSystemService",
+                        "(Ljava/lang/String;)Ljava/lang/Object;",
+                        &[JValue::Object(&svc_name)],
+                    )?
+                    .l()?;
+                if mgr.is_null() {
+                    return Ok(true);
+                }
+                return env
+                    .call_method(&mgr, "areNotificationsEnabled", "()Z", &[])?
+                    .z();
+            }
+            let perm_str = env.new_string(permission)?;
+            let code = env
+                .call_method(
+                    &context,
+                    "checkSelfPermission",
+                    "(Ljava/lang/String;)I",
+                    &[JValue::Object(&perm_str)],
+                )?
+                .i()?;
+            if code != 0 {
+                return Ok(false);
+            }
+            if permission == "android.permission.POST_NOTIFICATIONS" {
+                let svc_name = env.new_string("notification")?;
+                let mgr = env
+                    .call_method(
+                        &context,
+                        "getSystemService",
+                        "(Ljava/lang/String;)Ljava/lang/Object;",
+                        &[JValue::Object(&svc_name)],
+                    )?
+                    .l()?;
+                if !mgr.is_null() {
+                    return env
+                        .call_method(&mgr, "areNotificationsEnabled", "()Z", &[])?
+                        .z();
+                }
+            }
+            Ok(true)
+        })
+        .unwrap_or(true);
+    if env.exception_check().unwrap_or(false) {
+        let _ = env.exception_clear();
+    }
+    granted
+}
+
+pub(crate) fn request_runtime_permission(
+    permission: &str,
+    fallback_settings: bool,
+) -> anyhow::Result<()> {
+    use jni::objects::{JObject, JValue};
+    anyhow::ensure!(runtime::has_android_context(), "No Android context");
+    let ctx = ndk_context::android_context();
+    // SAFETY: application context and JavaVM live for the process lifetime.
+    let vm = unsafe { jni::JavaVM::from_raw(ctx.vm().cast()) }?;
+    let mut env = vm.attach_current_thread()?;
+    let res = env.with_local_frame(16, |env| -> jni::errors::Result<()> {
+        let context = unsafe { JObject::from_raw(ctx.context().cast()) };
+        let intent = env.new_object("android/content/Intent", "()V", &[])?;
+        let pkg = env
+            .call_method(&context, "getPackageName", "()Ljava/lang/String;", &[])?
+            .l()?;
+        let cls = env.new_string("ru.nexys.ymrust.NoctunePermissionActivity")?;
+        env.call_method(
+            &intent,
+            "setClassName",
+            "(Ljava/lang/String;Ljava/lang/String;)Landroid/content/Intent;",
+            &[JValue::Object(&pkg), JValue::Object(&cls)],
+        )?;
+        let k_perm = env.new_string("noctune_permission")?;
+        let v_perm = env.new_string(permission)?;
+        env.call_method(
+            &intent,
+            "putExtra",
+            "(Ljava/lang/String;Ljava/lang/String;)Landroid/content/Intent;",
+            &[JValue::Object(&k_perm), JValue::Object(&v_perm)],
+        )?;
+        let k_fb = env.new_string("noctune_fallback_settings")?;
+        env.call_method(
+            &intent,
+            "putExtra",
+            "(Ljava/lang/String;Z)Landroid/content/Intent;",
+            &[JValue::Object(&k_fb), JValue::Bool(u8::from(fallback_settings))],
+        )?;
+        env.call_method(
+            &intent,
+            "addFlags",
+            "(I)Landroid/content/Intent;",
+            &[JValue::Int(0x10000000)],
+        )?;
+        env.call_method(
+            &context,
+            "startActivity",
+            "(Landroid/content/Intent;)V",
+            &[JValue::Object(&intent)],
+        )?;
+        Ok(())
+    });
+    if env.exception_check()? {
+        env.exception_clear()?;
+        anyhow::bail!("Failed to start NoctunePermissionActivity");
+    }
+    Ok(res?)
+}
+
+pub(crate) fn open_qr_scanner() -> anyhow::Result<()> {
+    use jni::objects::{JObject, JValue};
+    anyhow::ensure!(runtime::has_android_context(), "No Android context");
+    let ctx = ndk_context::android_context();
+    // SAFETY: application context and JavaVM live for the process lifetime.
+    let vm = unsafe { jni::JavaVM::from_raw(ctx.vm().cast()) }?;
+    let mut env = vm.attach_current_thread()?;
+    let res = env.with_local_frame(16, |env| -> jni::errors::Result<()> {
+        let context = unsafe { JObject::from_raw(ctx.context().cast()) };
+        let intent = env.new_object("android/content/Intent", "()V", &[])?;
+        let pkg = env
+            .call_method(&context, "getPackageName", "()Ljava/lang/String;", &[])?
+            .l()?;
+        let cls = env.new_string("ru.nexys.ymrust.NoctuneQrScannerActivity")?;
+        env.call_method(
+            &intent,
+            "setClassName",
+            "(Ljava/lang/String;Ljava/lang/String;)Landroid/content/Intent;",
+            &[JValue::Object(&pkg), JValue::Object(&cls)],
+        )?;
+        env.call_method(
+            &intent,
+            "addFlags",
+            "(I)Landroid/content/Intent;",
+            &[JValue::Int(0x10000000)],
+        )?;
+        env.call_method(
+            &context,
+            "startActivity",
+            "(Landroid/content/Intent;)V",
+            &[JValue::Object(&intent)],
+        )?;
+        Ok(())
+    });
+    if env.exception_check()? {
+        env.exception_clear()?;
+        anyhow::bail!("Failed to start NoctuneQrScannerActivity");
+    }
+    Ok(res?)
+}
+
+pub(crate) fn read_clipboard_text() -> Option<String> {
+    use jni::objects::{JObject, JString, JValue};
+    if !runtime::has_android_context() {
+        return None;
+    }
+    let ctx = ndk_context::android_context();
+    // SAFETY: application context and JavaVM live for the process lifetime.
+    let vm = unsafe { jni::JavaVM::from_raw(ctx.vm().cast()) }.ok()?;
+    let mut env = vm.attach_current_thread().ok()?;
+    let out = env
+        .with_local_frame(16, |env| -> jni::errors::Result<Option<String>> {
+            let context = unsafe { JObject::from_raw(ctx.context().cast()) };
+            let svc_name = env.new_string("clipboard")?;
+            let mgr = env
+                .call_method(
+                    &context,
+                    "getSystemService",
+                    "(Ljava/lang/String;)Ljava/lang/Object;",
+                    &[JValue::Object(&svc_name)],
+                )?
+                .l()?;
+            if mgr.is_null() {
+                return Ok(None);
+            }
+            let has_clip = env
+                .call_method(&mgr, "hasPrimaryClip", "()Z", &[])?
+                .z()?;
+            if !has_clip {
+                return Ok(None);
+            }
+            let clip = env
+                .call_method(&mgr, "getPrimaryClip", "()Landroid/content/ClipData;", &[])?
+                .l()?;
+            if clip.is_null() {
+                return Ok(None);
+            }
+            let count = env.call_method(&clip, "getItemCount", "()I", &[])?.i()?;
+            if count <= 0 {
+                return Ok(None);
+            }
+            let item = env
+                .call_method(
+                    &clip,
+                    "getItemAt",
+                    "(I)Landroid/content/ClipData$Item;",
+                    &[JValue::Int(0)],
+                )?
+                .l()?;
+            if item.is_null() {
+                return Ok(None);
+            }
+            let seq = env
+                .call_method(
+                    &item,
+                    "coerceToText",
+                    "(Landroid/content/Context;)Ljava/lang/CharSequence;",
+                    &[JValue::Object(&context)],
+                )?
+                .l()?;
+            if seq.is_null() {
+                return Ok(None);
+            }
+            let str_obj = env
+                .call_method(&seq, "toString", "()Ljava/lang/String;", &[])?
+                .l()?;
+            let text = read_jstring(env, JString::from(str_obj));
+            Ok((!text.trim().is_empty()).then_some(text))
+        })
+        .ok()
+        .flatten();
+    if env.exception_check().unwrap_or(false) {
+        let _ = env.exception_clear();
+    }
+    out
 }
 
 fn read_jstring(env: &mut JNIEnv, s: JString) -> String {
@@ -297,5 +574,75 @@ pub extern "system" fn Java_ru_nexys_ymrust_YmAutoMediaService_nativeMediaAction
     };
     if let Some(c) = cmd {
         let _ = mobile_bridge::send_command(c);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_ru_nexys_ymrust_NoctunePermissionActivity_nativeOnPermissionResult(
+    mut env: JNIEnv,
+    _class: JClass,
+    permission: JString,
+    granted: jni::sys::jint,
+) {
+    let perm = read_jstring(&mut env, permission);
+    crate::qr_scan::push_platform_event(crate::qr_scan::PlatformEvent::PermissionResult {
+        permission: perm,
+        granted: granted != 0,
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_ru_nexys_ymrust_NoctuneQrScannerActivity_nativeOnPermissionResult(
+    mut env: JNIEnv,
+    _class: JClass,
+    permission: JString,
+    granted: jni::sys::jint,
+) {
+    let perm = read_jstring(&mut env, permission);
+    crate::qr_scan::push_platform_event(crate::qr_scan::PlatformEvent::PermissionResult {
+        permission: perm,
+        granted: granted != 0,
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_ru_nexys_ymrust_NoctuneQrScannerActivity_nativeDecodeQrGrayscale(
+    env: JNIEnv,
+    _class: JClass,
+    y_plane: jni::objects::JByteArray,
+    width: jni::sys::jint,
+    height: jni::sys::jint,
+    row_stride: jni::sys::jint,
+) -> jstring {
+    if width <= 0 || height <= 0 || row_stride <= 0 {
+        return std::ptr::null_mut();
+    }
+    let Ok(bytes) = env.convert_byte_array(&y_plane) else {
+        return std::ptr::null_mut();
+    };
+    let Some(raw) = crate::qr_scan::decode_qr_grayscale(
+        &bytes,
+        width as usize,
+        height as usize,
+        row_stride as usize,
+    ) else {
+        return std::ptr::null_mut();
+    };
+    if crate::qr_scan::classify_qr_payload(&raw).is_some() {
+        to_jstring(&env, &raw)
+    } else {
+        to_jstring(&env, "__INVALID__")
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_ru_nexys_ymrust_NoctuneQrScannerActivity_nativeOnQrScanned(
+    mut env: JNIEnv,
+    _class: JClass,
+    payload: JString,
+) {
+    let raw = read_jstring(&mut env, payload);
+    if !raw.is_empty() {
+        crate::qr_scan::push_platform_event(crate::qr_scan::PlatformEvent::QrScanned(raw));
     }
 }

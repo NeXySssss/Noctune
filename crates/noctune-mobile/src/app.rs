@@ -320,14 +320,23 @@ impl App {
             self.maybe_refresh_landing(false);
         }
         if route == NavRoute::Settings {
+            self.refresh_android_permissions();
             self.refresh_storage(false);
-            if let Some(core) = runtime::get_core() {
-                if core.state.read().settings.ynison_enabled {
-                    runtime::spawn(async move {
-                        core.refresh_ynison(false).await;
-                    });
-                }
+            if let Some(core) = runtime::get_core()
+                && core.state.read().settings.ynison_enabled
+            {
+                runtime::spawn(async move {
+                    core.refresh_ynison(false).await;
+                });
             }
+        }
+        if route == NavRoute::Profile
+            && let Some(core) = runtime::get_core()
+            && core.state.read().account.is_none()
+        {
+            runtime::spawn(async move {
+                let _ = core.refresh_account_status().await;
+            });
         }
         if route == NavRoute::Search {
             let snap = render_snapshot().read();
@@ -603,6 +612,10 @@ impl App {
                 } else {
                     self.navigate(cx, NavRoute::Home);
                 }
+            }
+            NavRoute::Profile => {
+                let back = self.state.return_route.take().unwrap_or(NavRoute::Settings);
+                self.navigate(cx, back);
             }
             NavRoute::Home => return false,
             _ => self.navigate(cx, NavRoute::Home),
@@ -1193,6 +1206,31 @@ impl App {
                 self.state.moving_playlist = Some(key);
                 screens::library::clear_folder_input(&self.ui, cx);
             }
+            ChoiceValue::CloudSyncBackend(backend) => {
+                let mut cfg = core.cloud_sync_config();
+                cfg.backend = backend;
+                if backend == noctune_cache::CloudSyncBackend::Nostr
+                    && cfg.nostr_sync_key.trim().is_empty()
+                {
+                    cfg.nostr_sync_key = noctune_core::generate_nostr_sync_key();
+                }
+                if let Err(err) = core.save_cloud_sync_config(cfg.clone()) {
+                    self.show_toast(cx, &format!("Ошибка сохранения синхронизации: {err}"));
+                } else if backend == noctune_cache::CloudSyncBackend::Disabled {
+                    self.show_toast(cx, "Облачная синхронизация выключена");
+                } else if cfg.is_configured() {
+                    self.show_toast(cx, "Режим обновлён — синхронизируем…");
+                    let c = core.clone();
+                    runtime::spawn(async move {
+                        c.run_cloud_sync(false).await;
+                    });
+                } else {
+                    self.show_toast(
+                        cx,
+                        "Отсканируйте QR-код на компьютере, чтобы передать параметры",
+                    );
+                }
+            }
         }
         self.sync_ui(cx);
     }
@@ -1637,9 +1675,263 @@ impl App {
                         self.show_toast(cx, "Код скопирован в буфер обмена");
                     }
                 }
+                UiAction::RefreshAccountProfile => {
+                    if let Some(core) = runtime::get_core() {
+                        self.show_toast(cx, "Обновляем статус профиля…");
+                        runtime::spawn(async move {
+                            match core.refresh_account_status().await {
+                                Ok(_) => core.emit(CoreNotification::Toast(
+                                    "Статус профиля обновлён".into(),
+                                )),
+                                Err(e) => core.emit(CoreNotification::Toast(format!(
+                                    "Не удалось обновить профиль: {e}"
+                                ))),
+                            }
+                        });
+                    }
+                }
+                UiAction::OpenExternalUrl(url) => {
+                    #[cfg(target_os = "android")]
+                    {
+                        use crate::android_auto::{open_activity, Destination};
+                        if open_activity(Destination::ExternalUrl(&url)).is_err() {
+                            self.show_toast(cx, "Не удалось открыть ссылку в браузере");
+                        }
+                    }
+                    #[cfg(not(target_os = "android"))]
+                    cx.open_url(&url, OpenUrlInPlace::No);
+                }
+                UiAction::OpenLibraryTab { tab, artists_mode } => {
+                    self.state.opened_playlist = None;
+                    self.state.opened_artist = None;
+                    self.state.return_route = None;
+                    self.state.folder = None;
+                    self.state.lib_sub = tab;
+                    self.state.lib_albums_show_artists = artists_mode;
+                    self.navigate(cx, NavRoute::Library);
+                }
+                UiAction::OpenQrScanner => {
+                    #[cfg(target_os = "android")]
+                    {
+                        if crate::android_auto::open_qr_scanner().is_err() {
+                            self.show_toast(cx, "Не удалось открыть камеру для сканирования QR");
+                        }
+                    }
+                    #[cfg(not(target_os = "android"))]
+                    self.show_toast(cx, "Сканер QR доступен на Android");
+                }
+                UiAction::SyncCloudNow => {
+                    if let Some(core) = runtime::get_core() {
+                        let cfg = core.cloud_sync_config();
+                        if !cfg.is_configured() {
+                            self.show_toast(
+                                cx,
+                                "Сначала отсканируйте QR-код на компьютере или вставьте код переноса",
+                            );
+                        } else {
+                            self.show_toast(cx, "Синхронизируем данные…");
+                            runtime::spawn(async move {
+                                core.run_cloud_sync(false).await;
+                            });
+                        }
+                    }
+                }
+                UiAction::PasteCloudSyncCode => {
+                    #[cfg(target_os = "android")]
+                    let clip = crate::android_auto::read_clipboard_text();
+                    #[cfg(not(target_os = "android"))]
+                    let clip: Option<String> = None;
+
+                    let Some(raw) = clip else {
+                        self.show_toast(
+                            cx,
+                            "Буфер пуст. Скопируйте «Код переноса» в настройках на ПК или отсканируйте QR.",
+                        );
+                        continue;
+                    };
+                    self.apply_scanned_or_pasted_payload(cx, &raw);
+                }
+                UiAction::ToggleCloudAutoSync => {
+                    if let Some(core) = runtime::get_core() {
+                        let mut cfg = core.cloud_sync_config();
+                        cfg.auto_sync = !cfg.auto_sync;
+                        let _ = core.save_cloud_sync_config(cfg);
+                        self.sync_ui(cx);
+                    }
+                }
+                UiAction::ToggleCloudSyncProfile => {
+                    if let Some(core) = runtime::get_core() {
+                        let mut cfg = core.cloud_sync_config();
+                        cfg.sync_profile = !cfg.sync_profile;
+                        let _ = core.save_cloud_sync_config(cfg);
+                        self.sync_ui(cx);
+                    }
+                }
+                UiAction::RequestNotificationPermission => {
+                    #[cfg(target_os = "android")]
+                    {
+                        use crate::android_auto::{
+                            check_permission_granted, open_activity, request_runtime_permission,
+                            Destination,
+                        };
+                        let granted =
+                            check_permission_granted("android.permission.POST_NOTIFICATIONS");
+                        self.state.notif_granted = Some(granted);
+                        if granted {
+                            let _ = open_activity(Destination::Notifications);
+                        } else if request_runtime_permission(
+                            "android.permission.POST_NOTIFICATIONS",
+                            true,
+                        )
+                        .is_err()
+                        {
+                            let _ = open_activity(Destination::Notifications);
+                        }
+                        self.sync_ui(cx);
+                    }
+                    #[cfg(not(target_os = "android"))]
+                    self.show_toast(cx, "Доступно на Android");
+                }
+                UiAction::RequestCameraPermission => {
+                    #[cfg(target_os = "android")]
+                    {
+                        use crate::android_auto::{
+                            check_permission_granted, request_runtime_permission,
+                        };
+                        let granted = check_permission_granted("android.permission.CAMERA");
+                        self.state.camera_granted = Some(granted);
+                        if granted {
+                            self.show_toast(cx, "Доступ к камере уже разрешён");
+                        } else if request_runtime_permission("android.permission.CAMERA", true)
+                            .is_err()
+                        {
+                            self.show_toast(
+                                cx,
+                                "Разрешите доступ к камере в настройках Android → Noctune",
+                            );
+                        }
+                        self.sync_ui(cx);
+                    }
+                    #[cfg(not(target_os = "android"))]
+                    self.show_toast(cx, "Доступно на Android");
+                }
             }
         }
         self.update_tick_timer(cx);
+    }
+
+    fn refresh_android_permissions(&mut self) {
+        #[cfg(target_os = "android")]
+        {
+            self.state.notif_granted = Some(crate::android_auto::check_permission_granted(
+                "android.permission.POST_NOTIFICATIONS",
+            ));
+            self.state.camera_granted = Some(crate::android_auto::check_permission_granted(
+                "android.permission.CAMERA",
+            ));
+        }
+    }
+
+    fn maybe_prompt_notifications_once(&mut self) {
+        #[cfg(target_os = "android")]
+        {
+            if self.state.suspended
+                || self.state.auth_visible
+                || self.state.notif_prompted_session
+            {
+                return;
+            }
+            let Some(core) = runtime::get_core() else {
+                return;
+            };
+            let (has_acc, already_prompted) = {
+                let st = core.state.read();
+                (st.account.is_some(), st.settings.mobile_notif_prompted)
+            };
+            if !has_acc || already_prompted {
+                return;
+            }
+            self.refresh_android_permissions();
+            self.state.notif_prompted_session = true;
+            if self.state.notif_granted == Some(false) {
+                core.mutate_settings(|s| s.mobile_notif_prompted = true);
+                let _ = crate::android_auto::request_runtime_permission(
+                    "android.permission.POST_NOTIFICATIONS",
+                    false,
+                );
+            }
+        }
+    }
+
+    fn apply_scanned_or_pasted_payload(&mut self, cx: &mut Cx, raw: &str) {
+        let Some(core) = runtime::get_core() else {
+            return;
+        };
+        match crate::qr_scan::classify_qr_payload(raw) {
+            Some(crate::qr_scan::QrPayload::Sync(cfg)) => {
+                if let Err(err) = core.save_cloud_sync_config(cfg) {
+                    self.show_toast(cx, &format!("Ошибка сохранения синхронизации: {err}"));
+                } else {
+                    self.show_toast(cx, "Синхронизация подключена — обновляем данные…");
+                    runtime::spawn(async move {
+                        core.run_cloud_sync(false).await;
+                    });
+                    self.sync_ui(cx);
+                }
+            }
+            Some(crate::qr_scan::QrPayload::Jam(target)) => {
+                core.join_jam_room(target);
+                self.navigate(cx, NavRoute::Jam);
+                self.show_toast(cx, "Подключаемся к комнате Jam…");
+            }
+            None => {
+                self.show_toast(
+                    cx,
+                    "Код не распознан. Откройте QR синхронизации или Jam на компьютере.",
+                );
+            }
+        }
+    }
+
+    fn process_platform_events(&mut self, cx: &mut Cx) {
+        let events = crate::qr_scan::drain_platform_events();
+        if events.is_empty() {
+            return;
+        }
+        for ev in events {
+            match ev {
+                crate::qr_scan::PlatformEvent::QrScanned(raw) => {
+                    self.apply_scanned_or_pasted_payload(cx, &raw);
+                }
+                crate::qr_scan::PlatformEvent::PermissionResult {
+                    permission,
+                    granted,
+                } => {
+                    if permission.ends_with("POST_NOTIFICATIONS") {
+                        self.state.notif_granted = Some(granted);
+                        self.show_toast(
+                            cx,
+                            if granted {
+                                "Уведомления разрешены"
+                            } else {
+                                "Уведомления отключены — можно включить в настройках"
+                            },
+                        );
+                    } else if permission.ends_with("CAMERA") {
+                        self.state.camera_granted = Some(granted);
+                        self.show_toast(
+                            cx,
+                            if granted {
+                                "Камера разрешена"
+                            } else {
+                                "Нет доступа к камере"
+                            },
+                        );
+                    }
+                    self.sync_ui(cx);
+                }
+            }
+        }
     }
 
     fn finish_auth(&mut self, cx: &mut Cx, message: &str) {
@@ -1985,6 +2277,7 @@ impl App {
                         false,
                         false,
                     );
+                    self.maybe_prompt_notifications_once();
                     need_rebuild = true;
                 }
                 CoreNotification::AuthRequired(err) => {
@@ -2084,7 +2377,9 @@ impl App {
                     self.state.stats_busy = false;
                     screens::stats::render_report(&self.ui, cx, &report);
                 }
-                CoreNotification::JamUpdated(_) | CoreNotification::LibraryUpdated => {
+                CoreNotification::JamUpdated(_)
+                | CoreNotification::LibraryUpdated
+                | CoreNotification::CloudSyncUpdated(_) => {
                     need_rebuild = true;
                 }
                 CoreNotification::LandingLoaded(landing) => {
@@ -2185,11 +2480,17 @@ impl App {
                         self.refresh_storage(false);
                     }
                     if let Some(core) = runtime::get_core() {
-                        sync |= core.state.read().current_track.as_ref().is_some_and(|track| {
+                        let st = core.state.read();
+                        sync |= st.current_track.as_ref().is_some_and(|track| {
                             [200, 400]
                                 .iter()
                                 .any(|&size| track.cover_url(size).as_ref() == Some(&url))
                         });
+                        sync |= st
+                            .account
+                            .as_ref()
+                            .and_then(|acc| acc.avatar_url())
+                            .is_some_and(|av| av == url);
                     }
                     sync |= self.detail_header_matches_cover(&url);
                     let evicted = {
@@ -2587,6 +2888,7 @@ impl MatchEvent for App {
             self.drain_background_signals();
             return;
         }
+        self.process_platform_events(cx);
         self.process_notifications(cx);
         self.poll_login(cx);
         self.update_storage(cx);
@@ -2685,6 +2987,13 @@ impl MatchEvent for App {
             NavRoute::Settings => {
                 screens::settings::handle_actions(&self.ui, cx, actions, &mut self.state)
             }
+            NavRoute::Profile => screens::profile::handle_actions(
+                &self.ui,
+                cx,
+                actions,
+                &self.state,
+                runtime::get_core().as_deref(),
+            ),
             NavRoute::Equalizer => {
                 screens::equalizer::handle_actions(&self.ui, cx, actions, &mut self.state)
             }
@@ -2774,11 +3083,17 @@ impl AppMain for App {
         if matches!(event, Event::Resume | Event::Foreground) {
             self.state.suspended = false;
             render_snapshot().write().foreground = true;
+            let prev_perms = (self.state.notif_granted, self.state.camera_granted);
+            self.refresh_android_permissions();
+            let perms_changed =
+                prev_perms != (self.state.notif_granted, self.state.camera_granted);
+            self.process_platform_events(cx);
+            self.maybe_prompt_notifications_once();
             if runtime::take_ui_mem_trim() {
                 self.trim_image_cache_and_covers(cx, false);
             }
             self.state.playback_stamp = None;
-            let dirty = std::mem::take(&mut self.bg_sync_dirty);
+            let dirty = std::mem::take(&mut self.bg_sync_dirty) || perms_changed;
             if dirty {
                 screens::apply_route_visibility(&self.ui, cx, &self.state);
             }
@@ -2865,7 +3180,8 @@ impl AppMain for App {
                 }
             }
             screens::overlays::tick_toast(&self.ui, cx, &mut self.state);
-            self.process_notifications(cx);
+            self.process_platform_events(cx);
+        self.process_notifications(cx);
             if !self.state.suspended {
                 if self
                     .state
@@ -3147,6 +3463,13 @@ mod tests {
                 ids!(artist_releases_carousel_wrap),
                 ids!(artist_releases_carousel),
                 ids!(btn_artist_releases_mode.press_pad),
+                ids!(page_profile),
+                ids!(btn_open_profile.press_pad),
+                ids!(btn_sync_qr.press_pad),
+                ids!(btn_sync_now.press_pad),
+                ids!(btn_jam_scan_qr.press_pad),
+                ids!(pref_notifications.press_pad),
+                ids!(pref_camera.press_pad),
             ] {
                 assert_ne!(app.ui.widget(&mut cx, id).widget_uid(), WidgetUid(0));
             }

@@ -84,35 +84,63 @@ script_mod! {
 
         wave_hero_card := RoundedView{
             width: Fill height: Fit
-            margin: Inset{left: 24 right: 24 top: 10}
+            margin: Inset{left: 20 right: 20 top: 8}
             flow: Down spacing: 0
             clip_x: true clip_y: true
             draw_bg.color: #x111114
-            draw_bg.border_radius: 8.0
-            draw_bg.border_size: 0.0
-            draw_bg.border_color: #x00000000
+            draw_bg.border_radius: 9.0
+            draw_bg.border_size: 1.0
+            draw_bg.border_color: #xffffff12
 
             wave_stage := View{
-                width: Fill height: Fit
+                width: Fill height: 132
                 flow: Overlay
-                align: Align{x: 0.5 y: 0.0}
 
-                wave_orb := WaveOrb{ width: Fill height: 160 }
+                wave_orb := WaveOrb{ width: Fill height: Fill }
 
                 View{
-                    width: Fill height: Fit
-                    flow: Down spacing: 0
-                    align: Align{x: 0.5}
-                    padding: Inset{top: 24 left: 16 right: 16 bottom: 14}
+                    width: Fill height: Fill
+                    flow: Right spacing: 14
+                    align: Align{y: 0.5}
+                    padding: Inset{left: 18 right: 20 top: 14 bottom: 14}
+
+                    View{
+                        width: Fill height: Fit
+                        flow: Down spacing: 4
+
+                        wave_kicker_lbl := Label{
+                            width: Fill padding: 0
+                            max_lines: 1 text_overflow: Ellipsis
+                            text: "ПЕРСОНАЛЬНЫЙ ПОТОК"
+                            draw_text.color: #xff6b2c
+                            draw_text.text_style: theme.font_code{font_size: 8.25}
+                        }
+
+                        wave_title_lbl := Label{
+                            width: Fill padding: 0
+                            max_lines: 1 text_overflow: Ellipsis
+                            text: "Моя волна"
+                            draw_text.color: #xf3efe8
+                            draw_text.text_style: theme.font_bold{font_size: 17.5}
+                        }
+
+                        wave_sub_lbl := Label{
+                            width: Fill padding: Inset{top: 1}
+                            max_lines: 2 text_overflow: Ellipsis
+                            text: "Бесконечный поток под ваш вкус"
+                            draw_text.color: #x9c9891
+                            draw_text.text_style: theme.font_regular{font_size: 9.25}
+                        }
+                    }
 
                     wave_play_disc := RoundedView{
-                        width: 56 height: 56 align: Center flow: Overlay
+                        width: 58 height: 58 align: Center flow: Overlay
                         draw_bg.color: #xf3efe8
-                        draw_bg.border_radius: 14.0
+                        draw_bg.border_radius: 14.5
                         draw_bg.border_size: 0.0
                         draw_bg.border_color: #x00000000
                         wave_pad := TouchPad{
-                            width: Fill height: Fill radius: 14.0
+                            width: Fill height: Fill radius: 14.5
                             a11y_name: "Моя волна, воспроизведение или пауза"
                         }
                         wave_play_ico := View{
@@ -126,66 +154,48 @@ script_mod! {
                             light := View{ visible: false width: Fit height: Fit IconPauseWhite{ width: 22 height: 22 } }
                         }
                     }
-
-                    View{ width: Fill height: 14 }
-
-                    wave_title_lbl := Label{
-                        width: Fill padding: 0
-                        align: Align{x: 0.5}
-                        max_lines: 1 text_overflow: Ellipsis
-                        text: "Моя волна"
-                        draw_text.color: #xf3efe8
-                        draw_text.text_style: theme.font_bold{font_size: 14.25}
-                    }
-
-                    wave_sub_lbl := Label{
-                        width: Fill
-                        padding: Inset{top: 4}
-                        align: Align{x: 0.5}
-                        max_lines: 1 text_overflow: Ellipsis
-                        text: "Бесконечный поток под ваш вкус"
-                        draw_text.color: #x9c9891
-                        draw_text.text_style: theme.font_regular{font_size: 9.0}
-                    }
                 }
             }
 
-            wave_resume := RoundedView{
-                visible: false width: Fill height: 54
-                margin: Inset{left: 16 right: 16 bottom: 10}
-                flow: Right align: Align{y: 0.5}
-                padding: Inset{left: 12 right: 4}
-                draw_bg.color: #x18181c
-                draw_bg.border_radius: 6.0
-                draw_bg.border_size: 0.0
-                draw_bg.border_color: #x00000000
-                btn_wave_resume := TabItem{
-                    height: 52
-                    View{
-                        width: Fill height: Fit flow: Right spacing: 10 align: Align{y: 0.5}
-                        IconPlayWhite{ width: 16 height: 16 }
-                        View{
-                            width: Fill height: Fit flow: Down spacing: 2
-                            resume_title := Label{
-                                width: Fill padding: 0 max_lines: 1 text_overflow: Ellipsis
-                                draw_text.color: #xf3efe8
-                                draw_text.text_style: theme.font_bold{font_size: 9.75}
-                            }
-                            resume_artist := Note{ max_lines: 1 text_overflow: Ellipsis }
-                        }
-                    }
-                    press_pad := TouchPad{ a11y_name: "Продолжить трек волны" }
+            wave_resume := View{
+                visible: false width: Fill height: Fit
+                flow: Down spacing: 0
+                View{
+                    width: Fill height: 1 padding: Inset{left: 18 right: 18}
+                    wave_resume_div := SolidView{ width: Fill height: 1 draw_bg.color: #xffffff0f }
                 }
-                btn_wave_like := TabItem{
-                    width: 48 height: 52
-                    liked := View{ visible: false width: Fit height: Fit IconHeartFilled{} }
-                    unliked := View{ width: Fit height: Fit IconHeartOutline{} }
-                    press_pad := TouchPad{ a11y_name: "Нравится трек волны" }
+                View{
+                    width: Fill height: 50
+                    flow: Right align: Align{y: 0.5}
+                    padding: Inset{left: 18 right: 6}
+                    btn_wave_resume := TabItem{
+                        height: 48
+                        View{
+                            width: Fill height: Fit flow: Right spacing: 10 align: Align{y: 0.5}
+                            IconPlayWhite{ width: 14 height: 14 }
+                            View{
+                                width: Fill height: Fit flow: Down spacing: 1
+                                resume_title := Label{
+                                    width: Fill padding: 0 max_lines: 1 text_overflow: Ellipsis
+                                    draw_text.color: #xf3efe8
+                                    draw_text.text_style: theme.font_bold{font_size: 9.75}
+                                }
+                                resume_artist := Note{ max_lines: 1 text_overflow: Ellipsis }
+                            }
+                        }
+                        press_pad := TouchPad{ a11y_name: "Продолжить трек волны" }
+                    }
+                    btn_wave_like := TabItem{
+                        width: 44 height: 48
+                        liked := View{ visible: false width: Fit height: Fit IconHeartFilled{} }
+                        unliked := View{ width: Fit height: Fit IconHeartOutline{} }
+                        press_pad := TouchPad{ a11y_name: "Нравится трек волны" }
+                    }
                 }
             }
 
             View{
-                width: Fill height: 1 padding: Inset{left: 16 right: 16}
+                width: Fill height: 1 padding: Inset{left: 18 right: 18}
                 wave_tune_div := SolidView{ width: Fill height: 1 draw_bg.color: #xffffff0f }
             }
 
@@ -193,7 +203,7 @@ script_mod! {
                 width: Fill height: 48
                 content := View{
                     width: Fill height: Fill
-                    padding: Inset{left: 16 right: 16}
+                    padding: Inset{left: 18 right: 18}
                     flow: Right spacing: 8 align: Align{y: 0.5}
                     IconWave{ width: 16 height: 16 }
                     label := Label{
@@ -603,8 +613,11 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
         cx,
         ui.widget(cx, ids!(wave_hero_card)),
         palette.bg_card,
-        Vec4f::default(),
+        palette.hairline_hi,
     );
+    ui.label(cx, ids!(wave_kicker_lbl))
+        .set_text_color(cx, palette.accent_primary);
+    tint(cx, ui.widget(cx, ids!(wave_resume_div)), palette.hairline);
     tint_with_border(
         cx,
         ui.widget(cx, ids!(wave_play_disc)),
@@ -621,12 +634,6 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
     ui.label(cx, ids!(wave_sub_lbl))
         .set_text_color(cx, palette.text_secondary);
 
-    tint_with_border(
-        cx,
-        ui.widget(cx, ids!(wave_resume)),
-        palette.bg_hover,
-        Vec4f::default(),
-    );
     ui.label(cx, ids!(resume_title))
         .set_text_color(cx, palette.ivory);
     ui.label(cx, ids!(resume_artist))

@@ -78,17 +78,22 @@ else
   KEYTOOL="$(command -v keytool)"
 fi
 
-echo "==> [2/4] Compiling pure-SDK YmAutoMediaService.java (Android Auto bridge)..."
+echo "==> [2/4] Compiling pure-SDK Android Java helpers (Auto, Permissions, QR Camera)..."
 WORK_DIR="$ROOT_DIR/target/makepad-android-apk/noctune_mobile/auto-merge"
 rm -rf "$WORK_DIR"
 mkdir -p "$WORK_DIR/classes" "$WORK_DIR/dex" "$WORK_DIR/apk"
+
+JAVA_SOURCES=()
+while IFS= read -r -d '' f; do
+  JAVA_SOURCES+=("$f")
+done < <(find "$ROOT_DIR/crates/noctune-mobile/resources/android/java" -name '*.java' -print0)
 
 "$JAVAC" \
   -encoding UTF-8 \
   -source 1.8 -target 1.8 \
   -classpath "$ANDROID_JAR" \
   -d "$WORK_DIR/classes" \
-  "$ROOT_DIR/crates/noctune-mobile/resources/android/java/ru/nexys/ymrust/YmAutoMediaService.java"
+  "${JAVA_SOURCES[@]}"
 
 echo "==> [3/4] Merging YmAutoMediaService into classes.dex via d8..."
 unzip -q -o "$RAW_APK" classes.dex -d "$WORK_DIR/apk"

@@ -104,6 +104,8 @@ pub struct PlayerCore {
     sync_dirty: Arc<std::sync::atomic::AtomicBool>,
     tick_wake: Arc<tokio::sync::Notify>,
     last_mpris_fp: Arc<parking_lot::Mutex<Option<media_sync::MprisFingerprint>>>,
+    jam_last_heartbeat_at: Arc<RwLock<Option<std::time::Instant>>>,
+    jam_host_was_buffering: Arc<std::sync::atomic::AtomicBool>,
 }
 
 
@@ -330,6 +332,8 @@ impl PlayerCore {
             sync_dirty: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             tick_wake: Arc::new(tokio::sync::Notify::new()),
             last_mpris_fp: Arc::new(parking_lot::Mutex::new(None)),
+            jam_last_heartbeat_at: Arc::new(RwLock::new(None)),
+            jam_host_was_buffering: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         });
 
         // Background task 0b: Preload user-configured replacement manifests if enabled
@@ -348,10 +352,29 @@ impl PlayerCore {
             });
         }
 
-        // Background task 0: Handle incoming Noctune Jam WebSocket events
+        // Background task 0: Handle incoming Noctune Jam events (coalesce queued StateSynced
+        // snapshots so slow track loads never replay stale intermediate tracks or timestamps!)
         let core_jam = core.clone();
         tokio::spawn(async move {
-            while let Some(ev) = jam_event_rx.recv().await {
+            let mut deferred = std::collections::VecDeque::new();
+            loop {
+                let next_ev = if let Some(ev) = deferred.pop_front() {
+                    Some(ev)
+                } else {
+                    jam_event_rx.recv().await
+                };
+                let Some(mut ev) = next_ev else {
+                    break;
+                };
+                if matches!(ev, jam::JamIncomingEvent::StateSynced { .. }) {
+                    while let Ok(newer) = jam_event_rx.try_recv() {
+                        if matches!(newer, jam::JamIncomingEvent::StateSynced { .. }) {
+                            ev = newer;
+                        } else {
+                            deferred.push_back(newer);
+                        }
+                    }
+                }
                 core_jam.handle_jam_event(ev).await;
             }
         });

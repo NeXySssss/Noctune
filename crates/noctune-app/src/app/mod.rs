@@ -285,6 +285,7 @@ pub struct NoctuneApp {
     sync_nostr_key: String,
     sync_show_secret: bool,
     sync_show_qr: bool,
+    jam_show_qr: bool,
     // Spicetify-inspired Noctune Modules Pack (19 modules)
     power_bar_open: bool,
     power_bar_query: String,
@@ -576,6 +577,7 @@ impl NoctuneApp {
             sync_nostr_key: init_sync.nostr_sync_key,
             sync_show_secret: false,
             sync_show_qr: false,
+            jam_show_qr: false,
             power_bar_open: false,
             power_bar_query: String::new(),
             power_bar_selected: 0,

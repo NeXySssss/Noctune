@@ -357,6 +357,8 @@ pub struct AppSettings {
     pub mobile_interface: MobileInterface,
     #[serde(default)]
     pub mobile_onboarding_done: bool,
+    #[serde(default)]
+    pub mobile_notif_prompted: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mobile_alternate_theme: Option<(String, String)>,
     pub mobile_follow_lyrics: bool,
@@ -465,9 +467,10 @@ impl Default for AppSettings {
             mobile_nav_labels: false,
             mobile_interface: MobileInterface::default(),
             mobile_onboarding_done: false,
+            mobile_notif_prompted: false,
             mobile_alternate_theme: None,
             mobile_follow_lyrics: true,
-            mobile_lyrics_offset_ms: 180,
+            mobile_lyrics_offset_ms: 0,
             mobile_audio_profile: if cfg!(target_os = "android") { 1 } else { 0 },
             last_fireworks_year: None,
             sidebar_width: 274.0,
@@ -875,6 +878,227 @@ impl CloudSyncConfig {
         std::fs::rename(&tmp, &p)?;
         Ok(())
     }
+
+    /// Encode this Cloud Sync configuration into a compact `noctune://sync?...` pairing URI
+    /// suitable for QR code transfer from desktop to mobile.
+    pub fn to_pairing_uri(&self) -> Option<String> {
+        if !self.is_configured() {
+            return None;
+        }
+        let a = if self.auto_sync { "1" } else { "0" };
+        let p = if self.sync_profile { "1" } else { "0" };
+        match self.backend {
+            CloudSyncBackend::Disabled => None,
+            CloudSyncBackend::Nostr => {
+                let mut uri = format!(
+                    "noctune://sync?v=1&m=nostr&k={}&a={a}&p={p}",
+                    pct_encode(self.nostr_sync_key.trim())
+                );
+                if !self.nostr_relays.is_empty() {
+                    let relays = self
+                        .nostr_relays
+                        .iter()
+                        .map(|r| r.trim())
+                        .filter(|r| !r.is_empty())
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    if !relays.is_empty() {
+                        uri.push_str("&r=");
+                        uri.push_str(&pct_encode(&relays));
+                    }
+                }
+                Some(uri)
+            }
+            CloudSyncBackend::WebDav => Some(format!(
+                "noctune://sync?v=1&m=webdav&u={}&d={}&n={}&w={}&a={a}&p={p}",
+                pct_encode(self.webdav_url.trim()),
+                pct_encode(self.webdav_remote_dir.trim()),
+                pct_encode(self.webdav_username.trim()),
+                pct_encode(&self.webdav_password),
+            )),
+        }
+    }
+
+    /// Parse a scanned QR payload or pasted pairing code (`noctune://sync?...` or a raw Nostr sync key).
+    pub fn from_pairing_input(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if let Some(query) = trimmed
+            .strip_prefix("noctune://sync?")
+            .or_else(|| trimmed.strip_prefix("NOCTUNE://SYNC?"))
+        {
+            let mut mode = String::new();
+            let mut key = String::new();
+            let mut relays = Vec::new();
+            let mut url = String::new();
+            let mut dir = "NoctuneSync".to_string();
+            let mut user = String::new();
+            let mut pass = String::new();
+            let mut auto_sync = true;
+            let mut sync_profile = true;
+            for pair in query.split('&') {
+                let Some((k, v)) = pair.split_once('=') else {
+                    continue;
+                };
+                let val = pct_decode(v)?;
+                match k {
+                    "m" => mode = val.to_ascii_lowercase(),
+                    "k" => key = val.trim().to_owned(),
+                    "r" => {
+                        relays = val
+                            .split(',')
+                            .map(|s| s.trim().to_owned())
+                            .filter(|s| !s.is_empty())
+                            .collect();
+                    }
+                    "u" => url = val.trim().to_owned(),
+                    "d" => {
+                        let d = val.trim();
+                        if !d.is_empty() {
+                            dir = d.to_owned();
+                        }
+                    }
+                    "n" => user = val.trim().to_owned(),
+                    "w" => pass = val,
+                    "a" => auto_sync = val != "0" && !val.eq_ignore_ascii_case("false"),
+                    "p" => sync_profile = val != "0" && !val.eq_ignore_ascii_case("false"),
+                    _ => {}
+                }
+            }
+            let cfg = match mode.as_str() {
+                "nostr" if !key.is_empty() => Self {
+                    backend: CloudSyncBackend::Nostr,
+                    auto_sync,
+                    sync_profile,
+                    nostr_sync_key: key,
+                    nostr_relays: relays,
+                    ..Default::default()
+                },
+                "webdav" if !url.is_empty() && !user.is_empty() && !pass.is_empty() => Self {
+                    backend: CloudSyncBackend::WebDav,
+                    auto_sync,
+                    sync_profile,
+                    webdav_url: url,
+                    webdav_remote_dir: dir,
+                    webdav_username: user,
+                    webdav_password: pass,
+                    ..Default::default()
+                },
+                _ => return None,
+            };
+            return cfg.is_configured().then_some(cfg);
+        }
+
+        // Legacy fallback: raw Nostr sync key from older desktop QR codes
+        let upper = trimmed.to_ascii_uppercase();
+        if !trimmed.contains(char::is_whitespace)
+            && !upper.starts_with("NOCT-")
+            && !trimmed.starts_with("http://")
+            && !trimmed.starts_with("https://")
+            && !trimmed.starts_with("ws://")
+            && !trimmed.starts_with("wss://")
+            && !trimmed.starts_with("noctune://")
+            && trimmed.len() >= 16
+        {
+            return Some(Self {
+                backend: CloudSyncBackend::Nostr,
+                auto_sync: true,
+                sync_profile: true,
+                nostr_sync_key: trimmed.to_owned(),
+                ..Default::default()
+            });
+        }
+        None
+    }
+}
+
+/// Format an active Noctune Jam room into a compact `noctune://jam?...` QR URI.
+pub fn format_jam_pairing_uri(room_code: &str, room_url: &str) -> Option<String> {
+    let code = room_code.trim();
+    if !code.is_empty() {
+        return Some(format!("noctune://jam?code={}", pct_encode(code)));
+    }
+    let url = room_url.trim();
+    if !url.is_empty() {
+        return Some(format!("noctune://jam?url={}", pct_encode(url)));
+    }
+    None
+}
+
+/// Extract a Jam join target (either `NOCT-XXXX-XXXX` room code or `ws://...` URL)
+/// from a scanned QR URI or pasted text.
+pub fn parse_jam_pairing_input(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(query) = trimmed
+        .strip_prefix("noctune://jam?")
+        .or_else(|| trimmed.strip_prefix("NOCTUNE://JAM?"))
+    {
+        for pair in query.split('&') {
+            let Some((k, v)) = pair.split_once('=') else {
+                continue;
+            };
+            let val = pct_decode(v)?;
+            let val = val.trim();
+            if (k == "code" || k == "url") && !val.is_empty() {
+                return Some(val.to_owned());
+            }
+        }
+        return None;
+    }
+    let upper = trimmed.to_ascii_uppercase();
+    if upper.starts_with("NOCT-") && trimmed.len() >= 9 && !trimmed.contains(char::is_whitespace) {
+        return Some(upper);
+    }
+    if (trimmed.starts_with("ws://") || trimmed.starts_with("wss://"))
+        && !trimmed.contains(char::is_whitespace)
+    {
+        return Some(trimmed.to_owned());
+    }
+    None
+}
+
+fn pct_encode(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() + 8);
+    for b in input.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(char::from(b));
+        } else {
+            const HEX: &[u8; 16] = b"0123456789ABCDEF";
+            out.push('%');
+            out.push(char::from(HEX[(b >> 4) as usize]));
+            out.push(char::from(HEX[(b & 0x0f) as usize]));
+        }
+    }
+    out
+}
+
+fn pct_decode(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = (bytes[i + 1] as char).to_digit(16)?;
+            let lo = (bytes[i + 2] as char).to_digit(16)?;
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+        } else if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
 }
 
 impl AppSettings {
@@ -897,7 +1121,10 @@ impl AppSettings {
 
 #[cfg(test)]
 mod tests {
-    use super::{AppSettings, LayoutMode, ModulesConfig, NoctuneBackup, TrackBookmark, WavePresetDraft};
+    use super::{
+        AppSettings, CloudSyncBackend, CloudSyncConfig, LayoutMode, ModulesConfig, NoctuneBackup,
+        TrackBookmark, WavePresetDraft, format_jam_pairing_uri, parse_jam_pairing_input,
+    };
     use chrono::NaiveDate;
     use std::collections::HashMap;
     use noctune_api::Track;
@@ -1230,5 +1457,63 @@ mod tests {
         let defaults = AppSettings::default();
         assert_eq!(defaults.theme_accent, "gold");
         assert_eq!(defaults.theme_bg, "obsidian");
+    }
+
+    #[test]
+    fn sync_and_jam_pairing_uris_roundtrip_cleanly() {
+        let nostr = CloudSyncConfig {
+            backend: CloudSyncBackend::Nostr,
+            auto_sync: true,
+            sync_profile: false,
+            nostr_sync_key: "noctune-sync-secret-key-123456".into(),
+            nostr_relays: vec!["wss://relay.damus.io".into()],
+            ..Default::default()
+        };
+        let uri = nostr.to_pairing_uri().expect("nostr uri");
+        assert!(uri.starts_with("noctune://sync?"));
+        let parsed = CloudSyncConfig::from_pairing_input(&uri).expect("parse nostr");
+        assert_eq!(parsed.backend, CloudSyncBackend::Nostr);
+        assert_eq!(parsed.nostr_sync_key, nostr.nostr_sync_key);
+        assert_eq!(parsed.nostr_relays, nostr.nostr_relays);
+        assert!(parsed.auto_sync);
+        assert!(!parsed.sync_profile);
+
+        let webdav = CloudSyncConfig {
+            backend: CloudSyncBackend::WebDav,
+            auto_sync: false,
+            sync_profile: true,
+            webdav_url: "https://app.koofr.net/dav/Koofr".into(),
+            webdav_remote_dir: "Noctune Sync/Мои".into(),
+            webdav_username: "user+1@example.com".into(),
+            webdav_password: "p@ss&w=rd%100!".into(),
+            ..Default::default()
+        };
+        let wuri = webdav.to_pairing_uri().expect("webdav uri");
+        let wparsed = CloudSyncConfig::from_pairing_input(&wuri).expect("parse webdav");
+        assert_eq!(wparsed.backend, CloudSyncBackend::WebDav);
+        assert_eq!(wparsed.webdav_url, webdav.webdav_url);
+        assert_eq!(wparsed.webdav_remote_dir, webdav.webdav_remote_dir);
+        assert_eq!(wparsed.webdav_username, webdav.webdav_username);
+        assert_eq!(wparsed.webdav_password, webdav.webdav_password);
+        assert!(!wparsed.auto_sync);
+        assert!(wparsed.sync_profile);
+
+        // Legacy raw key fallback
+        let legacy = CloudSyncConfig::from_pairing_input("noctune-sync-legacy-key-0001")
+            .expect("parse legacy key");
+        assert_eq!(legacy.backend, CloudSyncBackend::Nostr);
+        assert_eq!(legacy.nostr_sync_key, "noctune-sync-legacy-key-0001");
+
+        // Jam pairing URI
+        let juri = format_jam_pairing_uri("NOCT-AB12-CD34", "ws://192.168.1.5:7878").unwrap();
+        assert_eq!(juri, "noctune://jam?code=NOCT-AB12-CD34");
+        assert_eq!(parse_jam_pairing_input(&juri).as_deref(), Some("NOCT-AB12-CD34"));
+        let lan_uri = format_jam_pairing_uri("", "ws://192.168.1.5:7878/ws").unwrap();
+        assert_eq!(
+            parse_jam_pairing_input(&lan_uri).as_deref(),
+            Some("ws://192.168.1.5:7878/ws")
+        );
+        assert_eq!(parse_jam_pairing_input("noct-ab12-cd34").as_deref(), Some("NOCT-AB12-CD34"));
+        assert!(CloudSyncConfig::from_pairing_input("NOCT-AB12-CD34").is_none());
     }
 }

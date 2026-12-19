@@ -222,6 +222,30 @@ pub fn ensure_core_started(storage_root: Option<PathBuf>) {
                         ))),
                     }
                 }
+
+                // Background Cloud Sync loop (matches desktop: initial sync 12s after start,
+                // then incremental sync every 60s when dirty or every 10 minutes; 0 network when off).
+                let c_sync = core.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_secs(12)).await;
+                    let mut idle_ticks = 0u32;
+                    let cfg0 = c_sync.cloud_sync_config();
+                    if cfg0.auto_sync && cfg0.is_configured() {
+                        c_sync.run_cloud_sync(true).await;
+                    }
+                    loop {
+                        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                        idle_ticks += 1;
+                        let cfg = c_sync.cloud_sync_config();
+                        if cfg.auto_sync
+                            && cfg.is_configured()
+                            && (c_sync.is_sync_dirty() || idle_ticks >= 10)
+                        {
+                            idle_ticks = 0;
+                            c_sync.run_cloud_sync(true).await;
+                        }
+                    }
+                });
             }
             Err(err) => {
                 tracing::error!("Failed to start PlayerCore on mobile: {err:#}");

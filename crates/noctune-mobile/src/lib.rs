@@ -5,6 +5,7 @@ mod login;
 pub mod app;
 pub mod metrics;
 pub mod motion;
+pub mod qr_scan;
 pub mod runtime;
 pub mod screens;
 pub mod state;

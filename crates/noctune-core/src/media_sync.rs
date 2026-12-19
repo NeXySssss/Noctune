@@ -480,6 +480,25 @@ impl PlayerCore {
                     self.save_session_now();
                 }
             }
+            // Jam host timecode lock: broadcast immediately when buffering finishes and send
+            // lightweight 4s heartbeats while playing with connected peers so guests never drift.
+            let jam_snap = self.jam.snapshot();
+            if jam_snap.role == crate::jam::JamRole::Host && jam_snap.peer_count > 0 {
+                let now_buffering = snap.is_buffering || load_busy;
+                let was_buffering = self
+                    .jam_host_was_buffering
+                    .swap(now_buffering, std::sync::atomic::Ordering::AcqRel);
+                let finished_buffering = was_buffering && !now_buffering && snap.is_playing;
+                let heartbeat_due = snap.is_playing
+                    && !now_buffering
+                    && self
+                        .jam_last_heartbeat_at
+                        .read()
+                        .is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(4));
+                if finished_buffering || heartbeat_due {
+                    self.broadcast_jam_state_if_host();
+                }
+            }
             if sync_mpris || transition_sync {
                 self.push_mpris_now().await;
             }

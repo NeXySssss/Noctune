@@ -12,6 +12,7 @@ pub mod overlays;
 pub mod player;
 #[cfg(all(test, target_os = "linux"))]
 pub mod preview;
+pub mod profile;
 pub mod queue;
 pub mod search;
 pub mod settings;
@@ -83,6 +84,7 @@ mod dsl {
                 page_queue := mod.widgets.QueuePage{}
                 page_dj := mod.widgets.DjPage{}
                 page_settings := mod.widgets.SettingsPage{}
+                page_profile := mod.widgets.ProfilePage{}
                 page_eq := mod.widgets.EqualizerPage{}
             }
 
@@ -309,6 +311,7 @@ pub(crate) fn script_mod(vm: &mut ScriptVm) {
     stats::script_mod(vm);
     jam::script_mod(vm);
     settings::script_mod(vm);
+    profile::script_mod(vm);
     equalizer::script_mod(vm);
     queue::script_mod(vm);
     dj::script_mod(vm);
@@ -614,6 +617,7 @@ pub(crate) fn apply_palette_all(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePale
     stats::apply_palette(ui, cx, palette);
     jam::apply_palette(ui, cx, palette);
     settings::apply_palette(ui, cx, palette);
+    profile::apply_palette(ui, cx, palette);
     equalizer::apply_palette(ui, cx, palette);
     queue::apply_palette(ui, cx, palette);
     dj::apply_palette(ui, cx, palette);
@@ -652,6 +656,8 @@ pub(crate) fn apply_route_visibility(ui: &WidgetRef, cx: &mut Cx, state: &Mobile
         .set_visible(cx, route == NavRoute::DjMix);
     ui.view(cx, ids!(page_settings))
         .set_visible(cx, route == NavRoute::Settings);
+    ui.view(cx, ids!(page_profile))
+        .set_visible(cx, route == NavRoute::Profile);
     ui.view(cx, ids!(page_eq))
         .set_visible(cx, route == NavRoute::Equalizer);
 
@@ -677,7 +683,7 @@ pub(crate) fn apply_route_visibility(ui: &WidgetRef, cx: &mut Cx, state: &Mobile
         ui,
         cx,
         ids!(nav_settings),
-        matches!(selected, NavRoute::Settings | NavRoute::Equalizer),
+        matches!(selected, NavRoute::Settings | NavRoute::Profile | NavRoute::Equalizer),
     );
 
     if !classic {
@@ -733,6 +739,7 @@ pub(crate) fn sync_all(
         NavRoute::Stats => stats::sync(ui, cx, state, core),
         NavRoute::Jam => jam::sync(ui, cx, state, core),
         NavRoute::Settings => settings::sync(ui, cx, state, core),
+        NavRoute::Profile => profile::sync(ui, cx, state, core),
         NavRoute::Equalizer => equalizer::sync(ui, cx, state, core),
         NavRoute::Queue => queue::sync(ui, cx, state, core),
         NavRoute::DjMix => dj::sync(ui, cx, state, core),
@@ -801,6 +808,7 @@ mod tests {
             NavRoute::Queue,
             NavRoute::DjMix,
             NavRoute::Equalizer,
+            NavRoute::Profile,
         ] {
             assert_eq!(deck_visibility(route, false), (false, false, false, false));
             assert_eq!(deck_visibility(route, true), (false, false, false, false));

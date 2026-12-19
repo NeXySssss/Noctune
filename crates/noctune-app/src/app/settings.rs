@@ -1934,8 +1934,15 @@ impl NoctuneApp {
                 .child(mode.label())
         };
 
-        let nostr_qr = if is_nostr && self.sync_show_qr && !self.sync_nostr_key.trim().is_empty() {
-            noctune_api::auth::encode_qr_matrix(self.sync_nostr_key.trim())
+        let sync_pairing_uri = if active_backend {
+            self.build_cloud_sync_config().to_pairing_uri()
+        } else {
+            None
+        };
+        let sync_qr = if self.sync_show_qr {
+            sync_pairing_uri
+                .as_deref()
+                .and_then(noctune_api::auth::encode_qr_matrix)
         } else {
             None
         };
@@ -2226,40 +2233,13 @@ impl NoctuneApp {
                                         }
                                         cx.notify();
                                     }),
-                                ))
-                                .child(self.action_chip(
-                                    "sync_nostr_qr_btn",
-                                    if self.sync_show_qr {
-                                        "Скрыть QR"
-                                    } else {
-                                        "Показать QR"
-                                    },
-                                    cx.listener(|this, _, _, cx| {
-                                        this.sync_show_qr = !this.sync_show_qr;
-                                        cx.notify();
-                                    }),
                                 )),
                         )
-                        .when_some(nostr_qr, |q, (side, modules)| {
-                            q.child(
-                                div()
-                                    .mt_1()
-                                    .w(px(176.))
-                                    .h(px(176.))
-                                    .p(px(10.))
-                                    .rounded(px(12.))
-                                    .bg(rgb(0xffffff))
-                                    .child(super::auth::render_qr_canvas(
-                                        side,
-                                        std::sync::Arc::new(modules),
-                                    )),
-                            )
-                        })
                         .child(
                             div()
                                 .text_xs()
                                 .text_color(theme::text_muted())
-                                .child("Данные шифруются прямо на устройстве — без ключа их никто не прочитает. Введи этот же ключ на другом устройстве, чтобы объединить историю и настройки."),
+                                .child("Данные шифруются прямо на устройстве — без ключа их никто не прочитает. Отсканируй QR с телефона или введи этот же ключ на другом устройстве."),
                         ),
                 )
             })
@@ -2363,8 +2343,87 @@ impl NoctuneApp {
                                 });
                                 cx.notify();
                             }),
-                        )),
+                        ))
+                        .when(sync_pairing_uri.is_some(), |row| {
+                            let uri_copy = sync_pairing_uri.clone().unwrap_or_default();
+                            row.child(self.action_chip(
+                                "sync_phone_qr_btn",
+                                if self.sync_show_qr {
+                                    "Скрыть QR"
+                                } else {
+                                    "QR для телефона"
+                                },
+                                cx.listener(|this, _, _, cx| {
+                                    this.sync_show_qr = !this.sync_show_qr;
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(self.action_chip(
+                                "sync_copy_uri_btn",
+                                "Код переноса",
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                        uri_copy.clone(),
+                                    ));
+                                    this.show_toast("Код переноса синхронизации скопирован");
+                                    cx.notify();
+                                }),
+                            ))
+                        }),
                 )
+                .when_some(sync_qr, |panel, (side, modules)| {
+                    panel.child(
+                        div()
+                            .mt_2()
+                            .p_3()
+                            .rounded(px(10.))
+                            .bg(theme::bg_recessed())
+                            .border_1()
+                            .border_color(theme::hairline())
+                            .flex()
+                            .items_center()
+                            .gap_4()
+                            .child(
+                                div()
+                                    .w(px(184.))
+                                    .h(px(184.))
+                                    .p(px(10.))
+                                    .rounded(px(10.))
+                                    .bg(gpui::rgb(0xffffff))
+                                    .flex_shrink_0()
+                                    .child(super::auth::render_qr_canvas(
+                                        side,
+                                        std::sync::Arc::new(modules),
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1p5()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(theme::white())
+                                            .child("Подключение телефона по QR"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme::text_secondary())
+                                            .child("Открой на телефоне Noctune → Настройки → Синхронизация → «Сканировать QR»."),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme::text_muted())
+                                            .child("QR содержит секретный ключ/пароль синхронизации — не показывай его посторонним."),
+                                    ),
+                            ),
+                    )
+                })
             })
     }
 }

@@ -27,6 +27,7 @@ serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+rqrr = "0.11"
 noctune-api = { path = "../noctune-api" }
 noctune-audio = { path = "../noctune-audio" }
 noctune-cache = { path = "../noctune-cache" }

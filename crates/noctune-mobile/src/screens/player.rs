@@ -1346,14 +1346,22 @@ pub(crate) fn sync_lyrics(
         false
     };
     update_active_lyric_line(ui, cx, state, live_pos);
-    let (fade, has_synced, reduce_motion) = {
+    let (active, fade, has_synced, reduce_motion) = {
         let snap = render_snapshot().read();
         (
+            snap.active_line,
             snap.lyrics_blend < 1.0,
             snap.lyrics.as_ref().is_some_and(|l| l.synced),
             snap.reduce_motion,
         )
     };
+    if has_synced && reduce_motion && state.karaoke.auto_scrolling && !state.karaoke.is_manual() {
+        let id = active.unwrap_or_default();
+        let list = ui.portal_list(cx, ids!(lyrics_list.list));
+        list.set_first_id_and_scroll(id.saturating_sub(1), 0.0);
+        list.redraw(cx);
+        state.karaoke.auto_scrolling = false;
+    }
     let should_animate = has_synced
         && !reduce_motion
         && (is_playing || fade || state.karaoke.auto_scrolling);

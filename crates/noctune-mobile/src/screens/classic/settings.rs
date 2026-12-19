@@ -1,10 +1,12 @@
 use super::*;
 
-const SWITCH_IDS: [&[LiveId]; 10] = [
+const SWITCH_IDS: [&[LiveId]; 12] = [
     ids!(btn_norm_toggle),
     ids!(pref_motion),
     ids!(pref_nav_labels),
     ids!(pref_follow),
+    ids!(pref_sync_auto),
+    ids!(pref_sync_profile),
     ids!(pref_ynison),
     ids!(pref_stats),
     ids!(pref_measure),
@@ -13,7 +15,8 @@ const SWITCH_IDS: [&[LiveId]; 10] = [
     ids!(pref_cat),
 ];
 
-const GROUP_IDS: [&[LiveId]; 7] = [
+const GROUP_IDS: [&[LiveId]; 8] = [
+    ids!(settings_group_sync),
     ids!(settings_group_audio),
     ids!(settings_group_theme),
     ids!(settings_group_lyrics),
@@ -23,7 +26,8 @@ const GROUP_IDS: [&[LiveId]; 7] = [
     ids!(settings_group_bg),
 ];
 
-const HEADING_IDS: [&[LiveId]; 8] = [
+const HEADING_IDS: [&[LiveId]; 9] = [
+    ids!(settings_heading_sync),
     ids!(settings_heading_audio),
     ids!(settings_heading_theme),
     ids!(settings_heading_lyrics),
@@ -34,7 +38,10 @@ const HEADING_IDS: [&[LiveId]; 8] = [
     ids!(settings_heading_auto),
 ];
 
-const DIVIDER_IDS: [&[LiveId]; 15] = [
+const DIVIDER_IDS: [&[LiveId]; 18] = [
+    ids!(settings_div_sync_0),
+    ids!(settings_div_sync_1),
+    ids!(settings_div_sync_2),
     ids!(settings_div_0),
     ids!(settings_div_1),
     ids!(settings_div_2),
@@ -75,32 +82,98 @@ script_mod! {
 
                 account_card := RoundedView{
                     width: Fill height: Fit
-                    padding: Inset{left: 16 right: 14 top: 14 bottom: 14}
-                    flow: Right spacing: 10
+                    padding: Inset{left: 12 right: 12 top: 10 bottom: 10}
+                    flow: Right spacing: 8
                     align: Align{y: 0.5}
                     draw_bg.color: #x161618
                     draw_bg.border_radius: 7.0
                     draw_bg.border_size: 1.0
                     draw_bg.border_color: #x2c2c38
 
-                    View{
-                        width: Fill height: Fit
-                        flow: Down spacing: 3
-                        Label{
-                            padding: 0
-                            text: "Яндекс ID"
-                            draw_text.color: #x99999f
-                            draw_text.text_style: theme.font_regular{font_size: 8.75}
+                    btn_open_profile := TabItem{
+                        width: Fill height: 56
+                        content := View{
+                            width: Fill height: Fill
+                            flow: Right spacing: 10
+                            align: Align{y: 0.5}
+                            account_avatar_wrap := RoundedView{
+                                width: 44 height: 44
+                                flow: Overlay align: Center padding: 0
+                                draw_bg.color: #x22222c
+                                draw_bg.border_radius: 11.0
+                                draw_bg.border_size: 1.0
+                                draw_bg.border_color: #xffcc00
+                                account_avatar_initial := Label{
+                                    padding: 0
+                                    text: "Я"
+                                    draw_text.color: #xffffff
+                                    draw_text.text_style: theme.font_bold{font_size: 13.5}
+                                }
+                                account_avatar_img := Image{
+                                    visible: false
+                                    width: Fill height: Fill
+                                    fit: ImageFit.CropToFill
+                                    draw_bg.border_radius: 11.0
+                                }
+                            }
+                            View{
+                                width: Fill height: Fit
+                                flow: Down spacing: 2
+                                Label{
+                                    padding: 0
+                                    text: "Яндекс ID"
+                                    draw_text.color: #x99999f
+                                    draw_text.text_style: theme.font_regular{font_size: 8.5}
+                                }
+                                account_label := Label{
+                                    width: Fill padding: 0
+                                    max_lines: 1 text_overflow: Ellipsis
+                                    text: "Мой профиль"
+                                    draw_text.color: #xffffff
+                                    draw_text.text_style: theme.font_bold{font_size: 11.25}
+                                }
+                                account_sub_label := Label{
+                                    width: Fill padding: 0
+                                    max_lines: 1 text_overflow: Ellipsis
+                                    text: "Профиль и Плюс ›"
+                                    draw_text.color: #xffcc00
+                                    draw_text.text_style: theme.font_regular{font_size: 8.5}
+                                }
+                            }
                         }
-                        account_label := Label{
-                            width: Fill padding: 0
-                            max_lines: 1 text_overflow: Ellipsis
-                            text: "Мой профиль"
-                            draw_text.color: #xffffff
-                            draw_text.text_style: theme.font_bold{font_size: 11.25}
-                        }
+                        press_pad := TouchPad{ width: Fill height: Fill a11y_name: "Открыть профиль Яндекс ID" }
                     }
                     btn_account_action := ClassicSubtleBtn{ height: 48 content.label.text: "Выйти" }
+                }
+
+                settings_heading_sync := ClassicSettingsHeading{text: "Облачная синхронизация"}
+                View{
+                    width: Fill height: Fit
+                    padding: Inset{top: 2 bottom: 4}
+                    flow: Right spacing: 8
+                    btn_sync_qr := ClassicAccentBtn{
+                        width: Fill height: 48
+                        content.label.text: "Сканировать QR"
+                        press_pad.a11y_name: "Сканировать QR синхронизации"
+                    }
+                    btn_sync_now := ClassicSubtleBtn{
+                        width: Fit height: 48
+                        content.label.text: "Обновить"
+                        press_pad.a11y_name: "Синхронизировать сейчас"
+                    }
+                }
+                settings_group_sync := ClassicSettingsGroup{
+                    pref_sync_mode := ClassicPreference{ row.name.text: "Режим" row.value.width: Fit row.value.text: "Выкл" press_pad.a11y_name: "Режим синхронизации" }
+                    settings_div_sync_0 := SolidView{width: Fill height: 1 draw_bg.color: #x342f39}
+                    pref_sync_paste := ClassicPreference{ row.name.text: "Код с ПК" row.value.text: "Вставить" press_pad.a11y_name: "Вставить код синхронизации" }
+                    settings_div_sync_1 := SolidView{width: Fill height: 1 draw_bg.color: #x342f39}
+                    pref_sync_auto := ClassicTogglePreference{ row.name.text: "Автосинхронизация" press_pad.a11y_name: "Автосинхронизация" }
+                    settings_div_sync_2 := SolidView{width: Fill height: 1 draw_bg.color: #x342f39}
+                    pref_sync_profile := ClassicTogglePreference{ row.name.text: "Настройки, папки и пресеты" press_pad.a11y_name: "Синхронизировать профиль" }
+                }
+                sync_status_note := ClassicNote{
+                    max_lines: 3 text_overflow: Ellipsis
+                    text: "Откройте на компьютере Настройки → Синхронизация → «QR для телефона»."
                 }
 
                 settings_heading_audio := ClassicSettingsHeading{text: "Звук"}
@@ -169,10 +242,11 @@ script_mod! {
                 }
                 ClassicNote{text: "Гирлянда работает с 15 декабря по 15 января. Касайтесь лампочек, чтобы разбить или заменить их. Рыбка возвращает кота."}
 
-                settings_heading_bg := ClassicSettingsHeading{text: "Фоновый плеер"}
+                settings_heading_bg := ClassicSettingsHeading{text: "Разрешения и фон"}
                 settings_group_bg := ClassicSettingsGroup{
-                    pref_notifications := ClassicPreference{ row.name.text: "Уведомления" row.value.text: "Android" press_pad.a11y_name: "Уведомления" }
-                    settings_div_14 := SolidView{visible: false width: Fill height: 1 draw_bg.color: #x342f39}
+                    pref_notifications := ClassicPreference{ row.name.text: "Уведомления" row.value.width: Fit row.value.text: "Проверить" press_pad.a11y_name: "Разрешение на уведомления" }
+                    settings_div_14 := SolidView{width: Fill height: 1 draw_bg.color: #x342f39}
+                    pref_camera := ClassicPreference{ row.name.text: "Камера (QR)" row.value.width: Fit row.value.text: "Проверить" press_pad.a11y_name: "Разрешение на камеру" }
                 }
                 service_info := ClassicNote{text: "Запустите музыку, чтобы проверить работу службы."}
 
@@ -285,19 +359,46 @@ pub(crate) fn sync(
         let st = core.state.read();
         if state.route == NavRoute::Settings {
             let acc_txt = if let Some(acc) = &st.account {
-                let name = acc
-                    .account
-                    .display_name
-                    .as_deref()
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(&acc.account.login);
-                name.to_owned()
+                acc.best_display_name()
             } else if state.local_access {
                 "Без сети".into()
             } else {
                 "Вы не вошли".into()
             };
             ui.label(cx, ids!(account_label)).set_text(cx, &acc_txt);
+            ui.label(cx, ids!(account_avatar_initial))
+                .set_text(cx, &account_initial(&acc_txt));
+            let acc_sub: &str = if let Some(acc) = &st.account {
+                if acc.has_active_plus() {
+                    if acc.account.non_owner_family_member
+                        || !acc.subscription.family_auto_renewable.is_empty()
+                    {
+                        "Яндекс Плюс · Семейный ›"
+                    } else {
+                        "Яндекс Плюс · Профиль ›"
+                    }
+                } else {
+                    "Открыть профиль ›"
+                }
+            } else {
+                "Нажмите, чтобы войти"
+            };
+            ui.label(cx, ids!(account_sub_label)).set_text(cx, acc_sub);
+            let avatar_path = st
+                .account
+                .as_ref()
+                .and_then(|acc| acc.avatar_url())
+                .as_deref()
+                .and_then(visible_cover);
+            ui.label(cx, ids!(account_avatar_initial))
+                .set_visible(cx, avatar_path.is_none());
+            ui.widget(cx, ids!(account_avatar_img))
+                .set_visible(cx, avatar_path.is_some());
+            if let Some(ref p) = avatar_path {
+                let _ = ui
+                    .image(cx, ids!(account_avatar_img))
+                    .load_image_file_by_path_async(cx, p);
+            }
             ui.label(cx, ids!(btn_account_action.label)).set_text(
                 cx,
                 if st.account.is_some() {
@@ -306,6 +407,64 @@ pub(crate) fn sync(
                     "Войти"
                 },
             );
+
+            let sync_cfg = core.cloud_sync_config();
+            let sync_st = &st.cloud_sync;
+            ui.label(cx, ids!(pref_sync_mode.value))
+                .set_text(cx, sync_backend_label(sync_cfg.backend));
+            set_switch_visual(ui, cx, ids!(pref_sync_auto), sync_cfg.auto_sync);
+            set_switch_visual(ui, cx, ids!(pref_sync_profile), sync_cfg.sync_profile);
+            ui.label(cx, ids!(btn_sync_now.label)).set_text(
+                cx,
+                if sync_st.syncing {
+                    "Идёт…"
+                } else {
+                    "Обновить"
+                },
+            );
+            let note_text = if sync_st.syncing {
+                "Синхронизация выполняется…".to_owned()
+            } else if let Some(ref err) = sync_st.last_error {
+                format!("Ошибка: {err}")
+            } else if !sync_st.last_summary.is_empty() {
+                format!("Последняя синхронизация: {}", sync_st.last_summary)
+            } else if sync_cfg.is_configured() {
+                "Подключено. Нажмите «Обновить» для синхронизации.".into()
+            } else {
+                "Откройте на компьютере Настройки → Синхронизация → «QR для телефона».".into()
+            };
+            ui.label(cx, ids!(sync_status_note)).set_text(cx, &note_text);
+
+            let notif_val = ui.label(cx, ids!(pref_notifications.value));
+            match state.notif_granted {
+                Some(true) => {
+                    notif_val.set_text(cx, "Разрешены");
+                    notif_val.set_text_color(cx, state.palette.mint);
+                }
+                Some(false) => {
+                    notif_val.set_text(cx, "Запросить");
+                    notif_val.set_text_color(cx, state.palette.accent_primary);
+                }
+                None => {
+                    notif_val.set_text(cx, "Android");
+                    notif_val.set_text_color(cx, state.palette.text_secondary);
+                }
+            }
+            let cam_val = ui.label(cx, ids!(pref_camera.value));
+            match state.camera_granted {
+                Some(true) => {
+                    cam_val.set_text(cx, "Разрешена");
+                    cam_val.set_text_color(cx, state.palette.mint);
+                }
+                Some(false) => {
+                    cam_val.set_text(cx, "Запросить");
+                    cam_val.set_text_color(cx, state.palette.accent_primary);
+                }
+                None => {
+                    cam_val.set_text(cx, "Android");
+                    cam_val.set_text_color(cx, state.palette.text_secondary);
+                }
+            }
             ui.label(cx, ids!(device_info))
                 .set_visible(cx, st.settings.ynison_enabled);
             if st.settings.ynison_enabled {
@@ -321,10 +480,10 @@ pub(crate) fn sync(
                             "{name} · {} · {}",
                             if snap.paused { "Пауза" } else { "Играет" },
                             crate::state::plural_ru(
-                                snap.device_count as usize,
+                                snap.device_count,
                                 "устройство",
                                 "устройства",
-                                "устройств"
+                                "устройств",
                             )
                         )
                     })
@@ -369,9 +528,36 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
         palette.bg_card,
         palette.border_subtle,
     );
+    tint_with_border(
+        cx,
+        ui.widget(cx, ids!(account_avatar_wrap)),
+        palette.bg_hover,
+        palette.accent_primary,
+    );
+    ui.label(cx, ids!(account_avatar_initial))
+        .set_text_color(cx, palette.text_primary);
+    ui.label(cx, ids!(account_sub_label))
+        .set_text_color(cx, palette.accent_primary);
     let account_btn = ui.widget(cx, ids!(btn_account_action));
     tint_with_border(cx, account_btn, palette.bg_hover, palette.border_subtle);
     ui.label(cx, ids!(btn_account_action.label))
+        .set_text_color(cx, palette.text_primary);
+
+    tint_with_border(
+        cx,
+        ui.widget(cx, ids!(btn_sync_qr)),
+        palette.accent_primary,
+        palette.accent_hover,
+    );
+    ui.label(cx, ids!(btn_sync_qr.label))
+        .set_text_color(cx, palette.on_accent);
+    tint_with_border(
+        cx,
+        ui.widget(cx, ids!(btn_sync_now)),
+        palette.bg_hover,
+        palette.border_subtle,
+    );
+    ui.label(cx, ids!(btn_sync_now.label))
         .set_text_color(cx, palette.text_primary);
 
     for id in GROUP_IDS {

@@ -39,7 +39,15 @@ script_mod! {
                 jam_code_input := ClassicTextField{
                     input.empty_text: "NOCT-XXXX-XXXX или ws://…"
                 }
-                btn_join := ClassicVioletBtn{ width: Fill height: 48 content.label.text: "Присоединиться" }
+                View{
+                    width: Fill height: Fit flow: Right spacing: 8
+                    btn_join := ClassicVioletBtn{ width: Fill height: 48 content.label.text: "Присоединиться" }
+                    btn_jam_scan_qr := ClassicSubtleBtn{
+                        width: Fill height: 48
+                        content.label.text: "Сканировать QR"
+                        press_pad.a11y_name: "Сканировать QR-код комнаты Jam"
+                    }
+                }
             }
 
             jam_live := View{
@@ -226,6 +234,15 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
     );
     ui.label(cx, ids!(btn_join.label))
         .set_text_color(cx, palette.text_primary);
+
+    tint_with_border(
+        cx,
+        ui.widget(cx, ids!(btn_jam_scan_qr)),
+        palette.bg_hover,
+        palette.accent_primary,
+    );
+    ui.label(cx, ids!(btn_jam_scan_qr.label))
+        .set_text_color(cx, palette.accent_primary);
 
     tint_with_border(
         cx,

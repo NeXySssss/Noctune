@@ -84,10 +84,67 @@ pub enum JamIncomingEvent {
         is_playing: bool,
         queue: Vec<Track>,
         queue_index: usize,
+        received_at: Instant,
     },
     GuestAddedTrack(Track),
     SnapshotChanged(JamSnapshot),
     Error(String),
+}
+
+/// Host playback snapshot tagged with its monotonic capture instant so newly connecting
+/// or reconnecting guests ALWAYS receive the live progressed position (never frozen/clamped!).
+#[derive(Debug, Clone)]
+pub(crate) struct HostStateSnapshot {
+    pub msg: JamWireMessage,
+    pub captured_at: Instant,
+}
+
+impl HostStateSnapshot {
+    pub fn new(msg: JamWireMessage) -> Self {
+        Self {
+            msg,
+            captured_at: Instant::now(),
+        }
+    }
+
+    pub fn fresh_message(&self) -> JamWireMessage {
+        match &self.msg {
+            JamWireMessage::SyncState {
+                track,
+                position_secs,
+                is_playing,
+                queue,
+                queue_index,
+                sent_at_ms,
+            } => {
+                // Keep synthetic test fixtures (`sent_at_ms == 0`) deterministic while advancing
+                // every live playing host snapshot by monotonic elapsed time!
+                let (next_pos, next_sent_at) = if *is_playing && *sent_at_ms > 0 {
+                    let mut advanced = position_secs + self.captured_at.elapsed().as_secs_f64();
+                    if let Some(tr) = track {
+                        let dur = tr.duration_secs();
+                        if dur > 0.5 {
+                            advanced = advanced.clamp(0.0, dur);
+                        }
+                    }
+                    (advanced, chrono::Utc::now().timestamp_millis())
+                } else if *sent_at_ms > 0 {
+                    (*position_secs, chrono::Utc::now().timestamp_millis())
+                } else {
+                    (*position_secs, 0)
+                };
+                JamWireMessage::SyncState {
+                    track: track.clone(),
+                    position_secs: next_pos,
+                    is_playing: *is_playing,
+                    queue: queue.clone(),
+                    queue_index: *queue_index,
+                    sent_at_ms: next_sent_at,
+                }
+            }
+            other => other.clone(),
+        }
+    }
 }
 
 /// Compensates playback position for network transit latency when host is actively playing.
@@ -100,13 +157,15 @@ pub(crate) fn compensate_sync_position(
         return position_secs;
     }
     let now_ms = chrono::Utc::now().timestamp_millis();
-    let delta_secs = ((now_ms - sent_at_ms) as f64 / 1000.0).clamp(0.0, 5.0);
+    // Host now always stamps a fresh `sent_at_ms` right before transmitting; cap transit
+    // compensation at 2.5s so wall-clock skew between devices cannot throw position off.
+    let delta_secs = ((now_ms - sent_at_ms) as f64 / 1000.0).clamp(0.0, 2.5);
     position_secs + delta_secs
 }
 
 pub struct JamController {
     snapshot: Arc<RwLock<JamSnapshot>>,
-    latest_host_state: Arc<RwLock<Option<JamWireMessage>>>,
+    latest_host_state: Arc<RwLock<Option<HostStateSnapshot>>>,
     outgoing_tx: RwLock<Option<broadcast::Sender<JamWireMessage>>>,
     shutdown_tx: RwLock<Option<watch::Sender<bool>>>,
     event_tx: RwLock<Option<mpsc::UnboundedSender<JamIncomingEvent>>>,
@@ -184,7 +243,7 @@ impl JamController {
         let (bcast_tx, bcast_rx) = broadcast::channel::<JamWireMessage>(BROADCAST_CAPACITY);
         let (shut_tx, shut_rx) = watch::channel(false);
 
-        *self.latest_host_state.write() = Some(initial_state);
+        *self.latest_host_state.write() = Some(HostStateSnapshot::new(initial_state));
         *self.outgoing_tx.write() = Some(bcast_tx.clone());
         *self.shutdown_tx.write() = Some(shut_tx);
         *self.event_tx.write() = Some(event_tx.clone());
@@ -374,7 +433,7 @@ impl JamController {
             return;
         }
         if matches!(msg, JamWireMessage::SyncState { .. }) {
-            *self.latest_host_state.write() = Some(msg.clone());
+            *self.latest_host_state.write() = Some(HostStateSnapshot::new(msg.clone()));
         }
         if let Some(tx) = self.outgoing_tx.read().as_ref() {
             let _ = tx.send(msg);
@@ -439,7 +498,7 @@ struct HybridHostP2pCtx {
     use_n0: bool,
     shut_rx: watch::Receiver<bool>,
     bcast_tx: broadcast::Sender<JamWireMessage>,
-    latest_host_state: Arc<RwLock<Option<JamWireMessage>>>,
+    latest_host_state: Arc<RwLock<Option<HostStateSnapshot>>>,
     session_id: Arc<AtomicU64>,
     iroh_addr: Arc<RwLock<Option<iroh::EndpointAddr>>>,
     iroh_ready_tx: watch::Sender<bool>,
@@ -509,7 +568,7 @@ struct HostP2pConnCtx {
     my_session: u64,
     shut_rx: watch::Receiver<bool>,
     bcast_tx: broadcast::Sender<JamWireMessage>,
-    latest_host_state: Arc<RwLock<Option<JamWireMessage>>>,
+    latest_host_state: Arc<RwLock<Option<HostStateSnapshot>>>,
     session_id: Arc<AtomicU64>,
     peer_event_tx: mpsc::UnboundedSender<HostPeerEvent>,
     event_tx: mpsc::UnboundedSender<JamIncomingEvent>,
@@ -553,7 +612,11 @@ async fn handle_host_p2p_connection(inc: iroh::endpoint::Incoming, mut ctx: Host
         .peer_event_tx
         .send(HostPeerEvent::P2pConnected(peer_id.clone()));
 
-    let initial = ctx.latest_host_state.read().clone();
+    let initial = ctx
+        .latest_host_state
+        .read()
+        .as_ref()
+        .map(HostStateSnapshot::fresh_message);
     if let Some(state_msg) = initial
         && write_frame(&mut send, &P2pFrame::Wire(Box::new(state_msg)))
             .await
@@ -583,7 +646,11 @@ async fn handle_host_p2p_connection(inc: iroh::endpoint::Incoming, mut ctx: Host
                         }
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => {
-                        let latest = ctx.latest_host_state.read().clone();
+                        let latest = ctx
+                            .latest_host_state
+                            .read()
+                            .as_ref()
+                            .map(HostStateSnapshot::fresh_message);
                         if let Some(state_msg) = latest
                             && write_frame(&mut send, &P2pFrame::Wire(Box::new(state_msg)))
                                 .await
@@ -626,7 +693,7 @@ struct HybridHostCoordCtx {
     iroh_ready_rx: watch::Receiver<bool>,
     bcast_tx: broadcast::Sender<JamWireMessage>,
     bcast_rx: broadcast::Receiver<JamWireMessage>,
-    latest_host_state: Arc<RwLock<Option<JamWireMessage>>>,
+    latest_host_state: Arc<RwLock<Option<HostStateSnapshot>>>,
     snapshot: Arc<RwLock<JamSnapshot>>,
     session_id: Arc<AtomicU64>,
     event_tx: mpsc::UnboundedSender<JamIncomingEvent>,
@@ -701,7 +768,11 @@ async fn run_hybrid_host_coordinator(mut ctx: HybridHostCoordCtx) {
                     }
                     Ok(_) => {}
                     Err(broadcast::error::RecvError::Lagged(_)) => {
-                        pending_nostr_state = ctx.latest_host_state.read().clone();
+                        pending_nostr_state = ctx
+                            .latest_host_state
+                            .read()
+                            .as_ref()
+                            .map(HostStateSnapshot::fresh_message);
                     }
                     Err(broadcast::error::RecvError::Closed) => break,
                 }
@@ -831,7 +902,8 @@ fn publish_host_offer(ctx: &HybridHostCoordCtx) {
         .latest_host_state
         .read()
         .as_ref()
-        .map(compact_sync_for_nostr);
+        .map(HostStateSnapshot::fresh_message)
+        .map(|fresh| compact_sync_for_nostr(&fresh));
     let peer_count = ctx.peers.lock().len();
     ctx.mesh.publish(&NostrEnvelope::HostOffer {
         sender_id: ctx.host_id.clone(),
@@ -1276,6 +1348,7 @@ fn emit_wire_to_guest(event_tx: &mpsc::UnboundedSender<JamIncomingEvent>, wire: 
             is_playing,
             queue,
             queue_index,
+            received_at: Instant::now(),
         });
     }
 }
@@ -1400,6 +1473,40 @@ mod tests {
         host.stop();
         assert_eq!(guest.snapshot().role, JamRole::Off);
         assert_eq!(host.snapshot().role, JamRole::Off);
+    }
+
+    #[test]
+    fn host_state_snapshot_advances_playing_position_beyond_five_seconds() {
+        let tr = sample_track("77", "Long Song");
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let snap = HostStateSnapshot {
+            msg: JamWireMessage::SyncState {
+                track: Some(tr.clone()),
+                position_secs: 10.0,
+                is_playing: true,
+                queue: vec![tr],
+                queue_index: 0,
+                sent_at_ms: now_ms - 45_000,
+            },
+            captured_at: Instant::now() - Duration::from_secs(45),
+        };
+        match snap.fresh_message() {
+            JamWireMessage::SyncState {
+                position_secs,
+                sent_at_ms,
+                ..
+            } => {
+                assert!(
+                    (54.5..=56.0).contains(&position_secs),
+                    "expected position advanced to ~55s (not clamped to 15s!), got {position_secs}"
+                );
+                assert!(
+                    (chrono::Utc::now().timestamp_millis() - sent_at_ms).abs() < 500,
+                    "sent_at_ms must be refreshed to now"
+                );
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
     }
 
     /// Live end-to-end smoke test through real public Nostr relays + real iroh P2P upgrade!

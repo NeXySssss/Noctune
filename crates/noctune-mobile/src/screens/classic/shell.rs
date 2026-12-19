@@ -35,6 +35,7 @@ script_mod! {
                 page_queue := mod.widgets.ClassicQueuePage{}
                 page_dj := mod.widgets.ClassicDjPage{}
                 page_settings := mod.widgets.ClassicSettingsPage{}
+                page_profile := mod.widgets.ProfilePage{}
                 page_eq := mod.widgets.ClassicEqualizerPage{}
             }
 

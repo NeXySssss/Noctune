@@ -22,7 +22,7 @@ use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo};
 use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
-use symphonia::core::units::Time;
+use symphonia::core::units::{Time, TimeBase};
 
 /// Ring buffer holds 1.5 seconds of 48kHz stereo f32 (144000 samples = ~576 KiB) — absorbs CPU/game spikes with zero underruns.
 const RINGBUF_SAMPLES: usize = 48_000 * 2 * 3 / 2;
@@ -276,9 +276,21 @@ pub struct AudioEngine {
     telemetry: Arc<Mutex<AudioTelemetry>>,
     base_pos_frames: Arc<AtomicU64>,
     pos_seq: Arc<AtomicU64>,
+    pending_seek_frames: Arc<AtomicU64>,
+    pending_seek_seq: Arc<AtomicU64>,
     has_active_track: Arc<AtomicBool>,
     _sink: AudioSinkHandle,
 }
+
+struct DecoderClock {
+    base_pos_frames: Arc<AtomicU64>,
+    pos_seq: Arc<AtomicU64>,
+    pending_seek_frames: Arc<AtomicU64>,
+    pending_seek_seq: Arc<AtomicU64>,
+    has_active_track: Arc<AtomicBool>,
+}
+
+const NO_PENDING_SEEK: u64 = u64::MAX;
 
 impl Drop for AudioEngine {
     fn drop(&mut self) {
@@ -298,26 +310,24 @@ impl AudioEngine {
         let telemetry = Arc::new(Mutex::new(AudioTelemetry::default()));
         let base_pos_frames = Arc::new(AtomicU64::new(0));
         let pos_seq = Arc::new(AtomicU64::new(0));
+        let pending_seek_frames = Arc::new(AtomicU64::new(NO_PENDING_SEEK));
+        let pending_seek_seq = Arc::new(AtomicU64::new(0));
         let has_active_track = Arc::new(AtomicBool::new(false));
 
         let dec_shared = shared.clone();
         let dec_telemetry = telemetry.clone();
-        let dec_base = base_pos_frames.clone();
-        let dec_seq = pos_seq.clone();
-        let dec_active = has_active_track.clone();
+        let dec_clock = DecoderClock {
+            base_pos_frames: base_pos_frames.clone(),
+            pos_seq: pos_seq.clone(),
+            pending_seek_frames: pending_seek_frames.clone(),
+            pending_seek_seq: pending_seek_seq.clone(),
+            has_active_track: has_active_track.clone(),
+        };
 
         std::thread::Builder::new()
             .name("noctune-decoder".into())
             .spawn(move || {
-                decoder_loop(
-                    cmd_rx,
-                    prod,
-                    dec_shared,
-                    dec_telemetry,
-                    dec_base,
-                    dec_seq,
-                    dec_active,
-                );
+                decoder_loop(cmd_rx, prod, dec_shared, dec_telemetry, dec_clock);
             })
             .context("Failed to spawn audio decoder thread")?;
 
@@ -327,6 +337,8 @@ impl AudioEngine {
             telemetry,
             base_pos_frames,
             pos_seq,
+            pending_seek_frames,
+            pending_seek_seq,
             has_active_track,
             _sink: sink,
         })
@@ -344,12 +356,27 @@ impl AudioEngine {
                 self.telemetry.lock().is_playing = *p;
             }
             AudioCommand::LoadTrack(req) => {
+                // Immediately hide the previous track's audio clock so callers (Jam host sync,
+                // seekbar, lyrics) never read the outgoing track's timestamp while opening HTTP.
+                self.has_active_track.store(false, Ordering::Release);
+                self.pending_seek_frames
+                    .store(NO_PENDING_SEEK, Ordering::Release);
                 self.shared.stopped.store(false, Ordering::Release);
                 if req.start_playing {
                     self.shared.wake_sink();
                 }
             }
+            AudioCommand::SeekSecs(secs) => {
+                let target_frames =
+                    (secs.max(0.0) * OUTPUT_SAMPLE_RATE as f64).round() as u64;
+                self.pending_seek_seq.fetch_add(1, Ordering::AcqRel);
+                self.pending_seek_frames
+                    .store(target_frames.min(NO_PENDING_SEEK - 1), Ordering::Release);
+            }
             AudioCommand::Stop => {
+                self.has_active_track.store(false, Ordering::Release);
+                self.pending_seek_frames
+                    .store(NO_PENDING_SEEK, Ordering::Release);
                 self.shared.stopped.store(true, Ordering::Release);
                 self.shared.playing.store(false, Ordering::Release);
                 self.shared.wake_sink();
@@ -381,6 +408,10 @@ impl AudioEngine {
 
     /// Wait-free, lock-free audio position in seconds without mutex locking or heap allocations.
     pub fn position_secs(&self) -> Option<f64> {
+        let pending = self.pending_seek_frames.load(Ordering::Acquire);
+        if pending != NO_PENDING_SEEK {
+            return Some(pending as f64 / OUTPUT_SAMPLE_RATE as f64);
+        }
         if !self.has_active_track.load(Ordering::Acquire) {
             return None;
         }
@@ -405,8 +436,12 @@ impl AudioEngine {
 
     pub fn snapshot(&self) -> AudioTelemetry {
         let mut snap = self.telemetry.lock().clone();
-        let total_frames =
-            read_consistent_frames(&self.pos_seq, &self.base_pos_frames, &self.shared.played_frames);
+        let pending = self.pending_seek_frames.load(Ordering::Acquire);
+        let total_frames = if pending != NO_PENDING_SEEK {
+            pending
+        } else {
+            read_consistent_frames(&self.pos_seq, &self.base_pos_frames, &self.shared.played_frames)
+        };
         snap.position_secs = total_frames as f64 / OUTPUT_SAMPLE_RATE as f64;
         if snap.duration_secs > 0.0 && snap.position_secs > snap.duration_secs {
             snap.position_secs = snap.duration_secs;
@@ -454,6 +489,27 @@ fn reset_position_seqlock(
     seq.fetch_add(1, Ordering::AcqRel);
     base_pos_frames.store(new_base, Ordering::Release);
     played_frames.store(0, Ordering::Release);
+    seq.fetch_add(1, Ordering::Release);
+}
+
+#[inline]
+fn commit_gapless_seqlock(
+    seq: &AtomicU64,
+    base_pos_frames: &AtomicU64,
+    played_frames: &AtomicU64,
+    handoff_at_played: u64,
+) {
+    seq.fetch_add(1, Ordering::AcqRel);
+    base_pos_frames.store(0, Ordering::Release);
+    let mut cur = played_frames.load(Ordering::Acquire);
+    while let Err(actual) = played_frames.compare_exchange_weak(
+        cur,
+        cur.saturating_sub(handoff_at_played),
+        Ordering::AcqRel,
+        Ordering::Acquire,
+    ) {
+        cur = actual;
+    }
     seq.fetch_add(1, Ordering::Release);
 }
 
@@ -539,6 +595,7 @@ struct ActiveDecoder {
     decoder: Box<dyn symphonia::core::codecs::Decoder>,
     track_id_num: u32,
     src_rate: u32,
+    time_base: Option<TimeBase>,
     sample_buf: Option<(u64, symphonia::core::audio::SignalSpec, SampleBuffer<f32>)>,
     resampler: Option<FftFixedInOut<f32>>,
     resamp_trim_delay: usize,
@@ -578,6 +635,7 @@ impl ActiveDecoder {
             .ok_or_else(|| anyhow::anyhow!("No audio track found in stream"))?;
         let track_id_num = track.id;
         let src_rate = track.codec_params.sample_rate.unwrap_or(44_100);
+        let time_base = track.codec_params.time_base;
         let stream_quality = format_stream_quality(&track.codec_params, byte_len, req.duration_ms);
 
         let decoder =
@@ -604,6 +662,7 @@ impl ActiveDecoder {
             decoder,
             track_id_num,
             src_rate,
+            time_base,
             sample_buf: None,
             resampler,
             resamp_trim_delay,
@@ -622,11 +681,105 @@ impl ActiveDecoder {
         self.decoded_frames as f64 / OUTPUT_SAMPLE_RATE as f64
     }
 
+    fn ts_to_secs(&self, ts: u64) -> f64 {
+        ts_to_secs_raw(self.time_base, self.src_rate, ts)
+    }
+
+    fn ensure_src_rate(&mut self, rate: u32) -> Result<()> {
+        if rate == 0 || rate == self.src_rate {
+            return Ok(());
+        }
+        tracing::info!(
+            "Updating decoder resampler sample rate {} -> {} Hz for track {}",
+            self.src_rate,
+            rate,
+            self.req.track_id
+        );
+        self.src_rate = rate;
+        self.resamp_in_l.clear();
+        self.resamp_in_r.clear();
+        if self.src_rate != OUTPUT_SAMPLE_RATE {
+            let rs = FftFixedInOut::<f32>::new(
+                self.src_rate as usize,
+                OUTPUT_SAMPLE_RATE as usize,
+                1024,
+                2,
+            )?;
+            let out_cap = rs.output_frames_max();
+            self.resamp_trim_delay = rs.output_delay();
+            self.resamp_out_scratch[0].resize(out_cap, 0.0);
+            self.resamp_out_scratch[1].resize(out_cap, 0.0);
+            self.resampler = Some(rs);
+        } else {
+            self.resampler = None;
+            self.resamp_trim_delay = 0;
+        }
+        Ok(())
+    }
+
+    fn emit_sample_buf(&mut self, skip_src_frames: usize) -> Result<()> {
+        let Some((_, spec, _)) = self.sample_buf.as_ref() else {
+            return Ok(());
+        };
+        let spec = *spec;
+        let channels = spec.channels.count().max(1);
+        self.ensure_src_rate(spec.rate)?;
+
+        let Some((_, _, ref sbuf)) = self.sample_buf else {
+            return Ok(());
+        };
+        let samples = sbuf.samples();
+        let skip_samples = skip_src_frames.saturating_mul(channels).min(samples.len());
+        let trimmed = &samples[skip_samples..];
+
+        self.pending_out.clear();
+        self.pending_offset = 0;
+
+        if let Some(ref mut rs) = self.resampler {
+            for frame in trimmed.chunks_exact(channels) {
+                let l = frame[0];
+                let r = if channels >= 2 { frame[1] } else { l };
+                self.resamp_in_l.push(l);
+                self.resamp_in_r.push(r);
+            }
+            let needed = rs.input_frames_next();
+            while self.resamp_in_l.len() >= needed {
+                self.resamp_scratch[0].clear();
+                self.resamp_scratch[1].clear();
+                self.resamp_scratch[0].extend(self.resamp_in_l.drain(..needed));
+                self.resamp_scratch[1].extend(self.resamp_in_r.drain(..needed));
+                let (_, out_n) = rs.process_into_buffer(
+                    &self.resamp_scratch,
+                    &mut self.resamp_out_scratch,
+                    None,
+                )?;
+                let skip = self.resamp_trim_delay.min(out_n);
+                self.resamp_trim_delay -= skip;
+                let emit = out_n.saturating_sub(skip);
+                self.pending_out.reserve(emit * 2);
+                for i in skip..out_n {
+                    self.pending_out.push(self.resamp_out_scratch[0][i]);
+                    self.pending_out.push(self.resamp_out_scratch[1][i]);
+                }
+            }
+        } else {
+            let n_frames = trimmed.len() / channels;
+            self.pending_out.reserve(n_frames * 2);
+            for frame in trimmed.chunks_exact(channels) {
+                let l = frame[0];
+                let r = if channels >= 2 { frame[1] } else { l };
+                self.pending_out.push(l);
+                self.pending_out.push(r);
+            }
+        }
+        Ok(())
+    }
+
     fn seek(&mut self, secs: f64) -> Result<u64> {
         let secs = secs.max(0.0);
         let whole = secs.floor() as u64;
         let frac = secs - whole as f64;
-        self.format.seek(
+        let seeked = self.format.seek(
             SeekMode::Accurate,
             SeekTo::Time {
                 time: Time::new(whole, frac),
@@ -645,8 +798,84 @@ impl ActiveDecoder {
         self.pending_out.clear();
         self.pending_offset = 0;
         self.eof = false;
-        let fpos = (secs * OUTPUT_SAMPLE_RATE as f64) as u64;
-        self.decoded_frames = fpos;
+
+        let required_secs = self.ts_to_secs(seeked.required_ts);
+        let actual_secs = self.ts_to_secs(seeked.actual_ts);
+        let mut landed_secs = actual_secs;
+
+        // Symphonia `SeekMode::Accurate` lands at the nearest keyframe/packet <= `required_ts`
+        // (up to several seconds earlier on coarse FLAC seektables or VBR MP3). Decode & trim
+        // pre-roll packets up to `required_ts` so audio clock, Jam sync, and lyrics stay exact!
+        if seeked.required_ts > seeked.actual_ts && (required_secs - actual_secs) <= 15.0 {
+            for _ in 0..600 {
+                let packet = match self.format.next_packet() {
+                    Ok(p) => p,
+                    Err(SymphoniaError::ResetRequired) => {
+                        self.decoder.reset();
+                        continue;
+                    }
+                    Err(SymphoniaError::IoError(e))
+                        if e.kind() == std::io::ErrorKind::UnexpectedEof =>
+                    {
+                        self.eof = true;
+                        break;
+                    }
+                    Err(_) => break,
+                };
+                if packet.track_id() != self.track_id_num {
+                    continue;
+                }
+                let pkt_ts = packet.ts();
+                let pkt_dur = packet.dur();
+                let time_base = self.time_base;
+                let src_rate = self.src_rate;
+                let decoded_info = {
+                    let decoded = match self.decoder.decode(&packet) {
+                        Ok(d) => d,
+                        Err(SymphoniaError::DecodeError(_)) => continue,
+                        Err(_) => break,
+                    };
+                    let pkt_rate = decoded.spec().rate.max(1);
+                    let pkt_frames = decoded.frames();
+                    let pkt_secs = ts_to_secs_raw(time_base, src_rate, pkt_ts);
+                    let pkt_end_ts = if pkt_dur > 0 {
+                        pkt_ts.saturating_add(pkt_dur)
+                    } else {
+                        let dur_secs = pkt_frames as f64 / f64::from(pkt_rate);
+                        if pkt_secs + dur_secs > required_secs {
+                            seeked.required_ts.saturating_add(1)
+                        } else {
+                            pkt_ts
+                        }
+                    };
+                    if pkt_ts >= seeked.required_ts {
+                        copy_into_sample_buf(&mut self.sample_buf, decoded);
+                        Some((0usize, pkt_secs))
+                    } else if pkt_end_ts > seeked.required_ts {
+                        let skip_frames = ((required_secs - pkt_secs).max(0.0)
+                            * f64::from(pkt_rate))
+                        .round() as usize;
+                        let clamped_skip = skip_frames.min(pkt_frames);
+                        copy_into_sample_buf(&mut self.sample_buf, decoded);
+                        Some((
+                            clamped_skip,
+                            pkt_secs + (clamped_skip as f64 / f64::from(pkt_rate)),
+                        ))
+                    } else {
+                        landed_secs = ts_to_secs_raw(time_base, src_rate, pkt_end_ts);
+                        None
+                    }
+                };
+                if let Some((skip_frames, exact_secs)) = decoded_info {
+                    self.emit_sample_buf(skip_frames)?;
+                    landed_secs = exact_secs;
+                    break;
+                }
+            }
+        }
+
+        let fpos = (landed_secs.max(0.0) * OUTPUT_SAMPLE_RATE as f64).round() as u64;
+        self.decoded_frames = fpos + (self.pending_out.len() / 2) as u64;
         Ok(fpos)
     }
 
@@ -728,106 +957,47 @@ impl ActiveDecoder {
             if packet.track_id() != self.track_id_num {
                 continue;
             }
-            let decoded = match self.decoder.decode(&packet) {
-                Ok(d) => d,
-                Err(SymphoniaError::DecodeError(_)) => continue,
-                Err(e) => return Err(e.into()),
-            };
-            let spec = *decoded.spec();
-            let channels = spec.channels.count().max(1);
-            // If container probe omitted or disagreed with the true decoded sample rate
-            // (e.g. raw ADTS AAC or non-standard MP4 headers), rebuild the resampler to match.
-            if spec.rate > 0 && spec.rate != self.src_rate {
-                tracing::info!(
-                    "Updating decoder resampler sample rate {} -> {} Hz for track {}",
-                    self.src_rate,
-                    spec.rate,
-                    self.req.track_id
-                );
-                self.src_rate = spec.rate;
-                self.resamp_in_l.clear();
-                self.resamp_in_r.clear();
-                if self.src_rate != OUTPUT_SAMPLE_RATE {
-                    let rs = FftFixedInOut::<f32>::new(
-                        self.src_rate as usize,
-                        OUTPUT_SAMPLE_RATE as usize,
-                        1024,
-                        2,
-                    )?;
-                    let out_cap = rs.output_frames_max();
-                    self.resamp_trim_delay = rs.output_delay();
-                    self.resamp_out_scratch[0].resize(out_cap, 0.0);
-                    self.resamp_out_scratch[1].resize(out_cap, 0.0);
-                    self.resampler = Some(rs);
-                } else {
-                    self.resampler = None;
-                    self.resamp_trim_delay = 0;
-                }
+            {
+                let decoded = match self.decoder.decode(&packet) {
+                    Ok(d) => d,
+                    Err(SymphoniaError::DecodeError(_)) => continue,
+                    Err(e) => return Err(e.into()),
+                };
+                copy_into_sample_buf(&mut self.sample_buf, decoded);
             }
-
-            let cap = decoded.capacity() as u64;
-            let reuse_ok = self
-                .sample_buf
-                .as_ref()
-                .is_some_and(|(buf_cap, buf_spec, _)| *buf_cap >= cap && *buf_spec == spec);
-            if !reuse_ok {
-                self.sample_buf = Some((cap, spec, SampleBuffer::<f32>::new(cap, spec)));
-            }
-            let Some((_, _, ref mut sbuf)) = self.sample_buf else {
-                continue;
-            };
-            sbuf.copy_interleaved_ref(decoded);
-            let samples = sbuf.samples();
-
-            self.pending_out.clear();
-            self.pending_offset = 0;
-
-            if let Some(ref mut rs) = self.resampler {
-                for frame in samples.chunks_exact(channels) {
-                    let l = frame[0];
-                    let r = if channels >= 2 { frame[1] } else { l };
-                    self.resamp_in_l.push(l);
-                    self.resamp_in_r.push(r);
-                }
-                let needed = rs.input_frames_next();
-                while self.resamp_in_l.len() >= needed {
-                    self.resamp_scratch[0].clear();
-                    self.resamp_scratch[1].clear();
-                    self.resamp_scratch[0].extend(self.resamp_in_l.drain(..needed));
-                    self.resamp_scratch[1].extend(self.resamp_in_r.drain(..needed));
-                    let (_, out_n) = rs.process_into_buffer(
-                        &self.resamp_scratch,
-                        &mut self.resamp_out_scratch,
-                        None,
-                    )?;
-                    let skip = self.resamp_trim_delay.min(out_n);
-                    self.resamp_trim_delay -= skip;
-                    let emit = out_n.saturating_sub(skip);
-                    self.pending_out.reserve(emit * 2);
-                    for i in skip..out_n {
-                        self.pending_out.push(self.resamp_out_scratch[0][i]);
-                        self.pending_out.push(self.resamp_out_scratch[1][i]);
-                    }
-                }
-                if !self.pending_out.is_empty() {
-                    self.decoded_frames += (self.pending_out.len() / 2) as u64;
-                    return Ok(true);
-                }
-            } else {
-                let n_frames = samples.len() / channels;
-                self.pending_out.reserve(n_frames * 2);
-                for frame in samples.chunks_exact(channels) {
-                    let l = frame[0];
-                    let r = if channels >= 2 { frame[1] } else { l };
-                    self.pending_out.push(l);
-                    self.pending_out.push(r);
-                }
-                if !self.pending_out.is_empty() {
-                    self.decoded_frames += (self.pending_out.len() / 2) as u64;
-                    return Ok(true);
-                }
+            self.emit_sample_buf(0)?;
+            if !self.pending_out.is_empty() {
+                self.decoded_frames += (self.pending_out.len() / 2) as u64;
+                return Ok(true);
             }
         }
+    }
+}
+
+#[inline]
+fn ts_to_secs_raw(time_base: Option<TimeBase>, src_rate: u32, ts: u64) -> f64 {
+    if let Some(tb) = time_base {
+        let t = tb.calc_time(ts);
+        t.seconds as f64 + t.frac
+    } else {
+        ts as f64 / f64::from(src_rate.max(1))
+    }
+}
+
+fn copy_into_sample_buf(
+    slot: &mut Option<(u64, symphonia::core::audio::SignalSpec, SampleBuffer<f32>)>,
+    decoded: symphonia::core::audio::AudioBufferRef<'_>,
+) {
+    let spec = *decoded.spec();
+    let cap = decoded.capacity() as u64;
+    let reuse_ok = slot
+        .as_ref()
+        .is_some_and(|(buf_cap, buf_spec, _)| *buf_cap >= cap && *buf_spec == spec);
+    if !reuse_ok {
+        *slot = Some((cap, spec, SampleBuffer::<f32>::new(cap, spec)));
+    }
+    if let Some((_, _, sbuf)) = slot.as_mut() {
+        sbuf.copy_interleaved_ref(decoded);
     }
 }
 
@@ -873,18 +1043,56 @@ fn request_ring_flush(
     shared.wake_sink();
 }
 
+struct PendingGaplessSwitch {
+    handoff_at_played: u64,
+    next_id: String,
+    next_dur: f64,
+    next_q: Option<String>,
+    cur_bpm: Option<f32>,
+    cur_cam: Option<String>,
+}
+
+fn commit_pending_gapless(
+    pg: PendingGaplessSwitch,
+    pos_seq: &AtomicU64,
+    base_pos_frames: &AtomicU64,
+    played_frames: &AtomicU64,
+    pushed_source_frames: &mut u64,
+    telemetry: &Mutex<AudioTelemetry>,
+) {
+    commit_gapless_seqlock(pos_seq, base_pos_frames, played_frames, pg.handoff_at_played);
+    *pushed_source_frames = pushed_source_frames.saturating_sub(pg.handoff_at_played);
+    let mut t = telemetry.lock();
+    t.track_id = Some(pg.next_id.clone());
+    t.stream_quality = pg.next_q;
+    t.duration_secs = pg.next_dur;
+    t.gapless_switched_track_id = Some(pg.next_id);
+    t.finished_counter = t.finished_counter.wrapping_add(1);
+    t.current_bpm = pg.cur_bpm;
+    t.current_camelot = pg.cur_cam;
+    t.next_bpm = None;
+    t.next_camelot = None;
+}
+
 fn decoder_loop(
     cmd_rx: Receiver<AudioCommand>,
     mut prod: ringbuf::HeapProd<f32>,
     shared: Arc<OutputShared>,
     telemetry: Arc<Mutex<AudioTelemetry>>,
-    base_pos_frames: Arc<AtomicU64>,
-    pos_seq: Arc<AtomicU64>,
-    has_active_track: Arc<AtomicBool>,
+    clock: DecoderClock,
 ) {
+    let DecoderClock {
+        base_pos_frames,
+        pos_seq,
+        pending_seek_frames,
+        pending_seek_seq,
+        has_active_track,
+    } = clock;
 
     let mut active: Option<ActiveDecoder> = None;
     let mut preloaded: Option<ActiveDecoder> = None;
+    let mut pending_gapless: Option<PendingGaplessSwitch> = None;
+    let mut pushed_source_frames: u64 = 0;
     let mut preload_gen: u64 = 0;
     let mut preload_inflight_id: Option<String> = None;
     let (preload_tx, preload_rx) = mpsc::channel::<(u64, Option<ActiveDecoder>)>();
@@ -903,6 +1111,23 @@ fn decoder_loop(
     let mut pending_cmd: Option<AudioCommand> = None;
 
     loop {
+        // Commit a queued gapless track switch the exact moment the audio sink finishes
+        // draining the outgoing track's tail from the ringbuf (eliminating the ~1.4s clock jump!).
+        if let Some(ref pg) = pending_gapless
+            && (shared.played_frames.load(Ordering::Acquire) >= pg.handoff_at_played
+                || prod.occupied_len() == 0)
+            && let Some(pg) = pending_gapless.take()
+        {
+            commit_pending_gapless(
+                pg,
+                &pos_seq,
+                &base_pos_frames,
+                &shared.played_frames,
+                &mut pushed_source_frames,
+                &telemetry,
+            );
+        }
+
         // Harvest any background-opened next track without blocking decoding!
         while let Ok((req_gen, dec_opt)) = preload_rx.try_recv() {
             if req_gen == preload_gen {
@@ -952,6 +1177,7 @@ fn decoder_loop(
                     dj_proc = None;
                     active_neural = None;
                     pending_neural = None;
+                    pending_gapless = None;
                     manual_mix_now = false;
                     speed_pitch.reset();
                     {
@@ -990,12 +1216,13 @@ fn decoder_loop(
                     match opened {
                         Ok(mut dec) => {
                             let mut init_frame = 0u64;
-                            if req.start_position_secs > 0.25
+                            if req.start_position_secs > 0.05
                                 && let Ok(fpos) = dec.seek(req.start_position_secs) {
                                     init_frame = fpos;
                                 }
                             request_ring_flush(&prod, &shared, &mut flush_ring);
                             reset_position_seqlock(&pos_seq, &base_pos_frames, &shared.played_frames, init_frame);
+                            pushed_source_frames = 0;
                             has_active_track.store(true, Ordering::Release);
                             let cur_bpm = dec
                                 .req
@@ -1142,14 +1369,26 @@ fn decoder_loop(
                     }
                 }
                 Ok(AudioCommand::SeekSecs(secs)) => {
+                    let seq_before = pending_seek_seq.load(Ordering::Acquire);
                     dj_proc = None;
                     active_neural = None;
+                    if let Some(pg) = pending_gapless.take() {
+                        commit_pending_gapless(
+                            pg,
+                            &pos_seq,
+                            &base_pos_frames,
+                            &shared.played_frames,
+                            &mut pushed_source_frames,
+                            &telemetry,
+                        );
+                    }
                     speed_pitch.reset();
                     if let Some(ref mut dec) = active {
                         match dec.seek(secs) {
                             Ok(frame_pos) => {
                                 request_ring_flush(&prod, &shared, &mut flush_ring);
                                 reset_position_seqlock(&pos_seq, &base_pos_frames, &shared.played_frames, frame_pos);
+                                pushed_source_frames = 0;
                                 let mut t = telemetry.lock();
                                 t.dj_mixing = false;
                                 t.dj_mix_progress = 0.0;
@@ -1157,6 +1396,9 @@ fn decoder_loop(
                             }
                             Err(e) => tracing::warn!("Seek failed: {e:#}"),
                         }
+                    }
+                    if pending_seek_seq.load(Ordering::Acquire) == seq_before {
+                        pending_seek_frames.store(NO_PENDING_SEEK, Ordering::Release);
                     }
                 }
                 Ok(AudioCommand::Stop) => {
@@ -1169,11 +1411,14 @@ fn decoder_loop(
                     dj_proc = None;
                     active_neural = None;
                     pending_neural = None;
+                    pending_gapless = None;
                     active = None;
                     preloaded = None;
                     has_active_track.store(false, Ordering::Release);
+                    pending_seek_frames.store(NO_PENDING_SEEK, Ordering::Release);
                     speed_pitch.reset();
                     reset_position_seqlock(&pos_seq, &base_pos_frames, &shared.played_frames, 0);
+                    pushed_source_frames = 0;
                     if mix_out_buf.capacity() > 65536 {
                         mix_out_buf = Vec::with_capacity(8192);
                     }
@@ -1222,6 +1467,7 @@ fn decoder_loop(
                                     &shared.played_frames,
                                     frame_pos,
                                 );
+                                pushed_source_frames = 0;
                             }
                         }
                     let mut t = telemetry.lock();
@@ -1651,6 +1897,7 @@ fn decoder_loop(
                     .filter(|s| !s.is_empty());
 
                 reset_position_seqlock(&pos_seq, &base_pos_frames, &shared.played_frames, cur_deck_b_pos);
+                pushed_source_frames = buffered_frames;
                 let next_q = next_dec.stream_quality.clone();
                 active = Some(next_dec);
 
@@ -1761,6 +2008,7 @@ fn decoder_loop(
                         .filter(|s| !s.is_empty());
 
                     reset_position_seqlock(&pos_seq, &base_pos_frames, &shared.played_frames, cur_deck_b_pos);
+                pushed_source_frames = buffered_frames;
                     let next_q = next_dec.stream_quality.clone();
                     active = Some(next_dec);
 
@@ -1796,6 +2044,7 @@ fn decoder_loop(
             let slice = &dec.pending_out[dec.pending_offset..];
             let pushed = push_pcm_chunk(&mut prod, slice, gain_a, &mut scaled_buf, &mut speed_pitch);
             dec.pending_offset += pushed;
+            pushed_source_frames = pushed_source_frames.saturating_add((pushed / 2) as u64);
             if dec.pending_offset < dec.pending_out.len() {
                 if pushed == 0 || speed_pitch.has_pending() {
                     std::thread::sleep(Duration::from_millis(3));
@@ -1810,11 +2059,38 @@ fn decoder_loop(
                 let pushed =
                     push_pcm_chunk(&mut prod, slice, gain_a, &mut scaled_buf, &mut speed_pitch);
                 dec.pending_offset += pushed;
+                pushed_source_frames = pushed_source_frames.saturating_add((pushed / 2) as u64);
             }
             Ok(false) => {
                 // End of current track!
-                // If gapless next track is preloaded, switch seamlessly with ZERO gap & ZERO volume jump!
+                // Drain any pending speed-pitch buffer first, and wait until the ringbuf has
+                // <= 250 ms of the outgoing track left before promoting Track B (so seeking near
+                // the end of Track A still targets Track A, while keeping gapless 100% seamless!).
+                if preloaded.is_some() {
+                    if speed_pitch.has_pending() {
+                        speed_pitch.drain_to_ringbuf(&mut prod);
+                        std::thread::sleep(Duration::from_millis(3));
+                        continue;
+                    }
+                    if !shared.playing.load(Ordering::Acquire) {
+                        continue;
+                    }
+                    if prod.occupied_len() > (OUTPUT_SAMPLE_RATE as usize / 4) * 2 {
+                        std::thread::sleep(Duration::from_millis(8));
+                        continue;
+                    }
+                }
                 if let Some(next_dec) = preloaded.take() {
+                    if let Some(prev_pg) = pending_gapless.take() {
+                        commit_pending_gapless(
+                            prev_pg,
+                            &pos_seq,
+                            &base_pos_frames,
+                            &shared.played_frames,
+                            &mut pushed_source_frames,
+                            &telemetry,
+                        );
+                    }
                     let next_id = next_dec.req.track_id.clone();
                     let next_dur = next_dec.req.duration_ms as f64 / 1000.0;
                     let cur_bpm = next_dec
@@ -1829,19 +2105,17 @@ fn decoder_loop(
                         .as_ref()
                         .map(|a| a.camelot.clone())
                         .filter(|s| !s.is_empty());
-                    reset_position_seqlock(&pos_seq, &base_pos_frames, &shared.played_frames, 0);
                     let next_q = next_dec.stream_quality.clone();
+                    let handoff_at_played = pushed_source_frames;
                     active = Some(next_dec);
-                    let mut t = telemetry.lock();
-                    t.track_id = Some(next_id.clone());
-                    t.stream_quality = next_q;
-                    t.duration_secs = next_dur;
-                    t.gapless_switched_track_id = Some(next_id);
-                    t.finished_counter = t.finished_counter.wrapping_add(1);
-                    t.current_bpm = cur_bpm;
-                    t.current_camelot = cur_cam;
-                    t.next_bpm = None;
-                    t.next_camelot = None;
+                    pending_gapless = Some(PendingGaplessSwitch {
+                        handoff_at_played,
+                        next_id,
+                        next_dur,
+                        next_q,
+                        cur_bpm,
+                        cur_cam,
+                    });
                 } else {
                     if speed_pitch.has_pending() {
                         speed_pitch.drain_to_ringbuf(&mut prod);
@@ -2177,16 +2451,22 @@ mod tests {
         let telemetry = Arc::new(parking_lot::Mutex::new(AudioTelemetry::default()));
         let base_pos_frames = Arc::new(AtomicU64::new(0));
         let pos_seq = Arc::new(AtomicU64::new(0));
+        let pending_seek_frames = Arc::new(AtomicU64::new(super::NO_PENDING_SEEK));
+        let pending_seek_seq = Arc::new(AtomicU64::new(0));
         let has_active_track = Arc::new(AtomicBool::new(false));
 
         let dec_handle = {
             let s = shared.clone();
             let t = telemetry.clone();
-            let b = base_pos_frames.clone();
-            let q = pos_seq.clone();
-            let a = has_active_track.clone();
+            let dec_clock = super::DecoderClock {
+                base_pos_frames: base_pos_frames.clone(),
+                pos_seq: pos_seq.clone(),
+                pending_seek_frames: pending_seek_frames.clone(),
+                pending_seek_seq: pending_seek_seq.clone(),
+                has_active_track: has_active_track.clone(),
+            };
             std::thread::spawn(move || {
-                super::decoder_loop(cmd_rx, prod, s, t, b, q, a);
+                super::decoder_loop(cmd_rx, prod, s, t, dec_clock);
             })
         };
 
@@ -2459,5 +2739,152 @@ mod tests {
             .map(|f| f[0].abs())
             .fold(0.0f32, f32::max);
         assert!(tail_peak > 0.4, "tail must contain full audio, got {tail_peak}");
+    }
+
+    #[test]
+    fn gapless_switch_waits_for_outgoing_ringbuf_tail_so_clock_starts_at_zero() {
+        use super::AudioCommand;
+        use crate::sink::{render_audio_block, OutputShared};
+        use crate::source::TrackMediaInput;
+        use ringbuf::traits::Split;
+        use ringbuf::HeapRb;
+        use std::io::Write;
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        use std::sync::{mpsc, Arc};
+        use std::time::{Duration, Instant};
+
+        let make_wav = |name: &str, amp: f32, secs: f64| -> std::path::PathBuf {
+            let sr = OUTPUT_SAMPLE_RATE;
+            let total_frames = (sr as f64 * secs).round() as usize;
+            let data_bytes = (total_frames * 4) as u32;
+            let path = std::env::temp_dir().join(format!(
+                "noctune-gapless-{name}-{}-{}.wav",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            let mut f = std::fs::File::create(&path).unwrap();
+            f.write_all(b"RIFF").unwrap();
+            f.write_all(&(36 + data_bytes).to_le_bytes()).unwrap();
+            f.write_all(b"WAVEfmt ").unwrap();
+            f.write_all(&16u32.to_le_bytes()).unwrap();
+            f.write_all(&1u16.to_le_bytes()).unwrap();
+            f.write_all(&2u16.to_le_bytes()).unwrap();
+            f.write_all(&sr.to_le_bytes()).unwrap();
+            f.write_all(&(sr * 4).to_le_bytes()).unwrap();
+            f.write_all(&4u16.to_le_bytes()).unwrap();
+            f.write_all(&16u16.to_le_bytes()).unwrap();
+            f.write_all(b"data").unwrap();
+            f.write_all(&data_bytes.to_le_bytes()).unwrap();
+            let sample = (amp * 32767.0).round() as i16;
+            let bytes = sample.to_le_bytes();
+            let mut buf = Vec::with_capacity(total_frames * 4);
+            for _ in 0..total_frames {
+                buf.extend_from_slice(&bytes);
+                buf.extend_from_slice(&bytes);
+            }
+            f.write_all(&buf).unwrap();
+            path
+        };
+
+        // Track A is 1.0s (shorter than 1.5s ringbuf!), so decoder hits Track A EOF while the
+        // ENTIRE 1.0s of Track A is still buffered in the ringbuf.
+        let wav_a = make_wav("a", 0.2, 1.0);
+        let wav_b = make_wav("b", 0.7, 2.0);
+
+        let rb = HeapRb::<f32>::new(super::RINGBUF_SAMPLES);
+        let (prod, mut cons) = rb.split();
+        let shared = Arc::new(OutputShared::new(1.0));
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let telemetry = Arc::new(parking_lot::Mutex::new(AudioTelemetry::default()));
+        let base_pos_frames = Arc::new(AtomicU64::new(0));
+        let pos_seq = Arc::new(AtomicU64::new(0));
+        let pending_seek_frames = Arc::new(AtomicU64::new(super::NO_PENDING_SEEK));
+        let pending_seek_seq = Arc::new(AtomicU64::new(0));
+        let has_active_track = Arc::new(AtomicBool::new(false));
+
+        let dec_handle = {
+            let s = shared.clone();
+            let t = telemetry.clone();
+            let dec_clock = super::DecoderClock {
+                base_pos_frames: base_pos_frames.clone(),
+                pos_seq: pos_seq.clone(),
+                pending_seek_frames: pending_seek_frames.clone(),
+                pending_seek_seq: pending_seek_seq.clone(),
+                has_active_track: has_active_track.clone(),
+            };
+            std::thread::spawn(move || {
+                super::decoder_loop(cmd_rx, prod, s, t, dec_clock);
+            })
+        };
+
+        shared.playing.store(true, Ordering::Release);
+        shared.stream_playing.store(true, Ordering::Release);
+        cmd_tx
+            .send(AudioCommand::LoadTrack(super::PlayTrackRequest {
+                track_id: "track-a".into(),
+                media: TrackMediaInput::LocalFile {
+                    path: wav_a.clone(),
+                    codec_hint: Some("wav".into()),
+                },
+                duration_ms: 1000,
+                r128_lufs: None,
+                r128_peak: None,
+                start_playing: true,
+                start_position_secs: 0.0,
+                dj_analysis: None,
+            }))
+            .unwrap();
+        cmd_tx
+            .send(AudioCommand::PreloadNext(super::PlayTrackRequest {
+                track_id: "track-b".into(),
+                media: TrackMediaInput::LocalFile {
+                    path: wav_b.clone(),
+                    codec_hint: Some("wav".into()),
+                },
+                duration_ms: 2000,
+                r128_lufs: None,
+                r128_peak: None,
+                start_playing: true,
+                start_position_secs: 0.0,
+                dj_analysis: None,
+            }))
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if has_active_track.load(Ordering::Acquire)
+                && telemetry.lock().track_id.as_deref() == Some("track-a")
+            {
+                std::thread::sleep(Duration::from_millis(80));
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let mut out = vec![0.0f32; 2048];
+        let mut switched_pos_secs = None;
+        for _ in 0..80 {
+            render_audio_block(&mut cons, &shared, &mut out);
+            std::thread::sleep(Duration::from_millis(4));
+            if telemetry.lock().gapless_switched_track_id.as_deref() == Some("track-b") {
+                let frames = super::read_consistent_frames(&pos_seq, &base_pos_frames, &shared.played_frames);
+                switched_pos_secs = Some(frames as f64 / OUTPUT_SAMPLE_RATE as f64);
+                break;
+            }
+        }
+
+        let _ = cmd_tx.send(AudioCommand::Shutdown);
+        let _ = dec_handle.join();
+        let _ = std::fs::remove_file(&wav_a);
+        let _ = std::fs::remove_file(&wav_b);
+
+        let pos = switched_pos_secs.expect("expected gapless switch to track-b");
+        assert!(
+            pos < 0.15,
+            "gapless switch clock must start near 0.0s (not +1.0s ahead from Track A's tail!), got {pos:.3}s"
+        );
     }
 }

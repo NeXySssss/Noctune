@@ -8,6 +8,7 @@ use crate::state::{
     UiAction,
 };
 use crate::theme::{srgb, srgba, ThemePalette};
+use crate::widgets::lists::visible_cover;
 use crate::widgets::primitives::{set_switch_visual, tint, tint_with_border};
 use crate::widgets::touch_pad::tapped;
 use crate::{metrics, runtime};
@@ -15,7 +16,7 @@ use makepad_widgets::*;
 use noctune_api::AudioQuality;
 use noctune_cache::palette::{ACCENT_PRESETS, BG_PRESETS};
 use noctune_cache::settings::CatCoat;
-use noctune_cache::AppSettings;
+use noctune_cache::{AppSettings, CloudSyncBackend};
 use noctune_core::PlayerCore;
 
 pub const COATS: [(CatCoat, &str); 5] = [
@@ -32,10 +33,12 @@ pub const QUALITIES: [(AudioQuality, &str); 3] = [
     (AudioQuality::Standard, "192 кбит/с"),
 ];
 
-const SWITCH_IDS: [&[LiveId]; 9] = [
+const SWITCH_IDS: [&[LiveId]; 11] = [
     ids!(btn_norm_toggle),
     ids!(pref_motion),
     ids!(pref_follow),
+    ids!(pref_sync_auto),
+    ids!(pref_sync_profile),
     ids!(pref_ynison),
     ids!(pref_stats),
     ids!(pref_measure),
@@ -44,14 +47,19 @@ const SWITCH_IDS: [&[LiveId]; 9] = [
     ids!(pref_cat),
 ];
 
-const HEADING_IDS: [&[LiveId]; 4] = [
+const HEADING_IDS: [&[LiveId]; 5] = [
+    ids!(settings_heading_sync),
     ids!(settings_heading_audio),
     ids!(settings_heading_theme),
     ids!(settings_heading_storage),
     ids!(settings_heading_winter),
 ];
 
-const PREF_IDS: [&[LiveId]; 23] = [
+const PREF_IDS: [&[LiveId]; 28] = [
+    ids!(pref_sync_mode),
+    ids!(pref_sync_paste),
+    ids!(pref_sync_auto),
+    ids!(pref_sync_profile),
     ids!(pref_interface),
     ids!(pref_quality),
     ids!(btn_norm_toggle),
@@ -74,8 +82,25 @@ const PREF_IDS: [&[LiveId]; 23] = [
     ids!(pref_cat),
     ids!(pref_coat),
     ids!(pref_notifications),
+    ids!(pref_camera),
     ids!(service_info),
 ];
+
+pub(crate) fn sync_backend_label(backend: CloudSyncBackend) -> &'static str {
+    match backend {
+        CloudSyncBackend::Disabled => "Выкл",
+        CloudSyncBackend::Nostr => "Облако по ключу",
+        CloudSyncBackend::WebDav => "Яндекс.Диск / WebDAV",
+    }
+}
+
+pub(crate) fn account_initial(name: &str) -> String {
+    name.trim()
+        .chars()
+        .next()
+        .map(|c| c.to_uppercase().to_string())
+        .unwrap_or_else(|| "Я".into())
+}
 
 script_mod! {
     use mod.prelude.widgets.*
@@ -115,30 +140,66 @@ script_mod! {
             account_card := RoundedView{
                 width: Fill height: Fit
                 margin: Inset{bottom: 6}
-                padding: Inset{left: 16 right: 10 top: 10 bottom: 10}
-                flow: Right spacing: 10
+                padding: Inset{left: 12 right: 8 top: 8 bottom: 8}
+                flow: Right spacing: 8
                 align: Align{y: 0.5}
                 draw_bg.color: #x111114
                 draw_bg.border_radius: 6.0
                 draw_bg.border_size: 0.0
                 draw_bg.border_color: #x00000000
 
-                View{
-                    width: Fill height: Fit
-                    flow: Down spacing: 2
-                    account_kicker := Label{
-                        padding: 0
-                        text: "ЯНДЕКС ID"
-                        draw_text.color: #x8a8680
-                        draw_text.text_style: theme.font_code{font_size: 8.25}
+                btn_open_profile := TabItem{
+                    width: Fill height: 56
+                    content := View{
+                        width: Fill height: Fill
+                        flow: Right spacing: 12
+                        align: Align{y: 0.5}
+                        account_avatar_wrap := RoundedView{
+                            width: 44 height: 44
+                            flow: Overlay align: Center padding: 0
+                            draw_bg.color: #x18181c
+                            draw_bg.border_radius: 11.0
+                            draw_bg.border_size: 1.0
+                            draw_bg.border_color: #xff6b2c
+                            account_avatar_initial := Label{
+                                padding: 0
+                                text: "Я"
+                                draw_text.color: #xf3efe8
+                                draw_text.text_style: theme.font_bold{font_size: 13.5}
+                            }
+                            account_avatar_img := Image{
+                                visible: false
+                                width: Fill height: Fill
+                                fit: ImageFit.CropToFill
+                                draw_bg.border_radius: 11.0
+                            }
+                        }
+                        View{
+                            width: Fill height: Fit
+                            flow: Down spacing: 2
+                            account_kicker := Label{
+                                padding: 0
+                                text: "ЯНДЕКС ID"
+                                draw_text.color: #x8a8680
+                                draw_text.text_style: theme.font_code{font_size: 8.25}
+                            }
+                            account_label := Label{
+                                width: Fill padding: 0
+                                max_lines: 1 text_overflow: Ellipsis
+                                text: "Мой профиль"
+                                draw_text.color: #xf3efe8
+                                draw_text.text_style: theme.font_bold{font_size: 11.25}
+                            }
+                            account_sub_label := Label{
+                                width: Fill padding: 0
+                                max_lines: 1 text_overflow: Ellipsis
+                                text: "Профиль и Плюс ›"
+                                draw_text.color: #xff6b2c
+                                draw_text.text_style: theme.font_regular{font_size: 8.5}
+                            }
+                        }
                     }
-                    account_label := Label{
-                        width: Fill padding: 0
-                        max_lines: 1 text_overflow: Ellipsis
-                        text: "Мой профиль"
-                        draw_text.color: #xf3efe8
-                        draw_text.text_style: theme.font_bold{font_size: 11.25}
-                    }
+                    press_pad := TouchPad{ width: Fill height: Fill a11y_name: "Открыть профиль Яндекс ID" }
                 }
                 btn_account_action := TabItem{
                     width: Fit height: 48
@@ -153,8 +214,53 @@ script_mod! {
                             draw_text.text_style: theme.font_regular{font_size: 9.75}
                         }
                     }
-                    press_pad := TouchPad{ width: Fill height: Fill a11y_name: "Аккаунт Яндекс ID" }
+                    press_pad := TouchPad{ width: Fill height: Fill a11y_name: "Выйти или войти в Яндекс ID" }
                 }
+            }
+
+            settings_heading_sync := SettingsHeading{ text: "СИНХРОНИЗАЦИЯ" }
+            pref_sync_mode := Preference{
+                pref_col.row.title_col.name.text: "Облачная синхронизация"
+                pref_col.row.value.text: "Выкл"
+                press_pad.a11y_name: "Режим облачной синхронизации"
+            }
+            View{
+                width: Fill height: Fit
+                padding: Inset{top: 6 bottom: 6}
+                flow: Right spacing: 8
+                btn_sync_qr := IvoryBtn{
+                    width: Fill height: 48
+                    content.padding: Inset{left: 8 right: 8}
+                    content.label.draw_text.text_style: theme.font_bold{font_size: 9.25}
+                    content.label.text: "Сканировать QR"
+                    press_pad.a11y_name: "Сканировать QR синхронизации с компьютера"
+                }
+                btn_sync_now := MatteBtn{
+                    width: Fit height: 48
+                    content.padding: Inset{left: 14 right: 14}
+                    content.label.draw_text.text_style: theme.font_bold{font_size: 9.25}
+                    content.label.text: "Обновить"
+                    press_pad.a11y_name: "Синхронизировать сейчас"
+                }
+            }
+            pref_sync_paste := Preference{
+                pref_col.row.title_col.name.text: "Код переноса с ПК"
+                pref_col.row.value.text: "Вставить"
+                press_pad.a11y_name: "Вставить код синхронизации из буфера"
+            }
+            pref_sync_auto := TogglePreference{
+                pref_col.row.title_col.name.text: "Автосинхронизация"
+                press_pad.a11y_name: "Автосинхронизация"
+            }
+            pref_sync_profile := TogglePreference{
+                pref_col.row.title_col.name.text: "Настройки, папки и пресеты"
+                pref_col.pref_div.visible: false
+                press_pad.a11y_name: "Синхронизировать настройки и папки"
+            }
+            sync_status_note := Note{
+                padding: Inset{top: 2 bottom: 6}
+                max_lines: 3 text_overflow: Ellipsis
+                text: "Откройте на компьютере Настройки → Синхронизация → «QR для телефона»."
             }
 
             settings_heading_audio := SettingsHeading{ text: "ЗВУК" }
@@ -280,8 +386,13 @@ script_mod! {
             }
             pref_notifications := Preference{
                 pref_col.row.title_col.name.text: "Уведомления"
-                pref_col.row.value.text: "Android"
-                press_pad.a11y_name: "Уведомления"
+                pref_col.row.value.text: "Проверить"
+                press_pad.a11y_name: "Разрешение на уведомления"
+            }
+            pref_camera := Preference{
+                pref_col.row.title_col.name.text: "Камера (QR-сканер)"
+                pref_col.row.value.text: "Проверить"
+                press_pad.a11y_name: "Разрешение на камеру"
             }
             service_info := Preference{
                 pref_col.row.title_col.name.text: "Android Auto · Фон"
@@ -446,19 +557,46 @@ pub(crate) fn sync(
         let st = core.state.read();
         if state.route == NavRoute::Settings {
             let acc_txt = if let Some(acc) = &st.account {
-                let name = acc
-                    .account
-                    .display_name
-                    .as_deref()
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(&acc.account.login);
-                name.to_owned()
+                acc.best_display_name()
             } else if state.local_access {
                 "Без сети".into()
             } else {
                 "Вы не вошли".into()
             };
             ui.label(cx, ids!(account_label)).set_text(cx, &acc_txt);
+            ui.label(cx, ids!(account_avatar_initial))
+                .set_text(cx, &account_initial(&acc_txt));
+            let acc_sub: &str = if let Some(acc) = &st.account {
+                if acc.has_active_plus() {
+                    if acc.account.non_owner_family_member
+                        || !acc.subscription.family_auto_renewable.is_empty()
+                    {
+                        "Яндекс Плюс · Семейный ›"
+                    } else {
+                        "Яндекс Плюс · Профиль ›"
+                    }
+                } else {
+                    "Открыть профиль ›"
+                }
+            } else {
+                "Нажмите, чтобы войти"
+            };
+            ui.label(cx, ids!(account_sub_label)).set_text(cx, acc_sub);
+            let avatar_path = st
+                .account
+                .as_ref()
+                .and_then(|acc| acc.avatar_url())
+                .as_deref()
+                .and_then(visible_cover);
+            ui.label(cx, ids!(account_avatar_initial))
+                .set_visible(cx, avatar_path.is_none());
+            ui.widget(cx, ids!(account_avatar_img))
+                .set_visible(cx, avatar_path.is_some());
+            if let Some(ref p) = avatar_path {
+                let _ = ui
+                    .image(cx, ids!(account_avatar_img))
+                    .load_image_file_by_path_async(cx, p);
+            }
             ui.label(cx, ids!(btn_account_action.label)).set_text(
                 cx,
                 if st.account.is_some() {
@@ -467,6 +605,84 @@ pub(crate) fn sync(
                     "Войти"
                 },
             );
+
+            // Cloud Sync status
+            let sync_cfg = core.cloud_sync_config();
+            let sync_st = &st.cloud_sync;
+            ui.label(cx, ids!(pref_sync_mode.value))
+                .set_text(cx, sync_backend_label(sync_cfg.backend));
+            ui.label(cx, ids!(pref_sync_mode.value)).set_text_color(
+                cx,
+                if sync_cfg.is_configured() {
+                    state.palette.mint
+                } else {
+                    state.palette.text_secondary
+                },
+            );
+            set_switch_visual(ui, cx, ids!(pref_sync_auto), sync_cfg.auto_sync);
+            set_switch_visual(ui, cx, ids!(pref_sync_profile), sync_cfg.sync_profile);
+            ui.label(cx, ids!(btn_sync_now.label)).set_text(
+                cx,
+                if sync_st.syncing {
+                    "Идёт…"
+                } else {
+                    "Обновить"
+                },
+            );
+            let note_text = if sync_st.syncing {
+                "Синхронизация выполняется…".to_owned()
+            } else if let Some(ref err) = sync_st.last_error {
+                format!("Ошибка: {err}")
+            } else if !sync_st.last_summary.is_empty() {
+                format!("Последняя синхронизация: {}", sync_st.last_summary)
+            } else if sync_cfg.is_configured() {
+                "Подключено. Нажмите «Обновить» для немедленной синхронизации.".into()
+            } else {
+                "Откройте на компьютере Настройки → Синхронизация → «QR для телефона».".into()
+            };
+            ui.label(cx, ids!(sync_status_note)).set_text(cx, &note_text);
+            ui.label(cx, ids!(sync_status_note)).set_text_color(
+                cx,
+                if sync_st.last_error.is_some() {
+                    state.palette.danger_fg
+                } else if sync_cfg.is_configured() {
+                    state.palette.mint
+                } else {
+                    state.palette.text_secondary
+                },
+            );
+
+            // Runtime permission badges (Android 13+ notifications & camera)
+            let notif_val = ui.label(cx, ids!(pref_notifications.value));
+            match state.notif_granted {
+                Some(true) => {
+                    notif_val.set_text(cx, "Разрешены");
+                    notif_val.set_text_color(cx, state.palette.mint);
+                }
+                Some(false) => {
+                    notif_val.set_text(cx, "Запросить");
+                    notif_val.set_text_color(cx, state.palette.accent_primary);
+                }
+                None => {
+                    notif_val.set_text(cx, "Android");
+                    notif_val.set_text_color(cx, state.palette.text_secondary);
+                }
+            }
+            let cam_val = ui.label(cx, ids!(pref_camera.value));
+            match state.camera_granted {
+                Some(true) => {
+                    cam_val.set_text(cx, "Разрешена");
+                    cam_val.set_text_color(cx, state.palette.mint);
+                }
+                Some(false) => {
+                    cam_val.set_text(cx, "Запросить");
+                    cam_val.set_text_color(cx, state.palette.accent_primary);
+                }
+                None => {
+                    cam_val.set_text(cx, "Android");
+                    cam_val.set_text_color(cx, state.palette.text_secondary);
+                }
+            }
 
             let yn_row = ui.widget(cx, ids!(pref_ynison));
             let yn_sub = yn_row.label(cx, ids!(pref_col.row.title_col.sub));
@@ -484,10 +700,10 @@ pub(crate) fn sync(
                             "{name} · {} · {}",
                             if snap.paused { "Пауза" } else { "Играет" },
                             crate::state::plural_ru(
-                                snap.device_count as usize,
+                                snap.device_count,
                                 "устройство",
                                 "устройства",
-                                "устройств"
+                                "устройств",
                             )
                         )
                     })
@@ -560,11 +776,40 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
         palette.bg_card,
         Vec4f::default(),
     );
+    tint_with_border(
+        cx,
+        ui.widget(cx, ids!(account_avatar_wrap)),
+        palette.bg_hover,
+        palette.accent_primary,
+    );
+    ui.label(cx, ids!(account_avatar_initial))
+        .set_text_color(cx, palette.ivory);
     ui.label(cx, ids!(account_kicker))
         .set_text_color(cx, palette.text_muted);
     ui.label(cx, ids!(account_label))
         .set_text_color(cx, palette.ivory);
+    ui.label(cx, ids!(account_sub_label))
+        .set_text_color(cx, palette.accent_primary);
     ui.label(cx, ids!(btn_account_action.label))
+        .set_text_color(cx, palette.text_secondary);
+
+    tint_with_border(
+        cx,
+        ui.widget(cx, ids!(btn_sync_qr)),
+        palette.cta_bg,
+        Vec4f::default(),
+    );
+    ui.label(cx, ids!(btn_sync_qr.label))
+        .set_text_color(cx, palette.cta_fg);
+    tint_with_border(
+        cx,
+        ui.widget(cx, ids!(btn_sync_now)),
+        palette.bg_card,
+        palette.hairline_hi,
+    );
+    ui.label(cx, ids!(btn_sync_now.label))
+        .set_text_color(cx, palette.ivory);
+    ui.label(cx, ids!(sync_status_note))
         .set_text_color(cx, palette.text_secondary);
 
     for id in HEADING_IDS {
@@ -637,6 +882,20 @@ pub(crate) fn handle_actions(
         return vec![UiAction::ShowToast(
             "Подключите телефон к автомобилю и выберите Noctune в Android Auto".into(),
         )];
+    }
+
+    if tap!(btn_open_profile) {
+        if let Some(core) = runtime::get_core() {
+            if core.state.read().account.is_some() {
+                state.return_route = Some(NavRoute::Settings);
+                return vec![UiAction::Navigate(NavRoute::Profile)];
+            }
+            return vec![UiAction::ShowAuthOverlay {
+                visible: true,
+                dismissible: true,
+            }];
+        }
+        return Vec::new();
     }
 
     if tap!(btn_account_action) {
@@ -717,8 +976,41 @@ pub(crate) fn handle_actions(
             )],
         }];
     }
+    if tap!(btn_sync_qr) {
+        return vec![UiAction::OpenQrScanner];
+    }
+    if tap!(btn_sync_now) {
+        return vec![UiAction::SyncCloudNow];
+    }
+    if tap!(pref_sync_paste) {
+        return vec![UiAction::PasteCloudSyncCode];
+    }
+    if tap!(pref_sync_auto) {
+        return vec![UiAction::ToggleCloudAutoSync];
+    }
+    if tap!(pref_sync_profile) {
+        return vec![UiAction::ToggleCloudSyncProfile];
+    }
+    if tap!(pref_sync_mode) {
+        let current = core.cloud_sync_config().backend;
+        return vec![UiAction::OpenChoices {
+            title: "Облачная синхронизация".into(),
+            hint: "Для быстрого переноса настроек отсканируйте QR-код на компьютере.".into(),
+            options: [
+                CloudSyncBackend::Disabled,
+                CloudSyncBackend::Nostr,
+                CloudSyncBackend::WebDav,
+            ]
+            .into_iter()
+            .map(|b| ChoiceEntry::new(ChoiceValue::CloudSyncBackend(b), sync_backend_label(b), b == current))
+            .collect(),
+        }];
+    }
     if tap!(pref_notifications) {
-        return vec![UiAction::OpenNotificationsSettings];
+        return vec![UiAction::RequestNotificationPermission];
+    }
+    if tap!(pref_camera) {
+        return vec![UiAction::RequestCameraPermission];
     }
     if tap!(pref_snow) {
         core.mutate_settings(|s| s.snow_effect = !s.snow_effect);

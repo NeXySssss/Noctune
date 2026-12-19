@@ -214,12 +214,19 @@ script_mod! {
                         content.label.draw_text.text_style: theme.font_bold{font_size: 9.5}
                         content.label.text: "Присоединиться"
                     }
-                    btn_lan := MatteBtn{
+                    btn_jam_scan_qr := MatteBtn{
                         width: Fill height: 48
                         content.padding: Inset{left: 6 right: 6}
                         content.label.draw_text.text_style: theme.font_bold{font_size: 9.5}
-                        content.label.text: "Локальная сеть"
+                        content.label.text: "Сканировать QR"
+                        press_pad.a11y_name: "Сканировать QR-код комнаты Jam"
                     }
+                }
+                btn_lan := MatteBtn{
+                    width: Fill height: 48
+                    content.padding: Inset{left: 10 right: 10}
+                    content.label.draw_text.text_style: theme.font_bold{font_size: 9.5}
+                    content.label.text: "Создать в локальной сети"
                 }
             }
 
@@ -354,6 +361,15 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
 
     tint_with_border(
         cx,
+        ui.widget(cx, ids!(btn_jam_scan_qr)),
+        palette.bg_hover,
+        palette.accent_primary,
+    );
+    ui.label(cx, ids!(btn_jam_scan_qr.label))
+        .set_text_color(cx, palette.accent_primary);
+
+    tint_with_border(
+        cx,
         ui.widget(cx, ids!(btn_lan)),
         palette.bg_card,
         Vec4f::default(),
@@ -473,20 +489,26 @@ pub(crate) fn handle_actions(
         return out;
     }
 
+    if tapped(ui.widget(cx, ids!(btn_jam_scan_qr)), actions, cx) {
+        out.push(UiAction::OpenQrScanner);
+        return out;
+    }
+
     let join_submitted = tapped(ui.widget(cx, ids!(btn_join)), actions, cx)
         || ui
             .text_input(cx, ids!(jam_code_input.input))
             .returned(actions)
             .is_some();
     if join_submitted {
-        let code = ui
+        let raw_code = ui
             .text_input(cx, ids!(jam_code_input.input))
             .text()
             .trim()
             .to_owned();
-        if code.is_empty() {
+        if raw_code.is_empty() {
             out.push(UiAction::ShowToast("Введите код или адрес комнаты".into()));
         } else if let Some(core) = core {
+            let code = noctune_cache::parse_jam_pairing_input(&raw_code).unwrap_or(raw_code);
             cx.set_key_focus(Area::Empty);
             cx.hide_text_ime();
             core.join_jam_room(code);

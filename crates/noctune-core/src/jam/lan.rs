@@ -1,6 +1,6 @@
 use super::{
-    BROADCAST_CAPACITY, JamIncomingEvent, JamRole, JamSnapshot, JamTransport, JamWireMessage,
-    compensate_sync_position,
+    BROADCAST_CAPACITY, HostStateSnapshot, JamIncomingEvent, JamRole, JamSnapshot, JamTransport,
+    JamWireMessage, compensate_sync_position,
 };
 use anyhow::{Context, Result};
 use futures_util::{SinkExt, StreamExt};
@@ -19,7 +19,7 @@ pub struct LanHostSetup {
     pub initial_state: JamWireMessage,
     pub event_tx: mpsc::UnboundedSender<JamIncomingEvent>,
     pub snapshot: Arc<RwLock<JamSnapshot>>,
-    pub latest_host_state: Arc<RwLock<Option<JamWireMessage>>>,
+    pub latest_host_state: Arc<RwLock<Option<HostStateSnapshot>>>,
     pub session_id: Arc<AtomicU64>,
 }
 
@@ -65,7 +65,7 @@ pub fn spawn_lan_host(
     let (bcast_tx, _) = broadcast::channel::<JamWireMessage>(BROADCAST_CAPACITY);
     let (shut_tx, mut shut_rx) = watch::channel(false);
 
-    *setup.latest_host_state.write() = Some(setup.initial_state);
+    *setup.latest_host_state.write() = Some(HostStateSnapshot::new(setup.initial_state));
     *setup.snapshot.write() = snap.clone();
 
     let peer_count = Arc::new(AtomicUsize::new(0));
@@ -258,6 +258,7 @@ pub fn spawn_lan_guest(rt: &tokio::runtime::Handle, setup: LanGuestSetup) -> Lan
                                         is_playing,
                                         queue,
                                         queue_index,
+                                        received_at: std::time::Instant::now(),
                                     });
                                 }
                                 Ok(JamWireMessage::PeerCount { count }) => {
@@ -324,7 +325,7 @@ struct LanPeerCtx {
     my_session: u64,
     shut_rx: watch::Receiver<bool>,
     bcast_tx: broadcast::Sender<JamWireMessage>,
-    latest_host_state: Arc<RwLock<Option<JamWireMessage>>>,
+    latest_host_state: Arc<RwLock<Option<HostStateSnapshot>>>,
     snapshot: Arc<RwLock<JamSnapshot>>,
     session_id: Arc<AtomicU64>,
     peer_count: Arc<AtomicUsize>,
@@ -361,7 +362,10 @@ async fn handle_lan_peer(
     };
 
     let mut bcast_rx = bcast_tx.subscribe();
-    let initial_state = latest_host_state.read().clone();
+    let initial_state = latest_host_state
+        .read()
+        .as_ref()
+        .map(HostStateSnapshot::fresh_message);
 
     let count = peer_count.fetch_add(1, Ordering::SeqCst) + 1;
     if session_id.load(Ordering::SeqCst) == my_session {
@@ -410,7 +414,10 @@ async fn handle_lan_peer(
                         }
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => {
-                        let latest = latest_host_state.read().clone();
+                        let latest = latest_host_state
+                            .read()
+                            .as_ref()
+                            .map(HostStateSnapshot::fresh_message);
                         if let Some(state_msg) = latest
                             && let Ok(text) = serde_json::to_string(&state_msg)
                             && ws_tx.send(Message::Text(text.into())).await.is_err()
