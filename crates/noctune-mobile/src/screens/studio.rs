@@ -675,12 +675,26 @@ script_mod! {
     }
 }
 
-#[derive(Script, ScriptHook, Widget)]
+#[derive(Script, Widget)]
 pub struct StudioBody {
     #[deref]
     view: View,
     #[rust]
     viewport_tier: Option<u8>,
+}
+
+impl ScriptHook for StudioBody {
+    fn on_after_apply(
+        &mut self,
+        _vm: &mut ScriptVm,
+        apply: &Apply,
+        _scope: &mut Scope,
+        _value: ScriptValue,
+    ) {
+        if apply.is_reload() {
+            self.viewport_tier = None;
+        }
+    }
 }
 
 impl StudioBody {

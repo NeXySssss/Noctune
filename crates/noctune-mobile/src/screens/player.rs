@@ -591,7 +591,7 @@ impl Widget for LyricsVRail {
     }
 }
 
-#[derive(Script, ScriptHook, Widget)]
+#[derive(Script, Widget)]
 pub struct NowPlayingOverlay {
     #[deref]
     view: View,
@@ -605,6 +605,24 @@ pub struct NowPlayingOverlay {
     base_left_pad: Option<f64>,
     #[rust]
     base_right_pad: Option<f64>,
+}
+
+impl ScriptHook for NowPlayingOverlay {
+    fn on_after_apply(
+        &mut self,
+        _vm: &mut ScriptVm,
+        apply: &Apply,
+        _scope: &mut Scope,
+        _value: ScriptValue,
+    ) {
+        if apply.is_reload() {
+            self.compact = None;
+            self.width_tier = None;
+            self.portrait_bottom_pad = None;
+            self.base_left_pad = None;
+            self.base_right_pad = None;
+        }
+    }
 }
 
 impl NowPlayingOverlay {
@@ -1486,6 +1504,13 @@ pub(crate) fn sync(
     state: &MobileState,
     core: Option<&PlayerCore>,
 ) {
+    if state.player_slide.is_none() && state.pull_height.is_none() {
+        ui.view(cx, ids!(player_shade)).set_visible(cx, false);
+        ui.view(cx, ids!(shell_view))
+            .set_visible(cx, !state.now_playing_open);
+        ui.view(cx, ids!(now_playing_overlay))
+            .set_visible(cx, state.now_playing_open);
+    }
     if state.interface == crate::state::MobileInterface::Classic {
         classic::sync(ui, cx, state, core);
         return;
@@ -1999,5 +2024,63 @@ mod tests {
         st.wave_active = true;
         assert_eq!(format_np_source(&st, true), "МОЯ ВОЛНА · СКАЧАНО");
         assert_eq!(format_np_source(&st, false), "МОЯ ВОЛНА");
+    }
+
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn now_playing_overlay_clears_cached_insets_on_rebake() {
+        use super::NowPlayingOverlay;
+        use makepad_widgets::*;
+
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.init_cx_os();
+        cx.freeze_font_set();
+
+        let mut overlay = cx.with_vm(|vm| {
+            crate::makepad_widgets::script_mod(vm);
+            crate::screens::script_mod(vm);
+            let value = script_eval!(vm, { mod.widgets.NowPlayingResponsive{} });
+            NowPlayingOverlay::script_from_value(vm, value)
+        });
+
+        // First portrait layout pass caches portrait safe insets (left=0, right=0).
+        overlay.apply_responsive_layout(&mut cx, false, 412.0);
+        overlay.compact = Some(false);
+        overlay.width_tier = Some(2);
+        assert_eq!(overlay.base_left_pad, Some(0.0));
+        assert!((overlay.view.layout.padding.left - 24.0).abs() < 0.01);
+
+        // Landscape rotation rebakes SAFE_INSET_PAD_LEFT = 48.0.
+        let land_insets = SafeAreaInsets {
+            top: 24.0,
+            right: 0.0,
+            bottom: 24.0,
+            left: 48.0,
+        };
+        cx.display_context.safe_area_insets = land_insets;
+        cx.update_safe_inset_script_values(land_insets);
+        cx.reload_generation += 1;
+        cx.with_vm(|vm| {
+            let value = vm.with_reload(|vm| {
+                crate::makepad_widgets::script_mod(vm);
+                crate::screens::script_mod(vm);
+                script_eval!(vm, { mod.widgets.NowPlayingResponsive{} })
+            });
+            overlay.script_apply(vm, &Apply::Rebake, &mut Scope::empty(), value);
+        });
+
+        assert_eq!(overlay.compact, None);
+        assert_eq!(overlay.width_tier, None);
+        assert_eq!(overlay.base_left_pad, None);
+        assert_eq!(overlay.base_right_pad, None);
+        assert_eq!(overlay.portrait_bottom_pad, None);
+
+        // Next responsive pass must preserve the rebaked 48dp left cutout inset (+ 24dp gutter = 72dp).
+        overlay.apply_responsive_layout(&mut cx, true, 915.0);
+        assert!(
+            (overlay.view.layout.padding.left - 72.0).abs() < 0.01,
+            "NowPlayingOverlay clobbered rebaked landscape left inset: got {}",
+            overlay.view.layout.padding.left
+        );
     }
 }

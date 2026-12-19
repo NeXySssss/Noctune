@@ -57,6 +57,7 @@ script_mod! {
         width: Fill height: Fill
         align: Align{x: 0.5 y: 1.0}
         padding: Inset{
+            top: mod.widgets.SAFE_INSET_PAD_TOP
             left: mod.widgets.SAFE_INSET_PAD_LEFT + 16.0
             right: mod.widgets.SAFE_INSET_PAD_RIGHT + 16.0
             bottom: mod.widgets.SAFE_INSET_PAD_BOTTOM

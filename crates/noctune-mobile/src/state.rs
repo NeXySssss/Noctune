@@ -570,6 +570,33 @@ impl PlaybackStamp {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PendingDetailLoad {
+    Artist(String),
+    Album(String),
+    Playlist { owner_uid: u64, kind: u64 },
+}
+
+impl PendingDetailLoad {
+    pub fn matches(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Artist(a), Self::Artist(b)) => a == b || a.is_empty() || b.is_empty(),
+            (Self::Album(a), Self::Album(b)) => a == b || a.is_empty() || b.is_empty(),
+            (
+                Self::Playlist {
+                    owner_uid: a_uid,
+                    kind: a_kind,
+                },
+                Self::Playlist {
+                    owner_uid: b_uid,
+                    kind: b_kind,
+                },
+            ) => a_kind == b_kind && (*a_uid == *b_uid || *a_uid == 0 || *b_uid == 0),
+            _ => false,
+        }
+    }
+}
+
 pub struct MobileState {
     pub route: NavRoute,
     pub interface: MobileInterface,
@@ -643,7 +670,7 @@ pub struct MobileState {
     pub playback_stamp: Option<PlaybackStamp>,
     pub toast_message: Option<String>,
     pub toast_ticks: u32,
-    pub toast_loading: bool,
+    pub pending_detail_load: Option<PendingDetailLoad>,
     pub media_started: bool,
     pub service_status: Option<bool>,
     pub metrics: Metrics,
@@ -719,7 +746,7 @@ impl Default for MobileState {
             playback_stamp: None,
             toast_message: None,
             toast_ticks: 0,
-            toast_loading: false,
+            pending_detail_load: None,
             media_started: false,
             service_status: None,
             metrics: Metrics::default(),
@@ -1324,6 +1351,14 @@ impl MobileState {
 }
 
 #[cfg(test)]
+pub(crate) fn snapshot_test_guard() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| std::sync::Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1371,6 +1406,7 @@ mod tests {
 
     #[test]
     fn mobile_state_palette_and_list_projection_use_plural_ru() {
+        let _guard = snapshot_test_guard();
         let mut state = MobileState::new();
         assert!(state.apply_palette("crimson", "midnight"));
         assert!(!state.apply_palette("crimson", "midnight"));
@@ -1390,6 +1426,7 @@ mod tests {
 
     #[test]
     fn plural_ru_exhaustive_0_to_1000_and_concurrent_snapshot_stress() {
+        let _guard = snapshot_test_guard();
         fn ref_plural_ru(n: usize) -> String {
             let mod100 = n % 100;
             let mod10 = n % 10;
@@ -1494,6 +1531,7 @@ mod tests {
 
     #[test]
     fn landing_new_releases_artist_discography_and_saved_albums_project_cleanly() {
+        let _guard = snapshot_test_guard();
         use noctune_api::{Artist, LandingBlock, LandingEntity, Pager};
 
         let mut state = MobileState::new();

@@ -4,7 +4,7 @@
 pub(crate) mod classic;
 
 use crate::gestures::Contact;
-use crate::motion::{sheet_target_height, SheetMotion};
+use crate::motion::{sheet_target_height, SheetMotion, SHEET_SCRIM_MAX_ALPHA};
 use crate::runtime;
 use crate::state::{render_snapshot, ChoiceEntry, ChoiceValue, MobileState, UiAction};
 use crate::theme::ThemePalette;
@@ -535,12 +535,15 @@ pub(crate) fn show_toast(ui: &WidgetRef, cx: &mut Cx, state: &mut MobileState, m
 }
 
 pub(crate) fn clear_toast(ui: &WidgetRef, cx: &mut Cx, state: &mut MobileState) {
-    if state.toast_ticks == 0 && state.toast_message.is_none() && !state.toast_loading {
+    if state.toast_ticks == 0
+        && state.toast_message.is_none()
+        && state.pending_detail_load.is_none()
+    {
         return;
     }
     state.toast_ticks = 0;
     state.toast_message = None;
-    state.toast_loading = false;
+    state.pending_detail_load = None;
     ui.view(cx, ids!(toast_bar)).set_visible(cx, false);
     ui.redraw(cx);
 }
@@ -550,8 +553,9 @@ pub(crate) fn tick_toast(ui: &WidgetRef, cx: &mut Cx, state: &mut MobileState) {
         state.toast_ticks -= 1;
         if state.toast_ticks == 0 {
             state.toast_message = None;
-            state.toast_loading = false;
+            state.pending_detail_load = None;
             ui.view(cx, ids!(toast_bar)).set_visible(cx, false);
+            ui.redraw(cx);
         }
     }
 }
@@ -786,6 +790,66 @@ fn place_sheet(ui: &WidgetRef, cx: &mut Cx, offset: f64, scrim_alpha: f32) {
     ui.redraw(cx);
 }
 
+fn choice_sheet_height(
+    ui: &WidgetRef,
+    cx: &mut Cx,
+    state: &MobileState,
+    count: usize,
+    has_hint: bool,
+) -> f64 {
+    let surface = if state.now_playing_open {
+        ids!(now_playing_overlay)
+    } else {
+        ids!(shell_view)
+    };
+    let screen_h = cx.display_context.screen_size.y;
+    let top_inset = cx.display_context.safe_area_insets.top;
+    let available = if screen_h > 1.0 {
+        (screen_h - top_inset).max(1.0)
+    } else {
+        let area_h = ui.widget(cx, surface).area().rect(cx).size.y;
+        if area_h > 1.0 { area_h } else { 680.0 }
+    };
+    // The system navigation inset belongs below the cancel button. Excluding
+    // it from the list budget keeps the last option fully tappable.
+    let panel = ui.widget(cx, ids!(choice_panel));
+    let inset = panel
+        .as_view()
+        .borrow()
+        .map_or(0.0, |v| (v.layout.padding.bottom - 12.0).max(0.0));
+    sheet_target_height(count, has_hint, available - inset) + inset
+}
+
+fn apply_open_choice_geometry(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, height: f64) {
+    let panel = ui.widget(cx, ids!(choice_panel));
+    let mut walk = panel.walk(cx);
+    walk.height = Size::Fixed(height);
+    panel.as_view().set_walk(cx, walk);
+
+    let (offset, scrim_alpha) = match state.sheet_motion.as_ref() {
+        Some(motion) => (motion.offset(), motion.scrim_alpha()),
+        None => (0.0, SHEET_SCRIM_MAX_ALPHA),
+    };
+    place_sheet(ui, cx, offset, scrim_alpha);
+}
+
+pub(crate) fn resync_open_choice(ui: &WidgetRef, cx: &mut Cx, state: &mut MobileState) {
+    if !state.choice_open {
+        return;
+    }
+    let count = render_snapshot().read().choice_entries.len();
+    let has_hint = !ui.label(cx, ids!(choice_hint)).text().is_empty();
+    let height = choice_sheet_height(ui, cx, state, count, has_hint);
+    state.choice_height = height;
+    if let Some(motion) = state.sheet_motion.as_mut() {
+        motion.height = height.max(0.0);
+        motion.current_offset = motion.current_offset.clamp(0.0, motion.height);
+    }
+    ui.label(cx, ids!(choice_hint)).set_visible(cx, has_hint);
+    ui.view(cx, ids!(choice_sheet)).set_visible(cx, true);
+    apply_open_choice_geometry(ui, cx, state, height);
+}
+
 pub(crate) fn open_choices(
     ui: &WidgetRef,
     cx: &mut Cx,
@@ -804,21 +868,7 @@ pub(crate) fn open_choices(
     cx.set_key_focus(Area::Empty);
     cx.hide_text_ime();
 
-    let surface = if state.now_playing_open {
-        ids!(now_playing_overlay)
-    } else {
-        ids!(shell_view)
-    };
-    let available = ui.widget(cx, surface).area().rect(cx).size.y;
-    let available = if available > 1.0 { available } else { 680.0 };
-    // The system navigation inset belongs below the cancel button. Excluding
-    // it from the list budget keeps the last option fully tappable.
-    let panel = ui.widget(cx, ids!(choice_panel));
-    let inset = panel
-        .as_view()
-        .borrow()
-        .map_or(0.0, |v| (v.layout.padding.bottom - 12.0).max(0.0));
-    let height = sheet_target_height(count, !hint.is_empty(), available - inset) + inset;
+    let height = choice_sheet_height(ui, cx, state, count, !hint.is_empty());
 
     state.choice_open = true;
     state.choice_height = height;
@@ -827,6 +877,7 @@ pub(crate) fn open_choices(
     ui.label(cx, ids!(choice_hint))
         .set_visible(cx, !hint.is_empty());
 
+    let panel = ui.widget(cx, ids!(choice_panel));
     let mut walk = panel.walk(cx);
     walk.height = Size::Fixed(height);
     panel.as_view().set_walk(cx, walk);
@@ -1001,6 +1052,8 @@ pub(crate) fn sync(
         ui.label(cx, ids!(toast_label)).set_text(cx, msg);
     }
     update_toast_placement(ui, cx, state);
+    ui.view(cx, ids!(auth_overlay))
+        .set_visible(cx, state.auth_visible);
     ui.view(cx, ids!(btn_local))
         .set_visible(cx, state.auth_visible && state.local_access);
     ui.view(cx, ids!(auth_local_div))
@@ -1011,17 +1064,54 @@ pub(crate) fn sync(
     ui.view(cx, ids!(auth_code_card))
         .set_visible(cx, state.auth_visible && has_hint);
 
-    if state.pending_track.is_some() {
-        if let Some(core) = core {
-            let st = core.state.read();
-            sync_sleep_strip(
-                ui,
-                cx,
-                &state.palette,
-                st.sleep_after_current,
-                st.sleep_timer_end_ts,
-            );
-        }
+    ui.view(cx, ids!(choice_sheet))
+        .set_visible(cx, state.choice_open);
+    if state.choice_open {
+        let count = render_snapshot().read().choice_entries.len();
+        let choice_has_hint = !ui.label(cx, ids!(choice_hint)).text().is_empty();
+        let height = choice_sheet_height(ui, cx, state, count, choice_has_hint);
+        ui.label(cx, ids!(choice_hint))
+            .set_visible(cx, choice_has_hint);
+        apply_open_choice_geometry(ui, cx, state, height);
+    }
+
+    ui.view(cx, ids!(track_actions))
+        .set_visible(cx, state.pending_track.is_some());
+    if let Some((ref track, _)) = state.pending_track
+        && let Some(core) = core
+    {
+        let st = core.state.read();
+        let liked = st.liked_ids.contains(&track.id);
+        let sleep_after = st.sleep_after_current;
+        let sleep_end_ts = st.sleep_timer_end_ts;
+        drop(st);
+        ui.view(cx, ids!(btn_track_like.heart_off))
+            .set_visible(cx, !liked);
+        ui.view(cx, ids!(btn_track_like.heart_on))
+            .set_visible(cx, liked);
+        let like_lbl = ui.label(cx, ids!(btn_track_like.label));
+        like_lbl.set_text(
+            cx,
+            if liked {
+                "Убрать из избранного"
+            } else {
+                "В избранное"
+            },
+        );
+        let neutral = if crate::screens::is_classic(ui, cx) {
+            state.palette.text_primary
+        } else {
+            state.palette.ivory
+        };
+        like_lbl.set_text_color(
+            cx,
+            if liked {
+                state.palette.accent_primary
+            } else {
+                neutral
+            },
+        );
+        sync_sleep_strip(ui, cx, &state.palette, sleep_after, sleep_end_ts);
     }
 }
 

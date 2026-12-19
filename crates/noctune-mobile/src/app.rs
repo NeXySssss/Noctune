@@ -4,8 +4,8 @@ use crate::runtime;
 use crate::screens;
 use crate::state::{
     active_cover_paths, active_cover_urls, eq_preset, render_snapshot, ChoiceEntry, ChoiceValue,
-    EntryAction, LibrarySubTab, MobileState, NavRoute, OpenedCollection, PlaybackStamp,
-    PlayerRailTarget, StorageReport, UiAction, MAX_IMAGE_CACHE_COVERS,
+    EntryAction, LibrarySubTab, MobileState, NavRoute, OpenedCollection, PendingDetailLoad,
+    PlaybackStamp, PlayerRailTarget, StorageReport, UiAction, MAX_IMAGE_CACHE_COVERS,
 };
 use crate::widgets::lists::visible_cover;
 use makepad_widgets::makepad_draw::image_cache::{evict_image_from_cache, ImageCache};
@@ -234,27 +234,37 @@ impl App {
     }
 
     fn show_toast(&mut self, cx: &mut Cx, msg: &str) {
-        self.state.toast_loading = false;
+        self.state.pending_detail_load = None;
         screens::overlays::show_toast(&self.ui, cx, &mut self.state, msg);
         screens::apply_toast_placement(&self.ui, cx, self.state.now_playing_open);
         self.update_tick_timer(cx);
     }
 
-    fn show_loading_toast(&mut self, cx: &mut Cx, msg: &str) {
+    fn show_loading_toast(&mut self, cx: &mut Cx, msg: &str, target: PendingDetailLoad) {
         self.show_toast(cx, msg);
-        self.state.toast_loading = true;
+        self.state.pending_detail_load = Some(target);
     }
 
-    fn clear_loading_toast(&mut self, cx: &mut Cx) {
-        if self.state.toast_loading {
+    fn clear_loading_toast_for(&mut self, cx: &mut Cx, target: &PendingDetailLoad) {
+        if self
+            .state
+            .pending_detail_load
+            .as_ref()
+            .is_some_and(|pending| pending.matches(target))
+        {
             screens::overlays::clear_toast(&self.ui, cx, &mut self.state);
             self.update_tick_timer(cx);
         }
     }
 
-    fn clear_loading_toast_state(&mut self) {
-        if self.state.toast_loading {
-            self.state.toast_loading = false;
+    fn clear_loading_toast_state_for(&mut self, target: &PendingDetailLoad) {
+        if self
+            .state
+            .pending_detail_load
+            .as_ref()
+            .is_some_and(|pending| pending.matches(target))
+        {
+            self.state.pending_detail_load = None;
             self.state.toast_ticks = 0;
             self.state.toast_message = None;
         }
@@ -1223,19 +1233,31 @@ impl App {
                 kind,
                 title,
             } => {
-                self.show_loading_toast(cx, &format!("Открываем: {title}"));
+                self.show_loading_toast(
+                    cx,
+                    &format!("Открываем: {title}"),
+                    PendingDetailLoad::Playlist { owner_uid, kind },
+                );
                 runtime::spawn(async move {
                     core.load_playlist(owner_uid, kind).await;
                 });
             }
             EntryAction::Artist(id) => {
-                self.show_loading_toast(cx, "Загружаем артиста…");
+                self.show_loading_toast(
+                    cx,
+                    "Загружаем артиста…",
+                    PendingDetailLoad::Artist(id.clone()),
+                );
                 runtime::spawn(async move {
                     core.load_artist(id).await;
                 });
             }
             EntryAction::Album(id) => {
-                self.show_loading_toast(cx, "Загружаем альбом…");
+                self.show_loading_toast(
+                    cx,
+                    "Загружаем альбом…",
+                    PendingDetailLoad::Album(id.clone()),
+                );
                 runtime::spawn(async move {
                     core.load_album(id).await;
                 });
@@ -1767,7 +1789,9 @@ impl App {
                     self.state.search_loading_more = false;
                 }
                 CoreNotification::ArtistLoaded(info) => {
-                    self.clear_loading_toast_state();
+                    self.clear_loading_toast_state_for(&PendingDetailLoad::Artist(
+                        info.artist.id.clone(),
+                    ));
                     self.apply_artist_loaded(info, true);
                 }
                 CoreNotification::ArtistAlbumsPageLoaded {
@@ -1783,17 +1807,29 @@ impl App {
                     self.state.artist_albums_loading = false;
                 }
                 CoreNotification::AlbumLoaded(album) => {
-                    self.clear_loading_toast_state();
+                    self.clear_loading_toast_state_for(&PendingDetailLoad::Album(album.id.clone()));
                     let _ = self.apply_album_loaded(album, true);
                 }
                 CoreNotification::PlaylistLoaded(pl) => {
-                    self.clear_loading_toast_state();
+                    self.clear_loading_toast_state_for(&PendingDetailLoad::Playlist {
+                        owner_uid: pl.owner_uid(),
+                        kind: pl.kind,
+                    });
                     let _ = self.apply_playlist_loaded(pl, true);
                 }
-                CoreNotification::ArtistLoadFailed { .. }
-                | CoreNotification::AlbumLoadFailed { .. }
-                | CoreNotification::PlaylistLoadFailed { .. } => {
-                    self.clear_loading_toast_state();
+                CoreNotification::ArtistLoadFailed { artist_id, .. } => {
+                    self.clear_loading_toast_state_for(&PendingDetailLoad::Artist(artist_id));
+                }
+                CoreNotification::AlbumLoadFailed { album_id, .. } => {
+                    self.clear_loading_toast_state_for(&PendingDetailLoad::Album(album_id));
+                }
+                CoreNotification::PlaylistLoadFailed {
+                    owner_uid, kind, ..
+                } => {
+                    self.clear_loading_toast_state_for(&PendingDetailLoad::Playlist {
+                        owner_uid,
+                        kind,
+                    });
                 }
                 CoreNotification::CoverReady { url, path } => {
                     let mut snap = render_snapshot().write();
@@ -1966,7 +2002,10 @@ impl App {
                     need_rebuild = true;
                 }
                 CoreNotification::ArtistLoaded(info) => {
-                    self.clear_loading_toast(cx);
+                    self.clear_loading_toast_for(
+                        cx,
+                        &PendingDetailLoad::Artist(info.artist.id.clone()),
+                    );
                     self.apply_artist_loaded(info, false);
                     screens::library::reset_detail_scroll(&self.ui, cx, true);
                     self.navigate(cx, NavRoute::Library);
@@ -1988,7 +2027,7 @@ impl App {
                     need_rebuild = true;
                 }
                 CoreNotification::AlbumLoaded(album) => {
-                    self.clear_loading_toast(cx);
+                    self.clear_loading_toast_for(cx, &PendingDetailLoad::Album(album.id.clone()));
                     if self.apply_album_loaded(album, false) {
                         screens::library::reset_detail_scroll(&self.ui, cx, false);
                         self.navigate(cx, NavRoute::Library);
@@ -1999,7 +2038,13 @@ impl App {
                     }
                 }
                 CoreNotification::PlaylistLoaded(pl) => {
-                    self.clear_loading_toast(cx);
+                    self.clear_loading_toast_for(
+                        cx,
+                        &PendingDetailLoad::Playlist {
+                            owner_uid: pl.owner_uid(),
+                            kind: pl.kind,
+                        },
+                    );
                     if self.apply_playlist_loaded(pl, false) {
                         screens::library::reset_detail_scroll(&self.ui, cx, false);
                         self.navigate(cx, NavRoute::Library);
@@ -2009,10 +2054,19 @@ impl App {
                         self.show_toast(cx, "В плейлисте нет доступных треков");
                     }
                 }
-                CoreNotification::ArtistLoadFailed { .. }
-                | CoreNotification::AlbumLoadFailed { .. }
-                | CoreNotification::PlaylistLoadFailed { .. } => {
-                    self.clear_loading_toast(cx);
+                CoreNotification::ArtistLoadFailed { artist_id, .. } => {
+                    self.clear_loading_toast_for(cx, &PendingDetailLoad::Artist(artist_id));
+                }
+                CoreNotification::AlbumLoadFailed { album_id, .. } => {
+                    self.clear_loading_toast_for(cx, &PendingDetailLoad::Album(album_id));
+                }
+                CoreNotification::PlaylistLoadFailed {
+                    owner_uid, kind, ..
+                } => {
+                    self.clear_loading_toast_for(
+                        cx,
+                        &PendingDetailLoad::Playlist { owner_uid, kind },
+                    );
                 }
                 CoreNotification::CoverReady { url, path } => {
                     if self.state.metrics.enabled {
@@ -2194,12 +2248,27 @@ impl App {
         self.state.palette_key = None;
         self.state.playback_stamp = None;
         self.state.carousel = None;
+        self.state.player_slide = None;
+        self.state.pull_height = None;
+        self.state.sheet_motion = None;
+        self.state.choice_open = false;
+        self.state.choice_height = 0.0;
+        render_snapshot().write().choice_entries = Arc::new(Vec::new());
+        self.state.pending_track = None;
+        self.state.confirm_download_removal = false;
         self.sheet_driver = Default::default();
         self.player_driver = Default::default();
         if !query.is_empty() {
             self.ui.text_input(cx, ids!(search_field.input)).set_text(cx, &query);
         }
         self.ui.view(cx, ids!(auth_overlay)).set_visible(cx, self.state.auth_visible);
+        self.ui.view(cx, ids!(player_shade)).set_visible(cx, false);
+        self.ui
+            .view(cx, ids!(shell_view))
+            .set_visible(cx, !self.state.now_playing_open);
+        self.ui
+            .view(cx, ids!(now_playing_overlay))
+            .set_visible(cx, self.state.now_playing_open);
         true
     }
 
@@ -2542,12 +2611,23 @@ impl AppMain for App {
         }
 
         if matches!(event, Event::LiveEdit | Event::ScriptReapply) {
+            if self.state.player_slide.is_some() || self.state.pull_height.is_some() {
+                screens::player::finish_slide(
+                    &self.ui,
+                    cx,
+                    &mut self.state,
+                    &mut self.player_driver,
+                );
+            }
             self.state.palette_key = None;
             self.state.playback_stamp = None;
             if runtime::get_core().is_none() {
                 screens::apply_palette_all(&self.ui, cx, &self.state.palette);
             }
             self.sync_ui(cx);
+            if self.state.choice_open {
+                screens::overlays::resync_open_choice(&self.ui, cx, &mut self.state);
+            }
         }
 
         if let Event::BackPressed { handled } = event {
@@ -2735,6 +2815,7 @@ mod tests {
 
     #[test]
     fn mobile_script_builds_navigation_and_choice_sheet() {
+        let _guard = crate::state::snapshot_test_guard();
         let mut cx = Cx::new(Box::new(|_, _| {}));
         cx.init_cx_os();
         cx.freeze_font_set();
@@ -3333,23 +3414,33 @@ mod tests {
         );
         app.state.opened_playlist = None;
 
-        // 11. Loading toast dismisses cleanly when AlbumLoaded/ArtistLoaded/PlaylistLoaded arrive,
-        //     while regular non-loading toasts are left intact.
-        app.show_loading_toast(&mut cx, "Загружаем альбом…");
-        assert!(app.state.toast_loading);
+        // 11. Loading toast dismisses cleanly when matching AlbumLoaded/ArtistLoaded/PlaylistLoaded
+        //     arrive, while back-to-back newer loads and regular non-loading toasts are preserved.
+        let alb_a = PendingDetailLoad::Album("100".into());
+        let alb_b = PendingDetailLoad::Album("200".into());
+        app.show_loading_toast(&mut cx, "Загружаем альбом…", alb_a.clone());
+        assert_eq!(app.state.pending_detail_load.as_ref(), Some(&alb_a));
         assert!(app.state.toast_ticks > 0);
         assert_eq!(app.tick_cadence, TickCadence::Active);
         assert!(app.ui.view(&mut cx, ids!(toast_bar)).visible());
-        app.clear_loading_toast(&mut cx);
-        assert!(!app.state.toast_loading);
+
+        // User taps a second album before the first completes: first response must NOT wipe B's toast.
+        app.show_loading_toast(&mut cx, "Загружаем альбом…", alb_b.clone());
+        app.clear_loading_toast_for(&mut cx, &alb_a);
+        assert!(app.ui.view(&mut cx, ids!(toast_bar)).visible());
+        assert_eq!(app.state.pending_detail_load.as_ref(), Some(&alb_b));
+
+        // Matching B response clears the loading toast cleanly.
+        app.clear_loading_toast_for(&mut cx, &alb_b);
+        assert!(app.state.pending_detail_load.is_none());
         assert_eq!(app.state.toast_ticks, 0);
         assert!(app.state.toast_message.is_none());
         assert!(!app.ui.view(&mut cx, ids!(toast_bar)).visible());
 
-        // Non-loading toast must NOT be wiped by clear_loading_toast.
+        // Non-loading toast must NOT be wiped by clear_loading_toast_for.
         app.show_toast(&mut cx, "Трек сохранён в офлайн");
-        assert!(!app.state.toast_loading);
-        app.clear_loading_toast(&mut cx);
+        assert!(app.state.pending_detail_load.is_none());
+        app.clear_loading_toast_for(&mut cx, &alb_b);
         assert!(app.ui.view(&mut cx, ids!(toast_bar)).visible());
         assert_eq!(
             app.state.toast_message.as_deref(),
@@ -3357,10 +3448,180 @@ mod tests {
         );
 
         // Background loading-toast clear must hide toast_bar on sync/Resume.
-        app.show_loading_toast(&mut cx, "Загружаем артиста…");
+        let art = PendingDetailLoad::Artist("777".into());
+        app.show_loading_toast(&mut cx, "Загружаем артиста…", art.clone());
         assert!(app.ui.view(&mut cx, ids!(toast_bar)).visible());
-        app.clear_loading_toast_state();
+        app.clear_loading_toast_state_for(&art);
         screens::overlays::sync(&app.ui, &mut cx, &app.state, None);
         assert!(!app.ui.view(&mut cx, ids!(toast_bar)).visible());
+
+        // 12. Open ChoiceSheet survives landscape/portrait Apply::Rebake in BOTH skins without
+        //     losing its backdrop scrim or resetting choice_panel to DSL default 420dp.
+        for interface in [
+            crate::state::MobileInterface::Monolith,
+            crate::state::MobileInterface::Classic,
+        ] {
+            assert!(app.show_interface(&mut cx, interface));
+            cx.display_context.screen_size = dvec2(412.0, 915.0);
+            let port_insets = SafeAreaInsets {
+                top: 36.0,
+                right: 0.0,
+                bottom: 24.0,
+                left: 0.0,
+            };
+            cx.display_context.safe_area_insets = port_insets;
+            cx.update_safe_inset_script_values(port_insets);
+            cx.reload_generation += 1;
+            cx.with_vm(|vm| {
+                let value = vm.with_reload(|vm| <App as AppMain>::script_mod(vm));
+                <App as ScriptApply>::script_apply(
+                    &mut app,
+                    vm,
+                    &Apply::Rebake,
+                    &mut Scope::empty(),
+                    value,
+                );
+            });
+            app.handle_event(&mut cx, &Event::LiveEdit);
+
+            render_snapshot().write().reduce_motion = true;
+            screens::overlays::open_choices(
+                &app.ui,
+                &mut cx,
+                &mut app.state,
+                &mut app.sheet_driver,
+                "Интерфейс",
+                "У каждого варианта свои цвета",
+                vec![
+                    ChoiceEntry::new(
+                        ChoiceValue::Interface(crate::state::MobileInterface::Classic),
+                        "Классический",
+                        false,
+                    ),
+                    ChoiceEntry::new(
+                        ChoiceValue::Interface(crate::state::MobileInterface::Monolith),
+                        "Monolith",
+                        true,
+                    ),
+                ],
+            );
+            assert!(app.state.choice_open);
+            let expected_port_h = app.state.choice_height;
+            assert!(
+                (expected_port_h - 420.0).abs() > 10.0,
+                "expected compact 2-item choice height distinct from DSL default 420, got {expected_port_h}"
+            );
+
+            // Rotate to landscape (412dp tall, 48dp left display cutout, 24dp top/bottom).
+            cx.display_context.screen_size = dvec2(915.0, 412.0);
+            let land_insets = SafeAreaInsets {
+                top: 24.0,
+                right: 0.0,
+                bottom: 24.0,
+                left: 48.0,
+            };
+            cx.display_context.safe_area_insets = land_insets;
+            cx.update_safe_inset_script_values(land_insets);
+            cx.reload_generation += 1;
+            cx.with_vm(|vm| {
+                let value = vm.with_reload(|vm| <App as AppMain>::script_mod(vm));
+                <App as ScriptApply>::script_apply(
+                    &mut app,
+                    vm,
+                    &Apply::Rebake,
+                    &mut Scope::empty(),
+                    value,
+                );
+            });
+            app.handle_event(&mut cx, &Event::LiveEdit);
+
+            assert!(app.ui.view(&mut cx, ids!(choice_sheet)).visible());
+            let land_h = match app.ui.widget(&mut cx, ids!(choice_panel)).walk(&mut cx).height {
+                Size::Fixed(h) => h,
+                other => panic!("choice_panel height was not Fixed after landscape rebake: {other:?}"),
+            };
+            assert!(
+                land_h <= 412.0 - 24.0 + 0.01,
+                "choice_panel overlapped landscape status bar: height={land_h}"
+            );
+            let mut scrim_rgba = [0.0f32; 4];
+            app.ui
+                .view(&mut cx, ids!(choice_scrim))
+                .borrow()
+                .unwrap()
+                .draw_bg
+                .draw_vars
+                .get_instance(&mut cx, id!(color), &mut scrim_rgba);
+            assert!(
+                (scrim_rgba[3] - crate::motion::SHEET_SCRIM_MAX_ALPHA).abs() < 0.02,
+                "choice_scrim lost backdrop alpha after rebake: got {}",
+                scrim_rgba[3]
+            );
+            let toast_top_pad = app
+                .ui
+                .view(&mut cx, ids!(toast_layer))
+                .borrow()
+                .unwrap()
+                .layout
+                .padding
+                .top;
+            assert!(
+                (toast_top_pad - 24.0).abs() < 0.01,
+                "toast_layer did not receive rebaked SAFE_INSET_PAD_TOP in {interface:?}: got {toast_top_pad}"
+            );
+
+            // Rotate back to portrait -> choice_panel restores portrait height & keeps scrim.
+            cx.display_context.screen_size = dvec2(412.0, 915.0);
+            cx.display_context.safe_area_insets = port_insets;
+            cx.update_safe_inset_script_values(port_insets);
+            cx.reload_generation += 1;
+            cx.with_vm(|vm| {
+                let value = vm.with_reload(|vm| <App as AppMain>::script_mod(vm));
+                <App as ScriptApply>::script_apply(
+                    &mut app,
+                    vm,
+                    &Apply::Rebake,
+                    &mut Scope::empty(),
+                    value,
+                );
+            });
+            app.handle_event(&mut cx, &Event::LiveEdit);
+            let port_h_after = match app.ui.widget(&mut cx, ids!(choice_panel)).walk(&mut cx).height {
+                Size::Fixed(h) => h,
+                other => panic!("choice_panel height was not Fixed after portrait rebake: {other:?}"),
+            };
+            assert!(
+                (port_h_after - expected_port_h).abs() < 0.5,
+                "choice_panel height drifted after rotation round-trip: before={expected_port_h}, after={port_h_after}"
+            );
+            let mut scrim_rgba_after = [0.0f32; 4];
+            app.ui
+                .view(&mut cx, ids!(choice_scrim))
+                .borrow()
+                .unwrap()
+                .draw_bg
+                .draw_vars
+                .get_instance(&mut cx, id!(color), &mut scrim_rgba_after);
+            assert!(
+                (scrim_rgba_after[3] - crate::motion::SHEET_SCRIM_MAX_ALPHA).abs() < 0.02,
+                "choice_scrim lost backdrop alpha after portrait rebake: got {}",
+                scrim_rgba_after[3]
+            );
+            render_snapshot().write().reduce_motion = false;
+        }
+
+        // 13. show_interface while choice_open / now_playing_open are active must clear transient
+        //     modal locks (preventing invisible touch-traps) and keep shell/player visibility in sync.
+        app.state.choice_open = true;
+        app.state.now_playing_open = true;
+        assert!(app.show_interface(&mut cx, crate::state::MobileInterface::Monolith));
+        assert!(!app.state.choice_open);
+        assert!(app.state.pending_track.is_none());
+        assert!(!app.ui.view(&mut cx, ids!(shell_view)).visible());
+        assert!(app.ui.view(&mut cx, ids!(now_playing_overlay)).visible());
+        app.state.now_playing_open = false;
+        screens::player::sync(&app.ui, &mut cx, &app.state, None);
+        assert!(app.ui.view(&mut cx, ids!(shell_view)).visible());
+        assert!(!app.ui.view(&mut cx, ids!(now_playing_overlay)).visible());
     }
 }
