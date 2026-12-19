@@ -270,8 +270,13 @@ impl SpeedPitchProcessor {
     }
 }
 
+struct DecoderCommand {
+    cmd: AudioCommand,
+    load_gen: u64,
+}
+
 pub struct AudioEngine {
-    cmd_tx: Sender<AudioCommand>,
+    cmd_tx: Sender<DecoderCommand>,
     shared: Arc<OutputShared>,
     telemetry: Arc<Mutex<AudioTelemetry>>,
     base_pos_frames: Arc<AtomicU64>,
@@ -279,6 +284,7 @@ pub struct AudioEngine {
     pending_seek_frames: Arc<AtomicU64>,
     pending_seek_seq: Arc<AtomicU64>,
     has_active_track: Arc<AtomicBool>,
+    latest_load_gen: Arc<AtomicU64>,
     _sink: AudioSinkHandle,
 }
 
@@ -288,20 +294,24 @@ struct DecoderClock {
     pending_seek_frames: Arc<AtomicU64>,
     pending_seek_seq: Arc<AtomicU64>,
     has_active_track: Arc<AtomicBool>,
+    latest_load_gen: Arc<AtomicU64>,
 }
 
 fn clear_track_switch_state(
+    latest_load_gen: &AtomicU64,
     has_active_track: &AtomicBool,
     pending_seek_frames: &AtomicU64,
     telemetry: &Mutex<AudioTelemetry>,
-) {
+) -> u64 {
+    let mut tel = telemetry.lock();
+    let next_gen = latest_load_gen.fetch_add(1, Ordering::AcqRel) + 1;
     has_active_track.store(false, Ordering::Release);
     pending_seek_frames.store(NO_PENDING_SEEK, Ordering::Release);
-    let mut tel = telemetry.lock();
     tel.track_id = None;
     tel.position_secs = 0.0;
     tel.duration_secs = 0.0;
-    tel.is_buffering = true;
+    tel.is_buffering = false;
+    next_gen
 }
 
 fn read_live_position_secs(
@@ -311,12 +321,12 @@ fn read_live_position_secs(
     base_pos_frames: &AtomicU64,
     played_frames: &AtomicU64,
 ) -> Option<f64> {
+    if !has_active_track.load(Ordering::Acquire) {
+        return None;
+    }
     let pending = pending_seek_frames.load(Ordering::Acquire);
     if pending != NO_PENDING_SEEK {
         return Some(pending as f64 / OUTPUT_SAMPLE_RATE as f64);
-    }
-    if !has_active_track.load(Ordering::Acquire) {
-        return None;
     }
     let total_frames = read_consistent_frames(pos_seq, base_pos_frames, played_frames);
     Some(total_frames as f64 / OUTPUT_SAMPLE_RATE as f64)
@@ -331,16 +341,18 @@ fn build_telemetry_snapshot(
     shared: &OutputShared,
 ) -> AudioTelemetry {
     let mut snap = telemetry.lock().clone();
-    let pending = pending_seek_frames.load(Ordering::Acquire);
     let has_active = has_active_track.load(Ordering::Acquire);
-    if pending != NO_PENDING_SEEK {
-        snap.position_secs = pending as f64 / OUTPUT_SAMPLE_RATE as f64;
-    } else if has_active {
-        let total_frames = read_consistent_frames(pos_seq, base_pos_frames, &shared.played_frames);
-        snap.position_secs = total_frames as f64 / OUTPUT_SAMPLE_RATE as f64;
-    } else {
+    if !has_active {
         snap.track_id = None;
         snap.position_secs = 0.0;
+    } else {
+        let pending = pending_seek_frames.load(Ordering::Acquire);
+        if pending != NO_PENDING_SEEK {
+            snap.position_secs = pending as f64 / OUTPUT_SAMPLE_RATE as f64;
+        } else {
+            let total_frames = read_consistent_frames(pos_seq, base_pos_frames, &shared.played_frames);
+            snap.position_secs = total_frames as f64 / OUTPUT_SAMPLE_RATE as f64;
+        }
     }
     if snap.duration_secs > 0.0 && snap.position_secs > snap.duration_secs {
         snap.position_secs = snap.duration_secs;
@@ -353,7 +365,10 @@ const NO_PENDING_SEEK: u64 = u64::MAX;
 
 impl Drop for AudioEngine {
     fn drop(&mut self) {
-        let _ = self.cmd_tx.send(AudioCommand::Shutdown);
+        let _ = self.cmd_tx.send(DecoderCommand {
+            cmd: AudioCommand::Shutdown,
+            load_gen: 0,
+        });
     }
 }
 
@@ -365,13 +380,14 @@ impl AudioEngine {
         let shared = Arc::new(OutputShared::new(initial_volume));
 
         let sink = start_audio_sink(cons, shared.clone())?;
-        let (cmd_tx, cmd_rx) = mpsc::channel::<AudioCommand>();
+        let (cmd_tx, cmd_rx) = mpsc::channel::<DecoderCommand>();
         let telemetry = Arc::new(Mutex::new(AudioTelemetry::default()));
         let base_pos_frames = Arc::new(AtomicU64::new(0));
         let pos_seq = Arc::new(AtomicU64::new(0));
         let pending_seek_frames = Arc::new(AtomicU64::new(NO_PENDING_SEEK));
         let pending_seek_seq = Arc::new(AtomicU64::new(0));
         let has_active_track = Arc::new(AtomicBool::new(false));
+        let latest_load_gen = Arc::new(AtomicU64::new(0));
 
         let dec_shared = shared.clone();
         let dec_telemetry = telemetry.clone();
@@ -381,6 +397,7 @@ impl AudioEngine {
             pending_seek_frames: pending_seek_frames.clone(),
             pending_seek_seq: pending_seek_seq.clone(),
             has_active_track: has_active_track.clone(),
+            latest_load_gen: latest_load_gen.clone(),
         };
 
         std::thread::Builder::new()
@@ -399,6 +416,7 @@ impl AudioEngine {
             pending_seek_frames,
             pending_seek_seq,
             has_active_track,
+            latest_load_gen,
             _sink: sink,
         })
     }
@@ -417,13 +435,26 @@ impl AudioEngine {
             AudioCommand::LoadTrack(req) => {
                 // Immediately hide the previous track's audio clock & telemetry so callers
                 // (seekbar, media_sync, lyrics) never read the outgoing track's timestamp.
-                self.prepare_track_switch();
-                self.shared.stopped.store(false, Ordering::Release);
-                if req.start_playing {
+                let load_gen = self.prepare_track_switch();
+                let start_playing = req.start_playing;
+                {
+                    let mut tel = self.telemetry.lock();
+                    if self.latest_load_gen.load(Ordering::Acquire) != load_gen {
+                        return;
+                    }
+                    self.shared.stopped.store(false, Ordering::Release);
+                    tel.is_buffering = start_playing;
+                }
+                if start_playing {
                     self.shared.wake_sink();
                 }
+                let _ = self.cmd_tx.send(DecoderCommand { cmd, load_gen });
+                return;
             }
             AudioCommand::SeekSecs(secs) => {
+                if !self.has_active_track.load(Ordering::Acquire) {
+                    return;
+                }
                 let target_frames =
                     (secs.max(0.0) * OUTPUT_SAMPLE_RATE as f64).round() as u64;
                 self.pending_seek_seq.fetch_add(1, Ordering::AcqRel);
@@ -431,11 +462,20 @@ impl AudioEngine {
                     .store(target_frames.min(NO_PENDING_SEEK - 1), Ordering::Release);
             }
             AudioCommand::Stop => {
-                self.has_active_track.store(false, Ordering::Release);
-                self.pending_seek_frames
-                    .store(NO_PENDING_SEEK, Ordering::Release);
-                self.shared.stopped.store(true, Ordering::Release);
-                self.shared.playing.store(false, Ordering::Release);
+                {
+                    let mut tel = self.telemetry.lock();
+                    self.latest_load_gen.fetch_add(1, Ordering::AcqRel);
+                    self.has_active_track.store(false, Ordering::Release);
+                    self.pending_seek_frames
+                        .store(NO_PENDING_SEEK, Ordering::Release);
+                    self.shared.stopped.store(true, Ordering::Release);
+                    self.shared.playing.store(false, Ordering::Release);
+                    tel.track_id = None;
+                    tel.position_secs = 0.0;
+                    tel.duration_secs = 0.0;
+                    tel.is_playing = false;
+                    tel.is_buffering = false;
+                }
                 self.shared.wake_sink();
             }
             AudioCommand::SetVolume(v) => {
@@ -460,22 +500,50 @@ impl AudioEngine {
             }
             _ => {}
         }
-        let _ = self.cmd_tx.send(cmd);
+        let _ = self.cmd_tx.send(DecoderCommand { cmd, load_gen: 0 });
     }
 
     /// Immediately hide the outgoing track's live audio clock before async URL resolution begins
     /// so seekbars & lyrics never read the old track's position against the incoming track's duration.
-    pub fn prepare_track_switch(&self) {
+    /// Returns the newly assigned load generation for pairing with [`Self::load_track_for_switch`].
+    pub fn prepare_track_switch(&self) -> u64 {
         clear_track_switch_state(
+            &self.latest_load_gen,
             &self.has_active_track,
             &self.pending_seek_frames,
             &self.telemetry,
-        );
+        )
+    }
+
+    /// Enqueue `LoadTrack` only if no newer `prepare_track_switch()` or `Stop` superseded
+    /// `expected_gen`. Returns `false` if the request was dropped as stale.
+    pub fn load_track_for_switch(&self, req: PlayTrackRequest, expected_gen: u64) -> bool {
+        let start_playing = req.start_playing;
+        {
+            let mut tel = self.telemetry.lock();
+            if self.latest_load_gen.load(Ordering::Acquire) != expected_gen {
+                return false;
+            }
+            self.shared.stopped.store(false, Ordering::Release);
+            tel.is_buffering = start_playing;
+        }
+        if start_playing {
+            self.shared.wake_sink();
+        }
+        let _ = self.cmd_tx.send(DecoderCommand {
+            cmd: AudioCommand::LoadTrack(req),
+            load_gen: expected_gen,
+        });
+        true
     }
 
     /// Enable or disable the 2048-pt FFT spectrum analyzer lazily (drops FFT buffers when off).
     pub fn set_spectrum_enabled(&self, enabled: bool) {
         self.shared.set_spectrum_enabled(enabled);
+    }
+
+    pub fn is_spectrum_enabled(&self) -> bool {
+        self.shared.is_spectrum_enabled()
     }
 
     /// Wait-free, lock-free audio position in seconds without mutex locking or heap allocations.
@@ -487,6 +555,23 @@ impl AudioEngine {
             &self.base_pos_frames,
             &self.shared.played_frames,
         )
+    }
+
+    /// Atomically reads `(track_id, live_position_secs)` when an active track is loaded.
+    pub fn active_track_position(&self) -> Option<(String, f64)> {
+        if !self.has_active_track.load(Ordering::Acquire) {
+            return None;
+        }
+        let tel = self.telemetry.lock();
+        let pos = read_live_position_secs(
+            &self.has_active_track,
+            &self.pending_seek_frames,
+            &self.pos_seq,
+            &self.base_pos_frames,
+            &self.shared.played_frames,
+        )?;
+        let track_id = tel.track_id.clone()?;
+        Some((track_id, pos))
     }
 
     /// Approximate RMS of the latest output block before volume scaling.
@@ -1139,8 +1224,95 @@ fn commit_pending_gapless(
     t.next_camelot = None;
 }
 
+#[allow(clippy::too_many_arguments)]
+fn commit_opened_load_track(
+    load_gen: u64,
+    req: &PlayTrackRequest,
+    opened: Result<ActiveDecoder>,
+    latest_load_gen: &AtomicU64,
+    has_active_track: &AtomicBool,
+    pos_seq: &AtomicU64,
+    base_pos_frames: &AtomicU64,
+    prod: &ringbuf::HeapProd<f32>,
+    shared: &OutputShared,
+    telemetry: &Mutex<AudioTelemetry>,
+    flush_ring: &mut bool,
+    pushed_source_frames: &mut u64,
+    active: &mut Option<ActiveDecoder>,
+) -> bool {
+    if latest_load_gen.load(Ordering::Acquire) != load_gen {
+        return false;
+    }
+    match opened {
+        Ok(mut dec) => {
+            let mut init_frame = 0u64;
+            if req.start_position_secs > 0.05
+                && let Ok(fpos) = dec.seek(req.start_position_secs)
+            {
+                init_frame = fpos;
+            }
+            if latest_load_gen.load(Ordering::Acquire) != load_gen {
+                return false;
+            }
+            request_ring_flush(prod, shared, flush_ring);
+            reset_position_seqlock(pos_seq, base_pos_frames, &shared.played_frames, init_frame);
+            let cur_bpm = dec
+                .req
+                .dj_analysis
+                .as_ref()
+                .map(|a| a.bpm)
+                .filter(|&b| b > 0.0);
+            let cur_cam = dec
+                .req
+                .dj_analysis
+                .as_ref()
+                .map(|a| a.camelot.clone())
+                .filter(|s| !s.is_empty());
+            let stream_quality = dec.stream_quality.clone();
+            {
+                let mut t = telemetry.lock();
+                if latest_load_gen.load(Ordering::Acquire) != load_gen {
+                    return false;
+                }
+                *pushed_source_frames = 0;
+                has_active_track.store(true, Ordering::Release);
+                *active = Some(dec);
+                t.track_id = Some(req.track_id.clone());
+                t.stream_quality = stream_quality;
+                t.duration_secs = req.duration_ms as f64 / 1000.0;
+                t.is_buffering = false;
+                t.is_playing = req.start_playing;
+                t.current_bpm = cur_bpm;
+                t.current_camelot = cur_cam;
+                t.next_bpm = None;
+                t.next_camelot = None;
+                shared.playing.store(req.start_playing, Ordering::Release);
+            }
+            if req.start_playing {
+                shared.wake_sink();
+            }
+            true
+        }
+        Err(e) => {
+            let mut t = telemetry.lock();
+            if latest_load_gen.load(Ordering::Acquire) != load_gen {
+                return false;
+            }
+            tracing::error!("Failed to open audio stream for {}: {e:#}", req.track_id);
+            *active = None;
+            has_active_track.store(false, Ordering::Release);
+            t.track_id = None;
+            t.stream_quality = None;
+            t.is_buffering = false;
+            t.is_playing = false;
+            t.last_error = Some(format!("Ошибка декодирования: {e}"));
+            false
+        }
+    }
+}
+
 fn decoder_loop(
-    cmd_rx: Receiver<AudioCommand>,
+    cmd_rx: Receiver<DecoderCommand>,
     mut prod: ringbuf::HeapProd<f32>,
     shared: Arc<OutputShared>,
     telemetry: Arc<Mutex<AudioTelemetry>>,
@@ -1152,6 +1324,7 @@ fn decoder_loop(
         pending_seek_frames,
         pending_seek_seq,
         has_active_track,
+        latest_load_gen,
     } = clock;
 
     let mut active: Option<ActiveDecoder> = None;
@@ -1173,7 +1346,7 @@ fn decoder_loop(
     let mut scaled_buf: Vec<f32> = Vec::with_capacity(8192);
     let mut speed_pitch = SpeedPitchProcessor::new();
     let mut flush_ring = false;
-    let mut pending_cmd: Option<AudioCommand> = None;
+    let mut pending_cmd: Option<DecoderCommand> = None;
 
     loop {
         // Commit a queued gapless track switch the exact moment the audio sink finishes
@@ -1230,39 +1403,60 @@ fn decoder_loop(
             };
 
             match cmd {
-                Ok(AudioCommand::Shutdown) | Err(TryRecvError::Disconnected) => {
+                Ok(DecoderCommand {
+                    cmd: AudioCommand::Shutdown,
+                    ..
+                })
+                | Err(TryRecvError::Disconnected) => {
                     shared.stopped.store(true, Ordering::Release);
                     shared.playing.store(false, Ordering::Release);
                     shared.wake_sink();
                     return;
                 }
-                Ok(AudioCommand::LoadTrack(req)) => {
-                    shared.stopped.store(false, Ordering::Release);
-                    shared.playing.store(false, Ordering::Release);
+                Ok(DecoderCommand {
+                    cmd: AudioCommand::LoadTrack(req),
+                    load_gen,
+                }) => {
+                    let accepted = {
+                        let mut t = telemetry.lock();
+                        if latest_load_gen.load(Ordering::Acquire) != load_gen {
+                            false
+                        } else {
+                            shared.stopped.store(false, Ordering::Release);
+                            shared.playing.store(false, Ordering::Release);
+                            has_active_track.store(false, Ordering::Release);
+                            t.track_id = Some(req.track_id.clone());
+                            t.stream_quality = None;
+                            t.duration_secs = req.duration_ms as f64 / 1000.0;
+                            t.is_buffering = req.start_playing;
+                            t.last_error = None;
+                            t.dj_mixing = false;
+                            t.dj_mix_progress = 0.0;
+                            t.dj_active_fx.clear();
+                            t.dj_next_track_id = None;
+                            t.current_bpm = req
+                                .dj_analysis
+                                .as_ref()
+                                .map(|a| a.bpm)
+                                .filter(|&b| b > 0.0);
+                            t.current_camelot = req
+                                .dj_analysis
+                                .as_ref()
+                                .map(|a| a.camelot.clone())
+                                .filter(|s| !s.is_empty());
+                            true
+                        }
+                    };
+                    if !accepted {
+                        continue;
+                    }
+                    active = None;
                     dj_proc = None;
                     active_neural = None;
                     pending_neural = None;
                     pending_gapless = None;
                     manual_mix_now = false;
                     speed_pitch.reset();
-                    {
-                        let mut t = telemetry.lock();
-                        t.track_id = Some(req.track_id.clone());
-                        t.stream_quality = None;
-                        t.duration_secs = req.duration_ms as f64 / 1000.0;
-                        t.is_buffering = true;
-                        t.last_error = None;
-                        t.dj_mixing = false;
-                        t.dj_mix_progress = 0.0;
-                        t.dj_active_fx.clear();
-                        t.dj_next_track_id = None;
-                        t.current_bpm = req.dj_analysis.as_ref().map(|a| a.bpm).filter(|&b| b > 0.0);
-                        t.current_camelot = req
-                            .dj_analysis
-                            .as_ref()
-                            .map(|a| a.camelot.clone())
-                            .filter(|s| !s.is_empty());
-                    }
                     // If this exact track was already preloaded for gapless, grab it instantly!
                     preload_gen = preload_gen.wrapping_add(1);
                     preload_inflight_id = None;
@@ -1278,60 +1472,26 @@ fn decoder_loop(
                         ActiveDecoder::open(req.clone())
                     };
 
-                    match opened {
-                        Ok(mut dec) => {
-                            let mut init_frame = 0u64;
-                            if req.start_position_secs > 0.05
-                                && let Ok(fpos) = dec.seek(req.start_position_secs) {
-                                    init_frame = fpos;
-                                }
-                            request_ring_flush(&prod, &shared, &mut flush_ring);
-                            reset_position_seqlock(&pos_seq, &base_pos_frames, &shared.played_frames, init_frame);
-                            pushed_source_frames = 0;
-                            has_active_track.store(true, Ordering::Release);
-                            let cur_bpm = dec
-                                .req
-                                .dj_analysis
-                                .as_ref()
-                                .map(|a| a.bpm)
-                                .filter(|&b| b > 0.0);
-                            let cur_cam = dec
-                                .req
-                                .dj_analysis
-                                .as_ref()
-                                .map(|a| a.camelot.clone())
-                                .filter(|s| !s.is_empty());
-                            let stream_quality = dec.stream_quality.clone();
-                            active = Some(dec);
-                            {
-                                let mut t = telemetry.lock();
-                                t.stream_quality = stream_quality;
-                                t.is_buffering = false;
-                                t.is_playing = req.start_playing;
-                                t.current_bpm = cur_bpm;
-                                t.current_camelot = cur_cam;
-                                t.next_bpm = None;
-                                t.next_camelot = None;
-                            }
-                            shared.playing.store(req.start_playing, Ordering::Release);
-                            if req.start_playing {
-                                shared.wake_sink();
-                            }
-                        }
-                        Err(e) => {
-                            tracing::error!("Failed to open audio stream for {}: {e:#}", req.track_id);
-                            active = None;
-                            has_active_track.store(false, Ordering::Release);
-                            let mut t = telemetry.lock();
-                            t.track_id = None;
-                            t.stream_quality = None;
-                            t.is_buffering = false;
-                            t.is_playing = false;
-                            t.last_error = Some(format!("Ошибка декодирования: {e}"));
-                        }
-                    }
+                    commit_opened_load_track(
+                        load_gen,
+                        &req,
+                        opened,
+                        &latest_load_gen,
+                        &has_active_track,
+                        &pos_seq,
+                        &base_pos_frames,
+                        &prod,
+                        &shared,
+                        &telemetry,
+                        &mut flush_ring,
+                        &mut pushed_source_frames,
+                        &mut active,
+                    );
                 }
-                Ok(AudioCommand::ClearPreload) => {
+                Ok(DecoderCommand {
+                    cmd: AudioCommand::ClearPreload,
+                    ..
+                }) => {
                     preload_gen = preload_gen.wrapping_add(1);
                     preload_inflight_id = None;
                     if dj_proc.is_none() && active_neural.is_none() {
@@ -1342,7 +1502,10 @@ fn decoder_loop(
                         t.next_camelot = None;
                     }
                 }
-                Ok(AudioCommand::PreloadNext(req)) => {
+                Ok(DecoderCommand {
+                    cmd: AudioCommand::PreloadNext(req),
+                    ..
+                }) => {
                     let already_ready = preloaded
                         .as_ref()
                         .map(|p| p.req.track_id == req.track_id)
@@ -1379,7 +1542,10 @@ fn decoder_loop(
                             });
                     }
                 }
-                Ok(AudioCommand::UpdateTrackDjAnalysis { track_id, analysis }) => {
+                Ok(DecoderCommand {
+                    cmd: AudioCommand::UpdateTrackDjAnalysis { track_id, analysis },
+                    ..
+                }) => {
                     let bpm_opt = (analysis.bpm > 0.0).then_some(analysis.bpm);
                     let cam_opt = (!analysis.camelot.is_empty()).then(|| analysis.camelot.clone());
                     if let Some(ref mut dec) = active
@@ -1397,7 +1563,10 @@ fn decoder_loop(
                             t.next_camelot = cam_opt;
                         }
                 }
-                Ok(AudioCommand::SetPreRenderedTransition(tr)) => {
+                Ok(DecoderCommand {
+                    cmd: AudioCommand::SetPreRenderedTransition(tr),
+                    ..
+                }) => {
                     if active_neural.is_none() && dj_proc.is_none() {
                         tracing::info!(
                             "Engine armed neural stem transition: {} -> {} @ {:.2}s ({:.1}s PCM, resume B @ {:.2}s) [{}]",
@@ -1411,7 +1580,10 @@ fn decoder_loop(
                         pending_neural = Some(tr);
                     }
                 }
-                Ok(AudioCommand::SetDjConfig(cfg)) => {
+                Ok(DecoderCommand {
+                    cmd: AudioCommand::SetDjConfig(cfg),
+                    ..
+                }) => {
                     dj_cfg = cfg;
                     if !dj_cfg.enabled && (dj_proc.is_some() || active_neural.is_some()) {
                         dj_proc = None;
@@ -1424,7 +1596,10 @@ fn decoder_loop(
                         t.dj_active_fx.clear();
                     }
                 }
-                Ok(AudioCommand::TriggerDjMixNow) => {
+                Ok(DecoderCommand {
+                    cmd: AudioCommand::TriggerDjMixNow,
+                    ..
+                }) => {
                     if active.is_some()
                         && preloaded.is_some()
                         && dj_proc.is_none()
@@ -1433,7 +1608,10 @@ fn decoder_loop(
                         manual_mix_now = true;
                     }
                 }
-                Ok(AudioCommand::SeekSecs(secs)) => {
+                Ok(DecoderCommand {
+                    cmd: AudioCommand::SeekSecs(secs),
+                    ..
+                }) => {
                     let seq_before = pending_seek_seq.load(Ordering::Acquire);
                     dj_proc = None;
                     active_neural = None;
@@ -1466,7 +1644,10 @@ fn decoder_loop(
                         pending_seek_frames.store(NO_PENDING_SEEK, Ordering::Release);
                     }
                 }
-                Ok(AudioCommand::Stop) => {
+                Ok(DecoderCommand {
+                    cmd: AudioCommand::Stop,
+                    ..
+                }) => {
                     shared.stopped.store(true, Ordering::Release);
                     shared.playing.store(false, Ordering::Release);
                     request_ring_flush(&prod, &shared, &mut flush_ring);
@@ -1499,15 +1680,25 @@ fn decoder_loop(
                     t.dj_mix_progress = 0.0;
                     t.dj_active_fx.clear();
                 }
-                Ok(AudioCommand::SetNormalization(en)) => {
+                Ok(DecoderCommand {
+                    cmd: AudioCommand::SetNormalization(en),
+                    ..
+                }) => {
                     norm_enabled = en;
                 }
-                Ok(AudioCommand::SetCrossfadeSecs(s)) => {
+                Ok(DecoderCommand {
+                    cmd: AudioCommand::SetCrossfadeSecs(s),
+                    ..
+                }) => {
                     crossfade_secs = s.clamp(0.0, 14.0);
                 }
-                Ok(AudioCommand::SetSpeedPitch {
-                    speed,
-                    pitch_semitones,
+                Ok(DecoderCommand {
+                    cmd:
+                        AudioCommand::SetSpeedPitch {
+                            speed,
+                            pitch_semitones,
+                        },
+                    ..
                 }) => {
                     let prev_s = speed_pitch.speed();
                     let prev_p = speed_pitch.pitch_semitones();
@@ -1539,14 +1730,21 @@ fn decoder_loop(
                     t.speed = new_s;
                     t.pitch_semitones = new_p;
                 }
-                Ok(AudioCommand::SetPlaying(p)) => {
+                Ok(DecoderCommand {
+                    cmd: AudioCommand::SetPlaying(p),
+                    ..
+                }) => {
                     if p && shared.flush_requested.load(Ordering::Acquire) {
                         flush_ring = true;
                     }
                 }
-                Ok(AudioCommand::SetVolume(_))
-                | Ok(AudioCommand::SetMuted(_))
-                | Ok(AudioCommand::SetEq(_)) => {}
+                Ok(DecoderCommand {
+                    cmd:
+                        AudioCommand::SetVolume(_)
+                        | AudioCommand::SetMuted(_)
+                        | AudioCommand::SetEq(_),
+                    ..
+                }) => {}
                 Err(TryRecvError::Empty) => break,
             }
         }
@@ -2519,6 +2717,7 @@ mod tests {
         let pending_seek_frames = Arc::new(AtomicU64::new(super::NO_PENDING_SEEK));
         let pending_seek_seq = Arc::new(AtomicU64::new(0));
         let has_active_track = Arc::new(AtomicBool::new(false));
+        let latest_load_gen = Arc::new(AtomicU64::new(1));
 
         let dec_handle = {
             let s = shared.clone();
@@ -2529,6 +2728,7 @@ mod tests {
                 pending_seek_frames: pending_seek_frames.clone(),
                 pending_seek_seq: pending_seek_seq.clone(),
                 has_active_track: has_active_track.clone(),
+                latest_load_gen: latest_load_gen.clone(),
             };
             std::thread::spawn(move || {
                 super::decoder_loop(cmd_rx, prod, s, t, dec_clock);
@@ -2548,7 +2748,12 @@ mod tests {
             start_position_secs: 0.0,
             dj_analysis: None,
         };
-        cmd_tx.send(AudioCommand::LoadTrack(req)).unwrap();
+        cmd_tx
+            .send(super::DecoderCommand {
+                cmd: AudioCommand::LoadTrack(req),
+                load_gen: 1,
+            })
+            .unwrap();
 
         // Wait until paused decoder fills the ringbuffer with ~0.1 pre-seek audio.
         let deadline = Instant::now() + Duration::from_secs(3);
@@ -2577,11 +2782,17 @@ mod tests {
         std::thread::sleep(Duration::from_millis(30));
 
         // Now ringbuf has pre-seek (~0.1) samples AND free space. Seek to 2.0s while paused!
-        cmd_tx.send(AudioCommand::SeekSecs(2.0)).unwrap();
+        cmd_tx
+            .send(super::DecoderCommand {
+                cmd: AudioCommand::SeekSecs(2.0),
+                load_gen: 0,
+            })
+            .unwrap();
         let seek_deadline = Instant::now() + Duration::from_secs(2);
         while Instant::now() < seek_deadline {
             let frames = super::read_consistent_frames(&pos_seq, &base_pos_frames, &shared.played_frames);
-            if frames >= sr as u64 * 2 && cons.occupied_len() >= 120_000 {
+            let skip = shared.skip_stale_samples.load(Ordering::Acquire);
+            if frames >= sr as u64 * 2 && skip > 0 && cons.occupied_len() >= skip + 16_384 {
                 break;
             }
             std::thread::sleep(Duration::from_millis(5));
@@ -2598,7 +2809,10 @@ mod tests {
         // Resume playback and immediately read blocks from render_audio_block!
         shared.playing.store(true, Ordering::Release);
         shared.stream_playing.store(true, Ordering::Release);
-        let _ = cmd_tx.send(AudioCommand::SetPlaying(true));
+        let _ = cmd_tx.send(super::DecoderCommand {
+            cmd: AudioCommand::SetPlaying(true),
+            load_gen: 0,
+        });
 
         // First 2 blocks include the 8ms fade-in ramp; block 3 must be steady post-seek ~0.7 PCM!
         for _ in 0..2 {
@@ -2619,7 +2833,10 @@ mod tests {
             "expected position_secs right after 2.0s seek, got {pos_secs}"
         );
 
-        let _ = cmd_tx.send(AudioCommand::Shutdown);
+        let _ = cmd_tx.send(super::DecoderCommand {
+            cmd: AudioCommand::Shutdown,
+            load_gen: 0,
+        });
         let _ = dec_handle.join();
         let _ = std::fs::remove_file(&wav_path);
     }
@@ -2869,6 +3086,7 @@ mod tests {
         let pending_seek_frames = Arc::new(AtomicU64::new(super::NO_PENDING_SEEK));
         let pending_seek_seq = Arc::new(AtomicU64::new(0));
         let has_active_track = Arc::new(AtomicBool::new(false));
+        let latest_load_gen = Arc::new(AtomicU64::new(1));
 
         let dec_handle = {
             let s = shared.clone();
@@ -2879,6 +3097,7 @@ mod tests {
                 pending_seek_frames: pending_seek_frames.clone(),
                 pending_seek_seq: pending_seek_seq.clone(),
                 has_active_track: has_active_track.clone(),
+                latest_load_gen: latest_load_gen.clone(),
             };
             std::thread::spawn(move || {
                 super::decoder_loop(cmd_rx, prod, s, t, dec_clock);
@@ -2888,34 +3107,40 @@ mod tests {
         shared.playing.store(true, Ordering::Release);
         shared.stream_playing.store(true, Ordering::Release);
         cmd_tx
-            .send(AudioCommand::LoadTrack(super::PlayTrackRequest {
-                track_id: "track-a".into(),
-                media: TrackMediaInput::LocalFile {
-                    path: wav_a.clone(),
-                    codec_hint: Some("wav".into()),
-                },
-                duration_ms: 1000,
-                r128_lufs: None,
-                r128_peak: None,
-                start_playing: true,
-                start_position_secs: 0.0,
-                dj_analysis: None,
-            }))
+            .send(super::DecoderCommand {
+                cmd: AudioCommand::LoadTrack(super::PlayTrackRequest {
+                    track_id: "track-a".into(),
+                    media: TrackMediaInput::LocalFile {
+                        path: wav_a.clone(),
+                        codec_hint: Some("wav".into()),
+                    },
+                    duration_ms: 1000,
+                    r128_lufs: None,
+                    r128_peak: None,
+                    start_playing: true,
+                    start_position_secs: 0.0,
+                    dj_analysis: None,
+                }),
+                load_gen: 1,
+            })
             .unwrap();
         cmd_tx
-            .send(AudioCommand::PreloadNext(super::PlayTrackRequest {
-                track_id: "track-b".into(),
-                media: TrackMediaInput::LocalFile {
-                    path: wav_b.clone(),
-                    codec_hint: Some("wav".into()),
-                },
-                duration_ms: 2000,
-                r128_lufs: None,
-                r128_peak: None,
-                start_playing: true,
-                start_position_secs: 0.0,
-                dj_analysis: None,
-            }))
+            .send(super::DecoderCommand {
+                cmd: AudioCommand::PreloadNext(super::PlayTrackRequest {
+                    track_id: "track-b".into(),
+                    media: TrackMediaInput::LocalFile {
+                        path: wav_b.clone(),
+                        codec_hint: Some("wav".into()),
+                    },
+                    duration_ms: 2000,
+                    r128_lufs: None,
+                    r128_peak: None,
+                    start_playing: true,
+                    start_position_secs: 0.0,
+                    dj_analysis: None,
+                }),
+                load_gen: 0,
+            })
             .unwrap();
 
         let deadline = Instant::now() + Duration::from_secs(3);
@@ -2941,7 +3166,10 @@ mod tests {
             }
         }
 
-        let _ = cmd_tx.send(AudioCommand::Shutdown);
+        let _ = cmd_tx.send(super::DecoderCommand {
+            cmd: AudioCommand::Shutdown,
+            load_gen: 0,
+        });
         let _ = dec_handle.join();
         let _ = std::fs::remove_file(&wav_a);
         let _ = std::fs::remove_file(&wav_b);
@@ -2962,12 +3190,14 @@ mod tests {
         let telemetry = parking_lot::Mutex::new(AudioTelemetry {
             track_id: Some("old-track".into()),
             duration_secs: 200.0,
+            is_buffering: true,
             ..Default::default()
         });
         let base_pos_frames = AtomicU64::new(185 * OUTPUT_SAMPLE_RATE as u64);
         let pos_seq = AtomicU64::new(0);
         let pending_seek_frames = AtomicU64::new(super::NO_PENDING_SEEK);
         let has_active_track = AtomicBool::new(true);
+        let latest_load_gen = AtomicU64::new(0);
 
         let before_pos = super::read_live_position_secs(
             &has_active_track,
@@ -2987,8 +3217,15 @@ mod tests {
         );
         assert!(before_snap.position_secs >= 184.9);
 
-        // Switching tracks must immediately hide the stale 185s timestamp from BOTH readers
-        super::clear_track_switch_state(&has_active_track, &pending_seek_frames, &telemetry);
+        // Switching tracks must immediately hide the stale 185s timestamp from BOTH readers,
+        // increment load_gen, and clear is_buffering (load_busy drives spinner until LoadTrack).
+        let switch_gen = super::clear_track_switch_state(
+            &latest_load_gen,
+            &has_active_track,
+            &pending_seek_frames,
+            &telemetry,
+        );
+        assert_eq!(switch_gen, 1);
         assert_eq!(
             super::read_live_position_secs(
                 &has_active_track,
@@ -3010,6 +3247,173 @@ mod tests {
         assert_eq!(snap.track_id, None);
         assert_eq!(snap.position_secs, 0.0);
         assert_eq!(snap.duration_secs, 0.0);
-        assert!(snap.is_buffering);
+        assert!(!snap.is_buffering);
+
+        // Even if a stale pending_seek_frames were set while `!has_active_track`,
+        // both readers MUST check `has_active_track` first and never leak a seek position.
+        pending_seek_frames.store(42 * OUTPUT_SAMPLE_RATE as u64, std::sync::atomic::Ordering::Release);
+        assert_eq!(
+            super::read_live_position_secs(
+                &has_active_track,
+                &pending_seek_frames,
+                &pos_seq,
+                &base_pos_frames,
+                &shared.played_frames,
+            ),
+            None
+        );
+        let snap2 = super::build_telemetry_snapshot(
+            &telemetry,
+            &has_active_track,
+            &pending_seek_frames,
+            &pos_seq,
+            &base_pos_frames,
+            &shared,
+        );
+        assert_eq!(snap2.track_id, None);
+        assert_eq!(snap2.position_secs, 0.0);
+    }
+
+    #[test]
+    fn stale_load_track_superseded_before_and_after_open_is_discarded() {
+        use super::AudioCommand;
+        use crate::sink::OutputShared;
+        use crate::source::TrackMediaInput;
+        use ringbuf::traits::{Observer, Split};
+        use ringbuf::HeapRb;
+        use std::io::Write;
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        use std::sync::{mpsc, Arc};
+        use std::time::Duration;
+
+        let sr = OUTPUT_SAMPLE_RATE;
+        let total_frames = sr as usize / 2;
+        let data_bytes = (total_frames * 4) as u32;
+        let wav_path = std::env::temp_dir().join(format!(
+            "noctune-stale-load-{}-{}.wav",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        {
+            let mut f = std::fs::File::create(&wav_path).unwrap();
+            f.write_all(b"RIFF").unwrap();
+            f.write_all(&(36 + data_bytes).to_le_bytes()).unwrap();
+            f.write_all(b"WAVEfmt ").unwrap();
+            f.write_all(&16u32.to_le_bytes()).unwrap();
+            f.write_all(&1u16.to_le_bytes()).unwrap();
+            f.write_all(&2u16.to_le_bytes()).unwrap();
+            f.write_all(&sr.to_le_bytes()).unwrap();
+            f.write_all(&(sr * 4).to_le_bytes()).unwrap();
+            f.write_all(&4u16.to_le_bytes()).unwrap();
+            f.write_all(&16u16.to_le_bytes()).unwrap();
+            f.write_all(b"data").unwrap();
+            f.write_all(&data_bytes.to_le_bytes()).unwrap();
+            f.write_all(&vec![0u8; data_bytes as usize]).unwrap();
+        }
+
+        let make_req = || super::PlayTrackRequest {
+            track_id: "track-b".into(),
+            media: TrackMediaInput::LocalFile {
+                path: wav_path.clone(),
+                codec_hint: Some("wav".into()),
+            },
+            duration_ms: 500,
+            r128_lufs: None,
+            r128_peak: None,
+            start_playing: true,
+            start_position_secs: 0.0,
+            dj_analysis: None,
+        };
+
+        // 1. Pre-open discard in decoder_loop: Stop bumped latest_load_gen from 1 to 2 before LoadTrack(gen=1) ran.
+        let rb = HeapRb::<f32>::new(super::RINGBUF_SAMPLES);
+        let (prod, cons) = rb.split();
+        let shared = Arc::new(OutputShared::new(1.0));
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let telemetry = Arc::new(parking_lot::Mutex::new(AudioTelemetry::default()));
+        let base_pos_frames = Arc::new(AtomicU64::new(0));
+        let pos_seq = Arc::new(AtomicU64::new(0));
+        let pending_seek_frames = Arc::new(AtomicU64::new(super::NO_PENDING_SEEK));
+        let pending_seek_seq = Arc::new(AtomicU64::new(0));
+        let has_active_track = Arc::new(AtomicBool::new(false));
+        let latest_load_gen = Arc::new(AtomicU64::new(2));
+
+        let dec_handle = {
+            let s = shared.clone();
+            let t = telemetry.clone();
+            let dec_clock = super::DecoderClock {
+                base_pos_frames: base_pos_frames.clone(),
+                pos_seq: pos_seq.clone(),
+                pending_seek_frames: pending_seek_frames.clone(),
+                pending_seek_seq: pending_seek_seq.clone(),
+                has_active_track: has_active_track.clone(),
+                latest_load_gen: latest_load_gen.clone(),
+            };
+            std::thread::spawn(move || {
+                super::decoder_loop(cmd_rx, prod, s, t, dec_clock);
+            })
+        };
+
+        cmd_tx
+            .send(super::DecoderCommand {
+                cmd: AudioCommand::LoadTrack(make_req()),
+                load_gen: 1,
+            })
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(!has_active_track.load(Ordering::Acquire));
+        assert_eq!(telemetry.lock().track_id, None);
+        assert!(!telemetry.lock().is_buffering);
+        assert!(!shared.playing.load(Ordering::Acquire));
+        assert_eq!(cons.occupied_len(), 0);
+
+        let _ = cmd_tx.send(super::DecoderCommand {
+            cmd: AudioCommand::Shutdown,
+            load_gen: 0,
+        });
+        let _ = dec_handle.join();
+
+        // 2. Post-open discard: ActiveDecoder::open succeeded for gen=1, then Stop bumped latest_load_gen -> 2.
+        let req = make_req();
+        let opened = super::ActiveDecoder::open(req.clone());
+        assert!(opened.is_ok());
+        let rb2 = HeapRb::<f32>::new(super::RINGBUF_SAMPLES);
+        let (prod2, _cons2) = rb2.split();
+        let shared2 = OutputShared::new(1.0);
+        let telemetry2 = parking_lot::Mutex::new(AudioTelemetry::default());
+        let has_active2 = AtomicBool::new(false);
+        let latest_gen2 = AtomicU64::new(2);
+        let pos_seq2 = AtomicU64::new(0);
+        let base_frames2 = AtomicU64::new(0);
+        let mut flush_ring = false;
+        let mut pushed = 0u64;
+        let mut active = None;
+
+        let committed = super::commit_opened_load_track(
+            1,
+            &req,
+            opened,
+            &latest_gen2,
+            &has_active2,
+            &pos_seq2,
+            &base_frames2,
+            &prod2,
+            &shared2,
+            &telemetry2,
+            &mut flush_ring,
+            &mut pushed,
+            &mut active,
+        );
+        assert!(!committed, "stale post-open decoder must be discarded");
+        assert!(active.is_none());
+        assert!(!has_active2.load(Ordering::Acquire));
+        assert_eq!(telemetry2.lock().track_id, None);
+        assert!(!telemetry2.lock().is_buffering);
+        assert!(!shared2.playing.load(Ordering::Acquire));
+
+        let _ = std::fs::remove_file(&wav_path);
     }
 }

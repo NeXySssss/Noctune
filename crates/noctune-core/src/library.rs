@@ -1,7 +1,7 @@
 use crate::{CoreNotification, PlayerCore};
 use anyhow::Result;
-use std::collections::HashSet;
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use noctune_api::{
     clear_auth, decode_hex_key, decrypt_encraw_in_place, exchange_x_token_for_music_token,
@@ -12,6 +12,61 @@ use noctune_api::{
     NoctuneApiClient, OAuthTokenResponse, StoredAuth, Track, YnisonClient,
 };
 use noctune_audio::AudioCommand;
+
+/// Bounded FIFO map of cover URL -> cached disk path.
+/// Intentionally decoupled from `PlayerCore::state` so `cached_cover_path` / `insert_cover_map`
+/// can NEVER acquire `state.read()` while a caller already holds `state.read()` (avoiding
+/// write-preferring `parking_lot::RwLock` self-deadlock and AB-BA lock inversion).
+#[derive(Default)]
+pub(crate) struct CoverMap {
+    entries: HashMap<String, PathBuf>,
+    order: VecDeque<String>,
+}
+
+impl CoverMap {
+    pub(crate) fn get(&self, url: &str) -> Option<&PathBuf> {
+        self.entries.get(url)
+    }
+
+    pub(crate) fn insert_bounded(&mut self, url: &str, path: PathBuf, cap: usize) {
+        if self.entries.contains_key(url) {
+            self.entries.insert(url.to_string(), path);
+            return;
+        }
+        while self.entries.len() >= cap {
+            if let Some(oldest) = self.order.pop_front() {
+                self.entries.remove(&oldest);
+            } else {
+                self.entries.clear();
+                break;
+            }
+        }
+        let key = url.to_string();
+        self.entries.insert(key.clone(), path);
+        self.order.push_back(key);
+    }
+
+    pub(crate) fn remove(&mut self, url: &str) {
+        if self.entries.remove(url).is_some() {
+            self.order.retain(|k| k != url);
+        }
+    }
+
+    pub(crate) fn retain(&mut self, mut f: impl FnMut(&String, &mut PathBuf) -> bool) {
+        self.entries.retain(|k, v| f(k, v));
+        self.order.retain(|k| self.entries.contains_key(k));
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
 
 /// Bounded page size for `GET /artists/{id}/direct-albums` (always passed explicitly so
 /// prolific artists like Mozart never return thousands of albums in a single response).
@@ -1508,16 +1563,28 @@ impl PlayerCore {
 
     fn insert_cover_map(&self, url: &str, path: PathBuf) {
         let cap = if cfg!(any(target_os = "android", target_os = "ios")) { 256 } else { 512 };
-        let mut map = self.cover_map.write();
-        if map.len() >= cap && !map.contains_key(url) {
-            let st = self.state.read();
-            let cur_urls: [Option<String>; 2] = [
-                st.current_track.as_ref().and_then(|t| t.cover_url(300)),
-                st.current_track.as_ref().and_then(|t| t.cover_url(600)),
-            ];
-            map.retain(|k, _| cur_urls.iter().flatten().any(|u| u == k));
+        self.cover_map.write().insert_bounded(url, path, cap);
+    }
+
+    /// Evict a missing or corrupt cover from both in-memory `cover_map` and disk/`cover_index`
+    /// so subsequent requests can re-download a fresh copy.
+    pub fn invalidate_cover(&self, url: Option<&str>, path: &Path) {
+        {
+            let mut map = self.cover_map.write();
+            if let Some(u) = url {
+                map.remove(u);
+            }
+            map.retain(|_, p| p.as_path() != path);
         }
-        map.insert(url.to_string(), path);
+        self.cache.invalidate_cover_path(path);
+        if let Some(u) = url {
+            self.cache.invalidate_cover(u);
+        }
+        if let Some(mut st) = self.state.try_write()
+            && st.current_cover_path.as_deref() == Some(path)
+        {
+            st.current_cover_path = None;
+        }
     }
 
     pub fn trim_on_background(&self) {
@@ -1853,5 +1920,59 @@ mod tests {
             b1.results.iter().any(|a| !ids0.contains(a.id.as_str())),
             "page 1 search albums must introduce new results"
         );
+    }
+
+    #[tokio::test]
+    async fn insert_cover_map_never_deadlocks_under_write_preferring_state_read_lock() {
+        let (_guard, _root) = crate::test_core_lock().await;
+        let (core, _rx) = PlayerCore::start(Some("noctune_cover_dl_test"), false)
+            .await
+            .unwrap();
+
+        // Hold `core.state.read()` AND park a contending writer thread on `core.state.write()`.
+        // With write-preferring `parking_lot::RwLock`, ANY re-entrant `core.state.read()` on
+        // this thread inside `insert_cover_map` would self-deadlock immediately!
+        let state_read = core.state.read();
+        let state_for_writer = core.state.clone();
+        let writer_ready = Arc::new(std::sync::Barrier::new(2));
+        let writer_ready_bg = writer_ready.clone();
+        let writer_handle = std::thread::spawn(move || {
+            writer_ready_bg.wait();
+            let _w = state_for_writer.write();
+        });
+        writer_ready.wait();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+
+        let cap = if cfg!(any(target_os = "android", target_os = "ios")) { 256 } else { 512 };
+        for i in 0..(cap + 32) {
+            core.insert_cover_map(&format!("https://example.invalid/{i}.jpg"), PathBuf::from(format!("/tmp/{i}.jpg")));
+        }
+        assert_eq!(core.cover_map.read().len(), cap);
+        assert!(core.cover_map.read().get("https://example.invalid/0.jpg").is_none());
+        assert!(core.cover_map.read().get(&format!("https://example.invalid/{}.jpg", cap + 31)).is_some());
+
+        drop(state_read);
+        writer_handle.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn invalidate_cover_clears_memory_index_and_corrupt_file() {
+        let (_guard, _root) = crate::test_core_lock().await;
+        let (core, _rx) = PlayerCore::start(Some("noctune_cover_inv_test"), false)
+            .await
+            .unwrap();
+
+        let url = "https://avatars.yandex.net/get-music-content/1/corrupt-cover/300x300";
+        let path = core.cache.cover_cache_path(url);
+        std::fs::write(&path, [0xFF, 0xD8, 0xFF, 0xE0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]).unwrap();
+        core.insert_cover_map(url, path.clone());
+        core.state.write().current_cover_path = Some(path.clone());
+
+        core.invalidate_cover(Some(url), &path);
+
+        assert!(core.cover_map.read().get(url).is_none());
+        assert!(core.cache.existing_cover_path(url).is_none());
+        assert!(!path.exists());
+        assert_eq!(core.state.read().current_cover_path, None);
     }
 }

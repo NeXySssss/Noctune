@@ -4,11 +4,8 @@ use noctune_api::Track;
 use noctune_audio::AudioCommand;
 use noctune_cache::RepeatMode;
 #[cfg(any(target_os = "android", target_os = "ios"))]
-use noctune_os_media::{MobileCommand, MobileMediaItem};
-use noctune_os_media::{
-    mobile_bridge, DiscordPresence, MediaEvent, MediaStateSnapshot,
-    MobilePlaybackSnapshot, PlaybackStatus,
-};
+use noctune_os_media::{mobile_bridge, MobileCommand, MobileMediaItem, MobilePlaybackSnapshot};
+use noctune_os_media::{DiscordPresence, MediaEvent, MediaStateSnapshot, PlaybackStatus};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct MprisFingerprint {
@@ -88,8 +85,15 @@ impl PlayerCore {
                 && snap.duration_secs > 0.0
                 && !load_busy
                 && (st.duration_secs - snap.duration_secs).abs() > 1e-6;
-            let playing_changed =
-                snap_matches_current && !load_busy && st.is_playing != snap.is_playing;
+            let playing_changed = (snap_matches_current
+                && !load_busy
+                && !snap.is_buffering
+                && st.is_playing != snap.is_playing)
+                || (!load_busy
+                    && !snap.is_buffering
+                    && snap.track_id.is_none()
+                    && snap.last_error.is_some()
+                    && st.is_playing);
             let discord_changed = snap.is_playing && snap.track_id != st.discord_played_track;
             let new_buffering = snap.is_buffering || (load_busy && st.is_playing);
             let buffering_changed = st.is_buffering != new_buffering;
@@ -164,8 +168,14 @@ impl PlayerCore {
             if snap_matches_current && snap.duration_secs > 0.0 && !load_busy {
                 st.duration_secs = snap.duration_secs;
             }
-            if snap_matches_current && !load_busy {
+            if snap_matches_current && !load_busy && !snap.is_buffering {
                 st.is_playing = snap.is_playing;
+            } else if !load_busy
+                && !snap.is_buffering
+                && snap.track_id.is_none()
+                && snap.last_error.is_some()
+            {
+                st.is_playing = false;
             }
             if snap.is_playing && snap.track_id != st.discord_played_track {
                 st.discord_played_track.clone_from(&snap.track_id);
@@ -523,7 +533,7 @@ impl PlayerCore {
     }
 
     pub async fn push_mpris_now(&self) {
-        let (mpris, discord_presence, mob_snap) = {
+        let (mpris, discord_presence, _mob_snap) = {
             let st = self.state.read();
             let status = if st.current_track.is_none() {
                 PlaybackStatus::Stopped
@@ -638,28 +648,31 @@ impl PlayerCore {
             } else {
                 DiscordPresence::default()
             };
-            let state_str = match status_code {
-                0 => "stopped",
-                3 => "buffering",
-                1 => "playing",
-                _ => "paused",
-            };
-            let mob_snap = MobilePlaybackSnapshot {
-                state: state_str.into(),
-                track_id: track_id.clone(),
-                title: title.clone(),
-                artist: artists.join(", "),
-                album: album.clone(),
-                art_url: art_url.clone(),
-                position_ms: (st.position_secs * 1000.0) as i64,
-                duration_ms: (st.duration_secs * 1000.0) as i64,
-                speed: st.playback_speed,
-                is_liked,
-                is_disliked,
-                can_next: !st.queue.is_empty(),
-                can_prev: !st.queue.is_empty(),
-                dj_active: st.dj_enabled,
-                wave_active: st.wave_active,
+            #[cfg(any(target_os = "android", target_os = "ios"))]
+            let mob_snap = {
+                let state_str = match status_code {
+                    0 => "stopped",
+                    3 => "buffering",
+                    1 => "playing",
+                    _ => "paused",
+                };
+                MobilePlaybackSnapshot {
+                    state: state_str.into(),
+                    track_id: track_id.clone(),
+                    title: title.clone(),
+                    artist: artists.join(", "),
+                    album: album.clone(),
+                    art_url: art_url.clone(),
+                    position_ms: (st.position_secs * 1000.0) as i64,
+                    duration_ms: (st.duration_secs * 1000.0) as i64,
+                    speed: st.playback_speed,
+                    is_liked,
+                    is_disliked,
+                    can_next: !st.queue.is_empty(),
+                    can_prev: !st.queue.is_empty(),
+                    dj_active: st.dj_enabled,
+                    wave_active: st.wave_active,
+                }
             };
             let snap = MediaStateSnapshot {
                 status,
@@ -679,11 +692,18 @@ impl PlayerCore {
                 can_go_previous: !st.queue.is_empty(),
                 is_liked,
             };
-            (snap, dp, mob_snap)
+            #[cfg(any(target_os = "android", target_os = "ios"))]
+            let result = (snap, dp, mob_snap);
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            let result = (snap, dp, ());
+            result
         };
         self.discord.update(discord_presence);
-        mobile_bridge::update_playback(mob_snap);
-        mobile_bridge::notify_playback_service_if_alive();
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        {
+            mobile_bridge::update_playback(_mob_snap);
+            mobile_bridge::notify_playback_service_if_alive();
+        }
         self.os_media.update(mpris).await;
     }
 

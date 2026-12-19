@@ -6,7 +6,7 @@ use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use noctune_api::{Playlist, Track};
 
 #[derive(Debug, Clone)]
@@ -399,10 +399,39 @@ impl CacheStore {
         }
     }
 
-    /// Record a known-good cover file in the in-memory index (used when verified externally).
-    pub fn mark_cover_indexed(&self, url: &str) {
+    fn cover_stem_from_path(path: &Path) -> Option<&str> {
+        let stem = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(|n| n.strip_suffix(".jpg"))?;
+        (stem.len() == 24 && stem.bytes().all(|c| c.is_ascii_hexdigit())).then_some(stem)
+    }
+
+    /// Evict a missing or corrupt cover file by disk path from the in-memory index and remove
+    /// any corrupt file in `covers_dir` so future requests re-download it.
+    pub fn invalidate_cover_path(&self, path: &Path) {
+        if let Some(stem) = Self::cover_stem_from_path(path) {
+            self.cover_index.write().remove(stem);
+            if !self.covers_dir.as_os_str().is_empty() {
+                let cached = self.covers_dir.join(format!("{stem}.jpg"));
+                let _ = std::fs::remove_file(&cached);
+                if path != cached && path.starts_with(&self.covers_dir) {
+                    let _ = std::fs::remove_file(path);
+                }
+            }
+        } else if !self.covers_dir.as_os_str().is_empty() && path.starts_with(&self.covers_dir) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    /// Evict a cached cover by URL from the in-memory index and remove the file on disk if present.
+    pub fn invalidate_cover(&self, url: &str) {
         let stem = Self::cover_cache_stem(url);
-        self.cover_index.write().insert(stem);
+        self.cover_index.write().remove(&stem);
+        if !self.covers_dir.as_os_str().is_empty() {
+            let path = self.covers_dir.join(format!("{stem}.jpg"));
+            let _ = std::fs::remove_file(path);
+        }
     }
 
     /// Download cover image to disk cache if missing and return its local path.
@@ -820,7 +849,10 @@ fn scan_cover_index(covers_dir: &std::path::Path) -> HashSet<String> {
             else {
                 continue;
             };
-            if stem.len() == 24 && stem.bytes().all(|c| c.is_ascii_hexdigit()) {
+            if stem.len() == 24
+                && stem.bytes().all(|c| c.is_ascii_hexdigit())
+                && e.metadata().is_ok_and(|m| m.is_file() && m.len() >= 16)
+            {
                 set.insert(stem.to_owned());
             }
         }
@@ -1025,17 +1057,42 @@ mod tests {
         let url = "https://avatars.yandex.net/get-music-content/1/test/200x200";
         assert!(store.existing_cover_path(url).is_none());
 
+        // Corrupt/truncated (<16 bytes) files and directories must be ignored by scan_cover_index
+        let tiny_url = "https://avatars.yandex.net/get-music-content/1/tiny/200x200";
+        let tiny_path = store.cover_cache_path(tiny_url);
+        std::fs::write(&tiny_path, b"short").unwrap();
+        let dir_url = "https://avatars.yandex.net/get-music-content/1/dir/200x200";
+        let dir_path = store.cover_cache_path(dir_url);
+        std::fs::create_dir_all(&dir_path).unwrap();
+
         let path = store.cover_cache_path(url);
         std::fs::write(&path, [0xFF, 0xD8, 0xFF, 0xE0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]).unwrap();
         store.cover_index = super::RwLock::new(super::scan_cover_index(&dir));
         assert_eq!(store.existing_cover_path(url), Some(path.clone()));
+        assert!(store.existing_cover_path(tiny_url).is_none());
+        assert!(store.existing_cover_path(dir_url).is_none());
 
+        // invalidate_cover_path removes both index entry and corrupt file on disk
+        store.invalidate_cover_path(&path);
+        assert!(store.existing_cover_path(url).is_none());
+        assert!(!path.exists());
+
+        // invalidate_cover removes both index entry and file by URL
+        std::fs::write(&path, [0xFF, 0xD8, 0xFF, 0xE0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]).unwrap();
+        store.cover_index = super::RwLock::new(super::scan_cover_index(&dir));
+        assert_eq!(store.existing_cover_path(url), Some(path.clone()));
+        store.invalidate_cover(url);
+        assert!(store.existing_cover_path(url).is_none());
+        assert!(!path.exists());
+
+        std::fs::write(&path, [0xFF, 0xD8, 0xFF, 0xE0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]).unwrap();
+        store.cover_index = super::RwLock::new(super::scan_cover_index(&dir));
         let evicted = store.trim_cover_cache(0).unwrap();
         assert!(evicted.contains(&path));
         assert!(store.existing_cover_path(url).is_none());
 
         std::fs::write(&path, [0xFF, 0xD8, 0xFF, 0xE0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]).unwrap();
-        store.mark_cover_indexed(url);
+        store.cover_index = super::RwLock::new(super::scan_cover_index(&dir));
         assert_eq!(store.existing_cover_path(url), Some(path));
         store.clear_cover_cache().unwrap();
         assert!(store.existing_cover_path(url).is_none());

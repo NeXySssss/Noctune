@@ -1,6 +1,5 @@
 use serde_json::{Value, json};
 use std::io::{Read, Write};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -34,32 +33,39 @@ enum RpcMsg {
     Shutdown,
 }
 
+struct RpcState {
+    enabled: bool,
+    tx: Option<mpsc::Sender<RpcMsg>>,
+    latest: Option<DiscordPresence>,
+}
+
 pub struct DiscordRpcClient {
-    enabled: AtomicBool,
-    tx: Mutex<Option<mpsc::Sender<RpcMsg>>>,
-    latest: Mutex<Option<DiscordPresence>>,
+    state: Mutex<RpcState>,
 }
 
 impl DiscordRpcClient {
     pub fn start(initial_enabled: bool) -> Self {
-        let client = Self {
-            enabled: AtomicBool::new(initial_enabled),
-            tx: Mutex::new(None),
-            latest: Mutex::new(None),
+        let mut state = RpcState {
+            enabled: initial_enabled,
+            tx: None,
+            latest: None,
         };
         if initial_enabled {
-            client.ensure_worker_started();
+            Self::ensure_worker_locked(&mut state);
         }
-        client
+        Self {
+            state: Mutex::new(state),
+        }
     }
 
-    fn ensure_worker_started(&self) {
-        let mut guard = self.tx.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.is_some() {
-            return;
+    /// Spawn the background RPC worker if `enabled` and not already running.
+    /// Returns `true` when a new worker was freshly spawned (with `st.latest` already queued once).
+    fn ensure_worker_locked(st: &mut RpcState) -> bool {
+        if !st.enabled || st.tx.is_some() {
+            return false;
         }
         let (tx, rx) = mpsc::channel::<RpcMsg>();
-        if let Some(latest) = self.latest.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+        if let Some(latest) = st.latest.clone() {
             let _ = tx.send(RpcMsg::Update(latest));
         }
         if std::thread::Builder::new()
@@ -67,46 +73,53 @@ impl DiscordRpcClient {
             .spawn(move || worker_loop(rx, true))
             .is_ok()
         {
-            *guard = Some(tx);
+            st.tx = Some(tx);
+            return true;
         }
+        false
     }
 
     pub fn update(&self, presence: DiscordPresence) {
-        *self.latest.lock().unwrap_or_else(|e| e.into_inner()) = Some(presence.clone());
-        if !self.enabled.load(Ordering::Acquire) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.latest = Some(presence.clone());
+        if !st.enabled {
             return;
         }
-        self.ensure_worker_started();
-        if let Some(tx) = self.tx.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        let freshly_spawned = Self::ensure_worker_locked(&mut st);
+        if !freshly_spawned
+            && let Some(tx) = st.tx.as_ref()
+        {
             let _ = tx.send(RpcMsg::Update(presence));
         }
     }
 
     pub fn set_enabled(&self, enabled: bool) {
-        self.enabled.store(enabled, Ordering::Release);
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.enabled = enabled;
         if enabled {
-            self.ensure_worker_started();
-            if let Some(tx) = self.tx.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            let freshly_spawned = Self::ensure_worker_locked(&mut st);
+            if !freshly_spawned
+                && let Some(tx) = st.tx.as_ref()
+            {
                 let _ = tx.send(RpcMsg::SetEnabled(true));
-                if let Some(latest) = self.latest.lock().unwrap_or_else(|e| e.into_inner()).clone()
-                {
+                if let Some(latest) = st.latest.clone() {
                     let _ = tx.send(RpcMsg::Update(latest));
                 }
             }
-        } else if let Some(tx) = self.tx.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        } else if let Some(tx) = st.tx.take() {
             let _ = tx.send(RpcMsg::Shutdown);
         }
     }
 
     #[cfg(test)]
     fn has_active_worker(&self) -> bool {
-        self.tx.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).tx.is_some()
     }
 }
 
 impl Drop for DiscordRpcClient {
     fn drop(&mut self) {
-        if let Some(tx) = self.tx.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        if let Some(tx) = self.state.lock().unwrap_or_else(|e| e.into_inner()).tx.take() {
             let _ = tx.send(RpcMsg::Shutdown);
         }
     }
@@ -583,6 +596,47 @@ mod tests {
         client.set_enabled(true);
         assert!(client.has_active_worker());
         client.set_enabled(false);
+        assert!(!client.has_active_worker());
+    }
+
+    #[test]
+    fn concurrent_update_and_disable_never_leaks_worker() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let client = Arc::new(DiscordRpcClient::start(false));
+        let done = Arc::new(AtomicBool::new(false));
+        let mut updaters = Vec::new();
+        for i in 0..4 {
+            let c = client.clone();
+            let d = done.clone();
+            updaters.push(std::thread::spawn(move || {
+                let mut n = 0u32;
+                while !d.load(Ordering::Acquire) {
+                    let mut p = playing();
+                    p.track_id = format!("{i}-{n}");
+                    c.update(p);
+                    n = n.wrapping_add(1);
+                }
+            }));
+        }
+
+        for _ in 0..80 {
+            client.set_enabled(true);
+            std::thread::yield_now();
+            client.set_enabled(false);
+            assert!(
+                !client.has_active_worker(),
+                "worker must never survive set_enabled(false) during concurrent updates"
+            );
+        }
+
+        done.store(true, Ordering::Release);
+        for h in updaters {
+            h.join().unwrap();
+        }
+        assert!(!client.has_active_worker());
+        client.update(playing());
         assert!(!client.has_active_worker());
     }
 

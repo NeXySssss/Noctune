@@ -454,7 +454,7 @@ impl PlayerCore {
         self.clear_preload_sync();
         // Immediately invalidate the outgoing track's live audio clock BEFORE async URL resolution
         // so seekbars & lyrics never render the previous track's position against the new duration.
-        self.audio.prepare_track_switch();
+        let audio_load_gen = self.audio.prepare_track_switch();
 
         {
             let dur = track.duration_secs();
@@ -498,16 +498,25 @@ impl PlayerCore {
                     return;
                 }
                 if self.play_generation.load(std::sync::atomic::Ordering::Acquire) != my_gen {
-                    let wants_play = self.state.read().is_playing;
-                    if effective_start_playing && !wants_play {
+                    let paused_early = {
                         let mut st = self.state.write();
-                        if st.current_track.as_ref().is_some_and(|t| t.id == track.id) && !st.is_playing {
-                            st.is_buffering = false;
+                        let wants_play = st.is_playing;
+                        if effective_start_playing && !wants_play {
+                            if st.current_track.as_ref().is_some_and(|t| t.id == track.id) {
+                                st.is_buffering = false;
+                            }
+                            self.audio.send(AudioCommand::Stop);
+                            true
+                        } else {
+                            effective_start_playing = wants_play;
+                            req.start_playing = wants_play;
+                            false
                         }
+                    };
+                    if paused_early {
+                        self.tick_wake.notify_one();
                         return;
                     }
-                    effective_start_playing = wants_play;
-                    req.start_playing = wants_play;
                 }
                 if start_position_secs > 0.0 {
                     let dur = track.duration_secs();
@@ -518,10 +527,11 @@ impl PlayerCore {
                     };
                 }
                 let start_pos = req.start_position_secs;
-                self.current_track_gen
-                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                 {
                     let mut st = self.state.write();
+                    if self.load_generation.load(std::sync::atomic::Ordering::Acquire) != my_load_gen {
+                        return;
+                    }
                     st.queue_index = target_idx.min(st.queue.len().saturating_sub(1));
                     st.current_track = Some(track.clone());
                     st.quality_badge = badge;
@@ -533,11 +543,15 @@ impl PlayerCore {
                     }
                     st.dj_neural_status.clear();
                 }
+                self.current_track_gen
+                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                 *self.active_track_req.write() = Some(req.clone());
                 *self.next_track_req.write() = None;
                 self.kill_neural_worker();
                 self.spawn_dj_analyze(&req);
-                self.audio.send(AudioCommand::LoadTrack(req));
+                if !self.audio.load_track_for_switch(req, audio_load_gen) {
+                    return;
+                }
                 if effective_start_playing {
                     noctune_os_media::mobile_bridge::request_playback_service_start();
                 }
@@ -554,6 +568,9 @@ impl PlayerCore {
                 if self.load_generation.load(std::sync::atomic::Ordering::Acquire) != my_load_gen {
                     return;
                 }
+                // Silence the outgoing track immediately so it cannot keep playing or emit a
+                // spurious `finished_now` auto-advance after this track fails to resolve.
+                self.audio.send(AudioCommand::Stop);
                 let raw = e.to_string();
                 let is_no_rights =
                     raw.contains("no-rights") || raw.contains("track-download-info-error");
@@ -589,6 +606,7 @@ impl PlayerCore {
                     st.is_playing = false;
                     st.last_error = Some(msg.clone());
                 }
+                self.tick_wake.notify_one();
                 self.emit(CoreNotification::Toast(msg));
             }
         }
@@ -1043,5 +1061,105 @@ fn infer_codec_from_url(url: &str) -> Option<String> {
         "m4a" | "aac" | "mp4" => Some("aac".to_string()),
         "wav" => Some("wav".to_string()),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    fn write_test_wav(path: &std::path::Path, secs: f64) {
+        let sr = noctune_audio::OUTPUT_SAMPLE_RATE;
+        let total_frames = (sr as f64 * secs).round() as usize;
+        let data_bytes = (total_frames * 4) as u32;
+        let mut f = std::fs::File::create(path).unwrap();
+        f.write_all(b"RIFF").unwrap();
+        f.write_all(&(36 + data_bytes).to_le_bytes()).unwrap();
+        f.write_all(b"WAVEfmt ").unwrap();
+        f.write_all(&16u32.to_le_bytes()).unwrap();
+        f.write_all(&1u16.to_le_bytes()).unwrap();
+        f.write_all(&2u16.to_le_bytes()).unwrap();
+        f.write_all(&sr.to_le_bytes()).unwrap();
+        f.write_all(&(sr * 4).to_le_bytes()).unwrap();
+        f.write_all(&4u16.to_le_bytes()).unwrap();
+        f.write_all(&16u16.to_le_bytes()).unwrap();
+        f.write_all(b"data").unwrap();
+        f.write_all(&data_bytes.to_le_bytes()).unwrap();
+        f.write_all(&vec![0u8; data_bytes as usize]).unwrap();
+    }
+
+    #[tokio::test]
+    async fn resolve_error_and_seek_without_active_track_stop_audio_and_clear_buffering() {
+        let (_guard, root) = crate::test_core_lock().await;
+        let tmp = root.join(format!("playback-err-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let wav_a = tmp.join("track_a.wav");
+        write_test_wav(&wav_a, 2.0);
+
+        let (core, _rx) = PlayerCore::start(Some("noctune_playback_err_test"), false)
+            .await
+            .unwrap();
+
+        // Seek when no track is active must be ignored by AudioEngine (never leak pending_seek_frames)
+        core.audio.send(AudioCommand::SeekSecs(30.0));
+        assert_eq!(core.audio.position_secs(), None);
+        let idle_snap = core.audio.snapshot();
+        assert_eq!(idle_snap.track_id, None);
+        assert_eq!(idle_snap.position_secs, 0.0);
+
+        // Start playing Track A via local override
+        let track_a = Track {
+            id: "track-a".into(),
+            title: "Track A".into(),
+            duration_ms: 2000,
+            ..Default::default()
+        };
+        let track_b = Track {
+            id: "track-b-fails".into(),
+            title: "Track B".into(),
+            duration_ms: 2000,
+            ..Default::default()
+        };
+        core.set_local_audio_override("track-a".into(), wav_a.display().to_string());
+        {
+            let mut st = core.state.write();
+            st.queue = vec![track_a, track_b];
+            st.queue_index = 0;
+        }
+        core.play_current_index(true).await;
+
+        // Wait briefly for Track A to become active in decoder_loop
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while std::time::Instant::now() < deadline {
+            if core.audio.snapshot().track_id.as_deref() == Some("track-a") {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(core.audio.snapshot().track_id.as_deref(), Some("track-a"));
+
+        // Switch to Track B which has no local override and no logged-in client -> resolve fails!
+        core.state.write().queue_index = 1;
+        core.play_current_index(true).await;
+
+        // Outgoing Track A MUST be stopped, and neither audio nor UI may stay stuck buffering!
+        let snap = core.audio.snapshot();
+        assert_eq!(snap.track_id, None);
+        assert!(!snap.is_playing);
+        assert!(!snap.is_buffering);
+        {
+            let st = core.state.read();
+            assert!(!st.is_playing);
+            assert!(!st.is_buffering);
+            assert!(st.last_error.is_some());
+        }
+        let clock = core.playback_clock_snapshot();
+        assert_eq!(clock.track_id.as_deref(), Some("track-b-fails"));
+        assert!(!clock.is_playing);
+        assert!(!clock.is_buffering);
+        assert_eq!(clock.position_secs, 0.0);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

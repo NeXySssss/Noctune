@@ -59,6 +59,15 @@ struct RotorState {
     history_feedbacks: Vec<RotorFeedbackPayload>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PlaybackClockSnapshot {
+    pub track_id: Option<String>,
+    pub position_secs: f64,
+    pub duration_secs: f64,
+    pub is_playing: bool,
+    pub is_buffering: bool,
+}
+
 type PreloadedBadges = (String, String, Option<String>);
 
 pub struct PlayerCore {
@@ -84,7 +93,8 @@ pub struct PlayerCore {
     ab_loop_last_seek_ms: Arc<std::sync::atomic::AtomicU64>,
     loading_inflight: Arc<std::sync::atomic::AtomicUsize>,
     liked_revision: Arc<RwLock<i64>>,
-    cover_map: Arc<RwLock<HashMap<String, PathBuf>>>,
+    cover_map: Arc<RwLock<library::CoverMap>>,
+    spectrum_ui_active: std::sync::atomic::AtomicBool,
     dj_inflight: Arc<RwLock<HashSet<String>>>,
     active_track_req: Arc<RwLock<Option<PlayTrackRequest>>>,
     next_track_req: Arc<RwLock<Option<PlayTrackRequest>>>,
@@ -320,7 +330,8 @@ impl PlayerCore {
             ab_loop_last_seek_ms: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             loading_inflight: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             liked_revision: Arc::new(RwLock::new(likes_rev)),
-            cover_map: Arc::new(RwLock::new(HashMap::new())),
+            cover_map: Arc::new(RwLock::new(library::CoverMap::default())),
+            spectrum_ui_active: std::sync::atomic::AtomicBool::new(true),
             dj_inflight: Arc::new(RwLock::new(HashSet::new())),
             active_track_req: Arc::new(RwLock::new(None)),
             next_track_req: Arc::new(RwLock::new(None)),
@@ -494,9 +505,61 @@ impl PlayerCore {
             .unwrap_or_else(|| self.state.read().position_secs)
     }
 
-    /// Synchronize lazy audio FFT allocation with whether visualizer or holiday lights need it.
+    /// Atomically reads a consistent playback clock snapshot under a single `self.state.read()`.
+    /// Verifies `loading_inflight == 0`, `has_active_track`, and `active_track_id == current_track.id`
+    /// before reading the live audio clock, clamping `position_secs` to `0.0..=duration_secs`
+    /// (or `0.0` when `duration_secs <= 0.0`).
+    pub fn playback_clock_snapshot(&self) -> PlaybackClockSnapshot {
+        let st = self.state.read();
+        let track_id = st.current_track.as_ref().map(|t| t.id.clone());
+        let duration_secs = if st.duration_secs.is_finite() && st.duration_secs > 0.0 {
+            st.duration_secs
+        } else {
+            0.0
+        };
+        let load_idle = self
+            .loading_inflight
+            .load(std::sync::atomic::Ordering::Acquire)
+            == 0;
+        let raw_pos = if load_idle {
+            match (track_id.as_deref(), self.audio.active_track_position()) {
+                (Some(cur_id), Some((audio_id, live_pos))) if audio_id == cur_id => live_pos,
+                _ => st.position_secs,
+            }
+        } else {
+            st.position_secs
+        };
+        let position_secs = if duration_secs > 0.0 && raw_pos.is_finite() {
+            raw_pos.clamp(0.0, duration_secs)
+        } else {
+            0.0
+        };
+        PlaybackClockSnapshot {
+            track_id,
+            position_secs,
+            duration_secs,
+            is_playing: st.is_playing,
+            is_buffering: st.is_buffering,
+        }
+    }
+
+    /// Set whether any UI surface (e.g. visible visualizer / non-minimized window) currently
+    /// consumes live FFT spectrum data. Defaults to `true` for backwards compatibility.
+    pub fn set_spectrum_ui_active(&self, active: bool) {
+        let prev = self
+            .spectrum_ui_active
+            .swap(active, std::sync::atomic::Ordering::AcqRel);
+        if prev != active {
+            self.sync_audio_spectrum_needed();
+        }
+    }
+
+    /// Synchronize lazy audio FFT allocation with whether UI, visualizer, or holiday lights need it.
     pub fn sync_audio_spectrum_needed(&self) {
-        let needed = {
+        let ui_active = self
+            .spectrum_ui_active
+            .load(std::sync::atomic::Ordering::Acquire);
+        let needed = ui_active && {
             let st = self.state.read();
             st.settings.modules.visualizer
                 || st.settings.show_holiday_lights(chrono::Local::now().date_naive())
@@ -648,5 +711,111 @@ impl PlayerCore {
 impl Drop for PlayerCore {
     fn drop(&mut self) {
         self.kill_neural_worker();
+    }
+}
+
+#[cfg(test)]
+pub(crate) async fn test_core_lock() -> (tokio::sync::MutexGuard<'static, ()>, PathBuf) {
+    use std::sync::OnceLock;
+    static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+    static ROOT: OnceLock<PathBuf> = OnceLock::new();
+    let guard = LOCK
+        .get_or_init(|| tokio::sync::Mutex::new(()))
+        .lock()
+        .await;
+    let root = ROOT
+        .get_or_init(|| {
+            let dir = std::env::temp_dir().join(format!("noctune-core-tests-{}", Uuid::new_v4()));
+            let _ = std::fs::create_dir_all(&dir);
+            noctune_cache::set_storage_root(dir.clone());
+            dir
+        })
+        .clone();
+    let _ = std::fs::remove_file(noctune_cache::config_dir().join("settings.json"));
+    let _ = std::fs::remove_file(noctune_cache::settings::session_path());
+    (guard, root)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn playback_clock_snapshot_clamps_and_respects_loading_and_duration() {
+        let (_guard, _root) = test_core_lock().await;
+        let (core, _rx) = PlayerCore::start(Some("noctune_clock_test"), false)
+            .await
+            .unwrap();
+
+        // Empty state -> 0.0 / 0.0
+        let empty = core.playback_clock_snapshot();
+        assert_eq!(
+            empty,
+            PlaybackClockSnapshot {
+                track_id: None,
+                position_secs: 0.0,
+                duration_secs: 0.0,
+                is_playing: false,
+                is_buffering: false,
+            }
+        );
+
+        // duration <= 0.0 forces position_secs = 0.0
+        {
+            let mut st = core.state.write();
+            st.current_track = Some(Track {
+                id: "t1".into(),
+                title: "Live".into(),
+                duration_ms: 0,
+                ..Default::default()
+            });
+            st.position_secs = 42.0;
+            st.duration_secs = 0.0;
+            st.is_playing = true;
+            st.is_buffering = true;
+        }
+        let zero_dur = core.playback_clock_snapshot();
+        assert_eq!(zero_dur.track_id.as_deref(), Some("t1"));
+        assert_eq!(zero_dur.position_secs, 0.0);
+        assert_eq!(zero_dur.duration_secs, 0.0);
+        assert!(zero_dur.is_playing);
+        assert!(zero_dur.is_buffering);
+
+        // Over-duration position is clamped to duration_secs; negative clamped to 0.0
+        {
+            let mut st = core.state.write();
+            st.duration_secs = 180.0;
+            st.position_secs = 250.0;
+            st.is_buffering = false;
+        }
+        let clamped_hi = core.playback_clock_snapshot();
+        assert_eq!(clamped_hi.position_secs, 180.0);
+        assert_eq!(clamped_hi.duration_secs, 180.0);
+
+        core.state.write().position_secs = -5.0;
+        let clamped_lo = core.playback_clock_snapshot();
+        assert_eq!(clamped_lo.position_secs, 0.0);
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[tokio::test]
+    async fn spectrum_ui_active_gates_fft_allocation() {
+        let (_guard, _root) = test_core_lock().await;
+        let (core, _rx) = PlayerCore::start(Some("noctune_spec_ui_test"), false)
+            .await
+            .unwrap();
+
+        core.mutate_modules(|m| m.visualizer = true);
+        assert!(core.audio.is_spectrum_enabled());
+
+        core.set_spectrum_ui_active(false);
+        assert!(!core.audio.is_spectrum_enabled());
+
+        // Module re-sync while UI hidden must keep FFT off.
+        core.sync_audio_spectrum_needed();
+        assert!(!core.audio.is_spectrum_enabled());
+
+        core.set_spectrum_ui_active(true);
+        assert!(core.audio.is_spectrum_enabled());
     }
 }

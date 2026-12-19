@@ -1430,9 +1430,7 @@ impl PlayerCore {
         if changed_local {
             self.cache
                 .merge_tags_and_ratings(&merged.track_tags, &merged.track_ratings)?;
-            let updated_tags = self.cache.load_all_tags();
-            let updated_ratings = self.cache.load_all_ratings();
-            let (eq, norm, crossfade, unc_disabled, unc_should_reload) = {
+            let (eq, norm, crossfade, tagify_enabled, unc_disabled, unc_should_reload) = {
                 let mut st = self.state.write();
                 let before_unc = st.settings.modules.prefer_original_tracks;
                 let before_urls = st.settings.modules.effective_uncensor_manifest_urls();
@@ -1442,17 +1440,32 @@ impl PlayerCore {
                 if !after_unc {
                     crate::modules::clear_uncensor_ui_state(&mut st);
                 }
+                let tagify = st.settings.modules.tagify;
+                if !tagify {
+                    st.track_tags.clear();
+                    st.track_tags.shrink_to_fit();
+                    st.track_ratings.clear();
+                    st.track_ratings.shrink_to_fit();
+                }
                 let _ = st.settings.save();
-                st.track_tags = updated_tags;
-                st.track_ratings = updated_ratings;
                 (
                     st.settings.eq.clone(),
                     st.settings.normalization,
                     st.settings.crossfade_secs.clamp(0.0, 10.0),
+                    tagify,
                     !after_unc,
                     after_unc && !after_urls.is_empty() && (!before_unc || before_urls != after_urls),
                 )
             };
+            if tagify_enabled {
+                let updated_tags = self.cache.load_all_tags();
+                let updated_ratings = self.cache.load_all_ratings();
+                let mut st = self.state.write();
+                if st.settings.modules.tagify {
+                    st.track_tags = updated_tags;
+                    st.track_ratings = updated_ratings;
+                }
+            }
             if unc_disabled {
                 self.uncensor_manifest_gen
                     .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
@@ -1468,6 +1481,7 @@ impl PlayerCore {
                 .send(noctune_audio::AudioCommand::SetNormalization(norm));
             self.audio
                 .send(noctune_audio::AudioCommand::SetCrossfadeSecs(crossfade));
+            self.sync_audio_spectrum_needed();
         }
 
         Ok((merged, changed_local, remote_needs_push))
@@ -1673,5 +1687,62 @@ mod tests {
         };
         remote.apply_to_settings_for_platform(&mut desktop_settings, false);
         assert!(desktop_settings.normalization);
+    }
+
+    #[tokio::test]
+    async fn reconcile_profile_keeps_tagify_lazy_and_syncs_spectrum() {
+        let (_guard, _root) = crate::test_core_lock().await;
+        let (core, _rx) = PlayerCore::start(Some("noctune_sync_lazy_test"), false)
+            .await
+            .unwrap();
+
+        // Start with tagify=false, visualizer=false, holiday_lights=true
+        {
+            let mut st = core.state.write();
+            st.settings.modules.tagify = false;
+            st.settings.modules.visualizer = false;
+            st.settings.holiday_lights = true;
+            st.track_tags.insert("stale".into(), vec!["x".into()]);
+            st.track_ratings.insert("stale".into(), 3);
+        }
+        core.sync_audio_spectrum_needed();
+
+        let mut remote = SyncedProfile {
+            updated_at: Utc::now().timestamp() + 1000,
+            holiday_lights: false,
+            ..Default::default()
+        };
+        remote.track_tags.insert("t42".into(), vec!["chill".into()]);
+        remote.track_ratings.insert("t42".into(), 5);
+
+        let (_merged, changed_local, _) = core.reconcile_profile(Some(remote), 1).await.unwrap();
+        assert!(changed_local);
+        // tagify is off -> in-memory UI maps must stay empty & cleared, while SQLite has merged values
+        {
+            let st = core.state.read();
+            assert!(st.track_tags.is_empty());
+            assert!(st.track_ratings.is_empty());
+            assert!(!st.settings.holiday_lights);
+        }
+        assert!(!core.audio.is_spectrum_enabled());
+        assert_eq!(core.cache.load_all_ratings().get("t42"), Some(&5));
+
+        // Now turn tagify ON and reconcile another remote tag -> in-memory UI maps load cleanly
+        core.mutate_modules(|m| m.tagify = true);
+        let mut remote2 = SyncedProfile {
+            updated_at: Utc::now().timestamp() + 2000,
+            holiday_lights: false,
+            ..Default::default()
+        };
+        remote2.track_tags.insert("t43".into(), vec!["focus".into()]);
+        remote2.track_ratings.insert("t43".into(), 4);
+        let (_merged2, changed2, _) = core.reconcile_profile(Some(remote2), 1).await.unwrap();
+        assert!(changed2);
+        {
+            let st = core.state.read();
+            assert_eq!(st.track_ratings.get("t42"), Some(&5));
+            assert_eq!(st.track_ratings.get("t43"), Some(&4));
+            assert_eq!(st.track_tags.get("t43"), Some(&vec!["focus".to_string()]));
+        }
     }
 }

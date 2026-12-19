@@ -615,7 +615,7 @@ impl OutputShared {
             eq_dirty: Mutex::new(None),
             spectrum: std::array::from_fn(|_| AtomicU32::new(0)),
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
-            spectrum_enabled: AtomicBool::new(true),
+            spectrum_enabled: AtomicBool::new(false),
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             spectrum_analyzer: Mutex::new(None),
             beat_atomics: BeatAtomics::new(),
@@ -658,13 +658,20 @@ impl OutputShared {
     }
 
     /// Enable or disable the 2048-pt FFT spectrum analyzer lazily.
-    /// When disabled, any allocated FFT planner/buffers are dropped immediately and bands are zeroed.
+    /// Pre-allocates the analyzer on the caller thread before enabling so the RT audio callback
+    /// performs zero heap allocations or trig table initialization; drops buffers immediately when off.
     pub fn set_spectrum_enabled(&self, enabled: bool) {
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         {
-            self.spectrum_enabled.store(enabled, Ordering::Release);
-            if !enabled {
-                *self.spectrum_analyzer.lock() = None;
+            let mut slot = self.spectrum_analyzer.lock();
+            if enabled {
+                if slot.is_none() {
+                    *slot = Some(Box::new(SpectrumAnalyzer::new(OUTPUT_SAMPLE_RATE)));
+                }
+                self.spectrum_enabled.store(true, Ordering::Release);
+            } else {
+                self.spectrum_enabled.store(false, Ordering::Release);
+                *slot = None;
                 for b in &self.spectrum {
                     b.store(0, Ordering::Relaxed);
                 }
@@ -672,6 +679,17 @@ impl OutputShared {
         }
         #[cfg(any(target_os = "android", target_os = "ios"))]
         let _ = enabled;
+    }
+
+    pub fn is_spectrum_enabled(&self) -> bool {
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        {
+            self.spectrum_enabled.load(Ordering::Acquire)
+        }
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        {
+            false
+        }
     }
 
     /// Lock-free snapshot of the 32 logarithmic real-time spectrum bands (`0.0..=1.0`).
@@ -692,9 +710,8 @@ impl OutputShared {
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         if self.spectrum_enabled.load(Ordering::Acquire)
             && let Some(mut slot) = self.spectrum_analyzer.try_lock()
+            && let Some(analyzer) = slot.as_mut()
         {
-            let analyzer = slot
-                .get_or_insert_with(|| Box::new(SpectrumAnalyzer::new(OUTPUT_SAMPLE_RATE)));
             analyzer.process_interleaved(interleaved, &self.spectrum);
         }
         if let Some(mut tracker) = self.beat_tracker.try_lock() {
@@ -1293,6 +1310,7 @@ mod tests {
     #[test]
     fn test_spectrum_detects_tone_and_decays_on_silence() {
         let shared = OutputShared::new(1.0);
+        shared.set_spectrum_enabled(true);
         assert_eq!(shared.spectrum(), [0.0; SPECTRUM_BANDS]);
 
         // Generate 8192 frames (~170 ms, 16 hops) of a 440 Hz stereo sine wave so initial ring-fill transient decays
@@ -1512,9 +1530,9 @@ mod tests {
     #[test]
     fn spectrum_analyzer_is_lazy_and_drops_when_disabled() {
         let shared = OutputShared::new(1.0);
-        // Never allocated before audio arrives or when disabled.
+        // Starts disabled and unallocated; RT callback never allocates.
+        assert!(!shared.is_spectrum_enabled());
         assert!(shared.spectrum_analyzer.lock().is_none());
-        shared.set_spectrum_enabled(false);
         let tone: Vec<f32> = (0..4096)
             .flat_map(|n| {
                 let s = 0.5 * (2.0 * PI * 440.0 * n as f32 / OUTPUT_SAMPLE_RATE as f32).sin();
@@ -1525,13 +1543,16 @@ mod tests {
         assert!(shared.spectrum_analyzer.lock().is_none());
         assert_eq!(shared.spectrum(), [0.0; SPECTRUM_BANDS]);
 
-        // Enabling lazily allocates on first block; disabling immediately drops & zeroes.
+        // Enabling pre-allocates on the caller thread BEFORE RT callback runs.
         shared.set_spectrum_enabled(true);
-        shared.update_spectrum(&tone);
+        assert!(shared.is_spectrum_enabled());
         assert!(shared.spectrum_analyzer.lock().is_some());
+        shared.update_spectrum(&tone);
         assert!(shared.spectrum().iter().any(|&v| v > 0.05));
 
+        // Disabling immediately drops & zeroes.
         shared.set_spectrum_enabled(false);
+        assert!(!shared.is_spectrum_enabled());
         assert!(shared.spectrum_analyzer.lock().is_none());
         assert_eq!(shared.spectrum(), [0.0; SPECTRUM_BANDS]);
     }

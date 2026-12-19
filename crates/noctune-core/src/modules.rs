@@ -49,6 +49,18 @@ impl PlayerCore {
             }
             if before_uncensor && !after_uncensor {
                 clear_uncensor_ui_state(&mut st);
+                let has_manual = st.current_track.as_ref().is_some_and(|cur| {
+                    st.settings.modules.local_audio_overrides.contains_key(&cur.id)
+                        || st
+                            .settings
+                            .modules
+                            .uncensor_track_overrides
+                            .get(&cur.id)
+                            .is_some_and(|rep| rep != &cur.id)
+                });
+                if !has_manual {
+                    st.current_track_uncensor_badge = None;
+                }
             }
             let _ = st.settings.save();
             (before_tagify, after_tagify, before_uncensor, after_uncensor)
@@ -673,6 +685,22 @@ impl PlayerCore {
     /// reloading configured manifests on enable, and releasing RAM caches + reloading any
     /// auto-replaced currently playing track on disable so stale badges/audio clear immediately.
     pub fn set_uncensor_enabled(self: &Arc<Self>, enabled: bool) {
+        let auto_replaced_cur = if !enabled {
+            let st = self.state.read();
+            st.current_track.as_ref().and_then(|cur| {
+                let has_manual = st.settings.modules.local_audio_overrides.contains_key(&cur.id)
+                    || st
+                        .settings
+                        .modules
+                        .uncensor_track_overrides
+                        .get(&cur.id)
+                        .is_some_and(|rep| rep != &cur.id);
+                (st.current_track_uncensor_badge.is_some() && !has_manual)
+                    .then(|| cur.id.clone())
+            })
+        } else {
+            None
+        };
         self.mutate_modules(|m| m.prefer_original_tracks = enabled);
         if enabled {
             let has_manifests = !self
@@ -688,24 +716,8 @@ impl PlayerCore {
                     me.reload_uncensor_manifests(false).await;
                 });
             }
-        } else {
-            let auto_replaced_cur = {
-                let st = self.state.read();
-                st.current_track.as_ref().and_then(|cur| {
-                    let has_manual = st.settings.modules.local_audio_overrides.contains_key(&cur.id)
-                        || st
-                            .settings
-                            .modules
-                            .uncensor_track_overrides
-                            .get(&cur.id)
-                            .is_some_and(|rep| rep != &cur.id);
-                    (st.current_track_uncensor_badge.is_some() && !has_manual)
-                        .then(|| cur.id.clone())
-                })
-            };
-            if let Some(tid) = auto_replaced_cur {
-                self.reload_current_track_if_matching(&tid);
-            }
+        } else if let Some(tid) = auto_replaced_cur {
+            self.reload_current_track_if_matching(&tid);
         }
     }
 
@@ -947,6 +959,7 @@ impl PlayerCore {
         };
         *self.uncensor_manifest.write() = None;
         self.clear_preload_sync();
+        self.mark_sync_dirty();
         self.emit(CoreNotification::LibraryUpdated);
         self.emit(CoreNotification::Toast("Все базы подмен отключены".into()));
         if let Some(tid) = manifest_playing_cur {
@@ -981,6 +994,9 @@ impl PlayerCore {
             st.settings.modules.uncensor_manifest_url.clear();
             let _ = st.settings.save();
         }
+        self.clear_preload_sync();
+        self.mark_sync_dirty();
+        self.emit(CoreNotification::LibraryUpdated);
         let me = self.clone();
         self.rt_handle.spawn(async move {
             me.reload_uncensor_manifests(true).await;
@@ -1020,6 +1036,7 @@ impl PlayerCore {
                 cur_from_manifest,
             )
         };
+        self.mark_sync_dirty();
         if is_empty || !enabled {
             self.uncensor_manifest_gen
                 .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
@@ -1032,9 +1049,20 @@ impl PlayerCore {
             }
             return;
         }
+        self.clear_preload_sync();
+        self.emit(CoreNotification::LibraryUpdated);
         let me = self.clone();
         self.rt_handle.spawn(async move {
             me.reload_uncensor_manifests(true).await;
+            if let Some(tid) = manifest_playing_cur {
+                let still_replaced = {
+                    let st = me.state.read();
+                    st.uncensor_manifest_ids.contains(&tid)
+                };
+                if !still_replaced {
+                    me.reload_current_track_if_matching(&tid);
+                }
+            }
         });
     }
 
@@ -1590,8 +1618,13 @@ impl PlayerCore {
             .import_tags_and_ratings(&backup.track_tags, &backup.track_ratings)?;
         backup.settings.save()?;
 
-        let reloaded_tags = self.cache.load_all_tags();
-        let reloaded_ratings = self.cache.load_all_ratings();
+        let tagify_enabled = backup.settings.modules.tagify;
+        let prefer_original = backup.settings.modules.prefer_original_tracks;
+        let (reloaded_tags, reloaded_ratings) = if tagify_enabled {
+            (self.cache.load_all_tags(), self.cache.load_all_ratings())
+        } else {
+            (HashMap::new(), HashMap::new())
+        };
 
         let dj_style = DjTransitionStyle::from_str_id(&backup.settings.dj_style);
         let dj_set_mode = DjSetMode::from_str_id(&backup.settings.dj_set_mode);
@@ -1625,9 +1658,42 @@ impl PlayerCore {
             st.dj_beatmatch = backup.settings.dj_beatmatch;
             st.wave_incognito = backup.settings.wave_incognito;
             st.wave_ai_reduced = backup.settings.wave_ai_reduced;
-            st.track_tags = reloaded_tags;
-            st.track_ratings = reloaded_ratings;
+            if tagify_enabled {
+                st.track_tags = reloaded_tags;
+                st.track_ratings = reloaded_ratings;
+            } else {
+                st.track_tags.clear();
+                st.track_tags.shrink_to_fit();
+                st.track_ratings.clear();
+                st.track_ratings.shrink_to_fit();
+            }
             st.settings = backup.settings;
+            if !prefer_original {
+                clear_uncensor_ui_state(&mut st);
+                let has_manual = st.current_track.as_ref().is_some_and(|cur| {
+                    st.settings.modules.local_audio_overrides.contains_key(&cur.id)
+                        || st
+                            .settings
+                            .modules
+                            .uncensor_track_overrides
+                            .get(&cur.id)
+                            .is_some_and(|rep| rep != &cur.id)
+                });
+                if !has_manual {
+                    st.current_track_uncensor_badge = None;
+                }
+            }
+        }
+
+        if !prefer_original {
+            self.uncensor_manifest_gen
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            {
+                let mut c = self.uncensor_cache.write();
+                c.clear();
+                c.shrink_to_fit();
+            }
+            *self.uncensor_manifest.write() = None;
         }
 
         self.audio.send(AudioCommand::SetVolume(vol));
@@ -1639,6 +1705,7 @@ impl PlayerCore {
         self.os_media.set_menubar_widget_enabled(macos_widget);
         self.discord.set_enabled(discord_enabled);
         self.clear_preload_sync();
+        self.sync_audio_spectrum_needed();
 
         self.sync_mobile_browse_tree();
         self.emit(CoreNotification::LibraryUpdated);
@@ -1971,8 +2038,10 @@ mod tests {
 
     #[test]
     fn clear_uncensor_ui_state_releases_manifest_ids_and_statuses_memory() {
-        let mut st = PlayerUiState::default();
-        st.uncensor_manifest_count = 3300;
+        let mut st = PlayerUiState {
+            uncensor_manifest_count: 3300,
+            ..Default::default()
+        };
         for i in 0..500 {
             st.uncensor_manifest_ids.insert(format!("track-{i}"));
         }
@@ -1990,11 +2059,11 @@ mod tests {
 
     #[tokio::test]
     async fn uncensor_core_lifecycle_manifest_memory_release_and_local_override_resolution() {
-        let tmp = std::env::temp_dir().join(format!("noctune-unc-core-{}", Uuid::new_v4()));
+        let (_guard, root) = crate::test_core_lock().await;
+        let tmp = root.join(format!("unc-core-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&tmp).unwrap();
-        noctune_cache::set_storage_root(tmp.clone());
 
-        let (core, _rx) = PlayerCore::start(Some("noctune_unc_test"), false)
+        let (core, mut rx) = PlayerCore::start(Some("noctune_unc_test"), false)
             .await
             .unwrap();
 
@@ -2016,8 +2085,13 @@ mod tests {
         assert!(core.state.read().uncensor_manifest_ids.contains("100"));
         assert!(core.uncensor_manifest.read().is_some());
 
-        // Populate uncensor_cache, then disable module -> all RAM structures must be released
+        // Populate uncensor_cache & auto badge, then disable module -> badge + RAM caches must clear
         core.uncensor_cache.write().insert("100".into(), None);
+        {
+            let mut st = core.state.write();
+            st.current_track = Some(make_track("100", "Artist"));
+            st.current_track_uncensor_badge = Some("UNCENSOR".into());
+        }
         assert_eq!(core.uncensor_cache_len(), 1);
         let gen_before = core
             .uncensor_manifest_gen
@@ -2036,7 +2110,57 @@ mod tests {
             assert_eq!(st.uncensor_manifest_count, 0);
             assert!(st.uncensor_manifest_ids.is_empty());
             assert!(st.uncensor_manifest_statuses.is_empty());
+            assert_eq!(st.current_track_uncensor_badge, None);
         }
+
+        // Manual override badge must survive disabling prefer_original_tracks via mutate_modules
+        {
+            let mut st = core.state.write();
+            st.settings.modules.prefer_original_tracks = true;
+            st.settings
+                .modules
+                .uncensor_track_overrides
+                .insert("100".into(), "101".into());
+            st.current_track = Some(make_track("100", "Artist"));
+            st.current_track_uncensor_badge = Some("EXPLICIT".into());
+        }
+        core.mutate_modules(|m| m.prefer_original_tracks = false);
+        assert_eq!(
+            core.state.read().current_track_uncensor_badge.as_deref(),
+            Some("EXPLICIT")
+        );
+        core.clear_all_uncensor_overrides();
+
+        // Manifest URL add/remove/clear mark sync dirty, clear preload, and emit LibraryUpdated
+        let manifest_path2 = tmp.join("test_manifest_2.json");
+        std::fs::write(
+            &manifest_path2,
+            r#"{"tracks":{"200":"https://example.invalid/200.flac"}}"#,
+        )
+        .unwrap();
+        while rx.try_recv().is_ok() {}
+        core.sync_dirty
+            .store(false, std::sync::atomic::Ordering::Release);
+        *core.preloaded_track_id.write() = Some("pre-1".into());
+        core.add_uncensor_manifest_url(manifest_path.display().to_string());
+        assert!(core.is_sync_dirty());
+        assert!(core.preloaded_track_id.read().is_none());
+        assert!(matches!(rx.try_recv(), Ok(CoreNotification::LibraryUpdated)));
+
+        core.add_uncensor_manifest_url(manifest_path2.display().to_string());
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        core.sync_dirty
+            .store(false, std::sync::atomic::Ordering::Release);
+        *core.preloaded_track_id.write() = Some("pre-2".into());
+        core.remove_uncensor_manifest_url(&manifest_path.display().to_string());
+        assert!(core.is_sync_dirty());
+        assert!(core.preloaded_track_id.read().is_none());
+
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        core.sync_dirty
+            .store(false, std::sync::atomic::Ordering::Release);
+        core.clear_all_uncensor_manifests();
+        assert!(core.is_sync_dirty());
 
         // 2. Local override pointing to a directory must NOT resolve as LOCAL
         let track = make_track("300", "The Weeknd");
@@ -2087,6 +2211,76 @@ mod tests {
         core.clear_all_uncensor_overrides();
         assert_eq!(core.state.read().settings.modules.manual_uncensor_override_count(), 0);
         assert_eq!(core.uncensor_cache_len(), 0);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn import_backup_respects_lazy_tagify_uncensor_cleanup_and_spectrum() {
+        let (_guard, root) = crate::test_core_lock().await;
+        let tmp = root.join(format!("backup-import-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let (core, _rx) = PlayerCore::start(Some("noctune_backup_test"), false)
+            .await
+            .unwrap();
+
+        // Populate uncensor + visualizer state first
+        {
+            let mut st = core.state.write();
+            st.settings.modules.visualizer = true;
+            st.settings.modules.prefer_original_tracks = true;
+            st.uncensor_manifest_count = 5;
+            st.uncensor_manifest_ids.insert("t1".into());
+            st.current_track = Some(make_track("t1", "Artist"));
+            st.current_track_uncensor_badge = Some("UNCENSOR".into());
+        }
+        core.uncensor_cache.write().insert("t1".into(), None);
+        core.sync_audio_spectrum_needed();
+        let gen_before = core
+            .uncensor_manifest_gen
+            .load(std::sync::atomic::Ordering::Acquire);
+
+        // Import a backup with tagify=false, visualizer=false, holiday_lights=false, prefer_original_tracks=false
+        let mut settings = noctune_cache::AppSettings::default();
+        settings.modules.tagify = false;
+        settings.modules.visualizer = false;
+        settings.modules.prefer_original_tracks = false;
+        settings.holiday_lights = false;
+        let mut tags = HashMap::new();
+        tags.insert("t1".into(), vec!["rock".into()]);
+        let mut ratings = HashMap::new();
+        ratings.insert("t1".into(), 5u8);
+        let backup = NoctuneBackup {
+            version: 1,
+            exported_at: 1_700_000_000,
+            settings,
+            track_tags: tags,
+            track_ratings: ratings,
+        };
+        let backup_path = tmp.join("backup.json");
+        std::fs::write(&backup_path, serde_json::to_string(&backup).unwrap()).unwrap();
+
+        core.import_backup_from_path(backup_path).unwrap();
+
+        assert!(
+            core.uncensor_manifest_gen
+                .load(std::sync::atomic::Ordering::Acquire)
+                > gen_before
+        );
+        assert_eq!(core.uncensor_cache_len(), 0);
+        assert!(core.uncensor_manifest.read().is_none());
+        assert!(!core.audio.is_spectrum_enabled());
+        {
+            let st = core.state.read();
+            assert!(st.track_tags.is_empty(), "lazy tagify must keep UI tags empty when off");
+            assert!(st.track_ratings.is_empty(), "lazy tagify must keep UI ratings empty when off");
+            assert_eq!(st.uncensor_manifest_count, 0);
+            assert!(st.uncensor_manifest_ids.is_empty());
+            assert_eq!(st.current_track_uncensor_badge, None);
+        }
+        // SQLite still persists imported tags/ratings for when user enables tagify later
+        assert_eq!(core.cache.load_all_ratings().get("t1"), Some(&5));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
