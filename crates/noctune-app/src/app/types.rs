@@ -509,12 +509,16 @@ pub(super) fn compute_horizontal_wheel_target(
     Some(next)
 }
 
+/// Initial batch size and per-click increment for expanded release grids on `Page::Home`.
+pub(super) const DEFAULT_EXPANDED_GRID_LIMIT: usize = 24;
+
 /// Inertial monitor-VSync smooth horizontal scroll wrapper around GPUI's `ScrollHandle`.
 /// Converts vertical mouse-wheel ticks over horizontal shelves into smooth horizontal scrolling.
 pub(super) struct SmoothScrollX {
     pub(super) handle: ScrollHandle,
     pub(super) target_x: f32,
     pub(super) active_x: bool,
+    pub(super) visible_limit: usize,
 }
 
 impl SmoothScrollX {
@@ -523,6 +527,7 @@ impl SmoothScrollX {
             handle: ScrollHandle::new(),
             target_x: 0.0,
             active_x: false,
+            visible_limit: DEFAULT_EXPANDED_GRID_LIMIT,
         }
     }
 
@@ -561,9 +566,16 @@ impl SmoothScrollX {
         true
     }
 
+    pub(super) fn show_more(&mut self, batch: usize, total: usize) {
+        let cur = self.visible_limit.max(DEFAULT_EXPANDED_GRID_LIMIT);
+        let cap = total.max(DEFAULT_EXPANDED_GRID_LIMIT);
+        self.visible_limit = cur.saturating_add(batch).min(cap);
+    }
+
     pub(super) fn reset(&mut self) {
         self.target_x = 0.0;
         self.active_x = false;
+        self.visible_limit = DEFAULT_EXPANDED_GRID_LIMIT;
         self.handle.set_offset(point(px(0.), px(0.)));
     }
 }
@@ -577,7 +589,10 @@ impl std::ops::Deref for SmoothScrollX {
 
 #[cfg(test)]
 mod smooth_scroll_x_tests {
-    use super::compute_horizontal_wheel_target;
+    use super::{
+        compute_horizontal_wheel_target, SmoothScrollX, DEFAULT_EXPANDED_GRID_LIMIT,
+    };
+    use gpui::{point, px};
 
     #[test]
     fn wheel_down_scrolls_right_and_clamps_to_shelf_bounds() {
@@ -615,6 +630,29 @@ mod smooth_scroll_x_tests {
             compute_horizontal_wheel_target(-100.0, -100.0, false, 500.0, -60.0, 10.0),
             Some(-160.0)
         );
+    }
+
+    #[test]
+    fn show_more_batches_and_reset_restores_scroll_and_limit() {
+        let mut s = SmoothScrollX::new();
+        assert_eq!(s.visible_limit, DEFAULT_EXPANDED_GRID_LIMIT);
+
+        s.target_x = -420.0;
+        s.active_x = true;
+        s.handle.set_offset(point(px(-300.0), px(0.0)));
+
+        s.show_more(DEFAULT_EXPANDED_GRID_LIMIT, 60);
+        assert_eq!(s.visible_limit, 48);
+        s.show_more(DEFAULT_EXPANDED_GRID_LIMIT, 60);
+        assert_eq!(s.visible_limit, 60);
+        s.show_more(DEFAULT_EXPANDED_GRID_LIMIT, 60);
+        assert_eq!(s.visible_limit, 60);
+
+        s.reset();
+        assert_eq!(s.target_x, 0.0);
+        assert!(!s.active_x);
+        assert_eq!(f32::from(s.handle.offset().x), 0.0);
+        assert_eq!(s.visible_limit, DEFAULT_EXPANDED_GRID_LIMIT);
     }
 }
 

@@ -11,6 +11,71 @@ use gpui::{
 };
 use noctune_api::Track;
 
+const NEW_RELEASES_CARD_W: f32 = 178.0;
+const NEW_RELEASES_CARD_GAP: f32 = 16.0; // matches `.gap_4()` (1rem = 16px * ui_scale)
+const NEW_RELEASES_SHELF_OVERSCAN: usize = 4;
+
+/// Pure horizontal shelf virtualization math shared by `HomeBlock::Albums` and unit tests.
+///
+/// Returns `(start_idx, end_idx, left_spacer_px, right_spacer_px)` for rendering
+/// `[left_spacer (if > 0), cards[start_idx..end_idx], right_spacer (if > 0)]` inside a
+/// flex row with `gap_px` between every adjacent child, preserving exact total content
+/// width `total * card_w + (total - 1) * gap_px` and exact card x-offsets without jumps.
+fn compute_horizontal_shelf_window(
+    total: usize,
+    scroll_left: f32,
+    viewport_w: f32,
+    card_w: f32,
+    gap_px: f32,
+    overscan: usize,
+) -> (usize, usize, f32, f32) {
+    if total == 0 {
+        return (0, 0, 0.0, 0.0);
+    }
+    if !card_w.is_finite() || card_w <= 0.0 {
+        return (0, total, 0.0, 0.0);
+    }
+    let gap = if gap_px.is_finite() {
+        gap_px.max(0.0)
+    } else {
+        0.0
+    };
+    let vp_w = if viewport_w.is_finite() {
+        viewport_w.max(0.0)
+    } else {
+        0.0
+    };
+    let stride = card_w + gap;
+    let total_w = total as f32 * stride - gap;
+    let max_scroll = (total_w - vp_w).max(0.0);
+    let clamped_scroll = if scroll_left.is_finite() {
+        scroll_left.clamp(0.0, max_scroll)
+    } else {
+        0.0
+    };
+
+    let first_visible = ((clamped_scroll / stride).floor() as usize).min(total - 1);
+    let last_visible_excl = (((clamped_scroll + vp_w) / stride).ceil() as usize)
+        .clamp(first_visible + 1, total);
+
+    let start_idx = first_visible.saturating_sub(overscan);
+    let end_idx = last_visible_excl.saturating_add(overscan).min(total);
+
+    let left_spacer_px = if start_idx > 0 {
+        (start_idx as f32 * stride - gap).max(0.0)
+    } else {
+        0.0
+    };
+    let remaining_right = total - end_idx;
+    let right_spacer_px = if remaining_right > 0 {
+        (remaining_right as f32 * stride - gap).max(0.0)
+    } else {
+        0.0
+    };
+
+    (start_idx, end_idx, left_spacer_px, right_spacer_px)
+}
+
 impl NoctuneApp {
     // ─────────────────────────── Home View (Spotify + YT Music) ───────────────────────────
 
@@ -990,14 +1055,14 @@ impl NoctuneApp {
     ) -> gpui::AnyElement {
         match block {
             HomeBlock::Playlists { title, items } => {
-                let mut shelf = div()
-                    .id(SharedString::from(format!("shelf_pl_{bi}")))
+                let mut shelf_inner = div()
                     .flex()
+                    .flex_shrink_0()
+                    .min_w_full()
                     .gap_4()
-                    .overflow_x_scroll()
                     .pb_2();
-                if let Some(scroll) = self.home_shelf_scrolls.get(bi) {
-                    shelf = shelf.track_scroll(scroll).on_scroll(cx.listener(
+                if self.home_shelf_scrolls.get(bi).is_some() {
+                    shelf_inner = shelf_inner.on_scroll(cx.listener(
                         move |this, ev: &gpui::ScrollEvent, _, cx| {
                             if let Some(s) = this.home_shelf_scrolls.get_mut(bi)
                                 && s.on_wheel(ev)
@@ -1022,7 +1087,7 @@ impl NoctuneApp {
                     let rmb_orig = pl.title.clone();
                     let rmb_cover = pl.cover_url(300);
                     let wave_seed = format!("playlist:{owner}_{kind}");
-                    shelf = shelf.child(
+                    shelf_inner = shelf_inner.child(
                         div()
                             .id(SharedString::from(format!("c_pl_{bi}_{ei}")))
                             .group(grp.clone())
@@ -1130,6 +1195,15 @@ impl NoctuneApp {
                             ),
                     );
                 }
+                let mut shelf = div()
+                    .id(SharedString::from(format!("shelf_pl_{bi}")))
+                    .flex()
+                    .overflow_x_scroll()
+                    .restrict_scroll_to_axis();
+                if let Some(scroll) = self.home_shelf_scrolls.get(bi) {
+                    shelf = shelf.track_scroll(scroll);
+                }
+                shelf = shelf.child(shelf_inner);
                 div()
                     .flex()
                     .flex_col()
@@ -1195,6 +1269,9 @@ impl NoctuneApp {
                             })
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.new_releases_filter = flt;
+                                if let Some(sc) = this.home_shelf_scrolls.get_mut(bi) {
+                                    sc.reset();
+                                }
                                 cx.notify();
                             }))
                             .child(format!("{} ({cnt})", flt.label())),
@@ -1215,8 +1292,11 @@ impl NoctuneApp {
                     .text_xs()
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme::text_secondary())
-                    .on_click(cx.listener(|this, _, _, cx| {
+                    .on_click(cx.listener(move |this, _, _, cx| {
                         this.new_releases_expanded = !this.new_releases_expanded;
+                        if let Some(sc) = this.home_shelf_scrolls.get_mut(bi) {
+                            sc.reset();
+                        }
                         cx.notify();
                     }))
                     .child(icon(Icon::Grid, self.s(12.0), theme::text_secondary()))
@@ -1226,22 +1306,107 @@ impl NoctuneApp {
                         "Все сеткой"
                     });
 
-                let mut shelf = if self.new_releases_expanded {
+                let content = if filtered.is_empty() {
                     div()
-                        .id(SharedString::from(format!("shelf_nr_{bi}")))
+                        .py_2()
+                        .text_sm()
+                        .text_color(theme::text_muted())
+                        .child("В этой категории пока нет новинок.")
+                        .into_any_element()
+                } else if self.new_releases_expanded {
+                    let total_filtered = filtered.len();
+                    let limit = self
+                        .home_shelf_scrolls
+                        .get(bi)
+                        .map_or(DEFAULT_EXPANDED_GRID_LIMIT, |s| {
+                            s.visible_limit.max(DEFAULT_EXPANDED_GRID_LIMIT)
+                        });
+                    let shown = total_filtered.min(limit);
+                    let remaining = total_filtered.saturating_sub(shown);
+                    let mut grid = div()
+                        .id(SharedString::from(format!("shelf_nr_grid_{bi}")))
                         .flex()
                         .flex_wrap()
                         .gap_4()
-                        .pb_2()
-                } else {
-                    let mut s = div()
-                        .id(SharedString::from(format!("shelf_nr_{bi}")))
-                        .flex()
-                        .gap_4()
-                        .overflow_x_scroll()
                         .pb_2();
-                    if let Some(scroll) = self.home_shelf_scrolls.get(bi) {
-                        s = s.track_scroll(scroll).on_scroll(cx.listener(
+                    for (ei, alb) in filtered.iter().take(shown).enumerate() {
+                        grid = grid.child(self.render_new_release_card(bi, ei, alb, today, cx));
+                    }
+                    if remaining > 0 {
+                        let next_batch = remaining.min(DEFAULT_EXPANDED_GRID_LIMIT);
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_3()
+                            .child(grid)
+                            .child(
+                                div().flex().justify_center().pt_1().child(
+                                    div()
+                                        .id(SharedString::from(format!("nr_show_more_{bi}")))
+                                        .px_4()
+                                        .h(self.spx(34.))
+                                        .rounded_full()
+                                        .bg(theme::bg_chip())
+                                        .hover(|s| {
+                                            s.bg(theme::bg_chip_hover()).text_color(theme::white())
+                                        })
+                                        .active(|s| s.opacity(0.78))
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme::text_primary())
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if this.home_shelf_scrolls.len() <= bi {
+                                                this.home_shelf_scrolls
+                                                    .resize_with(bi + 1, SmoothScrollX::new);
+                                            }
+                                            if let Some(sc) = this.home_shelf_scrolls.get_mut(bi) {
+                                                sc.show_more(
+                                                    DEFAULT_EXPANDED_GRID_LIMIT,
+                                                    total_filtered,
+                                                );
+                                            }
+                                            cx.notify();
+                                        }))
+                                        .child(format!(
+                                            "Показать ещё {next_batch} (осталось {remaining})"
+                                        )),
+                                ),
+                            )
+                            .into_any_element()
+                    } else {
+                        grid.into_any_element()
+                    }
+                } else {
+                    let scroll = self.home_shelf_scrolls.get(bi);
+                    let scroll_left =
+                        scroll.map_or(0.0, |s| (-f32::from(s.offset().x)).max(0.0));
+                    let bounds_w = scroll.map_or(0.0, |s| f32::from(s.bounds().size.width));
+                    let viewport_w = if bounds_w > 1.0 {
+                        bounds_w
+                    } else {
+                        (self.center_w() - self.s(48.0)).max(self.s(320.0))
+                    };
+                    let (start_idx, end_idx, left_spacer_px, right_spacer_px) =
+                        compute_horizontal_shelf_window(
+                            filtered.len(),
+                            scroll_left,
+                            viewport_w,
+                            self.s(NEW_RELEASES_CARD_W),
+                            self.s(NEW_RELEASES_CARD_GAP),
+                            NEW_RELEASES_SHELF_OVERSCAN,
+                        );
+
+                    let mut shelf_inner = div()
+                        .flex()
+                        .flex_shrink_0()
+                        .min_w_full()
+                        .gap_4()
+                        .pb_2();
+                    if scroll.is_some() {
+                        shelf_inner = shelf_inner.on_scroll(cx.listener(
                             move |this, ev: &gpui::ScrollEvent, _, cx| {
                                 if let Some(sc) = this.home_shelf_scrolls.get_mut(bi)
                                     && sc.on_wheel(ev)
@@ -1252,158 +1417,29 @@ impl NoctuneApp {
                             },
                         ));
                     }
-                    s
-                };
-                for (ei, alb) in filtered.iter().enumerate() {
-                    let aid = alb.id.clone();
-                    let alb_id_play = alb.id.clone();
-                    let grp = SharedString::from(format!("card_nr_{bi}_{ei}"));
-                    let rmb_key = album_key(&alb.id);
-                    let display_title = self.item_display_name(&rmb_key, &alb.display_title());
-                    let rmb_orig = alb.title.clone();
-                    let rmb_cover = alb.cover_url(300);
-                    let wave_seed = format!("album:{}", alb.id);
-                    let is_fresh = alb.is_fresh_release(today, 30);
-                    let meta_line = match alb.release_date_short() {
-                        Some(d) => format!("{} • {d}", alb.kind_label()),
-                        None => alb.kind_label().to_string(),
-                    };
-                    shelf = shelf.child(
-                        div()
-                            .id(SharedString::from(format!("c_nr_{bi}_{ei}")))
-                            .group(grp.clone())
-                            .w(self.spx(178.))
-                            .flex_shrink_0()
-                            .overflow_hidden()
-                            .p_2p5()
-                            .rounded(px(8.))
-                            .bg(theme::bg_card())
-                            .hover(|s| s.bg(theme::bg_card_hover()))
-                            .cursor_pointer()
-                            .flex()
-                            .flex_col()
-                            .gap_2p5()
-                            .on_mouse_down(
-                                MouseButton::Right,
-                                cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
-                                    cx.stop_propagation();
-                                    this.open_lib_context_menu(
-                                        LibraryContextMenu {
-                                            key: rmb_key.clone(),
-                                            original_title: rmb_orig.clone(),
-                                            cover_url: rmb_cover.clone(),
-                                            is_album: true,
-                                            wave_seed: wave_seed.clone(),
-                                            x: f32::from(ev.position.x),
-                                            y: f32::from(ev.position.y),
-                                        },
-                                        cx,
-                                    );
-                                }),
-                            )
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.navigate(Page::Album(aid.clone()), cx);
-                            }))
-                            .child(
-                                div()
-                                    .relative()
-                                    .size(self.spx(158.))
-                                    .shadow(soft_card_shadow())
-                                    .child(self.cover_img(alb.cover_url(300), 158.0, 7.0))
-                                    .when(is_fresh, |d| {
-                                        d.child(
-                                            div()
-                                                .absolute()
-                                                .left_1p5()
-                                                .top_1p5()
-                                                .px_1p5()
-                                                .py_0p5()
-                                                .rounded_full()
-                                                .bg(theme::accent_gold())
-                                                .text_size(self.spx(9.5))
-                                                .font_weight(FontWeight::EXTRA_BOLD)
-                                                .text_color(theme::text_on_accent())
-                                                .child("NEW"),
-                                        )
-                                    })
-                                    .child(
-                                        div()
-                                            .id(SharedString::from(format!("c_nr_play_{bi}_{ei}")))
-                                            .absolute()
-                                            .right_2()
-                                            .bottom_2()
-                                            .size(self.spx(42.))
-                                            .rounded_full()
-                                            .bg(theme::accent_gold())
-                                            .hover(|s| s.bg(theme::accent_gold_hover()))
-                                            .active(|s| s.opacity(0.8))
-                                            .shadow(soft_card_shadow())
-                                            .opacity(0.0)
-                                            .group_hover(grp, |s| s.opacity(1.0))
-                                            .cursor_pointer()
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                cx.stop_propagation();
-                                                let c = this.core.clone();
-                                                let alb_id = alb_id_play.clone();
-                                                this.rt.spawn(async move {
-                                                    c.play_album_by_id(alb_id).await;
-                                                });
-                                                cx.notify();
-                                            }))
-                                            .child(icon(
-                                                Icon::Play,
-                                                self.s(18.0),
-                                                theme::text_on_accent(),
-                                            )),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .w_full()
-                                    .min_w_0()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_0p5()
-                                    .child(
-                                        div()
-                                            .w_full()
-                                            .truncate()
-                                            .text_sm()
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(theme::white())
-                                            .child(display_title),
-                                    )
-                                    .child(
-                                        div()
-                                            .w_full()
-                                            .truncate()
-                                            .text_xs()
-                                            .text_color(theme::text_secondary())
-                                            .child(alb.artist_names()),
-                                    )
-                                    .child(
-                                        div()
-                                            .w_full()
-                                            .truncate()
-                                            .text_size(self.spx(11.0))
-                                            .text_color(theme::text_muted())
-                                            .child(meta_line),
-                                    ),
-                            ),
-                    );
-                }
-                let content = if filtered.is_empty() {
-                    div()
-                        .py_2()
-                        .text_sm()
-                        .text_color(theme::text_muted())
-                        .child("В этой категории пока нет новинок.")
-                        .into_any_element()
-                } else {
-                    shelf.into_any_element()
+                    if start_idx > 0 && left_spacer_px > 0.5 {
+                        shelf_inner = shelf_inner
+                            .child(div().w(px(left_spacer_px)).h(px(1.0)).flex_shrink_0());
+                    }
+                    for (offset, alb) in filtered[start_idx..end_idx].iter().enumerate() {
+                        let ei = start_idx + offset;
+                        shelf_inner = shelf_inner
+                            .child(self.render_new_release_card(bi, ei, alb, today, cx));
+                    }
+                    if end_idx < filtered.len() && right_spacer_px > 0.5 {
+                        shelf_inner = shelf_inner
+                            .child(div().w(px(right_spacer_px)).h(px(1.0)).flex_shrink_0());
+                    }
+
+                    let mut shelf = div()
+                        .id(SharedString::from(format!("shelf_nr_{bi}")))
+                        .flex()
+                        .overflow_x_scroll()
+                        .restrict_scroll_to_axis();
+                    if let Some(sc) = scroll {
+                        shelf = shelf.track_scroll(sc);
+                    }
+                    shelf.child(shelf_inner).into_any_element()
                 };
                 div()
                     .flex()
@@ -1481,6 +1517,150 @@ impl NoctuneApp {
                     .into_any_element()
             }
         }
+    }
+
+    fn render_new_release_card(
+        &self,
+        bi: usize,
+        ei: usize,
+        alb: &noctune_api::Album,
+        today: chrono::NaiveDate,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let aid = alb.id.clone();
+        let alb_id_play = alb.id.clone();
+        let grp = SharedString::from(format!("card_nr_{bi}_{ei}"));
+        let rmb_key = album_key(&alb.id);
+        let display_title = self.item_display_name(&rmb_key, &alb.display_title());
+        let rmb_orig = alb.title.clone();
+        let rmb_cover = alb.cover_url(300);
+        let wave_seed = format!("album:{}", alb.id);
+        let is_fresh = alb.is_fresh_release(today, 30);
+        let meta_line = match alb.release_date_short() {
+            Some(d) => format!("{} • {d}", alb.kind_label()),
+            None => alb.kind_label().to_string(),
+        };
+
+        div()
+            .id(SharedString::from(format!("c_nr_{bi}_{ei}")))
+            .group(grp.clone())
+            .w(self.spx(NEW_RELEASES_CARD_W))
+            .flex_shrink_0()
+            .overflow_hidden()
+            .p_2p5()
+            .rounded(px(8.))
+            .bg(theme::bg_card())
+            .hover(|s| s.bg(theme::bg_card_hover()))
+            .cursor_pointer()
+            .flex()
+            .flex_col()
+            .gap_2p5()
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.open_lib_context_menu(
+                        LibraryContextMenu {
+                            key: rmb_key.clone(),
+                            original_title: rmb_orig.clone(),
+                            cover_url: rmb_cover.clone(),
+                            is_album: true,
+                            wave_seed: wave_seed.clone(),
+                            x: f32::from(ev.position.x),
+                            y: f32::from(ev.position.y),
+                        },
+                        cx,
+                    );
+                }),
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.navigate(Page::Album(aid.clone()), cx);
+            }))
+            .child(
+                div()
+                    .relative()
+                    .size(self.spx(158.))
+                    .shadow(soft_card_shadow())
+                    .child(self.cover_img(alb.cover_url(300), 158.0, 7.0))
+                    .when(is_fresh, |d| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .left_1p5()
+                                .top_1p5()
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded_full()
+                                .bg(theme::accent_gold())
+                                .text_size(self.spx(9.5))
+                                .font_weight(FontWeight::EXTRA_BOLD)
+                                .text_color(theme::text_on_accent())
+                                .child("NEW"),
+                        )
+                    })
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("c_nr_play_{bi}_{ei}")))
+                            .absolute()
+                            .right_2()
+                            .bottom_2()
+                            .size(self.spx(42.))
+                            .rounded_full()
+                            .bg(theme::accent_gold())
+                            .hover(|s| s.bg(theme::accent_gold_hover()))
+                            .active(|s| s.opacity(0.8))
+                            .shadow(soft_card_shadow())
+                            .opacity(0.0)
+                            .group_hover(grp, |s| s.opacity(1.0))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                let c = this.core.clone();
+                                let alb_id = alb_id_play.clone();
+                                this.rt.spawn(async move {
+                                    c.play_album_by_id(alb_id).await;
+                                });
+                                cx.notify();
+                            }))
+                            .child(icon(Icon::Play, self.s(18.0), theme::text_on_accent())),
+                    ),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap_0p5()
+                    .child(
+                        div()
+                            .w_full()
+                            .truncate()
+                            .text_sm()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(theme::white())
+                            .child(display_title),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .truncate()
+                            .text_xs()
+                            .text_color(theme::text_secondary())
+                            .child(alb.artist_names()),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .truncate()
+                            .text_size(self.spx(11.0))
+                            .text_color(theme::text_muted())
+                            .child(meta_line),
+                    ),
+            )
     }
 
     pub(super) fn render_compact_home_track(
@@ -1701,5 +1881,155 @@ impl NoctuneApp {
                     )),
             )
     }
+}
 
+#[cfg(test)]
+mod home_shelf_virtualization_tests {
+    use super::{
+        compute_horizontal_shelf_window, NEW_RELEASES_CARD_GAP, NEW_RELEASES_CARD_W,
+        NEW_RELEASES_SHELF_OVERSCAN,
+    };
+
+    fn rendered_flex_row_width(
+        start_idx: usize,
+        end_idx: usize,
+        left_spacer_px: f32,
+        right_spacer_px: f32,
+        card_w: f32,
+        gap: f32,
+    ) -> f32 {
+        let mut widths = Vec::new();
+        if start_idx > 0 && left_spacer_px > 0.0 {
+            widths.push(left_spacer_px);
+        }
+        for _ in start_idx..end_idx {
+            widths.push(card_w);
+        }
+        if right_spacer_px > 0.0 {
+            widths.push(right_spacer_px);
+        }
+        if widths.is_empty() {
+            return 0.0;
+        }
+        widths.iter().sum::<f32>() + (widths.len() - 1) as f32 * gap
+    }
+
+    #[test]
+    fn empty_and_small_shelves_do_not_emit_spacers() {
+        assert_eq!(
+            compute_horizontal_shelf_window(0, 0.0, 1000.0, 178.0, 16.0, 4),
+            (0, 0, 0.0, 0.0)
+        );
+        assert_eq!(
+            compute_horizontal_shelf_window(1, 0.0, 1000.0, 178.0, 16.0, 4),
+            (0, 1, 0.0, 0.0)
+        );
+        assert_eq!(
+            compute_horizontal_shelf_window(5, 0.0, 1000.0, 178.0, 16.0, 4),
+            (0, 5, 0.0, 0.0)
+        );
+    }
+
+    #[test]
+    fn first_frame_renders_only_visible_window_plus_overscan() {
+        let total = 100;
+        let (start, end, left, right) = compute_horizontal_shelf_window(
+            total,
+            0.0,
+            1000.0,
+            NEW_RELEASES_CARD_W,
+            NEW_RELEASES_CARD_GAP,
+            NEW_RELEASES_SHELF_OVERSCAN,
+        );
+        assert_eq!(start, 0);
+        assert_eq!(end, 10);
+        assert_eq!(left, 0.0);
+        assert!(right > 0.0);
+
+        let expected_total_w =
+            total as f32 * NEW_RELEASES_CARD_W + (total - 1) as f32 * NEW_RELEASES_CARD_GAP;
+        let actual_w = rendered_flex_row_width(
+            start,
+            end,
+            left,
+            right,
+            NEW_RELEASES_CARD_W,
+            NEW_RELEASES_CARD_GAP,
+        );
+        assert!((actual_w - expected_total_w).abs() < 0.01);
+    }
+
+    #[test]
+    fn scrolling_across_entire_shelf_preserves_exact_width_and_card_positions() {
+        let total = 100;
+        let card_w = NEW_RELEASES_CARD_W;
+        let gap = NEW_RELEASES_CARD_GAP;
+        let stride = card_w + gap;
+        let expected_total_w = total as f32 * stride - gap;
+        let vp_w = 1000.0;
+
+        for step in 0..=200 {
+            let scroll_left = step as f32 * 100.0;
+            let (start, end, left, right) = compute_horizontal_shelf_window(
+                total,
+                scroll_left,
+                vp_w,
+                card_w,
+                gap,
+                NEW_RELEASES_SHELF_OVERSCAN,
+            );
+            assert!(start < end && end <= total);
+            assert!(
+                end - start <= 16,
+                "rendered count {} too high at scroll_left={scroll_left}",
+                end - start
+            );
+
+            // Exact total flex row width regardless of scroll position
+            let actual_w = rendered_flex_row_width(start, end, left, right, card_w, gap);
+            assert!(
+                (actual_w - expected_total_w).abs() < 0.05,
+                "width mismatch at scroll_left={scroll_left}: got {actual_w}, expected {expected_total_w}"
+            );
+
+            // Exact x-coordinate of the first rendered card
+            let first_card_x = if start > 0 { left + gap } else { 0.0 };
+            let expected_first_x = start as f32 * stride;
+            assert!(
+                (first_card_x - expected_first_x).abs() < 0.05,
+                "card[{start}] x mismatch at scroll_left={scroll_left}: got {first_card_x}, expected {expected_first_x}"
+            );
+        }
+    }
+
+    #[test]
+    fn clamps_negative_nan_and_past_end_scroll_offsets_and_handles_ui_scale() {
+        let total = 100;
+        let scale = 1.25;
+        let card_w = NEW_RELEASES_CARD_W * scale;
+        let gap = NEW_RELEASES_CARD_GAP * scale;
+        let stride = card_w + gap;
+        let expected_total_w = total as f32 * stride - gap;
+
+        // Negative & NaN clamp to left edge
+        let neg = compute_horizontal_shelf_window(total, -500.0, 900.0, card_w, gap, 3);
+        let nan = compute_horizontal_shelf_window(total, f32::NAN, 900.0, card_w, gap, 3);
+        let zero = compute_horizontal_shelf_window(total, 0.0, 900.0, card_w, gap, 3);
+        assert_eq!(neg, zero);
+        assert_eq!(nan, zero);
+
+        // Huge scroll clamps to right edge with right_spacer == 0 and exact total width
+        let (start, end, left, right) =
+            compute_horizontal_shelf_window(total, 999_999.0, 900.0, card_w, gap, 3);
+        assert_eq!(end, total);
+        assert_eq!(right, 0.0);
+        assert!(start < total);
+        let actual_w = rendered_flex_row_width(start, end, left, right, card_w, gap);
+        assert!((actual_w - expected_total_w).abs() < 0.05);
+
+        // Zero viewport & zero overscan still yield valid non-empty window
+        let (s0, e0, l0, r0) = compute_horizontal_shelf_window(total, 0.0, 0.0, card_w, gap, 0);
+        assert_eq!((s0, e0, l0), (0, 1, 0.0));
+        assert!((rendered_flex_row_width(s0, e0, l0, r0, card_w, gap) - expected_total_w).abs() < 0.05);
+    }
 }
