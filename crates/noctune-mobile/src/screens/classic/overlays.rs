@@ -18,8 +18,8 @@ script_mod! {
         }
 
         track_actions_panel := RoundedView{
-            width: Fill height: Fit
-            flow: Down spacing: 6
+            width: Fill height: 480
+            flow: Down spacing: 8
             draw_bg.border_radius: 12.0
             draw_bg.border_size: 1.0
             draw_bg.border_color: #x342f3c
@@ -31,7 +31,7 @@ script_mod! {
                 right: mod.widgets.SAFE_INSET_PAD_RIGHT + 18.0
             }
             View{
-                width: Fill height: Fit flow: Down spacing: 8
+                width: Fill height: Fit flow: Down spacing: 4
                 action_title := Label{
                     width: Fill padding: 0 max_lines: 2 text_overflow: Ellipsis
                     text: "" draw_text.color: #xffffff
@@ -42,15 +42,22 @@ script_mod! {
                     text: "" draw_text.color: #xb7b4cd
                     draw_text.text_style: theme.font_regular{font_size: 11.25}
                 }
-                btn_send_jam := ClassicVioletBtn{ visible: false width: Fill height: 50 content.label.text: "Добавить в Jam" }
-                btn_next_up := ClassicAccentBtn{ width: Fill height: 50 content.label.text: "Играть следующим" }
-                btn_append := ClassicSubtleBtn{ width: Fill height: 50 content.label.text: "В конец очереди" }
-                btn_track_like := ClassicSubtleBtn{ visible: false width: Fill height: 50 content.label.text: "В избранное" }
-                btn_save_track := ClassicSubtleBtn{ width: Fill height: 50 content.label.text: "Скачать для офлайна" }
-                btn_track_uncensor := ClassicSubtleBtn{ width: Fill height: 50 content.label.text: "Оригинал / Explicit" }
-                btn_remove_entry := ClassicDestructiveBtn{ width: Fill height: 50 content.label.text: "Убрать из очереди" }
-                btn_actions_back := ClassicGlassPill{ width: Fill height: 48 content.label.text: "Отмена" }
             }
+            actions_scroll := ScrollYView{
+                width: Fill height: Fill
+                flow: Down
+                View{
+                    width: Fill height: Fit flow: Down spacing: 8
+                    btn_send_jam := ClassicVioletBtn{ visible: false width: Fill height: 50 content.label.text: "Добавить в Jam" }
+                    btn_next_up := ClassicAccentBtn{ width: Fill height: 50 content.label.text: "Играть следующим" }
+                    btn_append := ClassicSubtleBtn{ width: Fill height: 50 content.label.text: "В конец очереди" }
+                    btn_track_like := ClassicSubtleBtn{ visible: false width: Fill height: 50 content.label.text: "В избранное" }
+                    btn_save_track := ClassicSubtleBtn{ width: Fill height: 50 content.label.text: "Скачать для офлайна" }
+                    btn_track_uncensor := ClassicSubtleBtn{ width: Fill height: 50 content.label.text: "Оригинал / Explicit" }
+                    btn_remove_entry := ClassicDestructiveBtn{ width: Fill height: 50 content.label.text: "Убрать из очереди" }
+                }
+            }
+            btn_actions_back := ClassicGlassPill{ width: Fill height: 48 content.label.text: "Отмена" }
         }
     }
 

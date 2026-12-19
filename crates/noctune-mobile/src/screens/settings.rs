@@ -1023,21 +1023,7 @@ pub(crate) fn handle_actions(
     }
     if tap!(pref_uncensor) {
         let next = !core.state.read().settings.modules.prefer_original_tracks;
-        core.mutate_modules(|m| m.prefer_original_tracks = next);
-        if next
-            && !core
-                .state
-                .read()
-                .settings
-                .modules
-                .effective_uncensor_manifest_urls()
-                .is_empty()
-        {
-            let c = core.clone();
-            runtime::spawn(async move {
-                c.reload_uncensor_manifests(false).await;
-            });
-        }
+        core.set_uncensor_enabled(next);
         return vec![
             UiAction::ShowToast(
                 if next {

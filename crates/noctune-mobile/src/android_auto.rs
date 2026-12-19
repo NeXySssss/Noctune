@@ -419,6 +419,77 @@ pub(crate) fn read_clipboard_text() -> Option<String> {
     out
 }
 
+/// Resolve Android's permission-free, USB-MTP/file-manager-accessible app directory:
+/// `/storage/emulated/0/Android/data/<package>/files/local_audio`.
+pub(crate) fn external_local_audio_dir() -> Option<PathBuf> {
+    use jni::objects::{JObject, JString, JValue};
+    if !runtime::has_android_context() {
+        return None;
+    }
+    let ctx = ndk_context::android_context();
+    // SAFETY: application context and JavaVM live for the process lifetime.
+    let vm = unsafe { jni::JavaVM::from_raw(ctx.vm().cast()) }.ok()?;
+    let mut env = vm.attach_current_thread().ok()?;
+    let out = env
+        .with_local_frame(8, |env| -> jni::errors::Result<Option<PathBuf>> {
+            let context = unsafe { JObject::from_raw(ctx.context().cast()) };
+            let sub = env.new_string("local_audio")?;
+            let file_obj = env
+                .call_method(
+                    &context,
+                    "getExternalFilesDir",
+                    "(Ljava/lang/String;)Ljava/io/File;",
+                    &[JValue::Object(&sub)],
+                )?
+                .l()?;
+            if file_obj.is_null() {
+                return Ok(None);
+            }
+            let path_obj = env
+                .call_method(&file_obj, "getAbsolutePath", "()Ljava/lang/String;", &[])?
+                .l()?;
+            if path_obj.is_null() {
+                return Ok(None);
+            }
+            let raw = read_jstring(env, JString::from(path_obj));
+            Ok((!raw.trim().is_empty()).then(|| PathBuf::from(raw)))
+        })
+        .ok()
+        .flatten();
+    if env.exception_check().unwrap_or(false) {
+        let _ = env.exception_clear();
+    }
+    out
+}
+
+/// Appropriate Android runtime audio-read permission (`READ_MEDIA_AUDIO` on API 33+,
+/// `READ_EXTERNAL_STORAGE` on API <= 32).
+pub(crate) fn audio_storage_permission() -> &'static str {
+    if !runtime::has_android_context() {
+        return "android.permission.READ_MEDIA_AUDIO";
+    }
+    let ctx = ndk_context::android_context();
+    // SAFETY: application context and JavaVM live for the process lifetime.
+    let Ok(vm) = (unsafe { jni::JavaVM::from_raw(ctx.vm().cast()) }) else {
+        return "android.permission.READ_MEDIA_AUDIO";
+    };
+    let Ok(mut env) = vm.attach_current_thread() else {
+        return "android.permission.READ_MEDIA_AUDIO";
+    };
+    let sdk = env
+        .get_static_field("android/os/Build$VERSION", "SDK_INT", "I")
+        .and_then(|v| v.i())
+        .unwrap_or(33);
+    if env.exception_check().unwrap_or(false) {
+        let _ = env.exception_clear();
+    }
+    if sdk >= 33 {
+        "android.permission.READ_MEDIA_AUDIO"
+    } else {
+        "android.permission.READ_EXTERNAL_STORAGE"
+    }
+}
+
 fn read_jstring(env: &mut JNIEnv, s: JString) -> String {
     env.get_string(&s).map(|js| js.into()).unwrap_or_default()
 }

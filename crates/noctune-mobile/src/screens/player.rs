@@ -175,24 +175,28 @@ script_mod! {
                 IconChevronDown{width: 22 height: 22}
                 press_pad := mod.widgets.TouchPad{ a11y_name: "Свернуть плеер" }
             }
-            Filler{}
-            np_quality_pill := View{
-                width: Fit height: 24
-                flow: Right spacing: 6
+            View{
+                width: Fill height: 24
+                padding: Inset{left: 4 right: 4}
                 align: Center
-                np_quality_dot := RoundedView{
-                    width: 5 height: 5
-                    draw_bg.color: #x38d9a9
-                    draw_bg.border_radius: 1.25
-                }
-                np_quality_label := Label{
-                    padding: 0
-                    text: "FLAC"
-                    draw_text.color: #x9c9891
-                    draw_text.text_style: theme.font_code{font_size: 8.25}
+                np_quality_pill := View{
+                    width: Fit height: 24
+                    flow: Right spacing: 6
+                    align: Center
+                    np_quality_dot := RoundedView{
+                        width: 5 height: 5
+                        draw_bg.color: #x38d9a9
+                        draw_bg.border_radius: 1.25
+                    }
+                    np_quality_label := Label{
+                        width: Fit padding: 0
+                        max_lines: 1 text_overflow: Ellipsis
+                        text: "FLAC"
+                        draw_text.color: #x9c9891
+                        draw_text.text_style: theme.font_code{font_size: 8.25}
+                    }
                 }
             }
-            Filler{}
             np_eq := TabItem{
                 width: 48 height: 48
                 View{
@@ -1672,11 +1676,14 @@ pub(crate) fn sync(
         let is_lossless = qual.to_ascii_uppercase().contains("FLAC") || is_local_unc;
         let qual_display = match unc_badge {
             Some(b) => {
-                let short = crate::uncensor_ui::uncensor_short_badge(b);
-                if qual.eq_ignore_ascii_case(short) || qual.eq_ignore_ascii_case("MANIFEST") {
-                    crate::uncensor_ui::uncensor_source_badge(b).to_owned()
+                let compact = crate::uncensor_ui::uncensor_compact_pill_tag(b);
+                if qual.eq_ignore_ascii_case(compact)
+                    || qual.eq_ignore_ascii_case("MANIFEST")
+                    || qual.eq_ignore_ascii_case("LOCAL")
+                {
+                    crate::uncensor_ui::uncensor_short_badge(b).to_owned()
                 } else {
-                    format!("{qual} · {short}")
+                    format!("{qual} · {compact}")
                 }
             }
             None => qual,

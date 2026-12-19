@@ -7,11 +7,21 @@ use noctune_api::{AudioQuality, RotorFeedbackPayload, Track};
 use noctune_audio::EqSettings;
 
 static STORAGE_ROOT_OVERRIDE: OnceLock<PathBuf> = OnceLock::new();
+static LOCAL_AUDIO_ROOT_OVERRIDE: OnceLock<PathBuf> = OnceLock::new();
 
 /// Set an explicit writable storage root for mobile platforms (Android `getFilesDir()`,
 /// iOS `Documents/`) without mutating process-global environment variables.
 pub fn set_storage_root(root: PathBuf) {
     let _ = STORAGE_ROOT_OVERRIDE.set(root);
+}
+
+/// Set an explicit user-accessible default directory for local replacement audio files
+/// (e.g. Android `Context.getExternalFilesDir("local_audio")` which requires zero runtime
+/// permissions and is visible over USB MTP / file managers, unlike private `getFilesDir()`).
+pub fn set_local_audio_root(root: PathBuf) {
+    if !root.as_os_str().is_empty() {
+        let _ = LOCAL_AUDIO_ROOT_OVERRIDE.set(root);
+    }
 }
 
 /// Persisted playback session (last playing track, exact timestamp, queue, and active wave)
@@ -243,11 +253,16 @@ impl ModulesConfig {
         out
     }
 
-    /// Resolve the active local audio folder (custom user path with `~/` expansion, or platform default).
+    /// Resolve the active local audio folder (custom user path with `~` / `~/` expansion, or platform default).
     pub fn effective_local_audio_dir(&self) -> PathBuf {
         let raw = self.local_audio_dir.trim();
         if raw.is_empty() {
             return default_local_audio_dir();
+        }
+        if raw == "~"
+            && let Some(home) = dirs::home_dir()
+        {
+            return home;
         }
         if let Some(rest) = raw.strip_prefix("~/")
             && let Some(home) = dirs::home_dir()
@@ -783,10 +798,14 @@ pub fn cache_dir() -> PathBuf {
 }
 
 /// Default directory for user-supplied local replacement audio files.
-/// On mobile (Android `getFilesDir()`, iOS `Documents/`) and portable builds this points to
-/// `<storage_root>/local_audio` so no extra OS permissions are required; on desktop it falls
-/// back to the system Music directory.
+/// On Android this prefers `Context.getExternalFilesDir("local_audio")` (user-accessible via
+/// USB MTP & file managers with zero storage permissions) when registered via
+/// [`set_local_audio_root`], then `<storage_root>/local_audio` on iOS/portable builds, and on
+/// desktop falls back to the system Music directory.
 pub fn default_local_audio_dir() -> PathBuf {
+    if let Some(root) = LOCAL_AUDIO_ROOT_OVERRIDE.get() {
+        return root.clone();
+    }
     if let Some(root) = portable_root() {
         return root.join("local_audio");
     }

@@ -44,12 +44,12 @@ impl PlayerCore {
         let pinned_original = manual_track_override.as_deref() == Some(track.id.as_str());
         let manual_catalog_id =
             manual_track_override.filter(|id| !id.is_empty() && id != &track.id);
-        let auto_uncensor = prefer_original && !pinned_original;
+        let mut auto_uncensor = prefer_original && !pinned_original;
 
         // 1. Local audio override takes highest priority
         if let Some(path_str) = local_override {
-            let path = std::path::PathBuf::from(path_str.trim());
-            if path.exists() {
+            let path = crate::uncensor::normalize_local_path_input(&path_str);
+            if path.is_file() {
                 let codec_hint = path
                     .extension()
                     .and_then(|e| e.to_str())
@@ -135,6 +135,11 @@ impl PlayerCore {
                                 Some(manual_badge),
                             ));
                         }
+                        self.emit(CoreNotification::Toast(format!(
+                            "Выбранная версия для «{}» недоступна — играет исходный трек",
+                            track.display_title()
+                        )));
+                        auto_uncensor = false;
                     }
                     Err(err) => {
                         tracing::warn!(
@@ -146,6 +151,7 @@ impl PlayerCore {
                             "Выбранная версия для «{}» недоступна — играет исходный трек",
                             track.display_title()
                         )));
+                        auto_uncensor = false;
                     }
                 }
             }

@@ -93,23 +93,27 @@ script_mod! {
                 ClassicIconChevronDown{width: 26 height: 26}
                 press_pad := mod.widgets.TouchPad{ a11y_name: "Свернуть плеер" }
             }
-            Filler{}
-            np_quality_pill := RoundedView{
-                width: Fit height: 24
-                padding: Inset{left: 11 right: 11}
+            View{
+                width: Fill height: 24
+                padding: Inset{left: 4 right: 4}
                 align: Center
-                draw_bg.color: #x1d1d26
-                draw_bg.border_radius: 6.0
-                draw_bg.border_size: 1.0
-                draw_bg.border_color: #x2c2c38
-                np_quality_label := Label{
-                    padding: 0
-                    text: "FLAC"
-                    draw_text.color: #xe4e4ec
-                    draw_text.text_style: theme.font_bold{font_size: 8.25}
+                np_quality_pill := RoundedView{
+                    width: Fit height: 24
+                    padding: Inset{left: 10 right: 10}
+                    align: Center
+                    draw_bg.color: #x1d1d26
+                    draw_bg.border_radius: 6.0
+                    draw_bg.border_size: 1.0
+                    draw_bg.border_color: #x2c2c38
+                    np_quality_label := Label{
+                        width: Fit padding: 0
+                        max_lines: 1 text_overflow: Ellipsis
+                        text: "FLAC"
+                        draw_text.color: #xe4e4ec
+                        draw_text.text_style: theme.font_bold{font_size: 8.25}
+                    }
                 }
             }
-            Filler{}
             np_eq := ClassicGlassPill{
                 height: 48 width: 48
                 content.padding: 0
@@ -444,11 +448,14 @@ pub(crate) fn sync(
         };
         let qual_display = match unc_badge {
             Some(b) => {
-                let short = crate::uncensor_ui::uncensor_short_badge(b);
-                if base_qual.eq_ignore_ascii_case(short) || base_qual.eq_ignore_ascii_case("MANIFEST") {
-                    crate::uncensor_ui::uncensor_source_badge(b).to_owned()
+                let compact = crate::uncensor_ui::uncensor_compact_pill_tag(b);
+                if base_qual.eq_ignore_ascii_case(compact)
+                    || base_qual.eq_ignore_ascii_case("MANIFEST")
+                    || base_qual.eq_ignore_ascii_case("LOCAL")
+                {
+                    crate::uncensor_ui::uncensor_short_badge(b).to_owned()
                 } else {
-                    format!("{base_qual} · {short}")
+                    format!("{base_qual} · {compact}")
                 }
             }
             None => base_qual,

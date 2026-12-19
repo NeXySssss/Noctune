@@ -93,6 +93,19 @@ pub fn uncensor_short_badge(raw: &str) -> &'static str {
     }
 }
 
+/// Compact badge suffix for narrow NowPlaying quality pills (`320px–360px` screens)
+/// so `np_eq` and `btn_np_more` are never pushed out of the top bar.
+pub fn uncensor_compact_pill_tag(raw: &str) -> &'static str {
+    let up = raw.trim().to_ascii_uppercase();
+    match up.as_str() {
+        "LOCAL" => "LOCAL",
+        "EXPLICIT" => "E",
+        "ORIGINAL" => "ОРИГ",
+        "UNCENSOR" => "Б/Ц",
+        _ => "ОРИГ",
+    }
+}
+
 pub fn uncensor_source_badge(raw: &str) -> &'static str {
     let up = raw.trim().to_ascii_uppercase();
     match up.as_str() {
@@ -257,6 +270,7 @@ pub fn build_manifest_choices(st: &PlayerUiState) -> (String, String, Vec<Choice
     let active_urls = m.effective_uncensor_manifest_urls();
     let mut options = Vec::new();
 
+    let enabled = m.prefer_original_tracks;
     for preset in KNOWN_UNCENSOR_MANIFESTS {
         let is_on = active_urls.iter().any(|u| u == preset.url);
         let status = st
@@ -264,10 +278,16 @@ pub fn build_manifest_choices(st: &PlayerUiState) -> (String, String, Vec<Choice
             .iter()
             .find(|(u, _, _)| u == preset.url);
         let label = if is_on {
-            match status {
-                Some((_, _, Some(_))) => format!("{} · ошибка (нажмите, чтобы убрать)", preset.name),
-                Some((_, cnt, None)) if *cnt > 0 => format!("{} · {} тр.", preset.name, cnt),
-                _ => format!("{} · подключена", preset.name),
+            if !enabled {
+                format!("{} · пауза (автоподбор выкл)", preset.name)
+            } else {
+                match status {
+                    Some((_, _, Some(_))) => {
+                        format!("{} · ошибка (нажмите, чтобы убрать)", preset.name)
+                    }
+                    Some((_, cnt, None)) if *cnt > 0 => format!("{} · {} тр.", preset.name, cnt),
+                    _ => format!("{} · подключена", preset.name),
+                }
             }
         } else {
             format!("+ {} ({})", preset.name, preset.hint)
@@ -288,10 +308,14 @@ pub fn build_manifest_choices(st: &PlayerUiState) -> (String, String, Vec<Choice
             .iter()
             .find(|(u, _, _)| u == url);
         let short = truncate_chars(url, 32);
-        let label = match status {
-            Some((_, _, Some(_))) => format!("Своя: {short} · ошибка"),
-            Some((_, cnt, None)) if *cnt > 0 => format!("Своя: {short} · {cnt} тр."),
-            _ => format!("Своя: {short}"),
+        let label = if !enabled {
+            format!("Своя: {short} · пауза")
+        } else {
+            match status {
+                Some((_, _, Some(_))) => format!("Своя: {short} · ошибка"),
+                Some((_, cnt, None)) if *cnt > 0 => format!("Своя: {short} · {cnt} тр."),
+                _ => format!("Своя: {short}"),
+            }
         };
         options.push(ChoiceEntry::new(
             ChoiceValue::UncensorToggleManifest(url.clone()),
@@ -321,6 +345,11 @@ pub fn build_manifest_choices(st: &PlayerUiState) -> (String, String, Vec<Choice
 
     let hint = if active_urls.is_empty() {
         "Внешние базы поддерживаются сторонними людьми, не Noctune. Аудиофайлы не проверяются — подключайте на свой риск.".to_owned()
+    } else if !enabled {
+        format!(
+            "Сохранено баз: {}. Автоподбор выключен (базы выгружены из памяти) — включите модуль или нажмите «Обновить».",
+            active_urls.len()
+        )
     } else {
         format!(
             "Подключено баз: {} · уникальных треков: {}. Нажмите на активную базу, чтобы отключить её.",
@@ -338,7 +367,7 @@ pub fn build_manifest_confirm_choices(
 ) -> (String, String, Vec<ChoiceEntry>) {
     (
         format!("Подключить «{}»?", truncate_chars(name, 28)),
-        "Внимание: внешняя база поддерживается сторонними людьми, а не Noctune. Аудиофайлы по этим ссылкам не проверяются — внутри может быть мат, перезаливы или посторонний звук, а зеркала могут отвалиться. Подключайте на свой риск.".to_owned(),
+        "Внешняя база поддерживается не Noctune. Аудио по ссылкам не проверяется (возможны перезаливы или ошибки зеркал). Подключайте на свой риск.".to_owned(),
         vec![ChoiceEntry::new(
             ChoiceValue::UncensorConfirmManifest(url),
             "Понял, подключить базу",
@@ -395,9 +424,15 @@ pub fn build_local_dir_choices(st: &PlayerUiState) -> (String, String, Vec<Choic
         "Вставить путь папки из буфера",
         false,
     ));
+    #[cfg(target_os = "android")]
+    options.push(ChoiceEntry::new(
+        ChoiceValue::RequestAudioStoragePermission,
+        "Разрешить доступ к аудиофайлам (Android)",
+        false,
+    ));
 
     let hint = format!(
-        "Текущая папка: {active_str}. Поддерживаются .flac, .mp3, .m4a, .aac, .ogg, .opus, .wav."
+        "Папка: {active_str}. Форматы: .flac, .mp3, .m4a, .ogg, .wav."
     );
     ("Папка локальных файлов".to_owned(), hint, options)
 }
@@ -551,23 +586,73 @@ pub fn build_track_versions_choices(
     let mut options = Vec::new();
 
     if status.can_revert() {
-        let pin_original = matches!(
-            status,
-            TrackUncensorStatus::ActiveBadge(_) | TrackUncensorStatus::ManifestAvailable
-        );
-        let revert_label = match status {
-            TrackUncensorStatus::PinnedOriginal => "Снять закрепление исходной версии",
-            TrackUncensorStatus::LocalFile(_) => "Убрать локальный файл (вернуть исходную)",
-            _ => "Вернуть исходную версию",
-        };
-        options.push(ChoiceEntry::new(
-            ChoiceValue::UncensorRevertTrack {
-                track_id: track.id.clone(),
-                pin_original,
-            },
-            revert_label,
-            false,
-        ));
+        match &status {
+            TrackUncensorStatus::PinnedOriginal => {
+                options.push(ChoiceEntry::new(
+                    ChoiceValue::UncensorRevertTrack {
+                        track_id: track.id.clone(),
+                        pin_original: false,
+                    },
+                    "Снять закрепление исходной версии",
+                    false,
+                ));
+            }
+            TrackUncensorStatus::LocalFile(_) => {
+                options.push(ChoiceEntry::new(
+                    ChoiceValue::UncensorRevertTrack {
+                        track_id: track.id.clone(),
+                        pin_original: m.prefer_original_tracks,
+                    },
+                    if m.prefer_original_tracks {
+                        "Убрать файл и закрепить исходную"
+                    } else {
+                        "Убрать локальный файл (вернуть исходную)"
+                    },
+                    false,
+                ));
+                if m.prefer_original_tracks {
+                    options.push(ChoiceEntry::new(
+                        ChoiceValue::UncensorRevertTrack {
+                            track_id: track.id.clone(),
+                            pin_original: false,
+                        },
+                        "Убрать файл (оставить автоподбор)",
+                        false,
+                    ));
+                }
+            }
+            TrackUncensorStatus::ManualCatalog { .. } => {
+                options.push(ChoiceEntry::new(
+                    ChoiceValue::UncensorRevertTrack {
+                        track_id: track.id.clone(),
+                        pin_original: m.prefer_original_tracks,
+                    },
+                    "Вернуть исходную версию",
+                    false,
+                ));
+                if m.prefer_original_tracks {
+                    options.push(ChoiceEntry::new(
+                        ChoiceValue::UncensorRevertTrack {
+                            track_id: track.id.clone(),
+                            pin_original: false,
+                        },
+                        "Сбросить выбор (включить автоподбор)",
+                        false,
+                    ));
+                }
+            }
+            TrackUncensorStatus::ActiveBadge(_) | TrackUncensorStatus::ManifestAvailable => {
+                options.push(ChoiceEntry::new(
+                    ChoiceValue::UncensorRevertTrack {
+                        track_id: track.id.clone(),
+                        pin_original: true,
+                    },
+                    "Вернуть исходную версию",
+                    false,
+                ));
+            }
+            TrackUncensorStatus::None => {}
+        }
     }
 
     let search_note = match candidates {
@@ -674,6 +759,14 @@ pub fn build_local_files_choices(
         ));
     }
 
+    #[cfg(target_os = "android")]
+    if scan_error.is_some() {
+        options.push(ChoiceEntry::new(
+            ChoiceValue::RequestAudioStoragePermission,
+            "Разрешить доступ к аудиофайлам (Android)",
+            false,
+        ));
+    }
     options.push(ChoiceEntry::new(
         ChoiceValue::UncensorPasteLocalForTrack(track.clone()),
         "Вставить путь к файлу из буфера",
@@ -693,11 +786,11 @@ pub fn build_local_files_choices(
     let dir_disp = dir.display();
     let hint = if let Some(err) = scan_error {
         format!(
-            "Нет доступа к {dir_disp} ({err}). Используйте папку Noctune (local_audio) или вставьте путь из буфера."
+            "Нет доступа к {dir_disp} ({err}). Разрешите доступ к аудио или выберите папку Noctune (local_audio)."
         )
     } else if found_count == 0 {
         format!(
-            "В папке {dir_disp} пока нет аудиофайлов (.flac, .mp3, .m4a, .ogg, .opus, .wav). Скопируйте файл туда или вставьте путь из буфера."
+            "В {dir_disp} нет аудиофайлов (.flac, .mp3, .m4a, .ogg, .wav). Скопируйте файл туда или вставьте путь."
         )
     } else {
         format!(
@@ -857,7 +950,7 @@ mod tests {
             .iter()
             .any(|o| matches!(o.value, ChoiceValue::UncensorRevertTrack { .. })));
 
-        // When overridden, revert option appears first
+        // When overridden with auto-uncensor off, revert unpins directly
         st.settings
             .modules
             .uncensor_track_overrides
@@ -871,11 +964,31 @@ mod tests {
             } if track_id == "10"
         ));
 
+        // When auto-uncensor is ON, "Вернуть исходную версию" pins original so auto-uncensor
+        // doesn't immediately re-substitute the track on the first tap.
+        st.settings.modules.prefer_original_tracks = true;
+        let (_, _, opts_auto) = build_track_versions_choices(&st, &track, Ok(Vec::new()));
+        assert!(matches!(
+            opts_auto[0].value,
+            ChoiceValue::UncensorRevertTrack {
+                ref track_id,
+                pin_original: true
+            } if track_id == "10"
+        ));
+        assert!(matches!(
+            opts_auto[1].value,
+            ChoiceValue::UncensorRevertTrack {
+                ref track_id,
+                pin_original: false
+            } if track_id == "10"
+        ));
+
         // Local files empty and populated
         let dir = PathBuf::from("/tmp/noctune-audio");
         let (_, empty_hint, empty_opts) =
             build_local_files_choices(&st, &track, &dir, Vec::new(), None);
-        assert!(empty_hint.contains("пока нет аудиофайлов"));
+        assert!(empty_hint.contains("нет аудиофайлов"));
+        assert!(!empty_hint.contains(".opus"));
         assert!(!empty_opts.is_empty());
 
         let files = vec![LocalAudioFile {

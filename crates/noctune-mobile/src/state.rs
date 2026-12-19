@@ -237,6 +237,7 @@ pub enum ChoiceValue {
     CopyLocalAudioDir(String),
     ScanLocalAudioDir,
     OpenLocalAudioDirPicker,
+    RequestAudioStoragePermission,
     UncensorSearchTrack(Track),
     UncensorApplyCatalog {
         track_id: String,
@@ -607,6 +608,8 @@ pub struct PlaybackStamp {
     pub current_cover_path: Option<PathBuf>,
     pub current_track_uncensor_badge: Option<String>,
     pub uncensor_overrides_len: usize,
+    pub prefer_original_tracks: bool,
+    pub uncensor_manifest_count: usize,
 }
 
 impl PlaybackStamp {
