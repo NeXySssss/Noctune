@@ -427,16 +427,28 @@ echo "  Signing:   $SIGN_MODE"
 if [[ "$XCODE_MODE" -eq 1 ]]; then
     PROJ_DIR="$TARGET_DIR/NoctuneXcode"
     echo "==> Generating Xcode wrapper project: $PROJ_DIR/Noctune.xcodeproj"
-    python3 - "$ROOT" "$PROJ_DIR" "$APP_DIR" "$BUNDLE_ID" "$PROFILE" <<'PY'
-import os, plistlib, shutil, sys
+    python3 - "$ROOT" "$PROJ_DIR" "$APP_DIR" "$SRC_BIN" "$BUNDLE_ID" "$PROFILE" <<'PY'
+import os, plistlib, re, shutil, sys
 from pathlib import Path
 
 root = Path(sys.argv[1])
 proj_dir = Path(sys.argv[2])
 app_dir = Path(sys.argv[3])
-bundle_id = sys.argv[4]
-profile = sys.argv[5]
+src_bin = Path(sys.argv[4])
+bundle_id = sys.argv[5]
+profile = sys.argv[6]
 cfg_name = "Debug" if profile == "debug" else "Release"
+
+existing_team = None
+old_pbx = proj_dir / "Noctune.xcodeproj/project.pbxproj"
+if old_pbx.is_file():
+    m = re.search(r'DEVELOPMENT_TEAM\s*=\s*"?([A-Z0-9]+)"?\s*;', old_pbx.read_text(errors="ignore"))
+    if m:
+        existing_team = m.group(1)
+    m_bid = re.search(r'PRODUCT_BUNDLE_IDENTIFIER\s*=\s*"?([^";]+)"?\s*;', old_pbx.read_text(errors="ignore"))
+    if m_bid and bundle_id == "ru.nexys.noctune":
+        bundle_id = m_bid.group(1)
+team_line = f'\t\t\t\tDEVELOPMENT_TEAM = {existing_team};\n' if existing_team else ''
 
 if proj_dir.exists():
     shutil.rmtree(proj_dir)
@@ -448,6 +460,7 @@ with open(root / "crates/noctune-mobile/packaging/ios/Info.plist", "rb") as f:
 d["CFBundleIdentifier"] = "$(PRODUCT_BUNDLE_IDENTIFIER)"
 d["CFBundleExecutable"] = "$(EXECUTABLE_NAME)"
 d["CFBundleInfoDictionaryVersion"] = "6.0"
+d.pop("UIDeviceFamily", None)
 with open(proj_dir / "Noctune/Info.plist", "wb") as f:
     plistlib.dump(d, f, fmt=plistlib.FMT_XML)
 
@@ -457,16 +470,20 @@ shutil.copytree(
 )
 
 app_dir_escaped = str(app_dir).replace("\\", "\\\\").replace('"', '\\"')
+src_bin_escaped = str(src_bin).replace("\\", "\\\\").replace('"', '\\"')
 shell_script = (
     "set -euo pipefail\\n"
+    f'SRC_BIN=\\"{src_bin_escaped}\\"\\n'
     f'SRC_APP=\\"{app_dir_escaped}\\"\\n'
     'DST_APP=\\"${TARGET_BUILD_DIR}/${WRAPPER_NAME}\\"\\n'
-    'if [[ ! -f \\"$SRC_APP/noctune-mobile\\" ]]; then\\n'
-    '  echo \\"error: Prebuilt Noctune binary missing at $SRC_APP/noctune-mobile\\" >&2\\n'
+    'if [[ ! -f \\"$SRC_BIN\\" ]]; then\\n'
+    '  echo \\"error: Prebuilt Noctune binary missing at $SRC_BIN\\" >&2\\n'
     '  exit 1\\n'
     'fi\\n'
-    'cp -f \\"$SRC_APP/noctune-mobile\\" \\"$DST_APP/${EXECUTABLE_NAME}\\"\\n'
+    'mkdir -p \\"$DST_APP\\"\\n'
+    'cp -f \\"$SRC_BIN\\" \\"$DST_APP/${EXECUTABLE_NAME}\\"\\n'
     'chmod 755 \\"$DST_APP/${EXECUTABLE_NAME}\\"\\n'
+    'codesign --remove-signature \\"$DST_APP/${EXECUTABLE_NAME}\\" 2>/dev/null || true\\n'
     'rm -rf \\"$DST_APP/makepad\\"\\n'
     'cp -R \\"$SRC_APP/makepad\\" \\"$DST_APP/makepad\\"\\n'
     'for f in AppIcon60x60@2x.png AppIcon60x60@3x.png AppIcon76x76@2x~ipad.png AppIcon83.5x83.5@2x~ipad.png; do\\n'
@@ -525,8 +542,8 @@ pbx = f'''// !$*UTF8*$!
 			isa = PBXNativeTarget;
 			buildConfigurationList = AA0000070000000000000002 /* Build configuration list for PBXNativeTarget "Noctune" */;
 			buildPhases = (
-				AA0000050000000000000001 /* Resources */,
 				AA0000060000000000000001 /* Copy Prebuilt Noctune Binary & Makepad Assets */,
+				AA0000050000000000000001 /* Resources */,
 			);
 			buildRules = (
 			);
@@ -583,14 +600,15 @@ pbx = f'''// !$*UTF8*$!
 /* Begin PBXShellScriptBuildPhase section */
 		AA0000060000000000000001 /* Copy Prebuilt Noctune Binary & Makepad Assets */ = {{
 			isa = PBXShellScriptBuildPhase;
-			alwaysOutOfDate = 1;
 			buildActionMask = 2147483647;
 			files = (
 			);
 			inputPaths = (
+				"{src_bin_escaped}",
 			);
 			name = "Copy Prebuilt Noctune Binary & Makepad Assets";
 			outputPaths = (
+				"$(TARGET_BUILD_DIR)/$(EXECUTABLE_PATH)",
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/bash;
@@ -631,7 +649,7 @@ pbx = f'''// !$*UTF8*$!
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 43;
-				EXECUTABLE_NAME = "noctune-mobile";
+{team_line}				EXECUTABLE_NAME = "noctune-mobile";
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = Noctune/Info.plist;
 				MARKETING_VERSION = 0.8.1;
@@ -647,7 +665,7 @@ pbx = f'''// !$*UTF8*$!
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 43;
-				EXECUTABLE_NAME = "noctune-mobile";
+{team_line}				EXECUTABLE_NAME = "noctune-mobile";
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = Noctune/Info.plist;
 				MARKETING_VERSION = 0.8.1;
