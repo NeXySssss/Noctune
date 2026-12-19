@@ -964,11 +964,11 @@ script_mod! {
                 draw_bg.border_radius: 4.0
                 draw_bg.border_size: 1.0
                 draw_bg.border_color: #xffffff22
-                RoundedView{ width: 20 height: 3 draw_bg.color: #xf3efe8 draw_bg.border_radius: 0.75 }
+                title_bar := RoundedView{ width: 20 height: 3 draw_bg.color: #xf3efe8 draw_bg.border_radius: 0.75 }
                 accent_bar := RoundedView{ width: Fill height: 2.5 draw_bg.color: #xff6b2c draw_bg.border_radius: 0.5 }
-                RoundedView{ width: Fill height: 15 draw_bg.color: #x141418 draw_bg.border_radius: 2.0 }
+                card_bg := RoundedView{ width: Fill height: 15 draw_bg.color: #x141418 draw_bg.border_radius: 2.0 }
                 Filler{}
-                RoundedView{ width: Fill height: 8 draw_bg.color: #xf3efe8 draw_bg.border_radius: 2.0 }
+                dock_bg := RoundedView{ width: Fill height: 8 draw_bg.color: #xf3efe8 draw_bg.border_radius: 2.0 }
             }
 
             preview_classic := RoundedView{
@@ -980,11 +980,11 @@ script_mod! {
                 draw_bg.border_radius: 4.0
                 draw_bg.border_size: 1.0
                 draw_bg.border_color: #x2c2c38
-                RoundedView{ width: 22 height: 3 draw_bg.color: #xffffff draw_bg.border_radius: 0.75 }
+                title_bar := RoundedView{ width: 22 height: 3 draw_bg.color: #xffffff draw_bg.border_radius: 0.75 }
                 accent_bar := RoundedView{ width: Fill height: 12 draw_bg.color: #xffcc00 draw_bg.border_radius: 3.0 }
-                RoundedView{ width: Fill height: 12 draw_bg.color: #x1e212b draw_bg.border_radius: 2.5 }
+                card_bg := RoundedView{ width: Fill height: 12 draw_bg.color: #x1e212b draw_bg.border_radius: 2.5 }
                 Filler{}
-                RoundedView{ width: Fill height: 6 draw_bg.color: #x232328 draw_bg.border_radius: 2.0 }
+                dock_bg := RoundedView{ width: Fill height: 6 draw_bg.color: #x232328 draw_bg.border_radius: 2.0 }
             }
 
             View{
@@ -1015,7 +1015,7 @@ script_mod! {
 
             check_icon := View{
                 visible: false width: Fit height: Fit
-                mod.widgets.IconCheck{}
+                mod.widgets.ClassicIconCheck{}
             }
         }
         press_pad := mod.widgets.TouchPad{ width: Fill height: Fill radius: 7.0 }
