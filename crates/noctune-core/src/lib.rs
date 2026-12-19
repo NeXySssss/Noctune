@@ -112,7 +112,10 @@ impl PlayerCore {
         bus_suffix: Option<&str>,
         enable_tray: bool,
     ) -> Result<(Arc<Self>, mpsc::UnboundedReceiver<CoreNotification>)> {
-        let settings = AppSettings::load();
+        let mut settings = AppSettings::load();
+        if settings.migrate_mobile_audio_defaults(cfg!(target_os = "android")) {
+            let _ = settings.save();
+        }
         let sync_cfg = CloudSyncConfig::load();
         let cloud_sync_status = CloudSyncStatus {
             backend: sync_cfg.backend,
@@ -173,10 +176,10 @@ impl PlayerCore {
             tokio::spawn(async move {
                 while let Some((uid, session)) = writes.recv().await {
                     let _ = tokio::task::spawn_blocking(move || {
-                        if session.wave_active {
-                            if let Err(e) = session.save_path(saved_queue_path(uid, true)) {
-                                tracing::warn!("Could not save wave: {e}");
-                            }
+                        if session.wave_active
+                            && let Err(e) = session.save_path(saved_queue_path(uid, true))
+                        {
+                            tracing::warn!("Could not save wave: {e}");
                         }
                         if let Err(e) = session.save_path(saved_queue_path(uid, false)) {
                             tracing::warn!("Could not checkpoint playback: {e}");

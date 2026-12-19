@@ -134,18 +134,21 @@ impl NoctuneApiClient {
         Ok(status)
     }
 
-    /// Fetch signed `encraw` download info for a track at the requested quality.
-    pub async fn get_file_info(&self, track_id: &str, quality: AudioQuality) -> Result<DownloadFileInfo> {
+    async fn request_file_info(
+        &self,
+        track_id: &str,
+        quality_str: &str,
+        codecs: &[&str],
+    ) -> Result<DownloadFileInfo> {
         let ts = Utc::now().timestamp();
-        let codecs = quality.codecs();
         let transport = "encraw";
-        let sign = sign_get_file_info(ts, track_id, quality.api_str(), codecs, transport);
+        let sign = sign_get_file_info(ts, track_id, quality_str, codecs, transport);
         let codecs_csv = codecs.join(",");
 
         let rb = self.request(Method::GET, "get-file-info").query(&[
             ("ts", ts.to_string()),
             ("trackId", track_id.to_string()),
-            ("quality", quality.api_str().to_string()),
+            ("quality", quality_str.to_string()),
             ("codecs", codecs_csv),
             ("transports", transport.to_string()),
             ("sign", sign),
@@ -153,6 +156,25 @@ impl NoctuneApiClient {
 
         let resp: GetFileInfoResponse = self.send_json(rb).await?;
         Ok(resp.download_info)
+    }
+
+    /// Fetch signed `encraw` download info for a track at the requested quality.
+    /// Avoids HE-AAC (SBR) on primary requests because Symphonia's AAC decoder drops SBR highs,
+    /// falling back to HE-AAC only when no FLAC/AAC-LC/MP3 stream is available.
+    pub async fn get_file_info(&self, track_id: &str, quality: AudioQuality) -> Result<DownloadFileInfo> {
+        let codecs = quality.codecs();
+        match self.request_file_info(track_id, quality.api_str(), codecs).await {
+            Ok(info) => Ok(info),
+            Err(primary_err) => {
+                let fallback = quality.fallback_codecs();
+                if fallback == codecs {
+                    return Err(primary_err);
+                }
+                self.request_file_info(track_id, quality.api_str(), fallback)
+                    .await
+                    .map_err(|_| primary_err)
+            }
+        }
     }
 
     pub async fn get_liked_track_ids(&self) -> Result<LikesLibrary> {

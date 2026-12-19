@@ -1178,8 +1178,15 @@ impl PlayerCore {
     pub fn import_backup_from_path(&self, path: PathBuf) -> Result<()> {
         let raw = std::fs::read_to_string(&path)
             .with_context(|| format!("Failed to read backup file {}", path.display()))?;
-        let backup: NoctuneBackup =
+        let mut backup: NoctuneBackup =
             serde_json::from_str(&raw).context("Invalid Noctune backup JSON")?;
+
+        let vol = if cfg!(target_os = "android") {
+            1.0
+        } else {
+            backup.settings.volume.clamp(0.0, 1.0)
+        };
+        backup.settings.volume = vol;
 
         self.cache
             .import_tags_and_ratings(&backup.track_tags, &backup.track_ratings)?;
@@ -1199,7 +1206,6 @@ impl PlayerCore {
             beatmatch: backup.settings.dj_beatmatch,
         };
 
-        let vol = backup.settings.volume.clamp(0.0, 1.0);
         let muted = backup.settings.muted;
         let eq = backup.settings.eq.clone();
         let norm = backup.settings.normalization;

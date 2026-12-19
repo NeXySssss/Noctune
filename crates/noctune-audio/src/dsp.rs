@@ -307,20 +307,24 @@ impl Biquad {
     }
 }
 
+/// Ceiling where the stereo-linked peak limiter and protective ceiling engage (-0.13 dBFS).
+/// All normal mastered audio up to -0.13 dBFS passes 100% bit-transparently (0.000% THD).
+const LIMITER_THRESHOLD: f32 = 0.985;
+const LIMITER_HEADROOM: f32 = 0.005; // 0.985 + 0.005 = 0.990 <= 0.99 < 1.0
+const LIMITER_RELEASE_SECS: f32 = 0.100;
+
 #[inline]
 fn soft_limit(x: f32) -> f32 {
     if !x.is_finite() {
         return 0.0;
     }
-    const KNEE: f32 = 0.78;
-    const HEADROOM: f32 = 0.205; // 0.78 + 0.205 = 0.985 <= 0.99 < 1.0
     let ax = x.abs();
-    if ax <= KNEE {
+    if ax <= LIMITER_THRESHOLD {
         x
     } else {
-        // C1-smooth protective tanh soft-knee starting at 0.78, asymptotic < 0.99
-        let excess = (ax - KNEE) / HEADROOM;
-        x.signum() * (KNEE + HEADROOM * excess.tanh())
+        // C1-smooth safety catch above -0.13 dBFS, asymptotic <= 0.99
+        let excess = (ax - LIMITER_THRESHOLD) / LIMITER_HEADROOM;
+        x.signum() * (LIMITER_THRESHOLD + LIMITER_HEADROOM * excess.tanh())
     }
 }
 
@@ -336,6 +340,8 @@ pub struct DspProcessor {
     /// Instant 8 ms pause/play envelope (0.0 = paused, 1.0 = playing)
     play_env: f32,
     play_target: f32,
+    /// Stereo-linked transparent peak limiter gain (1.0 when below -0.13 dBFS).
+    limiter_gain: f32,
     /// Fractional accumulator for source-frame position tracking under non-1.0 playback speed.
     source_frame_accum: f64,
 }
@@ -353,13 +359,15 @@ impl DspProcessor {
             target_gain: gain,
             play_env: 0.0,
             play_target: 0.0,
+            limiter_gain: 1.0,
             source_frame_accum: 0.0,
         }
     }
 
-    /// Reset the play/pause fade envelope to zero so route switches fade in cleanly without pops.
+    /// Reset the play/pause fade envelope and peak limiter so route/track switches fade in cleanly.
     pub fn reset_play_env(&mut self) {
         self.play_env = 0.0;
+        self.limiter_gain = 1.0;
     }
 
     pub fn set_volume(&mut self, vol: f32, muted: bool) {
@@ -427,10 +435,13 @@ impl DspProcessor {
         }
     }
 
-    /// Stage 2: Apply smooth 10 ms volume ramp, 8 ms play/pause envelope, and soft-clip safety.
+    /// Stage 2: Apply smooth 10 ms volume ramp, 8 ms play/pause envelope, and transparent
+    /// stereo-linked peak limiting (0.000% THD below -0.13 dBFS, clean gain reduction on overdrive).
     pub fn apply_output_gain(&mut self, samples: &mut [f32]) {
         let vol_step = 1.0 / (self.sample_rate * 0.010).max(1.0);
         let env_step = 1.0 / (self.sample_rate * 0.008).max(1.0);
+        let release_coeff =
+            1.0 - (-1.0 / (self.sample_rate * LIMITER_RELEASE_SECS).max(1.0)).exp();
 
         for frame in samples.as_chunks_mut::<2>().0 {
             let diff_g = self.target_gain - self.current_gain;
@@ -448,8 +459,36 @@ impl DspProcessor {
             }
 
             let total_gain = self.current_gain * self.play_env;
-            frame[0] = soft_limit(frame[0] * total_gain);
-            frame[1] = soft_limit(frame[1] * total_gain);
+            let l = frame[0] * total_gain;
+            let r = frame[1] * total_gain;
+            if !l.is_finite() || !r.is_finite() {
+                frame[0] = 0.0;
+                frame[1] = 0.0;
+                continue;
+            }
+
+            let peak = l.abs().max(r.abs());
+            let needed = if peak > LIMITER_THRESHOLD {
+                LIMITER_THRESHOLD / peak
+            } else {
+                1.0
+            };
+            if needed < self.limiter_gain {
+                self.limiter_gain = needed;
+            } else if self.limiter_gain < 1.0 {
+                self.limiter_gain += (needed - self.limiter_gain) * release_coeff;
+                if needed >= 1.0 && (1.0 - self.limiter_gain) < 1e-5 {
+                    self.limiter_gain = 1.0;
+                }
+            }
+
+            if self.limiter_gain == 1.0 {
+                frame[0] = l;
+                frame[1] = r;
+            } else {
+                frame[0] = soft_limit(l * self.limiter_gain);
+                frame[1] = soft_limit(r * self.limiter_gain);
+            }
         }
     }
 
@@ -569,6 +608,94 @@ mod tests {
         assert!(
             buf.iter().all(|s| s.abs() <= max_expected),
             "sample-0 gain spike detected: max_expected={max_expected}, got={buf:?}"
+        );
+    }
+
+    #[test]
+    fn test_unity_playback_is_bit_transparent_up_to_full_mastered_peaks() {
+        let mut dsp = DspProcessor::new(OUTPUT_SAMPLE_RATE, 1.0);
+        dsp.set_playing(true);
+
+        // Warm up the 8 ms play/pause envelope
+        let mut warmup = vec![0.0f32; 1024];
+        dsp.process_interleaved(&mut warmup);
+
+        // Mastered stereo music with strong -0.2 dBFS peaks (0.977): bass + treble two-tone
+        // must pass completely untouched (0.000% THD, 0.000% IMD, zero stereo shift).
+        let frames = 2048usize;
+        let mut original = Vec::with_capacity(frames * 2);
+        for n in 0..frames {
+            let t = n as f32 / OUTPUT_SAMPLE_RATE as f32;
+            let l = 0.67 * (2.0 * PI * 60.0 * t).sin() + 0.30 * (2.0 * PI * 3000.0 * t).sin();
+            let r = 0.50 * (2.0 * PI * 110.0 * t).sin() + 0.45 * (2.0 * PI * 5000.0 * t).sin();
+            original.push(l);
+            original.push(r);
+        }
+        let mut processed = original.clone();
+        dsp.process_interleaved(&mut processed);
+
+        let max_err = original
+            .iter()
+            .zip(processed.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_err < 1e-6,
+            "expected transparent pass-through up to -0.13 dBFS, got max_err={max_err}"
+        );
+    }
+
+    #[test]
+    fn test_stereo_linked_limiter_preserves_pan_and_low_thd_under_eq_overdrive() {
+        let mut dsp = DspProcessor::new(OUTPUT_SAMPLE_RATE, 1.0);
+        dsp.set_playing(true);
+
+        // Warm up envelope + let limiter settle on an asymmetric +6 dBFS stereo sine
+        // (left = 2.0, right = 1.0 -> L/R ratio must remain 2:1!).
+        let warmup_frames = 4096usize;
+        let eval_frames = 4096usize;
+        let mut buf = Vec::with_capacity((warmup_frames + eval_frames) * 2);
+        for n in 0..(warmup_frames + eval_frames) {
+            let s = (2.0 * PI * 16.0 * n as f32 / eval_frames as f32).sin();
+            buf.push(2.0 * s);
+            buf.push(1.0 * s);
+        }
+        dsp.process_interleaved(&mut buf);
+
+        let tail = &buf[warmup_frames * 2..];
+        let mut peak_l = 0.0f32;
+        let mut peak_r = 0.0f32;
+        for frame in tail.as_chunks::<2>().0 {
+            assert!(frame[0].is_finite() && frame[0].abs() <= 0.99);
+            assert!(frame[1].is_finite() && frame[1].abs() <= 0.99);
+            peak_l = peak_l.max(frame[0].abs());
+            peak_r = peak_r.max(frame[1].abs());
+        }
+        // Stereo-linked limiting preserves exact 2:1 channel ratio
+        let ratio = peak_l / peak_r.max(1e-6);
+        assert!(
+            (ratio - 2.0).abs() < 0.02,
+            "stereo-linked limiter must preserve L/R balance (expected ~2.0, got {ratio:.3})"
+        );
+
+        // Verify low THD (< 1.5%, compared to >23% with a memoryless 0.78 tanh waveshaper!)
+        let dft_mag = |harmonic: usize| -> f32 {
+            let k = harmonic * 16;
+            let mut re = 0.0f32;
+            let mut im = 0.0f32;
+            for (n, frame) in tail.as_chunks::<2>().0.iter().enumerate() {
+                let ang = 2.0 * PI * (k * n) as f32 / eval_frames as f32;
+                re += frame[0] * ang.cos();
+                im += frame[0] * ang.sin();
+            }
+            (re * re + im * im).sqrt() * 2.0 / eval_frames as f32
+        };
+        let f1 = dft_mag(1);
+        let harm_sq: f32 = (2..=9).map(|h| dft_mag(h).powi(2)).sum();
+        let thd_pct = 100.0 * harm_sq.sqrt() / f1.max(1e-9);
+        assert!(
+            thd_pct < 1.5,
+            "expected clean envelope limiting THD < 1.5% at +6 dBFS overdrive, got {thd_pct:.3}%"
         );
     }
 }

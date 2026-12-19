@@ -56,19 +56,29 @@ impl AudioQuality {
         }
     }
 
+    /// Primary codecs decoded with full bandwidth by Symphonia (no HE-AAC/SBR, because
+    /// Symphonia 0.5's pure-Rust AAC decoder ignores SBR extension payloads and drops highs).
     pub fn codecs(self) -> &'static [&'static str] {
+        match self {
+            Self::Lossless => &["flac", "flac-mp4", "aac-mp4", "aac", "mp3"],
+            Self::High => &["aac-mp4", "aac", "mp3"],
+            Self::Standard => &["aac-mp4", "aac", "mp3"],
+        }
+    }
+
+    /// Last-resort fallback codec list (includes HE-AAC only if a track has no FLAC/AAC-LC/MP3).
+    pub fn fallback_codecs(self) -> &'static [&'static str] {
         match self {
             Self::Lossless => &[
                 "flac",
                 "flac-mp4",
-                "aac",
                 "aac-mp4",
-                "he-aac",
-                "he-aac-mp4",
+                "aac",
                 "mp3",
+                "he-aac-mp4",
+                "he-aac",
             ],
-            Self::High => &["aac-mp4", "aac", "mp3", "he-aac-mp4", "he-aac"],
-            Self::Standard => &["he-aac-mp4", "he-aac", "aac", "mp3"],
+            Self::High | Self::Standard => &["aac-mp4", "aac", "mp3", "he-aac-mp4", "he-aac"],
         }
     }
 
@@ -76,7 +86,7 @@ impl AudioQuality {
         match self {
             Self::Lossless => "Lossless (FLAC)",
             Self::High => "Высокое (AAC / 320)",
-            Self::Standard => "Экономное (HE-AAC)",
+            Self::Standard => "Экономное (AAC / MP3)",
         }
     }
 }
@@ -1664,5 +1674,22 @@ mod tests {
                 remainder_days: Some(165),
             }
         );
+    }
+
+    #[test]
+    fn audio_quality_excludes_he_aac_from_primary_codecs() {
+        for q in [
+            super::AudioQuality::Lossless,
+            super::AudioQuality::High,
+            super::AudioQuality::Standard,
+        ] {
+            assert!(
+                q.codecs().iter().all(|c| !c.contains("he-aac")),
+                "{q:?} must not request HE-AAC in primary codecs: {:?}",
+                q.codecs()
+            );
+            assert!(q.codecs().contains(&"mp3"));
+            assert!(q.fallback_codecs().contains(&"he-aac-mp4"));
+        }
     }
 }

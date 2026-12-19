@@ -359,6 +359,8 @@ pub struct AppSettings {
     pub mobile_alternate_theme: Option<(String, String)>,
     pub mobile_follow_lyrics: bool,
     pub mobile_lyrics_offset_ms: i32,
+    #[serde(default)]
+    pub mobile_audio_profile: u8,
     pub last_fireworks_year: Option<i32>,
     pub sidebar_width: f32,
     pub right_panel_width: f32,
@@ -402,6 +404,22 @@ impl AppSettings {
     pub fn playback_volume(&self, android: bool) -> f32 {
         if android && self.volume == 0.15 { 1.0 } else { self.volume }
     }
+
+    /// One-time migration for Android installs upgrading from legacy desktop defaults
+    /// (`normalization = true` at -14 LUFS, which attenuates modern tracks 6–8 dB below
+    /// official Yandex Music, and desktop software `volume = 0.15`).
+    /// Preserves any subsequent user choice once `mobile_audio_profile >= 1`.
+    pub fn migrate_mobile_audio_defaults(&mut self, android: bool) -> bool {
+        if !android || self.mobile_audio_profile >= 1 {
+            return false;
+        }
+        self.mobile_audio_profile = 1;
+        self.normalization = false;
+        if self.volume == 0.15 {
+            self.volume = 1.0;
+        }
+        true
+    }
 }
 
 impl Default for AppSettings {
@@ -413,7 +431,7 @@ impl Default for AppSettings {
             shuffle: false,
             smart_shuffle: false,
             repeat: RepeatMode::None,
-            normalization: true,
+            normalization: !cfg!(target_os = "android"),
             crossfade_secs: 0.0,
             dj_enabled: false,
             dj_style: "auto".to_string(),
@@ -447,6 +465,7 @@ impl Default for AppSettings {
             mobile_alternate_theme: None,
             mobile_follow_lyrics: true,
             mobile_lyrics_offset_ms: 180,
+            mobile_audio_profile: if cfg!(target_os = "android") { 1 } else { 0 },
             last_fireworks_year: None,
             sidebar_width: 274.0,
             right_panel_width: 302.0,
@@ -992,6 +1011,30 @@ mod tests {
         assert_eq!(settings.playback_volume(false), 0.15);
         settings.volume = 0.0;
         assert_eq!(settings.playback_volume(true), 0.0);
+    }
+
+    #[test]
+    fn android_audio_profile_migrates_legacy_normalization_once_and_respects_user_toggle() {
+        // Legacy mobile settings.json saved from older builds with desktop defaults
+        let mut legacy: AppSettings =
+            serde_json::from_str(r#"{"volume": 0.15, "normalization": true}"#).unwrap();
+        assert_eq!(legacy.mobile_audio_profile, 0);
+
+        // Desktop must never be touched by mobile migration
+        assert!(!legacy.migrate_mobile_audio_defaults(false));
+        assert!(legacy.normalization);
+        assert_eq!(legacy.volume, 0.15);
+
+        // First launch on Android migrates legacy defaults to match official Yandex Music loudness
+        assert!(legacy.migrate_mobile_audio_defaults(true));
+        assert_eq!(legacy.mobile_audio_profile, 1);
+        assert!(!legacy.normalization);
+        assert_eq!(legacy.volume, 1.0);
+
+        // If user explicitly re-enables normalization later, migration does NOT override it again
+        legacy.normalization = true;
+        assert!(!legacy.migrate_mobile_audio_defaults(true));
+        assert!(legacy.normalization);
     }
 
     #[test]

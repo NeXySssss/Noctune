@@ -6188,8 +6188,10 @@ version = "0.8.1"
 dependencies = [
  "anyhow",
  "cpal",
+ "jni 0.21.1",
  "libspa",
  "ndarray 0.15.6",
+ "ndk-context",
  "noctune-api",
  "parking_lot",
  "pipewire",

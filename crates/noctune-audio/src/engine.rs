@@ -531,6 +531,8 @@ struct ActiveDecoder {
     format: Box<dyn FormatReader>,
     decoder: Box<dyn symphonia::core::codecs::Decoder>,
     track_id_num: u32,
+    src_rate: u32,
+    sample_buf: Option<(u64, symphonia::core::audio::SignalSpec, SampleBuffer<f32>)>,
     resampler: Option<FftFixedInOut<f32>>,
     resamp_in_l: Vec<f32>,
     resamp_in_r: Vec<f32>,
@@ -589,6 +591,8 @@ impl ActiveDecoder {
             format,
             decoder,
             track_id_num,
+            src_rate,
+            sample_buf: None,
             resampler,
             resamp_in_l: Vec::with_capacity(4096),
             resamp_in_r: Vec::with_capacity(4096),
@@ -641,6 +645,38 @@ impl ActiveDecoder {
                     if e.kind() == std::io::ErrorKind::UnexpectedEof =>
                 {
                     self.eof = true;
+                    // Flush any buffered partial resampler tail so gapless transitions never clip the last ~23 ms.
+                    if let Some(ref mut rs) = self.resampler
+                        && !self.resamp_in_l.is_empty()
+                    {
+                        let remaining = self.resamp_in_l.len();
+                        let needed = rs.input_frames_next();
+                        self.resamp_scratch[0].clear();
+                        self.resamp_scratch[1].clear();
+                        self.resamp_scratch[0].append(&mut self.resamp_in_l);
+                        self.resamp_scratch[1].append(&mut self.resamp_in_r);
+                        self.resamp_scratch[0].resize(needed, 0.0);
+                        self.resamp_scratch[1].resize(needed, 0.0);
+                        if let Ok(out) = rs.process(&self.resamp_scratch, None)
+                            && out.len() == 2
+                        {
+                            let expected = ((remaining as f64 * f64::from(OUTPUT_SAMPLE_RATE)
+                                / f64::from(self.src_rate.max(1)))
+                            .round() as usize)
+                                .min(out[0].len());
+                            self.pending_out.clear();
+                            self.pending_offset = 0;
+                            self.pending_out.reserve(expected * 2);
+                            for i in 0..expected {
+                                self.pending_out.push(out[0][i]);
+                                self.pending_out.push(out[1][i]);
+                            }
+                            if !self.pending_out.is_empty() {
+                                self.decoded_frames += expected as u64;
+                                return Ok(true);
+                            }
+                        }
+                    }
                     return Ok(false);
                 }
                 Err(SymphoniaError::ResetRequired) => {
@@ -662,7 +698,41 @@ impl ActiveDecoder {
             };
             let spec = *decoded.spec();
             let channels = spec.channels.count().max(1);
-            let mut sbuf = SampleBuffer::<f32>::new(decoded.capacity() as u64, spec);
+            // If container probe omitted or disagreed with the true decoded sample rate
+            // (e.g. raw ADTS AAC or non-standard MP4 headers), rebuild the resampler to match.
+            if spec.rate > 0 && spec.rate != self.src_rate {
+                tracing::info!(
+                    "Updating decoder resampler sample rate {} -> {} Hz for track {}",
+                    self.src_rate,
+                    spec.rate,
+                    self.req.track_id
+                );
+                self.src_rate = spec.rate;
+                self.resamp_in_l.clear();
+                self.resamp_in_r.clear();
+                self.resampler = if self.src_rate != OUTPUT_SAMPLE_RATE {
+                    Some(FftFixedInOut::<f32>::new(
+                        self.src_rate as usize,
+                        OUTPUT_SAMPLE_RATE as usize,
+                        1024,
+                        2,
+                    )?)
+                } else {
+                    None
+                };
+            }
+
+            let cap = decoded.capacity() as u64;
+            let reuse_ok = self
+                .sample_buf
+                .as_ref()
+                .is_some_and(|(buf_cap, buf_spec, _)| *buf_cap >= cap && *buf_spec == spec);
+            if !reuse_ok {
+                self.sample_buf = Some((cap, spec, SampleBuffer::<f32>::new(cap, spec)));
+            }
+            let Some((_, _, ref mut sbuf)) = self.sample_buf else {
+                continue;
+            };
             sbuf.copy_interleaved_ref(decoded);
             let samples = sbuf.samples();
 
@@ -737,6 +807,7 @@ fn request_ring_flush(
     shared: &OutputShared,
     flush_ring: &mut bool,
 ) {
+    shared.flush_generation.fetch_add(1, Ordering::Release);
     if shared.stream_playing.load(Ordering::Acquire) {
         shared.flush_requested.store(true, Ordering::Release);
         *flush_ring = true;
@@ -2153,5 +2224,93 @@ mod tests {
         let _ = cmd_tx.send(AudioCommand::Shutdown);
         let _ = dec_handle.join();
         let _ = std::fs::remove_file(&wav_path);
+    }
+
+    #[test]
+    fn active_decoder_resamples_44100_cleanly_and_flushes_eof_tail() {
+        use crate::source::TrackMediaInput;
+        use std::io::Write;
+
+        // 44.1 kHz stereo 16-bit PCM WAV with an exact non-multiple-of-1029 frame count
+        // (~0.55 s = 24_255 frames -> leaves a partial tail in the FFT resampler on EOF!).
+        let src_sr = 44_100u32;
+        let total_frames = 24_255usize;
+        let data_bytes = (total_frames * 2 * 2) as u32;
+        let wav_path = std::env::temp_dir().join(format!(
+            "noctune-resample-44k-{}-{}.wav",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        {
+            let mut f = std::fs::File::create(&wav_path).unwrap();
+            f.write_all(b"RIFF").unwrap();
+            f.write_all(&(36 + data_bytes).to_le_bytes()).unwrap();
+            f.write_all(b"WAVEfmt ").unwrap();
+            f.write_all(&16u32.to_le_bytes()).unwrap();
+            f.write_all(&1u16.to_le_bytes()).unwrap();
+            f.write_all(&2u16.to_le_bytes()).unwrap();
+            f.write_all(&src_sr.to_le_bytes()).unwrap();
+            f.write_all(&(src_sr * 4).to_le_bytes()).unwrap();
+            f.write_all(&4u16.to_le_bytes()).unwrap();
+            f.write_all(&16u16.to_le_bytes()).unwrap();
+            f.write_all(b"data").unwrap();
+            f.write_all(&data_bytes.to_le_bytes()).unwrap();
+            let mut buf = Vec::with_capacity(total_frames * 4);
+            for n in 0..total_frames {
+                let s = (0.5 * (2.0 * PI * 440.0 * n as f32 / src_sr as f32).sin() * 32767.0)
+                    .round() as i16;
+                let bytes = s.to_le_bytes();
+                buf.extend_from_slice(&bytes);
+                buf.extend_from_slice(&bytes);
+            }
+            f.write_all(&buf).unwrap();
+        }
+
+        let req = super::PlayTrackRequest {
+            track_id: "test-44k".into(),
+            media: TrackMediaInput::LocalFile {
+                path: wav_path.clone(),
+                codec_hint: Some("wav".into()),
+            },
+            duration_ms: 550,
+            r128_lufs: None,
+            r128_peak: None,
+            start_playing: true,
+            start_position_secs: 0.0,
+            dj_analysis: None,
+        };
+        let mut dec = super::ActiveDecoder::open(req).unwrap();
+        assert_eq!(dec.src_rate, src_sr);
+
+        let mut all_out = Vec::new();
+        while dec.decode_next_packet().unwrap() {
+            all_out.extend_from_slice(&dec.pending_out);
+        }
+        let _ = std::fs::remove_file(&wav_path);
+
+        let out_frames = all_out.len() / 2;
+        let expected_frames =
+            ((total_frames as f64) * f64::from(OUTPUT_SAMPLE_RATE) / f64::from(src_sr)).round()
+                as usize;
+        // With EOF tail flush, total output frames match 48 kHz duration within a few samples!
+        assert!(
+            out_frames.abs_diff(expected_frames) <= 16,
+            "expected ~{expected_frames} frames after 44.1k->48k resample + EOF flush, got {out_frames}"
+        );
+
+        // Verify 440 Hz pitch accuracy in steady middle section (frames 4000..20000)
+        let mid = &all_out.as_chunks::<2>().0[4000..20000];
+        let crossings = mid
+            .windows(2)
+            .filter(|w| w[0][0] <= 0.0 && w[1][0] > 0.0)
+            .count();
+        let expected_crossings = (440.0 * (16000.0 / f64::from(OUTPUT_SAMPLE_RATE))).round() as usize;
+        assert!(
+            crossings.abs_diff(expected_crossings) <= 2,
+            "expected ~{expected_crossings} zero-crossings for 440 Hz at 48 kHz, got {crossings}"
+        );
     }
 }

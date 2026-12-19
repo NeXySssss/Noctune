@@ -28,7 +28,7 @@ pub fn has_android_context() -> bool {
 }
 
 /// Bridge Makepad's JavaVM + Activity (or Android Auto Service ApplicationContext) into
-/// `ndk-context` so `cpal`/Oboe AAudio works seamlessly on Android without crashing.
+/// `ndk-context` so the native Android `AudioTrack` sink works seamlessly on Android without crashing.
 #[cfg(target_os = "android")]
 pub fn ensure_ndk_context(vm_override: *mut std::ffi::c_void, ctx_override: *mut std::ffi::c_void) {
     let vm = if !vm_override.is_null() {

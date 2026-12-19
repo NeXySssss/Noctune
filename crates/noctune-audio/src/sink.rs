@@ -9,7 +9,8 @@ use std::f32::consts::PI;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
-#[cfg(not(target_os = "android"))]
+#[cfg(any(target_os = "android", test))]
+mod android_output;
 mod cpal_output;
 
 pub const SPECTRUM_BANDS: usize = 32;
@@ -572,6 +573,7 @@ pub struct OutputShared {
     pub playing: AtomicBool,
     pub stream_playing: AtomicBool,
     pub flush_requested: AtomicBool,
+    pub flush_generation: AtomicU64,
     pub skip_stale_samples: AtomicUsize,
     pub flush_sync: Mutex<()>,
     pub played_frames: AtomicU64,
@@ -581,6 +583,7 @@ pub struct OutputShared {
     pub(crate) speed_bits: AtomicU32,
     pub eq_dirty: Mutex<Option<EqSettings>>,
     pub spectrum: [AtomicU32; SPECTRUM_BANDS],
+    #[cfg(not(target_os = "android"))]
     spectrum_analyzer: Mutex<Box<SpectrumAnalyzer>>,
     beat_atomics: BeatAtomics,
     beat_tracker: Mutex<BeatTracker>,
@@ -595,6 +598,7 @@ impl OutputShared {
             playing: AtomicBool::new(false),
             stream_playing: AtomicBool::new(false),
             flush_requested: AtomicBool::new(false),
+            flush_generation: AtomicU64::new(0),
             skip_stale_samples: AtomicUsize::new(0),
             flush_sync: Mutex::new(()),
             played_frames: AtomicU64::new(0),
@@ -604,6 +608,7 @@ impl OutputShared {
             speed_bits: AtomicU32::new(1.0f32.to_bits()),
             eq_dirty: Mutex::new(None),
             spectrum: std::array::from_fn(|_| AtomicU32::new(0)),
+            #[cfg(not(target_os = "android"))]
             spectrum_analyzer: Mutex::new(Box::new(SpectrumAnalyzer::new(OUTPUT_SAMPLE_RATE))),
             beat_atomics: BeatAtomics::new(),
             beat_tracker: Mutex::new(BeatTracker::new(OUTPUT_SAMPLE_RATE)),
@@ -655,7 +660,10 @@ impl OutputShared {
     }
 
     /// Non-blocking update from interleaved 48 kHz stereo PCM (never blocks RT callback).
+    /// On Android mobile (where no FFT spectrum visualizer exists), skips the 2048-pt FFT
+    /// while keeping the lightweight 3-band BeatTracker active for garland visuals.
     pub fn update_spectrum(&self, interleaved: &[f32]) {
+        #[cfg(not(target_os = "android"))]
         if let Some(mut analyzer) = self.spectrum_analyzer.try_lock() {
             analyzer.process_interleaved(interleaved, &self.spectrum);
         }
@@ -666,6 +674,7 @@ impl OutputShared {
 
     /// Non-blocking smooth decay toward 0.0 when paused/silent (never blocks RT callback).
     pub fn decay_spectrum(&self) {
+        #[cfg(not(target_os = "android"))]
         if let Some(mut analyzer) = self.spectrum_analyzer.try_lock() {
             analyzer.decay_silence(&self.spectrum);
         }
@@ -681,7 +690,8 @@ impl OutputShared {
     }
 }
 
-/// Fill stereo interleaved `f32` buffer from the lock-free ringbuf and apply real-time DSP.
+/// Fill stereo interleaved `f32` buffer from the lock-free ringbuf and apply real-time DSP
+/// without ever blocking (for PipeWire / CPAL RT audio callbacks).
 pub fn render_audio_block(
     cons: &mut HeapCons<f32>,
     shared: &OutputShared,
@@ -689,6 +699,20 @@ pub fn render_audio_block(
 ) {
     let flushed = shared.flush_requested.swap(false, Ordering::AcqRel);
     render_engine_frames(cons, shared, out, flushed);
+}
+
+/// Fill stereo interleaved `f32` buffer from the ringbuf and apply DSP for blocking writer sinks
+/// (such as Android `AudioTrack`), avoiding `try_lock` silence glitches on EQ/seek contention.
+#[cfg(target_os = "android")]
+pub(super) fn render_audio_block_blocking(
+    cons: &mut HeapCons<f32>,
+    shared: &OutputShared,
+    out: &mut [f32],
+) {
+    let flushed = shared.flush_requested.swap(false, Ordering::AcqRel);
+    let _flush_guard = shared.flush_sync.lock();
+    let mut dsp = shared.dsp.lock();
+    render_engine_frames_locked(cons, shared, &mut dsp, out, flushed, true);
 }
 
 fn render_engine_frames(
@@ -712,6 +736,17 @@ fn render_engine_frames(
         out.fill(0.0);
         return;
     };
+    render_engine_frames_locked(cons, shared, &mut dsp, out, flushed, false);
+}
+
+fn render_engine_frames_locked(
+    cons: &mut HeapCons<f32>,
+    shared: &OutputShared,
+    dsp: &mut DspProcessor,
+    out: &mut [f32],
+    flushed: bool,
+    blocking: bool,
+) {
     let mut did_flush = flushed;
     if flushed {
         cons.skip(usize::MAX);
@@ -731,12 +766,21 @@ fn render_engine_frames(
         dsp.reset_source_frame_accum();
         shared.reset_beat_tracker();
     }
-    if let Some(mut dirty) = shared.eq_dirty.try_lock()
-        && let Some(eq) = dirty.take() {
+    if blocking {
+        if let Some(eq) = shared.eq_dirty.lock().take() {
             dsp.apply_eq(&eq);
         }
+    } else if let Some(mut dirty) = shared.eq_dirty.try_lock()
+        && let Some(eq) = dirty.take()
+    {
+        dsp.apply_eq(&eq);
+    }
     dsp.set_volume(vol, muted);
     dsp.set_playing(is_playing);
+
+    if out.is_empty() {
+        return;
+    }
 
     if !is_playing && dsp.is_effectively_silent() {
         out.fill(0.0);
@@ -792,6 +836,13 @@ pub enum AudioSinkHandle {
         quit_tx: pipewire::channel::Sender<()>,
         _thread: std::thread::JoinHandle<()>,
     },
+    #[cfg(target_os = "android")]
+    Android {
+        stop_tx: std::sync::mpsc::Sender<()>,
+        shared: Arc<OutputShared>,
+        _thread: std::thread::JoinHandle<()>,
+    },
+    #[cfg(not(target_os = "android"))]
     Cpal {
         stop_tx: std::sync::mpsc::Sender<()>,
         shared: Arc<OutputShared>,
@@ -807,7 +858,17 @@ impl Drop for AudioSinkHandle {
                 stop.store(true, Ordering::Release);
                 let _ = quit_tx.send(());
             }
-            Self::Cpal { stop_tx, shared, .. } => {
+            #[cfg(target_os = "android")]
+            Self::Android {
+                stop_tx, shared, ..
+            } => {
+                let _ = stop_tx.send(());
+                shared.wake_sink();
+            }
+            #[cfg(not(target_os = "android"))]
+            Self::Cpal {
+                stop_tx, shared, ..
+            } => {
                 let _ = stop_tx.send(());
                 shared.wake_sink();
             }
@@ -835,7 +896,7 @@ pub fn start_audio_sink(
 
     #[cfg(target_os = "android")]
     {
-        start_android_sink(cons, shared)
+        android_output::start_android_sink(cons, shared)
     }
 
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
@@ -1061,172 +1122,6 @@ fn start_pipewire_sink(
             Err((anyhow::anyhow!("PipeWire thread exited prematurely: {e}"), recovered))
         }
     }
-}
-
-// Oboe's default output follows Android's media route. Keep the engine's stereo
-// 48 kHz clock across route changes (NEVER call default_output_config(), which picks 192 kHz!).
-#[cfg(target_os = "android")]
-fn start_android_sink(cons: HeapCons<f32>, shared: Arc<OutputShared>) -> Result<AudioSinkHandle> {
-    use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-    use std::sync::mpsc::{channel, sync_channel, TryRecvError};
-    use std::time::{Duration, Instant};
-
-    const REOPEN_BACKOFF_MS: [u64; 4] = [40, 100, 250, 500];
-
-    let (ready_tx, ready_rx) = sync_channel::<Result<()>>(1);
-    let (stop_tx, stop_rx) = channel();
-    let shared_handle = shared.clone();
-    let thread = std::thread::Builder::new().name("ym-media-route".into()).spawn(move || {
-        let input = Arc::new(Mutex::new(cons));
-        let mut started = false;
-        let mut backoff_idx = 0usize;
-        loop {
-            if !matches!(stop_rx.try_recv(), Err(TryRecvError::Empty)) {
-                return;
-            }
-            // After an initial open, never reopen onto phone speaker when paused/stopped!
-            if started && !shared.playing.load(Ordering::Acquire) {
-                shared.prepare_sink_wait();
-                if !matches!(stop_rx.try_recv(), Err(TryRecvError::Empty)) {
-                    return;
-                }
-                if !shared.playing.load(Ordering::Acquire) {
-                    shared.wait_sink_if_not_signaled(None);
-                    continue;
-                }
-            }
-            if started && shared.playing.load(Ordering::Acquire) {
-                // Smooth 5-8 ms fade-in after route change so plugging headphones never pops
-                shared.dsp.lock().reset_play_env();
-            }
-
-            let failed = Arc::new(AtomicBool::new(false));
-            let open = || -> Result<cpal::Stream> {
-                let device = cpal::default_host().default_output_device()
-                    .ok_or_else(|| anyhow::anyhow!("No Android media output"))?;
-                let config = cpal::StreamConfig {
-                    channels: 2,
-                    sample_rate: cpal::SampleRate(OUTPUT_SAMPLE_RATE),
-                    buffer_size: cpal::BufferSize::Default,
-                };
-                let source = input.clone();
-                let state = shared.clone();
-                let disconnect = failed.clone();
-                let wake_err = shared.clone();
-                let stream = device.build_output_stream(&config,
-                    move |data: &mut [f32], _| {
-                        if let Some(mut consumer) = source.try_lock() {
-                            render_audio_block(&mut consumer, &state, data);
-                        } else { data.fill(0.0); }
-                    },
-                    move |_| {
-                        disconnect.store(true, Ordering::Release);
-                        wake_err.wake_sink();
-                    }, None)?;
-                stream.play()?;
-                Ok(stream)
-            };
-            match open() {
-                Ok(stream) => {
-                    backoff_idx = 0;
-                    if !started { let _ = ready_tx.send(Ok(())); started = true; }
-                    let mut stream_playing = true;
-                    shared.stream_playing.store(true, Ordering::Release);
-                    let mut pause_failures: u8 = 0;
-                    let mut next_pause_retry_at: Option<Instant> = None;
-                    let mut pause_wait_start: Option<Instant> = None;
-
-                    // Both Oboe error callbacks may fire. Only this owner may
-                    // destroy or reopen the stream, never the callback itself.
-                    loop {
-                        shared.prepare_sink_wait();
-                        if !matches!(stop_rx.try_recv(), Err(TryRecvError::Empty)) {
-                            shared.stream_playing.store(false, Ordering::Release);
-                            drop(stream);
-                            return;
-                        }
-                        if failed.load(Ordering::Acquire) {
-                            break;
-                        }
-                        let want_playing = shared.playing.load(Ordering::Acquire);
-                        if want_playing {
-                            pause_wait_start = None;
-                            pause_failures = 0;
-                            next_pause_retry_at = None;
-                            if !stream_playing {
-                                shared.dsp.lock().reset_play_env();
-                                if stream.play().is_err() {
-                                    break;
-                                }
-                                stream_playing = true;
-                                shared.stream_playing.store(true, Ordering::Release);
-                            }
-                            shared.wait_sink_if_not_signaled(None);
-                        } else if stream_playing && pause_failures < 3 {
-                            if let Some(retry_at) = next_pause_retry_at {
-                                let now = Instant::now();
-                                if now < retry_at {
-                                    shared.wait_sink_if_not_signaled(Some(retry_at - now));
-                                    continue;
-                                }
-                            }
-                            let started_at = *pause_wait_start.get_or_insert_with(Instant::now);
-                            let silent = shared
-                                .dsp
-                                .try_lock()
-                                .is_some_and(|dsp| dsp.is_effectively_silent())
-                                || started_at.elapsed() >= Duration::from_millis(28);
-                            if !silent {
-                                shared.wait_sink_if_not_signaled(Some(Duration::from_millis(10)));
-                                continue;
-                            }
-                            pause_wait_start = None;
-                            match stream.pause() {
-                                Ok(()) => {
-                                    stream_playing = false;
-                                    shared.stream_playing.store(false, Ordering::Release);
-                                    pause_failures = 0;
-                                    next_pause_retry_at = None;
-                                    shared.wait_sink_if_not_signaled(None);
-                                }
-                                Err(err) => {
-                                    pause_failures = pause_failures.saturating_add(1);
-                                    if pause_failures < 3 {
-                                        next_pause_retry_at =
-                                            Some(Instant::now() + Duration::from_millis(100));
-                                        shared.wait_sink_if_not_signaled(Some(
-                                            Duration::from_millis(100),
-                                        ));
-                                    } else {
-                                        tracing::warn!("Android Oboe stream.pause() rejected {pause_failures} times ({err}); keeping zero-fill fallback");
-                                        shared.wait_sink_if_not_signaled(None);
-                                    }
-                                }
-                            }
-                        } else {
-                            shared.wait_sink_if_not_signaled(None);
-                        }
-                    }
-                    shared.stream_playing.store(false, Ordering::Release);
-                    drop(stream);
-                }
-                Err(err) if !started => { let _ = ready_tx.send(Err(err)); return; }
-                Err(_) => {}
-            }
-            if !matches!(stop_rx.try_recv(), Err(TryRecvError::Empty)) {
-                return;
-            }
-            let delay = Duration::from_millis(REOPEN_BACKOFF_MS[backoff_idx]);
-            backoff_idx = (backoff_idx + 1).min(REOPEN_BACKOFF_MS.len() - 1);
-            shared.prepare_sink_wait();
-            if !matches!(stop_rx.try_recv(), Err(TryRecvError::Empty)) {
-                return;
-            }
-            shared.wait_sink_if_not_signaled(Some(delay));
-        }
-    })?;
-    ready_rx.recv()??;
-    Ok(AudioSinkHandle::Cpal { stop_tx, shared: shared_handle, _thread: thread })
 }
 
 #[cfg(not(target_os = "android"))]
