@@ -2,10 +2,15 @@ use super::types::*;
 use super::NoctuneApp;
 use crate::theme;
 use gpui::{Context, KeyDownEvent, Pixels, Window};
+use std::collections::HashSet;
+use std::time::{Duration, Instant};
 use noctune_api::{
     parse_token_input, Album, Playlist, Track,
 };
 use noctune_core::{updater, CoreNotification};
+
+const LANDING_TTL: Duration = Duration::from_secs(10 * 60);
+const ARTIST_TTL: Duration = Duration::from_secs(5 * 60);
 
 impl NoctuneApp {
     pub(super) fn track_at_source(&self, source: TrackSource, idx: usize) -> Option<Track> {
@@ -196,13 +201,20 @@ impl NoctuneApp {
                 self.forward_stack.clear();
                 self.landing_blocks.clear();
                 self.landing_loaded = false;
+                self.landing_fetched_at = None;
+                self.landing_refreshing = false;
                 self.landing_error = None;
                 self.artist_detail = None;
+                self.artist_fetched_at = None;
+                self.artist_refreshing = false;
+                self.artist_albums_loading = false;
                 self.album_detail = None;
                 self.playlist_detail = None;
                 self.detail_loading = false;
                 self.detail_error = None;
                 self.search_result = None;
+                self.search_page = 0;
+                self.search_loading_more = false;
                 self.search_error = None;
                 self.search_query.clear();
                 self.stats_report = None;
@@ -260,9 +272,11 @@ impl NoctuneApp {
                         }
                         "new-releases" => {
                             let mut items = Vec::new();
-                            for e in b.entities.iter().take(10) {
+                            for e in &b.entities {
                                 if let Ok(alb) = serde_json::from_value::<Album>(e.data.clone()) {
-                                    self.request_cover(alb.cover_url(300));
+                                    if items.len() < 16 {
+                                        self.request_cover(alb.cover_url(300));
+                                    }
                                     items.push(alb);
                                 }
                             }
@@ -292,10 +306,13 @@ impl NoctuneApp {
                 }
                 self.landing_blocks = parsed;
                 self.landing_loaded = true;
+                self.landing_fetched_at = Some(Instant::now());
+                self.landing_refreshing = false;
                 self.landing_error = None;
             }
             CoreNotification::LandingLoadFailed(err) => {
                 self.landing_loaded = true;
+                self.landing_refreshing = false;
                 self.landing_error = Some(err);
             }
             CoreNotification::WaveSettingsLoaded(ws) => self.wave_settings = Some(ws),
@@ -432,6 +449,8 @@ impl NoctuneApp {
             }
             CoreNotification::SearchLoaded(sr) => {
                 self.search_loading = false;
+                self.search_loading_more = false;
+                self.search_page = 0;
                 self.search_error = None;
                 if let Some(ref tb) = sr.tracks {
                     self.prefetch_tracks(&tb.results, 20);
@@ -442,7 +461,7 @@ impl NoctuneApp {
                     }
                 }
                 if let Some(ref albs) = sr.albums {
-                    for a in albs.results.iter().take(10) {
+                    for a in albs.results.iter().take(16) {
                         self.request_cover(a.cover_url(200));
                     }
                 }
@@ -450,15 +469,124 @@ impl NoctuneApp {
             }
             CoreNotification::SearchFailed(err) => {
                 self.search_loading = false;
+                self.search_loading_more = false;
                 self.search_error = Some(err);
+            }
+            CoreNotification::SearchPageLoaded {
+                query,
+                kind,
+                page,
+                response,
+            } => {
+                self.search_loading_more = false;
+                if self.search_query.trim() == query && self.search_tab.api_type() == kind {
+                    let mut prefetch_tracks_list = Vec::new();
+                    let mut prefetch_covers = Vec::new();
+                    if let Some(ref mut cur) = self.search_result {
+                        if let Some(next) = response.tracks {
+                            let bucket = cur.tracks.get_or_insert_default();
+                            bucket.total = next.total.max(bucket.total);
+                            if next.per_page > 0 {
+                                bucket.per_page = next.per_page;
+                            }
+                            let existing: HashSet<String> =
+                                bucket.results.iter().map(|t| t.id.clone()).collect();
+                            let added: Vec<Track> = next
+                                .results
+                                .into_iter()
+                                .filter(|t| !existing.contains(&t.id))
+                                .collect();
+                            prefetch_tracks_list.extend(added.iter().take(12).cloned());
+                            bucket.results.extend(added);
+                        }
+                        if let Some(next) = response.artists {
+                            let bucket = cur.artists.get_or_insert_default();
+                            bucket.total = next.total.max(bucket.total);
+                            if next.per_page > 0 {
+                                bucket.per_page = next.per_page;
+                            }
+                            let existing: HashSet<String> =
+                                bucket.results.iter().map(|a| a.id.clone()).collect();
+                            for a in next.results {
+                                if !existing.contains(&a.id) {
+                                    if prefetch_covers.len() < 16
+                                        && let Some(u) = a.cover_url(200)
+                                    {
+                                        prefetch_covers.push(u);
+                                    }
+                                    bucket.results.push(a);
+                                }
+                            }
+                        }
+                        if let Some(next) = response.albums {
+                            let bucket = cur.albums.get_or_insert_default();
+                            bucket.total = next.total.max(bucket.total);
+                            if next.per_page > 0 {
+                                bucket.per_page = next.per_page;
+                            }
+                            let existing: HashSet<String> =
+                                bucket.results.iter().map(|a| a.id.clone()).collect();
+                            for a in next.results {
+                                if !existing.contains(&a.id) {
+                                    if prefetch_covers.len() < 16
+                                        && let Some(u) = a.cover_url(200)
+                                    {
+                                        prefetch_covers.push(u);
+                                    }
+                                    bucket.results.push(a);
+                                }
+                            }
+                        }
+                        if let Some(next) = response.playlists {
+                            let bucket = cur.playlists.get_or_insert_default();
+                            bucket.total = next.total.max(bucket.total);
+                            if next.per_page > 0 {
+                                bucket.per_page = next.per_page;
+                            }
+                            let existing: HashSet<(u64, u64)> = bucket
+                                .results
+                                .iter()
+                                .map(|p| (p.owner_uid(), p.kind))
+                                .collect();
+                            for p in next.results {
+                                if !existing.contains(&(p.owner_uid(), p.kind)) {
+                                    if prefetch_covers.len() < 16
+                                        && let Some(u) = p.cover_url(200)
+                                    {
+                                        prefetch_covers.push(u);
+                                    }
+                                    bucket.results.push(p);
+                                }
+                            }
+                        }
+                    } else {
+                        self.search_result = Some(response);
+                    }
+                    if !prefetch_tracks_list.is_empty() {
+                        self.prefetch_tracks(&prefetch_tracks_list, 12);
+                    }
+                    for url in prefetch_covers {
+                        self.request_cover(Some(url));
+                    }
+                    self.search_page = page;
+                }
+            }
+            CoreNotification::SearchPageFailed(_) => {
+                self.search_loading_more = false;
             }
             CoreNotification::ArtistLoaded(a) => {
                 if matches!(&self.page, Page::Artist(id) if id == &a.artist.id) {
                     self.detail_loading = false;
+                    self.artist_refreshing = false;
+                    self.artist_albums_loading = false;
                     self.detail_error = None;
+                    self.artist_fetched_at = Some(Instant::now());
                     self.request_cover(a.artist.cover_url(300));
                     self.prefetch_tracks(&a.popular_tracks, 15);
-                    for alb in a.albums.iter().take(12) {
+                    for alb in a.last_releases.iter().take(4) {
+                        self.request_cover(alb.cover_url(300));
+                    }
+                    for alb in a.albums.iter().take(24) {
                         self.request_cover(alb.cover_url(200));
                     }
                     self.artist_detail = Some(a);
@@ -467,7 +595,49 @@ impl NoctuneApp {
             CoreNotification::ArtistLoadFailed { artist_id, error } => {
                 if matches!(&self.page, Page::Artist(id) if id == &artist_id) {
                     self.detail_loading = false;
-                    self.detail_error = Some(error);
+                    self.artist_refreshing = false;
+                    self.artist_albums_loading = false;
+                    if self.artist_detail.is_none() {
+                        self.detail_error = Some(error);
+                    }
+                }
+            }
+            CoreNotification::ArtistAlbumsPageLoaded {
+                artist_id,
+                pager,
+                albums,
+                ..
+            } => {
+                let mut prefetch_covers = Vec::new();
+                if let Some(ref mut cur) = self.artist_detail
+                    && cur.artist.id == artist_id
+                {
+                    self.artist_albums_loading = false;
+                    let mut existing: HashSet<String> =
+                        cur.albums.iter().map(|a| a.id.clone()).collect();
+                    for alb in albums {
+                        if alb.id.is_empty() || existing.insert(alb.id.clone()) {
+                            if prefetch_covers.len() < 16
+                                && let Some(u) = alb.cover_url(200)
+                            {
+                                prefetch_covers.push(u);
+                            }
+                            cur.albums.push(alb);
+                        }
+                    }
+                    cur.albums_pager = Some(pager);
+                }
+                for url in prefetch_covers {
+                    self.request_cover(Some(url));
+                }
+            }
+            CoreNotification::ArtistAlbumsPageFailed { artist_id, .. } => {
+                if self
+                    .artist_detail
+                    .as_ref()
+                    .is_some_and(|a| a.artist.id == artist_id)
+                {
+                    self.artist_albums_loading = false;
                 }
             }
             CoreNotification::AlbumLoaded(alb) => {
@@ -729,18 +899,33 @@ impl NoctuneApp {
         let c = self.core.clone();
         match self.page.clone() {
             Page::Artist(id) => {
-                let already = !force_reload
+                let same = self
+                    .artist_detail
+                    .as_ref()
+                    .is_some_and(|a| a.artist.id == id);
+                let fresh = same
+                    && !force_reload
                     && self
-                        .artist_detail
-                        .as_ref()
-                        .is_some_and(|a| a.artist.id == id);
-                if already {
+                        .artist_fetched_at
+                        .is_some_and(|t| t.elapsed() < ARTIST_TTL);
+                if fresh {
                     self.detail_loading = false;
+                    self.artist_refreshing = false;
                     self.detail_error = None;
+                } else if same {
+                    self.detail_loading = false;
+                    self.artist_refreshing = true;
+                    self.detail_error = None;
+                    self.rt.spawn(async move { c.load_artist(id).await });
                 } else {
                     self.detail_loading = true;
+                    self.artist_refreshing = false;
+                    self.artist_albums_loading = false;
+                    self.artist_album_sort = ArtistAlbumSort::Newest;
+                    self.artist_album_filter = ReleaseFilter::All;
                     self.detail_error = None;
                     self.artist_detail = None;
+                    self.artist_fetched_at = None;
                     self.rt.spawn(async move { c.load_artist(id).await });
                 }
             }
@@ -775,8 +960,12 @@ impl NoctuneApp {
                 }
             }
             Page::Home => {
-                if force_reload || !self.landing_loaded || self.landing_error.is_some() {
+                let stale = self
+                    .landing_fetched_at
+                    .is_none_or(|t| t.elapsed() >= LANDING_TTL);
+                if force_reload || !self.landing_loaded || self.landing_error.is_some() || stale {
                     self.landing_error = None;
+                    self.landing_refreshing = true;
                     self.rt.spawn(async move { c.load_landing().await });
                 }
             }
@@ -931,10 +1120,53 @@ impl NoctuneApp {
             self.navigate(Page::Search, cx);
         }
         self.search_loading = true;
+        self.search_loading_more = false;
+        self.search_page = 0;
         self.search_error = None;
         let kind = self.search_tab.api_type().to_string();
         let c = self.core.clone();
-        self.rt.spawn(async move { c.search(q, kind).await });
+        self.rt.spawn(async move { c.search_page(q, kind, 0).await });
+        cx.notify();
+    }
+
+    pub(super) fn load_more_search(&mut self, cx: &mut Context<Self>) {
+        if self.search_loading || self.search_loading_more {
+            return;
+        }
+        let q = self.search_query.trim().to_string();
+        if q.is_empty() {
+            return;
+        }
+        let next_page = self.search_page + 1;
+        let kind = self.search_tab.api_type().to_string();
+        self.search_loading_more = true;
+        let c = self.core.clone();
+        self.rt
+            .spawn(async move { c.search_page(q, kind, next_page).await });
+        cx.notify();
+    }
+
+    pub(super) fn load_more_artist_albums(&mut self, cx: &mut Context<Self>) {
+        if self.artist_albums_loading {
+            return;
+        }
+        let Some(ref info) = self.artist_detail else {
+            return;
+        };
+        let Some(ref pager) = info.albums_pager else {
+            return;
+        };
+        if !pager.has_more() {
+            return;
+        }
+        let artist_id = info.artist.id.clone();
+        let next_page = pager.page + 1;
+        self.artist_albums_loading = true;
+        let c = self.core.clone();
+        self.rt.spawn(async move {
+            c.load_artist_albums_page(artist_id, next_page, "year".to_string())
+                .await;
+        });
         cx.notify();
     }
 

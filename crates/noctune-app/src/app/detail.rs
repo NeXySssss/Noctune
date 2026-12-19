@@ -7,6 +7,7 @@ use gpui::{
     div, prelude::*, px,
     Context, FontWeight, MouseButton, SharedString,
 };
+use std::collections::HashMap;
 use noctune_api::{Album, Track};
 
 impl NoctuneApp {
@@ -237,7 +238,184 @@ impl NoctuneApp {
                     }))
                     .child(icon(Icon::Wave, self.s(15.0), theme::white()))
                     .child("Волна по артисту"),
+            )
+            .child(
+                div()
+                    .id("art_refresh_btn")
+                    .px_3p5()
+                    .h(self.spx(36.))
+                    .rounded_full()
+                    .bg(theme::bg_chip())
+                    .hover(|s| s.bg(theme::bg_chip_hover()))
+                    .active(|s| s.opacity(0.78))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme::text_secondary())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.reload_current_page(cx);
+                    }))
+                    .child(icon(Icon::Refresh, self.s(13.0), theme::text_secondary()))
+                    .child(if self.artist_refreshing {
+                        "Обновляю..."
+                    } else {
+                        "Обновить"
+                    }),
             );
+
+        let today = chrono::Local::now().date_naive();
+
+        // Spotlight card for the latest release (determined strictly by `last_releases` / `release_date`).
+        let latest_release = info.last_releases.first().or_else(|| info.albums.first());
+        let latest_card = latest_release.map(|alb| {
+            let aid = alb.id.clone();
+            let aid_play = alb.id.clone();
+            let rmb_key = album_key(&alb.id);
+            let display_title = self.item_display_name(&rmb_key, &alb.display_title());
+            let rmb_orig = alb.title.clone();
+            let rmb_cov = alb.cover_url(300);
+            let wave_seed = format!("album:{}", alb.id);
+            let is_fresh = alb.is_fresh_release(today, 30);
+            let mut meta_parts = vec![alb.kind_label().to_string()];
+            if let Some(date) = alb.release_date_short() {
+                meta_parts.push(date);
+            }
+            if let Some(cnt) = alb.track_count
+                && cnt > 0
+            {
+                meta_parts.push(format!(
+                    "{cnt} {}",
+                    theme::plural_ru(i64::from(cnt), "трек", "трека", "треков")
+                ));
+            }
+            let meta_line = meta_parts.join(" • ");
+
+            div()
+                .px_6()
+                .child(
+                    div()
+                        .id("art_latest_release")
+                        .p_3()
+                        .rounded(px(12.))
+                        .bg(theme::bg_card())
+                        .hover(|s| s.bg(theme::bg_card_hover()))
+                        .border_1()
+                        .border_color(if is_fresh {
+                            theme::with_alpha(theme::accent_gold(), 0.42)
+                        } else {
+                            theme::hairline()
+                        })
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .gap_4()
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                                cx.stop_propagation();
+                                this.open_lib_context_menu(
+                                    LibraryContextMenu {
+                                        key: rmb_key.clone(),
+                                        original_title: rmb_orig.clone(),
+                                        cover_url: rmb_cov.clone(),
+                                        is_album: true,
+                                        wave_seed: wave_seed.clone(),
+                                        x: f32::from(ev.position.x),
+                                        y: f32::from(ev.position.y),
+                                    },
+                                    cx,
+                                );
+                            }),
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.navigate(Page::Album(aid.clone()), cx);
+                        }))
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .shadow(soft_card_shadow())
+                                .child(self.cover_img(alb.cover_url(300), 84.0, 8.0)),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme::text_secondary())
+                                                .child("Последний релиз"),
+                                        )
+                                        .when(is_fresh, |d| {
+                                            d.child(
+                                                div()
+                                                    .px_2()
+                                                    .py_0p5()
+                                                    .rounded_full()
+                                                    .bg(theme::with_alpha(theme::accent_gold(), 0.22))
+                                                    .text_size(self.spx(10.0))
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(theme::accent_gold())
+                                                    .child("НОВИНКА"),
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .truncate()
+                                        .text_base()
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(theme::white())
+                                        .child(display_title),
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .truncate()
+                                        .text_xs()
+                                        .text_color(theme::text_secondary())
+                                        .child(meta_line),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("art_latest_play")
+                                .flex_shrink_0()
+                                .size(self.spx(42.))
+                                .rounded_full()
+                                .bg(theme::accent_gold())
+                                .hover(|s| s.bg(theme::accent_gold_hover()))
+                                .active(|s| s.opacity(0.8))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    let c = this.core.clone();
+                                    let album_id = aid_play.clone();
+                                    this.rt.spawn(async move {
+                                        c.play_album_by_id(album_id).await;
+                                    });
+                                    cx.notify();
+                                }))
+                                .child(icon(Icon::Play, self.s(18.0), theme::text_on_accent())),
+                        ),
+                )
+        });
 
         let mut pop_list = div()
             .flex()
@@ -248,71 +426,58 @@ impl NoctuneApp {
             pop_list = pop_list.child(self.render_track_row(tr, i, TrackSource::ArtistPopular, None, cx));
         }
 
+        let all_count = info.albums.len();
+        let albums_count = info.albums.iter().filter(|a| a.is_full_album()).count();
+        let singles_count = info.albums.iter().filter(|a| a.is_single()).count();
+
+        let mut visible_albums: Vec<&Album> = info
+            .albums
+            .iter()
+            .filter(|a| self.artist_album_filter.matches(a))
+            .collect();
+        if self.artist_album_sort == ArtistAlbumSort::Popular {
+            let pop_rank: HashMap<&str, usize> = info
+                .popular_album_ids
+                .iter()
+                .enumerate()
+                .map(|(i, id)| (id.as_str(), i))
+                .collect();
+            visible_albums.sort_by(|a, b| {
+                let likes_cmp = b.likes_count.unwrap_or(0).cmp(&a.likes_count.unwrap_or(0));
+                if likes_cmp != std::cmp::Ordering::Equal {
+                    return likes_cmp;
+                }
+                let ra = pop_rank.get(a.id.as_str()).copied().unwrap_or(usize::MAX);
+                let rb = pop_rank.get(b.id.as_str()).copied().unwrap_or(usize::MAX);
+                ra.cmp(&rb)
+                    .then_with(|| b.release_sort_key().cmp(&a.release_sort_key()))
+            });
+        }
+
         let mut albs = div().flex().flex_wrap().gap_4().px_6();
-        for (i, alb) in info.albums.iter().take(12).enumerate() {
-            let aid = alb.id.clone();
-            let rmb_key = album_key(&alb.id);
-            let display_title = self.item_display_name(&rmb_key, &alb.title);
-            let rmb_orig = alb.title.clone();
-            let rmb_cov = alb.cover_url(300);
-            let wave_seed = format!("album:{}", alb.id);
-            albs = albs.child(
-                div()
-                    .id(SharedString::from(format!("art_alb_{i}")))
-                    .w(self.spx(164.))
-                    .flex_shrink_0()
-                    .overflow_hidden()
-                    .p_2p5()
-                    .rounded(px(8.))
-                    .bg(theme::bg_card())
-                    .hover(|s| s.bg(theme::bg_card_hover()))
-                    .cursor_pointer()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .on_mouse_down(
-                        MouseButton::Right,
-                        cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
-                            cx.stop_propagation();
-                            this.open_lib_context_menu(
-                                LibraryContextMenu {
-                                    key: rmb_key.clone(),
-                                    original_title: rmb_orig.clone(),
-                                    cover_url: rmb_cov.clone(),
-                                    is_album: true,
-                                    wave_seed: wave_seed.clone(),
-                                    x: f32::from(ev.position.x),
-                                    y: f32::from(ev.position.y),
-                                },
-                                cx,
-                            );
-                        }),
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.navigate(Page::Album(aid.clone()), cx);
-                    }))
-                    .child(self.cover_img(alb.cover_url(200), 144.0, 6.0))
-                    .child(
-                        div()
-                            .w_full()
-                            .truncate()
-                            .text_sm()
-                            .font_weight(FontWeight::BOLD)
-                            .child(display_title),
-                    )
-                    .child(
-                        div()
-                            .w_full()
-                            .truncate()
-                            .text_xs()
-                            .text_color(theme::text_secondary())
-                            .child(alb.year.map(|y| y.to_string()).unwrap_or_default()),
-                    ),
-            );
+        for (i, alb) in visible_albums.iter().enumerate() {
+            albs = albs.child(self.render_artist_album_card("art_alb", i, alb, today, cx));
+        }
+
+        let mut also_grid = div().flex().flex_wrap().gap_4().px_6();
+        for (i, alb) in info.also_albums.iter().enumerate() {
+            also_grid = also_grid.child(self.render_artist_album_card("art_also", i, alb, today, cx));
         }
 
         let has_tracks = !info.popular_tracks.is_empty();
         let has_albums = !info.albums.is_empty();
+        let has_also = !info.also_albums.is_empty();
+
+        let total_albums = info
+            .albums_pager
+            .as_ref()
+            .map(|p| p.total as usize)
+            .filter(|&t| t > all_count)
+            .unwrap_or(all_count);
+        let has_more_albums = info
+            .albums_pager
+            .as_ref()
+            .is_some_and(|p| p.has_more());
 
         let mut page = div()
             .flex()
@@ -321,6 +486,10 @@ impl NoctuneApp {
             .pb_8()
             .child(header)
             .child(actions);
+
+        if let Some(card) = latest_card {
+            page = page.child(card);
+        }
 
         if has_tracks {
             page = page
@@ -334,6 +503,181 @@ impl NoctuneApp {
                 .child(pop_list);
         }
         if has_albums {
+            let mut filter_bar = div().flex().flex_wrap().items_center().gap_2();
+            for (filter, cnt) in [
+                (ReleaseFilter::All, all_count),
+                (ReleaseFilter::Albums, albums_count),
+                (ReleaseFilter::Singles, singles_count),
+            ] {
+                let active = self.artist_album_filter == filter;
+                filter_bar = filter_bar.child(
+                    div()
+                        .id(SharedString::from(format!("art_flt_{}", filter.label())))
+                        .px_3()
+                        .h(self.spx(28.))
+                        .rounded_full()
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .text_xs()
+                        .font_weight(if active {
+                            FontWeight::BOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
+                        .bg(if active {
+                            theme::white()
+                        } else {
+                            theme::bg_chip()
+                        })
+                        .text_color(if active {
+                            theme::text_dark()
+                        } else {
+                            theme::text_secondary()
+                        })
+                        .hover(move |s| {
+                            if active {
+                                s.bg(theme::white())
+                            } else {
+                                s.bg(theme::bg_chip_hover()).text_color(theme::white())
+                            }
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.artist_album_filter = filter;
+                            cx.notify();
+                        }))
+                        .child(format!("{} ({cnt})", filter.label())),
+                );
+            }
+
+            let mut sort_bar = div().flex().items_center().gap_1p5();
+            for sort in [ArtistAlbumSort::Newest, ArtistAlbumSort::Popular] {
+                let active = self.artist_album_sort == sort;
+                sort_bar = sort_bar.child(
+                    div()
+                        .id(SharedString::from(format!("art_sort_{}", sort.label())))
+                        .px_3()
+                        .h(self.spx(28.))
+                        .rounded_full()
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .text_xs()
+                        .font_weight(if active {
+                            FontWeight::BOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
+                        .bg(if active {
+                            theme::with_alpha(theme::accent_gold(), 0.22)
+                        } else {
+                            theme::bg_chip()
+                        })
+                        .border_1()
+                        .border_color(if active {
+                            theme::with_alpha(theme::accent_gold(), 0.55)
+                        } else {
+                            theme::hairline()
+                        })
+                        .text_color(if active {
+                            theme::accent_gold()
+                        } else {
+                            theme::text_secondary()
+                        })
+                        .hover(move |s| {
+                            if active {
+                                s.bg(theme::with_alpha(theme::accent_gold(), 0.28))
+                            } else {
+                                s.bg(theme::bg_chip_hover()).text_color(theme::white())
+                            }
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.artist_album_sort = sort;
+                            cx.notify();
+                        }))
+                        .child(sort.label()),
+                );
+            }
+
+            page = page.child(
+                div()
+                    .px_6()
+                    .pt_4()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex()
+                            .items_baseline()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_lg()
+                                    .font_weight(FontWeight::BOLD)
+                                    .child("Релизы"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme::text_muted())
+                                    .child(format!("{total_albums}")),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_3()
+                            .child(filter_bar)
+                            .child(sort_bar),
+                    ),
+            );
+            if visible_albums.is_empty() {
+                page = page.child(
+                    div()
+                        .px_6()
+                        .py_2()
+                        .text_sm()
+                        .text_color(theme::text_muted())
+                        .child("В этой категории нет релизов."),
+                );
+            } else {
+                page = page.child(albs);
+            }
+            if has_more_albums {
+                page = page.child(
+                    div().px_6().pt_1().flex().child(
+                        div()
+                            .id("art_albums_more")
+                            .px_4()
+                            .h(self.spx(34.))
+                            .rounded_full()
+                            .bg(theme::bg_chip())
+                            .hover(|s| s.bg(theme::bg_chip_hover()))
+                            .active(|s| s.opacity(0.78))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::white())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.load_more_artist_albums(cx);
+                            }))
+                            .child(if self.artist_albums_loading {
+                                "Загружаю ещё...".to_string()
+                            } else {
+                                format!("Показать ещё ({all_count} из {total_albums})")
+                            }),
+                    ),
+                );
+            }
+        }
+        if has_also {
             page = page
                 .child(
                     div()
@@ -341,11 +685,11 @@ impl NoctuneApp {
                         .pt_4()
                         .text_lg()
                         .font_weight(FontWeight::BOLD)
-                        .child("Альбомы"),
+                        .child("Участвует в альбомах"),
                 )
-                .child(albs);
+                .child(also_grid);
         }
-        if !has_tracks && !has_albums {
+        if !has_tracks && !has_albums && !has_also {
             page = page.child(
                 div()
                     .px_6()
@@ -356,6 +700,132 @@ impl NoctuneApp {
             );
         }
         page
+    }
+
+    fn render_artist_album_card(
+        &self,
+        prefix: &'static str,
+        i: usize,
+        alb: &Album,
+        today: chrono::NaiveDate,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let aid = alb.id.clone();
+        let aid_play = alb.id.clone();
+        let grp = SharedString::from(format!("{prefix}_grp_{i}"));
+        let rmb_key = album_key(&alb.id);
+        let display_title = self.item_display_name(&rmb_key, &alb.display_title());
+        let rmb_orig = alb.title.clone();
+        let rmb_cov = alb.cover_url(300);
+        let wave_seed = format!("album:{}", alb.id);
+        let is_fresh = alb.is_fresh_release(today, 30);
+        let meta = match alb.release_date_short() {
+            Some(d) => format!("{d} • {}", alb.kind_label()),
+            None => alb.kind_label().to_string(),
+        };
+
+        div()
+            .id(SharedString::from(format!("{prefix}_{i}")))
+            .group(grp.clone())
+            .w(self.spx(164.))
+            .flex_shrink_0()
+            .overflow_hidden()
+            .p_2p5()
+            .rounded(px(8.))
+            .bg(theme::bg_card())
+            .hover(|s| s.bg(theme::bg_card_hover()))
+            .cursor_pointer()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.open_lib_context_menu(
+                        LibraryContextMenu {
+                            key: rmb_key.clone(),
+                            original_title: rmb_orig.clone(),
+                            cover_url: rmb_cov.clone(),
+                            is_album: true,
+                            wave_seed: wave_seed.clone(),
+                            x: f32::from(ev.position.x),
+                            y: f32::from(ev.position.y),
+                        },
+                        cx,
+                    );
+                }),
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.navigate(Page::Album(aid.clone()), cx);
+            }))
+            .child(
+                div()
+                    .relative()
+                    .size(self.spx(144.))
+                    .child(self.cover_img(alb.cover_url(200), 144.0, 6.0))
+                    .when(is_fresh, |d| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .left_1p5()
+                                .top_1p5()
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded_full()
+                                .bg(theme::accent_gold())
+                                .text_size(self.spx(9.5))
+                                .font_weight(FontWeight::EXTRA_BOLD)
+                                .text_color(theme::text_on_accent())
+                                .child("NEW"),
+                        )
+                    })
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("{prefix}_play_{i}")))
+                            .absolute()
+                            .right_1p5()
+                            .bottom_1p5()
+                            .size(self.spx(36.))
+                            .rounded_full()
+                            .bg(theme::accent_gold())
+                            .hover(|s| s.bg(theme::accent_gold_hover()))
+                            .active(|s| s.opacity(0.8))
+                            .shadow(soft_card_shadow())
+                            .opacity(0.0)
+                            .group_hover(grp, |s| s.opacity(1.0))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                let c = this.core.clone();
+                                let album_id = aid_play.clone();
+                                this.rt.spawn(async move {
+                                    c.play_album_by_id(album_id).await;
+                                });
+                                cx.notify();
+                            }))
+                            .child(icon(Icon::Play, self.s(15.0), theme::text_on_accent())),
+                    ),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .truncate()
+                    .text_sm()
+                    .font_weight(FontWeight::BOLD)
+                    .child(display_title),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .truncate()
+                    .text_xs()
+                    .text_color(theme::text_secondary())
+                    .child(meta),
+            )
     }
 
     pub(super) fn render_album_detail(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -370,19 +840,9 @@ impl NoctuneApp {
         };
         let tracks = alb.all_tracks();
         let alb_liked = self.ui.liked_albums.iter().any(|a| a.id == alb.id);
-        let album_for_like = Album {
-            id: alb.id.clone(),
-            title: alb.title.clone(),
-            year: alb.year,
-            genre: alb.genre.clone(),
-            track_count: Some(tracks.len() as u32),
-            cover_uri: alb.cover_uri.clone(),
-            og_image: None,
-            artists: alb.artists.clone(),
-            content_warning: None,
-        };
+        let album_for_like = alb.to_album();
         let alb_key = album_key(&alb.id);
-        let alb_display = self.item_display_name(&alb_key, &alb.title);
+        let alb_display = self.item_display_name(&alb_key, &alb.display_title());
         let alb_pinned = self.ui.settings.is_pinned(&alb_key);
         let alb_id_wave = alb.id.clone();
         let alb_title_wave = alb_display.clone();
@@ -423,11 +883,11 @@ impl NoctuneApp {
             );
             has_meta_prefix = true;
         }
-        if let Some(y) = alb.year {
+        if let Some(date_str) = alb.release_date_short() {
             meta_row = meta_row.child(if has_meta_prefix {
-                format!(" • {y}")
+                format!(" • {date_str}")
             } else {
-                y.to_string()
+                date_str
             });
             has_meta_prefix = true;
         }
@@ -458,7 +918,7 @@ impl NoctuneApp {
                     .flex()
                     .flex_col()
                     .gap_2()
-                    .child(div().text_xs().text_color(theme::white()).child("Альбом"))
+                    .child(div().text_xs().text_color(theme::white()).child(alb.kind_label()))
                     .child(
                         div()
                             .text_size(self.spx(40.))

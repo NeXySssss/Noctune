@@ -249,6 +249,36 @@ script_mod! {
             }
         }
 
+        // Section: НОВЫЕ РЕЛИЗЫ
+        releases_section := View{
+            visible: false
+            width: Fill height: Fit
+            flow: Down spacing: 0
+            releases_header := View{
+                width: Fill height: Fit
+                padding: Inset{left: 24 right: 24 top: 18 bottom: 4}
+                flow: Right spacing: 8 align: Align{y: 0.5}
+                home_title_releases := Label{
+                    width: Fill padding: 0
+                    max_lines: 1 text_overflow: Ellipsis
+                    text: "НОВЫЕ РЕЛИЗЫ"
+                    draw_text.color: #x8a8680
+                    draw_text.text_style: theme.font_code{font_size: 11.0}
+                }
+                btn_home_releases_filter := TabItem{
+                    width: Fit height: 48
+                    lbl := Label{
+                        padding: Inset{left: 8 right: 0}
+                        text: "Все"
+                        draw_text.color: #xff6b2c
+                        draw_text.text_style: theme.font_bold{font_size: 12.0}
+                    }
+                    press_pad := TouchPad{ width: Fill height: Fill a11y_name: "Фильтр новых релизов" }
+                }
+            }
+            releases_carousel := NewReleasesCarousel{}
+        }
+
         // Section: ДЛЯ ВАС · ПРЕСЕТЫ ВОЛНЫ
         editorial_section := View{
             visible: false
@@ -315,6 +345,7 @@ impl HomeBody {
             ids!(home_header) as &[LiveId],
             ids!(home_coll_header),
             ids!(home_coll_list),
+            ids!(releases_header),
             ids!(editorial_header),
             ids!(playlists_header),
         ] {
@@ -515,13 +546,26 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Optio
     ui.label(cx, ids!(row_home_likes.content.row_top.body.sub))
         .set_text(cx, &likes_sub);
 
-    let (has_ed, has_pl) = {
+    let (has_nr, nr_shown, has_ed, has_pl) = {
         let snap = render_snapshot().read();
         (
+            snap.new_releases_total > 0,
+            snap.new_release_cards.len(),
             !snap.editorial_cards.is_empty(),
             !snap.playlist_cards.is_empty(),
         )
     };
+    ui.view(cx, ids!(releases_section)).set_visible(cx, has_nr);
+    ui.view(cx, ids!(releases_carousel))
+        .set_visible(cx, nr_shown > 0);
+    ui.label(cx, ids!(btn_home_releases_filter.lbl)).set_text(
+        cx,
+        if state.new_releases_albums_only {
+            "Альбомы"
+        } else {
+            "Все"
+        },
+    );
     ui.view(cx, ids!(editorial_section)).set_visible(cx, has_ed);
     ui.view(cx, ids!(playlists_section)).set_visible(cx, has_pl);
 }
@@ -576,6 +620,7 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
         .set_text_color(cx, palette.ivory);
 
     for title_id in [
+        ids!(home_title_releases),
         ids!(home_title_editorial),
         ids!(home_title_collection),
         ids!(home_title_playlists),
@@ -583,6 +628,8 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
         ui.label(cx, title_id)
             .set_text_color(cx, palette.text_muted);
     }
+    ui.label(cx, ids!(btn_home_releases_filter.lbl))
+        .set_text_color(cx, palette.accent_primary);
     for row_id in [
         ids!(row_home_likes),
         ids!(go_ai),
@@ -629,8 +676,22 @@ pub(crate) fn handle_actions(
     }
     if tapped(ui.widget(cx, ids!(row_home_likes)), actions, cx) {
         state.opened_playlist = None;
+        state.opened_artist = None;
+        state.return_route = None;
         state.lib_sub = LibrarySubTab::Likes;
         out.push(UiAction::Navigate(NavRoute::Library));
+        return out;
+    }
+
+    if tapped(ui.widget(cx, ids!(btn_home_releases_filter)), actions, cx) {
+        state.new_releases_albums_only = !state.new_releases_albums_only;
+        let list = ui
+            .widget(cx, ids!(releases_carousel))
+            .portal_list(cx, ids!(list));
+        list.stop_scrolling();
+        list.set_first_id_and_scroll(0, 0.0);
+        out.push(UiAction::RebuildLists);
+        out.push(UiAction::SyncUi);
         return out;
     }
 
@@ -709,11 +770,16 @@ pub(crate) fn handle_actions(
         return out;
     }
 
-    let (ed_cards, pl_cards) = {
+    let (nr_cards, ed_cards, pl_cards) = {
         let snap = render_snapshot().read();
-        (snap.editorial_cards.clone(), snap.playlist_cards.clone())
+        (
+            snap.new_release_cards.clone(),
+            snap.editorial_cards.clone(),
+            snap.playlist_cards.clone(),
+        )
     };
     for (carousel_id, cards) in [
+        (ids!(releases_carousel), nr_cards),
         (ids!(editorial_carousel), ed_cards),
         (ids!(playlists_carousel), pl_cards),
     ] {

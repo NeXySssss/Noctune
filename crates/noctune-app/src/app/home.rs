@@ -92,24 +92,50 @@ impl NoctuneApp {
             );
         }
 
-        mood_bar = mood_bar.child(
-            div()
-                .id("mood_tune_btn")
-                .px_3()
-                .h(self.spx(34.))
-                .rounded(px(8.))
-                .bg(theme::bg_chip())
-                .hover(|s| s.bg(theme::bg_chip_hover()))
-                .cursor_pointer()
-                .flex()
-                .items_center()
-                .gap_1p5()
-                .text_xs()
-                .text_color(theme::text_secondary())
-                .on_click(cx.listener(|this, _, _, cx| this.navigate(Page::Wave, cx)))
-                .child(icon(Icon::Sliders, self.s(13.0), theme::text_secondary()))
-                .child("Настроить"),
-        );
+        mood_bar = mood_bar
+            .child(
+                div()
+                    .id("mood_tune_btn")
+                    .px_3()
+                    .h(self.spx(34.))
+                    .rounded(px(8.))
+                    .bg(theme::bg_chip())
+                    .hover(|s| s.bg(theme::bg_chip_hover()))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .text_xs()
+                    .text_color(theme::text_secondary())
+                    .on_click(cx.listener(|this, _, _, cx| this.navigate(Page::Wave, cx)))
+                    .child(icon(Icon::Sliders, self.s(13.0), theme::text_secondary()))
+                    .child("Настроить"),
+            )
+            .child(
+                div()
+                    .id("home_refresh_btn")
+                    .px_3()
+                    .h(self.spx(34.))
+                    .rounded(px(8.))
+                    .bg(theme::bg_chip())
+                    .hover(|s| s.bg(theme::bg_chip_hover()))
+                    .active(|s| s.opacity(0.78))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .text_xs()
+                    .text_color(theme::text_secondary())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.reload_current_page(cx);
+                    }))
+                    .child(icon(Icon::Refresh, self.s(13.0), theme::text_secondary()))
+                    .child(if self.landing_refreshing {
+                        "Обновляю..."
+                    } else {
+                        "Обновить"
+                    }),
+            );
 
         // 2. Responsive Spotify Quick-Access Grid (3 cols when wide, 2 cols when narrow!)
         let cols_per_row = if self.center_w() < self.s(560.0) { 2 } else { 3 };
@@ -1107,21 +1133,116 @@ impl NoctuneApp {
                     .into_any_element()
             }
             HomeBlock::Albums { title, items } => {
-                let mut shelf = div()
-                    .id(SharedString::from(format!("shelf_nr_{bi}")))
+                let today = chrono::Local::now().date_naive();
+                let all_n = items.len();
+                let albums_n = items.iter().filter(|a| a.is_full_album()).count();
+                let singles_n = items.iter().filter(|a| a.is_single()).count();
+                let filtered: Vec<&noctune_api::Album> = items
+                    .iter()
+                    .filter(|a| self.new_releases_filter.matches(a))
+                    .collect();
+
+                let mut filter_chips = div().flex().flex_wrap().items_center().gap_1p5();
+                for (flt, cnt) in [
+                    (ReleaseFilter::All, all_n),
+                    (ReleaseFilter::Albums, albums_n),
+                    (ReleaseFilter::Singles, singles_n),
+                ] {
+                    let active = self.new_releases_filter == flt;
+                    filter_chips = filter_chips.child(
+                        div()
+                            .id(SharedString::from(format!("nr_flt_{bi}_{}", flt.label())))
+                            .px_3()
+                            .h(self.spx(28.))
+                            .rounded_full()
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .text_xs()
+                            .font_weight(if active {
+                                FontWeight::BOLD
+                            } else {
+                                FontWeight::MEDIUM
+                            })
+                            .bg(if active {
+                                theme::white()
+                            } else {
+                                theme::bg_chip()
+                            })
+                            .text_color(if active {
+                                theme::text_dark()
+                            } else {
+                                theme::text_secondary()
+                            })
+                            .hover(move |s| {
+                                if active {
+                                    s.bg(theme::white())
+                                } else {
+                                    s.bg(theme::bg_chip_hover()).text_color(theme::white())
+                                }
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.new_releases_filter = flt;
+                                cx.notify();
+                            }))
+                            .child(format!("{} ({cnt})", flt.label())),
+                    );
+                }
+
+                let expand_btn = div()
+                    .id(SharedString::from(format!("nr_expand_{bi}")))
+                    .px_3()
+                    .h(self.spx(28.))
+                    .rounded_full()
+                    .bg(theme::bg_chip())
+                    .hover(|s| s.bg(theme::bg_chip_hover()).text_color(theme::white()))
+                    .cursor_pointer()
                     .flex()
-                    .gap_4()
-                    .overflow_x_scroll()
-                    .pb_2();
-                for (ei, alb) in items.iter().take(10).enumerate() {
+                    .items_center()
+                    .gap_1p5()
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme::text_secondary())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.new_releases_expanded = !this.new_releases_expanded;
+                        cx.notify();
+                    }))
+                    .child(icon(Icon::Grid, self.s(12.0), theme::text_secondary()))
+                    .child(if self.new_releases_expanded {
+                        "Полкой"
+                    } else {
+                        "Все сеткой"
+                    });
+
+                let mut shelf = if self.new_releases_expanded {
+                    div()
+                        .id(SharedString::from(format!("shelf_nr_{bi}")))
+                        .flex()
+                        .flex_wrap()
+                        .gap_4()
+                        .pb_2()
+                } else {
+                    div()
+                        .id(SharedString::from(format!("shelf_nr_{bi}")))
+                        .flex()
+                        .gap_4()
+                        .overflow_x_scroll()
+                        .pb_2()
+                };
+                for (ei, alb) in filtered.iter().enumerate() {
                     let aid = alb.id.clone();
                     let alb_id_play = alb.id.clone();
                     let grp = SharedString::from(format!("card_nr_{bi}_{ei}"));
                     let rmb_key = album_key(&alb.id);
-                    let display_title = self.item_display_name(&rmb_key, &alb.title);
+                    let display_title = self.item_display_name(&rmb_key, &alb.display_title());
                     let rmb_orig = alb.title.clone();
                     let rmb_cover = alb.cover_url(300);
                     let wave_seed = format!("album:{}", alb.id);
+                    let is_fresh = alb.is_fresh_release(today, 30);
+                    let meta_line = match alb.release_date_short() {
+                        Some(d) => format!("{} • {d}", alb.kind_label()),
+                        None => alb.kind_label().to_string(),
+                    };
                     shelf = shelf.child(
                         div()
                             .id(SharedString::from(format!("c_nr_{bi}_{ei}")))
@@ -1164,6 +1285,22 @@ impl NoctuneApp {
                                     .size(self.spx(158.))
                                     .shadow(soft_card_shadow())
                                     .child(self.cover_img(alb.cover_url(300), 158.0, 7.0))
+                                    .when(is_fresh, |d| {
+                                        d.child(
+                                            div()
+                                                .absolute()
+                                                .left_1p5()
+                                                .top_1p5()
+                                                .px_1p5()
+                                                .py_0p5()
+                                                .rounded_full()
+                                                .bg(theme::accent_gold())
+                                                .text_size(self.spx(9.5))
+                                                .font_weight(FontWeight::EXTRA_BOLD)
+                                                .text_color(theme::text_on_accent())
+                                                .child("NEW"),
+                                        )
+                                    })
                                     .child(
                                         div()
                                             .id(SharedString::from(format!("c_nr_play_{bi}_{ei}")))
@@ -1221,22 +1358,57 @@ impl NoctuneApp {
                                             .text_xs()
                                             .text_color(theme::text_secondary())
                                             .child(alb.artist_names()),
+                                    )
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .truncate()
+                                            .text_size(self.spx(11.0))
+                                            .text_color(theme::text_muted())
+                                            .child(meta_line),
                                     ),
                             ),
                     );
                 }
+                let content = if filtered.is_empty() {
+                    div()
+                        .py_2()
+                        .text_sm()
+                        .text_color(theme::text_muted())
+                        .child("В этой категории пока нет новинок.")
+                        .into_any_element()
+                } else {
+                    shelf.into_any_element()
+                };
                 div()
                     .flex()
                     .flex_col()
                     .gap_3()
                     .child(
                         div()
-                            .text_xl()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(theme::white())
-                            .child(title.clone()),
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .text_xl()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(theme::white())
+                                    .child(title.clone()),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(filter_chips)
+                                    .child(expand_btn),
+                            ),
                     )
-                    .child(shelf)
+                    .child(content)
                     .into_any_element()
             }
             HomeBlock::Chart { title, tracks } => {

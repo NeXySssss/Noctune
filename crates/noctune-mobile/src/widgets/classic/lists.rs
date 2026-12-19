@@ -4,6 +4,28 @@ script_mod! {
     use mod.prelude.widgets.*
     use mod.widgets.*
 
+    mod.widgets.ClassicNewReleasesCarousel = mod.widgets.NewReleasesCarouselBase{
+        width: Fill height: 198
+        list := PortalList{
+            width: Fill height: 198
+            flow: Right
+            spacing: 0
+            padding: Inset{left: 16 right: 16}
+            Card := mod.widgets.ClassicShelfCard{}
+        }
+    }
+
+    mod.widgets.ClassicArtistReleasesCarousel = mod.widgets.ArtistReleasesCarouselBase{
+        width: Fill height: 198
+        list := PortalList{
+            width: Fill height: 198
+            flow: Right
+            spacing: 0
+            padding: Inset{left: 16 right: 16}
+            Card := mod.widgets.ClassicShelfCard{}
+        }
+    }
+
     mod.widgets.ClassicEditorialCarousel = mod.widgets.EditorialCarouselBase{
         width: Fill height: 198
         list := PortalList{

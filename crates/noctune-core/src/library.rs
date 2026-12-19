@@ -6,11 +6,156 @@ use std::sync::Arc;
 use noctune_api::{
     clear_auth, decode_hex_key, decrypt_encraw_in_place, exchange_x_token_for_music_token,
     load_saved_auth, poll_device_token, poll_magic_qr, refresh_oauth_token, request_device_code,
-    revoke_oauth_token, save_auth, stable_device_id, start_magic_qr, AccountStatus,
-    DeviceCodeResponse, DevicePollResult, MagicQrPollResult, MagicQrSession, OAuthTokenResponse,
-    StoredAuth, Track, NoctuneApiClient, YnisonClient,
+    revoke_oauth_token, save_auth, stable_device_id, start_magic_qr, AccountStatus, Album,
+    ArtistBriefInfo, ArtistDirectAlbumsResponse, DeviceCodeResponse, DevicePollResult,
+    LandingBlock, LandingEntity, LandingResponse, MagicQrPollResult, MagicQrSession,
+    NoctuneApiClient, OAuthTokenResponse, StoredAuth, Track, YnisonClient,
 };
 use noctune_audio::AudioCommand;
+
+/// Bounded page size for `GET /artists/{id}/direct-albums` (always passed explicitly so
+/// prolific artists like Mozart never return thousands of albums in a single response).
+pub const ARTIST_ALBUMS_PAGE_SIZE: u32 = 60;
+
+/// Maximum number of new releases resolved from `GET /landing3/new-releases` + `POST /albums`.
+pub const LANDING_NEW_RELEASES_LIMIT: usize = 100;
+
+/// Merges `brief-info` with `direct-albums` (sorted newest-first), preserving `popular_album_ids`
+/// and falling back to `last_releases` + `brief.albums` sorted by release date when `direct-albums` fails.
+/// Never merges `also_albums` into `albums` to avoid duplicate compilation editions.
+pub(crate) fn merge_artist_releases(
+    brief: &mut ArtistBriefInfo,
+    direct: Option<ArtistDirectAlbumsResponse>,
+) {
+    let mut seen_pop = HashSet::new();
+    brief.popular_album_ids = brief
+        .albums
+        .iter()
+        .filter(|a| !a.id.is_empty() && seen_pop.insert(a.id.clone()))
+        .map(|a| a.id.clone())
+        .collect();
+
+    // Deduplicate and sort last_releases newest-first.
+    let mut seen_last = HashSet::new();
+    brief
+        .last_releases
+        .retain(|a| !a.id.is_empty() && seen_last.insert(a.id.clone()));
+    brief
+        .last_releases
+        .sort_by_key(|a| std::cmp::Reverse(a.release_sort_key()));
+
+    let use_direct = direct
+        .as_ref()
+        .is_some_and(|d| !d.albums.is_empty() || (brief.albums.is_empty() && brief.last_releases.is_empty()));
+
+    if use_direct && let Some(direct_resp) = direct {
+        let mut merged = Vec::with_capacity(direct_resp.albums.len() + brief.last_releases.len());
+        let mut seen = HashSet::new();
+
+        // Prepend any brand-new release from `lastReleases` not yet present in `direct-albums`
+        // (or ahead of the first page).
+        let mut prepended = false;
+        {
+            let direct_ids: HashSet<&str> = direct_resp
+                .albums
+                .iter()
+                .filter(|a| !a.id.is_empty())
+                .map(|a| a.id.as_str())
+                .collect();
+            for lr in &brief.last_releases {
+                if !direct_ids.contains(lr.id.as_str()) && seen.insert(lr.id.clone()) {
+                    merged.push(lr.clone());
+                    prepended = true;
+                }
+            }
+        }
+        for alb in direct_resp.albums {
+            if alb.id.is_empty() || seen.insert(alb.id.clone()) {
+                merged.push(alb);
+            }
+        }
+        // Keep newest-first strictly consistent if any `last_releases` were prepended.
+        if prepended {
+            merged.sort_by_key(|a| std::cmp::Reverse(a.release_sort_key()));
+        }
+        brief.albums = merged;
+        brief.albums_pager = Some(direct_resp.pager);
+    } else {
+        let mut merged = Vec::with_capacity(brief.last_releases.len() + brief.albums.len());
+        let mut seen = HashSet::new();
+        for alb in brief
+            .last_releases
+            .iter()
+            .cloned()
+            .chain(std::mem::take(&mut brief.albums))
+        {
+            if alb.id.is_empty() || seen.insert(alb.id.clone()) {
+                merged.push(alb);
+            }
+        }
+        merged.sort_by_key(|a| std::cmp::Reverse(a.release_sort_key()));
+        brief.albums = merged;
+        brief.albums_pager = None;
+    }
+}
+
+/// Replaces/expands the `new-releases` block in `LandingResponse` with up to 100 full `Album`
+/// objects resolved via `GET /landing3/new-releases` + `POST /albums`, preserving order and any
+/// original block entries not present in the expanded list.
+pub(crate) fn merge_landing_new_releases(
+    resp: &mut LandingResponse,
+    expanded: Option<(String, Vec<Album>)>,
+) {
+    let Some((expanded_title, albums)) = expanded else {
+        return;
+    };
+    if albums.is_empty() {
+        return;
+    }
+    let mut seen = HashSet::with_capacity(albums.len());
+    let mut entities = Vec::with_capacity(albums.len());
+    for alb in albums {
+        if !alb.id.is_empty() && !seen.insert(alb.id.clone()) {
+            continue;
+        }
+        if let Ok(data) = serde_json::to_value(&alb) {
+            entities.push(LandingEntity {
+                id: alb.id,
+                entity_type: "album".to_string(),
+                data,
+            });
+        }
+    }
+    if entities.is_empty() {
+        return;
+    }
+    if let Some(block) = resp
+        .blocks
+        .iter_mut()
+        .find(|b| b.block_type == "new-releases")
+    {
+        for orig in std::mem::take(&mut block.entities) {
+            let orig_id = serde_json::from_value::<Album>(orig.data.clone())
+                .ok()
+                .map(|a| a.id)
+                .filter(|id| !id.is_empty());
+            if orig_id.as_deref().is_none_or(|id| seen.insert(id.to_string())) {
+                entities.push(orig);
+            }
+        }
+        block.entities = entities;
+        if block.title.trim().is_empty() {
+            block.title = expanded_title;
+        }
+    } else {
+        resp.blocks.push(LandingBlock {
+            id: "new-releases".to_string(),
+            block_type: "new-releases".to_string(),
+            title: expanded_title,
+            entities,
+        });
+    }
+}
 
 #[derive(Debug, Clone)]
 pub enum DeviceLoginPoll {
@@ -404,8 +549,22 @@ impl PlayerCore {
             self.emit(CoreNotification::LandingLoadFailed("Нет активной сессии".into()));
             return;
         };
-        match cli.get_landing().await {
-            Ok(resp) => self.emit(CoreNotification::LandingLoaded(resp)),
+        let (landing_res, new_releases_res) = tokio::join!(
+            cli.get_landing(),
+            cli.get_new_releases(LANDING_NEW_RELEASES_LIMIT),
+        );
+        match landing_res {
+            Ok(mut resp) => {
+                let expanded = match new_releases_res {
+                    Ok(nr) => Some(nr),
+                    Err(e) => {
+                        tracing::warn!("Expanded new-releases fetch failed (keeping landing3 block): {e:#}");
+                        None
+                    }
+                };
+                merge_landing_new_releases(&mut resp, expanded);
+                self.emit(CoreNotification::LandingLoaded(resp));
+            }
             Err(e) => {
                 tracing::warn!("Landing load failed: {e:#}");
                 self.emit(CoreNotification::LandingLoadFailed(e.to_string()));
@@ -421,17 +580,41 @@ impl PlayerCore {
     }
 
     pub async fn search(self: &Arc<Self>, query: String, kind: String) {
+        self.search_page(query, kind, 0).await;
+    }
+
+    pub async fn search_page(self: &Arc<Self>, query: String, kind: String, page: u32) {
         let Some(cli) = self.client() else {
-            self.emit(CoreNotification::SearchFailed("Нет активной сессии".into()));
+            if page == 0 {
+                self.emit(CoreNotification::SearchFailed("Нет активной сессии".into()));
+            } else {
+                self.emit(CoreNotification::SearchPageFailed("Нет активной сессии".into()));
+            }
             return;
         };
-        if query.trim().is_empty() {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
             return;
         }
-        match cli.search(query.trim(), &kind, 0).await {
-            Ok(res) => self.emit(CoreNotification::SearchLoaded(res)),
+        match cli.search(trimmed, &kind, page).await {
+            Ok(res) => {
+                if page == 0 {
+                    self.emit(CoreNotification::SearchLoaded(res));
+                } else {
+                    self.emit(CoreNotification::SearchPageLoaded {
+                        query: trimmed.to_string(),
+                        kind,
+                        page,
+                        response: res,
+                    });
+                }
+            }
             Err(e) => {
-                self.emit(CoreNotification::SearchFailed(e.to_string()));
+                if page == 0 {
+                    self.emit(CoreNotification::SearchFailed(e.to_string()));
+                } else {
+                    self.emit(CoreNotification::SearchPageFailed(e.to_string()));
+                }
                 self.emit(CoreNotification::Toast(format!("Ошибка поиска: {e}")));
             }
         }
@@ -445,14 +628,67 @@ impl PlayerCore {
             });
             return;
         };
-        match cli.get_artist_brief(&artist_id).await {
-            Ok(info) => self.emit(CoreNotification::ArtistLoaded(info)),
+        let (brief_res, direct_res) = tokio::join!(
+            cli.get_artist_brief(&artist_id),
+            cli.get_artist_direct_albums(&artist_id, 0, ARTIST_ALBUMS_PAGE_SIZE, "year"),
+        );
+        match brief_res {
+            Ok(mut info) => {
+                let direct = match direct_res {
+                    Ok(d) => Some(d),
+                    Err(e) => {
+                        tracing::warn!(
+                            "direct-albums failed for artist {artist_id}, falling back to lastReleases + brief.albums: {e:#}"
+                        );
+                        None
+                    }
+                };
+                merge_artist_releases(&mut info, direct);
+                self.emit(CoreNotification::ArtistLoaded(info));
+            }
             Err(e) => {
                 self.emit(CoreNotification::ArtistLoadFailed {
                     artist_id,
                     error: e.to_string(),
                 });
                 self.emit(CoreNotification::Toast(format!("Ошибка артиста: {e}")));
+            }
+        }
+    }
+
+    pub async fn load_artist_albums_page(
+        self: &Arc<Self>,
+        artist_id: String,
+        page: u32,
+        sort_by: String,
+    ) {
+        let Some(cli) = self.client() else {
+            self.emit(CoreNotification::ArtistAlbumsPageFailed {
+                artist_id,
+                error: "Нет активной сессии".into(),
+            });
+            return;
+        };
+        match cli
+            .get_artist_direct_albums(&artist_id, page, ARTIST_ALBUMS_PAGE_SIZE, &sort_by)
+            .await
+        {
+            Ok(resp) => {
+                self.emit(CoreNotification::ArtistAlbumsPageLoaded {
+                    artist_id,
+                    page,
+                    pager: resp.pager,
+                    albums: resp.albums,
+                });
+            }
+            Err(e) => {
+                self.emit(CoreNotification::ArtistAlbumsPageFailed {
+                    artist_id,
+                    error: e.to_string(),
+                });
+                self.emit(CoreNotification::Toast(format!(
+                    "Не удалось загрузить альбомы: {e}"
+                )));
             }
         }
     }
@@ -1337,4 +1573,243 @@ impl PlayerCore {
             }
     }
 
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use noctune_api::{Artist, Pager};
+
+    fn make_album(id: &str, title: &str, date: &str, album_type: Option<&str>) -> Album {
+        Album {
+            id: id.into(),
+            title: title.into(),
+            year: date.get(..4).and_then(|y| y.parse().ok()),
+            release_date: Some(date.into()),
+            album_type: album_type.map(str::to_string),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn merge_artist_releases_replaces_rating_capped_brief_with_direct_albums() {
+        let mut brief = ArtistBriefInfo {
+            artist: Artist {
+                id: "6373919".into(),
+                name: "плм".into(),
+                ..Default::default()
+            },
+            albums: vec![
+                make_album("10", "old hit 1", "2023-05-01T00:00:00+03:00", None),
+                make_album("11", "old hit 2", "2022-03-01T00:00:00+03:00", None),
+            ],
+            also_albums: vec![make_album("999", "compilation", "2025-01-01", None)],
+            last_releases: vec![make_album(
+                "45451495",
+                "коммершл",
+                "2026-12-18T00:00:00+03:00",
+                None,
+            )],
+            ..Default::default()
+        };
+        let direct = ArtistDirectAlbumsResponse {
+            pager: Pager {
+                page: 0,
+                per_page: 60,
+                total: 29,
+            },
+            albums: vec![
+                make_album("45451495", "коммершл", "2026-12-18T00:00:00+03:00", None),
+                make_album("45000001", "новый сингл", "2026-11-01T00:00:00+03:00", Some("single")),
+                make_album("10", "old hit 1", "2023-05-01T00:00:00+03:00", None),
+            ],
+        };
+
+        merge_artist_releases(&mut brief, Some(direct));
+        assert_eq!(brief.albums.len(), 3);
+        assert_eq!(brief.albums[0].id, "45451495");
+        assert_eq!(brief.albums[0].title, "коммершл");
+        assert_eq!(brief.popular_album_ids, vec!["10", "11"]);
+        assert_eq!(brief.albums_pager.as_ref().map(|p| p.total), Some(29));
+        // `also_albums` stays separate, never naively merged into `albums`.
+        assert_eq!(brief.also_albums.len(), 1);
+        assert!(!brief.albums.iter().any(|a| a.id == "999"));
+    }
+
+    #[test]
+    fn merge_artist_releases_prepends_missing_last_release_and_falls_back_on_error() {
+        // Case 1: direct-albums fails -> falls back to last_releases + brief.albums sorted newest-first.
+        let mut fallback = ArtistBriefInfo {
+            albums: vec![
+                make_album("10", "old 2022", "2022-01-01", None),
+                make_album("11", "mid 2024", "2024-06-10", None),
+            ],
+            last_releases: vec![
+                make_album("45451495", "коммершл", "2026-12-18T00:00:00+03:00", None),
+                make_album("11", "mid 2024", "2024-06-10", None),
+            ],
+            ..Default::default()
+        };
+        merge_artist_releases(&mut fallback, None);
+        let ids: Vec<&str> = fallback.albums.iter().map(|a| a.id.as_str()).collect();
+        assert_eq!(ids, vec!["45451495", "11", "10"]);
+        assert!(fallback.albums_pager.is_none());
+
+        // Case 2: direct-albums succeeds but hasn't indexed a brand-new lastRelease yet.
+        let mut stale_direct = ArtistBriefInfo {
+            last_releases: vec![make_album(
+                "45451495",
+                "коммершл",
+                "2026-12-18T00:00:00+03:00",
+                None,
+            )],
+            ..Default::default()
+        };
+        let direct = ArtistDirectAlbumsResponse {
+            pager: Pager {
+                page: 0,
+                per_page: 60,
+                total: 1,
+            },
+            albums: vec![make_album("100", "older", "2025-12-01", None)],
+        };
+        merge_artist_releases(&mut stale_direct, Some(direct));
+        let ids2: Vec<&str> = stale_direct.albums.iter().map(|a| a.id.as_str()).collect();
+        assert_eq!(ids2, vec!["45451495", "100"]);
+    }
+
+    #[test]
+    fn merge_landing_new_releases_expands_and_deduplicates_block() {
+        let orig_album = make_album("1", "From landing3", "2026-12-18", Some("single"));
+        let extra_orig = make_album("999", "Extra from landing3", "2026-12-17", None);
+        let mut resp = LandingResponse {
+            blocks: vec![LandingBlock {
+                id: "new-releases".into(),
+                block_type: "new-releases".into(),
+                title: "Новые релизы".into(),
+                entities: vec![
+                    LandingEntity {
+                        id: "1".into(),
+                        entity_type: "album".into(),
+                        data: serde_json::to_value(&orig_album).unwrap(),
+                    },
+                    LandingEntity {
+                        id: "999".into(),
+                        entity_type: "album".into(),
+                        data: serde_json::to_value(&extra_orig).unwrap(),
+                    },
+                ],
+            }],
+        };
+
+        let expanded = vec![
+            make_album("1", "From landing3", "2026-12-18", Some("single")),
+            make_album("45451495", "коммершл", "2026-12-18", None),
+        ];
+        merge_landing_new_releases(&mut resp, Some(("Новые релизы".into(), expanded)));
+        let block = resp
+            .blocks
+            .iter()
+            .find(|b| b.block_type == "new-releases")
+            .unwrap();
+        let ids: Vec<String> = block
+            .entities
+            .iter()
+            .map(|e| serde_json::from_value::<Album>(e.data.clone()).unwrap().id)
+            .collect();
+        assert_eq!(ids, vec!["1", "45451495", "999"]);
+    }
+
+    #[tokio::test]
+    #[ignore = "live read-only probe against Yandex Music API (requires local saved auth)"]
+    async fn live_yandex_artist_direct_albums_and_expanded_new_releases() {
+        let Some(saved) = load_saved_auth() else {
+            eprintln!("SKIP: no local saved auth found");
+            return;
+        };
+        let cli = NoctuneApiClient::new(saved.token, saved.uid).expect("api client");
+
+        // 1. Artist `плм` (6373919): direct-albums + brief-info merge must surface `коммершл` (45451495) at #1.
+        let (brief_res, direct_res) = tokio::join!(
+            cli.get_artist_brief("6373919"),
+            cli.get_artist_direct_albums("6373919", 0, ARTIST_ALBUMS_PAGE_SIZE, "year"),
+        );
+        let mut brief = brief_res.expect("brief-info");
+        let direct = direct_res.expect("direct-albums");
+        eprintln!(
+            "brief.albums={}, brief.last_releases={}, direct.albums={}, pager={:?}",
+            brief.albums.len(),
+            brief.last_releases.len(),
+            direct.albums.len(),
+            direct.pager
+        );
+        merge_artist_releases(&mut brief, Some(direct));
+        assert!(
+            brief.albums.len() > 9,
+            "expected >9 releases after direct-albums merge, got {}",
+            brief.albums.len()
+        );
+        assert!(
+            brief.albums.iter().any(|a| a.id == "45451495"),
+            "expected album 45451495 (коммершл) in artist albums"
+        );
+        let top = &brief.albums[0];
+        eprintln!(
+            "Top release: id={} title={} type={:?} date={:?} full_album={}",
+            top.id,
+            top.display_title(),
+            top.album_type,
+            top.release_date,
+            top.is_full_album()
+        );
+
+        // 2. Explicit pagination cap check (`page-size=5`).
+        let page0 = cli
+            .get_artist_direct_albums("6373919", 0, 5, "year")
+            .await
+            .expect("direct-albums page-size=5");
+        assert_eq!(page0.albums.len(), 5);
+        assert!(page0.pager.has_more());
+
+        // 3. Expanded landing new-releases (GET /landing3/new-releases + POST /albums).
+        let (landing_res, nr_res) = tokio::join!(
+            cli.get_landing(),
+            cli.get_new_releases(LANDING_NEW_RELEASES_LIMIT),
+        );
+        let mut landing = landing_res.expect("get_landing");
+        let nr = nr_res.expect("get_new_releases");
+        let full_count = nr.1.iter().filter(|a| a.is_full_album()).count();
+        let has_45451495 = nr.1.iter().any(|a| a.id == "45451495");
+        eprintln!(
+            "new_releases: total={}, full_albums={}, contains_45451495={}",
+            nr.1.len(),
+            full_count,
+            has_45451495
+        );
+        assert!(nr.1.len() >= 50, "expected >= 50 new releases, got {}", nr.1.len());
+        assert!(full_count > 0);
+        merge_landing_new_releases(&mut landing, Some(nr));
+        let nr_block = landing
+            .blocks
+            .iter()
+            .find(|b| b.block_type == "new-releases")
+            .expect("new-releases block");
+        assert!(nr_block.entities.len() >= 50);
+
+        // 4. AlbumWithTracks metadata + tracks.
+        let alb = cli
+            .get_album_with_tracks("45451495")
+            .await
+            .expect("album 45451495");
+        assert_eq!(alb.id, "45451495");
+        assert!(!alb.all_tracks().is_empty());
+        assert!(alb.release_date.is_some());
+        eprintln!(
+            "AlbumWithTracks: title={} tracks={} date={:?} kind={}",
+            alb.display_title(),
+            alb.all_tracks().len(),
+            alb.release_date,
+            alb.kind_label()
+        );
+    }
 }

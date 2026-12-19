@@ -5,7 +5,8 @@ use crate::motion::{CarouselMotion, KaraokeFollower, PlayerSlideMotion, SheetMot
 use crate::theme::ThemePalette;
 pub use crate::widgets::primitives::PlayerRailTarget;
 use noctune_api::{
-    AudioQuality, LandingResponse, Playlist, SearchResponse, Track, TrackLyrics,
+    Album, ArtistBriefInfo, AudioQuality, LandingResponse, Playlist, SearchResponse, Track,
+    TrackLyrics,
 };
 use noctune_audio::{DjSetMode, DjTransitionStyle, EqSettings};
 pub use noctune_cache::settings::MobileInterface;
@@ -42,8 +43,18 @@ pub enum LibrarySubTab {
     #[default]
     Likes,
     Playlists,
+    Albums,
     Offline,
     History,
+}
+
+#[derive(Clone, Debug)]
+pub struct OpenedCollection {
+    pub title: String,
+    pub kind_label: String,
+    pub subtitle: Option<String>,
+    pub cover_url: Option<String>,
+    pub tracks: Vec<Track>,
 }
 
 /// Format an integer count with the proper Russian singular/paucal/plural noun form.
@@ -158,6 +169,7 @@ pub enum EntryAction {
     OpenPlaylist { owner_uid: u64, kind: u64, title: String },
     Artist(String),
     Album(String),
+    LoadMoreArtistAlbums { artist_id: String, next_page: u32 },
     JumpQueue { index: usize, revision: u64 },
 }
 
@@ -288,6 +300,9 @@ pub struct RenderSnapshot {
     pub eq_settings: EqSettings,
     pub hourly_counts: [u32; 24],
 
+    pub new_release_cards: Arc<Vec<CardEntry>>,
+    pub new_releases_total: usize,
+    pub artist_release_cards: Arc<Vec<CardEntry>>,
     pub editorial_cards: Arc<Vec<CardEntry>>,
     pub playlist_cards: Arc<Vec<CardEntry>>,
     pub search_entries: Arc<Vec<ListEntry>>,
@@ -433,6 +448,9 @@ impl Default for RenderSnapshot {
             eq_group: 0,
             eq_settings: EqSettings::default(),
             hourly_counts: [0; 24],
+            new_release_cards: Arc::default(),
+            new_releases_total: 0,
+            artist_release_cards: Arc::default(),
             editorial_cards: Arc::default(),
             playlist_cards: Arc::default(),
             search_entries: Arc::default(),
@@ -514,33 +532,50 @@ pub enum UiAction {
     CopyToClipboard(String),
 }
 
-pub type PlaybackStamp = (
-    u64,
-    usize,
-    Option<String>,
-    bool,
-    bool,
-    bool,
-    usize,
-    usize,
-    usize,
-    usize,
-    usize,
-    Option<PathBuf>,
-);
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlaybackStamp {
+    pub queue_revision: u64,
+    pub queue_index: usize,
+    pub current_track_id: Option<String>,
+    pub is_playing: bool,
+    pub is_buffering: bool,
+    pub dj_mixing: bool,
+    pub liked_ids_len: usize,
+    pub playlists_len: usize,
+    pub liked_albums_len: usize,
+    pub liked_artists_len: usize,
+    pub offline_tracks_len: usize,
+    pub history_tracks_len: usize,
+    pub liked_tracks_len: usize,
+    pub current_cover_path: Option<PathBuf>,
+}
+
+impl PlaybackStamp {
+    pub fn catalog_counts(&self) -> (usize, usize, usize, usize, usize, usize, usize) {
+        (
+            self.liked_ids_len,
+            self.playlists_len,
+            self.liked_albums_len,
+            self.liked_artists_len,
+            self.offline_tracks_len,
+            self.history_tracks_len,
+            self.liked_tracks_len,
+        )
+    }
+}
 
 pub struct MobileState {
     pub route: NavRoute,
     pub interface: MobileInterface,
     pub lib_sub: LibrarySubTab,
-    pub lib_positions: [(usize, f64); 4],
+    pub lib_positions: [(usize, f64); 5],
     pub eq_origin: Option<NavRoute>,
     pub eq_from_player: bool,
     pub queue_origin: Option<NavRoute>,
     pub queue_from_player: bool,
     pub rail_origin: Option<NavRoute>,
     pub rail_from_player: bool,
-    pub return_to_search: bool,
+    pub return_route: Option<NavRoute>,
 
     pub now_playing_open: bool,
     pub lyrics_open: bool,
@@ -564,7 +599,15 @@ pub struct MobileState {
     pub search_filter: usize,
     pub search_resp: Option<SearchResponse>,
     pub landing: Option<LandingResponse>,
-    pub opened_playlist: Option<(String, Vec<Track>)>,
+    pub landing_failed: bool,
+    pub landing_fetched_at: Option<std::time::Instant>,
+    pub landing_last_attempt: Option<std::time::Instant>,
+    pub new_releases_albums_only: bool,
+    pub opened_playlist: Option<OpenedCollection>,
+    pub opened_artist: Option<ArtistBriefInfo>,
+    pub artist_show_all_releases: bool,
+    pub artist_albums_loading: bool,
+    pub lib_albums_show_artists: bool,
     pub folder: Option<String>,
     pub moving_playlist: Option<String>,
 
@@ -605,14 +648,14 @@ impl Default for MobileState {
             route: NavRoute::Home,
             interface: MobileInterface::default(),
             lib_sub: LibrarySubTab::Likes,
-            lib_positions: [(0, 0.0); 4],
+            lib_positions: [(0, 0.0); 5],
             eq_origin: None,
             eq_from_player: false,
             queue_origin: None,
             queue_from_player: false,
             rail_origin: None,
             rail_from_player: false,
-            return_to_search: false,
+            return_route: None,
             now_playing_open: false,
             lyrics_open: false,
             player_slide: None,
@@ -632,7 +675,15 @@ impl Default for MobileState {
             search_filter: 0,
             search_resp: None,
             landing: None,
+            landing_failed: false,
+            landing_fetched_at: None,
+            landing_last_attempt: None,
+            new_releases_albums_only: false,
             opened_playlist: None,
+            opened_artist: None,
+            artist_show_all_releases: false,
+            artist_albums_loading: false,
+            lib_albums_show_artists: false,
             folder: None,
             moving_playlist: None,
             queue_form_open: false,
@@ -751,11 +802,44 @@ impl MobileState {
             self.metrics.lists.set(self.metrics.lists.get() + 1);
         }
 
-        // 1a. Editorial Shelf
+        // 1a. New Releases Shelf (albums/singles) & Editorial Shelf (playlists + wave presets)
+        let mut new_releases = Vec::new();
+        let mut new_releases_total = 0usize;
+        let mut seen_nr = HashSet::new();
         let mut editorial = Vec::new();
         let mut seen_ed = HashSet::new();
         if let Some(ref landing) = self.landing {
             for block in &landing.blocks {
+                if block.block_type == "new-releases" {
+                    for ent in &block.entities {
+                        if let Ok(alb) = serde_json::from_value::<Album>(ent.data.clone())
+                            && !alb.id.is_empty()
+                            && !alb.title.is_empty()
+                            && seen_nr.insert(alb.id.clone())
+                        {
+                            new_releases_total += 1;
+                            if self.new_releases_albums_only && !alb.is_full_album() {
+                                continue;
+                            }
+                            let artists = alb.artist_names();
+                            let subtitle = if artists.is_empty() {
+                                alb.kind_label().to_string()
+                            } else {
+                                format!("{artists} · {}", alb.kind_label())
+                            };
+                            new_releases.push(CardEntry {
+                                title: alb.display_title(),
+                                subtitle,
+                                cover_url: alb.cover_url(400),
+                                action: EntryAction::Album(alb.id.clone()),
+                            });
+                        }
+                    }
+                    continue;
+                }
+                if block.block_type == "chart" {
+                    continue;
+                }
                 for ent in &block.entities {
                     let pl_opt: Option<Playlist> = ent
                         .data
@@ -792,7 +876,26 @@ impl MobileState {
             });
         }
 
-        // 1b. Personal Playlists Shelf
+        // 1b. Artist Releases Shelf (when viewing an opened artist)
+        let mut artist_releases = Vec::new();
+        if self.opened_playlist.is_none()
+            && let Some(ref artist) = self.opened_artist
+        {
+            for alb in &artist.albums {
+                let subtitle = match alb.release_date_short() {
+                    Some(d) => format!("{d} · {}", alb.kind_label()),
+                    None => alb.kind_label().to_string(),
+                };
+                artist_releases.push(CardEntry {
+                    title: alb.display_title(),
+                    subtitle,
+                    cover_url: alb.cover_url(400),
+                    action: EntryAction::Album(alb.id.clone()),
+                });
+            }
+        }
+
+        // 1c. Personal Playlists Shelf
         let mut pls = Vec::with_capacity(st.playlists.len());
         for pl in &st.playlists {
             pls.push(CardEntry {
@@ -832,7 +935,7 @@ impl MobileState {
                 for artist in &bucket.results {
                     search.push(ListEntry {
                         title: artist.name.clone(),
-                        subtitle: "Популярные треки".into(),
+                        subtitle: "Исполнитель".into(),
                         meta: "›".into(),
                         cover_url: artist.cover_url(200),
                         is_ai: false,
@@ -844,10 +947,14 @@ impl MobileState {
             }
             if let Some(bucket) = resp.albums.as_ref().filter(|_| self.search_filter == 2) {
                 for album in &bucket.results {
+                    let meta = match album.year {
+                        Some(y) => format!("{} · {y}", album.kind_label()),
+                        None => album.kind_label().to_string(),
+                    };
                     search.push(ListEntry {
-                        title: album.title.clone(),
+                        title: album.display_title(),
                         subtitle: album.artist_names(),
-                        meta: album.year.map(|y| y.to_string()).unwrap_or_default(),
+                        meta,
                         cover_url: album.cover_url(200),
                         is_ai: false,
                         is_liked: false,
@@ -881,9 +988,9 @@ impl MobileState {
 
         // 3. Library list
         let mut lib = Vec::new();
-        if let Some((_, ref pl_tracks)) = self.opened_playlist {
-            let all_tracks = Arc::new(pl_tracks.clone());
-            for (i, t) in pl_tracks.iter().enumerate() {
+        if let Some(ref opened) = self.opened_playlist {
+            let all_tracks = Arc::new(opened.tracks.clone());
+            for (i, t) in opened.tracks.iter().enumerate() {
                 lib.push(ListEntry {
                     title: t.display_title(),
                     subtitle: t.artist_names(),
@@ -897,6 +1004,80 @@ impl MobileState {
                         index: i,
                     },
                 });
+            }
+        } else if let Some(ref artist) = self.opened_artist {
+            if self.artist_show_all_releases || artist.popular_tracks.is_empty() {
+                for alb in &artist.albums {
+                    let subtitle = match alb.release_date_short() {
+                        Some(d) => format!("{} · {d}", alb.kind_label()),
+                        None => alb.kind_label().to_string(),
+                    };
+                    lib.push(ListEntry {
+                        title: alb.display_title(),
+                        subtitle,
+                        meta: "›".into(),
+                        is_ai: false,
+                        cover_url: alb.cover_url(200),
+                        is_liked: false,
+                        can_like: false,
+                        action: EntryAction::Album(alb.id.clone()),
+                    });
+                }
+                if let Some(ref pager) = artist.albums_pager
+                    && pager.has_more()
+                {
+                    let subtitle = if self.artist_albums_loading {
+                        "Загружаем…".into()
+                    } else {
+                        format!("Показано {} из {}", artist.albums.len(), pager.total)
+                    };
+                    lib.push(ListEntry {
+                        title: "Показать ещё релизы".into(),
+                        subtitle,
+                        meta: "↓".into(),
+                        is_ai: false,
+                        cover_url: None,
+                        is_liked: false,
+                        can_like: false,
+                        action: EntryAction::LoadMoreArtistAlbums {
+                            artist_id: artist.artist.id.clone(),
+                            next_page: pager.page + 1,
+                        },
+                    });
+                }
+                for alb in &artist.also_albums {
+                    let subtitle = match alb.release_date_short() {
+                        Some(d) => format!("Участвует · {d}"),
+                        None => "Участвует в альбоме".into(),
+                    };
+                    lib.push(ListEntry {
+                        title: alb.display_title(),
+                        subtitle,
+                        meta: "›".into(),
+                        is_ai: false,
+                        cover_url: alb.cover_url(200),
+                        is_liked: false,
+                        can_like: false,
+                        action: EntryAction::Album(alb.id.clone()),
+                    });
+                }
+            } else {
+                let all_tracks = Arc::new(artist.popular_tracks.clone());
+                for (i, t) in artist.popular_tracks.iter().enumerate() {
+                    lib.push(ListEntry {
+                        title: t.display_title(),
+                        subtitle: t.artist_names(),
+                        meta: fmt_time(t.duration_secs()),
+                        is_ai: false,
+                        cover_url: t.cover_url(200),
+                        is_liked: st.liked_ids.contains(&t.id),
+                        can_like: true,
+                        action: EntryAction::PlayTrackInList {
+                            tracks: Arc::clone(&all_tracks),
+                            index: i,
+                        },
+                    });
+                }
             }
         } else {
             match self.lib_sub {
@@ -958,6 +1139,39 @@ impl MobileState {
                                 title: pl.title.clone(),
                             },
                         });
+                    }
+                }
+                LibrarySubTab::Albums => {
+                    if self.lib_albums_show_artists {
+                        for artist in &st.liked_artists {
+                            lib.push(ListEntry {
+                                title: artist.name.clone(),
+                                subtitle: "Исполнитель".into(),
+                                meta: "›".into(),
+                                is_ai: false,
+                                cover_url: artist.cover_url(200),
+                                is_liked: false,
+                                can_like: false,
+                                action: EntryAction::Artist(artist.id.clone()),
+                            });
+                        }
+                    } else {
+                        for alb in &st.liked_albums {
+                            let meta = match alb.year {
+                                Some(y) => format!("{} · {y}", alb.kind_label()),
+                                None => alb.kind_label().to_string(),
+                            };
+                            lib.push(ListEntry {
+                                title: alb.display_title(),
+                                subtitle: alb.artist_names(),
+                                meta,
+                                is_ai: false,
+                                cover_url: alb.cover_url(200),
+                                is_liked: false,
+                                can_like: false,
+                                action: EntryAction::Album(alb.id.clone()),
+                            });
+                        }
                     }
                 }
                 LibrarySubTab::Offline => {
@@ -1025,6 +1239,9 @@ impl MobileState {
         }
 
         let mut snap = render_snapshot().write();
+        snap.new_release_cards = Arc::new(new_releases);
+        snap.new_releases_total = new_releases_total;
+        snap.artist_release_cards = Arc::new(artist_releases);
         snap.editorial_cards = Arc::new(editorial);
         snap.playlist_cards = Arc::new(pls);
         snap.search_entries = Arc::new(search);
@@ -1205,5 +1422,146 @@ mod tests {
         let pruned = snap.prune_cover_paths(&keep);
         assert_eq!(pruned.len(), MAX_COVER_PATHS - 1);
         assert_eq!(snap.cover_paths.len(), 1);
+    }
+
+    #[test]
+    fn landing_new_releases_artist_discography_and_saved_albums_project_cleanly() {
+        use noctune_api::{Artist, LandingBlock, LandingEntity, Pager};
+
+        let mut state = MobileState::new();
+        let album_full = Album {
+            id: "45451495".into(),
+            title: "коммершл".into(),
+            year: Some(2026),
+            release_date: Some("2026-12-18T00:00:00+03:00".into()),
+            album_type: None,
+            artists: vec![Artist {
+                id: "6373919".into(),
+                name: "плм".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let album_single = Album {
+            id: "45450000".into(),
+            title: "сингл".into(),
+            year: Some(2026),
+            release_date: Some("2026-12-17T00:00:00+03:00".into()),
+            album_type: Some("single".into()),
+            artists: vec![Artist {
+                id: "1".into(),
+                name: "тест".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        state.landing = Some(LandingResponse {
+            blocks: vec![LandingBlock {
+                id: "new-releases".into(),
+                block_type: "new-releases".into(),
+                title: "Новые релизы".into(),
+                entities: vec![
+                    LandingEntity {
+                        id: "45450000".into(),
+                        entity_type: "album".into(),
+                        data: serde_json::to_value(&album_single).unwrap(),
+                    },
+                    LandingEntity {
+                        id: "45451495".into(),
+                        entity_type: "album".into(),
+                        data: serde_json::to_value(&album_full).unwrap(),
+                    },
+                ],
+            }],
+        });
+
+        let mut ui = PlayerUiState::default();
+        ui.liked_albums.push(album_full.clone());
+        ui.liked_artists.push(Artist {
+            id: "6373919".into(),
+            name: "плм".into(),
+            ..Default::default()
+        });
+
+        // 1. Landing new-releases: all releases appear in new_release_cards, NOT dropped as non-playlists.
+        state.rebuild_lists(&ui);
+        {
+            let snap = render_snapshot().read();
+            assert_eq!(snap.new_releases_total, 2);
+            assert_eq!(snap.new_release_cards.len(), 2);
+            assert_eq!(snap.new_release_cards[1].title, "коммершл");
+            assert!(matches!(
+                snap.new_release_cards[1].action,
+                EntryAction::Album(ref id) if id == "45451495"
+            ));
+        }
+
+        // 2. Albums-only filter keeps full albums (type=null) and hides singles.
+        state.new_releases_albums_only = true;
+        state.rebuild_lists(&ui);
+        {
+            let snap = render_snapshot().read();
+            assert_eq!(snap.new_releases_total, 2);
+            assert_eq!(snap.new_release_cards.len(), 1);
+            assert_eq!(snap.new_release_cards[0].title, "коммершл");
+        }
+
+        // 3. LibrarySubTab::Albums exposes saved albums and saved artists toggle.
+        state.lib_sub = LibrarySubTab::Albums;
+        state.lib_albums_show_artists = false;
+        state.rebuild_lists(&ui);
+        {
+            let snap = render_snapshot().read();
+            assert_eq!(snap.library_entries.len(), 1);
+            assert_eq!(snap.library_entries[0].title, "коммершл");
+        }
+        state.lib_albums_show_artists = true;
+        state.rebuild_lists(&ui);
+        {
+            let snap = render_snapshot().read();
+            assert_eq!(snap.library_entries.len(), 1);
+            assert_eq!(snap.library_entries[0].title, "плм");
+        }
+
+        // 4. Opened artist projects releases carousel + popular tracks, and full discography + pager in all-releases mode.
+        state.opened_artist = Some(ArtistBriefInfo {
+            artist: Artist {
+                id: "6373919".into(),
+                name: "плм".into(),
+                ..Default::default()
+            },
+            albums: vec![album_full.clone(), album_single.clone()],
+            popular_tracks: vec![Track {
+                id: "t1".into(),
+                title: "хит".into(),
+                ..Default::default()
+            }],
+            albums_pager: Some(Pager {
+                page: 0,
+                per_page: 2,
+                total: 5,
+            }),
+            ..Default::default()
+        });
+        state.artist_show_all_releases = false;
+        state.rebuild_lists(&ui);
+        {
+            let snap = render_snapshot().read();
+            assert_eq!(snap.artist_release_cards.len(), 2);
+            assert_eq!(snap.artist_release_cards[0].title, "коммершл");
+            assert_eq!(snap.library_entries.len(), 1);
+            assert_eq!(snap.library_entries[0].title, "хит");
+        }
+        state.artist_show_all_releases = true;
+        state.rebuild_lists(&ui);
+        {
+            let snap = render_snapshot().read();
+            assert_eq!(snap.library_entries.len(), 3); // 2 releases + LoadMore row
+            assert_eq!(snap.library_entries[0].title, "коммершл");
+            assert!(matches!(
+                snap.library_entries[2].action,
+                EntryAction::LoadMoreArtistAlbums { next_page: 1, .. }
+            ));
+        }
     }
 }

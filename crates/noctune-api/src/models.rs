@@ -38,6 +38,54 @@ where
     })
 }
 
+fn de_vec_string_or_int<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Val {
+        S(String),
+        I(i64),
+        U(u64),
+    }
+    let items = Option::<Vec<Val>>::deserialize(deserializer)?.unwrap_or_default();
+    Ok(items
+        .into_iter()
+        .filter_map(|v| match v {
+            Val::S(s) if !s.is_empty() => Some(s),
+            Val::I(i) => Some(i.to_string()),
+            Val::U(u) => Some(u.to_string()),
+            _ => None,
+        })
+        .collect())
+}
+
+fn parse_iso_date(raw: Option<&str>) -> Option<chrono::NaiveDate> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(trimmed) {
+        return Some(dt.date_naive());
+    }
+    if let Some(prefix) = trimmed.get(..10)
+        && let Ok(date) = chrono::NaiveDate::parse_from_str(prefix, "%Y-%m-%d")
+    {
+        return Some(date);
+    }
+    None
+}
+
+fn format_short_ru_date(date: chrono::NaiveDate) -> String {
+    use chrono::Datelike;
+    const MONTHS: [&str; 12] = [
+        "янв", "фев", "мар", "апр", "май", "июн", "июл", "авг", "сен", "окт", "ноя", "дек",
+    ];
+    let mon = MONTHS.get(date.month0() as usize).copied().unwrap_or("");
+    format!("{} {mon} {}", date.day(), date.year())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum AudioQuality {
@@ -536,6 +584,18 @@ pub struct Album {
     #[serde(default)]
     pub year: Option<i32>,
     #[serde(default)]
+    pub release_date: Option<String>,
+    #[serde(default, rename = "type", alias = "albumType")]
+    pub album_type: Option<String>,
+    #[serde(default)]
+    pub version: Option<String>,
+    #[serde(default)]
+    pub available: Option<bool>,
+    #[serde(default)]
+    pub meta_type: Option<String>,
+    #[serde(default)]
+    pub likes_count: Option<u64>,
+    #[serde(default)]
     pub genre: Option<String>,
     #[serde(default)]
     pub track_count: Option<u32>,
@@ -553,8 +613,16 @@ impl Album {
     pub fn cover_url(&self, size: u32) -> Option<String> {
         self.cover_uri
             .as_deref()
-            .or(self.og_image.as_deref())
+            .filter(|s| !s.is_empty())
+            .or_else(|| self.og_image.as_deref().filter(|s| !s.is_empty()))
             .map(|u| format_cover_url(u, size))
+    }
+
+    pub fn display_title(&self) -> String {
+        match self.version.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+            Some(ver) => format!("{} ({ver})", self.title),
+            None => self.title.clone(),
+        }
     }
 
     pub fn artist_names(&self) -> String {
@@ -563,6 +631,79 @@ impl Album {
             .map(|a| a.name.as_str())
             .collect::<Vec<_>>()
             .join(", ")
+    }
+
+    pub fn is_single(&self) -> bool {
+        self.album_type
+            .as_deref()
+            .is_some_and(|t| t.eq_ignore_ascii_case("single"))
+    }
+
+    pub fn is_podcast(&self) -> bool {
+        let check = |s: &str| {
+            s.eq_ignore_ascii_case("podcast")
+                || s.eq_ignore_ascii_case("audiobook")
+                || s.eq_ignore_ascii_case("fairy-tale")
+        };
+        self.album_type.as_deref().is_some_and(check)
+            || self.meta_type.as_deref().is_some_and(check)
+    }
+
+    /// Yandex Music returns `type: null` for regular full-length studio albums.
+    pub fn is_full_album(&self) -> bool {
+        !self.is_single() && !self.is_podcast()
+    }
+
+    pub fn is_available(&self) -> bool {
+        self.available.unwrap_or(true)
+    }
+
+    pub fn kind_label(&self) -> &'static str {
+        if self.is_single() {
+            "Сингл"
+        } else if self.is_podcast() {
+            "Подкаст"
+        } else if self
+            .album_type
+            .as_deref()
+            .is_some_and(|t| t.eq_ignore_ascii_case("compilation"))
+        {
+            "Сборник"
+        } else {
+            "Альбом"
+        }
+    }
+
+    pub fn release_date_naive(&self) -> Option<chrono::NaiveDate> {
+        parse_iso_date(self.release_date.as_deref())
+    }
+
+    /// Deterministic `(year, month, day)` sort key for newest-first ordering.
+    /// Falls back to `(year, 0, 0)` when `releaseDate` is omitted.
+    pub fn release_sort_key(&self) -> (i32, u32, u32) {
+        use chrono::Datelike;
+        if let Some(d) = self.release_date_naive() {
+            (d.year(), d.month(), d.day())
+        } else {
+            (self.year.unwrap_or(0), 0, 0)
+        }
+    }
+
+    /// Determines recency strictly from `release_date` (never from Yandex's unreliable `recent` flag).
+    pub fn is_fresh_release(&self, today: chrono::NaiveDate, max_age_days: i64) -> bool {
+        let Some(date) = self.release_date_naive() else {
+            return false;
+        };
+        let age_days = today.signed_duration_since(date).num_days();
+        (-1..=max_age_days).contains(&age_days)
+    }
+
+    pub fn release_date_short(&self) -> Option<String> {
+        if let Some(d) = self.release_date_naive() {
+            Some(format_short_ru_date(d))
+        } else {
+            self.year.map(|y| y.to_string())
+        }
     }
 }
 
@@ -1260,7 +1401,65 @@ pub struct SearchBucket<T> {
     #[serde(default)]
     pub total: u32,
     #[serde(default)]
+    pub per_page: u32,
+    #[serde(default)]
     pub results: Vec<T>,
+}
+
+impl<T> SearchBucket<T> {
+    pub fn has_more(&self, current_page: u32) -> bool {
+        let loaded = self.results.len() as u64;
+        if loaded == 0 || u64::from(self.total) <= loaded {
+            return false;
+        }
+        if self.per_page > 0 {
+            (u64::from(current_page) + 1).saturating_mul(u64::from(self.per_page))
+                < u64::from(self.total)
+        } else {
+            loaded < u64::from(self.total)
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct Pager {
+    #[serde(default)]
+    pub page: u32,
+    #[serde(default)]
+    pub per_page: u32,
+    #[serde(default)]
+    pub total: u32,
+}
+
+impl Pager {
+    pub fn has_more(&self) -> bool {
+        if self.per_page == 0 {
+            return false;
+        }
+        (u64::from(self.page) + 1).saturating_mul(u64::from(self.per_page))
+            < u64::from(self.total)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ArtistDirectAlbumsResponse {
+    #[serde(default)]
+    pub pager: Pager,
+    #[serde(default)]
+    pub albums: Vec<Album>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct NewReleasesResponse {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default, deserialize_with = "de_vec_string_or_int")]
+    pub new_releases: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -1273,9 +1472,19 @@ pub struct ArtistBriefInfo {
     #[serde(default)]
     pub also_albums: Vec<Album>,
     #[serde(default)]
+    pub last_releases: Vec<Album>,
+    #[serde(default, deserialize_with = "de_vec_string_or_int")]
+    pub last_release_ids: Vec<String>,
+    #[serde(default)]
     pub popular_tracks: Vec<Track>,
     #[serde(default)]
     pub similar_artists: Vec<Artist>,
+    /// Rating-ordered album IDs snapshot from `brief-info` before `direct-albums` replacement.
+    #[serde(default)]
+    pub popular_album_ids: Vec<String>,
+    /// Pagination state from `GET /artists/{id}/direct-albums`.
+    #[serde(default)]
+    pub albums_pager: Option<Pager>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -1288,11 +1497,27 @@ pub struct AlbumWithTracks {
     #[serde(default)]
     pub year: Option<i32>,
     #[serde(default)]
+    pub release_date: Option<String>,
+    #[serde(default, rename = "type", alias = "albumType")]
+    pub album_type: Option<String>,
+    #[serde(default)]
+    pub version: Option<String>,
+    #[serde(default)]
+    pub available: Option<bool>,
+    #[serde(default)]
+    pub meta_type: Option<String>,
+    #[serde(default)]
+    pub likes_count: Option<u64>,
+    #[serde(default)]
     pub genre: Option<String>,
     #[serde(default)]
     pub cover_uri: Option<String>,
     #[serde(default)]
+    pub og_image: Option<String>,
+    #[serde(default)]
     pub artists: Vec<Artist>,
+    #[serde(default)]
+    pub content_warning: Option<String>,
     #[serde(default)]
     pub volumes: Vec<Vec<Track>>,
 }
@@ -1303,7 +1528,75 @@ impl AlbumWithTracks {
     }
 
     pub fn cover_url(&self, size: u32) -> Option<String> {
-        self.cover_uri.as_deref().map(|u| format_cover_url(u, size))
+        self.cover_uri
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .or_else(|| self.og_image.as_deref().filter(|s| !s.is_empty()))
+            .map(|u| format_cover_url(u, size))
+    }
+
+    pub fn display_title(&self) -> String {
+        match self.version.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+            Some(ver) => format!("{} ({ver})", self.title),
+            None => self.title.clone(),
+        }
+    }
+
+    pub fn kind_label(&self) -> &'static str {
+        if self
+            .album_type
+            .as_deref()
+            .is_some_and(|t| t.eq_ignore_ascii_case("single"))
+        {
+            "Сингл"
+        } else if self
+            .album_type
+            .as_deref()
+            .is_some_and(|t| t.eq_ignore_ascii_case("podcast") || t.eq_ignore_ascii_case("audiobook"))
+            || self
+                .meta_type
+                .as_deref()
+                .is_some_and(|t| t.eq_ignore_ascii_case("podcast") || t.eq_ignore_ascii_case("audiobook"))
+        {
+            "Подкаст"
+        } else if self
+            .album_type
+            .as_deref()
+            .is_some_and(|t| t.eq_ignore_ascii_case("compilation"))
+        {
+            "Сборник"
+        } else {
+            "Альбом"
+        }
+    }
+
+    pub fn release_date_short(&self) -> Option<String> {
+        if let Some(d) = parse_iso_date(self.release_date.as_deref()) {
+            Some(format_short_ru_date(d))
+        } else {
+            self.year.map(|y| y.to_string())
+        }
+    }
+
+    pub fn to_album(&self) -> Album {
+        let track_count: usize = self.volumes.iter().map(Vec::len).sum();
+        Album {
+            id: self.id.clone(),
+            title: self.title.clone(),
+            year: self.year,
+            release_date: self.release_date.clone(),
+            album_type: self.album_type.clone(),
+            version: self.version.clone(),
+            available: self.available,
+            meta_type: self.meta_type.clone(),
+            likes_count: self.likes_count,
+            genre: self.genre.clone(),
+            track_count: Some(track_count as u32),
+            cover_uri: self.cover_uri.clone(),
+            og_image: self.og_image.clone(),
+            artists: self.artists.clone(),
+            content_warning: self.content_warning.clone(),
+        }
     }
 }
 
@@ -1706,5 +1999,111 @@ mod tests {
             assert!(q.codecs().contains(&"mp3"));
             assert!(q.fallback_codecs().contains(&"he-aac-mp4"));
         }
+    }
+
+    #[test]
+    fn album_release_metadata_type_date_and_freshness() {
+        // Real shape of `плм — коммершл`: type=null, recent=false, releaseDate ISO-8601 with TZ.
+        let raw_album = r#"{
+            "id": 45451495,
+            "title": "коммершл",
+            "type": null,
+            "metaType": "music",
+            "year": 2026,
+            "releaseDate": "2026-12-18T00:00:00+03:00",
+            "coverUri": "avatars.yandex.net/get-music-content/1/a/%%",
+            "ogImage": "avatars.yandex.net/get-music-content/1/og/%%",
+            "trackCount": 10,
+            "likesCount": 4200,
+            "available": true,
+            "recent": false,
+            "artists": [{"id": 6373919, "name": "плм"}]
+        }"#;
+        let alb: super::Album = serde_json::from_str(raw_album).unwrap();
+        assert_eq!(alb.id, "45451495");
+        assert_eq!(alb.title, "коммершл");
+        assert!(alb.album_type.is_none());
+        assert!(alb.is_full_album());
+        assert!(!alb.is_single());
+        assert!(!alb.is_podcast());
+        assert!(alb.is_available());
+        assert_eq!(alb.kind_label(), "Альбом");
+        assert_eq!(alb.likes_count, Some(4200));
+        assert_eq!(alb.release_sort_key(), (2026, 12, 18));
+        assert_eq!(alb.release_date_short().as_deref(), Some("18 дек 2026"));
+
+        let today = chrono::NaiveDate::from_ymd_opt(2026, 12, 19).unwrap();
+        assert!(alb.is_fresh_release(today, 30));
+        assert!(!alb.is_fresh_release(
+            chrono::NaiveDate::from_ymd_opt(2027, 2, 1).unwrap(),
+            30
+        ));
+
+        // Old release with Yandex's broken `recent: true` must NOT be treated as fresh.
+        let raw_old_single = r#"{
+            "id": "999",
+            "title": "old hit",
+            "albumType": "single",
+            "version": "Remix",
+            "year": 2025,
+            "releaseDate": "2025-10-10T00:00:00+03:00",
+            "recent": true
+        }"#;
+        let single: super::Album = serde_json::from_str(raw_old_single).unwrap();
+        assert!(single.is_single());
+        assert!(!single.is_full_album());
+        assert_eq!(single.kind_label(), "Сингл");
+        assert_eq!(single.display_title(), "old hit (Remix)");
+        assert!(!single.is_fresh_release(today, 30));
+        assert!(alb.release_sort_key() > single.release_sort_key());
+    }
+
+    #[test]
+    fn artist_brief_direct_albums_pager_and_new_releases_deserialize() {
+        let brief_json = r#"{
+            "artist": {"id": 6373919, "name": "плм"},
+            "albums": [{"id": 100, "title": "old popular", "year": 2023}],
+            "lastReleases": [{"id": 45451495, "title": "коммершл", "year": 2026, "releaseDate": "2026-12-18T00:00:00+03:00"}],
+            "lastReleaseIds": [45451495, "100"]
+        }"#;
+        let brief: super::ArtistBriefInfo = serde_json::from_str(brief_json).unwrap();
+        assert_eq!(brief.last_releases.len(), 1);
+        assert_eq!(brief.last_releases[0].id, "45451495");
+        assert_eq!(brief.last_release_ids, vec!["45451495", "100"]);
+
+        let direct_json = r#"{
+            "pager": {"page": 0, "perPage": 60, "total": 125},
+            "albums": [{"id": 45451495, "title": "коммершл", "year": 2026}]
+        }"#;
+        let direct: super::ArtistDirectAlbumsResponse = serde_json::from_str(direct_json).unwrap();
+        assert_eq!(direct.pager.total, 125);
+        assert!(direct.pager.has_more());
+        assert!(!super::Pager { page: 2, per_page: 60, total: 125 }.has_more());
+        assert!(!super::Pager { page: 0, per_page: 0, total: 10 }.has_more());
+
+        let nr_json = r#"{
+            "id": "new-releases",
+            "title": "Новые релизы",
+            "newReleases": [45451495, "12345"]
+        }"#;
+        let nr: super::NewReleasesResponse = serde_json::from_str(nr_json).unwrap();
+        assert_eq!(nr.title, "Новые релизы");
+        assert_eq!(nr.new_releases, vec!["45451495", "12345"]);
+
+        let awt_json = r#"{
+            "id": 45451495,
+            "title": "коммершл",
+            "year": 2026,
+            "releaseDate": "2026-12-18T00:00:00+03:00",
+            "ogImage": "avatars.yandex.net/get-music-content/1/og/%%",
+            "volumes": [[{"id": "1", "title": "t1"}]]
+        }"#;
+        let awt: super::AlbumWithTracks = serde_json::from_str(awt_json).unwrap();
+        assert!(awt.cover_url(300).is_some());
+        let alb = awt.to_album();
+        assert_eq!(alb.id, "45451495");
+        assert_eq!(alb.track_count, Some(1));
+        assert_eq!(alb.release_date.as_deref(), Some("2026-12-18T00:00:00+03:00"));
+        assert!(alb.og_image.is_some());
     }
 }

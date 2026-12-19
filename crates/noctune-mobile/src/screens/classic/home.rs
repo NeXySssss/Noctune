@@ -164,6 +164,36 @@ script_mod! {
                 }
             }
 
+            // Section 0: "Новые релизы"
+            releases_section := View{
+                visible: false
+                width: Fill height: Fit
+                flow: Down spacing: 0
+                releases_header := View{
+                    width: Fill height: Fit
+                    padding: Inset{left: 16 right: 16 top: 6 bottom: 4}
+                    flow: Right spacing: 8 align: Align{y: 0.5}
+                    home_title_releases := Label{
+                        width: Fill padding: 0
+                        max_lines: 1 text_overflow: Ellipsis
+                        text: "Новые релизы"
+                        draw_text.color: #xf5f5f7
+                        draw_text.text_style: theme.font_bold{font_size: 19.0}
+                    }
+                    btn_home_releases_filter := ClassicTabItem{
+                        width: Fit height: 48
+                        lbl := Label{
+                            padding: Inset{left: 8 right: 4}
+                            text: "Все"
+                            draw_text.color: #xffcc00
+                            draw_text.text_style: theme.font_bold{font_size: 13.0}
+                        }
+                        press_pad := TouchPad{ width: Fill height: Fill a11y_name: "Фильтр новых релизов" }
+                    }
+                }
+                releases_carousel := ClassicNewReleasesCarousel{}
+            }
+
             // Section 1: "Для вас"
             editorial_section := View{
                 visible: false
@@ -309,13 +339,26 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Optio
     ui.label(cx, ids!(row_home_likes.content.body.sub))
         .set_text(cx, &likes_sub);
 
-    let (has_ed, has_pl) = {
+    let (has_nr, nr_shown, has_ed, has_pl) = {
         let snap = render_snapshot().read();
         (
+            snap.new_releases_total > 0,
+            snap.new_release_cards.len(),
             !snap.editorial_cards.is_empty(),
             !snap.playlist_cards.is_empty(),
         )
     };
+    ui.view(cx, ids!(releases_section)).set_visible(cx, has_nr);
+    ui.view(cx, ids!(releases_carousel))
+        .set_visible(cx, nr_shown > 0);
+    ui.label(cx, ids!(btn_home_releases_filter.lbl)).set_text(
+        cx,
+        if state.new_releases_albums_only {
+            "Альбомы"
+        } else {
+            "Все"
+        },
+    );
     ui.view(cx, ids!(editorial_section)).set_visible(cx, has_ed);
     ui.view(cx, ids!(playlists_section)).set_visible(cx, has_pl);
 }
@@ -375,6 +418,7 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
         tint(cx, ui.widget(cx, div_id), palette.border_subtle);
     }
     for title_id in [
+        ids!(home_title_releases),
         ids!(home_title_editorial),
         ids!(home_title_collection),
         ids!(home_title_playlists),
@@ -382,6 +426,8 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
         ui.label(cx, title_id)
             .set_text_color(cx, palette.text_primary);
     }
+    ui.label(cx, ids!(btn_home_releases_filter.lbl))
+        .set_text_color(cx, palette.accent_primary);
     for row_id in [
         ids!(row_home_likes),
         ids!(go_ai),

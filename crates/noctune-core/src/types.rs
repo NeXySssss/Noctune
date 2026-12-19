@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use noctune_api::{
     AccountStatus, Album, AlbumWithTracks, Artist, ArtistBriefInfo, LandingResponse, MultivibeRoom,
-    Playlist, RotorLastWave, RotorStationItem, RotorTrackParameters, SearchResponse, Track,
+    Pager, Playlist, RotorLastWave, RotorStationItem, RotorTrackParameters, SearchResponse, Track,
     TrackCreditItem, TrackLyrics, WaveSettingsResponse, YnisonSnapshot,
 };
 use noctune_audio::{DjSetMode, DjTransitionStyle, TrackDjAnalysis};
@@ -72,8 +72,22 @@ pub enum CoreNotification {
     StatsTracksResolved(Vec<Track>),
     SearchLoaded(SearchResponse),
     SearchFailed(String),
+    SearchPageLoaded {
+        query: String,
+        kind: String,
+        page: u32,
+        response: SearchResponse,
+    },
+    SearchPageFailed(String),
     ArtistLoaded(ArtistBriefInfo),
     ArtistLoadFailed { artist_id: String, error: String },
+    ArtistAlbumsPageLoaded {
+        artist_id: String,
+        page: u32,
+        pager: Pager,
+        albums: Vec<Album>,
+    },
+    ArtistAlbumsPageFailed { artist_id: String, error: String },
     AlbumLoaded(AlbumWithTracks),
     AlbumLoadFailed { album_id: String, error: String },
     PlaylistLoaded(Playlist),

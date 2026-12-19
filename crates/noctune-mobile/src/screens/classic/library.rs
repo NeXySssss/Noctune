@@ -30,17 +30,72 @@ script_mod! {
             }
         }
 
-        View{
+        lib_tabs_bar := View{
             width: Fill height: 58
             padding: Inset{left: 8 right: 8 top: 0 bottom: 10}
             flow: Right spacing: 2
-            btn_lib_likes := ClassicSegChip{ idle.padding: Inset{left: 4 right: 4} active.padding: Inset{left: 4 right: 4} idle.lbl.text: "Любимые" active.lbl.text: "Любимые" press_pad.a11y_name: "Любимые" }
+            btn_lib_likes := ClassicSegChip{ idle.padding: Inset{left: 2 right: 2} active.padding: Inset{left: 2 right: 2} idle.lbl.draw_text.text_style: theme.font_regular{font_size: 11.0} active.lbl.draw_text.text_style: theme.font_bold{font_size: 11.0} idle.lbl.text: "Любимые" active.lbl.text: "Любимые" press_pad.a11y_name: "Любимые" }
             Filler{}
-            btn_lib_playlists := ClassicSegChip{ idle.padding: Inset{left: 4 right: 4} active.padding: Inset{left: 4 right: 4} idle.lbl.text: "Плейлисты" active.lbl.text: "Плейлисты" press_pad.a11y_name: "Плейлисты" }
+            btn_lib_playlists := ClassicSegChip{ idle.padding: Inset{left: 2 right: 2} active.padding: Inset{left: 2 right: 2} idle.lbl.draw_text.text_style: theme.font_regular{font_size: 11.0} active.lbl.draw_text.text_style: theme.font_bold{font_size: 11.0} idle.lbl.text: "Плейлисты" active.lbl.text: "Плейлисты" press_pad.a11y_name: "Плейлисты" }
             Filler{}
-            btn_lib_offline := ClassicSegChip{ idle.padding: Inset{left: 4 right: 4} active.padding: Inset{left: 4 right: 4} idle.lbl.text: "Офлайн" active.lbl.text: "Офлайн" press_pad.a11y_name: "Офлайн" }
+            btn_lib_albums := ClassicSegChip{ idle.padding: Inset{left: 2 right: 2} active.padding: Inset{left: 2 right: 2} idle.lbl.draw_text.text_style: theme.font_regular{font_size: 11.0} active.lbl.draw_text.text_style: theme.font_bold{font_size: 11.0} idle.lbl.text: "Альбомы" active.lbl.text: "Альбомы" press_pad.a11y_name: "Альбомы" }
             Filler{}
-            btn_lib_history := ClassicSegChip{ idle.padding: Inset{left: 4 right: 4} active.padding: Inset{left: 4 right: 4} idle.lbl.text: "История" active.lbl.text: "История" press_pad.a11y_name: "История" }
+            btn_lib_offline := ClassicSegChip{ idle.padding: Inset{left: 2 right: 2} active.padding: Inset{left: 2 right: 2} idle.lbl.draw_text.text_style: theme.font_regular{font_size: 11.0} active.lbl.draw_text.text_style: theme.font_bold{font_size: 11.0} idle.lbl.text: "Офлайн" active.lbl.text: "Офлайн" press_pad.a11y_name: "Офлайн" }
+            Filler{}
+            btn_lib_history := ClassicSegChip{ idle.padding: Inset{left: 2 right: 2} active.padding: Inset{left: 2 right: 2} idle.lbl.draw_text.text_style: theme.font_regular{font_size: 11.0} active.lbl.draw_text.text_style: theme.font_bold{font_size: 11.0} idle.lbl.text: "История" active.lbl.text: "История" press_pad.a11y_name: "История" }
+        }
+
+        lib_albums_mode_bar := View{
+            visible: false
+            width: Fill height: 48
+            padding: Inset{left: 16 right: 16}
+            flow: Right spacing: 8 align: Align{y: 0.5}
+            lib_albums_mode_kicker := Label{
+                width: Fill padding: 0
+                max_lines: 1 text_overflow: Ellipsis
+                text: "Альбомы"
+                draw_text.color: #x8e8e9a
+                draw_text.text_style: theme.font_bold{font_size: 13.0}
+            }
+            btn_lib_albums_mode := ClassicTabItem{
+                width: Fit height: 48
+                lbl := Label{
+                    padding: Inset{left: 8 right: 4}
+                    text: "Артисты"
+                    draw_text.color: #xffcc00
+                    draw_text.text_style: theme.font_bold{font_size: 13.0}
+                }
+                press_pad := TouchPad{ width: Fill height: Fill a11y_name: "Переключить альбомы и артистов" }
+            }
+        }
+
+        artist_releases_section := View{
+            visible: false
+            width: Fill height: Fit
+            flow: Down spacing: 0
+            artist_releases_header := View{
+                width: Fill height: 48
+                padding: Inset{left: 16 right: 16}
+                flow: Right spacing: 8 align: Align{y: 0.5}
+                lib_artist_releases_kicker := Label{
+                    width: Fill padding: 0
+                    max_lines: 1 text_overflow: Ellipsis
+                    text: "Релизы"
+                    draw_text.color: #xf5f5f7
+                    draw_text.text_style: theme.font_bold{font_size: 16.0}
+                }
+                btn_artist_releases_mode := ClassicTabItem{
+                    width: Fit height: 48
+                    lbl := Label{
+                        padding: Inset{left: 8 right: 4}
+                        text: "Все релизы"
+                        draw_text.color: #xffcc00
+                        draw_text.text_style: theme.font_bold{font_size: 13.0}
+                    }
+                    press_pad := TouchPad{ width: Fill height: Fill a11y_name: "Переключить релизы и треки артиста" }
+                }
+            }
+            artist_releases_carousel := ClassicArtistReleasesCarousel{ height: 196 }
         }
 
         folder_controls := RoundedView{
@@ -105,74 +160,155 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Optio
             "Назовите папку. Плейлист переместится после создания."
         }
         _ if state.opened_playlist.is_some() => "В этой подборке нет доступных треков",
+        _ if state.opened_artist.is_some() => "У этого артиста пока нет доступных релизов и треков",
         LibrarySubTab::Likes => "Отметьте трек сердечком, чтобы он появился здесь",
         LibrarySubTab::Playlists => "Здесь появятся ваши плейлисты и папки",
+        LibrarySubTab::Albums if state.lib_albums_show_artists => {
+            "Здесь появятся ваши избранные исполнители"
+        }
+        LibrarySubTab::Albums => "Сохраните альбом, чтобы он появился здесь",
         LibrarySubTab::Offline => "Скачайте трек через меню ⋯, чтобы слушать без интернета",
         LibrarySubTab::History => "Здесь появятся треки, которые вы слушали",
     };
-    let entry_count = {
+    let (entry_count, artist_release_count) = {
         let mut snap = render_snapshot().write();
         snap.library_empty_message = empty_message;
-        snap.library_entries.len()
+        (snap.library_entries.len(), snap.artist_release_cards.len())
     };
 
-    let opened_pl_title = state
-        .opened_playlist
-        .as_ref()
-        .map(|(title, _)| title.clone());
+    let opened_pl = state.opened_playlist.as_ref();
+    let opened_art = if opened_pl.is_none() {
+        state.opened_artist.as_ref()
+    } else {
+        None
+    };
+    let is_opened_detail = opened_pl.is_some() || opened_art.is_some();
     let active_sub = state.active_lib_sub();
+
+    ui.view(cx, ids!(lib_tabs_bar))
+        .set_visible(cx, !is_opened_detail);
 
     set_seg_active(
         ui,
         cx,
         ids!(btn_lib_likes),
-        opened_pl_title.is_none() && active_sub == LibrarySubTab::Likes,
+        !is_opened_detail && active_sub == LibrarySubTab::Likes,
     );
     set_seg_active(
         ui,
         cx,
         ids!(btn_lib_playlists),
-        opened_pl_title.is_none() && active_sub == LibrarySubTab::Playlists,
+        !is_opened_detail && active_sub == LibrarySubTab::Playlists,
+    );
+    set_seg_active(
+        ui,
+        cx,
+        ids!(btn_lib_albums),
+        !is_opened_detail && active_sub == LibrarySubTab::Albums,
     );
     set_seg_active(
         ui,
         cx,
         ids!(btn_lib_offline),
-        opened_pl_title.is_none() && active_sub == LibrarySubTab::Offline,
+        !is_opened_detail && active_sub == LibrarySubTab::Offline,
     );
     set_seg_active(
         ui,
         cx,
         ids!(btn_lib_history),
-        opened_pl_title.is_none() && active_sub == LibrarySubTab::History,
+        !is_opened_detail && active_sub == LibrarySubTab::History,
     );
 
-    let (guest, in_folder_name, empty_folder) = if let Some(core) = core {
-        let st = core.state.read();
-        let guest = st.jam.role == JamRole::Guest;
-        let folder_name = st
-            .settings
-            .folders
-            .iter()
-            .find(|f| Some(&f.id) == state.folder.as_ref())
-            .map(|f| f.name.clone());
-        let empty = st
-            .settings
-            .folders
-            .iter()
-            .any(|f| Some(&f.id) == state.folder.as_ref() && f.items.is_empty());
-        (guest, folder_name, empty)
+    let (guest, in_folder_name, empty_folder, liked_albums_count, liked_artists_count) =
+        if let Some(core) = core {
+            let st = core.state.read();
+            let guest = st.jam.role == JamRole::Guest;
+            let folder_name = st
+                .settings
+                .folders
+                .iter()
+                .find(|f| Some(&f.id) == state.folder.as_ref())
+                .map(|f| f.name.clone());
+            let empty = st
+                .settings
+                .folders
+                .iter()
+                .any(|f| Some(&f.id) == state.folder.as_ref() && f.items.is_empty());
+            (
+                guest,
+                folder_name,
+                empty,
+                st.liked_albums.len(),
+                st.liked_artists.len(),
+            )
+        } else {
+            (false, None, false, 0, 0)
+        };
+
+    let show_albums_mode =
+        !is_opened_detail && active_sub == LibrarySubTab::Albums && liked_artists_count > 0;
+    ui.view(cx, ids!(lib_albums_mode_bar))
+        .set_visible(cx, show_albums_mode);
+    if show_albums_mode {
+        ui.label(cx, ids!(lib_albums_mode_kicker)).set_text(
+            cx,
+            if state.lib_albums_show_artists {
+                "Избранные артисты"
+            } else {
+                "Сохранённые альбомы"
+            },
+        );
+        ui.label(cx, ids!(btn_lib_albums_mode.lbl)).set_text(
+            cx,
+            &if state.lib_albums_show_artists {
+                format!("Альбомы ({liked_albums_count})")
+            } else {
+                format!("Артисты ({liked_artists_count})")
+            },
+        );
+    }
+
+    let show_artist_releases = opened_art.is_some() && artist_release_count > 0;
+    ui.view(cx, ids!(artist_releases_section))
+        .set_visible(cx, show_artist_releases);
+    if let Some(artist) = opened_art {
+        let total_rel = artist
+            .albums_pager
+            .as_ref()
+            .map(|p| p.total as usize)
+            .filter(|&t| t > artist.albums.len())
+            .unwrap_or(artist.albums.len());
+        let show_carousel = !state.artist_show_all_releases && !artist.popular_tracks.is_empty();
+        ui.view(cx, ids!(artist_releases_carousel))
+            .set_visible(cx, show_carousel);
+        ui.label(cx, ids!(lib_artist_releases_kicker))
+            .set_text(cx, &format!("Релизы ({total_rel})"));
+        ui.view(cx, ids!(btn_artist_releases_mode))
+            .set_visible(cx, !artist.popular_tracks.is_empty());
+        ui.label(cx, ids!(btn_artist_releases_mode.lbl)).set_text(
+            cx,
+            if state.artist_show_all_releases {
+                "Популярные треки"
+            } else {
+                "Все релизы"
+            },
+        );
+    }
+
+    let can_play_current = if let Some(col) = opened_pl {
+        !col.tracks.is_empty()
+    } else if let Some(artist) = opened_art {
+        !artist.popular_tracks.is_empty()
     } else {
-        (false, None, false)
+        entry_count > 0
+            && !matches!(
+                active_sub,
+                LibrarySubTab::Playlists | LibrarySubTab::Albums
+            )
     };
-
-    ui.view(cx, ids!(library_controls)).set_visible(
-        cx,
-        !guest
-            && entry_count > 0
-            && (opened_pl_title.is_some() || active_sub != LibrarySubTab::Playlists),
-    );
-    let browsing = active_sub == LibrarySubTab::Playlists && opened_pl_title.is_none();
+    ui.view(cx, ids!(library_controls))
+        .set_visible(cx, !guest && can_play_current);
+    let browsing = active_sub == LibrarySubTab::Playlists && !is_opened_detail;
     let choosing = state.moving_playlist.is_some();
     let in_folder = state.folder.is_some() && !choosing;
     ui.view(cx, ids!(folder_controls)).set_visible(cx, browsing);
@@ -187,19 +323,40 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Optio
         },
     );
 
-    let count_text = if entry_count == 0 {
+    let count_text = if let Some(col) = opened_pl {
+        plural_ru(col.tracks.len(), "трек", "трека", "треков")
+    } else if let Some(artist) = opened_art {
+        let total_rel = artist
+            .albums_pager
+            .as_ref()
+            .map(|p| p.total as usize)
+            .filter(|&t| t > artist.albums.len())
+            .unwrap_or(artist.albums.len());
+        plural_ru(total_rel, "релиз", "релиза", "релизов")
+    } else if entry_count == 0 {
         String::new()
-    } else if opened_pl_title.is_some() || active_sub != LibrarySubTab::Playlists {
-        plural_ru(entry_count, "трек", "трека", "треков")
     } else {
-        plural_ru(entry_count, "элемент", "элемента", "элементов")
+        match active_sub {
+            LibrarySubTab::Playlists => plural_ru(entry_count, "элемент", "элемента", "элементов"),
+            LibrarySubTab::Albums if state.lib_albums_show_artists => {
+                plural_ru(entry_count, "артист", "артиста", "артистов")
+            }
+            LibrarySubTab::Albums => plural_ru(entry_count, "альбом", "альбома", "альбомов"),
+            LibrarySubTab::Likes | LibrarySubTab::Offline | LibrarySubTab::History => {
+                plural_ru(entry_count, "трек", "трека", "треков")
+            }
+        }
     };
     ui.label(cx, ids!(lib_count_label))
         .set_text(cx, &count_text);
 
-    if let Some(pl_title) = opened_pl_title {
+    if let Some(col) = opened_pl {
         ui.view(cx, ids!(btn_lib_back)).set_visible(cx, true);
-        ui.label(cx, ids!(lib_header_label)).set_text(cx, &pl_title);
+        ui.label(cx, ids!(lib_header_label)).set_text(cx, &col.title);
+    } else if let Some(artist) = opened_art {
+        ui.view(cx, ids!(btn_lib_back)).set_visible(cx, true);
+        ui.label(cx, ids!(lib_header_label))
+            .set_text(cx, &artist.artist.name);
     } else {
         ui.view(cx, ids!(btn_lib_back))
             .set_visible(cx, browsing && (in_folder || choosing));
@@ -217,10 +374,19 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
         .set_text_color(cx, palette.text_primary);
     ui.label(cx, ids!(lib_count_label))
         .set_text_color(cx, palette.text_muted);
+    ui.label(cx, ids!(lib_albums_mode_kicker))
+        .set_text_color(cx, palette.text_secondary);
+    ui.label(cx, ids!(btn_lib_albums_mode.lbl))
+        .set_text_color(cx, palette.accent_primary);
+    ui.label(cx, ids!(lib_artist_releases_kicker))
+        .set_text_color(cx, palette.text_primary);
+    ui.label(cx, ids!(btn_artist_releases_mode.lbl))
+        .set_text_color(cx, palette.accent_primary);
 
     for id in [
         ids!(btn_lib_likes),
         ids!(btn_lib_playlists),
+        ids!(btn_lib_albums),
         ids!(btn_lib_offline),
         ids!(btn_lib_history),
     ] {

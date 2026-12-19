@@ -9,15 +9,26 @@ use std::time::Duration;
 
 pub const API_BASE: &str = "https://api.music.yandex.net";
 
-/// Deserializes either a bare JSON payload or a `{"result": ...}` envelope.
+/// Deserializes either a bare JSON payload or a `{"result": ...}` / `{"invocationInfo": ..., "result": ...}` envelope.
+/// Always checks for a Yandex envelope BEFORE deserializing `T` directly so all-default structs
+/// never silently parse an envelope wrapper into an empty `Default::default()` value.
 fn parse_maybe_wrapped_json<T: DeserializeOwned>(text: &str) -> Result<T> {
-    if let Ok(parsed) = serde_json::from_str::<T>(text) {
-        return Ok(parsed);
-    }
-    let val: serde_json::Value = serde_json::from_str(text)
-        .with_context(|| format!("Invalid JSON from Yandex API: {}", &text[..text.len().min(200)]))?;
-    if let Some(inner) = val.get("result") {
-        return Ok(serde_json::from_value(inner.clone())?);
+    let val: serde_json::Value = serde_json::from_str(text).with_context(|| {
+        let preview: String = text.chars().take(200).collect();
+        format!("Invalid JSON from Yandex API: {preview}")
+    })?;
+    if let Some(obj) = val.as_object()
+        && let Some(inner) = obj.get("result")
+    {
+        let is_yandex_envelope = obj
+            .keys()
+            .all(|k| k == "result" || k == "invocationInfo");
+        if is_yandex_envelope {
+            return Ok(serde_json::from_value(inner.clone())?);
+        }
+        if let Ok(parsed) = serde_json::from_value::<T>(inner.clone()) {
+            return Ok(parsed);
+        }
     }
     Ok(serde_json::from_value(val)?)
 }
@@ -80,7 +91,8 @@ impl NoctuneApiClient {
         let status = resp.status();
         let text = resp.text().await?;
         if !status.is_success() {
-            anyhow::bail!("Yandex API HTTP {}: {}", status.as_u16(), &text[..text.len().min(300)]);
+            let preview: String = text.chars().take(300).collect();
+            anyhow::bail!("Yandex API HTTP {}: {preview}", status.as_u16());
         }
         parse_maybe_wrapped_json(&text)
     }
@@ -308,6 +320,24 @@ impl NoctuneApiClient {
         Ok(())
     }
 
+    /// Fetch full album metadata for arbitrary album IDs in batches of 100 (`POST /albums`),
+    /// preserving Yandex's returned order.
+    pub async fn get_albums_by_ids(&self, album_ids: &[String]) -> Result<Vec<Album>> {
+        if album_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::with_capacity(album_ids.len());
+        for chunk in album_ids.chunks(100) {
+            let joined = chunk.join(",");
+            let rb = self
+                .request(Method::POST, "albums")
+                .form(&[("album-ids", joined.as_str())]);
+            let mut batch: Vec<Album> = self.send_json(rb).await?;
+            out.append(&mut batch);
+        }
+        Ok(out)
+    }
+
     pub async fn get_liked_albums(&self) -> Result<Vec<Album>> {
         let path = format!("users/{}/likes/albums", self.uid);
         let entries: Vec<LikedAlbumEntry> = self
@@ -318,19 +348,7 @@ impl NoctuneApiClient {
             .take(300)
             .map(|e| e.id.to_string())
             .collect();
-        if ids.is_empty() {
-            return Ok(Vec::new());
-        }
-        let mut out = Vec::with_capacity(ids.len());
-        for chunk in ids.chunks(100) {
-            let joined = chunk.join(",");
-            let rb = self
-                .request(Method::POST, "albums")
-                .form(&[("album-ids", joined.as_str())]);
-            let mut batch: Vec<Album> = self.send_json(rb).await?;
-            out.append(&mut batch);
-        }
-        Ok(out)
+        self.get_albums_by_ids(&ids).await
     }
 
     pub async fn get_liked_artists(&self) -> Result<Vec<Artist>> {
@@ -442,6 +460,30 @@ impl NoctuneApiClient {
         .await
     }
 
+    /// Fetch the full list of new release album IDs (`GET /landing3/new-releases`, up to 100 items).
+    pub async fn get_new_release_ids(&self) -> Result<NewReleasesResponse> {
+        self.send_json(self.request(Method::GET, "landing3/new-releases"))
+            .await
+    }
+
+    /// Resolve up to `limit` (capped at 100) new releases into full `Album` objects preserving order.
+    pub async fn get_new_releases(&self, limit: usize) -> Result<(String, Vec<Album>)> {
+        let resp = self.get_new_release_ids().await?;
+        let ids: Vec<String> = resp
+            .new_releases
+            .into_iter()
+            .filter(|id| !id.is_empty())
+            .take(limit.min(100))
+            .collect();
+        let albums = self.get_albums_by_ids(&ids).await?;
+        let title = if resp.title.trim().is_empty() {
+            "Новые релизы".to_string()
+        } else {
+            resp.title
+        };
+        Ok((title, albums))
+    }
+
     pub async fn search(&self, query: &str, kind: &str, page: u32) -> Result<SearchResponse> {
         self.send_json(self.request(Method::GET, "search").query(&[
             ("text", query),
@@ -454,7 +496,36 @@ impl NoctuneApiClient {
 
     pub async fn get_artist_brief(&self, artist_id: &str) -> Result<ArtistBriefInfo> {
         let path = format!("artists/{artist_id}/brief-info");
-        self.send_json(self.request(Method::GET, &path)).await
+        self.send_json(
+            self.request(Method::GET, &path)
+                .query(&[("popular-tracks-count", "15")]),
+        )
+        .await
+    }
+
+    /// Fetch paginated direct albums for an artist (`GET /artists/{id}/direct-albums`).
+    /// Always passes explicit `page` and `page-size` (clamped 1..=100) because omitting `page-size`
+    /// causes Yandex to return thousands of albums in a single response for prolific artists.
+    pub async fn get_artist_direct_albums(
+        &self,
+        artist_id: &str,
+        page: u32,
+        page_size: u32,
+        sort_by: &str,
+    ) -> Result<ArtistDirectAlbumsResponse> {
+        let path = format!("artists/{artist_id}/direct-albums");
+        let safe_size = page_size.clamp(1, 100);
+        let sort = if sort_by.trim().is_empty() {
+            "year"
+        } else {
+            sort_by
+        };
+        self.send_json(self.request(Method::GET, &path).query(&[
+            ("page", page.to_string()),
+            ("page-size", safe_size.to_string()),
+            ("sort-by", sort.to_string()),
+        ]))
+        .await
     }
 
     pub async fn get_album_with_tracks(&self, album_id: &str) -> Result<AlbumWithTracks> {
@@ -1138,5 +1209,45 @@ mod tests {
         assert!((parsed[1].time_secs - 20.25).abs() < 1e-6);
         assert_eq!(parsed[2].text, "Repeated chorus");
         assert!((parsed[2].time_secs - 65.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn parse_maybe_wrapped_json_unwraps_envelope_for_all_default_structs() {
+        let wrapped_artist = r#"{
+            "invocationInfo": {"req-id": "123"},
+            "result": {
+                "artist": {"id": 6373919, "name": "плм"},
+                "lastReleases": [{"id": 45451495, "title": "коммершл", "year": 2026}]
+            }
+        }"#;
+        let parsed: ArtistBriefInfo = parse_maybe_wrapped_json(wrapped_artist).unwrap();
+        assert_eq!(parsed.artist.id, "6373919");
+        assert_eq!(parsed.artist.name, "плм");
+        assert_eq!(parsed.last_releases.len(), 1);
+        assert_eq!(parsed.last_releases[0].id, "45451495");
+
+        let wrapped_direct = r#"{
+            "result": {
+                "pager": {"page": 0, "perPage": 60, "total": 29},
+                "albums": [{"id": 45451495, "title": "коммершл", "year": 2026}]
+            }
+        }"#;
+        let direct: ArtistDirectAlbumsResponse = parse_maybe_wrapped_json(wrapped_direct).unwrap();
+        assert_eq!(direct.pager.total, 29);
+        assert_eq!(direct.albums.len(), 1);
+        assert_eq!(direct.albums[0].id, "45451495");
+
+        let bare_nr = r#"{"id": "new-releases", "title": "Новые релизы", "newReleases": [45451495]}"#;
+        let nr: NewReleasesResponse = parse_maybe_wrapped_json(bare_nr).unwrap();
+        assert_eq!(nr.new_releases, vec!["45451495"]);
+
+        let wrapped_null = r#"{"result": null}"#;
+        let null_val: serde_json::Value = parse_maybe_wrapped_json(wrapped_null).unwrap();
+        assert!(null_val.is_null());
+
+        let bare_array = r#"[{"id": 45451495, "title": "коммершл"}]"#;
+        let albums: Vec<Album> = parse_maybe_wrapped_json(bare_array).unwrap();
+        assert_eq!(albums.len(), 1);
+        assert_eq!(albums[0].id, "45451495");
     }
 }

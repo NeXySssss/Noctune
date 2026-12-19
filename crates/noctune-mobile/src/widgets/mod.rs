@@ -10,8 +10,8 @@ pub mod winter;
 
 pub use charts::{DrawHourBar, HourChart};
 pub use lists::{
-    ChoiceList, EditorialCarousel, LibraryList, LyricsList, PlaylistsCarousel, QueueList,
-    SearchList,
+    ArtistReleasesCarousel, ChoiceList, EditorialCarousel, LibraryList, LyricsList,
+    NewReleasesCarousel, PlaylistsCarousel, QueueList, SearchList,
 };
 pub use primitives::{
     apply_player_rail_palette, handle_player_rail_actions, set_player_rail_active, set_seg_active,
@@ -107,6 +107,8 @@ mod tests {
                 ActionPreference{}
             }
             Band{}
+            NewReleasesCarousel{}
+            ArtistReleasesCarousel{}
             EditorialCarousel{}
             PlaylistsCarousel{}
             SearchList{}

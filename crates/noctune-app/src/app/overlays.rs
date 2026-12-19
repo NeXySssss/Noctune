@@ -22,16 +22,7 @@ impl NoctuneApp {
         if let Some(ref d) = self.album_detail
             && d.id == album_id
         {
-            return Album {
-                id: d.id.clone(),
-                title: d.title.clone(),
-                year: d.year,
-                genre: d.genre.clone(),
-                track_count: Some(d.all_tracks().len() as u32),
-                cover_uri: d.cover_uri.clone(),
-                artists: d.artists.clone(),
-                ..Default::default()
-            };
+            return d.to_album();
         }
         if let Some(ref a) = self.artist_detail
             && let Some(alb) = a

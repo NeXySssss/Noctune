@@ -153,6 +153,48 @@ pub(super) enum HomeBlock {
     Chart { title: String, tracks: Vec<Track> },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum ReleaseFilter {
+    #[default]
+    All,
+    Albums,
+    Singles,
+}
+
+impl ReleaseFilter {
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::All => "Все",
+            Self::Albums => "Альбомы",
+            Self::Singles => "Синглы",
+        }
+    }
+
+    pub(super) fn matches(self, album: &Album) -> bool {
+        match self {
+            Self::All => true,
+            Self::Albums => album.is_full_album(),
+            Self::Singles => album.is_single(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum ArtistAlbumSort {
+    #[default]
+    Newest,
+    Popular,
+}
+
+impl ArtistAlbumSort {
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::Newest => "Новые",
+            Self::Popular => "Популярные",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ResizeEdge {
     Left,

@@ -4,13 +4,16 @@ use crate::runtime;
 use crate::screens;
 use crate::state::{
     active_cover_paths, active_cover_urls, eq_preset, render_snapshot, ChoiceEntry, ChoiceValue,
-    EntryAction, LibrarySubTab, MobileState, NavRoute, PlayerRailTarget, StorageReport, UiAction,
-    MAX_IMAGE_CACHE_COVERS,
+    EntryAction, LibrarySubTab, MobileState, NavRoute, OpenedCollection, PlaybackStamp,
+    PlayerRailTarget, StorageReport, UiAction, MAX_IMAGE_CACHE_COVERS,
 };
 use crate::widgets::lists::visible_cover;
 use makepad_widgets::makepad_draw::image_cache::{evict_image_from_cache, ImageCache};
 use makepad_widgets::*;
-use noctune_api::{load_saved_auth, SearchResponse, Track};
+use noctune_api::{
+    load_saved_auth, Album, AlbumWithTracks, ArtistBriefInfo, Pager, Playlist, SearchResponse,
+    Track,
+};
 use noctune_audio::EqSettings;
 use noctune_core::{CoreNotification, JamRole};
 use std::collections::HashSet;
@@ -280,6 +283,9 @@ impl App {
         }
 
         self.state.route = route;
+        if route == NavRoute::Home {
+            self.maybe_refresh_landing(false);
+        }
         if route == NavRoute::Settings {
             self.refresh_storage(false);
             if let Some(core) = runtime::get_core() {
@@ -610,7 +616,118 @@ impl App {
         screens::settings::sync(&self.ui, cx, &self.state, runtime::get_core().as_deref());
     }
 
+    fn maybe_refresh_landing(&mut self, force: bool) {
+        let Some(core) = runtime::get_core() else {
+            return;
+        };
+        if core.client().is_none() {
+            return;
+        }
+        let stale = self
+            .state
+            .landing_fetched_at
+            .is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(10 * 60));
+        let needs = force || self.state.landing_failed || self.state.landing.is_none() || stale;
+        if !needs {
+            return;
+        }
+        if !force
+            && self
+                .state
+                .landing_last_attempt
+                .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(15))
+        {
+            return;
+        }
+        self.state.landing_last_attempt = Some(std::time::Instant::now());
+        self.state.landing_failed = false;
+        runtime::spawn(async move {
+            core.load_landing().await;
+        });
+    }
+
+    fn apply_artist_loaded(&mut self, info: ArtistBriefInfo) {
+        if self.state.route != NavRoute::Library {
+            self.state.return_route = Some(self.state.route);
+        }
+        self.state.opened_playlist = None;
+        self.state.opened_artist = Some(info);
+        self.state.artist_show_all_releases = false;
+        self.state.artist_albums_loading = false;
+        self.state.route = NavRoute::Library;
+    }
+
+    fn apply_artist_albums_page(&mut self, artist_id: &str, pager: Pager, albums: Vec<Album>) {
+        self.state.artist_albums_loading = false;
+        if let Some(ref mut artist) = self.state.opened_artist
+            && artist.artist.id == artist_id
+        {
+            let mut existing: HashSet<String> =
+                artist.albums.iter().map(|a| a.id.clone()).collect();
+            for alb in albums {
+                if alb.id.is_empty() || existing.insert(alb.id.clone()) {
+                    artist.albums.push(alb);
+                }
+            }
+            artist.albums_pager = Some(pager);
+        }
+    }
+
+    fn apply_album_loaded(&mut self, album: AlbumWithTracks) -> bool {
+        let tracks = album.all_tracks();
+        if tracks.is_empty() {
+            return false;
+        }
+        if self.state.route != NavRoute::Library {
+            self.state.return_route = Some(self.state.route);
+            self.state.opened_artist = None;
+        }
+        let artists_str = album
+            .artists
+            .iter()
+            .map(|a| a.name.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let subtitle = match (artists_str.is_empty(), album.release_date_short()) {
+            (false, Some(d)) => Some(format!("{artists_str} · {d}")),
+            (false, None) => Some(artists_str),
+            (true, Some(d)) => Some(d),
+            (true, None) => None,
+        };
+        self.state.opened_playlist = Some(OpenedCollection {
+            title: album.display_title(),
+            kind_label: album.kind_label().to_uppercase(),
+            subtitle,
+            cover_url: album.cover_url(400),
+            tracks,
+        });
+        self.state.route = NavRoute::Library;
+        true
+    }
+
+    fn apply_playlist_loaded(&mut self, pl: Playlist) -> bool {
+        let tracks: Vec<Track> = pl.tracks.iter().filter_map(|i| i.track.clone()).collect();
+        if tracks.is_empty() {
+            return false;
+        }
+        if self.state.route != NavRoute::Library {
+            self.state.return_route = Some(self.state.route);
+            self.state.opened_artist = None;
+        }
+        self.state.opened_playlist = Some(OpenedCollection {
+            title: pl.title.clone(),
+            kind_label: "ПЛЕЙЛИСТ".to_owned(),
+            subtitle: None,
+            cover_url: pl.cover_url(400),
+            tracks,
+        });
+        self.state.route = NavRoute::Library;
+        true
+    }
+
     fn submit_search(&mut self, cx: &mut Cx, explicit_query: Option<String>) {
+        let is_explicit = explicit_query.is_some();
         let q = explicit_query
             .unwrap_or_else(|| screens::search::query_text(&self.ui, cx))
             .trim()
@@ -620,11 +737,26 @@ impl App {
             self.clear_search(cx);
             return;
         }
-        if self.search_rx.is_some() || self.state.search_resp.is_some() {
+        // Only skip automatic debounce re-fetches if the exact same query already succeeded or is in flight.
+        // Explicit submissions (Return / Search button) always re-run so users can refresh or retry.
+        if !is_explicit
+            && self.state.search_query == q
+            && (self.search_rx.is_some() || self.state.search_resp.is_some())
+        {
             return;
         }
         self.state.search_query = q.clone();
         self.state.search_resp = None;
+        let Some(client) = runtime::get_core().and_then(|core| core.client()) else {
+            self.search_rx = None;
+            let mut snap = render_snapshot().write();
+            snap.search_entries = Arc::default();
+            snap.search_in_progress = false;
+            snap.search_failed = true;
+            snap.search_has_response = false;
+            self.ui.redraw(cx);
+            return;
+        };
         {
             let mut snap = render_snapshot().write();
             snap.search_entries = Arc::default();
@@ -635,12 +767,10 @@ impl App {
         self.ui.redraw(cx);
         let (tx, rx) = mpsc::channel();
         self.search_rx = Some(rx);
-        if let Some(client) = runtime::get_core().and_then(|core| core.client()) {
-            runtime::spawn(async move {
-                let _ = tx.send(client.search(&q, "all", 0).await.ok());
-                runtime::notify_ui();
-            });
-        }
+        runtime::spawn(async move {
+            let _ = tx.send(client.search(&q, "all", 0).await.ok());
+            runtime::notify_ui();
+        });
     }
 
     fn clear_search(&mut self, cx: &mut Cx) {
@@ -733,7 +863,14 @@ impl App {
             ChoiceValue::Logout => {
                 self.clear_search(cx);
                 self.state.opened_playlist = None;
+                self.state.opened_artist = None;
+                self.state.return_route = None;
+                self.state.artist_show_all_releases = false;
+                self.state.artist_albums_loading = false;
                 self.state.landing = None;
+                self.state.landing_failed = false;
+                self.state.landing_fetched_at = None;
+                self.state.landing_last_attempt = None;
                 self.state.lib_positions = Default::default();
                 self.state.karaoke = Default::default();
                 {
@@ -914,7 +1051,7 @@ impl App {
                 });
             }
             EntryAction::Artist(id) => {
-                self.show_toast(cx, "Загружаем популярные треки…");
+                self.show_toast(cx, "Загружаем артиста…");
                 runtime::spawn(async move {
                     core.load_artist(id).await;
                 });
@@ -923,6 +1060,23 @@ impl App {
                 self.show_toast(cx, "Загружаем альбом…");
                 runtime::spawn(async move {
                     core.load_album(id).await;
+                });
+            }
+            EntryAction::LoadMoreArtistAlbums {
+                artist_id,
+                next_page,
+            } => {
+                if self.state.artist_albums_loading {
+                    return;
+                }
+                self.state.artist_albums_loading = true;
+                let st = core.state.read();
+                self.state.rebuild_lists(&st);
+                drop(st);
+                self.ui.redraw(cx);
+                runtime::spawn(async move {
+                    core.load_artist_albums_page(artist_id, next_page, "year".to_owned())
+                        .await;
                 });
             }
             EntryAction::JumpQueue { index, revision } => {
@@ -993,8 +1147,17 @@ impl App {
                     if tracks.is_empty() {
                         self.show_toast(cx, "Нет доступных треков");
                     } else {
-                        self.state.return_to_search = self.state.route == NavRoute::Search;
-                        self.state.opened_playlist = Some((title, tracks));
+                        if self.state.route != NavRoute::Library {
+                            self.state.return_route = Some(self.state.route);
+                            self.state.opened_artist = None;
+                        }
+                        self.state.opened_playlist = Some(OpenedCollection {
+                            title,
+                            kind_label: "ПОДБОРКА".to_owned(),
+                            subtitle: None,
+                            cover_url: None,
+                            tracks,
+                        });
                         self.navigate(cx, NavRoute::Library);
                     }
                 }
@@ -1060,6 +1223,8 @@ impl App {
                         false,
                     );
                     self.state.opened_playlist = None;
+                    self.state.opened_artist = None;
+                    self.state.return_route = None;
                     self.state.lib_sub = LibrarySubTab::Offline;
                     self.navigate(cx, NavRoute::Library);
                 }
@@ -1385,6 +1550,34 @@ impl App {
                 }
                 CoreNotification::LandingLoaded(landing) => {
                     self.state.landing = Some(landing);
+                    self.state.landing_failed = false;
+                    self.state.landing_fetched_at = Some(std::time::Instant::now());
+                }
+                CoreNotification::LandingLoadFailed(_) => {
+                    self.state.landing_failed = true;
+                }
+                CoreNotification::LibraryUpdated => {
+                    // Handled on Resume via `bg_sync_dirty` -> `rebuild_lists(&st)`.
+                }
+                CoreNotification::ArtistLoaded(info) => {
+                    self.apply_artist_loaded(info);
+                }
+                CoreNotification::ArtistAlbumsPageLoaded {
+                    artist_id,
+                    pager,
+                    albums,
+                    ..
+                } => {
+                    self.apply_artist_albums_page(&artist_id, pager, albums);
+                }
+                CoreNotification::ArtistAlbumsPageFailed { .. } => {
+                    self.state.artist_albums_loading = false;
+                }
+                CoreNotification::AlbumLoaded(album) => {
+                    let _ = self.apply_album_loaded(album);
+                }
+                CoreNotification::PlaylistLoaded(pl) => {
+                    let _ = self.apply_playlist_loaded(pl);
                 }
                 CoreNotification::CoverReady { url, path } => {
                     let mut snap = render_snapshot().write();
@@ -1536,37 +1729,49 @@ impl App {
                 }
                 CoreNotification::LandingLoaded(landing) => {
                     self.state.landing = Some(landing);
+                    self.state.landing_failed = false;
+                    self.state.landing_fetched_at = Some(std::time::Instant::now());
                     need_rebuild = true;
                 }
+                CoreNotification::LandingLoadFailed(_) => {
+                    self.state.landing_failed = true;
+                }
                 CoreNotification::ArtistLoaded(info) => {
-                    self.dispatch_actions(
-                        cx,
-                        vec![UiAction::OpenCollection {
-                            title: info.artist.name,
-                            tracks: info.popular_tracks,
-                        }],
-                    );
+                    self.apply_artist_loaded(info);
+                    self.navigate(cx, NavRoute::Library);
+                    need_rebuild = false;
+                    sync = false;
+                }
+                CoreNotification::ArtistAlbumsPageLoaded {
+                    artist_id,
+                    pager,
+                    albums,
+                    ..
+                } => {
+                    self.apply_artist_albums_page(&artist_id, pager, albums);
+                    need_rebuild = true;
+                }
+                CoreNotification::ArtistAlbumsPageFailed { .. } => {
+                    self.state.artist_albums_loading = false;
+                    need_rebuild = true;
                 }
                 CoreNotification::AlbumLoaded(album) => {
-                    let tracks = album.all_tracks();
-                    self.dispatch_actions(
-                        cx,
-                        vec![UiAction::OpenCollection {
-                            title: album.title,
-                            tracks,
-                        }],
-                    );
+                    if self.apply_album_loaded(album) {
+                        self.navigate(cx, NavRoute::Library);
+                        need_rebuild = false;
+                        sync = false;
+                    } else {
+                        self.show_toast(cx, "В альбоме нет доступных треков");
+                    }
                 }
                 CoreNotification::PlaylistLoaded(pl) => {
-                    let tracks: Vec<Track> =
-                        pl.tracks.into_iter().filter_map(|i| i.track).collect();
-                    self.dispatch_actions(
-                        cx,
-                        vec![UiAction::OpenCollection {
-                            title: pl.title,
-                            tracks,
-                        }],
-                    );
+                    if self.apply_playlist_loaded(pl) {
+                        self.navigate(cx, NavRoute::Library);
+                        need_rebuild = false;
+                        sync = false;
+                    } else {
+                        self.show_toast(cx, "В плейлисте нет доступных треков");
+                    }
                 }
                 CoreNotification::CoverReady { url, path } => {
                     if self.state.metrics.enabled {
@@ -1665,28 +1870,31 @@ impl App {
         let (stamp, duration) = {
             let st = core.state.read();
             (
-                (
-                    st.queue_revision,
-                    st.queue_index,
-                    st.current_track.as_ref().map(|t| t.id.clone()),
-                    st.is_playing,
-                    st.is_buffering,
-                    st.dj_mixing,
-                    st.liked_ids.len(),
-                    st.playlists.len(),
-                    st.offline_tracks.len(),
-                    st.history_tracks.len(),
-                    st.liked_tracks.len(),
-                    st.current_cover_path.clone(),
-                ),
+                PlaybackStamp {
+                    queue_revision: st.queue_revision,
+                    queue_index: st.queue_index,
+                    current_track_id: st.current_track.as_ref().map(|t| t.id.clone()),
+                    is_playing: st.is_playing,
+                    is_buffering: st.is_buffering,
+                    dj_mixing: st.dj_mixing,
+                    liked_ids_len: st.liked_ids.len(),
+                    playlists_len: st.playlists.len(),
+                    liked_albums_len: st.liked_albums.len(),
+                    liked_artists_len: st.liked_artists.len(),
+                    offline_tracks_len: st.offline_tracks.len(),
+                    history_tracks_len: st.history_tracks.len(),
+                    liked_tracks_len: st.liked_tracks.len(),
+                    current_cover_path: st.current_cover_path.clone(),
+                },
                 st.duration_secs,
             )
         };
         if self.state.playback_stamp.as_ref() != Some(&stamp) {
-            let catalog_changed = self.state.playback_stamp.as_ref().is_some_and(|old| {
-                (old.6, old.7, old.8, old.9, old.10)
-                    != (stamp.6, stamp.7, stamp.8, stamp.9, stamp.10)
-            });
+            let catalog_changed = self
+                .state
+                .playback_stamp
+                .as_ref()
+                .is_some_and(|old| old.catalog_counts() != stamp.catalog_counts());
             self.state.playback_stamp = Some(stamp);
             if catalog_changed {
                 let st = core.state.read();
@@ -2122,6 +2330,9 @@ impl AppMain for App {
             } else {
                 self.ui.redraw(cx);
             }
+            if self.state.route == NavRoute::Home {
+                self.maybe_refresh_landing(false);
+            }
             self.update_tick_timer(cx);
         }
 
@@ -2442,5 +2653,80 @@ mod tests {
         assert!(app.wave_rx.is_none());
         app.handle_event(&mut cx, &Event::Resume);
         assert!(!app.bg_sync_dirty);
+
+        // 4. New releases shelf, Library Albums tab, and Artist releases widgets exist in both skins
+        for interface in [
+            crate::state::MobileInterface::Monolith,
+            crate::state::MobileInterface::Classic,
+            crate::state::MobileInterface::Monolith,
+        ] {
+            assert!(app.show_interface(&mut cx, interface));
+            for id in [
+                ids!(releases_section) as &[LiveId],
+                ids!(releases_carousel),
+                ids!(btn_home_releases_filter.press_pad),
+                ids!(btn_lib_albums.press_pad),
+                ids!(lib_albums_mode_bar),
+                ids!(btn_lib_albums_mode.press_pad),
+                ids!(artist_releases_section),
+                ids!(artist_releases_carousel),
+                ids!(btn_artist_releases_mode.press_pad),
+            ] {
+                assert_ne!(app.ui.widget(&mut cx, id).widget_uid(), WidgetUid(0));
+            }
+        }
+
+        // 5. Search -> Artist -> Album -> Back (to Artist) -> Back (to Search) navigation stack
+        app.navigate(&mut cx, NavRoute::Search);
+        app.apply_artist_loaded(ArtistBriefInfo {
+            artist: noctune_api::Artist {
+                id: "6373919".into(),
+                name: "плм".into(),
+                ..Default::default()
+            },
+            albums: vec![Album {
+                id: "45451495".into(),
+                title: "коммершл".into(),
+                year: Some(2026),
+                release_date: Some("2026-12-18T00:00:00+03:00".into()),
+                ..Default::default()
+            }],
+            popular_tracks: vec![Track {
+                id: "t1".into(),
+                title: "track".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        app.navigate(&mut cx, NavRoute::Library);
+        assert_eq!(app.state.return_route, Some(NavRoute::Search));
+        assert!(app.state.opened_artist.is_some());
+        assert!(app.apply_album_loaded(AlbumWithTracks {
+            id: "45451495".into(),
+            title: "коммершл".into(),
+            year: Some(2026),
+            volumes: vec![vec![Track {
+                id: "t2".into(),
+                title: "t2".into(),
+                ..Default::default()
+            }]],
+            ..Default::default()
+        }));
+        app.navigate(&mut cx, NavRoute::Library);
+        assert!(app.state.opened_playlist.is_some());
+        assert!(app.state.opened_artist.is_some());
+        assert!(app.go_back(&mut cx));
+        assert!(app.state.opened_playlist.is_none());
+        assert!(app.state.opened_artist.is_some());
+        assert_eq!(app.state.route, NavRoute::Library);
+        assert!(app.go_back(&mut cx));
+        assert!(app.state.opened_artist.is_none());
+        assert_eq!(app.state.route, NavRoute::Search);
+
+        // 6. Repeat explicit submit_search is never blocked by previous search_resp
+        app.state.search_query = "плм".into();
+        app.state.search_resp = Some(SearchResponse::default());
+        app.submit_search(&mut cx, Some("плм".into()));
+        assert!(app.state.search_resp.is_none());
     }
 }

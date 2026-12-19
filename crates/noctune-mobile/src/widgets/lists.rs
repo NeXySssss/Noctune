@@ -19,6 +19,30 @@ script_mod! {
     use mod.prelude.widgets.*
     use mod.widgets.*
 
+    mod.widgets.NewReleasesCarouselBase = #(NewReleasesCarousel::register_widget(vm))
+    mod.widgets.NewReleasesCarousel = set_type_default() do mod.widgets.NewReleasesCarouselBase{
+        width: Fill height: 198
+        list := PortalList{
+            width: Fill height: 198
+            flow: Right
+            spacing: 0
+            padding: Inset{left: 24 right: 24}
+            Card := mod.widgets.ShelfCard{}
+        }
+    }
+
+    mod.widgets.ArtistReleasesCarouselBase = #(ArtistReleasesCarousel::register_widget(vm))
+    mod.widgets.ArtistReleasesCarousel = set_type_default() do mod.widgets.ArtistReleasesCarouselBase{
+        width: Fill height: 198
+        list := PortalList{
+            width: Fill height: 198
+            flow: Right
+            spacing: 0
+            padding: Inset{left: 24 right: 24}
+            Card := mod.widgets.ShelfCard{}
+        }
+    }
+
     mod.widgets.EditorialCarouselBase = #(EditorialCarousel::register_widget(vm))
     mod.widgets.EditorialCarousel = set_type_default() do mod.widgets.EditorialCarouselBase{
         width: Fill height: 198
@@ -375,7 +399,11 @@ fn draw_flat_list(
                     let item = list.item(cx, item_id, tmpl);
 
                     item.view(cx, ids!(lead_bar)).set_visible(cx, active);
-                    let show_num = entry.can_like || !matches!(entry.action, EntryAction::Folder(_));
+                    let show_num = entry.can_like
+                        || !matches!(
+                            entry.action,
+                            EntryAction::Folder(_) | EntryAction::LoadMoreArtistAlbums { .. }
+                        );
                     let row_num = item.label(cx, ids!(row_num));
                     row_num.set_visible(cx, show_num);
                     if show_num {
@@ -442,6 +470,40 @@ fn draw_flat_list(
         }
     }
     DrawStep::done()
+}
+
+#[derive(Script, ScriptHook, Widget)]
+pub struct NewReleasesCarousel {
+    #[deref]
+    view: View,
+}
+
+impl Widget for NewReleasesCarousel {
+    fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
+        let cards = render_snapshot().read().new_release_cards.clone();
+        draw_shelf(&mut self.view, cx, scope, walk, &cards)
+    }
+
+    fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
+        self.view.handle_event(cx, event, scope);
+    }
+}
+
+#[derive(Script, ScriptHook, Widget)]
+pub struct ArtistReleasesCarousel {
+    #[deref]
+    view: View,
+}
+
+impl Widget for ArtistReleasesCarousel {
+    fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
+        let cards = render_snapshot().read().artist_release_cards.clone();
+        draw_shelf(&mut self.view, cx, scope, walk, &cards)
+    }
+
+    fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
+        self.view.handle_event(cx, event, scope);
+    }
 }
 
 #[derive(Script, ScriptHook, Widget)]
