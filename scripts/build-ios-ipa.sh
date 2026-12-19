@@ -107,6 +107,17 @@ if [[ "$(uname -s)" != "Darwin" ]]; then
     exit 1
 fi
 
+# Auto-select /Applications/Xcode.app if active developer dir is CommandLineTools
+if [[ -z "${DEVELOPER_DIR:-}" ]] && ! xcrun --sdk iphoneos --show-sdk-path >/dev/null 2>&1; then
+    for cand in /Applications/Xcode.app/Contents/Developer /Applications/Xcode-*.app/Contents/Developer; do
+        if [[ -d "$cand" ]]; then
+            export DEVELOPER_DIR="$cand"
+            echo "==> Auto-selected DEVELOPER_DIR=$DEVELOPER_DIR"
+            break
+        fi
+    done
+fi
+
 for cmd in cargo rustup xcrun python3 cmake zip /usr/libexec/PlistBuddy /usr/bin/plutil; do
     if ! command -v "$cmd" >/dev/null 2>&1; then
         echo "ERROR: Required tool not found: $cmd" >&2
