@@ -2,12 +2,14 @@ use gpui::{
     hash, App, AppContext, Entity, ImageCache, ImageCacheError, ImageCacheItem, RenderImage,
     Resource, Window,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 const MAX_CACHED_IMAGES: usize = 96;
 const HARD_CAP_IMAGES: usize = 256;
 const STALE_FRAME_GRACE: u64 = 6;
+const MAX_REPORTED_FAILED_PATHS: usize = 128;
 
 /// Select cache keys eligible for eviction once total count exceeds `max_cached`.
 /// Never selects entries accessed within the last `grace` render frames so active-frame
@@ -41,6 +43,8 @@ fn select_eviction_keys(
 pub struct LruImageCache {
     entries: HashMap<u64, (ImageCacheItem, u64)>,
     current_frame: u64,
+    failed_local_paths: Vec<PathBuf>,
+    reported_failed: HashSet<PathBuf>,
 }
 
 impl LruImageCache {
@@ -48,6 +52,8 @@ impl LruImageCache {
         let entity = cx.new(|_| Self {
             entries: HashMap::new(),
             current_frame: 1,
+            failed_local_paths: Vec::new(),
+            reported_failed: HashSet::new(),
         });
         cx.observe_release(&entity, |cache, cx| {
             for (_, (item, _)) in cache.entries.drain() {
@@ -87,6 +93,21 @@ impl LruImageCache {
                 cx.drop_image(image, Some(window));
             }
         }
+        self.failed_local_paths.clear();
+        self.reported_failed.clear();
+    }
+
+    fn record_failed_resource(&mut self, resource: &Resource) {
+        if let Resource::Path(path) = resource
+            && self.reported_failed.len() < MAX_REPORTED_FAILED_PATHS
+            && self.reported_failed.insert(path.to_path_buf())
+        {
+            self.failed_local_paths.push(path.to_path_buf());
+        }
+    }
+
+    pub fn take_failed_local_paths(&mut self) -> Vec<PathBuf> {
+        std::mem::take(&mut self.failed_local_paths)
     }
 }
 
@@ -102,7 +123,12 @@ impl ImageCache for LruImageCache {
 
         if let Some((item, last_frame)) = self.entries.get_mut(&key) {
             *last_frame = frame;
-            return item.use_image(window);
+            let result = item.use_image(window);
+            if matches!(result, Some(Err(_))) {
+                self.entries.remove(&key);
+                self.record_failed_resource(resource);
+            }
+            return result;
         }
 
         // Safety valve only: never evict active-frame entries (or recent grace frames).
@@ -120,14 +146,22 @@ impl ImageCache for LruImageCache {
 
         let item = ImageCacheItem::new(resource, cx);
         let result = item.use_image(window);
-        self.entries.insert(key, (item, frame));
+        if matches!(result, Some(Err(_))) {
+            self.record_failed_resource(resource);
+        } else {
+            self.entries.insert(key, (item, frame));
+        }
         result
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::select_eviction_keys;
+    use super::{LruImageCache, MAX_REPORTED_FAILED_PATHS, select_eviction_keys};
+    use gpui::{Resource, SharedString, SharedUri};
+    use std::collections::{HashMap, HashSet};
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
 
     #[test]
     fn select_eviction_keys_never_evicts_active_or_recent_frame_entries() {
@@ -145,5 +179,37 @@ mod tests {
         ];
         // Need to evict 5 - 3 = 2 stale keys
         assert_eq!(select_eviction_keys(&mixed, 100, 3, 6), vec![1, 2]);
+    }
+
+    #[test]
+    fn record_failed_resource_dedupes_caps_and_ignores_non_paths() {
+        let mut cache = LruImageCache {
+            entries: HashMap::new(),
+            current_frame: 1,
+            failed_local_paths: Vec::new(),
+            reported_failed: HashSet::new(),
+        };
+
+        cache.record_failed_resource(&Resource::Uri(SharedUri::from("https://example.com/a.jpg")));
+        cache.record_failed_resource(&Resource::Embedded(SharedString::from("icons/a.svg")));
+        assert!(cache.take_failed_local_paths().is_empty());
+
+        let p0 = PathBuf::from("/tmp/cover_0.jpg");
+        let r0 = Resource::Path(Arc::<Path>::from(p0.as_path()));
+        cache.record_failed_resource(&r0);
+        cache.record_failed_resource(&r0);
+        assert_eq!(cache.take_failed_local_paths(), vec![p0.clone()]);
+
+        // Still deduplicated after draining.
+        cache.record_failed_resource(&r0);
+        assert!(cache.take_failed_local_paths().is_empty());
+
+        // Respects MAX_REPORTED_FAILED_PATHS cap.
+        for i in 1..=(MAX_REPORTED_FAILED_PATHS + 20) {
+            let path = PathBuf::from(format!("/tmp/cover_{i}.jpg"));
+            cache.record_failed_resource(&Resource::Path(Arc::<Path>::from(path.as_path())));
+        }
+        let drained = cache.take_failed_local_paths();
+        assert_eq!(drained.len(), MAX_REPORTED_FAILED_PATHS - 1);
     }
 }

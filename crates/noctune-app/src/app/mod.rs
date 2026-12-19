@@ -429,6 +429,7 @@ impl NoctuneApp {
         let init_viz_dock = ui.settings.modules.visualizer;
         let init_sync = core.cloud_sync_config();
         let cover_cache = image_cache::LruImageCache::new(cx);
+        core.set_spectrum_ui_active(lights_visible || init_viz_dock);
         let mut app = Self {
             core: core.clone(),
             rt: rt.clone(),
@@ -2423,6 +2424,8 @@ impl NoctuneApp {
                 || self.page == Page::Eq
                 || (self.page == Page::Modules
                     && self.expanded_module == Some("visualizer")));
+        self.core
+            .set_spectrum_ui_active(window.is_visible() && (self.lights_visible || viz_visible));
         if viz_visible {
             let raw_spec = if playing_audio {
                 self.core.spectrum()
@@ -2469,10 +2472,47 @@ impl Render for NoctuneApp {
 
         let dragging_edge = self.dragging_resize.map(|d| d.edge);
 
-        self.cover_cache.update(cx, |cache, cx| {
+        let failed_cover_paths = self.cover_cache.update(cx, |cache, cx| {
             cache.begin_frame();
             cache.sweep_stale(window, cx);
+            cache.take_failed_local_paths()
         });
+        if !failed_cover_paths.is_empty() {
+            let mut retry_pairs: Vec<(Option<String>, PathBuf)> = Vec::new();
+            let mut removed_urls: HashSet<String> = HashSet::new();
+            for bad_path in failed_cover_paths {
+                let matched_urls: Vec<String> = self
+                    .cover_paths
+                    .iter()
+                    .filter(|(_, p)| *p == &bad_path)
+                    .map(|(u, _)| u.clone())
+                    .collect();
+                if matched_urls.is_empty() {
+                    retry_pairs.push((None, bad_path));
+                } else {
+                    for u in matched_urls {
+                        self.cover_paths.remove(&u);
+                        self.cover_ambients.remove(&u);
+                        self.sampling_ambients.remove(&u);
+                        self.requested_covers.borrow_mut().remove(&u);
+                        removed_urls.insert(u.clone());
+                        retry_pairs.push((Some(u), bad_path.clone()));
+                    }
+                }
+            }
+            if !removed_urls.is_empty() {
+                self.cover_path_order.retain(|u| !removed_urls.contains(u));
+            }
+            let core = self.core.clone();
+            self.rt.spawn(async move {
+                for (url, bad_path) in retry_pairs {
+                    core.invalidate_cover(url.as_deref(), &bad_path);
+                    if let Some(u) = url {
+                        core.request_cover(u);
+                    }
+                }
+            });
+        }
 
         let root_div = div()
             .image_cache(self.cover_cache.clone())
