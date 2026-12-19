@@ -9,7 +9,9 @@ use crate::state::{
 };
 use crate::widgets::lists::visible_cover;
 use crate::widgets::route_stage::{RouteStageAction, RouteStageWidgetRefExt};
-use makepad_widgets::makepad_draw::image_cache::{evict_image_from_cache, ImageCache};
+use makepad_widgets::makepad_draw::image_cache::{
+    evict_image_from_cache, AsyncImageLoad, ImageCache,
+};
 use makepad_widgets::*;
 use noctune_api::{
     load_saved_auth, Album, AlbumWithTracks, ArtistBriefInfo, Pager, Playlist, SearchResponse,
@@ -57,10 +59,17 @@ enum TickCadence {
 }
 
 fn image_cache_limit() -> usize {
-    if cfg!(any(target_os = "android", target_os = "ios")) {
-        96
-    } else {
-        MAX_IMAGE_CACHE_COVERS
+    MAX_IMAGE_CACHE_COVERS
+}
+
+fn apply_first_run_monolith_defaults(settings: &mut noctune_cache::AppSettings) {
+    if settings.mobile_interface == crate::state::MobileInterface::Classic
+        && settings.mobile_alternate_theme.is_none()
+    {
+        settings.switch_mobile_interface(crate::state::MobileInterface::Monolith);
+        if settings.theme_accent == "gold" {
+            settings.theme_accent = "amber".to_owned();
+        }
     }
 }
 
@@ -280,33 +289,60 @@ impl App {
     }
 
     fn enforce_image_cache_budget(&mut self, cx: &mut Cx) {
+        let (recent_hits, evicted_from_snap) = {
+            let mut snap = render_snapshot().write();
+            let recent: Vec<PathBuf> = snap.recent_cover_paths.drain(..).collect();
+            let evicted: Vec<PathBuf> = std::mem::take(&mut snap.evicted_cover_paths);
+            (recent, evicted)
+        };
+        for path in recent_hits {
+            self.state.note_recent_cover_path(path);
+        }
+
         if !cx.has_global::<ImageCache>() {
             return;
         }
+
+        if !evicted_from_snap.is_empty() {
+            let (_, keep_paths) = self.active_trim_sets();
+            for old in evicted_from_snap {
+                if !keep_paths.contains(&old) {
+                    self.state.recent_cover_paths.retain(|p| p != &old);
+                    evict_image_from_cache(cx, &old);
+                }
+            }
+        }
+
         let limit = image_cache_limit();
         let total = cx.get_global::<ImageCache>().map.len();
         if total <= limit {
             return;
         }
         let (_, keep_paths) = self.active_trim_sets();
-        {
+        let untracked_evict: Vec<PathBuf> = {
             let cache = cx.get_global::<ImageCache>();
             self.state
                 .recent_cover_paths
                 .retain(|path| cache.map.contains_key(path));
-            let tracked: HashSet<PathBuf> =
-                self.state.recent_cover_paths.iter().cloned().collect();
-            let mut newly_loaded: Vec<PathBuf> = cache
+            let tracked: HashSet<&PathBuf> = self.state.recent_cover_paths.iter().collect();
+            cache
                 .map
                 .keys()
-                .filter(|path| !tracked.contains(*path))
+                .filter(|path| !tracked.contains(*path) && !keep_paths.contains(*path))
                 .cloned()
-                .collect();
-            newly_loaded.sort();
-            self.state.recent_cover_paths.extend(newly_loaded);
-        }
+                .collect()
+        };
 
         let mut remaining = total.saturating_sub(limit);
+        for old in untracked_evict {
+            if remaining == 0 {
+                break;
+            }
+            if evict_image_from_cache(cx, &old) {
+                remaining = remaining.saturating_sub(1);
+            }
+        }
+
         let max_iters = self.state.recent_cover_paths.len();
         let mut checked = 0;
         while remaining > 0 && checked < max_iters {
@@ -322,6 +358,79 @@ impl App {
                 remaining = remaining.saturating_sub(1);
             }
         }
+    }
+
+    fn handle_async_image_load_errors(&mut self, cx: &mut Cx, actions: &Actions) {
+        let mut failed_paths: Vec<PathBuf> = Vec::new();
+        for action in actions {
+            if let Some(load) = action.downcast_ref::<AsyncImageLoad>() {
+                // CRITICAL: borrow immutably only — NEVER `.take()` `load.result` here,
+                // otherwise Makepad's `Image::handle_event` will never receive the result.
+                if matches!(load.result.borrow().as_ref(), Some(Err(_))) {
+                    failed_paths.push(load.image_path.clone());
+                }
+            }
+        }
+        if failed_paths.is_empty() {
+            return;
+        }
+        let now = std::time::Instant::now();
+        let core = runtime::get_core();
+        for image_path in failed_paths {
+            if cx.has_global::<ImageCache>() {
+                evict_image_from_cache(cx, &image_path);
+            }
+            self.state.recent_cover_paths.retain(|p| p != &image_path);
+            let mut removed_urls = render_snapshot()
+                .write()
+                .invalidate_cover_path(&image_path);
+            let mut reset_current_track = false;
+            if let Some(core) = core.as_ref() {
+                let st = core.state.read();
+                let current_track_urls: Vec<String> = st
+                    .current_track
+                    .as_ref()
+                    .map(|tr| {
+                        [400, 300, 200]
+                            .into_iter()
+                            .filter_map(|sz| tr.cover_url(sz))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let matched_current_path = st.current_cover_path.as_deref() == Some(image_path.as_path());
+                let matched_current_url = current_track_urls
+                    .iter()
+                    .any(|u| removed_urls.iter().any(|r| r == u));
+                reset_current_track = matched_current_path || matched_current_url;
+                if matched_current_path
+                    && let Some(url400) = st.current_track.as_ref().and_then(|tr| tr.cover_url(400))
+                    && !removed_urls.iter().any(|u| u == &url400)
+                {
+                    removed_urls.push(url400);
+                }
+                drop(st);
+                core.invalidate_cover(None, &image_path);
+            }
+            screens::player::on_cover_decode_failed(
+                &self.ui,
+                cx,
+                &self.state,
+                &mut self.player_driver,
+                &image_path,
+                reset_current_track,
+            );
+            screens::tree::on_cover_failed(&self.ui, cx, &self.state, &removed_urls);
+
+            for url in removed_urls {
+                let retry_now = render_snapshot()
+                    .write()
+                    .record_cover_decode_failure(&url, now);
+                if retry_now && let Some(core) = core.as_ref() {
+                    core.request_cover(url);
+                }
+            }
+        }
+        self.ui.redraw(cx);
     }
 
     fn show_toast(&mut self, cx: &mut Cx, msg: &str) {
@@ -479,8 +588,10 @@ impl App {
         }
         if route == NavRoute::Tree {
             if self.state.tree_artists.is_empty() {
+                self.state.tree_loading = true;
                 screens::tree::render(&self.ui, cx, &self.state, true);
             } else {
+                self.state.tree_loading = false;
                 screens::tree::render(&self.ui, cx, &self.state, false);
             }
             if let Some(core) = runtime::get_core() {
@@ -1464,12 +1575,26 @@ impl App {
         if self.state.stats_busy {
             return;
         }
+        let has_cached_for_days = self
+            .state
+            .stats_cache
+            .as_ref()
+            .is_some_and(|(cached_days, _)| *cached_days == days);
+        if has_cached_for_days && !self.state.stats_rendered {
+            if let Some((_, ref report)) = self.state.stats_cache {
+                screens::stats::render_report(&self.ui, cx, report);
+                self.state.stats_rendered = true;
+            }
+        }
         let Some(core) = runtime::get_core() else {
             return;
         };
         self.state.stats_busy = true;
         self.state.stats_days = days;
-        screens::stats::set_loading(&self.ui, cx, days);
+        if !has_cached_for_days {
+            self.state.stats_rendered = false;
+            screens::stats::set_loading(&self.ui, cx, days);
+        }
         core.load_listening_stats(days);
     }
 
@@ -1482,10 +1607,17 @@ impl App {
                 let already_showing = self.state.interface == interface
                     && screens::is_classic(&self.ui, cx)
                         == (interface == crate::state::MobileInterface::Classic);
-                if already_showing || !self.show_interface(cx, interface) {
+                if already_showing {
                     return;
                 }
+                let prev_interface = core.state.read().settings.mobile_interface;
                 core.mutate_settings(|settings| settings.switch_mobile_interface(interface));
+                if !self.show_interface(cx, interface) {
+                    core.mutate_settings(|settings| {
+                        settings.switch_mobile_interface(prev_interface)
+                    });
+                    return;
+                }
             }
             ChoiceValue::SleepMenu => {
                 let st = core.state.read();
@@ -1559,6 +1691,11 @@ impl App {
                 self.state.landing_last_attempt = None;
                 self.state.lib_positions = Default::default();
                 self.state.karaoke = Default::default();
+                self.state.tree_artists.clear();
+                self.state.tree_loading = false;
+                self.state.stats_cache = None;
+                self.state.stats_rendered = false;
+                self.state.stats_busy = false;
                 {
                     let mut snap = render_snapshot().write();
                     let palette = snap.palette;
@@ -2860,10 +2997,7 @@ impl App {
                                 && s.mobile_alternate_theme.is_none()
                         };
                         if needs_default_monolith {
-                            core.mutate_settings(|s| {
-                                s.switch_mobile_interface(crate::state::MobileInterface::Monolith);
-                                s.theme_accent = "amber".to_owned();
-                            });
+                            core.mutate_settings(apply_first_run_monolith_defaults);
                         }
                     }
                     self.state.local_access = err.is_some()
@@ -2935,12 +3069,23 @@ impl App {
                         .unwrap_or(0);
                 }
                 CoreNotification::HolidayTreeArtistsLoaded(artists) => {
-                    if self.state.route == NavRoute::Tree {
+                    self.state.tree_loading = false;
+                    if self.state.route == NavRoute::Tree && self.state.tree_artists != artists {
                         self.state.tree_artists = artists;
                     }
                 }
-                CoreNotification::ListeningStatsLoaded(_) => {
+                CoreNotification::ListeningStatsLoaded(report) => {
                     self.state.stats_busy = false;
+                    let days = self.state.stats_days;
+                    let same = self
+                        .state
+                        .stats_cache
+                        .as_ref()
+                        .is_some_and(|(d, r)| *d == days && *r == report);
+                    if !same {
+                        self.state.stats_cache = Some((days, report));
+                        self.state.stats_rendered = false;
+                    }
                 }
                 CoreNotification::LandingLoaded(landing) => {
                     self.state.landing = Some(landing);
@@ -3051,7 +3196,12 @@ impl App {
         let mut sync = false;
         let mut any_cover_ready = false;
         for n in notifs {
-            if !matches!(&n, CoreNotification::CoverReady { .. }) {
+            if !matches!(
+                &n,
+                CoreNotification::CoverReady { .. }
+                    | CoreNotification::HolidayTreeArtistsLoaded(_)
+                    | CoreNotification::ListeningStatsLoaded(_)
+            ) {
                 sync = true;
             }
             match n {
@@ -3087,10 +3237,7 @@ impl App {
                                 && s.mobile_alternate_theme.is_none()
                         };
                         if needs_default_monolith {
-                            core.mutate_settings(|s| {
-                                s.switch_mobile_interface(crate::state::MobileInterface::Monolith);
-                                s.theme_accent = "amber".to_owned();
-                            });
+                            core.mutate_settings(apply_first_run_monolith_defaults);
                         }
                     }
                     self.state.local_access = err.is_some()
@@ -3164,14 +3311,36 @@ impl App {
                         .unwrap_or(0);
                 }
                 CoreNotification::HolidayTreeArtistsLoaded(artists) => {
-                    if self.state.route == NavRoute::Tree {
+                    let was_loading = std::mem::take(&mut self.state.tree_loading);
+                    let changed = self.state.tree_artists != artists;
+                    if changed {
                         self.state.tree_artists = artists;
+                    }
+                    if self.state.route == NavRoute::Tree && (changed || was_loading) {
                         screens::tree::render(&self.ui, cx, &self.state, false);
+                        if let Some(core) = runtime::get_core() {
+                            screens::tree::sync(&self.ui, cx, &self.state, &core);
+                        }
+                        self.ui.view(cx, ids!(page_tree)).redraw(cx);
                     }
                 }
                 CoreNotification::ListeningStatsLoaded(report) => {
                     self.state.stats_busy = false;
-                    screens::stats::render_report(&self.ui, cx, &report);
+                    let days = self.state.stats_days;
+                    let unchanged = self.state.stats_rendered
+                        && self.state.stats_cache.as_ref().is_some_and(
+                            |(cached_days, cached_report)| {
+                                *cached_days == days && *cached_report == report
+                            },
+                        );
+                    if !unchanged {
+                        self.state.stats_cache = Some((days, report.clone()));
+                        screens::stats::render_report(&self.ui, cx, &report);
+                        self.state.stats_rendered = true;
+                        if self.state.route == NavRoute::Stats {
+                            self.ui.view(cx, ids!(page_stats)).redraw(cx);
+                        }
+                    }
                 }
                 CoreNotification::JamUpdated(_)
                 | CoreNotification::LibraryUpdated
@@ -3375,31 +3544,28 @@ impl App {
             Some(&core),
         );
 
-        let (stamp, duration) = {
+        let stamp = {
             let st = core.state.read();
-            (
-                PlaybackStamp {
-                    queue_revision: st.queue_revision,
-                    queue_index: st.queue_index,
-                    current_track_id: st.current_track.as_ref().map(|t| t.id.clone()),
-                    is_playing: st.is_playing,
-                    is_buffering: st.is_buffering,
-                    dj_mixing: st.dj_mixing,
-                    liked_ids_len: st.liked_ids.len(),
-                    playlists_len: st.playlists.len(),
-                    liked_albums_len: st.liked_albums.len(),
-                    liked_artists_len: st.liked_artists.len(),
-                    offline_tracks_len: st.offline_tracks.len(),
-                    history_tracks_len: st.history_tracks.len(),
-                    liked_tracks_len: st.liked_tracks.len(),
-                    current_cover_path: st.current_cover_path.clone(),
-                    current_track_uncensor_badge: st.current_track_uncensor_badge.clone(),
-                    uncensor_overrides_len: st.settings.modules.manual_uncensor_override_count(),
-                    prefer_original_tracks: st.settings.modules.prefer_original_tracks,
-                    uncensor_manifest_count: st.uncensor_manifest_count,
-                },
-                st.duration_secs,
-            )
+            PlaybackStamp {
+                queue_revision: st.queue_revision,
+                queue_index: st.queue_index,
+                current_track_id: st.current_track.as_ref().map(|t| t.id.clone()),
+                is_playing: st.is_playing,
+                is_buffering: st.is_buffering,
+                dj_mixing: st.dj_mixing,
+                liked_ids_len: st.liked_ids.len(),
+                playlists_len: st.playlists.len(),
+                liked_albums_len: st.liked_albums.len(),
+                liked_artists_len: st.liked_artists.len(),
+                offline_tracks_len: st.offline_tracks.len(),
+                history_tracks_len: st.history_tracks.len(),
+                liked_tracks_len: st.liked_tracks.len(),
+                current_cover_path: st.current_cover_path.clone(),
+                current_track_uncensor_badge: st.current_track_uncensor_badge.clone(),
+                uncensor_overrides_len: st.settings.modules.manual_uncensor_override_count(),
+                prefer_original_tracks: st.settings.modules.prefer_original_tracks,
+                uncensor_manifest_count: st.uncensor_manifest_count,
+            }
         };
         if self.state.playback_stamp.as_ref() != Some(&stamp) {
             let catalog_changed = self
@@ -3421,11 +3587,12 @@ impl App {
             self.sync_ui(cx);
             return;
         }
-        if duration <= 0.0 {
+        let clock = core.playback_clock_snapshot();
+        if clock.track_id != stamp.current_track_id || clock.duration_secs <= 0.0 {
             return;
         }
-        let pos = core.live_position_secs();
-        let frac = (pos / duration).clamp(0.0, 1.0) as f32;
+        let pos = clock.position_secs.clamp(0.0, clock.duration_secs);
+        let frac = (pos / clock.duration_secs).clamp(0.0, 1.0) as f32;
         {
             let mut snap = render_snapshot().write();
             if snap.seek_dragging || snap.progress_frac == frac {
@@ -3475,6 +3642,7 @@ impl App {
         self.state.interface = interface;
         self.state.palette_key = None;
         self.state.playback_stamp = None;
+        self.state.stats_rendered = false;
         self.state.carousel = None;
         self.state.player_slide = None;
         self.state.pull_height = None;
@@ -3512,7 +3680,7 @@ impl App {
         if !self.show_interface(cx, interface) {
             return;
         }
-        let live_pos = core.live_position_secs();
+        let live_pos = core.playback_clock_snapshot().position_secs;
         let date = chrono::Local::now().date_naive();
         self.state.local_date = Some(date);
 
@@ -3612,11 +3780,14 @@ impl App {
             }
         }
 
+        if let Some(url) = cover_url
+            && let Some(path) = visible_cover(&url)
+        {
+            self.state.note_recent_cover_path(path);
+        }
+
         screens::sync_all(&self.ui, cx, &self.state, Some(&core));
 
-        if let Some(url) = cover_url {
-            let _ = visible_cover(&url);
-        }
         if let Some(p) = runtime::get_core()
             .and_then(|c| c.state.read().current_cover_path.clone())
         {
@@ -3686,10 +3857,7 @@ impl MatchEvent for App {
                         && s.mobile_alternate_theme.is_none()
                 };
                 if needs_default_monolith {
-                    core.mutate_settings(|s| {
-                        s.switch_mobile_interface(crate::state::MobileInterface::Monolith);
-                        s.theme_accent = "amber".to_owned();
-                    });
+                    core.mutate_settings(apply_first_run_monolith_defaults);
                 }
             }
             self.state.auth_pick_style = first_run;
@@ -3744,6 +3912,8 @@ impl MatchEvent for App {
 
     fn handle_actions(&mut self, cx: &mut Cx, actions: &Actions) {
         let _rt_guard = runtime::tokio_rt().enter();
+
+        self.handle_async_image_load_errors(cx, actions);
 
         match self.ui.route_stage(cx, ids!(np_stage_wrap)).action(actions) {
             RouteStageAction::None => {}
@@ -3994,6 +4164,12 @@ impl AppMain for App {
             if dirty && self.state.route == NavRoute::Tree {
                 screens::tree::render(&self.ui, cx, &self.state, false);
             }
+            if dirty && self.state.route == NavRoute::Stats && !self.state.stats_rendered {
+                if let Some((_, ref report)) = self.state.stats_cache {
+                    screens::stats::render_report(&self.ui, cx, report);
+                    self.state.stats_rendered = true;
+                }
+            }
             if let Some(core) = runtime::get_core() {
                 let st = core.state.read();
                 if dirty {
@@ -4138,13 +4314,11 @@ impl AppMain for App {
             }
             if was_transitioning && !route_transitioning {
                 screens::apply_route_visibility(&self.ui, cx, &self.state);
-                if self.state.interface == crate::state::MobileInterface::Classic
-                    && let Some(core) = runtime::get_core()
-                {
-                    let has_track = core.state.read().current_track.is_some();
-                    let show_mini = has_track
-                        && !(self.state.route == NavRoute::Queue && !self.state.queue_show_played);
-                    self.ui.view(cx, ids!(mini_player)).set_visible(cx, show_mini);
+                if self.ui.view(cx, ids!(snow_layer)).visible() {
+                    self.ui.view(cx, ids!(snow_layer)).redraw(cx);
+                }
+                if self.ui.view(cx, ids!(light_strip)).visible() {
+                    self.ui.view(cx, ids!(light_strip)).redraw(cx);
                 }
             }
         }
@@ -4885,7 +5059,7 @@ mod tests {
                 &mut app.state,
                 &mut app.sheet_driver,
                 "Интерфейс",
-                "У каждого варианта свои цвета",
+                "Акцент сохраняется при переключении",
                 vec![
                     ChoiceEntry::new(
                         ChoiceValue::Interface(crate::state::MobileInterface::Classic),
@@ -5485,24 +5659,132 @@ mod tests {
                     }
                 }
             }
+            let assert_bounded = |cx: &Cx, app: &App, tag: &str| {
+                let mut found = Vec::new();
+                walk_widget(cx, &app.ui.widget(cx, ids!(interface_host)), "root", &mut found);
+                for (p, r, fb, pull) in &found {
+                    if *fb && !*pull && (r.size.x > 0.0 || r.size.y > 0.0) {
+                        assert!(
+                            r.size.x.is_finite() && r.size.y.is_finite() && r.size.y < 240.0,
+                            "oversized press_feedback TouchPad [{iface:?} {tag}] {p}: {r:?}"
+                        );
+                    }
+                    if p.contains("player_shade")
+                        || p.contains("actions_scrim")
+                        || p.contains("choice_scrim")
+                    {
+                        assert!(!*fb, "scrim {p} must have press_feedback=false");
+                    }
+                }
+            };
+
+            // Detail sub-screens: album/playlist detail, artist detail (popular & all-releases), queue form/played
+            let sample_track = Track {
+                id: "t-audit".into(),
+                title: "Audit Track".into(),
+                duration_ms: 210_000,
+                available: true,
+                ..Default::default()
+            };
+            app.state.opened_playlist = Some(OpenedCollection {
+                title: "Audit Album".into(),
+                kind_label: "АЛЬБОМ".into(),
+                subtitle: Some("Artist · 2026".into()),
+                cover_url: None,
+                tracks: vec![sample_track.clone()],
+            });
+            app.navigate_with(&mut cx, NavRoute::Library, NavTransition::Instant);
+            draw_frame(&mut cx, &app, &pass, &mut draw_list);
+            assert_bounded(&cx, &app, "Library:opened_playlist");
+            app.state.opened_playlist = None;
+
+            app.state.opened_artist = Some(ArtistBriefInfo {
+                artist: noctune_api::Artist {
+                    id: "a-audit".into(),
+                    name: "Audit Artist".into(),
+                    ..Default::default()
+                },
+                albums: vec![Album {
+                    id: "alb-audit".into(),
+                    title: "Audit Release".into(),
+                    ..Default::default()
+                }],
+                popular_tracks: vec![sample_track],
+                ..Default::default()
+            });
+            for all_releases in [false, true] {
+                app.state.artist_show_all_releases = all_releases;
+                app.navigate_with(&mut cx, NavRoute::Library, NavTransition::Instant);
+                draw_frame(&mut cx, &app, &pass, &mut draw_list);
+                assert_bounded(&cx, &app, "Library:opened_artist");
+            }
+            app.state.opened_artist = None;
+            app.state.artist_show_all_releases = false;
+
+            app.state.queue_form_open = true;
+            app.ui.view(&mut cx, ids!(queue_form)).set_visible(&mut cx, true);
+            app.navigate_with(&mut cx, NavRoute::Queue, NavTransition::Instant);
+            draw_frame(&mut cx, &app, &pass, &mut draw_list);
+            assert_bounded(&cx, &app, "Queue:form_open");
+            app.state.queue_form_open = false;
+            app.ui.view(&mut cx, ids!(queue_form)).set_visible(&mut cx, false);
+
+            // Overlays: NowPlaying (cover + lyrics), TrackActions, ChoiceSheet, AuthOverlay (welcome + login)
+            for lyrics_open in [false, true] {
+                app.state.now_playing_open = true;
+                app.state.lyrics_open = lyrics_open;
+                screens::player::sync(&app.ui, &mut cx, &app.state, None);
+                draw_frame(&mut cx, &app, &pass, &mut draw_list);
+                assert_bounded(&cx, &app, if lyrics_open { "NowPlaying:lyrics" } else { "NowPlaying:cover" });
+                let play_pad_radius = app
+                    .ui
+                    .widget(&cx, ids!(btn_np_play.press_pad))
+                    .borrow::<crate::widgets::TouchPad>()
+                    .expect("btn_np_play.press_pad must be TouchPad")
+                    .radius;
+                let expected_radius = match (iface, lyrics_open) {
+                    (crate::state::MobileInterface::Monolith, false) => 14.0,
+                    (crate::state::MobileInterface::Monolith, true) => 12.0,
+                    (crate::state::MobileInterface::Classic, _) => 10.0,
+                };
+                assert!(
+                    (play_pad_radius - expected_radius).abs() < 0.01,
+                    "btn_np_play.press_pad.radius mismatch for {iface:?} lyrics={lyrics_open}: got {play_pad_radius}, expected {expected_radius}"
+                );
+            }
+            app.state.now_playing_open = false;
+            app.state.lyrics_open = false;
+
             app.ui.view(&mut cx, ids!(player_shade)).set_visible(&mut cx, true);
             app.ui.view(&mut cx, ids!(now_playing_overlay)).set_visible(&mut cx, true);
             app.ui.view(&mut cx, ids!(track_actions)).set_visible(&mut cx, true);
             app.ui.view(&mut cx, ids!(choice_sheet)).set_visible(&mut cx, true);
             draw_frame(&mut cx, &app, &pass, &mut draw_list);
-            let mut found = Vec::new();
-            walk_widget(&cx, &app.ui.widget(&cx, ids!(interface_host)), "root", &mut found);
-            for (p, r, fb, pull) in &found {
-                if *fb && !*pull && (r.size.x > 0.0 || r.size.y > 0.0) {
-                    assert!(
-                        r.size.x.is_finite() && r.size.y.is_finite() && r.size.y < 240.0,
-                        "oversized overlay press_feedback TouchPad [{iface:?}] {p}: {r:?}"
-                    );
-                }
-                if p.contains("player_shade") || p.contains("actions_scrim") || p.contains("choice_scrim") {
-                    assert!(!*fb, "scrim {p} must have press_feedback=false");
-                }
+            assert_bounded(&cx, &app, "Overlays");
+            app.ui.view(&mut cx, ids!(player_shade)).set_visible(&mut cx, false);
+            app.ui.view(&mut cx, ids!(now_playing_overlay)).set_visible(&mut cx, false);
+            app.ui.view(&mut cx, ids!(track_actions)).set_visible(&mut cx, false);
+            app.ui.view(&mut cx, ids!(choice_sheet)).set_visible(&mut cx, false);
+
+            for pick_style in [true, false] {
+                app.state.auth_visible = true;
+                app.state.auth_pick_style = pick_style;
+                app.state.auth_dismissible = true;
+                screens::overlays::sync_auth_overlay(&app.ui, &mut cx, &app.state);
+                draw_frame(&mut cx, &app, &pass, &mut draw_list);
+                assert_bounded(
+                    &cx,
+                    &app,
+                    if pick_style {
+                        "AuthOverlay:welcome"
+                    } else {
+                        "AuthOverlay:login"
+                    },
+                );
             }
+            app.state.auth_visible = false;
+            app.state.auth_pick_style = false;
+            screens::overlays::sync_auth_overlay(&app.ui, &mut cx, &app.state);
         }
         assert!(saw_queue_dj, "expected to audit Monolith btn_queue_dj.press_pad");
     }
@@ -5731,5 +6013,296 @@ mod tests {
         assert!(app.uncensor_search_rx.is_none());
         assert!(app.local_scan_rx.is_none());
         assert!(!app.needs_active_tick());
+    }
+
+    #[test]
+    fn covers_lru_decode_errors_deck_invariance_and_polish_regressions() {
+        use makepad_widgets::makepad_draw::cx_draw::CxDraw;
+        use makepad_widgets::makepad_draw::image_cache::ImageError;
+        use std::cell::RefCell;
+
+        let _guard = crate::state::snapshot_test_guard();
+        render_snapshot().write().clear_cover_paths();
+        render_snapshot().write().reduce_motion = true;
+        render_snapshot().write().current_track_id = Some("t-deck".into());
+
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.init_cx_os();
+        cx.freeze_font_set();
+        let size = dvec2(390.0, 844.0);
+        cx.display_context.screen_size = size;
+        let mut app = cx.with_vm(|vm| {
+            let value = <App as AppMain>::script_mod(vm);
+            App::script_from_value(vm, value)
+        });
+
+        let pass = DrawPass::new(&mut cx);
+        let mut draw_list = DrawList2d::new(&mut cx);
+        let draw_frame = |cx: &mut Cx, app: &App, pass: &DrawPass, list: &mut DrawList2d| {
+            pass.set_size(cx, size);
+            let event = DrawEvent::default();
+            let mut draw = CxDraw::new(cx, &event);
+            let mut cx2d = Cx2d::new(&mut draw);
+            cx2d.begin_pass(pass, None);
+            list.begin_always(&mut cx2d);
+            cx2d.begin_root_turtle(size, Layout::flow_down());
+            let host = app.ui.widget(&cx2d, ids!(interface_host));
+            let _ = host.draw_walk(&mut cx2d, &mut Scope::empty(), Walk::fixed(size.x, size.y));
+            cx2d.end_pass_sized_turtle();
+            list.end(&mut cx2d);
+            cx2d.end_pass(pass);
+        };
+
+        // 1. Block 2: LRU budget synchronization and zero SHA-256 alphabetical inversion
+        assert_eq!(image_cache_limit(), MAX_IMAGE_CACHE_COVERS);
+        if !cx.has_global::<ImageCache>() {
+            cx.set_global(ImageCache::new());
+        }
+        app.trim_image_cache_and_covers(&mut cx, true);
+        let limit = image_cache_limit();
+        // Older untracked cover whose name sorts LAST alphabetically must be evicted FIRST
+        let untracked_old = PathBuf::from("/tmp/zzzz_untracked_old_cover.jpg");
+        let tex_untracked = Texture::new(&mut cx);
+        cx.get_global::<ImageCache>()
+            .insert_loaded(untracked_old.clone(), tex_untracked);
+        // Evicted-from-snapshot path must also be drained and evicted from Makepad ImageCache
+        let snap_evicted = PathBuf::from("/tmp/zzzz_evicted_from_snap.jpg");
+        let tex_evicted = Texture::new(&mut cx);
+        cx.get_global::<ImageCache>()
+            .insert_loaded(snap_evicted.clone(), tex_evicted);
+        render_snapshot()
+            .write()
+            .evicted_cover_paths
+            .push(snap_evicted.clone());
+
+        let mut tracked_paths = Vec::new();
+        for i in 0..limit {
+            let p = PathBuf::from(format!("/tmp/0000_tracked_cover_{i:03}.jpg"));
+            let tex = Texture::new(&mut cx);
+            cx.get_global::<ImageCache>()
+                .insert_loaded(p.clone(), tex);
+            render_snapshot().write().record_recent_cover_path(p.clone());
+            tracked_paths.push(p);
+        }
+        // Re-touch tracked_paths[0] so it moves to the MRU tail and survives eviction
+        render_snapshot()
+            .write()
+            .record_recent_cover_path(tracked_paths[0].clone());
+        let newest = PathBuf::from("/tmp/0001_brand_new_visible.jpg");
+        let tex_newest = Texture::new(&mut cx);
+        cx.get_global::<ImageCache>()
+            .insert_loaded(newest.clone(), tex_newest);
+        render_snapshot()
+            .write()
+            .record_recent_cover_path(newest.clone());
+
+        app.enforce_image_cache_budget(&mut cx);
+        let cache = cx.get_global::<ImageCache>();
+        assert_eq!(cache.map.len(), limit);
+        assert!(
+            !cache.map.contains_key(&snap_evicted),
+            "evicted_cover_paths must be evicted from ImageCache"
+        );
+        assert!(
+            !cache.map.contains_key(&untracked_old),
+            "untracked old entry must be evicted first regardless of alphabetical path order"
+        );
+        assert!(
+            cache.map.contains_key(&tracked_paths[0]),
+            "re-touched cover must stay in ImageCache (real LRU order)"
+        );
+        assert!(
+            cache.map.contains_key(&newest),
+            "most recently viewed cover must stay in ImageCache"
+        );
+        assert!(
+            !cache.map.contains_key(&tracked_paths[1]),
+            "oldest untouched tracked cover should be evicted next"
+        );
+
+        // 2. Block 3: AsyncImageLoad Err must NOT `.take()` result, must clear snapshot + restore placeholders
+        assert!(app.show_interface(&mut cx, crate::state::MobileInterface::Monolith));
+        let corrupt_url = "https://example.com/corrupt_bauble.jpg".to_owned();
+        let corrupt_path = PathBuf::from("/tmp/corrupt_bauble.jpg");
+        render_snapshot()
+            .write()
+            .insert_cover_path(corrupt_url.clone(), corrupt_path.clone());
+        app.state.tree_artists = vec![noctune_core::HolidayTreeArtist {
+            artist_id: "art-1".into(),
+            name: "Кино".into(),
+            cover_url: Some(corrupt_url.clone()),
+            plays: 10,
+            from_history: true,
+        }];
+        app.ui
+            .widget(&mut cx, ids!(tree_ball_0.portrait))
+            .set_visible(&mut cx, true);
+        app.player_driver.carousel_artwork = Some(corrupt_path.clone());
+        let actions = cx.capture_actions(|cx| {
+            cx.action(AsyncImageLoad {
+                image_path: corrupt_path.clone(),
+                result: RefCell::new(Some(Err(ImageError::EmptyData))),
+            });
+        });
+        app.handle_actions(&mut cx, &actions);
+        let still_present = actions
+            .iter()
+            .filter_map(|a| a.downcast_ref::<AsyncImageLoad>())
+            .all(|l| l.result.borrow().is_some());
+        assert!(
+            still_present,
+            "handle_actions MUST NOT call .take() on AsyncImageLoad.result"
+        );
+        // Now forward the same Event::Actions to the UI tree and verify Makepad's Image consumes it cleanly.
+        app.ui
+            .handle_event(&mut cx, &Event::Actions(actions), &mut Scope::empty());
+        assert!(
+            !render_snapshot().read().cover_paths.contains_key(&corrupt_url),
+            "corrupt cover path must be removed from render_snapshot().cover_paths"
+        );
+        assert!(
+            app.player_driver.carousel_artwork.is_none(),
+            "failed carousel cover path must be cleared"
+        );
+        assert!(
+            !app.ui.widget(&cx, ids!(tree_ball_0.portrait)).visible(),
+            "failed tree portrait must hide so initials/fallback show"
+        );
+        assert_eq!(
+            render_snapshot()
+                .read()
+                .cover_decode_retries
+                .get(&corrupt_url)
+                .map(|r| (r.failures, r.retries_issued)),
+            Some((1, 1))
+        );
+
+        // 3. Block 5: Overlay deck keeps `content_area` height strictly invariant across ALL routes in both skins
+        for iface in [
+            crate::state::MobileInterface::Monolith,
+            crate::state::MobileInterface::Classic,
+        ] {
+            assert!(app.show_interface(&mut cx, iface));
+            app.navigate_with(&mut cx, NavRoute::Home, NavTransition::Instant);
+            draw_frame(&mut cx, &app, &pass, &mut draw_list);
+            let h_home = app.ui.widget(&cx, ids!(content_area)).area().rect(&cx).size.y;
+            assert!(h_home > 700.0, "expected full-height content_area in {iface:?}, got {h_home}");
+
+            for route in [NavRoute::Stats, NavRoute::Queue, NavRoute::DjMix, NavRoute::Studio, NavRoute::Home] {
+                app.navigate_with(&mut cx, route, NavTransition::Instant);
+                draw_frame(&mut cx, &app, &pass, &mut draw_list);
+                let h_now = app.ui.widget(&cx, ids!(content_area)).area().rect(&cx).size.y;
+                assert!(
+                    (h_now - h_home).abs() < 0.01,
+                    "content_area height jumped in {iface:?} on {route:?}: home={h_home}, now={h_now}"
+                );
+            }
+            if iface == crate::state::MobileInterface::Monolith {
+                app.navigate_with(&mut cx, NavRoute::Queue, NavTransition::Instant);
+                assert!(!app.ui.view(&mut cx, ids!(monolith_deck)).visible());
+                assert_eq!(
+                    app.ui.view(&mut cx, ids!(page_queue)).borrow().unwrap().layout.padding.bottom,
+                    0.0
+                );
+                assert_eq!(
+                    app.ui.view(&mut cx, ids!(page_home)).borrow().unwrap().layout.padding.bottom,
+                    106.0
+                );
+                assert_eq!(
+                    app.ui.view(&mut cx, ids!(page_stats)).borrow().unwrap().layout.padding.bottom,
+                    51.0
+                );
+            } else {
+                app.navigate_with(&mut cx, NavRoute::Queue, NavTransition::Instant);
+                assert_eq!(
+                    app.ui.view(&mut cx, ids!(page_queue)).borrow().unwrap().layout.padding.bottom,
+                    56.0
+                );
+                assert_eq!(
+                    app.ui.view(&mut cx, ids!(page_home)).borrow().unwrap().layout.padding.bottom,
+                    118.0
+                );
+            }
+        }
+
+        // 4. Block 6: Cached Stats report is preserved on revisit instead of wiping into set_loading
+        assert!(app.show_interface(&mut cx, crate::state::MobileInterface::Monolith));
+        let cached_report = noctune_core::ListeningStatsReport {
+            total_plays: 42,
+            total_skips: 3,
+            total_hours: 12.5,
+            completion_pct: 91,
+            ..Default::default()
+        };
+        app.state.stats_days = Some(7);
+        app.state.stats_cache = Some((Some(7), cached_report.clone()));
+        screens::stats::render_report(&app.ui, &mut cx, &cached_report);
+        app.state.stats_rendered = true;
+        app.request_stats(&mut cx, Some(7));
+        assert_eq!(app.ui.label(&mut cx, ids!(stats_hours)).text(), "12,5 ч");
+        assert!(app.ui.view(&mut cx, ids!(stats_rankings)).visible());
+
+        // 5. Block 8 A1 & A4 & A7: np_stage_wrap edge_zone_dp, ChoiceList mini-previews, first-run accent guard
+        screens::sync_route_stage_config(&app.ui, &mut cx, &app.state);
+        assert_eq!(
+            app.ui
+                .route_stage(&cx, ids!(np_stage_wrap))
+                .borrow()
+                .unwrap()
+                .edge_zone_dp,
+            screens::NP_STAGE_EDGE_ZONE_DP
+        );
+
+        // A4: Draw InterfaceOption + Background/Accent ShadeOption mini-previews cleanly
+        screens::overlays::open_choices(
+            &app.ui,
+            &mut cx,
+            &mut app.state,
+            &mut app.sheet_driver,
+            "Оформление",
+            "",
+            vec![
+                ChoiceEntry::new(
+                    ChoiceValue::Interface(crate::state::MobileInterface::Monolith),
+                    "Monolith",
+                    true,
+                ),
+                ChoiceEntry::new(
+                    ChoiceValue::Interface(crate::state::MobileInterface::Classic),
+                    "Классический",
+                    false,
+                ),
+                ChoiceEntry::new(ChoiceValue::Background("midnight"), "Полночь", false),
+                ChoiceEntry::new(ChoiceValue::Accent("crimson"), "Рубин", false),
+            ],
+        );
+        draw_frame(&mut cx, &app, &pass, &mut draw_list);
+        screens::overlays::close_choices(&app.ui, &mut cx, &mut app.state, &mut app.sheet_driver);
+
+        // A7: First-run Monolith defaults only replace default "gold" accent with "amber"
+        let mut fresh_defaults = noctune_cache::AppSettings::default();
+        assert_eq!(fresh_defaults.theme_accent, "gold");
+        apply_first_run_monolith_defaults(&mut fresh_defaults);
+        assert_eq!(
+            fresh_defaults.mobile_interface,
+            crate::state::MobileInterface::Monolith
+        );
+        assert_eq!(fresh_defaults.theme_accent, "amber");
+        assert_eq!(fresh_defaults.theme_bg, "monolith");
+
+        let mut custom_accent = noctune_cache::AppSettings::default();
+        custom_accent.theme_accent = "crimson".to_owned();
+        apply_first_run_monolith_defaults(&mut custom_accent);
+        assert_eq!(
+            custom_accent.mobile_interface,
+            crate::state::MobileInterface::Monolith
+        );
+        assert_eq!(
+            custom_accent.theme_accent, "crimson",
+            "first-run migration must preserve non-default custom theme_accent"
+        );
+
+        render_snapshot().write().current_track_id = None;
+        render_snapshot().write().reduce_motion = false;
     }
 }

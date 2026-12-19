@@ -297,7 +297,7 @@ script_mod! {
                 width: Fill height: Fill
                 flow: Overlay
                 clip_x: true clip_y: true
-                edge_zone_dp: 28.0
+                edge_zone_dp: 0.0
                 allow_full_width_swipe: true
 
                 np_cover_stage := RoundedView{
@@ -482,7 +482,7 @@ script_mod! {
                             dark := View{ visible: true width: Fit height: Fit IconPauseDark{width: 24 height: 24} }
                             light := View{ visible: false width: Fit height: Fit IconPauseWhite{width: 24 height: 24} }
                         }
-                        press_pad := mod.widgets.TouchPad{ a11y_name: "Воспроизведение или пауза" }
+                        press_pad := mod.widgets.TouchPad{ radius: 14.0 a11y_name: "Воспроизведение или пауза" }
                     }
                     btn_np_next := View{
                         flow: Overlay
@@ -1285,7 +1285,14 @@ pub(crate) fn poll_lyrics(
     ui.view(cx, ids!(lyrics_retry)).set_visible(cx, failed);
     ui.widget(cx, ids!(np_lyrics_stage)).redraw(cx);
     if let Some(core) = core {
-        sync_lyrics(ui, cx, state, driver, core.live_position_secs(), Some(core));
+        sync_lyrics(
+            ui,
+            cx,
+            state,
+            driver,
+            core.playback_clock_snapshot().position_secs,
+            Some(core),
+        );
     }
 }
 
@@ -1461,7 +1468,8 @@ pub(crate) fn on_next_frame(
             (ne.time - driver.karaoke_last_time).clamp(0.0, 0.05)
         };
         driver.karaoke_last_time = ne.time;
-        update_active_lyric_line(ui, cx, state, core.live_position_secs());
+        let clock = core.playback_clock_snapshot();
+        update_active_lyric_line(ui, cx, state, clock.position_secs);
 
         let list = ui.portal_list(cx, ids!(lyrics_list.list));
         if state.karaoke.observe_scroll_travel(list.user_scroll_travel()) {
@@ -1506,7 +1514,7 @@ pub(crate) fn on_next_frame(
             list.redraw(cx);
         }
 
-        let is_playing = core.state.read().is_playing;
+        let is_playing = clock.is_playing;
         if !reduce_motion
             && (is_playing
                 || fade
@@ -1517,6 +1525,62 @@ pub(crate) fn on_next_frame(
         } else {
             driver.karaoke_last_time = 0.0;
         }
+    }
+}
+
+pub(crate) fn on_cover_decode_failed(
+    ui: &WidgetRef,
+    cx: &mut Cx,
+    state: &MobileState,
+    driver: &mut PlayerDriver,
+    failed_path: &std::path::Path,
+    reset_current_track: bool,
+) {
+    if driver.carousel_artwork.as_deref() == Some(failed_path) {
+        driver.carousel_artwork = None;
+        let full = state.carousel.as_ref().is_some_and(|c| c.full);
+        if full {
+            ui.image(cx, ids!(art_neighbor.np_cover))
+                .set_texture(cx, None);
+            ui.widget(cx, ids!(art_neighbor.np_cover))
+                .set_visible(cx, false);
+            ui.view(cx, ids!(art_neighbor.np_placeholder))
+                .set_visible(cx, true);
+        } else {
+            ui.image(cx, ids!(mini_neighbor.cover_wrap.mini_cover))
+                .set_texture(cx, None);
+            ui.widget(cx, ids!(mini_neighbor.cover_wrap.mini_cover))
+                .set_visible(cx, false);
+            ui.view(cx, ids!(mini_neighbor.cover_wrap.placeholder))
+                .set_visible(cx, true);
+        }
+    }
+    if reset_current_track {
+        ui.image(cx, ids!(mini_current.cover_wrap.mini_cover))
+            .set_texture(cx, None);
+        ui.widget(cx, ids!(mini_current.cover_wrap.mini_cover))
+            .set_visible(cx, false);
+        ui.view(cx, ids!(mini_current.cover_wrap.placeholder))
+            .set_visible(cx, true);
+
+        ui.image(cx, ids!(art_current.np_cover))
+            .set_texture(cx, None);
+        ui.widget(cx, ids!(art_current.np_cover))
+            .set_visible(cx, false);
+        ui.view(cx, ids!(art_current.np_placeholder))
+            .set_visible(cx, true);
+
+        if state.interface != crate::state::MobileInterface::Classic {
+            ui.image(cx, ids!(lyrics_cover)).set_texture(cx, None);
+            ui.widget(cx, ids!(lyrics_cover)).set_visible(cx, false);
+            ui.view(cx, ids!(lyrics_cover_placeholder))
+                .set_visible(cx, true);
+        }
+
+        ui.image(cx, ids!(queue_now_cover)).set_texture(cx, None);
+        ui.widget(cx, ids!(queue_now_cover)).set_visible(cx, false);
+        ui.view(cx, ids!(queue_now_placeholder))
+            .set_visible(cx, true);
     }
 }
 
@@ -1568,6 +1632,12 @@ pub(crate) fn sync(
     script_apply_eval!(cx, play_w, {
         draw_bg +: { border_radius: #(play_radius) }
     });
+    if let Some(mut pad) = ui
+        .widget(cx, ids!(btn_np_play.press_pad))
+        .borrow_mut::<crate::widgets::touch_pad::TouchPad>()
+    {
+        pad.radius = play_radius as f32;
+    }
 
     crate::screens::set_player_rail_active(
         ui,
@@ -1583,22 +1653,35 @@ pub(crate) fn sync(
     let Some(core) = core else {
         return;
     };
-    let live_pos = core.live_position_secs();
+    let clock = core.playback_clock_snapshot();
     let st = core.state.read();
-    let stage_transitioning = ui.route_stage(cx, ids!(content_area)).is_transitioning();
-    if !stage_transitioning {
-        let show_mini = crate::screens::deck_visibility(state.route, st.current_track.is_some()).0;
-        ui.view(cx, ids!(mini_player)).set_visible(cx, show_mini);
-    }
+    let has_track = st.current_track.is_some();
+    crate::screens::apply_monolith_deck_visibility(ui, cx, state.route, has_track);
+    crate::screens::apply_page_deck_insets(ui, cx, state, has_track);
 
-    if let Some(ref tr) = st.current_track {
-        let clamped_pos = if st.duration_secs > 0.0 {
-            live_pos.clamp(0.0, st.duration_secs)
+    let cover_candidates = if let Some(ref tr) = st.current_track {
+        let clock_matches = clock.track_id.as_deref() == Some(tr.id.as_str());
+        let duration = if clock_matches {
+            clock.duration_secs
+        } else if st.duration_secs.is_finite() && st.duration_secs > 0.0 {
+            st.duration_secs
         } else {
             0.0
         };
-        let frac = if st.duration_secs > 0.5 {
-            (clamped_pos / st.duration_secs).clamp(0.0, 1.0) as f32
+        let clamped_pos = if duration > 0.0 {
+            let raw = if clock_matches {
+                clock.position_secs
+            } else if st.position_secs.is_finite() {
+                st.position_secs
+            } else {
+                0.0
+            };
+            raw.clamp(0.0, duration)
+        } else {
+            0.0
+        };
+        let frac = if duration > 0.5 {
+            (clamped_pos / duration).clamp(0.0, 1.0) as f32
         } else {
             0.0
         };
@@ -1606,7 +1689,7 @@ pub(crate) fn sync(
             let mut snap = render_snapshot().write();
             snap.progress_frac = frac;
             if snap.seek_dragging {
-                snap.seek_preview_frac as f64 * st.duration_secs
+                (snap.seek_preview_frac as f64 * duration).clamp(0.0, duration)
             } else {
                 clamped_pos
             }
@@ -1716,22 +1799,34 @@ pub(crate) fn sync(
         ui.label(cx, ids!(np_pos_label))
             .set_text(cx, &fmt_time(display_pos));
         ui.label(cx, ids!(np_dur_label))
-            .set_text(cx, &fmt_time(st.duration_secs));
+            .set_text(cx, &fmt_time(duration));
 
+        Some((
+            tr.cover_url(400),
+            tr.cover_url(300),
+            tr.cover_url(200),
+            st.current_cover_path.clone(),
+        ))
+    } else {
+        None
+    };
+
+    let eq_enabled = st.settings.eq.enabled;
+    let offset_ms = st.settings.mobile_lyrics_offset_ms;
+    drop(st);
+
+    if let Some((url400, url300, url200, current_cover_path)) = cover_candidates {
         let resolved_cover = {
             let snap = render_snapshot().read();
-            tr.cover_url(400)
-                .and_then(|u| snap.cover_paths.get(&u).cloned())
-                .or_else(|| {
-                    tr.cover_url(300)
-                        .and_then(|u| snap.cover_paths.get(&u).cloned())
-                })
-                .or_else(|| {
-                    tr.cover_url(200)
-                        .and_then(|u| snap.cover_paths.get(&u).cloned())
-                })
-                .or_else(|| st.current_cover_path.clone())
-        };
+            url400
+                .as_deref()
+                .and_then(|u| snap.cover_paths.get(u).cloned())
+                .or_else(|| url300.as_deref().and_then(|u| snap.cover_paths.get(u).cloned()))
+                .or_else(|| url200.as_deref().and_then(|u| snap.cover_paths.get(u).cloned()))
+                .or(current_cover_path)
+        }
+        .or_else(|| url400.as_deref().and_then(visible_cover));
+
         ui.view(cx, ids!(mini_current.cover_wrap.placeholder))
             .set_visible(cx, resolved_cover.is_none());
         ui.widget(cx, ids!(mini_current.cover_wrap.mini_cover))
@@ -1755,18 +1850,20 @@ pub(crate) fn sync(
             let _ = ui
                 .image(cx, ids!(lyrics_cover))
                 .load_image_file_in_background(cx, p);
-        } else if let Some(url) = tr.cover_url(400) {
-            let _ = visible_cover(&url);
+        } else {
+            ui.image(cx, ids!(mini_current.cover_wrap.mini_cover))
+                .set_texture(cx, None);
+            ui.image(cx, ids!(art_current.np_cover))
+                .set_texture(cx, None);
+            ui.image(cx, ids!(lyrics_cover)).set_texture(cx, None);
         }
     }
 
     // Keep btn_np_more visible even for Jam Guest so Guest can open TrackActionsSheet (M15).
     ui.view(cx, ids!(btn_np_more)).set_visible(cx, true);
     ui.label(cx, ids!(np_eq.label)).set_text(cx, "EQ");
-    ui.view(cx, ids!(np_eq_dot))
-        .set_visible(cx, st.settings.eq.enabled);
+    ui.view(cx, ids!(np_eq_dot)).set_visible(cx, eq_enabled);
 
-    let offset_ms = st.settings.mobile_lyrics_offset_ms;
     let offset_txt = if offset_ms == 0 {
         "СДВИГ 0ms".to_owned()
     } else {

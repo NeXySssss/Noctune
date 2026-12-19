@@ -8,10 +8,10 @@ script_mod! {
         width: Fill height: Fill
         flow: Overlay
 
-        // Main shell (safe-inset padded)
+        // Main shell (safe-inset padded, overlay deck so `content_area` never changes height)
         shell_view := SolidView{
             width: Fill height: Fill
-            flow: Down spacing: 0
+            flow: Overlay
             draw_bg.color: #x000000
             padding: Inset{
                 top: mod.widgets.SAFE_INSET_PAD_TOP
@@ -39,9 +39,16 @@ script_mod! {
                 page_eq := mod.widgets.ClassicEqualizerPage{}
             }
 
-            mini_player := mod.widgets.ClassicMiniPlayerView{}
+            View{
+                width: Fill height: Fill
+                align: Align{y: 1.0}
+                classic_deck := SolidView{
+                    width: Fill height: Fit
+                    flow: Down spacing: 0
+                    draw_bg.color: #x000000
+                    mini_player := mod.widgets.ClassicMiniPlayerView{}
 
-            bottom_nav := View{
+                    bottom_nav := View{
                 new_batch: true
                 width: Fill height: 56
                 padding: Inset{left: 4 right: 4 top: 2 bottom: 2}
@@ -98,6 +105,8 @@ script_mod! {
                         caption := ClassicNavCaption{ text: "Опции" draw_text.color: #xffedc2 }
                     }
                     press_pad := TouchPad{ press_feedback: false a11y_name: "Настройки" }
+                }
+            }
                 }
             }
         }

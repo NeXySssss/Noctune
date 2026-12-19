@@ -155,6 +155,9 @@ fn portrait(ball: &WidgetRef, cx: &mut Cx, artist: Option<&HolidayTreeArtist>) {
         .and_then(visible_cover);
     let image = ball.image(cx, ids!(portrait));
     let loaded = path.is_some_and(|p| image.load_image_file_in_background(cx, &p).is_ok());
+    if !loaded {
+        image.set_texture(cx, None);
+    }
     ball.widget(cx, ids!(portrait)).set_visible(cx, loaded);
 }
 
@@ -162,6 +165,18 @@ pub(crate) fn cover_ready(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, url:
     for (id, artist) in BALLS.iter().zip(&state.tree_artists) {
         if artist.cover_url.as_deref() == Some(url) {
             portrait(&ui.widget(cx, id), cx, Some(artist));
+        }
+    }
+}
+
+pub(crate) fn on_cover_failed(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, urls: &[String]) {
+    for (id, artist) in BALLS.iter().zip(&state.tree_artists) {
+        if let Some(url) = artist.cover_url.as_deref()
+            && urls.iter().any(|failed| failed == url)
+        {
+            let ball = ui.widget(cx, id);
+            ball.image(cx, ids!(portrait)).set_texture(cx, None);
+            ball.widget(cx, ids!(portrait)).set_visible(cx, false);
         }
     }
 }

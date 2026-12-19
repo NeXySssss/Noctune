@@ -1,5 +1,4 @@
 use super::*;
-use crate::state::NavRoute;
 
 script_mod! {
     use mod.prelude.widgets.*
@@ -144,7 +143,7 @@ script_mod! {
                 width: Fill height: Fill
                 flow: Overlay
                 clip_x: true clip_y: true
-                edge_zone_dp: 28.0
+                edge_zone_dp: 0.0
                 allow_full_width_swipe: true
 
                 np_cover_stage := RoundedView{
@@ -268,7 +267,7 @@ script_mod! {
                             dark := View{ visible: true width: Fit height: Fit IconPauseDark{width: 34 height: 34} }
                             light := View{ visible: false width: Fit height: Fit ClassicIconPauseWhite{width: 34 height: 34} }
                         }
-                        press_pad := mod.widgets.TouchPad{ a11y_name: "Воспроизведение или пауза" }
+                        press_pad := mod.widgets.TouchPad{ radius: 10.0 a11y_name: "Воспроизведение или пауза" }
                     }
                     btn_np_next := View{
                         flow: Overlay
@@ -356,23 +355,37 @@ pub(crate) fn sync(
     let Some(core) = core else {
         return;
     };
-    let live_pos = core.live_position_secs();
+    let clock = core.playback_clock_snapshot();
     let st = core.state.read();
-    let stage_transitioning = ui.route_stage(cx, ids!(content_area)).is_transitioning();
-    if !stage_transitioning {
-        let show_mini =
-            st.current_track.is_some() && !(state.route == NavRoute::Queue && !state.queue_show_played);
-        ui.view(cx, ids!(mini_player)).set_visible(cx, show_mini);
-    }
+    let has_track = st.current_track.is_some();
+    let show_mini =
+        crate::screens::classic_show_mini(state.route, has_track, state.queue_show_played);
+    ui.view(cx, ids!(mini_player)).set_visible(cx, show_mini);
+    crate::screens::apply_page_deck_insets(ui, cx, state, has_track);
 
-    if let Some(ref tr) = st.current_track {
-        let clamped_pos = if st.duration_secs > 0.0 {
-            live_pos.clamp(0.0, st.duration_secs)
+    let cover_candidates = if let Some(ref tr) = st.current_track {
+        let clock_matches = clock.track_id.as_deref() == Some(tr.id.as_str());
+        let duration = if clock_matches {
+            clock.duration_secs
+        } else if st.duration_secs.is_finite() && st.duration_secs > 0.0 {
+            st.duration_secs
         } else {
             0.0
         };
-        let frac = if st.duration_secs > 0.5 {
-            (clamped_pos / st.duration_secs).clamp(0.0, 1.0) as f32
+        let clamped_pos = if duration > 0.0 {
+            let raw = if clock_matches {
+                clock.position_secs
+            } else if st.position_secs.is_finite() {
+                st.position_secs
+            } else {
+                0.0
+            };
+            raw.clamp(0.0, duration)
+        } else {
+            0.0
+        };
+        let frac = if duration > 0.5 {
+            (clamped_pos / duration).clamp(0.0, 1.0) as f32
         } else {
             0.0
         };
@@ -380,7 +393,7 @@ pub(crate) fn sync(
             let mut snap = render_snapshot().write();
             snap.progress_frac = frac;
             if snap.seek_dragging {
-                snap.seek_preview_frac as f64 * st.duration_secs
+                (snap.seek_preview_frac as f64 * duration).clamp(0.0, duration)
             } else {
                 clamped_pos
             }
@@ -477,18 +490,32 @@ pub(crate) fn sync(
         ui.label(cx, ids!(np_pos_label))
             .set_text(cx, &fmt_time(display_pos));
         ui.label(cx, ids!(np_dur_label))
-            .set_text(cx, &fmt_time(st.duration_secs));
+            .set_text(cx, &fmt_time(duration));
 
+        Some((
+            tr.cover_url(400),
+            tr.cover_url(200),
+            st.current_cover_path.clone(),
+        ))
+    } else {
+        None
+    };
+
+    let guest = st.jam.role == JamRole::Guest;
+    let eq_enabled = st.settings.eq.enabled;
+    drop(st);
+
+    if let Some((url400, url200, current_cover_path)) = cover_candidates {
         let resolved_cover = {
             let snap = render_snapshot().read();
-            tr.cover_url(400)
-                .and_then(|u| snap.cover_paths.get(&u).cloned())
-                .or_else(|| {
-                    tr.cover_url(200)
-                        .and_then(|u| snap.cover_paths.get(&u).cloned())
-                })
-                .or_else(|| st.current_cover_path.clone())
-        };
+            url400
+                .as_deref()
+                .and_then(|u| snap.cover_paths.get(u).cloned())
+                .or_else(|| url200.as_deref().and_then(|u| snap.cover_paths.get(u).cloned()))
+                .or(current_cover_path)
+        }
+        .or_else(|| url400.as_deref().and_then(visible_cover));
+
         ui.view(cx, ids!(mini_current.cover_wrap.placeholder))
             .set_visible(cx, resolved_cover.is_none());
         ui.widget(cx, ids!(mini_current.cover_wrap.mini_cover))
@@ -508,21 +535,17 @@ pub(crate) fn sync(
             let _ = ui
                 .image(cx, ids!(queue_now_cover))
                 .load_image_file_in_background(cx, p);
-        } else if let Some(url) = tr.cover_url(400) {
-            let _ = visible_cover(&url);
+        } else {
+            ui.image(cx, ids!(mini_current.cover_wrap.mini_cover))
+                .set_texture(cx, None);
+            ui.image(cx, ids!(art_current.np_cover))
+                .set_texture(cx, None);
         }
     }
 
-    let guest = st.jam.role == JamRole::Guest;
     ui.view(cx, ids!(btn_np_more)).set_visible(cx, !guest);
-    ui.label(cx, ids!(np_eq.label)).set_text(
-        cx,
-        if st.settings.eq.enabled {
-            "EQ •"
-        } else {
-            "EQ"
-        },
-    );
+    ui.label(cx, ids!(np_eq.label))
+        .set_text(cx, if eq_enabled { "EQ •" } else { "EQ" });
 }
 
 pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette) {
