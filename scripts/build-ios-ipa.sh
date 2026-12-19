@@ -11,11 +11,13 @@ set -euo pipefail
 #                              --profile ~/path/to/noctune.mobileprovision \
 #                              [--bundle-id com.your.noctune] \
 #                              [--install [DEVICE_UDID_OR_NAME]]
+#   ./scripts/build-ios-ipa.sh --xcode                              # Generate & open Xcode wrapper project (1-click Cmd+R with free Apple ID Personal Team)
 #   ./scripts/build-ios-ipa.sh --sim [--debug]                      # Build & launch on booted macOS iOS Simulator
 #
 # Options:
 #   --unsigned | --trollstore | --adhoc   Ad-hoc signed aarch64-apple-ios IPA (default)
 #   --no-sign                             Unsigned aarch64-apple-ios IPA (skips codesign)
+#   --xcode                               Generate Xcode wrapper project around built Noctune.app and open in Xcode (ideal for free 7-day Apple ID signing)
 #   --sign <IDENTITY>                     Codesign identity name or SHA-1 hash (`security find-identity -v -p codesigning`)
 #   --profile <PATH>                      Path to .mobileprovision file (required with --sign)
 #   --install [DEVICE]                    Install onto connected iPhone via `xcrun devicectl` (auto-picks device if omitted)
@@ -37,6 +39,7 @@ PROVISION_PROFILE=""
 INSTALL_DEVICE=""
 DO_INSTALL=0
 SIM_MODE=0
+XCODE_MODE=0
 PROFILE="release"
 OUT_IPA="${ROOT}/dist/Noctune-iOS.ipa"
 
@@ -74,6 +77,10 @@ while [[ $# -gt 0 ]]; do
             ;;
         --sim)
             SIM_MODE=1
+            shift
+            ;;
+        --xcode)
+            XCODE_MODE=1
             shift
             ;;
         --debug)
@@ -416,6 +423,289 @@ echo "DONE: $OUT_IPA ($SIZE_MB)"
 echo "  Bundle ID: $BUNDLE_ID"
 echo "  Target:    $TARGET_TRIPLE ($PROFILE)"
 echo "  Signing:   $SIGN_MODE"
+
+if [[ "$XCODE_MODE" -eq 1 ]]; then
+    PROJ_DIR="$TARGET_DIR/NoctuneXcode"
+    echo "==> Generating Xcode wrapper project: $PROJ_DIR/Noctune.xcodeproj"
+    python3 - "$ROOT" "$PROJ_DIR" "$APP_DIR" "$BUNDLE_ID" "$PROFILE" <<'PY'
+import os, plistlib, shutil, sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+proj_dir = Path(sys.argv[2])
+app_dir = Path(sys.argv[3])
+bundle_id = sys.argv[4]
+profile = sys.argv[5]
+cfg_name = "Debug" if profile == "debug" else "Release"
+
+if proj_dir.exists():
+    shutil.rmtree(proj_dir)
+(proj_dir / "Noctune.xcodeproj/xcshareddata/xcschemes").mkdir(parents=True)
+(proj_dir / "Noctune").mkdir(parents=True)
+
+with open(root / "crates/noctune-mobile/packaging/ios/Info.plist", "rb") as f:
+    d = plistlib.load(f)
+d["CFBundleIdentifier"] = "$(PRODUCT_BUNDLE_IDENTIFIER)"
+d["CFBundleExecutable"] = "$(EXECUTABLE_NAME)"
+d["CFBundleInfoDictionaryVersion"] = "6.0"
+with open(proj_dir / "Noctune/Info.plist", "wb") as f:
+    plistlib.dump(d, f, fmt=plistlib.FMT_XML)
+
+shutil.copytree(
+    root / "crates/noctune-mobile/packaging/ios/icons/Assets.xcassets",
+    proj_dir / "Noctune/Assets.xcassets",
+)
+
+app_dir_escaped = str(app_dir).replace("\\", "\\\\").replace('"', '\\"')
+shell_script = (
+    "set -euo pipefail\\n"
+    f'SRC_APP=\\"{app_dir_escaped}\\"\\n'
+    'DST_APP=\\"${TARGET_BUILD_DIR}/${WRAPPER_NAME}\\"\\n'
+    'if [[ ! -f \\"$SRC_APP/noctune-mobile\\" ]]; then\\n'
+    '  echo \\"error: Prebuilt Noctune binary missing at $SRC_APP/noctune-mobile\\" >&2\\n'
+    '  exit 1\\n'
+    'fi\\n'
+    'cp -f \\"$SRC_APP/noctune-mobile\\" \\"$DST_APP/${EXECUTABLE_NAME}\\"\\n'
+    'chmod 755 \\"$DST_APP/${EXECUTABLE_NAME}\\"\\n'
+    'rm -rf \\"$DST_APP/makepad\\"\\n'
+    'cp -R \\"$SRC_APP/makepad\\" \\"$DST_APP/makepad\\"\\n'
+    'for f in AppIcon60x60@2x.png AppIcon60x60@3x.png AppIcon76x76@2x~ipad.png AppIcon83.5x83.5@2x~ipad.png; do\\n'
+    '  if [[ -f \\"$SRC_APP/$f\\" ]]; then cp -f \\"$SRC_APP/$f\\" \\"$DST_APP/$f\\"; fi\\n'
+    'done\\n'
+)
+
+pbx = f'''// !$*UTF8*$!
+{{
+	archiveVersion = 1;
+	classes = {{
+	}};
+	objectVersion = 56;
+	objects = {{
+
+/* Begin PBXBuildFile section */
+		AA0000010000000000000001 /* Assets.xcassets in Resources */ = {{isa = PBXBuildFile; fileRef = AA0000020000000000000001 /* Assets.xcassets */; }};
+/* End PBXBuildFile section */
+
+/* Begin PBXFileReference section */
+		AA0000020000000000000001 /* Assets.xcassets */ = {{isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; }};
+		AA0000020000000000000002 /* Info.plist */ = {{isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; }};
+		AA0000020000000000000003 /* Noctune.app */ = {{isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Noctune.app; sourceTree = BUILT_PRODUCTS_DIR; }};
+/* End PBXFileReference section */
+
+/* Begin PBXGroup section */
+		AA0000030000000000000001 = {{
+			isa = PBXGroup;
+			children = (
+				AA0000030000000000000002 /* Noctune */,
+				AA0000030000000000000003 /* Products */,
+			);
+			sourceTree = "<group>";
+		}};
+		AA0000030000000000000002 /* Noctune */ = {{
+			isa = PBXGroup;
+			children = (
+				AA0000020000000000000001 /* Assets.xcassets */,
+				AA0000020000000000000002 /* Info.plist */,
+			);
+			path = Noctune;
+			sourceTree = "<group>";
+		}};
+		AA0000030000000000000003 /* Products */ = {{
+			isa = PBXGroup;
+			children = (
+				AA0000020000000000000003 /* Noctune.app */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		}};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		AA0000040000000000000001 /* Noctune */ = {{
+			isa = PBXNativeTarget;
+			buildConfigurationList = AA0000070000000000000002 /* Build configuration list for PBXNativeTarget "Noctune" */;
+			buildPhases = (
+				AA0000050000000000000001 /* Resources */,
+				AA0000060000000000000001 /* Copy Prebuilt Noctune Binary & Makepad Assets */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = Noctune;
+			productName = Noctune;
+			productReference = AA0000020000000000000003 /* Noctune.app */;
+			productType = "com.apple.product-type.application";
+		}};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		AA0000080000000000000001 /* Project object */ = {{
+			isa = PBXProject;
+			attributes = {{
+				BuildIndependentTargetsInParallel = 1;
+				LastUpgradeCheck = 2700;
+				TargetAttributes = {{
+					AA0000040000000000000001 = {{
+						ProvisioningStyle = Automatic;
+					}};
+				}};
+			}};
+			buildConfigurationList = AA0000070000000000000001 /* Build configuration list for PBXProject "Noctune" */;
+			compatibilityVersion = "Xcode 14.0";
+			developmentRegion = ru;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				ru,
+				en,
+			);
+			mainGroup = AA0000030000000000000001;
+			productRefGroup = AA0000030000000000000003 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				AA0000040000000000000001 /* Noctune */,
+			);
+		}};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		AA0000050000000000000001 /* Resources */ = {{
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				AA0000010000000000000001 /* Assets.xcassets in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		}};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXShellScriptBuildPhase section */
+		AA0000060000000000000001 /* Copy Prebuilt Noctune Binary & Makepad Assets */ = {{
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputPaths = (
+			);
+			name = "Copy Prebuilt Noctune Binary & Makepad Assets";
+			outputPaths = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/bash;
+			shellScript = "{shell_script}";
+		}};
+/* End PBXShellScriptBuildPhase section */
+
+/* Begin XCBuildConfiguration section */
+		AA0000090000000000000001 /* Debug */ = {{
+			isa = XCBuildConfiguration;
+			buildSettings = {{
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ENABLE_MODULES = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
+				IPHONEOS_DEPLOYMENT_TARGET = 15.0;
+				SDKROOT = iphoneos;
+				SUPPORTED_PLATFORMS = iphoneos;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			}};
+			name = Debug;
+		}};
+		AA0000090000000000000002 /* Release */ = {{
+			isa = XCBuildConfiguration;
+			buildSettings = {{
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ENABLE_MODULES = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
+				IPHONEOS_DEPLOYMENT_TARGET = 15.0;
+				SDKROOT = iphoneos;
+				SUPPORTED_PLATFORMS = iphoneos;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			}};
+			name = Release;
+		}};
+		AA0000090000000000000003 /* Debug */ = {{
+			isa = XCBuildConfiguration;
+			buildSettings = {{
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 43;
+				EXECUTABLE_NAME = "noctune-mobile";
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = Noctune/Info.plist;
+				MARKETING_VERSION = 0.8.1;
+				PRODUCT_BUNDLE_IDENTIFIER = "{bundle_id}";
+				PRODUCT_NAME = Noctune;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			}};
+			name = Debug;
+		}};
+		AA0000090000000000000004 /* Release */ = {{
+			isa = XCBuildConfiguration;
+			buildSettings = {{
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 43;
+				EXECUTABLE_NAME = "noctune-mobile";
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = Noctune/Info.plist;
+				MARKETING_VERSION = 0.8.1;
+				PRODUCT_BUNDLE_IDENTIFIER = "{bundle_id}";
+				PRODUCT_NAME = Noctune;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			}};
+			name = Release;
+		}};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		AA0000070000000000000001 /* Build configuration list for PBXProject "Noctune" */ = {{
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				AA0000090000000000000001 /* Debug */,
+				AA0000090000000000000002 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = {cfg_name};
+		}};
+		AA0000070000000000000002 /* Build configuration list for PBXNativeTarget "Noctune" */ = {{
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				AA0000090000000000000003 /* Debug */,
+				AA0000090000000000000004 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = {cfg_name};
+		}};
+/* End XCConfigurationList section */
+	}};
+	rootObject = AA0000080000000000000001 /* Project object */;
+}}
+'''
+(proj_dir / "Noctune.xcodeproj/project.pbxproj").write_text(pbx)
+
+scheme = f'''<?xml version="1.0" encoding="UTF-8"?>
+<Scheme LastUpgradeVersion="2700" version="1.7">
+   <BuildAction parallelizeBuildables="YES" buildImplicitDependencies="YES">
+      <BuildActionEntries>
+         <BuildActionEntry buildForTesting="NO" buildForRunning="YES" buildForProfiling="YES" buildForArchiving="YES" buildForAnalyzing="NO">
+            <BuildableReference BuildableIdentifier="primary" BlueprintIdentifier="AA0000040000000000000001" BuildableName="Noctune.app" BlueprintName="Noctune" ReferencedContainer="container:Noctune.xcodeproj"/>
+         </BuildActionEntry>
+      </BuildActionEntries>
+   </BuildAction>
+   <LaunchAction buildConfiguration="{cfg_name}" selectedDebuggerIdentifier="Xcode.DebuggerFoundation.Debugger.LLDB" selectedLauncherIdentifier="Xcode.DebuggerFoundation.Launcher.LLDB" launchStyle="0" useCustomWorkingDirectory="NO" ignoresPersistentStateOnLaunch="NO" debugDocumentVersioning="YES" debugServiceExtension="internal" allowLocationSimulation="YES">
+      <BuildableProductRunnable runnableDebuggingMode="0">
+         <BuildableReference BuildableIdentifier="primary" BlueprintIdentifier="AA0000040000000000000001" BuildableName="Noctune.app" BlueprintName="Noctune" ReferencedContainer="container:Noctune.xcodeproj"/>
+      </BuildableProductRunnable>
+   </LaunchAction>
+</Scheme>
+'''
+(proj_dir / "Noctune.xcodeproj/xcshareddata/xcschemes/Noctune.xcscheme").write_text(scheme)
+PY
+    open -a /Applications/Xcode.app "$PROJ_DIR/Noctune.xcodeproj"
+    echo "Opened in Xcode: select Personal Team in Signing & Capabilities and press Cmd+R."
+fi
 
 if [[ "$DO_INSTALL" -eq 1 ]]; then
     if [[ -z "$INSTALL_DEVICE" ]]; then
