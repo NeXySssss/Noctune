@@ -1,13 +1,16 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Noctune Native iOS Cross-Builder for Linux (Clang + ld64.lld + iPhoneOS.sdk + xtool)
-# Builds, packages, signs (via xtool), and installs Noctune-iOS.ipa directly from Linux — NO Mac required!
+# Noctune Native iOS Cross-Builder for Linux (Clang + ld64.lld + iPhoneOS.sdk + plumesign)
+# Builds, packages, signs (via plumesign / free Apple ID), and installs Noctune-iOS.ipa directly from Linux — NO Mac required!
 #
 # Usage:
 #   ./scripts/build-ios-linux.sh                        # Build release aarch64-apple-ios IPA -> dist/Noctune-iOS.ipa
-#   ./scripts/build-ios-linux.sh --install              # Build IPA, sign with xtool (free Apple ID), and install to connected iPhone
+#   ./scripts/build-ios-linux.sh --install              # Build IPA, sign with plumesign (free Apple ID), and install to connected iPhone
+#   ./scripts/build-ios-linux.sh --install --skip-build # Sign & install existing dist/Noctune-iOS.ipa without rebuilding
 #   ./scripts/build-ios-linux.sh --install --launch     # Same + launch Noctune on iPhone
+#   ./scripts/build-ios-linux.sh --anisette <URL>       # Override Anisette v3 server URL (or set PLUME_ANISETTE_URL)
+#   ./scripts/build-ios-linux.sh --signer <plumesign|xtool> # Choose Linux signer (default: plumesign)
 #   ./scripts/build-ios-linux.sh --debug                # Build debug profile (faster compile)
 #   ./scripts/build-ios-linux.sh --bundle-id <ID>       # Custom CFBundleIdentifier (default: ru.nexys.noctune.ios)
 #   ./scripts/build-ios-linux.sh --out <PATH>           # Custom output .ipa path (default: dist/Noctune-iOS.ipa)
@@ -24,11 +27,14 @@ BUNDLE_ID="ru.nexys.noctune.ios"
 PROFILE="release"
 DO_INSTALL=0
 DO_LAUNCH=0
+SKIP_BUILD=0
+SIGNER="plumesign"
+ANISETTE_URL="${PLUME_ANISETTE_URL:-}"
 UDID=""
 OUT_IPA="${ROOT}/dist/Noctune-iOS.ipa"
 
 usage() {
-    sed -n '3,16p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '4,17p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 while [[ $# -gt 0 ]]; do
@@ -40,6 +46,18 @@ while [[ $# -gt 0 ]]; do
         --launch)
             DO_LAUNCH=1
             shift
+            ;;
+        --skip-build)
+            SKIP_BUILD=1
+            shift
+            ;;
+        --signer)
+            SIGNER="${2:?--signer requires plumesign or xtool}"
+            shift 2
+            ;;
+        --anisette)
+            ANISETTE_URL="${2:?--anisette requires a URL}"
+            shift 2
             ;;
         --udid)
             UDID="${2:?--udid requires a device UDID}"
@@ -79,6 +97,10 @@ ASSETS_CAR="$SDK_ROOT/assets/Assets.car"
 SDK_META="$SDK_ROOT/assets/sdk-meta.json"
 BIN_DIR="$SDK_ROOT/bin"
 
+mkdir -p "$(dirname "$OUT_IPA")"
+OUT_IPA="$(cd "$(dirname "$OUT_IPA")" && pwd)/$(basename "$OUT_IPA")"
+
+if [[ "$SKIP_BUILD" -eq 0 ]]; then
 if [[ ! -d "$SDK_DIR/System/Library/Frameworks/UIKit.framework" ]]; then
     echo "ERROR: iPhoneOS.sdk not found at $SDK_DIR" >&2
     echo "Copy iPhoneOS.sdk from Xcode into $SDK_DIR first." >&2
@@ -131,9 +153,6 @@ exec llvm-ranlib "$@"
 EOF
 
 chmod +x "$BIN_DIR/ios-cc" "$BIN_DIR/ios-cxx" "$BIN_DIR/ios-ld" "$BIN_DIR/ios-ar" "$BIN_DIR/ios-ranlib"
-
-mkdir -p "$(dirname "$OUT_IPA")"
-OUT_IPA="$(cd "$(dirname "$OUT_IPA")" && pwd)/$(basename "$OUT_IPA")"
 
 TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target/apple-linux}"
 CARGO_FLAGS=(build -p noctune-mobile --bin "$BIN_NAME" --target "$TARGET_TRIPLE" --target-dir "$TARGET_DIR")
@@ -333,20 +352,65 @@ echo ""
 echo "DONE (Linux cross-build): $OUT_IPA ($SIZE_MB)"
 echo "  Bundle ID: $BUNDLE_ID"
 echo "  Target:    $TARGET_TRIPLE ($PROFILE)"
-
-if [[ "$DO_INSTALL" -eq 1 ]]; then
-    if ! command -v xtool >/dev/null 2>&1; then
-        echo "ERROR: xtool not found in PATH (~/.local/bin/xtool)." >&2
+else
+    if [[ ! -f "$OUT_IPA" ]]; then
+        echo "ERROR: --skip-build requested, but IPA not found at $OUT_IPA" >&2
         exit 1
     fi
-    XTOOL_ARGS=()
-    if [[ -n "$UDID" ]]; then
-        XTOOL_ARGS+=(--udid "$UDID")
-    fi
-    echo "==> Signing & installing onto iPhone via xtool..."
-    xtool install "${XTOOL_ARGS[@]}" "$OUT_IPA"
+    echo "==> Skipping build, using existing IPA: $OUT_IPA"
+fi
+
+if [[ "$DO_INSTALL" -eq 1 ]]; then
+    case "$SIGNER" in
+        plumesign)
+            if ! command -v plumesign >/dev/null 2>&1; then
+                echo "ERROR: plumesign not found in PATH (~/.local/bin/plumesign)." >&2
+                exit 1
+            fi
+            PLUME_ARGS=(
+                sign
+                --package "$OUT_IPA"
+                --apple-id
+                --custom-identifier "$BUNDLE_ID"
+                --register-and-install
+            )
+            if [[ -n "$UDID" ]]; then
+                PLUME_ARGS+=(--udid "$UDID")
+            fi
+            if [[ -n "$ANISETTE_URL" ]]; then
+                export PLUME_ANISETTE_URL="$ANISETTE_URL"
+            fi
+            echo "==> Signing & installing onto iPhone via plumesign (Bundle ID: $BUNDLE_ID)..."
+            plumesign "${PLUME_ARGS[@]}"
+            ;;
+        xtool)
+            if ! command -v xtool >/dev/null 2>&1; then
+                echo "ERROR: xtool not found in PATH (~/.local/bin/xtool)." >&2
+                exit 1
+            fi
+            XTOOL_ARGS=()
+            if [[ -n "$UDID" ]]; then
+                XTOOL_ARGS+=(--udid "$UDID")
+            fi
+            echo "==> Signing & installing onto iPhone via xtool..."
+            xtool install "${XTOOL_ARGS[@]}" "$OUT_IPA"
+            ;;
+        *)
+            echo "ERROR: Unsupported --signer '$SIGNER' (expected: plumesign or xtool)" >&2
+            exit 2
+            ;;
+    esac
+
     if [[ "$DO_LAUNCH" -eq 1 ]]; then
-        echo "==> Launching $BUNDLE_ID..."
-        xtool launch "${XTOOL_ARGS[@]}" "$BUNDLE_ID" || true
+        if command -v xtool >/dev/null 2>&1; then
+            XTOOL_ARGS=()
+            if [[ -n "$UDID" ]]; then
+                XTOOL_ARGS+=(--udid "$UDID")
+            fi
+            echo "==> Launching $BUNDLE_ID..."
+            xtool launch "${XTOOL_ARGS[@]}" "$BUNDLE_ID" || true
+        else
+            echo "NOTE: Installed successfully; tap Noctune on iPhone to launch (install xtool for CLI auto-launch)."
+        fi
     fi
 fi
