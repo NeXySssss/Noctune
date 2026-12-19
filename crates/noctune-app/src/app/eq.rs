@@ -78,22 +78,19 @@ impl NoctuneApp {
             .child("−6")
             .child("−12");
 
-        let mut faders_row = div()
-            .id("eq_studio_faders_scroll")
-            .flex_1()
-            .min_w_0()
-            .overflow_x_scroll()
-            .track_scroll(&self.eq_faders_scroll)
+        let mut faders_inner = div()
+            .flex()
+            .flex_shrink_0()
+            .min_w_full()
+            .items_start()
+            .gap(px(4.0))
+            .pb_2()
             .on_scroll(cx.listener(|this, ev: &gpui::ScrollEvent, _, cx| {
                 if this.eq_faders_scroll.on_wheel(ev) {
                     cx.stop_propagation();
                     cx.notify();
                 }
-            }))
-            .flex()
-            .items_start()
-            .gap(px(4.0))
-            .pb_2();
+            }));
 
         for i in 0..EQ_BANDS_HZ.len() {
             let label = EQ_BAND_LABELS[i];
@@ -102,7 +99,7 @@ impl NoctuneApp {
             let norm = ((db + 12.0) / 24.0).clamp(0.0, 1.0);
             let active_band = db.abs() > 0.1;
 
-            faders_row = faders_row.child(
+            faders_inner = faders_inner.child(
                 div()
                     .flex_shrink_0()
                     .w(self.spx(34.0))
@@ -190,6 +187,16 @@ impl NoctuneApp {
                     ),
             );
         }
+
+        let faders_row = div()
+            .id("eq_studio_faders_scroll")
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .overflow_x_scroll()
+            .restrict_scroll_to_axis()
+            .track_scroll(&self.eq_faders_scroll)
+            .child(faders_inner);
 
         let preamp_norm = ((eq.preamp_db + 12.0) / 18.0).clamp(0.0, 1.0);
 
