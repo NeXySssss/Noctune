@@ -227,13 +227,14 @@ printf 'APPL????' > "$APP_DIR/PkgInfo"
 
 # Stage Makepad runtime resources & exact FontAssetManifest (__mp_font_v1) fonts
 echo "==> Staging Makepad resources & System font set..."
-python3 - "$ROOT" "$SRC_BIN" "$APP_DIR" <<'PY'
+python3 - "$ROOT" "$SRC_BIN" "$APP_DIR" "$TARGET_TRIPLE" <<'PY'
 import json, os, shutil, subprocess, sys
 from pathlib import Path
 
 root = Path(sys.argv[1])
 bin_path = Path(sys.argv[2])
 app_dir = Path(sys.argv[3])
+target_triple = sys.argv[4]
 
 FONT_EXTS = {".ttf", ".otf", ".ttc", ".woff", ".woff2"}
 
@@ -266,7 +267,7 @@ if not allowed_fonts:
 
 # 2. Discover noctune-mobile + transitive dependency package directories via cargo metadata
 meta_raw = subprocess.check_output(
-    ["cargo", "metadata", "--format-version", "1"],
+    ["cargo", "metadata", "--format-version", "1", "--filter-platform", target_triple],
     cwd=str(root),
 )
 meta = json.loads(meta_raw)
