@@ -35,9 +35,10 @@ script_mod! {
                 body +: {
                     width: Fill height: Fill
                     flow: Overlay
-                    interface_host := View{
-                        width: Fill height: Fill flow: Overlay
+                    interface_host := mod.widgets.InterfaceHost{
+                        width: Fill height: Fill
                         classic_layout := mod.widgets.ClassicAppShellRoot{}
+                        monolith_layout := mod.widgets.AppShellRoot{}
                     }
                 }
             }
@@ -233,8 +234,30 @@ impl App {
     }
 
     fn show_toast(&mut self, cx: &mut Cx, msg: &str) {
+        self.state.toast_loading = false;
         screens::overlays::show_toast(&self.ui, cx, &mut self.state, msg);
         screens::apply_toast_placement(&self.ui, cx, self.state.now_playing_open);
+        self.update_tick_timer(cx);
+    }
+
+    fn show_loading_toast(&mut self, cx: &mut Cx, msg: &str) {
+        self.show_toast(cx, msg);
+        self.state.toast_loading = true;
+    }
+
+    fn clear_loading_toast(&mut self, cx: &mut Cx) {
+        if self.state.toast_loading {
+            screens::overlays::clear_toast(&self.ui, cx, &mut self.state);
+            self.update_tick_timer(cx);
+        }
+    }
+
+    fn clear_loading_toast_state(&mut self) {
+        if self.state.toast_loading {
+            self.state.toast_loading = false;
+            self.state.toast_ticks = 0;
+            self.state.toast_message = None;
+        }
     }
 
     fn navigate(&mut self, cx: &mut Cx, route: NavRoute) {
@@ -950,7 +973,10 @@ impl App {
         };
         match value {
             ChoiceValue::Interface(interface) => {
-                if self.state.interface == interface || !self.show_interface(cx, interface) {
+                let already_showing = self.state.interface == interface
+                    && screens::is_classic(&self.ui, cx)
+                        == (interface == crate::state::MobileInterface::Classic);
+                if already_showing || !self.show_interface(cx, interface) {
                     return;
                 }
                 core.mutate_settings(|settings| settings.switch_mobile_interface(interface));
@@ -1197,19 +1223,19 @@ impl App {
                 kind,
                 title,
             } => {
-                self.show_toast(cx, &format!("Открываем: {title}"));
+                self.show_loading_toast(cx, &format!("Открываем: {title}"));
                 runtime::spawn(async move {
                     core.load_playlist(owner_uid, kind).await;
                 });
             }
             EntryAction::Artist(id) => {
-                self.show_toast(cx, "Загружаем артиста…");
+                self.show_loading_toast(cx, "Загружаем артиста…");
                 runtime::spawn(async move {
                     core.load_artist(id).await;
                 });
             }
             EntryAction::Album(id) => {
-                self.show_toast(cx, "Загружаем альбом…");
+                self.show_loading_toast(cx, "Загружаем альбом…");
                 runtime::spawn(async move {
                     core.load_album(id).await;
                 });
@@ -1741,6 +1767,7 @@ impl App {
                     self.state.search_loading_more = false;
                 }
                 CoreNotification::ArtistLoaded(info) => {
+                    self.clear_loading_toast_state();
                     self.apply_artist_loaded(info, true);
                 }
                 CoreNotification::ArtistAlbumsPageLoaded {
@@ -1756,10 +1783,17 @@ impl App {
                     self.state.artist_albums_loading = false;
                 }
                 CoreNotification::AlbumLoaded(album) => {
+                    self.clear_loading_toast_state();
                     let _ = self.apply_album_loaded(album, true);
                 }
                 CoreNotification::PlaylistLoaded(pl) => {
+                    self.clear_loading_toast_state();
                     let _ = self.apply_playlist_loaded(pl, true);
+                }
+                CoreNotification::ArtistLoadFailed { .. }
+                | CoreNotification::AlbumLoadFailed { .. }
+                | CoreNotification::PlaylistLoadFailed { .. } => {
+                    self.clear_loading_toast_state();
                 }
                 CoreNotification::CoverReady { url, path } => {
                     let mut snap = render_snapshot().write();
@@ -1932,6 +1966,7 @@ impl App {
                     need_rebuild = true;
                 }
                 CoreNotification::ArtistLoaded(info) => {
+                    self.clear_loading_toast(cx);
                     self.apply_artist_loaded(info, false);
                     screens::library::reset_detail_scroll(&self.ui, cx, true);
                     self.navigate(cx, NavRoute::Library);
@@ -1953,6 +1988,7 @@ impl App {
                     need_rebuild = true;
                 }
                 CoreNotification::AlbumLoaded(album) => {
+                    self.clear_loading_toast(cx);
                     if self.apply_album_loaded(album, false) {
                         screens::library::reset_detail_scroll(&self.ui, cx, false);
                         self.navigate(cx, NavRoute::Library);
@@ -1963,6 +1999,7 @@ impl App {
                     }
                 }
                 CoreNotification::PlaylistLoaded(pl) => {
+                    self.clear_loading_toast(cx);
                     if self.apply_playlist_loaded(pl, false) {
                         screens::library::reset_detail_scroll(&self.ui, cx, false);
                         self.navigate(cx, NavRoute::Library);
@@ -1971,6 +2008,11 @@ impl App {
                     } else {
                         self.show_toast(cx, "В плейлисте нет доступных треков");
                     }
+                }
+                CoreNotification::ArtistLoadFailed { .. }
+                | CoreNotification::AlbumLoadFailed { .. }
+                | CoreNotification::PlaylistLoadFailed { .. } => {
+                    self.clear_loading_toast(cx);
                 }
                 CoreNotification::CoverReady { url, path } => {
                     if self.state.metrics.enabled {
@@ -2137,7 +2179,8 @@ impl App {
 
     // The window, audio engine and asynchronous work outlive an interface change.
     fn show_interface(&mut self, cx: &mut Cx, interface: crate::state::MobileInterface) -> bool {
-        if self.state.interface == interface {
+        let want_classic = interface == crate::state::MobileInterface::Classic;
+        if self.state.interface == interface && screens::is_classic(&self.ui, cx) == want_classic {
             return true;
         }
         let query = screens::search::query_text(&self.ui, cx);
@@ -2496,6 +2539,15 @@ impl AppMain for App {
                 &mut self.player_driver,
                 core.as_deref(),
             );
+        }
+
+        if matches!(event, Event::LiveEdit | Event::ScriptReapply) {
+            self.state.palette_key = None;
+            self.state.playback_stamp = None;
+            if runtime::get_core().is_none() {
+                screens::apply_palette_all(&self.ui, cx, &self.state.palette);
+            }
+            self.sync_ui(cx);
         }
 
         if let Event::BackPressed { handled } = event {
@@ -3149,5 +3201,166 @@ mod tests {
         assert!(app.state.search_resp.is_none());
         assert_eq!(app.state.search_pages, [0; 4]);
         assert_eq!(app.state.search_exhausted, [false; 4]);
+
+        // 9. Safe-area inset Rebake (Android WindowGeomChange -> Event::LiveEdit) must preserve
+        //    the active Monolith interface AND update SAFE_INSET_PAD_* padding in-place.
+        assert!(app.show_interface(&mut cx, crate::state::MobileInterface::Monolith));
+        assert!(!screens::is_classic(&app.ui, &mut cx));
+        let insets = SafeAreaInsets {
+            top: 48.0,
+            right: 0.0,
+            bottom: 24.0,
+            left: 0.0,
+        };
+        cx.display_context.safe_area_insets = insets;
+        cx.update_safe_inset_script_values(insets);
+        cx.reload_generation += 1;
+        cx.with_vm(|vm| {
+            let value = vm.with_reload(|vm| <App as AppMain>::script_mod(vm));
+            <App as ScriptApply>::script_apply(
+                &mut app,
+                vm,
+                &Apply::Rebake,
+                &mut Scope::empty(),
+                value,
+            );
+        });
+        app.handle_event(&mut cx, &Event::LiveEdit);
+        assert!(
+            !screens::is_classic(&app.ui, &mut cx),
+            "Apply::Rebake clobbered Monolith back to ClassicAppShellRoot"
+        );
+        assert_ne!(
+            app.ui.widget(&mut cx, ids!(monolith_layout)).widget_uid(),
+            WidgetUid(0)
+        );
+        assert_eq!(
+            app.ui.widget(&mut cx, ids!(classic_layout)).widget_uid(),
+            WidgetUid(0)
+        );
+        let top_pad = app
+            .ui
+            .view(&mut cx, ids!(shell_view))
+            .borrow()
+            .unwrap()
+            .layout
+            .padding
+            .top;
+        assert!(
+            (top_pad - 48.0).abs() < 0.01,
+            "Monolith shell_view did not receive rebaked SAFE_INSET_PAD_TOP: got {top_pad}"
+        );
+
+        // 10. Classic also preserves itself on Apply::Rebake, updates insets, and switching back
+        //     to Monolith inherits the rebaked insets; album/artist headers render in both skins.
+        assert!(app.show_interface(&mut cx, crate::state::MobileInterface::Classic));
+        assert!(screens::is_classic(&app.ui, &mut cx));
+        let insets2 = SafeAreaInsets {
+            top: 60.0,
+            right: 0.0,
+            bottom: 30.0,
+            left: 0.0,
+        };
+        cx.display_context.safe_area_insets = insets2;
+        cx.update_safe_inset_script_values(insets2);
+        cx.reload_generation += 1;
+        cx.with_vm(|vm| {
+            let value = vm.with_reload(|vm| <App as AppMain>::script_mod(vm));
+            <App as ScriptApply>::script_apply(
+                &mut app,
+                vm,
+                &Apply::Rebake,
+                &mut Scope::empty(),
+                value,
+            );
+        });
+        app.handle_event(&mut cx, &Event::LiveEdit);
+        assert!(screens::is_classic(&app.ui, &mut cx));
+        let classic_top = app
+            .ui
+            .view(&mut cx, ids!(shell_view))
+            .borrow()
+            .unwrap()
+            .layout
+            .padding
+            .top;
+        assert!(
+            (classic_top - 60.0).abs() < 0.01,
+            "Classic shell_view did not receive rebaked SAFE_INSET_PAD_TOP: got {classic_top}"
+        );
+
+        // Open album and artist in Classic -> lib_header_label must be visible with the title.
+        assert!(app.apply_album_loaded(
+            AlbumWithTracks {
+                id: "99".into(),
+                title: "Новый альбом".into(),
+                volumes: vec![vec![Track {
+                    id: "t99".into(),
+                    title: "Трек 1".into(),
+                    ..Default::default()
+                }]],
+                ..Default::default()
+            },
+            false,
+        ));
+        app.navigate(&mut cx, NavRoute::Library);
+        assert!(app.ui.label(&mut cx, ids!(lib_header_label)).visible());
+        assert_eq!(
+            app.ui.label(&mut cx, ids!(lib_header_label)).text(),
+            "Новый альбом"
+        );
+
+        // Switch to Monolith -> inherits rebaked 60dp top inset AND shows editorial album title.
+        assert!(app.show_interface(&mut cx, crate::state::MobileInterface::Monolith));
+        app.navigate(&mut cx, NavRoute::Library);
+        assert!(!screens::is_classic(&app.ui, &mut cx));
+        let monolith_top = app
+            .ui
+            .view(&mut cx, ids!(shell_view))
+            .borrow()
+            .unwrap()
+            .layout
+            .padding
+            .top;
+        assert!(
+            (monolith_top - 60.0).abs() < 0.01,
+            "Newly instantiated Monolith did not inherit rebaked SAFE_INSET_PAD_TOP: got {monolith_top}"
+        );
+        assert!(app.ui.view(&mut cx, ids!(lib_editorial_header)).visible());
+        assert_eq!(
+            app.ui.label(&mut cx, ids!(lib_pl_title)).text(),
+            "Новый альбом"
+        );
+        app.state.opened_playlist = None;
+
+        // 11. Loading toast dismisses cleanly when AlbumLoaded/ArtistLoaded/PlaylistLoaded arrive,
+        //     while regular non-loading toasts are left intact.
+        app.show_loading_toast(&mut cx, "Загружаем альбом…");
+        assert!(app.state.toast_loading);
+        assert!(app.state.toast_ticks > 0);
+        assert_eq!(app.tick_cadence, TickCadence::Active);
+        assert!(app.ui.view(&mut cx, ids!(toast_bar)).visible());
+        app.clear_loading_toast(&mut cx);
+        assert!(!app.state.toast_loading);
+        assert_eq!(app.state.toast_ticks, 0);
+        assert!(app.state.toast_message.is_none());
+        assert!(!app.ui.view(&mut cx, ids!(toast_bar)).visible());
+
+        // Non-loading toast must NOT be wiped by clear_loading_toast.
+        app.show_toast(&mut cx, "Трек сохранён в офлайн");
+        assert!(!app.state.toast_loading);
+        app.clear_loading_toast(&mut cx);
+        assert!(app.ui.view(&mut cx, ids!(toast_bar)).visible());
+        assert_eq!(
+            app.state.toast_message.as_deref(),
+            Some("Трек сохранён в офлайн")
+        );
+
+        // Background loading-toast clear must hide toast_bar on sync/Resume.
+        app.show_loading_toast(&mut cx, "Загружаем артиста…");
+        assert!(app.ui.view(&mut cx, ids!(toast_bar)).visible());
+        app.clear_loading_toast_state();
+        screens::overlays::sync(&app.ui, &mut cx, &app.state, None);
+        assert!(!app.ui.view(&mut cx, ids!(toast_bar)).visible());
     }
 }

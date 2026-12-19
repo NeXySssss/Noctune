@@ -360,6 +360,7 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Optio
     ui.label(cx, ids!(lib_count_label))
         .set_text(cx, &count_text);
 
+    ui.label(cx, ids!(lib_header_label)).set_visible(cx, true);
     if let Some(col) = opened_pl {
         ui.view(cx, ids!(btn_lib_back)).set_visible(cx, true);
         ui.label(cx, ids!(lib_header_label)).set_text(cx, &col.title);

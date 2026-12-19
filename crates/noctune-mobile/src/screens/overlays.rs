@@ -534,11 +534,23 @@ pub(crate) fn show_toast(ui: &WidgetRef, cx: &mut Cx, state: &mut MobileState, m
     ui.redraw(cx);
 }
 
+pub(crate) fn clear_toast(ui: &WidgetRef, cx: &mut Cx, state: &mut MobileState) {
+    if state.toast_ticks == 0 && state.toast_message.is_none() && !state.toast_loading {
+        return;
+    }
+    state.toast_ticks = 0;
+    state.toast_message = None;
+    state.toast_loading = false;
+    ui.view(cx, ids!(toast_bar)).set_visible(cx, false);
+    ui.redraw(cx);
+}
+
 pub(crate) fn tick_toast(ui: &WidgetRef, cx: &mut Cx, state: &mut MobileState) {
     if state.toast_ticks > 0 {
         state.toast_ticks -= 1;
         if state.toast_ticks == 0 {
             state.toast_message = None;
+            state.toast_loading = false;
             ui.view(cx, ids!(toast_bar)).set_visible(cx, false);
         }
     }
@@ -983,6 +995,11 @@ pub(crate) fn sync(
     state: &MobileState,
     core: Option<&PlayerCore>,
 ) {
+    let has_toast = state.toast_ticks > 0 && state.toast_message.is_some();
+    ui.view(cx, ids!(toast_bar)).set_visible(cx, has_toast);
+    if let Some(msg) = state.toast_message.as_deref().filter(|_| has_toast) {
+        ui.label(cx, ids!(toast_label)).set_text(cx, msg);
+    }
     update_toast_placement(ui, cx, state);
     ui.view(cx, ids!(btn_local))
         .set_visible(cx, state.auth_visible && state.local_access);

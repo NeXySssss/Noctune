@@ -47,6 +47,11 @@ mod dsl {
     use mod.prelude.widgets.*
     use mod.widgets.*
 
+    mod.widgets.InterfaceHostBase = #(super::InterfaceHost::register_widget(vm))
+    mod.widgets.InterfaceHost = set_type_default() do mod.widgets.InterfaceHostBase{
+        width: Fill height: Fill
+    }
+
     mod.widgets.AppShellRoot = View{
         width: Fill height: Fill
         flow: Overlay
@@ -329,6 +334,130 @@ pub(crate) fn script_mod(vm: &mut ScriptVm) {
     classic::script_mod(vm);
 }
 
+#[derive(Script, WidgetRef, WidgetRegister)]
+pub struct InterfaceHost {
+    #[uid]
+    uid: WidgetUid,
+    #[source]
+    source: ScriptObjectRef,
+    #[walk]
+    walk: Walk,
+    #[rust]
+    area: Area,
+    #[rust]
+    templates: ComponentMap<LiveId, ScriptObjectRef>,
+    #[rust]
+    active: Option<(LiveId, WidgetRef)>,
+}
+
+impl ScriptHook for InterfaceHost {
+    fn on_before_apply(
+        &mut self,
+        _vm: &mut ScriptVm,
+        apply: &Apply,
+        _scope: &mut Scope,
+        _value: ScriptValue,
+    ) {
+        if apply.is_reload() {
+            self.templates.clear();
+        }
+    }
+
+    fn on_after_apply(
+        &mut self,
+        vm: &mut ScriptVm,
+        apply: &Apply,
+        scope: &mut Scope,
+        value: ScriptValue,
+    ) {
+        if !apply.is_eval()
+            && let Some(obj) = value.as_object()
+        {
+            vm.vec_with(obj, |vm, vec| {
+                for kv in vec {
+                    let Some(id) = kv.key.as_id() else { continue };
+                    if let Some(template_obj) = kv.value.as_object() {
+                        self.templates.insert(id, vm.new_object_ref(template_obj));
+                    }
+                    if let Some((active_id, active_widget)) = self.active.as_mut()
+                        && *active_id == id
+                    {
+                        active_widget.script_apply(vm, apply, scope, kv.value);
+                    }
+                }
+            });
+        }
+        if self.active.is_none() {
+            let initial_id = id!(classic_layout);
+            if let Some(template_ref) = self.templates.get(&initial_id) {
+                let template_value: ScriptValue = template_ref.as_object().into();
+                let widget = WidgetRef::script_from_value_scoped(vm, scope, template_value);
+                self.active = Some((initial_id, widget));
+            }
+        }
+        vm.cx_mut().widget_tree_mark_dirty(self.uid);
+    }
+}
+
+impl WidgetNode for InterfaceHost {
+    fn widget_uid(&self) -> WidgetUid {
+        self.uid
+    }
+
+    fn walk(&mut self, cx: &mut Cx) -> Walk {
+        if let Some((_, active)) = self.active.as_ref() {
+            active.walk(cx)
+        } else {
+            self.walk
+        }
+    }
+
+    fn area(&self) -> Area {
+        if let Some((_, active)) = self.active.as_ref() {
+            active.area()
+        } else {
+            self.area
+        }
+    }
+
+    fn children(&self, visit: &mut dyn FnMut(LiveId, WidgetRef)) {
+        if let Some((id, active)) = self.active.as_ref() {
+            visit(*id, active.clone());
+        }
+    }
+
+    fn find_widgets_from_point(&self, cx: &Cx, point: DVec2, found: &mut dyn FnMut(&WidgetRef)) {
+        if let Some((_, active)) = self.active.as_ref() {
+            active.find_widgets_from_point(cx, point, found);
+        }
+    }
+
+    fn redraw(&mut self, cx: &mut Cx) {
+        if let Some((_, active)) = self.active.as_mut() {
+            active.redraw(cx);
+        }
+    }
+}
+
+impl Widget for InterfaceHost {
+    fn semantics(&self, _cx: &Cx, node: &mut a11y_tree::Node) {
+        node.role = a11y_tree::Role::Generic;
+    }
+
+    fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
+        if let Some((_, active)) = self.active.as_mut() {
+            active.handle_event(cx, event, scope);
+        }
+    }
+
+    fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
+        if let Some((_, active)) = self.active.as_mut() {
+            active.draw_walk(cx, scope, walk)?;
+        }
+        DrawStep::done()
+    }
+}
+
 pub(crate) fn is_classic(ui: &WidgetRef, cx: &mut Cx) -> bool {
     ui.widget(cx, ids!(classic_layout)).widget_uid() != WidgetUid(0)
 }
@@ -340,29 +469,42 @@ pub(crate) fn replace_layout(
 ) -> bool {
     use crate::state::MobileInterface;
 
-    let host = ui.view(cx, ids!(interface_host));
+    let host = ui.widget(cx, ids!(interface_host));
     let uid = host.widget_uid();
-    let (name, root) = cx.with_vm(|vm| {
-        let (name, template) = match interface {
-            MobileInterface::Classic => (
-                id!(classic_layout),
-                script_eval!(vm, { mod.widgets.ClassicAppShellRoot{} }),
-            ),
-            MobileInterface::Monolith => (
-                id!(monolith_layout),
-                script_eval!(vm, { mod.widgets.AppShellRoot{} }),
-            ),
+    if uid == WidgetUid(0) {
+        return false;
+    }
+    let name = match interface {
+        MobileInterface::Classic => id!(classic_layout),
+        MobileInterface::Monolith => id!(monolith_layout),
+    };
+    let template_obj = host
+        .borrow::<InterfaceHost>()
+        .and_then(|h| h.templates.get(&name).cloned());
+    let root = cx.with_vm(|vm| {
+        let template = match template_obj {
+            Some(obj) => ScriptValue::from(obj.as_object()),
+            None => match interface {
+                MobileInterface::Classic => {
+                    script_eval!(vm, { mod.widgets.ClassicAppShellRoot{} })
+                }
+                MobileInterface::Monolith => {
+                    script_eval!(vm, { mod.widgets.AppShellRoot{} })
+                }
+            },
         };
-        (name, WidgetRef::script_from_value(vm, template))
+        WidgetRef::script_from_value(vm, template)
     });
     if root.widget_uid() == WidgetUid(0) {
         return false;
     }
-    {
-        let Some(mut view) = host.borrow_mut() else { return false };
-        view.children.clear();
-        view.children.push((name, root.clone()));
-    }
+    let old = {
+        let Some(mut host_mut) = host.borrow_mut::<InterfaceHost>() else {
+            return false;
+        };
+        host_mut.active.replace((name, root.clone()))
+    };
+    drop(old);
     cx.widget_query_invalidation_event = Some(cx.event_id());
     cx.widget_tree_mark_dirty(uid);
     cx.widget_tree_insert_child_deep(uid, name, root);
