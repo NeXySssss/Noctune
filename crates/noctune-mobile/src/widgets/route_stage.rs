@@ -55,7 +55,7 @@ script_mod! {
         flow: Overlay
         clip_x: true
         clip_y: true
-        edge_zone_dp: 28.0
+        edge_zone_dp: 0.0
         allow_full_width_swipe: true
     }
 }
@@ -88,6 +88,102 @@ pub enum RouteStageAction {
     InteractiveBackCancelled,
     /// Interactive back gesture committed and finished sliding off the right edge.
     InteractiveBackCommitted { intra_page: bool },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SwipeDecision {
+    Pending,
+    Claim,
+    Cancel,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct SwipeBackPolicy {
+    edge_zone_dp: f64,
+    allow_full_width_swipe: bool,
+    edge_min_dx: f64,
+    edge_claim_ratio: f64,
+    edge_cancel_ratio: f64,
+    full_min_dx: f64,
+    full_claim_ratio: f64,
+    full_early_cancel_dy: Option<f64>,
+}
+
+impl SwipeBackPolicy {
+    /// Restores soft iOS swipe-back geometry & thresholds from `9e518eb`.
+    #[allow(dead_code)]
+    const IOS: Self = Self {
+        edge_zone_dp: 52.0,
+        allow_full_width_swipe: true,
+        edge_min_dx: 6.0,
+        edge_claim_ratio: 1.25,
+        edge_cancel_ratio: 1.25,
+        full_min_dx: 12.0,
+        full_claim_ratio: 1.6,
+        full_early_cancel_dy: None,
+    };
+
+    /// Android uses system predictive `Event::BackGesture` + narrow 28dp left edge;
+    /// full-width touch swipe is disabled so diagonal scrolling is never hijacked.
+    #[allow(dead_code)]
+    const ANDROID: Self = Self {
+        edge_zone_dp: 28.0,
+        allow_full_width_swipe: false,
+        edge_min_dx: 10.0,
+        edge_claim_ratio: 1.5,
+        edge_cancel_ratio: 1.15,
+        full_min_dx: 24.0,
+        full_claim_ratio: 2.2,
+        full_early_cancel_dy: Some(10.0),
+    };
+
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    const DESKTOP_TEST: Self = Self {
+        allow_full_width_swipe: true,
+        ..Self::ANDROID
+    };
+
+    const fn platform() -> Self {
+        #[cfg(target_os = "ios")]
+        {
+            Self::IOS
+        }
+        #[cfg(target_os = "android")]
+        {
+            Self::ANDROID
+        }
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
+        {
+            Self::DESKTOP_TEST
+        }
+    }
+
+    fn should_cancel_edge(self, delta: Vec2d) -> bool {
+        (delta.y.abs() >= 10.0 && delta.y.abs() > delta.x.abs() * self.edge_cancel_ratio)
+            || delta.x <= -8.0
+    }
+
+    fn should_claim_edge(self, delta: Vec2d) -> bool {
+        delta.x >= self.edge_min_dx && delta.x >= delta.y.abs() * self.edge_claim_ratio
+    }
+
+    fn evaluate_full_width(self, delta: Vec2d) -> SwipeDecision {
+        if self
+            .full_early_cancel_dy
+            .is_some_and(|max_dy| delta.y.abs() >= max_dy)
+            || (self.full_early_cancel_dy.is_some() && delta.x <= -8.0)
+        {
+            return SwipeDecision::Cancel;
+        }
+        if delta.length() < self.full_min_dx {
+            return SwipeDecision::Pending;
+        }
+        if delta.x >= self.full_min_dx && delta.x >= delta.y.abs() * self.full_claim_ratio {
+            SwipeDecision::Claim
+        } else {
+            SwipeDecision::Cancel
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -209,7 +305,7 @@ pub struct RouteStage {
     draw_tint: DrawRouteTint,
     #[live]
     draw_shadow: DrawEdgeShadow,
-    #[live(52.0)]
+    #[live(0.0)]
     pub edge_zone_dp: f64,
     #[live(true)]
     pub allow_full_width_swipe: bool,
@@ -248,6 +344,18 @@ impl RouteStage {
 
     fn stage_width(&self, cx: &Cx) -> f64 {
         self.stage_rect(cx).size.x
+    }
+
+    fn effective_edge_zone_dp(&self) -> f64 {
+        if self.edge_zone_dp > 0.0 {
+            self.edge_zone_dp
+        } else {
+            BACK_EDGE_ZONE_DP
+        }
+    }
+
+    fn full_width_swipe_enabled(&self) -> bool {
+        SwipeBackPolicy::platform().allow_full_width_swipe && self.allow_full_width_swipe
     }
 
     fn child_widget(&self, id: LiveId) -> Option<WidgetRef> {
@@ -720,11 +828,8 @@ impl RouteStage {
         };
 
         let rect = self.stage_rect(cx);
-        let edge_zone = if self.edge_zone_dp > 0.0 {
-            self.edge_zone_dp
-        } else {
-            BACK_EDGE_ZONE_DP
-        };
+        let policy = SwipeBackPolicy::platform();
+        let edge_zone = self.effective_edge_zone_dp();
 
         match touch.state {
             TouchState::Start => {
@@ -742,7 +847,7 @@ impl RouteStage {
                         touch.abs.x >= -2.0 && touch.abs.x <= rect.pos.x + edge_zone;
                     let inside =
                         touch.abs.x >= rect.pos.x && touch.abs.x <= rect.pos.x + rect.size.x;
-                    if from_edge || (self.allow_full_width_swipe && inside) {
+                    if from_edge || (self.full_width_swipe_enabled() && inside) {
                         self.candidate = Some(SwipeCandidate {
                             uid: touch.uid,
                             start_abs: touch.abs,
@@ -765,17 +870,21 @@ impl RouteStage {
                 let delta = touch.abs - cand.start_abs;
                 if cand.from_edge {
                     // Priority left-edge zone beats track-row horizontal swipes,
-                    // while still yielding to vertical scrolling or horizontal carousels.
+                    // while still yielding to sliders (`SeekBar`/`EqSlider`), sweep locks,
+                    // vertical scrolling, or horizontal carousels.
+                    // Never check `scroll_drag_owner(_, Vec2Index::Y)` here: Makepad's
+                    // `ScrollBar` registers Y ownership on `FingerDown` before movement.
                     let digit_id = live_id_num!(touch, touch.uid).into();
-                    if cx.fingers.scroll_drag_owner(digit_id, Vec2Index::X).is_some()
-                        || (delta.y.abs() >= 10.0 && delta.y.abs() > delta.x.abs() * 1.15)
-                        || delta.x <= -8.0
+                    if cx.fingers.is_drag_claimed(digit_id)
+                        || cx.sweep_lock_area().is_some()
+                        || cx.fingers.scroll_drag_owner(digit_id, Vec2Index::X).is_some()
+                        || policy.should_cancel_edge(delta)
                     {
                         self.candidate = None;
                         self.forward_to_active_or_view(cx, event, scope);
                         return;
                     }
-                    if delta.x >= 10.0 && delta.x >= delta.y.abs() * 1.5 {
+                    if policy.should_claim_edge(delta) {
                         self.claim_touch_drag(cx, e, touch, scope);
                         return;
                     }
@@ -787,17 +896,10 @@ impl RouteStage {
                         self.candidate = None;
                         return;
                     }
-                    if delta.y.abs() >= 10.0 || delta.x <= -8.0 {
-                        self.candidate = None;
-                        return;
-                    }
-                    if delta.length() < 24.0 {
-                        return;
-                    }
-                    if delta.x >= 24.0 && delta.x >= delta.y.abs() * 2.2 {
-                        self.claim_touch_drag(cx, e, touch, scope);
-                    } else {
-                        self.candidate = None;
+                    match policy.evaluate_full_width(delta) {
+                        SwipeDecision::Pending => {}
+                        SwipeDecision::Claim => self.claim_touch_drag(cx, e, touch, scope),
+                        SwipeDecision::Cancel => self.candidate = None,
                     }
                 }
             }
@@ -1193,7 +1295,6 @@ fn is_swipe_taken(cx: &Cx, uid: u64) -> bool {
     let digit_id = live_id_num!(touch, uid).into();
     let key_focus = cx.key_focus();
     cx.fingers.is_touch_drag_claimed(uid)
-        || cx.fingers.is_drag_claimed(digit_id)
         || cx.fingers.scroll_drag_owner(digit_id, Vec2Index::X).is_some()
         || (!key_focus.is_empty()
             && cx.fingers.is_press_keeping_key_focus(digit_id)
@@ -1397,6 +1498,70 @@ mod tests {
         stage.handle_event(&mut cx, &touch_event(5, TouchState::Move, 95.0, 395.0, 5.032), &mut Scope::empty());
         assert!(stage.transition.is_none());
         stage.handle_event(&mut cx, &touch_event(5, TouchState::Stop, 95.0, 395.0, 5.048), &mut Scope::empty());
+
+        // 6. Left-edge drag claimed by a slider (`SeekBar` / `EqSlider`) must yield immediately.
+        let slider_uid = 6u64;
+        stage.handle_event(&mut cx, &touch_event(slider_uid, TouchState::Start, 10.0, 300.0, 6.00), &mut Scope::empty());
+        cx.claim_finger_drag(live_id_num!(touch, slider_uid).into());
+        stage.handle_event(&mut cx, &touch_event(slider_uid, TouchState::Move, 30.0, 300.0, 6.016), &mut Scope::empty());
+        assert!(stage.transition.is_none());
+        assert!(stage.candidate.is_none());
+        cx.release_touch_captures(slider_uid);
+        stage.handle_event(&mut cx, &touch_event(slider_uid, TouchState::Stop, 30.0, 300.0, 6.032), &mut Scope::empty());
+
+        // 7. Left-edge drag while sweep_lock is active must also yield.
+        let lock_uid = 7u64;
+        stage.handle_event(&mut cx, &touch_event(lock_uid, TouchState::Start, 10.0, 300.0, 7.00), &mut Scope::empty());
+        let lock_list = DrawList2d::new(&mut cx);
+        let lock_area = Area::Rect(RectArea {
+            draw_list_id: lock_list.id(),
+            rect_id: 0,
+            redraw_id: 1,
+        });
+        cx.sweep_lock(lock_area);
+        stage.handle_event(&mut cx, &touch_event(lock_uid, TouchState::Move, 30.0, 300.0, 7.016), &mut Scope::empty());
+        assert!(stage.transition.is_none());
+        assert!(stage.candidate.is_none());
+        cx.sweep_unlock(lock_area);
+        stage.handle_event(&mut cx, &touch_event(lock_uid, TouchState::Stop, 30.0, 300.0, 7.032), &mut Scope::empty());
+    }
+
+    #[test]
+    fn swipe_back_policy_separates_ios_and_android_defaults_and_thresholds() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.init_cx_os();
+        cx.freeze_font_set();
+        let mut stage = make_stage(&mut cx);
+        assert_eq!(stage.edge_zone_dp, 0.0);
+        assert_eq!(stage.effective_edge_zone_dp(), BACK_EDGE_ZONE_DP);
+        assert_eq!(SwipeBackPolicy::platform().edge_zone_dp, BACK_EDGE_ZONE_DP);
+        stage.edge_zone_dp = 44.0;
+        assert_eq!(stage.effective_edge_zone_dp(), 44.0);
+
+        // iOS restores soft 9e518eb thresholds + 52dp edge + full-width swipe.
+        let ios = SwipeBackPolicy::IOS;
+        assert_eq!(ios.edge_zone_dp, 52.0);
+        assert!(ios.allow_full_width_swipe);
+        assert!(ios.should_claim_edge(dvec2(6.0, 0.0)));
+        assert!(ios.should_claim_edge(dvec2(7.5, 6.0)));
+        assert!(!ios.should_claim_edge(dvec2(5.9, 0.0)));
+        assert!(!ios.should_claim_edge(dvec2(6.0, 5.0)));
+        assert_eq!(ios.evaluate_full_width(dvec2(10.0, 0.0)), SwipeDecision::Pending);
+        assert_eq!(ios.evaluate_full_width(dvec2(12.0, 0.0)), SwipeDecision::Claim);
+        assert_eq!(ios.evaluate_full_width(dvec2(16.0, 10.0)), SwipeDecision::Claim);
+        assert_eq!(ios.evaluate_full_width(dvec2(12.0, 10.0)), SwipeDecision::Cancel);
+
+        // Android keeps narrow 28dp edge, stricter edge thresholds, and disables full-width swipe.
+        let android = SwipeBackPolicy::ANDROID;
+        assert_eq!(android.edge_zone_dp, 28.0);
+        assert!(!android.allow_full_width_swipe);
+        assert!(!android.should_claim_edge(dvec2(6.0, 0.0)));
+        assert!(!android.should_claim_edge(dvec2(10.0, 7.0)));
+        assert!(android.should_claim_edge(dvec2(10.0, 0.0)));
+        assert!(android.should_claim_edge(dvec2(12.0, 8.0)));
+        assert_eq!(android.evaluate_full_width(dvec2(12.0, 0.0)), SwipeDecision::Pending);
+        assert_eq!(android.evaluate_full_width(dvec2(24.0, 0.0)), SwipeDecision::Claim);
+        assert_eq!(android.evaluate_full_width(dvec2(15.0, 10.0)), SwipeDecision::Cancel);
     }
 
     #[test]

@@ -439,7 +439,7 @@ script_mod! {
                             flow: Right spacing: 14 align: Align{y: 0.5}
 
                             // Mini Monolith OLED preview swatch
-                            RoundedView{
+                            preview_monolith := RoundedView{
                                 width: 46 height: 60
                                 padding: Inset{left: 6 right: 6 top: 8 bottom: 8}
                                 flow: Down spacing: 5
@@ -447,11 +447,11 @@ script_mod! {
                                 draw_bg.border_radius: 4.0
                                 draw_bg.border_size: 1.0
                                 draw_bg.border_color: #xffffff1c
-                                RoundedView{ width: 20 height: 3 draw_bg.color: #xf3efe8 draw_bg.border_radius: 0.75 }
-                                RoundedView{ width: Fill height: 2 draw_bg.color: #xff6b2c draw_bg.border_radius: 0.5 }
-                                RoundedView{ width: Fill height: 14 draw_bg.color: #x141418 draw_bg.border_radius: 2.0 }
+                                title_bar := RoundedView{ width: 20 height: 3 draw_bg.color: #xf3efe8 draw_bg.border_radius: 0.75 }
+                                accent_bar := RoundedView{ width: Fill height: 2 draw_bg.color: #xff6b2c draw_bg.border_radius: 0.5 }
+                                card_bg := RoundedView{ width: Fill height: 14 draw_bg.color: #x141418 draw_bg.border_radius: 2.0 }
                                 Filler{}
-                                RoundedView{ width: Fill height: 8 draw_bg.color: #xf3efe8 draw_bg.border_radius: 2.0 }
+                                dock_bg := RoundedView{ width: Fill height: 8 draw_bg.color: #xf3efe8 draw_bg.border_radius: 2.0 }
                             }
 
                             View{
@@ -500,7 +500,7 @@ script_mod! {
                             flow: Right spacing: 14 align: Align{y: 0.5}
 
                             // Mini Classic preview swatch
-                            RoundedView{
+                            preview_classic := RoundedView{
                                 width: 46 height: 60
                                 padding: Inset{left: 6 right: 6 top: 8 bottom: 8}
                                 flow: Down spacing: 5
@@ -508,11 +508,11 @@ script_mod! {
                                 draw_bg.border_radius: 4.0
                                 draw_bg.border_size: 1.0
                                 draw_bg.border_color: #x2c2c38
-                                RoundedView{ width: 22 height: 3 draw_bg.color: #xffffff draw_bg.border_radius: 0.75 }
-                                RoundedView{ width: Fill height: 12 draw_bg.color: #xffcc00 draw_bg.border_radius: 3.0 }
-                                RoundedView{ width: Fill height: 12 draw_bg.color: #x1e212b draw_bg.border_radius: 2.5 }
+                                title_bar := RoundedView{ width: 22 height: 3 draw_bg.color: #xffffff draw_bg.border_radius: 0.75 }
+                                accent_bar := RoundedView{ width: Fill height: 12 draw_bg.color: #xffcc00 draw_bg.border_radius: 3.0 }
+                                card_bg := RoundedView{ width: Fill height: 12 draw_bg.color: #x1e212b draw_bg.border_radius: 2.5 }
                                 Filler{}
-                                RoundedView{ width: Fill height: 6 draw_bg.color: #x232328 draw_bg.border_radius: 2.0 }
+                                dock_bg := RoundedView{ width: Fill height: 6 draw_bg.color: #x232328 draw_bg.border_radius: 2.0 }
                             }
 
                             View{
@@ -859,6 +859,24 @@ pub(crate) fn tick_toast(ui: &WidgetRef, cx: &mut Cx, state: &mut MobileState) {
     }
 }
 
+fn apply_welcome_preview_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette) {
+    let mono = ui.widget(cx, ids!(btn_pick_monolith.body.preview_monolith));
+    tint_with_border(cx, mono.clone(), palette.bg_outer, palette.hairline_hi);
+    tint(cx, mono.widget(cx, ids!(title_bar)), palette.ivory);
+    tint(cx, mono.widget(cx, ids!(accent_bar)), palette.accent_primary);
+    tint(cx, mono.widget(cx, ids!(card_bg)), palette.bg_card);
+    tint(cx, mono.widget(cx, ids!(dock_bg)), palette.cta_bg);
+    ui.label(cx, ids!(btn_pick_monolith.body.badge))
+        .set_text_color(cx, palette.accent_primary);
+
+    let classic = ui.widget(cx, ids!(btn_pick_classic.body.preview_classic));
+    tint_with_border(cx, classic.clone(), palette.bg_outer, palette.border_subtle);
+    tint(cx, classic.widget(cx, ids!(title_bar)), palette.text_primary);
+    tint(cx, classic.widget(cx, ids!(accent_bar)), palette.accent_primary);
+    tint(cx, classic.widget(cx, ids!(card_bg)), palette.bg_card);
+    tint(cx, classic.widget(cx, ids!(dock_bg)), palette.bg_hover);
+}
+
 pub(crate) fn sync_auth_overlay(ui: &WidgetRef, cx: &mut Cx, state: &MobileState) {
     let vis = state.auth_visible;
     let pick = state.auth_pick_style;
@@ -910,6 +928,7 @@ pub(crate) fn sync_auth_overlay(ui: &WidgetRef, cx: &mut Cx, state: &MobileState
         );
         tint(cx, dot_widget.widget(cx, ids!(ring.dot)), srgb(hex));
     }
+    apply_welcome_preview_palette(ui, cx, &p);
 
     let has_code = state.auth_code.is_some();
     let show_card = has_code || state.auth_busy;
@@ -1030,6 +1049,193 @@ fn sync_sleep_strip(
     }
 }
 
+struct TrackActionsViewData {
+    guest: bool,
+    removable: bool,
+    saved: bool,
+    liked: bool,
+    artist_line: String,
+    save_meta: String,
+    unc_meta: &'static str,
+    unc_is_local: bool,
+    sleep_after: bool,
+    sleep_end_ts: Option<i64>,
+    current_cover: Option<std::path::PathBuf>,
+}
+
+impl TrackActionsViewData {
+    fn from_state(
+        st: &noctune_core::PlayerUiState,
+        track: &Track,
+        slot: Option<(usize, u64)>,
+    ) -> Self {
+        let guest = st.jam.role == JamRole::Guest;
+        let removable = !guest && slot.is_some_and(|(i, _)| i != st.queue_index);
+        let offline_bytes = st
+            .offline_tracks
+            .iter()
+            .find(|(t, _)| t.id == track.id)
+            .map(|(_, b)| *b);
+        let saved = offline_bytes.is_some() || st.offline_ids.contains(&track.id);
+        let liked = st.liked_ids.contains(&track.id);
+        let is_current = st
+            .current_track
+            .as_ref()
+            .is_some_and(|cur| cur.id == track.id);
+        let unc_status = crate::uncensor_ui::track_uncensor_status(st, track);
+        let unc_meta = unc_status.short_meta();
+        let unc_is_local = matches!(
+            unc_status,
+            crate::uncensor_ui::TrackUncensorStatus::LocalFile(_)
+        );
+        let base_artist = if is_current && !st.quality_badge.trim().is_empty() {
+            format!(
+                "{} · {}",
+                track.artist_names(),
+                crate::screens::player::format_np_quality(&st.quality_badge)
+            )
+        } else {
+            track.artist_names()
+        };
+        let artist_line = if !unc_meta.is_empty() {
+            format!("{base_artist} · {unc_meta}")
+        } else {
+            base_artist
+        };
+        let save_meta = if let Some(bytes) = offline_bytes {
+            let mb = bytes as f64 / 1_048_576.0;
+            if st.settings.quality == AudioQuality::Lossless {
+                format!("FLAC · {mb:.0} МБ")
+            } else {
+                format!("{mb:.0} МБ")
+            }
+        } else if st.settings.quality == AudioQuality::Lossless {
+            "FLAC".into()
+        } else {
+            String::new()
+        };
+        let current_cover = is_current.then(|| st.current_cover_path.clone()).flatten();
+
+        Self {
+            guest,
+            removable,
+            saved,
+            liked,
+            artist_line,
+            save_meta,
+            unc_meta,
+            unc_is_local,
+            sleep_after: st.sleep_after_current,
+            sleep_end_ts: st.sleep_timer_end_ts,
+            current_cover,
+        }
+    }
+}
+
+fn apply_track_actions_view_data(
+    ui: &WidgetRef,
+    cx: &mut Cx,
+    state: &MobileState,
+    data: &TrackActionsViewData,
+) {
+    let palette = state.palette;
+    let is_classic = crate::screens::is_classic(ui, cx);
+
+    ui.view(cx, ids!(btn_send_jam)).set_visible(cx, data.guest);
+    ui.view(cx, ids!(btn_next_up)).set_visible(cx, !data.guest);
+    ui.view(cx, ids!(btn_append)).set_visible(cx, !data.guest);
+    ui.view(cx, ids!(btn_track_wave))
+        .set_visible(cx, !data.guest);
+    ui.view(cx, ids!(btn_mix_now)).set_visible(cx, !data.guest);
+
+    ui.label(cx, ids!(action_artist))
+        .set_text(cx, &data.artist_line);
+
+    ui.view(cx, ids!(btn_track_like)).set_visible(cx, true);
+    ui.view(cx, ids!(btn_track_like.heart_off))
+        .set_visible(cx, !data.liked);
+    ui.view(cx, ids!(btn_track_like.heart_on))
+        .set_visible(cx, data.liked);
+    let like_lbl = ui.label(cx, ids!(btn_track_like.label));
+    like_lbl.set_text(
+        cx,
+        if data.liked {
+            "Убрать из избранного"
+        } else {
+            "В избранное"
+        },
+    );
+    let neutral = if is_classic {
+        palette.text_primary
+    } else {
+        palette.ivory
+    };
+    like_lbl.set_text_color(
+        cx,
+        if data.liked {
+            palette.accent_primary
+        } else {
+            neutral
+        },
+    );
+
+    ui.view(cx, ids!(btn_remove_entry))
+        .set_visible(cx, data.removable);
+    ui.label(cx, ids!(btn_save_track.label)).set_text(
+        cx,
+        if data.saved {
+            if state.confirm_download_removal {
+                "Точно удалить с телефона?"
+            } else {
+                "Удалить из загрузок"
+            }
+        } else {
+            "Скачать для офлайна"
+        },
+    );
+    if !is_classic {
+        ui.label(cx, ids!(btn_save_track.meta))
+            .set_text(cx, &data.save_meta);
+    }
+    if is_classic {
+        let classic_unc_label = if data.unc_meta.is_empty() {
+            "Оригинал / Explicit".to_owned()
+        } else {
+            format!("Оригинал / Explicit · {}", data.unc_meta)
+        };
+        ui.label(cx, ids!(btn_track_uncensor.label))
+            .set_text(cx, &classic_unc_label);
+    } else {
+        ui.label(cx, ids!(btn_track_uncensor.label))
+            .set_text(cx, "Оригинал / Explicit версия");
+        ui.label(cx, ids!(btn_track_uncensor.meta))
+            .set_text(cx, data.unc_meta);
+        ui.label(cx, ids!(btn_track_uncensor.meta)).set_text_color(
+            cx,
+            if data.unc_is_local {
+                palette.mint
+            } else {
+                palette.accent_primary
+            },
+        );
+    }
+
+    sync_sleep_strip(ui, cx, &palette, data.sleep_after, data.sleep_end_ts);
+    apply_track_actions_geometry(ui, cx, state, data.guest, data.removable);
+}
+
+fn reset_track_actions_scroll(
+    ui: &WidgetRef,
+    cx: &mut Cx,
+    prev_track_id: Option<&str>,
+    next_track_id: &str,
+) {
+    if prev_track_id != Some(next_track_id) {
+        ui.view(cx, ids!(actions_scroll))
+            .set_scroll_pos(cx, dvec2(0.0, 0.0));
+    }
+}
+
 pub(crate) fn open_track_actions(
     ui: &WidgetRef,
     cx: &mut Cx,
@@ -1040,89 +1246,22 @@ pub(crate) fn open_track_actions(
     let Some(core) = runtime::get_core() else {
         return;
     };
-    let palette = state.palette;
-    let st = core.state.read();
-    let guest = st.jam.role == JamRole::Guest;
-    ui.view(cx, ids!(btn_send_jam)).set_visible(cx, guest);
-    ui.view(cx, ids!(btn_next_up)).set_visible(cx, !guest);
-    ui.view(cx, ids!(btn_append)).set_visible(cx, !guest);
-    ui.view(cx, ids!(btn_track_wave)).set_visible(cx, !guest);
-    ui.view(cx, ids!(btn_mix_now)).set_visible(cx, !guest);
-
-    let removable = !guest && slot.is_some_and(|(i, _)| i != st.queue_index);
-    let offline_bytes = st
-        .offline_tracks
-        .iter()
-        .find(|(t, _)| t.id == track.id)
-        .map(|(_, b)| *b);
-    let saved = offline_bytes.is_some();
-    let liked = st.liked_ids.contains(&track.id);
-    let is_current = st
-        .current_track
+    let prev_track_id = state
+        .pending_track
         .as_ref()
-        .is_some_and(|cur| cur.id == track.id);
-    let unc_status = crate::uncensor_ui::track_uncensor_status(&st, &track);
-    let unc_meta = unc_status.short_meta();
-    let base_artist = if is_current && !st.quality_badge.trim().is_empty() {
-        format!(
-            "{} · {}",
-            track.artist_names(),
-            crate::screens::player::format_np_quality(&st.quality_badge)
-        )
-    } else {
-        track.artist_names()
-    };
-    let artist_line = if !unc_meta.is_empty() {
-        format!("{base_artist} · {unc_meta}")
-    } else {
-        base_artist
-    };
-    let save_meta = if let Some(bytes) = offline_bytes {
-        let mb = bytes as f64 / 1_048_576.0;
-        if st.settings.quality == AudioQuality::Lossless {
-            format!("FLAC · {mb:.0} МБ")
-        } else {
-            format!("{mb:.0} МБ")
-        }
-    } else if st.settings.quality == AudioQuality::Lossless {
-        "FLAC".into()
-    } else {
-        String::new()
-    };
-    let sleep_after = st.sleep_after_current;
-    let sleep_end_ts = st.sleep_timer_end_ts;
-    let current_cover = is_current.then(|| st.current_cover_path.clone()).flatten();
-    drop(st);
+        .map(|(prev, _)| prev.id.clone());
+    reset_track_actions_scroll(ui, cx, prev_track_id.as_deref(), &track.id);
 
-    ui.view(cx, ids!(btn_track_like)).set_visible(cx, true);
-    ui.view(cx, ids!(btn_track_like.heart_off))
-        .set_visible(cx, !liked);
-    ui.view(cx, ids!(btn_track_like.heart_on))
-        .set_visible(cx, liked);
-    let like_lbl = ui.label(cx, ids!(btn_track_like.label));
-    like_lbl.set_text(
-        cx,
-        if liked {
-            "Убрать из избранного"
-        } else {
-            "В избранное"
-        },
-    );
-    like_lbl.set_text_color(
-        cx,
-        if liked {
-            palette.accent_primary
-        } else {
-            palette.ivory
-        },
-    );
+    state.confirm_download_removal = false;
+    let data = {
+        let st = core.state.read();
+        TrackActionsViewData::from_state(&st, &track, slot)
+    };
 
     ui.label(cx, ids!(action_title))
         .set_text(cx, &track.display_title());
-    ui.label(cx, ids!(action_artist))
-        .set_text(cx, &artist_line);
 
-    let cover_path = current_cover.or_else(|| {
+    let cover_path = data.current_cover.clone().or_else(|| {
         let snap = render_snapshot().read();
         track
             .cover_url(400)
@@ -1144,45 +1283,7 @@ pub(crate) fn open_track_actions(
             .load_image_file_in_background(cx, p);
     }
 
-    ui.view(cx, ids!(btn_remove_entry))
-        .set_visible(cx, removable);
-    state.confirm_download_removal = false;
-    ui.label(cx, ids!(btn_save_track.label)).set_text(
-        cx,
-        if saved {
-            "Удалить из загрузок"
-        } else {
-            "Скачать для офлайна"
-        },
-    );
-    ui.label(cx, ids!(btn_save_track.meta))
-        .set_text(cx, &save_meta);
-    if crate::screens::is_classic(ui, cx) {
-        let classic_unc_label = if unc_meta.is_empty() {
-            "Оригинал / Explicit".to_owned()
-        } else {
-            format!("Оригинал / Explicit · {unc_meta}")
-        };
-        ui.label(cx, ids!(btn_track_uncensor.label))
-            .set_text(cx, &classic_unc_label);
-    } else {
-        ui.label(cx, ids!(btn_track_uncensor.label))
-            .set_text(cx, "Оригинал / Explicit версия");
-        ui.label(cx, ids!(btn_track_uncensor.meta))
-            .set_text(cx, unc_meta);
-        ui.label(cx, ids!(btn_track_uncensor.meta)).set_text_color(
-            cx,
-            if matches!(unc_status, crate::uncensor_ui::TrackUncensorStatus::LocalFile(_)) {
-                palette.mint
-            } else {
-                palette.accent_primary
-            },
-        );
-    }
-
-    sync_sleep_strip(ui, cx, &palette, sleep_after, sleep_end_ts);
-
-    apply_track_actions_geometry(ui, cx, state, guest, removable);
+    apply_track_actions_view_data(ui, cx, state, &data);
 
     state.pending_track = Some((track, slot));
     ui.view(cx, ids!(track_actions)).set_visible(cx, true);
@@ -1569,41 +1670,11 @@ pub(crate) fn sync(
     if let Some((ref track, slot)) = state.pending_track
         && let Some(core) = core
     {
-        let st = core.state.read();
-        let guest = st.jam.role == JamRole::Guest;
-        let removable = !guest && slot.is_some_and(|(i, _)| i != st.queue_index);
-        let liked = st.liked_ids.contains(&track.id);
-        let sleep_after = st.sleep_after_current;
-        let sleep_end_ts = st.sleep_timer_end_ts;
-        drop(st);
-        apply_track_actions_geometry(ui, cx, state, guest, removable);
-        ui.view(cx, ids!(btn_track_like.heart_off))
-            .set_visible(cx, !liked);
-        ui.view(cx, ids!(btn_track_like.heart_on))
-            .set_visible(cx, liked);
-        let like_lbl = ui.label(cx, ids!(btn_track_like.label));
-        like_lbl.set_text(
-            cx,
-            if liked {
-                "Убрать из избранного"
-            } else {
-                "В избранное"
-            },
-        );
-        let neutral = if crate::screens::is_classic(ui, cx) {
-            state.palette.text_primary
-        } else {
-            state.palette.ivory
+        let data = {
+            let st = core.state.read();
+            TrackActionsViewData::from_state(&st, track, slot)
         };
-        like_lbl.set_text_color(
-            cx,
-            if liked {
-                state.palette.accent_primary
-            } else {
-                neutral
-            },
-        );
-        sync_sleep_strip(ui, cx, &state.palette, sleep_after, sleep_end_ts);
+        apply_track_actions_view_data(ui, cx, state, &data);
     }
 }
 
@@ -1738,8 +1809,7 @@ pub(crate) fn apply_auth_overlay_palette(
         card.label(cx, ids!(body.desc))
             .set_text_color(cx, palette.text_secondary);
     }
-    ui.label(cx, ids!(btn_pick_monolith.body.badge))
-        .set_text_color(cx, palette.accent_primary);
+    apply_welcome_preview_palette(ui, cx, palette);
     tint_with_border(
         cx,
         ui.widget(cx, ids!(btn_welcome_continue)),
@@ -1997,12 +2067,256 @@ pub(crate) fn handle_actions(
 
 #[cfg(test)]
 mod tests {
-    use super::toast_bottom_margin;
+    use super::*;
 
     #[test]
     fn toast_clears_bottom_nav_and_mini_player_without_overlapping_home_cards() {
         assert_eq!(toast_bottom_margin(false, false), 82.0);
         assert_eq!(toast_bottom_margin(true, false), 148.0);
         assert_eq!(toast_bottom_margin(true, true), 82.0);
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[test]
+    fn auth_welcome_preview_cards_recolor_live_for_all_welcome_accents() {
+        let _guard = crate::state::snapshot_test_guard();
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.init_cx_os();
+        cx.freeze_font_set();
+        let ui = cx.with_vm(|vm| {
+            crate::makepad_widgets::script_mod(vm);
+            crate::widgets::script_mod(vm);
+            crate::screens::script_mod(vm);
+            let value = script_eval!(vm, {
+                mod.widgets.View{
+                    auth_overlay := mod.widgets.AuthOverlay{}
+                }
+            });
+            WidgetRef::script_from_value(vm, value)
+        });
+        let mut state = MobileState::default();
+        state.auth_visible = true;
+        state.auth_pick_style = true;
+
+        for (_, accent_id, _) in WELCOME_ACCENTS {
+            state.apply_palette(accent_id, "monolith");
+            sync_auth_overlay(&ui, &mut cx, &state);
+            let expected = state.palette.accent_primary;
+            for path in [
+                ids!(btn_pick_monolith.body.preview_monolith.accent_bar) as &[LiveId],
+                ids!(btn_pick_classic.body.preview_classic.accent_bar),
+            ] {
+                let bar = ui.view(&cx, path);
+                assert_ne!(
+                    bar.widget_uid(),
+                    WidgetUid(0),
+                    "Missing welcome preview accent bar {path:?}"
+                );
+                let mut rgba = [0.0f32; 4];
+                bar.borrow()
+                    .expect("accent_bar view")
+                    .draw_bg
+                    .draw_vars
+                    .get_instance(&mut cx, live_id!(color), &mut rgba);
+                assert!(
+                    (rgba[0] - expected.x).abs() < 1e-3
+                        && (rgba[1] - expected.y).abs() < 1e-3
+                        && (rgba[2] - expected.z).abs() < 1e-3,
+                    "Accent {accent_id} did not recolor {path:?}: got {rgba:?}, expected {expected:?}"
+                );
+            }
+            for path in [
+                ids!(btn_pick_monolith.body.preview_monolith) as &[LiveId],
+                ids!(btn_pick_monolith.body.preview_monolith.card_bg),
+                ids!(btn_pick_classic.body.preview_classic),
+                ids!(btn_pick_classic.body.preview_classic.card_bg),
+            ] {
+                assert_ne!(
+                    ui.widget(&cx, path).widget_uid(),
+                    WidgetUid(0),
+                    "Missing welcome preview widget {path:?}"
+                );
+            }
+        }
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[test]
+    fn track_actions_sync_updates_uncensor_save_and_resets_scroll_for_new_track() {
+        let _guard = crate::state::snapshot_test_guard();
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.init_cx_os();
+        cx.freeze_font_set();
+        let ui = cx.with_vm(|vm| {
+            crate::makepad_widgets::script_mod(vm);
+            crate::widgets::script_mod(vm);
+            crate::screens::script_mod(vm);
+            let value = script_eval!(vm, {
+                mod.widgets.View{
+                    track_actions := mod.widgets.TrackActionsSheet{}
+                }
+            });
+            WidgetRef::script_from_value(vm, value)
+        });
+
+        let track = Track {
+            id: "t-1".into(),
+            title: "Song A".into(),
+            duration_ms: 210_000,
+            available: true,
+            artists: vec![noctune_api::Artist {
+                id: "a1".into(),
+                name: "Artist".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut state = MobileState::default();
+        let mut core_st = noctune_core::PlayerUiState::default();
+        core_st.settings.quality = AudioQuality::Lossless;
+
+        // 1. Initial unsaved + no uncensor override
+        let data = TrackActionsViewData::from_state(&core_st, &track, None);
+        apply_track_actions_view_data(&ui, &mut cx, &state, &data);
+        assert_eq!(ui.label(&cx, ids!(btn_save_track.label)).text(), "Скачать для офлайна");
+        assert_eq!(ui.label(&cx, ids!(btn_save_track.meta)).text(), "FLAC");
+        assert_eq!(ui.label(&cx, ids!(btn_track_uncensor.meta)).text(), "");
+
+        // 2. While sheet is open, track finishes downloading & gets a local uncensor file
+        core_st
+            .offline_tracks
+            .push((track.clone(), 12 * 1_048_576));
+        core_st.offline_ids.insert(track.id.clone());
+        core_st
+            .settings
+            .modules
+            .local_audio_overrides
+            .insert(track.id.clone(), "/tmp/song.flac".into());
+        let data = TrackActionsViewData::from_state(&core_st, &track, None);
+        apply_track_actions_view_data(&ui, &mut cx, &state, &data);
+        assert_eq!(ui.label(&cx, ids!(btn_save_track.label)).text(), "Удалить из загрузок");
+        assert_eq!(ui.label(&cx, ids!(btn_save_track.meta)).text(), "FLAC · 12 МБ");
+        assert_eq!(ui.label(&cx, ids!(btn_track_uncensor.meta)).text(), "LOCAL");
+        assert_eq!(ui.label(&cx, ids!(action_artist)).text(), "Artist · LOCAL");
+
+        // 3. Preserves download removal confirmation text across live syncs
+        state.confirm_download_removal = true;
+        apply_track_actions_view_data(&ui, &mut cx, &state, &data);
+        assert_eq!(
+            ui.label(&cx, ids!(btn_save_track.label)).text(),
+            "Точно удалить с телефона?"
+        );
+
+        // 4. Scroll resets to 0.0 when opening for another track (or fresh open),
+        //    and stays untouched when re-opening for the same already-open track.
+        let scroll = ui.view(&cx, ids!(actions_scroll));
+        scroll
+            .borrow_mut()
+            .expect("actions_scroll view")
+            .set_scroll_pos_unclipped(&mut cx, dvec2(0.0, 140.0));
+        assert_eq!(scroll.scroll_extent().map(|e| e.pos.y), Some(140.0));
+        reset_track_actions_scroll(&ui, &mut cx, Some("t-1"), "t-1");
+        assert_eq!(scroll.scroll_extent().map(|e| e.pos.y), Some(140.0));
+        reset_track_actions_scroll(&ui, &mut cx, Some("t-1"), "t-2");
+        assert_eq!(scroll.scroll_extent().map(|e| e.pos.y), Some(0.0));
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[test]
+    fn classic_track_actions_sync_updates_uncensor_and_save_labels() {
+        let _guard = crate::state::snapshot_test_guard();
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.init_cx_os();
+        cx.freeze_font_set();
+        let ui = cx.with_vm(|vm| {
+            crate::makepad_widgets::script_mod(vm);
+            crate::widgets::script_mod(vm);
+            crate::screens::script_mod(vm);
+            let value = script_eval!(vm, {
+                mod.widgets.View{
+                    classic_layout := mod.widgets.View{
+                        visible: true
+                        track_actions := mod.widgets.ClassicTrackActionsSheet{}
+                    }
+                }
+            });
+            WidgetRef::script_from_value(vm, value)
+        });
+
+        let track = Track {
+            id: "t-c1".into(),
+            title: "Classic Track".into(),
+            duration_ms: 195_000,
+            available: true,
+            artists: vec![noctune_api::Artist {
+                id: "a1".into(),
+                name: "Artist".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let state = MobileState::default();
+        let mut core_st = noctune_core::PlayerUiState::default();
+        core_st
+            .settings
+            .modules
+            .uncensor_track_overrides
+            .insert(track.id.clone(), "t-explicit".into());
+        core_st
+            .settings
+            .modules
+            .uncensor_track_override_labels
+            .insert(track.id.clone(), "[E] Classic Track".into());
+        core_st.offline_ids.insert(track.id.clone());
+
+        let data = TrackActionsViewData::from_state(&core_st, &track, None);
+        apply_track_actions_view_data(&ui, &mut cx, &state, &data);
+        assert_eq!(
+            ui.label(&cx, ids!(btn_track_uncensor.label)).text(),
+            "Оригинал / Explicit · EXPLICIT"
+        );
+        assert_eq!(
+            ui.label(&cx, ids!(btn_save_track.label)).text(),
+            "Удалить из загрузок"
+        );
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[test]
+    fn interface_option_previews_expose_stable_named_background_containers() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.init_cx_os();
+        cx.freeze_font_set();
+        let (mono_opt, classic_opt) = cx.with_vm(|vm| {
+            crate::makepad_widgets::script_mod(vm);
+            crate::widgets::script_mod(vm);
+            crate::screens::script_mod(vm);
+            let mono_val = script_eval!(vm, { mod.widgets.InterfaceOption{} });
+            let classic_val = script_eval!(vm, { mod.widgets.ClassicInterfaceOption{} });
+            (
+                WidgetRef::script_from_value(vm, mono_val),
+                WidgetRef::script_from_value(vm, classic_val),
+            )
+        });
+        for opt in [&mono_opt, &classic_opt] {
+            for path in [
+                ids!(body.preview_monolith) as &[LiveId],
+                ids!(body.preview_monolith.title_bar),
+                ids!(body.preview_monolith.accent_bar),
+                ids!(body.preview_monolith.card_bg),
+                ids!(body.preview_monolith.dock_bg),
+                ids!(body.preview_classic),
+                ids!(body.preview_classic.title_bar),
+                ids!(body.preview_classic.accent_bar),
+                ids!(body.preview_classic.card_bg),
+                ids!(body.preview_classic.dock_bg),
+            ] {
+                assert_ne!(
+                    opt.widget(&cx, path).widget_uid(),
+                    WidgetUid(0),
+                    "Missing preview container {path:?}"
+                );
+            }
+        }
     }
 }
