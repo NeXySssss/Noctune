@@ -696,7 +696,11 @@ pub(crate) fn route_back_preview(state: &MobileState) -> (bool, Option<LiveId>) 
                 (false, None)
             }
         }
-        NavRoute::Studio | NavRoute::Stats | NavRoute::Tree => (true, Some(live_id!(page_home))),
+        NavRoute::Studio | NavRoute::Tree => (true, Some(live_id!(page_home))),
+        NavRoute::Stats => {
+            let back = state.return_route.unwrap_or(NavRoute::Home);
+            (true, Some(page_id_for_route(back)))
+        }
         NavRoute::Profile => {
             let back = state.return_route.unwrap_or(NavRoute::Settings);
             (true, Some(page_id_for_route(back)))
@@ -750,6 +754,8 @@ pub(crate) fn route_back_preview(state: &MobileState) -> (bool, Option<LiveId>) 
                 }
             } else if state.folder.is_some() {
                 (true, None)
+            } else if let Some(origin) = state.return_route {
+                (true, Some(page_id_for_route(origin)))
             } else {
                 (false, None)
             }
@@ -859,8 +865,12 @@ pub(crate) fn apply_route_visibility(ui: &WidgetRef, cx: &mut Cx, state: &Mobile
     }
 
     let home_showing = keep_visible(live_id!(page_home), NavRoute::Home);
-    render_snapshot().write().wave_visible =
-        !state.suspended && home_showing && !state.now_playing_open && !state.auth_visible;
+    let transitioning = stage.is_transitioning();
+    render_snapshot().write().wave_visible = !transitioning
+        && !state.suspended
+        && home_showing
+        && !state.now_playing_open
+        && !state.auth_visible;
 }
 
 pub(crate) fn apply_toast_placement(ui: &WidgetRef, cx: &mut Cx, now_playing_open: bool) {

@@ -323,7 +323,9 @@ impl Widget for TouchPad {
                     if prev_axis == Axis::Pending && self.axis != Axis::Pending {
                         let should_claim = match self.axis {
                             Axis::Vertical => self.pull_player,
-                            Axis::Horizontal => self.swipe_tracks || self.swipe_row,
+                            // Track rows (`swipe_row`) only claim leftward swipes so rightward
+                            // drags anywhere across a list trigger iOS swipe-back without friction.
+                            Axis::Horizontal => self.swipe_tracks || (self.swipe_row && dx < 0.0),
                             Axis::Pending => false,
                         };
                         if should_claim {
@@ -414,6 +416,9 @@ impl Widget for TouchPad {
                         }
                     }
                     Axis::Horizontal if !self.swipe_row && dx.abs() <= dy.abs() * 1.5 => {
+                        TouchAction::None
+                    }
+                    Axis::Horizontal if self.swipe_row && !self.swipe_tracks && dx > 0.0 => {
                         TouchAction::None
                     }
                     _ => {

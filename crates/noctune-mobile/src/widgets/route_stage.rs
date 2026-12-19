@@ -30,6 +30,17 @@ script_mod! {
     set_type_default() do #(DrawEdgeShadow::script_shader(vm)){
         ..mod.draw.DrawQuad
         alpha: 0.0
+        vertex: fn() {
+            let p = self.geom.pos * self.rect_size + self.rect_pos
+            self.pos = self.geom.pos
+            self.world = self.draw_list.view_transform * vec4(
+                p.x
+                p.y
+                self.draw_depth + self.draw_call.zbias
+                1.0
+            )
+            self.vertex_pos = self.draw_pass.camera_projection * (self.draw_pass.camera_view * self.world)
+        }
         pixel: fn() {
             let x = clamp(self.pos.x, 0.0, 1.0)
             let a = self.alpha * x * x * x
@@ -44,7 +55,7 @@ script_mod! {
         flow: Overlay
         clip_x: true
         clip_y: true
-        edge_zone_dp: 36.0
+        edge_zone_dp: 52.0
         allow_full_width_swipe: true
     }
 }
@@ -99,6 +110,36 @@ enum DragDriver {
     },
 }
 
+#[cfg(test)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DebugGpuState {
+    pub under_recording_gen: u64,
+    pub under_uniforms_gen: u64,
+    pub under_tx: f32,
+    pub top_recording_gen: u64,
+    pub top_uniforms_gen: u64,
+    pub top_tx: f32,
+    pub hard_clip: Option<Rect>,
+}
+
+struct StageGpuLayers {
+    clip_list: DrawList2d,
+    under_list: DrawList2d,
+    scrim_list: DrawList2d,
+    top_list: DrawList2d,
+}
+
+impl StageGpuLayers {
+    fn new(cx: &mut Cx) -> Self {
+        Self {
+            clip_list: DrawList2d::new(cx),
+            under_list: DrawList2d::new(cx),
+            scrim_list: DrawList2d::new(cx),
+            top_list: DrawList2d::new(cx),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 struct ActiveStageTransition {
     motion: RouteSlideMotion,
@@ -109,6 +150,51 @@ struct ActiveStageTransition {
     drag_driver: Option<DragDriver>,
     next_frame: NextFrame,
     last_time: Option<f64>,
+    layers_recorded: bool,
+    recorded_rect: Rect,
+}
+
+fn translate_x_mat(dx: f64) -> Mat4f {
+    let mut m = Mat4f::identity();
+    m.v[12] = dx as f32;
+    m
+}
+
+fn gpu_params(motion: &RouteSlideMotion, has_under: bool, width: f64) -> (f64, f64, f32, f32) {
+    match motion.kind {
+        RouteSlideKind::IntraPopReveal => (
+            0.0,
+            motion.top_offset_x(width),
+            motion.under_scrim_alpha(),
+            0.0,
+        ),
+        RouteSlideKind::Push | RouteSlideKind::Pop => {
+            let under_x = if has_under {
+                motion.under_offset_x(width)
+            } else {
+                0.0
+            };
+            let top_x = motion.top_offset_x(width);
+            let scrim_a = if has_under {
+                motion.under_scrim_alpha()
+            } else {
+                0.0
+            };
+            let shadow_a = if top_x > 0.5 && top_x < width + ROUTE_EDGE_SHADOW_WIDTH {
+                motion.edge_shadow_alpha()
+            } else {
+                0.0
+            };
+            (under_x, top_x, scrim_a, shadow_a)
+        }
+    }
+}
+
+fn child_in_view(view: &View, id: LiveId) -> Option<WidgetRef> {
+    view.children
+        .iter()
+        .find(|(cid, _)| *cid == id)
+        .map(|(_, w)| w.clone())
 }
 
 #[derive(Script, ScriptHook, WidgetRef, WidgetSet, WidgetRegister)]
@@ -118,13 +204,17 @@ pub struct RouteStage {
     #[deref]
     view: View,
     #[live]
+    draw_bg_fill: DrawRouteTint,
+    #[live]
     draw_tint: DrawRouteTint,
     #[live]
     draw_shadow: DrawEdgeShadow,
-    #[live(36.0)]
+    #[live(52.0)]
     pub edge_zone_dp: f64,
     #[live(true)]
     pub allow_full_width_swipe: bool,
+    #[rust]
+    gpu_layers: Option<StageGpuLayers>,
     #[rust]
     stage_area: Area,
     #[rust]
@@ -174,6 +264,92 @@ impl RouteStage {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn debug_state_for_test(
+        &self,
+        cx: &Cx,
+    ) -> (bool, bool, Option<LiveId>, Option<LiveId>, Rect) {
+        (
+            self.back_enabled,
+            self.input_blocked,
+            self.active_page,
+            self.back_preview_page,
+            self.stage_rect(cx),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn debug_gpu_state_for_test(&self, cx: &Cx) -> Option<DebugGpuState> {
+        let layers = self.gpu_layers.as_ref()?;
+        let under = &cx.draw_lists[layers.under_list.id()];
+        let top = &cx.draw_lists[layers.top_list.id()];
+        let clip = &cx.draw_lists[layers.clip_list.id()];
+        Some(DebugGpuState {
+            under_recording_gen: under.recording_gen,
+            under_uniforms_gen: under.uniforms_gen,
+            under_tx: under.draw_list_uniforms.view_transform.v[12],
+            top_recording_gen: top.recording_gen,
+            top_uniforms_gen: top.uniforms_gen,
+            top_tx: top.draw_list_uniforms.view_transform.v[12],
+            hard_clip: clip.hard_clip,
+        })
+    }
+
+    fn reset_gpu_layers(&self, cx: &mut Cx) {
+        if let Some(layers) = self.gpu_layers.as_ref() {
+            let id = Mat4f::identity();
+            layers.under_list.set_view_transform(cx, &id);
+            layers.top_list.set_view_transform(cx, &id);
+            layers.scrim_list.set_view_transform(cx, &id);
+            layers.clip_list.set_view_transform_self_only(cx, &id);
+            layers.clip_list.set_hard_clip(cx, None);
+        }
+    }
+
+    fn apply_gpu_uniforms(&mut self, cx: &mut Cx) {
+        let (Some(tr), Some(layers)) = (self.transition.as_ref(), self.gpu_layers.as_ref()) else {
+            return;
+        };
+        let width = tr.recorded_rect.size.x.max(1.0);
+        let (under_x, top_x, scrim_a, shadow_a) =
+            gpu_params(&tr.motion, tr.under_page.is_some(), width);
+        layers
+            .under_list
+            .set_view_transform(cx, &translate_x_mat(under_x));
+        layers
+            .top_list
+            .set_view_transform(cx, &translate_x_mat(top_x));
+        self.draw_tint
+            .draw_vars
+            .set_instance_on_area(cx, live_id!(color), &[0.0, 0.0, 0.0, scrim_a]);
+        if tr.motion.kind != RouteSlideKind::IntraPopReveal {
+            self.draw_shadow
+                .draw_vars
+                .set_instance_on_area(cx, live_id!(alpha), &[shadow_a]);
+        }
+    }
+
+    fn apply_gpu_frame(&mut self, cx: &mut Cx) {
+        let ready = self
+            .transition
+            .as_ref()
+            .is_some_and(|tr| tr.layers_recorded);
+        if !ready || self.gpu_layers.is_none() {
+            self.redraw(cx);
+            return;
+        }
+        self.apply_gpu_uniforms(cx);
+        let pass_id = self
+            .gpu_layers
+            .as_ref()
+            .and_then(|l| cx.draw_lists[l.clip_list.id()].draw_pass_id);
+        if let Some(pass_id) = pass_id {
+            cx.repaint_pass(pass_id);
+        } else {
+            self.redraw(cx);
+        }
+    }
+
     fn is_dragging(&self) -> bool {
         self.transition
             .as_ref()
@@ -193,6 +369,7 @@ impl RouteStage {
             self.set_child_visible(cx, under, true);
         }
 
+        self.reset_gpu_layers(cx);
         self.transition = Some(ActiveStageTransition {
             motion: RouteSlideMotion::start_drag(reduce_motion),
             top_page,
@@ -201,6 +378,8 @@ impl RouteStage {
             drag_driver: Some(driver),
             next_frame: NextFrame::default(),
             last_time: None,
+            layers_recorded: false,
+            recorded_rect: Rect::default(),
         });
         cx.widget_action(
             self.view.widget_uid(),
@@ -230,7 +409,7 @@ impl RouteStage {
         } else {
             tr.last_time = None;
             tr.next_frame = cx.new_next_frame();
-            self.redraw(cx);
+            self.apply_gpu_frame(cx);
         }
     }
 
@@ -239,6 +418,7 @@ impl RouteStage {
             return;
         };
         self.candidate = None;
+        self.reset_gpu_layers(cx);
 
         if tr.defer_commit_action {
             let committed = tr.motion.is_committed_pop();
@@ -325,6 +505,8 @@ impl RouteStage {
             drag_driver: None,
             next_frame: cx.new_next_frame(),
             last_time: None,
+            layers_recorded: false,
+            recorded_rect: Rect::default(),
         });
         self.redraw(cx);
     }
@@ -366,6 +548,8 @@ impl RouteStage {
             drag_driver: None,
             next_frame: cx.new_next_frame(),
             last_time: None,
+            layers_recorded: false,
+            recorded_rect: Rect::default(),
         });
         self.redraw(cx);
     }
@@ -387,6 +571,8 @@ impl RouteStage {
             drag_driver: None,
             next_frame: cx.new_next_frame(),
             last_time: None,
+            layers_recorded: false,
+            recorded_rect: Rect::default(),
         });
         self.redraw(cx);
     }
@@ -412,7 +598,7 @@ impl RouteStage {
         };
         if tr.motion.advance(dt, width) {
             tr.next_frame = cx.new_next_frame();
-            self.redraw(cx);
+            self.apply_gpu_frame(cx);
         } else {
             self.finish_transition_now(cx);
         }
@@ -484,7 +670,7 @@ impl RouteStage {
                     *last_move_time = touch.time;
                     tr.motion.drag(touch.abs.x - *origin_x, width);
                 }
-                self.redraw(cx);
+                self.apply_gpu_frame(cx);
             }
             // iOS re-sends stationary touches with their last move timestamp; ignore to keep velocity clean.
             Some(touch) if matches!(touch.state, TouchState::Stable) => {}
@@ -586,22 +772,22 @@ impl RouteStage {
                         self.forward_to_active_or_view(cx, event, scope);
                         return;
                     }
-                    if delta.x >= 8.0 && delta.x >= delta.y.abs() * 1.5 {
+                    if delta.x >= 6.0 && delta.x >= delta.y.abs() * 1.25 {
                         self.claim_touch_drag(cx, e, touch, scope);
                         return;
                     }
                     self.forward_to_active_or_view(cx, event, scope);
                 } else {
-                    // Non-edge: let sliders, row-swipe, and horizontal carousels claim first.
+                    // Non-edge: let sliders and horizontal carousels claim first.
                     self.forward_to_active_or_view(cx, event, scope);
                     if is_swipe_taken(cx, touch.uid) || cx.sweep_lock_area().is_some() {
                         self.candidate = None;
                         return;
                     }
-                    if delta.length() < 14.0 {
+                    if delta.length() < 12.0 {
                         return;
                     }
-                    if delta.x >= 14.0 && delta.x >= delta.y.abs() * 2.0 {
+                    if delta.x >= 12.0 && delta.x >= delta.y.abs() * 1.6 {
                         self.claim_touch_drag(cx, e, touch, scope);
                     } else {
                         self.candidate = None;
@@ -652,7 +838,7 @@ impl RouteStage {
                     }
                     tr.motion.drag(dist, width);
                 }
-                self.redraw(cx);
+                self.apply_gpu_frame(cx);
                 return true;
             }
             BackGestureState::Cancel if active => {
@@ -780,7 +966,18 @@ impl Widget for RouteStage {
     }
 
     fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
-        let Some(tr) = self.transition.clone() else {
+        let Some((kind, top_page, under_page, prev_recorded, prev_rect, motion)) =
+            self.transition.as_ref().map(|tr| {
+                (
+                    tr.motion.kind,
+                    tr.top_page,
+                    tr.under_page,
+                    tr.layers_recorded,
+                    tr.recorded_rect,
+                    tr.motion.clone(),
+                )
+            })
+        else {
             let step = self.view.draw_walk(cx, scope, walk);
             let r = self.view.area().rect(cx);
             if r.size.x > 1.0 && r.size.y > 1.0 {
@@ -789,13 +986,13 @@ impl Widget for RouteStage {
             return step;
         };
 
-        let clip_layout = Layout {
+        // Hardware scissor lives on `clip_list.set_hard_clip`; leave the outer turtle
+        // unclipped so `DrawEdgeShadow` at `rect.pos.x - 18.0` is never clamped before GPU transform.
+        let stage_layout = Layout {
             flow: Flow::Overlay,
-            clip_x: true,
-            clip_y: true,
             ..Layout::default()
         };
-        cx.begin_turtle(walk, clip_layout);
+        cx.begin_turtle(walk, stage_layout);
         let rect = cx.turtle().rect();
         if rect.size.x > 1.0 && rect.size.y > 1.0 {
             self.last_rect = rect;
@@ -804,83 +1001,86 @@ impl Widget for RouteStage {
         let height = rect.size.y.max(1.0);
         let stage_walk = Walk::fixed(width, height);
         let bg = render_snapshot().read().palette.bg_outer;
+        let force_record = !prev_recorded || prev_rect != rect;
+        let (_, _, scrim_a, shadow_a) = gpu_params(&motion, under_page.is_some(), width);
 
-        match tr.motion.kind {
+        let layers = self
+            .gpu_layers
+            .get_or_insert_with(|| StageGpuLayers::new(cx.cx));
+        layers.clip_list.set_hard_clip(cx.cx, Some(rect));
+        layers
+            .clip_list
+            .set_view_transform_self_only(cx.cx, &Mat4f::identity());
+
+        let under_bg_rect = Rect {
+            pos: dvec2(rect.pos.x - 2.0, rect.pos.y),
+            size: dvec2(width + 4.0, height),
+        };
+        let shadow_rect = Rect {
+            pos: dvec2(rect.pos.x - ROUTE_EDGE_SHADOW_WIDTH, rect.pos.y),
+            size: dvec2(ROUTE_EDGE_SHADOW_WIDTH, height),
+        };
+
+        layers.clip_list.begin_always(cx);
+        match kind {
             RouteSlideKind::IntraPopReveal => {
-                // Opaque stage backdrop behind the gliding page.
-                self.draw_tint.color = bg;
-                self.draw_tint.draw_abs(cx, rect);
-
-                let offset_x = tr.motion.top_offset_x(width);
-                if let Some(top_widget) = self.child_widget(tr.top_page) {
-                    let _ = top_widget.draw_walk(
-                        cx,
-                        scope,
-                        stage_walk.with_abs_pos(dvec2(rect.pos.x + offset_x, rect.pos.y)),
-                    );
+                if layers.under_list.begin_maybe(cx, force_record).is_redrawing() {
+                    self.draw_bg_fill.color = bg;
+                    self.draw_bg_fill.draw_abs(cx, rect);
+                    layers.under_list.end(cx);
                 }
-                let scrim_a = tr.motion.under_scrim_alpha();
-                if scrim_a > 0.002 {
+                if layers.top_list.begin_maybe(cx, force_record).is_redrawing() {
+                    self.draw_bg_fill.color = bg;
+                    self.draw_bg_fill.draw_abs(cx, rect);
+                    if let Some(top_widget) = child_in_view(&self.view, top_page) {
+                        let _ =
+                            top_widget.draw_walk(cx, scope, stage_walk.with_abs_pos(rect.pos));
+                    }
+                    layers.top_list.end(cx);
+                }
+                if layers.scrim_list.begin_maybe(cx, force_record).is_redrawing() {
                     self.draw_tint.color = vec4f(0.0, 0.0, 0.0, scrim_a);
                     self.draw_tint.draw_abs(cx, rect);
+                    layers.scrim_list.end(cx);
                 }
             }
             RouteSlideKind::Push | RouteSlideKind::Pop => {
-                // 1. Underlying page (with -28% parallax and smooth dimming scrim).
-                if let Some(under_id) = tr.under_page {
-                    if let Some(under_widget) = self.child_widget(under_id) {
-                        let under_x = tr.motion.under_offset_x(width);
-                        let under_rect = Rect {
-                            pos: dvec2(rect.pos.x + under_x, rect.pos.y),
-                            size: dvec2(width, height),
-                        };
-                        self.draw_tint.color = bg;
-                        self.draw_tint.draw_abs(cx, under_rect);
-                        let _ = under_widget.draw_walk(
-                            cx,
-                            scope,
-                            stage_walk.with_abs_pos(under_rect.pos),
-                        );
-                        let scrim_a = tr.motion.under_scrim_alpha();
-                        if scrim_a > 0.002 {
-                            self.draw_tint.color = vec4f(0.0, 0.0, 0.0, scrim_a);
-                            self.draw_tint.draw_abs(cx, rect);
-                        }
+                if layers.under_list.begin_maybe(cx, force_record).is_redrawing() {
+                    self.draw_bg_fill.color = bg;
+                    self.draw_bg_fill.draw_abs(cx, under_bg_rect);
+                    if let Some(under_id) = under_page
+                        && let Some(under_widget) = child_in_view(&self.view, under_id)
+                    {
+                        let _ =
+                            under_widget.draw_walk(cx, scope, stage_walk.with_abs_pos(rect.pos));
                     }
-                } else {
-                    // Intra-page drag backdrop: clean OLED surface.
-                    self.draw_tint.color = bg;
+                    layers.under_list.end(cx);
+                }
+                if layers.scrim_list.begin_maybe(cx, force_record).is_redrawing() {
+                    self.draw_tint.color = vec4f(0.0, 0.0, 0.0, scrim_a);
                     self.draw_tint.draw_abs(cx, rect);
+                    layers.scrim_list.end(cx);
                 }
-
-                // 2. Leading-edge 18dp soft drop shadow right next to the sliding top page.
-                let top_x = tr.motion.top_offset_x(width);
-                let shadow_a = tr.motion.edge_shadow_alpha();
-                if shadow_a > 0.002 && top_x > 0.5 && top_x < width + ROUTE_EDGE_SHADOW_WIDTH {
+                if layers.top_list.begin_maybe(cx, force_record).is_redrawing() {
                     self.draw_shadow.alpha = shadow_a;
-                    self.draw_shadow.draw_abs(
-                        cx,
-                        Rect {
-                            pos: dvec2(rect.pos.x + top_x - ROUTE_EDGE_SHADOW_WIDTH, rect.pos.y),
-                            size: dvec2(ROUTE_EDGE_SHADOW_WIDTH, height),
-                        },
-                    );
-                }
-
-                // 3. Opaque backing under top page so transparent pages never bleed through.
-                let top_rect = Rect {
-                    pos: dvec2(rect.pos.x + top_x, rect.pos.y),
-                    size: dvec2(width, height),
-                };
-                self.draw_tint.color = bg;
-                self.draw_tint.draw_abs(cx, top_rect);
-
-                // 4. Top page drawn ON TOP regardless of static DSL child declaration order.
-                if let Some(top_widget) = self.child_widget(tr.top_page) {
-                    let _ = top_widget.draw_walk(cx, scope, stage_walk.with_abs_pos(top_rect.pos));
+                    self.draw_shadow.draw_abs(cx, shadow_rect);
+                    self.draw_bg_fill.color = bg;
+                    self.draw_bg_fill.draw_abs(cx, rect);
+                    if let Some(top_widget) = child_in_view(&self.view, top_page) {
+                        let _ =
+                            top_widget.draw_walk(cx, scope, stage_walk.with_abs_pos(rect.pos));
+                    }
+                    layers.top_list.end(cx);
                 }
             }
         }
+        layers.clip_list.end(cx);
+
+        if let Some(tr) = self.transition.as_mut() {
+            tr.layers_recorded = true;
+            tr.recorded_rect = rect;
+        }
+        self.apply_gpu_uniforms(cx.cx);
 
         cx.end_turtle_with_area(&mut self.stage_area);
         DrawStep::done()

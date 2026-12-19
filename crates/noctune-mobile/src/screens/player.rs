@@ -293,7 +293,7 @@ script_mod! {
                 width: Fill height: Fill
                 flow: Overlay
                 clip_x: true clip_y: true
-                edge_zone_dp: 40.0
+                edge_zone_dp: 56.0
                 allow_full_width_swipe: true
 
                 np_cover_stage := RoundedView{

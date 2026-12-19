@@ -1149,7 +1149,7 @@ pub(crate) fn handle_actions(
     if tap!(pref_offline) {
         state.opened_playlist = None;
         state.opened_artist = None;
-        state.return_route = None;
+        state.return_route = Some(NavRoute::Settings);
         state.lib_sub = LibrarySubTab::Offline;
         return vec![UiAction::Navigate(NavRoute::Library)];
     }

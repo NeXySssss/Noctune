@@ -701,7 +701,7 @@ pub(crate) fn handle_actions(
     if tapped(ui.widget(cx, ids!(row_home_likes)), actions, cx) {
         state.opened_playlist = None;
         state.opened_artist = None;
-        state.return_route = None;
+        state.return_route = Some(NavRoute::Home);
         state.lib_sub = LibrarySubTab::Likes;
         out.push(UiAction::Navigate(NavRoute::Library));
         return out;

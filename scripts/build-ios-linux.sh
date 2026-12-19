@@ -408,7 +408,9 @@ if [[ "$DO_INSTALL" -eq 1 ]]; then
                 XTOOL_ARGS+=(--udid "$UDID")
             fi
             echo "==> Launching $BUNDLE_ID..."
-            xtool launch "${XTOOL_ARGS[@]}" "$BUNDLE_ID" || true
+            if ! xtool launch "${XTOOL_ARGS[@]}" "$BUNDLE_ID" 2>/dev/null; then
+                echo "NOTE: Installed successfully; tap Noctune on iPhone to launch (iOS 17+ disables legacy lockdownd debugserver launch)."
+            fi
         else
             echo "NOTE: Installed successfully; tap Noctune on iPhone to launch (install xtool for CLI auto-launch)."
         fi

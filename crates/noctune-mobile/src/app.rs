@@ -115,7 +115,8 @@ fn classify_nav_transition(
         || (to == NavRoute::Library
             && (state.opened_playlist.is_some()
                 || state.opened_artist.is_some()
-                || state.folder.is_some()));
+                || state.folder.is_some()
+                || state.return_route.is_some()));
     if entering_child {
         return NavTransition::Push;
     }
@@ -466,6 +467,11 @@ impl App {
             }
         }
         if route == NavRoute::Stats {
+            self.state.return_route = if prev_route == NavRoute::Profile {
+                Some(NavRoute::Profile)
+            } else {
+                None
+            };
             self.request_stats(cx, self.state.stats_days);
         }
 
@@ -500,13 +506,21 @@ impl App {
             }
             NavTransition::Auto | NavTransition::Instant => {}
         }
-        if prev_route == NavRoute::Home || route == NavRoute::Home {
-            let (tr_top, tr_under) = stage.transition_pages();
-            let home_showing = route == NavRoute::Home
-                || tr_top == Some(live_id!(page_home))
-                || tr_under == Some(live_id!(page_home));
-            render_snapshot().write().wave_visible =
-                !self.state.suspended && home_showing && !self.state.now_playing_open && !self.state.auth_visible;
+        {
+            let transitioning = stage.is_transitioning();
+            let mut snap = render_snapshot().write();
+            snap.route_transitioning = transitioning;
+            if prev_route == NavRoute::Home || route == NavRoute::Home {
+                let (tr_top, tr_under) = stage.transition_pages();
+                let home_showing = route == NavRoute::Home
+                    || tr_top == Some(live_id!(page_home))
+                    || tr_under == Some(live_id!(page_home));
+                snap.wave_visible = !transitioning
+                    && !self.state.suspended
+                    && home_showing
+                    && !self.state.now_playing_open
+                    && !self.state.auth_visible;
+            }
         }
         self.update_tick_timer(cx);
     }
@@ -825,6 +839,10 @@ impl App {
                     }
                 }
             }
+            NavRoute::Library if self.state.return_route.is_some() => {
+                let back = self.state.return_route.take().unwrap_or(NavRoute::Home);
+                self.navigate_with(cx, back, pop_transition);
+            }
             NavRoute::Search => {
                 cx.hide_text_ime();
                 cx.set_key_focus(Area::Empty);
@@ -833,6 +851,10 @@ impl App {
                 } else {
                     self.navigate_with(cx, NavRoute::Home, pop_transition);
                 }
+            }
+            NavRoute::Stats => {
+                let back = self.state.return_route.take().unwrap_or(NavRoute::Home);
+                self.navigate_with(cx, back, pop_transition);
             }
             NavRoute::Profile => {
                 let back = self.state.return_route.take().unwrap_or(NavRoute::Settings);
@@ -1917,9 +1939,10 @@ impl App {
                     cx.open_url(&url, OpenUrlInPlace::No);
                 }
                 UiAction::OpenLibraryTab { tab, artists_mode } => {
+                    let origin = (self.state.route != NavRoute::Library).then_some(self.state.route);
                     self.state.opened_playlist = None;
                     self.state.opened_artist = None;
-                    self.state.return_route = None;
+                    self.state.return_route = origin;
                     self.state.folder = None;
                     self.state.lib_sub = tab;
                     self.state.lib_albums_show_artists = artists_mode;
@@ -3215,14 +3238,14 @@ impl MatchEvent for App {
         match self.ui.route_stage(cx, ids!(content_area)).action(actions) {
             RouteStageAction::None => {}
             RouteStageAction::InteractiveBackStarted { under_page } => {
+                {
+                    let mut snap = render_snapshot().write();
+                    snap.route_transitioning = true;
+                    snap.wave_visible = false;
+                }
                 if let Some(id) = under_page
                     && let Some(route) = screens::route_for_page_id(id)
                 {
-                    if route == NavRoute::Home {
-                        render_snapshot().write().wave_visible = !self.state.suspended
-                            && !self.state.now_playing_open
-                            && !self.state.auth_visible;
-                    }
                     self.sync_route_page(cx, route);
                 }
                 return;
@@ -3281,12 +3304,12 @@ impl MatchEvent for App {
         }
 
         if let Some(route) = screens::handle_nav_actions(&self.ui, cx, actions) {
+            self.state.return_route = None;
             if route == NavRoute::Library
                 && (self.state.opened_playlist.is_some() || self.state.opened_artist.is_some())
             {
                 self.state.opened_playlist = None;
                 self.state.opened_artist = None;
-                self.state.return_route = None;
                 self.state.artist_show_all_releases = false;
                 self.state.artist_albums_loading = false;
                 screens::library::reset_detail_scroll(&self.ui, cx, true);
@@ -3563,20 +3586,31 @@ impl AppMain for App {
         }
 
         {
-            let (tr_top, tr_under) = self
+            let content_transitioning = self
                 .ui
                 .route_stage(cx, ids!(content_area))
-                .transition_pages();
-            let home_showing = self.state.route == NavRoute::Home
-                || tr_top == Some(live_id!(page_home))
-                || tr_under == Some(live_id!(page_home));
-            let wave_vis = !self.state.suspended
+                .is_transitioning();
+            let np_transitioning = self
+                .ui
+                .route_stage(cx, ids!(np_stage_wrap))
+                .is_transitioning();
+            let route_transitioning = content_transitioning || np_transitioning;
+            let wave_vis = !route_transitioning
+                && !self.state.suspended
                 && !self.state.now_playing_open
-                && home_showing
+                && self.state.route == NavRoute::Home
                 && !self.state.auth_visible;
-            let changed = render_snapshot().read().wave_visible != wave_vis;
-            if changed {
-                render_snapshot().write().wave_visible = wave_vis;
+            let (was_transitioning, was_wave) = {
+                let snap = render_snapshot().read();
+                (snap.route_transitioning, snap.wave_visible)
+            };
+            if was_transitioning != route_transitioning || was_wave != wave_vis {
+                let mut snap = render_snapshot().write();
+                snap.route_transitioning = route_transitioning;
+                snap.wave_visible = wave_vis;
+            }
+            if was_transitioning && !route_transitioning {
+                self.ui.redraw(cx);
             }
         }
 
@@ -4644,5 +4678,185 @@ mod tests {
         app.handle_actions(&mut cx, &actions);
         assert!(!app.state.lyrics_open);
         assert!(app.state.now_playing_open);
+    }
+
+    #[test]
+    fn route_stage_full_app_draw_and_touch_e2e() {
+        use makepad_widgets::event::{TouchPoint, TouchState, TouchUpdateEvent};
+        use makepad_widgets::makepad_draw::cx_draw::CxDraw;
+        use std::cell::Cell;
+
+        let _guard = crate::state::snapshot_test_guard();
+        render_snapshot().write().reduce_motion = false;
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.init_cx_os();
+        cx.freeze_font_set();
+        let size = dvec2(390.0, 844.0);
+        cx.display_context.screen_size = size;
+        let mut app = cx.with_vm(|vm| {
+            let value = <App as AppMain>::script_mod(vm);
+            App::script_from_value(vm, value)
+        });
+        assert!(app.show_interface(&mut cx, crate::state::MobileInterface::Monolith));
+        app.navigate_with(&mut cx, NavRoute::Home, NavTransition::Instant);
+
+        let pass = DrawPass::new(&mut cx);
+        let mut draw_list = DrawList2d::new(&mut cx);
+        let draw_frame = |cx: &mut Cx, app: &App, pass: &DrawPass, list: &mut DrawList2d| {
+            pass.set_size(cx, size);
+            let event = DrawEvent::default();
+            let mut draw = CxDraw::new(cx, &event);
+            let mut cx2d = Cx2d::new(&mut draw);
+            cx2d.begin_pass(pass, None);
+            list.begin_always(&mut cx2d);
+            cx2d.begin_root_turtle(size, Layout::flow_down());
+            let host = app.ui.widget(&cx2d, ids!(interface_host));
+            let _ = host.draw_walk(&mut cx2d, &mut Scope::empty(), Walk::fixed(size.x, size.y));
+            cx2d.end_pass_sized_turtle();
+            list.end(&mut cx2d);
+            cx2d.end_pass(pass);
+        };
+
+        // Initial frame on Home
+        draw_frame(&mut cx, &app, &pass, &mut draw_list);
+
+        let stage_ref = app.ui.route_stage(&cx, ids!(content_area));
+        let (back_en_home, blocked_home, _, _, rect_home) =
+            stage_ref.borrow().map(|s| s.debug_state_for_test(&cx)).unwrap();
+        assert!(!back_en_home && !blocked_home && rect_home.size.x > 100.0);
+
+        // Navigate Home -> Studio (should start GPU Push transition!)
+        app.navigate(&mut cx, NavRoute::Studio);
+        let is_pushing = stage_ref.is_transitioning();
+        draw_frame(&mut cx, &app, &pass, &mut draw_list);
+        let gpu_push = stage_ref
+            .borrow()
+            .and_then(|s| s.debug_gpu_state_for_test(&cx))
+            .expect("GPU layers must be allocated on push Frame 0");
+        assert!(is_pushing, "Home -> Studio did NOT start push transition!");
+        assert!(
+            gpu_push.top_tx > 300.0,
+            "Studio GPU view_transform did not start off-screen right during Push! got {gpu_push:?}"
+        );
+        assert!(gpu_push.hard_clip.is_some(), "clip_list hard_clip must be set during Push");
+
+        // Finish push so we rest on Studio and verify GPU state cleanly resets to identity
+        stage_ref.finish_immediately(&mut cx);
+        let gpu_reset = stage_ref
+            .borrow()
+            .and_then(|s| s.debug_gpu_state_for_test(&cx))
+            .unwrap();
+        assert_eq!(gpu_reset.under_tx, 0.0, "under_list transform must reset to 0 after push");
+        assert_eq!(gpu_reset.top_tx, 0.0, "top_list transform must reset to 0 after push");
+        assert!(gpu_reset.hard_clip.is_none(), "clip_list hard_clip must clear after push");
+
+        draw_frame(&mut cx, &app, &pass, &mut draw_list);
+        let (back_en, blocked, active_pg, preview_pg, stage_rect) =
+            stage_ref.borrow().map(|s| s.debug_state_for_test(&cx)).unwrap();
+        assert!(stage_rect.size.x > 100.0 && stage_rect.size.y > 100.0);
+        assert!(back_en && !blocked);
+        assert_eq!(active_pg, Some(live_id!(page_studio)));
+        assert_eq!(preview_pg, Some(live_id!(page_home)));
+
+        // Send REAL TouchUpdate events directly to interface_host (same path as Window -> body)
+        let host = app.ui.widget(&cx, ids!(interface_host));
+        let mk_touch = |state, x, y, time| {
+            Event::TouchUpdate(TouchUpdateEvent {
+                time,
+                window_id: WindowId(0, 0),
+                modifiers: KeyModifiers::default(),
+                touches: vec![TouchPoint {
+                    state,
+                    abs: dvec2(x, y),
+                    time,
+                    uid: 7,
+                    rotation_angle: 0.0,
+                    force: 0.0,
+                    radius: dvec2(10.0, 10.0),
+                    handled: Cell::new(Area::Empty),
+                    sweep_lock: Cell::new(Area::Empty),
+                }],
+            })
+        };
+        let a1 = cx.capture_actions(|cx| {
+            host.handle_event(cx, &mk_touch(TouchState::Start, 10.0, 300.0, 2.00), &mut Scope::empty());
+            host.handle_event(cx, &mk_touch(TouchState::Move, 22.0, 300.0, 2.016), &mut Scope::empty());
+            host.handle_event(cx, &mk_touch(TouchState::Move, 140.0, 300.0, 2.032), &mut Scope::empty());
+        });
+        app.handle_actions(&mut cx, &a1);
+        assert!(stage_ref.is_transitioning(), "RouteStage did NOT start dragging on left-edge swipe!");
+
+        // Frame 0 records both layers once on GPU
+        draw_frame(&mut cx, &app, &pass, &mut draw_list);
+        let gpu_f0 = stage_ref
+            .borrow()
+            .and_then(|s| s.debug_gpu_state_for_test(&cx))
+            .unwrap();
+        assert!(
+            gpu_f0.top_tx > 100.0,
+            "Studio GPU transform did NOT slide right on drag Frame 0! got {gpu_f0:?}"
+        );
+        assert!(
+            gpu_f0.under_tx < -10.0,
+            "Home GPU transform did NOT parallax left on drag Frame 0! got {gpu_f0:?}"
+        );
+
+        // Frame 1: finger moves further right WITHOUT calling draw_frame — GPU fast path only!
+        cx.passes[pass.draw_pass_id()].paint_dirty = false;
+        cx.passes[pass.draw_pass_id()].repaint_requested = false;
+        host.handle_event(&mut cx, &mk_touch(TouchState::Move, 240.0, 300.0, 2.040), &mut Scope::empty());
+        let gpu_f1 = stage_ref
+            .borrow()
+            .and_then(|s| s.debug_gpu_state_for_test(&cx))
+            .unwrap();
+        assert_eq!(
+            gpu_f1.under_recording_gen, gpu_f0.under_recording_gen,
+            "under_list must NOT re-record on mid-drag frame"
+        );
+        assert_eq!(
+            gpu_f1.top_recording_gen, gpu_f0.top_recording_gen,
+            "top_list must NOT re-record on mid-drag frame"
+        );
+        assert!(gpu_f1.under_uniforms_gen > gpu_f0.under_uniforms_gen, "under_list uniforms_gen must bump on GPU drag");
+        assert!(gpu_f1.top_uniforms_gen > gpu_f0.top_uniforms_gen, "top_list uniforms_gen must bump on GPU drag");
+        assert!(
+            gpu_f1.top_tx > gpu_f0.top_tx + 80.0,
+            "Studio GPU transform did not track finger! f0={gpu_f0:?} f1={gpu_f1:?}"
+        );
+        assert!(
+            cx.passes[pass.draw_pass_id()].paint_dirty
+                && cx.passes[pass.draw_pass_id()].repaint_requested,
+            "GPU fast path must request pass repaint without full redraw"
+        );
+
+        // Even if an unrelated Event::Draw runs mid-drag, retained layers must skip re-recording!
+        draw_frame(&mut cx, &app, &pass, &mut draw_list);
+        let gpu_f2 = stage_ref
+            .borrow()
+            .and_then(|s| s.debug_gpu_state_for_test(&cx))
+            .unwrap();
+        assert_eq!(
+            gpu_f2.under_recording_gen, gpu_f0.under_recording_gen,
+            "under_list must skip re-record on unrelated Draw mid-drag"
+        );
+        assert_eq!(
+            gpu_f2.top_recording_gen, gpu_f0.top_recording_gen,
+            "top_list must skip re-record on unrelated Draw mid-drag"
+        );
+
+        // Shortcut routes: Home -> Likes and Profile -> Stats preserve back targets
+        stage_ref.finish_immediately(&mut cx);
+        app.state.return_route = Some(NavRoute::Home);
+        app.navigate(&mut cx, NavRoute::Library);
+        assert_eq!(
+            screens::route_back_preview(&app.state),
+            (true, Some(live_id!(page_home)))
+        );
+        app.navigate_with(&mut cx, NavRoute::Profile, NavTransition::Instant);
+        app.navigate(&mut cx, NavRoute::Stats);
+        assert_eq!(
+            screens::route_back_preview(&app.state),
+            (true, Some(live_id!(page_profile)))
+        );
     }
 }

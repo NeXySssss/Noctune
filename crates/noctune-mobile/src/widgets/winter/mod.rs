@@ -181,6 +181,7 @@ impl Winter {
         let snap = render_snapshot().read();
         snap.foreground
             && !snap.reduce_motion
+            && !snap.route_transitioning
             && if self.bulbs {
                 snap.lights_enabled
             } else {

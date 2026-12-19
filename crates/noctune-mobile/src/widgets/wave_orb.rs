@@ -206,16 +206,17 @@ impl Widget for WaveOrb {
                 self.last_time = 0.0;
                 return;
             }
-            let (visible, foreground, reduce_motion, is_playing) = {
+            let (visible, foreground, reduce_motion, is_playing, route_transitioning) = {
                 let snap = render_snapshot().read();
                 (
                     snap.wave_visible,
                     snap.foreground,
                     snap.reduce_motion,
                     snap.is_playing,
+                    snap.route_transitioning,
                 )
             };
-            if !visible || !foreground || reduce_motion {
+            if !visible || !foreground || reduce_motion || route_transitioning {
                 self.animating = false;
                 self.last_time = 0.0;
                 return;
@@ -246,17 +247,19 @@ impl Widget for WaveOrb {
             cx.walk_turtle_with_area(&mut self.area, walk);
             return DrawStep::done();
         }
-        let (visible, foreground, reduce_motion, is_playing, palette) = {
+        let (visible, foreground, reduce_motion, is_playing, route_transitioning, palette) = {
             let snap = render_snapshot().read();
             (
                 snap.wave_visible,
                 snap.foreground,
                 snap.reduce_motion,
                 snap.is_playing,
+                snap.route_transitioning,
                 snap.palette,
             )
         };
         if !self.animating
+            && !route_transitioning
             && Self::should_animate(visible, foreground, reduce_motion, is_playing, self.active)
         {
             self.animating = true;
