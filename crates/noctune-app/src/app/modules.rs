@@ -68,6 +68,10 @@ fn mod_flag<'a>(m: &'a mut ModulesConfig, k: &str) -> Option<&'a mut bool> {
     })
 }
 
+pub(super) fn should_reload_uncensor_on_backup(m: &ModulesConfig) -> bool {
+    m.prefer_original_tracks && !m.effective_uncensor_manifest_urls().is_empty()
+}
+
 pub(super) fn active_modules_count(m: &ModulesConfig) -> (usize, usize) {
     let toggleable = MODULES.iter().filter(|s| !s.2.is_empty());
     let active = toggleable.clone().filter(|s| is_mod_on(m, s.1)).count();
@@ -328,9 +332,15 @@ impl NoctuneApp {
         let Some(f) = mod_flag(&mut self.ui.settings.modules, k) else { return; };
         let next = !*f;
         *f = next;
-        self.core.mutate_modules(move |c| {
-            if let Some(s) = mod_flag(c, k) { *s = next; }
-        });
+        // "uncensor" maps to `ModulesConfig::prefer_original_tracks`: use `set_uncensor_enabled`
+        // for full parity with mobile (manifest reload on enable, immediate revert on disable).
+        if k == "uncensor" {
+            self.core.set_uncensor_enabled(next);
+        } else {
+            self.core.mutate_modules(move |c| {
+                if let Some(s) = mod_flag(c, k) { *s = next; }
+            });
+        }
         if next {
             let configurable = MODULES.iter().find(|s| s.1 == k).is_some_and(|s| s.6);
             if configurable {
@@ -486,7 +496,7 @@ impl NoctuneApp {
                         this.module_ha_entity_input = m.ha_entity.clone();
                         this.module_jam_url_input = m.jam_last_url.clone();
                         this.module_uncensor_manifest_input.clear();
-                        let has_man = !m.effective_uncensor_manifest_urls().is_empty();
+                        let reload_uncensor = should_reload_uncensor_on_backup(m);
                         let stream_enabled = settings.stream_widget_enabled;
                         let viz_enabled = m.visualizer;
 
@@ -516,7 +526,7 @@ impl NoctuneApp {
                         this.refresh_holiday_event();
                         this.set_stream_widget_enabled(stream_enabled, cx);
 
-                        if has_man {
+                        if reload_uncensor {
                             let c = this.core.clone();
                             this.rt.spawn(async move { c.reload_uncensor_manifests(false).await });
                         }
@@ -1871,5 +1881,41 @@ impl NoctuneApp {
             }
         }
         col(20.).w_full().px_7().pt_6().pb_10().child(hdr).child(tabs).child(body)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_mod_on, mod_flag, should_reload_uncensor_on_backup};
+    use noctune_cache::ModulesConfig;
+
+    #[test]
+    fn uncensor_key_maps_to_prefer_original_tracks() {
+        let mut cfg = ModulesConfig::default();
+        assert!(!is_mod_on(&cfg, "uncensor"));
+        let flag = mod_flag(&mut cfg, "uncensor").expect("uncensor key must map to flag");
+        *flag = true;
+        assert!(cfg.prefer_original_tracks);
+        assert!(is_mod_on(&cfg, "uncensor"));
+    }
+
+    #[test]
+    fn backup_import_reloads_uncensor_only_when_enabled_with_manifests() {
+        let mut cfg = ModulesConfig {
+            uncensor_manifest_urls: vec!["https://example.com/manifest.json".into()],
+            prefer_original_tracks: false,
+            ..Default::default()
+        };
+        assert!(
+            !should_reload_uncensor_on_backup(&cfg),
+            "disabled uncensor in backup must not fetch remote manifests"
+        );
+
+        cfg.prefer_original_tracks = true;
+        assert!(should_reload_uncensor_on_backup(&cfg));
+
+        cfg.uncensor_manifest_urls.clear();
+        cfg.uncensor_manifest_url.clear();
+        assert!(!should_reload_uncensor_on_backup(&cfg));
     }
 }

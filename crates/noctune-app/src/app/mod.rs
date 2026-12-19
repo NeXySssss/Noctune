@@ -29,13 +29,14 @@ use crate::icons::{icon, Icon};
 use crate::theme::{self};
 use crate::widgets::soft_card_shadow;
 use gpui::{
-    canvas, div, fill, img, linear_color_stop, linear_gradient, point, prelude::*, px, rgb, rgba,
-    size, Bounds, Context, FocusHandle, FontWeight, Hsla, MouseButton, NavigationDirection,
-    ObjectFit, PathBuilder, Pixels, SharedString, Window,
+    canvas, div, fill, img, linear_color_stop, linear_gradient, point, prelude::*, px, relative,
+    rgb, rgba, size, Bounds, Context, FocusHandle, FontWeight, Hsla, MouseButton,
+    NavigationDirection, ObjectFit, PathBuilder, Pixels, SharedString, Window,
 };
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
@@ -69,22 +70,44 @@ impl PlayerWindow {
 
 impl Render for PlayerWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let player = self.player.read(cx);
-        let top = player.top_inset();
+        let (top, snow_visible, rage, scares) = {
+            let player = self.player.read(cx);
+            (
+                player.top_inset(),
+                player.snow_visible,
+                player.garland.cat_rage(),
+                player.garland.cat_scare_count(),
+            )
+        };
+        let enraged = !matches!(rage, crate::garland::CatRage::Calm);
         let root = div().relative().size_full();
         // GPUI replays ordinary hitboxes from a cached view, but it registers
         // native window controls only during paint. Keep them outside the cache.
         // The bulbs and cat occlude the drag area where they are interactive.
         #[cfg(windows)]
         let root = root.child(crate::desktop::drag_area(top));
-        let root = if player.snow_visible {
-            root.child(self.player.clone().cached(gpui::StyleRefinement::default().size_full()))
-                .when(window.is_visible(), |d| {
-                    d.child(crate::snow::render_snowfall(self.snow_start, top))
-                })
+        let root = if snow_visible {
+            let root = if enraged {
+                // Skip view caching during cat rage so VSync drives slashes & live glitch vibration.
+                root.child(self.player.clone())
+            } else {
+                root.child(
+                    self.player
+                        .clone()
+                        .cached(gpui::StyleRefinement::default().size_full()),
+                )
+            };
+            root.when(window.is_visible(), |d| {
+                d.child(crate::snow::render_snowfall(self.snow_start, top))
+            })
         } else {
             root.child(self.player.clone())
         };
+        // Render cat rage overlay ABOVE snowfall (and below Windows caption controls).
+        let root = root.when_some(
+            NoctuneApp::render_cat_rage_overlay_for(rage, scares, self.player.clone()),
+            |d, overlay| d.child(overlay),
+        );
         #[cfg(windows)]
         let root = root.child(crate::desktop::window_buttons(window.is_maximized()));
         root
@@ -211,7 +234,9 @@ pub struct NoctuneApp {
     // Local cover path + ambient color cache (GPUI renders PathBuf natively on GPU!)
     cover_cache: gpui::Entity<image_cache::LruImageCache>,
     cover_paths: HashMap<String, PathBuf>,
+    cover_path_order: VecDeque<String>,
     cover_ambients: HashMap<String, Hsla>,
+    sampling_ambients: HashSet<String>,
     requested_covers: RefCell<HashSet<String>>,
     pending_covers: RefCell<Vec<String>>,
 
@@ -274,9 +299,12 @@ pub struct NoctuneApp {
     // Auto-Updater
     available_update: Option<updater::UpdateInfo>,
     update_banner_dismissed_ver: Option<String>,
+    last_notified_update_ver: Option<String>,
     update_checking: bool,
     update_progress: Option<f32>,
     update_status_msg: Option<String>,
+    scroll_settings_to_updates: bool,
+    settings_updates_y: Arc<AtomicU32>,
     // Zero-cost Cloud Sync (WebDAV / Yandex.Disk + Nostr NIP-78 E2EE)
     sync_backend: noctune_cache::CloudSyncBackend,
     sync_auto: bool,
@@ -508,7 +536,9 @@ impl NoctuneApp {
             lyrics_error: None,
             cover_cache,
             cover_paths: HashMap::new(),
+            cover_path_order: VecDeque::new(),
             cover_ambients: HashMap::new(),
+            sampling_ambients: HashSet::new(),
             requested_covers: RefCell::new(HashSet::new()),
             pending_covers: RefCell::new(Vec::new()),
             ui_scale: core.state.read().settings.ui_scale.clamp(0.75, 1.50),
@@ -570,9 +600,12 @@ impl NoctuneApp {
             toast_anim: 0.0,
             available_update: None,
             update_banner_dismissed_ver: None,
+            last_notified_update_ver: None,
             update_checking: false,
             update_progress: None,
             update_status_msg: None,
+            scroll_settings_to_updates: false,
+            settings_updates_y: Arc::new(AtomicU32::new(f32::NAN.to_bits())),
             sync_backend: init_sync.backend,
             sync_auto: init_sync.auto_sync,
             sync_profile: init_sync.sync_profile,
@@ -738,25 +771,22 @@ impl NoctuneApp {
 
                 let ok = this.update(cx, |this, cx| {
                     let mut dirty = !notifs.is_empty();
-                    if now.duration_since(last_calendar_check) >= Duration::from_secs(1) {
-                        last_calendar_check = now;
-                        dirty |= this.refresh_holiday_event();
-                    }
-                    let mut library_notif = false;
-                    for n in notifs {
-                        if matches!(
+                    let library_notif = notifs.iter().any(|n| {
+                        matches!(
                             n,
                             CoreNotification::LibraryUpdated
                                 | CoreNotification::AuthReady(_)
                                 | CoreNotification::AccountUpdated(_)
                                 | CoreNotification::YnisonUpdated(_)
-                        ) {
-                            library_notif = true;
-                        }
-                        this.handle_notification(n, cx);
-                    }
+                        )
+                    });
+                    let has_cloud_sync_notif = notifs
+                        .iter()
+                        .any(|n| matches!(n, CoreNotification::CloudSyncUpdated(_)));
+                    let prev_cloud_syncing = this.ui.cloud_sync.syncing;
 
-                    // 1. Sync authoritative core state without deep-cloning 700+ library tracks on every tick!
+                    // 1. Sync authoritative core state BEFORE processing notifications so
+                    // CoverReady / TrackCreditsLoaded always observe the new `current_track` & `account`.
                     let snap = this.core.state.read();
                     let cur_id = snap.current_track.as_ref().map(|t| t.id.clone());
                     let vol_pct = (snap.volume * 100.0).round() as u32;
@@ -765,6 +795,13 @@ impl NoctuneApp {
                     let playing = snap.is_playing;
 
                     let track_changed = cur_id != last_track_id;
+                    let wave_params_changed =
+                        snap.wave_track_params.len() != this.ui.wave_track_params.len()
+                            || (track_changed
+                                && cur_id.as_deref().is_some_and(|id| {
+                                    snap.wave_track_params.get(id).and_then(|p| p.bpm)
+                                        != this.ui.wave_track_params.get(id).and_then(|p| p.bpm)
+                                }));
                     let library_changed = library_notif
                         || snap.liked_ids.len() != this.ui.liked_ids.len()
                         || snap.disliked_ids.len() != this.ui.disliked_ids.len()
@@ -790,6 +827,7 @@ impl NoctuneApp {
                         dirty = true;
                     } else if playing != last_playing
                         || track_changed
+                        || wave_params_changed
                         || vol_pct != last_vol_pct
                         || queue_changed
                         || snap.muted != this.ui.muted
@@ -860,6 +898,9 @@ impl NoctuneApp {
                         if snap.dj_analyses.len() != this.ui.dj_analyses.len() {
                             this.ui.dj_analyses = snap.dj_analyses.clone();
                         }
+                        if wave_params_changed {
+                            this.ui.wave_track_params = snap.wave_track_params.clone();
+                        }
                         if snap.ai_injected_ids.len() != this.ui.ai_injected_ids.len() {
                             this.ui.ai_injected_ids = snap.ai_injected_ids.clone();
                         }
@@ -922,6 +963,11 @@ impl NoctuneApp {
                     }
                     drop(snap);
 
+                    if has_cloud_sync_notif {
+                        // Preserve pre-sync flag so CloudSyncUpdated detects `syncing: true -> false`.
+                        this.ui.cloud_sync.syncing = prev_cloud_syncing;
+                    }
+
                     if track_changed {
                         this.playback_clock = Default::default();
                         this.track_swap_anim = 0.0;
@@ -933,6 +979,16 @@ impl NoctuneApp {
                         this.lyrics_translating = false;
                         this.track_credits.clear();
                         this.track_credits_id = None;
+                        this.ensure_ambient_for_current_track(cx);
+                    }
+
+                    if now.duration_since(last_calendar_check) >= Duration::from_secs(1) {
+                        last_calendar_check = now;
+                        dirty |= this.refresh_holiday_event();
+                    }
+
+                    for n in notifs {
+                        this.handle_notification(n, cx);
                     }
 
                     // Passive seekbar/clock tick when VSync animations are idle (~4 Hz while playing, ~12.5 Hz if lights, ~3 Hz on Home tree).
@@ -1249,7 +1305,7 @@ impl NoctuneApp {
 
     fn current_ambient(&self) -> Option<Hsla> {
         let cur = self.ui.current_track.as_ref()?;
-        for size in [400, 300, 200, 100] {
+        for size in [600, 400, 300, 200, 100] {
             if let Some(u) = cur.cover_url(size)
                 && let Some(&c) = self.cover_ambients.get(&u) {
                     return Some(c);
@@ -1577,7 +1633,7 @@ impl NoctuneApp {
             self.tree_visible = tree;
             if !tree {
                 self.holiday_tree_hover = None;
-            } else if !self.holiday_tree_loaded {
+            } else if !self.holiday_tree_loaded && !self.auth_required && self.page == Page::Home {
                 self.core
                     .load_holiday_tree_artists(crate::holiday_tree::MAX_ORNAMENTS);
             }
@@ -1601,13 +1657,24 @@ impl NoctuneApp {
         self.viewport_w.max(0.0)
     }
 
+    fn lights_right_reserved(&self) -> f32 {
+        #[cfg(windows)]
+        {
+            crate::desktop::CONTROLS_WIDTH
+        }
+        #[cfg(not(windows))]
+        {
+            0.0
+        }
+    }
+
     pub(super) fn is_ambient_cover_url(&self, url: &str) -> bool {
-        let track_match = self.ui.current_track.as_ref().is_some_and(|tr| {
-            [600, 400, 300, 200]
-                .iter()
-                .any(|&sz| tr.cover_url(sz).as_deref() == Some(url))
-        });
-        if track_match {
+        if self
+            .ui
+            .current_track
+            .as_ref()
+            .is_some_and(|tr| is_track_ambient_cover_url(tr, url))
+        {
             return true;
         }
         if self
@@ -1655,6 +1722,8 @@ impl NoctuneApp {
         }
         let info_install = info.clone();
         let ver_dismiss = info.version.clone();
+        let ver_details_dismiss = info.version.clone();
+        let details_release_url = update_release_url(&info.tag);
         let ver_label = format!("Вышла новая версия v{}", info.version);
         let prog = self.update_progress;
         let top_offset = self.top_inset() + 12.0;
@@ -1743,7 +1812,7 @@ impl NoctuneApp {
                             .child(
                                 div()
                                     .h_full()
-                                    .w(px(322.0 * p.clamp(0.0, 1.0)))
+                                    .w(relative(p.clamp(0.0, 1.0)))
                                     .rounded_full()
                                     .bg(theme::accent_gold()),
                             ),
@@ -1767,9 +1836,17 @@ impl NoctuneApp {
                                 .text_color(theme::text_secondary())
                                 .bg(theme::bg_chip())
                                 .hover(|s| s.bg(theme::bg_chip_hover()).text_color(theme::white()))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    if !this.auth_required {
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if this.auth_required {
+                                        cx.open_url(&details_release_url);
+                                    } else {
+                                        this.update_banner_dismissed_ver =
+                                            Some(ver_details_dismiss.clone());
+                                        this.settings_updates_y
+                                            .store(f32::NAN.to_bits(), Ordering::Relaxed);
                                         this.navigate(Page::Settings, cx);
+                                        this.scroll_settings_to_updates = true;
+                                        cx.notify();
                                     }
                                 }))
                                 .child("Подробнее"),
@@ -1788,9 +1865,16 @@ impl NoctuneApp {
                                     .text_color(theme::text_on_accent())
                                     .hover(|s| s.bg(theme::accent_gold_hover()))
                                     .on_click(cx.listener(move |this, _, _, cx| {
+                                        if this.update_progress.is_some() {
+                                            return;
+                                        }
+                                        this.update_progress = Some(0.0);
+                                        this.update_status_msg = Some(format!(
+                                            "Скачиваю {}...",
+                                            info_install.asset_name
+                                        ));
                                         let c = this.core.clone();
                                         let info = info_install.clone();
-                                        this.update_progress = Some(0.0);
                                         this.rt.spawn(async move {
                                             c.install_update(info).await;
                                         });
@@ -1804,19 +1888,21 @@ impl NoctuneApp {
         )
     }
 
-    fn render_cat_rage_overlay(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
-        let rage = self.garland.cat_rage();
-        let (slashing_t, shattered_t, seed) = match rage {
+    fn render_cat_rage_overlay_for(
+        rage: crate::garland::CatRage,
+        scares: u32,
+        player: gpui::Entity<NoctuneApp>,
+    ) -> Option<gpui::AnyElement> {
+        let (slashing_t, shattered_t, shattered_elapsed, seed) = match rage {
             crate::garland::CatRage::Calm => return None,
             crate::garland::CatRage::Slashing { elapsed, seed } => {
-                ((elapsed / 1.35).clamp(0.0, 1.0), 0.0f32, seed)
+                ((elapsed / 1.35).clamp(0.0, 1.0), 0.0f32, 0.0f32, seed)
             }
             crate::garland::CatRage::Shattered { elapsed, seed } => {
-                (1.0f32, (elapsed / 0.85).clamp(0.15, 1.0), seed)
+                (1.0f32, (elapsed / 0.85).clamp(0.15, 1.0), elapsed, seed)
             }
         };
-        let scares = self.garland.cat_scare_count();
-        let show_recovery = shattered_t >= 0.35;
+        let show_recovery = crate::garland::cat_rage_shows_recovery(rage);
 
         Some(
             div()
@@ -1858,19 +1944,34 @@ impl NoctuneApp {
                                     rgba(0xffffff2c),
                                 ];
                                 let strip_count = (28.0 + shattered_t * 28.0) as usize;
+                                let jitter_tick = (shattered_elapsed * 18.0).floor() as u64;
                                 for i in 0..strip_count {
                                     let sy = next_f() * h;
                                     let sh = 6.0 + next_f() * 34.0;
-                                    let sx = (next_f() - 0.15) * w * 0.9;
+                                    let base_sx = (next_f() - 0.15) * w * 0.9;
                                     let sw = w * (0.18 + next_f() * 0.65);
                                     let col = palette[i % palette.len()];
+                                    let phase =
+                                        shattered_elapsed * (3.2 + (i % 5) as f32 * 0.85) + i as f32 * 1.7;
+                                    let micro_wave = phase.sin() * (1.8 + (i % 3) as f32 * 0.9);
+                                    let twitch_hash = (seed
+                                        ^ jitter_tick.wrapping_mul(0x9e37_79b9)
+                                        ^ (i as u64).wrapping_mul(0x517c_c1b7))
+                                    .rotate_left(13);
+                                    let twitch = if (twitch_hash & 0x1f) == 0 {
+                                        (((twitch_hash >> 8) & 0xff) as f32 / 255.0 - 0.5) * 18.0
+                                    } else {
+                                        0.0
+                                    };
+                                    let sx = base_sx + (micro_wave + twitch) * shattered_t;
                                     window.paint_quad(
                                         fill(rect(sx, sy, sw, sh), col).corner_radii(px(2.0)),
                                     );
                                     // Offset chromatic tear edge
                                     if i % 3 == 0 {
+                                        let tear_dx = 8.0 + phase.cos() * 3.0;
                                         window.paint_quad(fill(
-                                            rect(sx + 8.0, sy + sh * 0.4, sw * 0.85, 2.0),
+                                            rect(sx + tear_dx, sy + sh * 0.4, sw * 0.85, 2.0),
                                             rgba(0xff2a4a99),
                                         ));
                                     }
@@ -2003,11 +2104,15 @@ impl NoctuneApp {
                                             .text_sm()
                                             .font_weight(FontWeight::BOLD)
                                             .hover(|s| s.bg(theme::accent_gold_hover()))
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.garland.appease_cat();
-                                                this.show_toast("Кот принял рыбку и починил интерфейс");
-                                                cx.notify();
-                                            }))
+                                            .on_click(move |_, _, cx| {
+                                                player.update(cx, |this, cx| {
+                                                    this.garland.appease_cat();
+                                                    this.show_toast(
+                                                        "Кот принял рыбку и починил интерфейс",
+                                                    );
+                                                    cx.notify();
+                                                });
+                                            })
                                             .child("Извиниться и дать рыбку"),
                                     ),
                             ),
@@ -2019,7 +2124,12 @@ impl NoctuneApp {
 
     fn with_garland(&self, root: gpui::Div, cx: &mut Context<Self>) -> gpui::Div {
         root.when(self.lights_visible, |d| {
-            d.child(self.garland.render(self.lights_width(), |app| &mut app.garland, cx))
+            d.child(self.garland.render(
+                self.lights_width(),
+                self.lights_right_reserved(),
+                |app| &mut app.garland,
+                cx,
+            ))
         })
     }
 
@@ -2116,6 +2226,28 @@ impl NoctuneApp {
 
         if self.ui.is_playing || animating || (self.tree_visible && self.page == Page::Home) {
             self.anim_clock = (self.anim_clock + dt) % 628.3185;
+        }
+
+        if self.scroll_settings_to_updates {
+            if self.page != Page::Settings {
+                self.scroll_settings_to_updates = false;
+            } else {
+                let anchor_y = f32::from_bits(self.settings_updates_y.load(Ordering::Relaxed));
+                if anchor_y.is_finite() {
+                    let max_y = f32::from(self.center_scroll.max_offset().y).max(0.0);
+                    if max_y > 0.5 {
+                        let vp_top = f32::from(self.center_scroll.bounds().top());
+                        let cur_y = f32::from(self.center_scroll.offset().y);
+                        let target =
+                            compute_scroll_target_for_anchor(cur_y, vp_top, anchor_y, max_y, 24.0);
+                        self.center_scroll.scroll_to_smooth(target);
+                        animating = true;
+                    }
+                    self.scroll_settings_to_updates = false;
+                } else {
+                    animating = true;
+                }
+            }
         }
 
         // 2. Smooth inertial VSync scrolling across ALL scrollable panels, shelves & popovers
@@ -2215,10 +2347,17 @@ impl NoctuneApp {
                 .filter(|a| a.bpm > 0.0);
             let beat_phase =
                 dj_analysis.map(|a| (self.live_pos_secs - a.beat_offset_secs) * f64::from(a.bpm) / 60.0);
-            let bpm = dj_analysis.map(|a| a.bpm);
+            let wave_bpm = self.ui.current_track.as_ref().and_then(|track| {
+                self.ui
+                    .wave_track_params
+                    .get(&track.id)
+                    .and_then(|p| p.bpm)
+            });
+            let bpm = resolve_garland_bpm(dj_analysis.map(|a| a.bpm), wave_bpm);
             self.garland.set_cat_coat(self.ui.settings.holiday_cat_coat);
             let _ = self.garland.step_audio(crate::garland::GarlandInput {
                 width: self.lights_width(),
+                right_reserved: self.lights_right_reserved(),
                 dt,
                 ambient: self.current_ambient(),
                 rms,
@@ -2490,8 +2629,7 @@ impl Render for NoctuneApp {
                 .when_some(self.toast_text.clone(), |d, msg| {
                     let b = 24.0 - (1.0 - toast_ease) * 16.0;
                     d.child(render_toast_banner(b, msg, cx))
-                })
-                .when_some(self.render_cat_rage_overlay(cx), |d, rage| d.child(rage));
+                });
             return auth;
         }
 
@@ -2873,12 +3011,104 @@ impl Render for NoctuneApp {
             .when_some(self.render_update_banner(cx), |d, banner| d.child(banner))
             .when_some(self.toast_text.clone(), |d, msg| {
                 d.child(render_toast_banner(toast_bottom, msg, cx))
-            })
-            .when_some(self.render_cat_rage_overlay(cx), |d, rage| d.child(rage));
+            });
 
         // Kick off fetching for any newly rendered uncached covers immediately!
         self.flush_pending_covers();
         elem
+    }
+}
+
+fn is_track_ambient_cover_url(track: &Track, url: &str) -> bool {
+    [600, 400, 300, 200, 100]
+        .iter()
+        .any(|&sz| track.cover_url(sz).as_deref() == Some(url))
+}
+
+fn resolve_garland_bpm(dj_bpm: Option<f32>, wave_bpm: Option<f32>) -> Option<f32> {
+    dj_bpm
+        .filter(|b| b.is_finite() && *b > 0.0)
+        .or_else(|| wave_bpm.filter(|b| b.is_finite() && *b > 0.0))
+}
+
+fn update_release_url(tag: &str) -> String {
+    format!("https://github.com/{}/releases/tag/{tag}", updater::GITHUB_REPO)
+}
+
+fn compute_scroll_target_for_anchor(
+    cur_y: f32,
+    vp_top: f32,
+    anchor_screen_y: f32,
+    max_y: f32,
+    top_padding: f32,
+) -> f32 {
+    (cur_y - (anchor_screen_y - vp_top) + top_padding).clamp(-max_y.max(0.0), 0.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        compute_scroll_target_for_anchor, is_track_ambient_cover_url, resolve_garland_bpm,
+        update_release_url,
+    };
+    use noctune_api::Track;
+
+    #[test]
+    fn ambient_cover_url_matches_all_supported_sizes_including_100() {
+        let track = Track {
+            id: "42".into(),
+            cover_uri: Some("avatars.yandex.net/get-music-content/1/2/%%".into()),
+            ..Default::default()
+        };
+        for sz in [600, 400, 300, 200, 100] {
+            let url = track.cover_url(sz).expect("cover url");
+            assert!(
+                is_track_ambient_cover_url(&track, &url),
+                "expected size {sz} to match ambient cover URL"
+            );
+        }
+        assert!(!is_track_ambient_cover_url(
+            &track,
+            "https://avatars.yandex.net/get-music-content/other/300x300"
+        ));
+    }
+
+    #[test]
+    fn garland_bpm_falls_back_to_wave_track_params_when_dj_analysis_missing() {
+        assert_eq!(resolve_garland_bpm(Some(142.0), Some(128.0)), Some(142.0));
+        assert_eq!(resolve_garland_bpm(None, Some(165.0)), Some(165.0));
+        assert_eq!(resolve_garland_bpm(Some(0.0), Some(150.0)), Some(150.0));
+        assert_eq!(resolve_garland_bpm(None, Some(f32::NAN)), None);
+        assert_eq!(resolve_garland_bpm(None, None), None);
+    }
+
+    #[test]
+    fn update_release_url_uses_github_repo_and_tag() {
+        assert_eq!(
+            update_release_url("v1.9.0"),
+            format!(
+                "https://github.com/{}/releases/tag/v1.9.0",
+                noctune_core::updater::GITHUB_REPO
+            )
+        );
+    }
+
+    #[test]
+    fn scroll_target_for_anchor_is_invariant_to_current_scroll_offset() {
+        // Viewport top at 100, updates card at content_y = 950, max_y = 1200, pad = 24
+        let from_top = compute_scroll_target_for_anchor(0.0, 100.0, 1050.0, 1200.0, 24.0);
+        let from_mid = compute_scroll_target_for_anchor(-400.0, 100.0, 650.0, 1200.0, 24.0);
+        assert!((from_top - (-926.0)).abs() < 0.01);
+        assert!((from_mid - (-926.0)).abs() < 0.01);
+        // Clamps to [-max_y, 0.0]
+        assert_eq!(
+            compute_scroll_target_for_anchor(0.0, 100.0, 2000.0, 1200.0, 24.0),
+            -1200.0
+        );
+        assert_eq!(
+            compute_scroll_target_for_anchor(0.0, 100.0, 110.0, 1200.0, 24.0),
+            0.0
+        );
     }
 }
 

@@ -2,10 +2,11 @@ use super::NoctuneApp;
 use super::types::*;
 use crate::theme::{self};
 use crate::widgets::{bar_slider, macos_toggle};
-use gpui::{Context, FontWeight, SharedString, div, prelude::*, px, relative, rgb, rgba};
+use gpui::{Context, FontWeight, SharedString, canvas, div, prelude::*, px, relative, rgb, rgba};
 use noctune_api::AudioQuality;
 use noctune_cache::CloudSyncBackend;
 use noctune_core::updater;
+use std::sync::atomic::Ordering;
 
 impl NoctuneApp {
     pub(super) fn discord_option(
@@ -1510,14 +1511,30 @@ impl NoctuneApp {
                     }),
             )
             .child(self.render_cloud_sync_card(cx))
-            .child(
+            .child({
+                let updates_y = self.settings_updates_y.clone();
                 div()
+                    .id("settings_updates_section")
+                    .relative()
                     .p_5()
                     .rounded(px(10.))
                     .bg(theme::bg_card())
                     .flex()
                     .flex_col()
                     .gap_3()
+                    .child(
+                        canvas(
+                            move |bounds, _, _| {
+                                updates_y
+                                    .store(f32::from(bounds.origin.y).to_bits(), Ordering::Relaxed);
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size(px(1.0)),
+                    )
                     .child(
                         div()
                             .flex()
@@ -1639,8 +1656,8 @@ impl NoctuneApp {
                                         .bg(theme::accent_gold()),
                                 ),
                         )
-                    }),
-            )
+                    })
+            })
             .child(
                 div()
                     .p_5()
@@ -1719,7 +1736,9 @@ impl NoctuneApp {
                                                     match res {
                                                         Ok(()) => {
                                                             this.cover_paths.clear();
+                                                            this.cover_path_order.clear();
                                                             this.cover_ambients.clear();
+                                                            this.sampling_ambients.clear();
                                                             this.requested_covers
                                                                 .borrow_mut()
                                                                 .clear();
