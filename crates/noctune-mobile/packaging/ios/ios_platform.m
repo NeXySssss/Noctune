@@ -3,11 +3,194 @@
 #import <QuartzCore/QuartzCore.h>
 #import <UIKit/UIKit.h>
 #import <UserNotifications/UserNotifications.h>
+#import <objc/runtime.h>
 #include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+
+// -----------------------------------------------------------------------------
+// iOS 27+ UIScene Lifecycle Bridge for Makepad UIKit HAL
+//
+// iOS 27 SDK enforces UIScene adoption at launch (SIGTRAP in
+// ___UIApplicationEvaluateRuntimeIssueForNoSceneLifecycleAdoption if
+// UIApplicationSceneManifest is missing). Makepad creates a legacy UIWindow
+// with HalViewController in application:didFinishLaunchingWithOptions: and
+// expects UIApplicationDelegate lifecycle callbacks (active/resign/fg/bg/url).
+// NoctuneSceneDelegate adopts UIWindowSceneDelegate, binds Makepad's UIWindow
+// onto the connected UIWindowScene, and forwards all scene lifecycle events.
+// -----------------------------------------------------------------------------
+
+@class NoctuneSceneDelegate;
+
+static __weak UIWindow *g_makepad_window = nil;
+static __weak UIWindowScene *g_active_window_scene = nil;
+static __weak NoctuneSceneDelegate *g_scene_delegate = nil;
+
+@interface NoctuneSceneDelegate : UIResponder <UIWindowSceneDelegate>
+@property (strong, nonatomic) UIWindow *window;
+@end
+
+static void noctune_attach_window_to_scene(UIWindow *win, UIWindowScene *ws) {
+    if (!win || !ws) return;
+    if (win.windowScene != ws) {
+        win.windowScene = ws;
+    }
+    CGRect bounds = ws.coordinateSpace.bounds;
+    if (!CGRectIsEmpty(bounds) && !CGRectEqualToRect(win.frame, bounds)) {
+        win.frame = bounds;
+    }
+    if (g_scene_delegate && g_scene_delegate.window != win) {
+        g_scene_delegate.window = win;
+    }
+    [win makeKeyAndVisible];
+}
+
+static void noctune_install_window_swizzle(void) {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        Class cls = [UIWindow class];
+        Method orig = class_getInstanceMethod(cls, @selector(setRootViewController:));
+        Method swiz = class_getInstanceMethod(cls, @selector(noctune_setRootViewController:));
+        if (orig && swiz) {
+            method_exchangeImplementations(orig, swiz);
+        }
+    });
+}
+
+@implementation UIWindow (NoctuneSceneBridge)
+
++ (void)load {
+    noctune_install_window_swizzle();
+}
+
+- (void)noctune_setRootViewController:(UIViewController *)rootViewController {
+    [self noctune_setRootViewController:rootViewController];
+    if (rootViewController != nil) {
+        NSString *clsName = NSStringFromClass([rootViewController class]);
+        if ([clsName isEqualToString:@"HalViewController"]) {
+            g_makepad_window = self;
+            if (g_active_window_scene != nil) {
+                noctune_attach_window_to_scene(self, g_active_window_scene);
+            }
+        }
+    }
+}
+
+@end
+
+@implementation NoctuneSceneDelegate
+
+- (void)scene:(UIScene *)scene
+willConnectToSession:(UISceneSession *)session
+      options:(UISceneConnectionOptions *)connectionOptions {
+    (void)session;
+    if (![scene isKindOfClass:[UIWindowScene class]]) return;
+    UIWindowScene *ws = (UIWindowScene *)scene;
+    g_active_window_scene = ws;
+    g_scene_delegate = self;
+
+    if (g_makepad_window != nil) {
+        noctune_attach_window_to_scene(g_makepad_window, ws);
+    }
+
+    if (connectionOptions.URLContexts.count > 0) {
+        [self scene:scene openURLContexts:connectionOptions.URLContexts];
+    }
+}
+
+- (void)sceneWillEnterForeground:(UIScene *)scene {
+    if ([scene isKindOfClass:[UIWindowScene class]]) {
+        UIWindowScene *ws = (UIWindowScene *)scene;
+        g_active_window_scene = ws;
+        if (g_makepad_window != nil) {
+            noctune_attach_window_to_scene(g_makepad_window, ws);
+        }
+    }
+    UIApplication *app = [UIApplication sharedApplication];
+    id<UIApplicationDelegate> del = app.delegate;
+    if ([del respondsToSelector:@selector(applicationWillEnterForeground:)]) {
+        [del applicationWillEnterForeground:app];
+    }
+}
+
+- (void)sceneDidBecomeActive:(UIScene *)scene {
+    if ([scene isKindOfClass:[UIWindowScene class]]) {
+        UIWindowScene *ws = (UIWindowScene *)scene;
+        g_active_window_scene = ws;
+        if (g_makepad_window != nil) {
+            noctune_attach_window_to_scene(g_makepad_window, ws);
+            if (g_makepad_window.rootViewController) {
+                [g_makepad_window.rootViewController viewSafeAreaInsetsDidChange];
+            }
+        }
+    }
+    UIApplication *app = [UIApplication sharedApplication];
+    id<UIApplicationDelegate> del = app.delegate;
+    if ([del respondsToSelector:@selector(applicationDidBecomeActive:)]) {
+        [del applicationDidBecomeActive:app];
+    }
+}
+
+- (void)sceneWillResignActive:(UIScene *)scene {
+    (void)scene;
+    UIApplication *app = [UIApplication sharedApplication];
+    id<UIApplicationDelegate> del = app.delegate;
+    if ([del respondsToSelector:@selector(applicationWillResignActive:)]) {
+        [del applicationWillResignActive:app];
+    }
+}
+
+- (void)sceneDidEnterBackground:(UIScene *)scene {
+    (void)scene;
+    UIApplication *app = [UIApplication sharedApplication];
+    id<UIApplicationDelegate> del = app.delegate;
+    if ([del respondsToSelector:@selector(applicationDidEnterBackground:)]) {
+        [del applicationDidEnterBackground:app];
+    }
+}
+
+- (void)scene:(UIScene *)scene openURLContexts:(NSSet<UIOpenURLContext *> *)URLContexts {
+    (void)scene;
+    UIApplication *app = [UIApplication sharedApplication];
+    id<UIApplicationDelegate> del = app.delegate;
+    if (![del respondsToSelector:@selector(application:openURL:options:)]) {
+        return;
+    }
+    for (UIOpenURLContext *ctx in URLContexts) {
+        if (ctx.URL) {
+            [del application:app openURL:ctx.URL options:@{}];
+        }
+    }
+}
+
+- (void)windowScene:(UIWindowScene *)windowScene
+didUpdateCoordinateSpace:(id<UICoordinateSpace>)previousCoordinateSpace
+interfaceOrientation:(UIInterfaceOrientation)previousInterfaceOrientation
+    traitCollection:(UITraitCollection *)previousTraitCollection {
+    (void)previousCoordinateSpace;
+    (void)previousInterfaceOrientation;
+    (void)previousTraitCollection;
+    if (g_makepad_window != nil && g_makepad_window.windowScene == windowScene) {
+        CGRect bounds = windowScene.coordinateSpace.bounds;
+        if (!CGRectIsEmpty(bounds)) {
+            g_makepad_window.frame = bounds;
+        }
+        if (g_makepad_window.rootViewController) {
+            [g_makepad_window.rootViewController viewSafeAreaInsetsDidChange];
+        }
+    }
+}
+
+@end
+
+// Keep NoctuneSceneDelegate & UIWindow swizzle alive under -Wl,-dead_strip
+__attribute__((constructor, used))
+static void noctune_retain_scene_delegate_class(void) {
+    (void)[NoctuneSceneDelegate class];
+    noctune_install_window_swizzle();
+}
 
 typedef void (*NoctuneIosPermCallback)(const char *permission, bool granted);
 typedef void (*NoctuneIosNotifStatusCallback)(int32_t status);
@@ -176,6 +359,8 @@ static NoctuneIosVoidCallback g_mem_warning_cb = NULL;
 static id g_mem_warning_observer = nil;
 
 void noctune_ios_register_memory_warning(NoctuneIosVoidCallback cb) {
+    (void)[NoctuneSceneDelegate class];
+    noctune_install_window_swizzle();
     g_mem_warning_cb = cb;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
