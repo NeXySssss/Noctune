@@ -17,7 +17,7 @@ script_mod! {
             ClassicScreenTitle{ text: "Очередь" }
             btn_queue_dj := ClassicHeaderIcon{
                 width: 80
-                dj_btn_label := Label{ padding: 0 text: "Сведение" draw_text.color: #xffe1a6 draw_text.text_style: theme.font_bold{font_size: 12.0} }
+                dj_btn_label := Label{ padding: 0 text: "Сведение" draw_text.color: #xffe1a6 draw_text.text_style: theme.font_bold{font_size: 9.0} }
                 press_pad.a11y_name: "Настройки сведения"
             }
             btn_queue_more := ClassicHeaderIcon{
@@ -63,12 +63,12 @@ script_mod! {
                             queue_now_title := Label{
                                 width: Fill padding: 0 max_lines: 1 text_overflow: Ellipsis
                                 text: "" draw_text.color: #xfffff4
-                                draw_text.text_style: theme.font_bold{font_size: 15.0}
+                                draw_text.text_style: theme.font_bold{font_size: 11.25}
                             }
                             queue_now_artist := Label{
                                 width: Fill padding: 0 max_lines: 1 text_overflow: Ellipsis
                                 text: "" draw_text.color: #xd7c9b9
-                                draw_text.text_style: theme.font_regular{font_size: 13.0}
+                                draw_text.text_style: theme.font_regular{font_size: 9.75}
                             }
                         }
                     }

@@ -35,12 +35,12 @@ script_mod! {
                 action_title := Label{
                     width: Fill padding: 0 max_lines: 2 text_overflow: Ellipsis
                     text: "" draw_text.color: #xffffff
-                    draw_text.text_style: theme.font_bold{font_size: 21.0}
+                    draw_text.text_style: theme.font_bold{font_size: 15.75}
                 }
                 action_artist := Label{
                     width: Fill padding: 0 max_lines: 1 text_overflow: Ellipsis
                     text: "" draw_text.color: #xb7b4cd
-                    draw_text.text_style: theme.font_regular{font_size: 15.0}
+                    draw_text.text_style: theme.font_regular{font_size: 11.25}
                 }
                 btn_send_jam := ClassicVioletBtn{ visible: false width: Fill height: 50 content.label.text: "Добавить в Jam" }
                 btn_next_up := ClassicAccentBtn{ width: Fill height: 50 content.label.text: "Играть следующим" }
@@ -77,59 +77,7 @@ script_mod! {
                 max_lines: 2 text_overflow: Ellipsis
                 text: ""
                 draw_text.color: #xf5f5f7
-                draw_text.text_style: theme.font_regular{font_size: 12.5}
-            }
-        }
-    }
-
-    mod.widgets.ClassicAuthOverlay = SolidView{
-        visible: false
-        width: Fill height: Fill
-        flow: Down spacing: 16
-        align: Center
-        draw_bg.color: #x000000
-        padding: Inset{
-            left: mod.widgets.SAFE_INSET_PAD_LEFT + 22.0
-            right: mod.widgets.SAFE_INSET_PAD_RIGHT + 22.0
-            top: mod.widgets.SAFE_INSET_PAD_TOP + 32.0
-            bottom: mod.widgets.SAFE_INSET_PAD_BOTTOM + 32.0
-        }
-
-        auth_card := RoundedView{
-            width: Fill height: Fit
-            padding: Inset{left: 20 right: 20 top: 24 bottom: 24}
-            flow: Down spacing: 14
-            draw_bg.color: #x161618
-            draw_bg.border_radius: 8.5
-            draw_bg.border_size: 1.0
-            draw_bg.border_color: #x2c2c38
-
-            Label{
-                padding: 0
-                text: "Noctune"
-                draw_text.color: #xffffff
-                draw_text.text_style: theme.font_bold{font_size: 24.0}
-            }
-            Label{
-                width: Fill padding: 0
-                text: "Подтвердите вход в Яндексе и вернитесь в Noctune. Пароль остаётся у Яндекса."
-                draw_text.color: #xc3c3c9
-                draw_text.text_style: theme.font_regular{font_size: 13.0}
-            }
-            btn_login := ClassicAccentBtn{ width: Fill height: 50 content.label.text: "Войти через Яндекс" }
-            login_hint := Label{
-                width: Fill padding: 0 text: ""
-                draw_text.color: #xffd426
-                draw_text.text_style: theme.font_bold{font_size: 15.0}
-            }
-            btn_local := ClassicSubtleBtn{ visible: false width: Fill height: 48 content.label.text: "Открыть скачанные треки" }
-            btn_open_oauth := ClassicSubtleBtn{ visible: false width: Fill height: 48 content.label.text: "Открыть Яндекс ещё раз" }
-            btn_auth_close := ClassicGlassPill{ visible: false width: Fill height: 48 content.label.text: "Закрыть" press_pad.a11y_name: "Закрыть окно входа" }
-            auth_error := Label{
-                width: Fill padding: 0
-                text: ""
-                draw_text.color: #xff453a
-                draw_text.text_style: theme.font_regular{font_size: 12.5}
+                draw_text.text_style: theme.font_regular{font_size: 9.5}
             }
         }
     }
@@ -166,7 +114,7 @@ script_mod! {
                 choice_title := Label{
                     width: Fill padding: 0 max_lines: 1 text_overflow: Ellipsis
                     text: "" draw_text.color: #xfff8ff
-                    draw_text.text_style: theme.font_bold{font_size: 17.0}
+                    draw_text.text_style: theme.font_bold{font_size: 12.75}
                 }
                 choice_hint := ClassicNote{}
                 choice_list := mod.widgets.ClassicChoiceList{}
@@ -264,31 +212,5 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
     ui.label(cx, ids!(btn_actions_back.label))
         .set_text_color(cx, palette.text_primary);
 
-    tint(cx, ui.widget(cx, ids!(auth_overlay)), palette.bg_outer);
-    tint_with_border(
-        cx,
-        ui.widget(cx, ids!(auth_card)),
-        palette.bg_card,
-        palette.border_subtle,
-    );
-    tint_with_border(
-        cx,
-        ui.widget(cx, ids!(btn_login)),
-        palette.accent_primary,
-        palette.accent_hover,
-    );
-    ui.label(cx, ids!(btn_login.label))
-        .set_text_color(cx, palette.on_accent);
-    ui.label(cx, ids!(login_hint))
-        .set_text_color(cx, palette.accent_primary);
-    for id in [ids!(btn_local), ids!(btn_open_oauth), ids!(btn_auth_close)] {
-        tint_with_border(
-            cx,
-            ui.widget(cx, id),
-            palette.bg_hover,
-            palette.border_subtle,
-        );
-        ui.label(cx, &[id[0], id!(label)])
-            .set_text_color(cx, palette.text_primary);
-    }
+    super::apply_auth_overlay_palette(ui, cx, palette, true);
 }

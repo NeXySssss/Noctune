@@ -320,6 +320,8 @@ pub struct RenderSnapshot {
     pub queue_index: usize,
     pub current_track_id: Option<String>,
     pub library_empty_message: &'static str,
+    pub library_numbered: bool,
+    pub library_hide_like: bool,
     pub search_in_progress: bool,
     pub search_failed: bool,
     pub search_has_response: bool,
@@ -468,6 +470,8 @@ impl Default for RenderSnapshot {
             queue_index: 0,
             current_track_id: None,
             library_empty_message: "",
+            library_numbered: false,
+            library_hide_like: false,
             search_in_progress: false,
             search_failed: false,
             search_has_response: false,
@@ -536,6 +540,11 @@ pub enum UiAction {
     RemoveOffline(String),
     OpenNotificationsSettings,
     CopyToClipboard(String),
+    PickAuthInterface(MobileInterface),
+    PickAuthAccent(&'static str),
+    CompleteOnboarding,
+    OpenStylePicker,
+    CopyAuthCode,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -625,6 +634,11 @@ pub struct MobileState {
 
     pub auth_visible: bool,
     pub auth_dismissible: bool,
+    pub auth_pick_style: bool,
+    pub auth_busy: bool,
+    pub auth_code: Option<String>,
+    pub auth_copied: bool,
+    pub auth_error: String,
     pub local_access: bool,
     pub confirm_url: Option<String>,
 
@@ -706,6 +720,11 @@ impl Default for MobileState {
             confirm_download_removal: false,
             auth_visible: false,
             auth_dismissible: false,
+            auth_pick_style: false,
+            auth_busy: false,
+            auth_code: None,
+            auth_copied: false,
+            auth_error: String::new(),
             local_access: false,
             confirm_url: None,
             search_query: String::new(),
@@ -1342,6 +1361,11 @@ impl MobileState {
         snap.search_entries = Arc::new(search);
         snap.search_has_response = self.search_resp.is_some();
         snap.library_entries = Arc::new(lib);
+        snap.library_numbered = self.opened_playlist.is_some();
+        snap.library_hide_like = self.opened_playlist.is_none()
+            && self.opened_artist.is_none()
+            && self.folder.is_none()
+            && self.lib_sub == LibrarySubTab::Likes;
         snap.queue_entries = Arc::new(queue);
         snap.queue_index = st.queue_index;
         snap.queue_show_played = self.queue_show_played;

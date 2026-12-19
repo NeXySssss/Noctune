@@ -33,7 +33,7 @@ script_mod! {
                 padding: Inset{left: 8}
                 text: "Поиск"
                 draw_text.color: #xf3efe8
-                draw_text.text_style: theme.font_bold{font_size: 28.0}
+                draw_text.text_style: theme.font_bold{font_size: 20.0}
             }
         }
 
@@ -84,8 +84,8 @@ script_mod! {
                 filter_0 := SegChip{
                     idle.base_wrap.visible: false active.base_wrap.visible: false
                     idle.padding: Inset{left: 0 right: 2} active.padding: Inset{left: 0 right: 2}
-                    idle.lbl.draw_text.text_style: theme.font_regular{font_size: 12.0}
-                    active.lbl.draw_text.text_style: theme.font_bold{font_size: 12.0}
+                    idle.lbl.draw_text.text_style: theme.font_regular{font_size: 9.0}
+                    active.lbl.draw_text.text_style: theme.font_bold{font_size: 9.0}
                     idle.lbl.text: "Треки" active.lbl.text: "Треки"
                     press_pad.a11y_name: "Треки"
                 }
@@ -93,8 +93,8 @@ script_mod! {
                 filter_1 := SegChip{
                     idle.base_wrap.visible: false active.base_wrap.visible: false
                     idle.padding: Inset{left: 2 right: 2} active.padding: Inset{left: 2 right: 2}
-                    idle.lbl.draw_text.text_style: theme.font_regular{font_size: 12.0}
-                    active.lbl.draw_text.text_style: theme.font_bold{font_size: 12.0}
+                    idle.lbl.draw_text.text_style: theme.font_regular{font_size: 9.0}
+                    active.lbl.draw_text.text_style: theme.font_bold{font_size: 9.0}
                     idle.lbl.text: "Артисты" active.lbl.text: "Артисты"
                     press_pad.a11y_name: "Артисты"
                 }
@@ -102,8 +102,8 @@ script_mod! {
                 filter_2 := SegChip{
                     idle.base_wrap.visible: false active.base_wrap.visible: false
                     idle.padding: Inset{left: 2 right: 2} active.padding: Inset{left: 2 right: 2}
-                    idle.lbl.draw_text.text_style: theme.font_regular{font_size: 12.0}
-                    active.lbl.draw_text.text_style: theme.font_bold{font_size: 12.0}
+                    idle.lbl.draw_text.text_style: theme.font_regular{font_size: 9.0}
+                    active.lbl.draw_text.text_style: theme.font_bold{font_size: 9.0}
                     idle.lbl.text: "Альбомы" active.lbl.text: "Альбомы"
                     press_pad.a11y_name: "Альбомы"
                 }
@@ -111,8 +111,8 @@ script_mod! {
                 filter_3 := SegChip{
                     idle.base_wrap.visible: false active.base_wrap.visible: false
                     idle.padding: Inset{left: 2 right: 0} active.padding: Inset{left: 2 right: 0}
-                    idle.lbl.draw_text.text_style: theme.font_regular{font_size: 12.0}
-                    active.lbl.draw_text.text_style: theme.font_bold{font_size: 12.0}
+                    idle.lbl.draw_text.text_style: theme.font_regular{font_size: 9.0}
+                    active.lbl.draw_text.text_style: theme.font_bold{font_size: 9.0}
                     idle.lbl.text: "Плейлисты" active.lbl.text: "Плейлисты"
                     press_pad.a11y_name: "Плейлисты"
                 }
@@ -126,7 +126,7 @@ script_mod! {
             max_lines: 1 text_overflow: Ellipsis
             text: ""
             draw_text.color: #x8a8680
-            draw_text.text_style: theme.font_code{font_size: 11.0}
+            draw_text.text_style: theme.font_code{font_size: 8.25}
         }
 
         search_list := SearchList{}

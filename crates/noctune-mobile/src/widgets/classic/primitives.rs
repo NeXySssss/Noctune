@@ -275,7 +275,7 @@ script_mod! {
                 max_lines: 1 text_overflow: Ellipsis
                 text: ""
                 draw_text.color: #xe4e4ec
-                draw_text.text_style: theme.font_regular{font_size: 12.5}
+                draw_text.text_style: theme.font_regular{font_size: 9.5}
             }
         }
         press_pad := mod.widgets.TouchPad{ width: Fill height: Fill radius: 8.0 }
@@ -300,7 +300,7 @@ script_mod! {
                 max_lines: 1 text_overflow: Ellipsis
                 text: ""
                 draw_text.color: #xf2f2f6
-                draw_text.text_style: theme.font_bold{font_size: 13.5}
+                draw_text.text_style: theme.font_bold{font_size: 10.25}
             }
         }
         press_pad := mod.widgets.TouchPad{ width: Fill height: Fill radius: 8.0 }
@@ -325,7 +325,7 @@ script_mod! {
                 max_lines: 1 text_overflow: Ellipsis
                 text: ""
                 draw_text.color: #x08080a
-                draw_text.text_style: theme.font_bold{font_size: 13.5}
+                draw_text.text_style: theme.font_bold{font_size: 10.25}
             }
         }
         press_pad := mod.widgets.TouchPad{ width: Fill height: Fill radius: 8.0 }
@@ -350,7 +350,7 @@ script_mod! {
                 max_lines: 1 text_overflow: Ellipsis
                 text: ""
                 draw_text.color: #xffdc30
-                draw_text.text_style: theme.font_bold{font_size: 13.5}
+                draw_text.text_style: theme.font_bold{font_size: 10.25}
             }
         }
         press_pad := mod.widgets.TouchPad{ width: Fill height: Fill radius: 8.0 }
@@ -375,7 +375,7 @@ script_mod! {
                 max_lines: 1 text_overflow: Ellipsis
                 text: ""
                 draw_text.color: #xf2eefc
-                draw_text.text_style: theme.font_bold{font_size: 13.5}
+                draw_text.text_style: theme.font_bold{font_size: 10.25}
             }
         }
         press_pad := mod.widgets.TouchPad{ width: Fill height: Fill radius: 8.0 }
@@ -400,7 +400,7 @@ script_mod! {
                 max_lines: 1 text_overflow: Ellipsis
                 text: ""
                 draw_text.color: #xffdada
-                draw_text.text_style: theme.font_bold{font_size: 13.5}
+                draw_text.text_style: theme.font_bold{font_size: 10.25}
             }
         }
         press_pad := mod.widgets.TouchPad{ width: Fill height: Fill radius: 8.0 }
@@ -430,7 +430,7 @@ script_mod! {
                 text_overflow: Ellipsis
                 text: ""
                 draw_text.color: #xb8b8c4
-                draw_text.text_style: theme.font_regular{font_size: 12.5}
+                draw_text.text_style: theme.font_regular{font_size: 9.5}
             }
         }
         active := RoundedView{
@@ -448,7 +448,7 @@ script_mod! {
                 text_overflow: Ellipsis
                 text: ""
                 draw_text.color: #xffedc2
-                draw_text.text_style: theme.font_bold{font_size: 12.5}
+                draw_text.text_style: theme.font_bold{font_size: 9.5}
             }
         }
         press_pad := mod.widgets.TouchPad{ width: Fill height: Fill radius: 8.0 }
@@ -475,7 +475,7 @@ script_mod! {
                 padding: 0
                 text: ""
                 draw_text.color: #xb8b8c6
-                draw_text.text_style: theme.font_regular{font_size: 11.5}
+                draw_text.text_style: theme.font_regular{font_size: 8.75}
             }
         }
         active := RoundedView{
@@ -491,7 +491,7 @@ script_mod! {
                 padding: 0
                 text: ""
                 draw_text.color: #xffda8c
-                draw_text.text_style: theme.font_bold{font_size: 11.5}
+                draw_text.text_style: theme.font_bold{font_size: 8.75}
             }
             indicator_wrap := View{
                 width: Fill height: Fill align: Align{x: 0.5 y: 1.0}
@@ -540,7 +540,7 @@ script_mod! {
                 color_empty: #x8e8e9a
                 color_empty_hover: #x8e8e9a
                 color_empty_focus: #x8e8e9a
-                text_style: theme.font_regular{font_size: 14.0}
+                text_style: theme.font_regular{font_size: 10.5}
             }
             draw_cursor +: { color: #xffcc00 }
         }
@@ -554,18 +554,18 @@ script_mod! {
         place := Label{
             width: 22 padding: 0 text: ""
             draw_text.color: #x99999f
-            draw_text.text_style: theme.font_regular{font_size: 13.0}
+            draw_text.text_style: theme.font_regular{font_size: 9.75}
         }
         caption := Label{
             width: Fill padding: 0 text: ""
             max_lines: 2 text_overflow: Ellipsis
             draw_text.color: #xfafafa
-            draw_text.text_style: theme.font_bold{font_size: 14.0}
+            draw_text.text_style: theme.font_bold{font_size: 10.5}
         }
         count := Label{
             width: Fit padding: 0 text: ""
             draw_text.color: #xffdc30
-            draw_text.text_style: theme.font_bold{font_size: 14.0}
+            draw_text.text_style: theme.font_bold{font_size: 10.5}
         }
     }
 
@@ -602,14 +602,14 @@ script_mod! {
                     max_lines: 1 text_overflow: Ellipsis
                     text: ""
                     draw_text.color: #xf5f5f7
-                    draw_text.text_style: theme.font_bold{font_size: 13.0}
+                    draw_text.text_style: theme.font_bold{font_size: 9.75}
                 }
                 subtitle := Label{
                     width: Fill padding: 0
                     max_lines: 1 text_overflow: Ellipsis
                     text: ""
                     draw_text.color: #x99999f
-                    draw_text.text_style: theme.font_regular{font_size: 11.5}
+                    draw_text.text_style: theme.font_regular{font_size: 8.75}
                 }
             }
         }
@@ -617,25 +617,25 @@ script_mod! {
     }
 
     mod.widgets.ClassicTrackAction = View{
-        width: 48 height: 48 flow: Overlay align: Center cursor: MouseCursor.Hand
+        width: 38 height: 48 flow: Overlay align: Center cursor: MouseCursor.Hand
         press_pad := mod.widgets.TouchPad{ width: Fill height: Fill radius: 8.0 }
     }
 
     mod.widgets.ClassicFlatTrackRow = RoundedView{
-        width: Fill height: 72
-        margin: Inset{left: 10 right: 10}
-        padding: Inset{left: 6 right: 2}
+        width: Fill height: 60
+        margin: Inset{left: 6 right: 2}
+        padding: Inset{left: 8 right: 0}
         flow: Right align: Align{y: 0.5}
-        draw_bg.color: #x00000000 draw_bg.border_radius: 8.0
+        draw_bg.color: #x00000000 draw_bg.border_radius: 6.0
         main := View{
             width: Fill height: Fill flow: Overlay cursor: MouseCursor.Hand
             row_content := View{
-                width: Fill height: Fill flow: Right spacing: 10
+                width: Fill height: Fill flow: Right spacing: 12
                 align: Align{y: 0.5}
                 cover_wrap := RoundedView{
-                    width: 48 height: 48 flow: Overlay align: Center padding: 1
+                    width: 46 height: 46 flow: Overlay align: Center padding: 0
                     draw_bg.color: #x18181f
-                    draw_bg.border_radius: 4.0
+                    draw_bg.border_radius: 3.0
                     draw_bg.border_size: 1.0
                     draw_bg.border_color: #x2c2c38
                     disc := View{width: Fit height: Fit mod.widgets.ClassicRecord{}}
@@ -644,30 +644,30 @@ script_mod! {
                     cover := Image{
                         visible: false
                         width: Fill height: Fill fit: ImageFit.CropToFill
-                        draw_bg.border_radius: 3.5
+                        draw_bg.border_radius: 3.0
                     }
                 }
                 info := View{
-                    width: Fill height: Fit flow: Down spacing: 4
+                    width: Fill height: Fit flow: Down spacing: 2
                     title := Label{
-                        width: Fill padding: 0 max_lines: 2 text_overflow: Ellipsis
+                        width: Fill padding: 0 max_lines: 1 text_overflow: Ellipsis
                         text: "" draw_text.color: #xfff8ff
-                        draw_text.text_style: theme.font_bold{font_size: 13.5}
+                        draw_text.text_style: theme.font_bold{font_size: 10.75}
                     }
                     subtitle := Label{
                         width: Fill padding: 0 max_lines: 1 text_overflow: Ellipsis
                         text: "" draw_text.color: #xc3bfca
-                        draw_text.text_style: theme.font_regular{font_size: 11.5}
+                        draw_text.text_style: theme.font_regular{font_size: 9.25}
                     }
                 }
                 meta := Label{
                     width: Fit padding: 0 text: ""
                     draw_text.color: #xbcb8c6
-                    draw_text.text_style: theme.font_regular{font_size: 12.0}
+                    draw_text.text_style: theme.font_regular{font_size: 9.0}
                 }
             }
             row_pad := mod.widgets.TouchPad{
-                width: Fill height: Fill radius: 8.0
+                width: Fill height: Fill radius: 6.0
                 swipe_row: true long_press_menu: true
             }
         }
@@ -714,14 +714,14 @@ script_mod! {
                     max_lines: 1 text_overflow: Ellipsis
                     text: ""
                     draw_text.color: #xf5f5f7
-                    draw_text.text_style: theme.font_bold{font_size: 14.5}
+                    draw_text.text_style: theme.font_bold{font_size: 11.0}
                 }
                 sub := Label{
                     width: Fill padding: 0
                     max_lines: 1 text_overflow: Ellipsis
                     text: ""
                     draw_text.color: #x99999f
-                    draw_text.text_style: theme.font_regular{font_size: 12.0}
+                    draw_text.text_style: theme.font_regular{font_size: 9.0}
                 }
             }
             mod.widgets.ClassicIconChevronRight{}
@@ -740,7 +740,7 @@ script_mod! {
             align: Align{x: 0.5}
             text: "Пока пусто"
             draw_text.color: #xc3bfca
-            draw_text.text_style: theme.font_regular{font_size: 14.0}
+            draw_text.text_style: theme.font_regular{font_size: 10.5}
         }
     }
 
@@ -753,7 +753,7 @@ script_mod! {
             align: Align{x: 0.5}
             text: ""
             draw_text.color: #x585866
-            draw_text.text_style: theme.font_bold{font_size: 17.5}
+            draw_text.text_style: theme.font_bold{font_size: 13.0}
         }
         press_pad := mod.widgets.TouchPad{ width: Fill height: Fill radius: 6.0 }
     }
@@ -761,11 +761,11 @@ script_mod! {
 
     mod.widgets.ClassicSectionTitle = Label{
         width: Fill padding: Inset{top: 16 bottom: 4} text: ""
-        draw_text.color: #xf7f7f8 draw_text.text_style: theme.font_bold{font_size: 18.5}
+        draw_text.color: #xf7f7f8 draw_text.text_style: theme.font_bold{font_size: 14.0}
     }
     mod.widgets.ClassicNote = Label{
         width: Fill padding: 0 text: ""
-        draw_text.color: #xa0a0a6 draw_text.text_style: theme.font_regular{font_size: 12.0}
+        draw_text.color: #xa0a0a6 draw_text.text_style: theme.font_regular{font_size: 9.0}
     }
 
     mod.widgets.ClassicPreference = View{
@@ -774,11 +774,11 @@ script_mod! {
             width: Fill height: Fill flow: Right align: Align{y: 0.5} spacing: 8
             name := Label{
                 width: Fill padding: 0 max_lines: 2 text_overflow: Ellipsis
-                text: "" draw_text.color: #xfff8ff draw_text.text_style: theme.font_regular{font_size: 14.0}
+                text: "" draw_text.color: #xfff8ff draw_text.text_style: theme.font_regular{font_size: 10.5}
             }
             value := Label{
                 width: 100 padding: 0 max_lines: 2 text_overflow: Ellipsis align: Align{x: 1.0}
-                text: "" draw_text.color: #xc3bfca draw_text.text_style: theme.font_bold{font_size: 12.5}
+                text: "" draw_text.color: #xc3bfca draw_text.text_style: theme.font_bold{font_size: 9.5}
             }
             disclosure := View{ width: Fit height: Fit mod.widgets.ClassicIconChevronRight{} }
         }
@@ -823,7 +823,7 @@ script_mod! {
     }
     mod.widgets.ClassicSettingsHeading = Label{
         width: Fill padding: Inset{left: 6 top: 14 bottom: 3} text: ""
-        draw_text.color: #xffdb94 draw_text.text_style: theme.font_bold{font_size: 13.0}
+        draw_text.color: #xffdb94 draw_text.text_style: theme.font_bold{font_size: 9.75}
     }
 
     mod.widgets.ClassicBand = View{
@@ -831,8 +831,8 @@ script_mod! {
         head := View{
             width: Fill height: 28 flow: Right align: Align{y: 0.5}
             padding: Inset{left: 10 right: 10}
-            freq := Label{ width: Fill padding: 0 text: "" draw_text.color: #xf7eefb draw_text.text_style: theme.font_bold{font_size: 13.0} }
-            db := Label{ width: Fit padding: 0 text: "0" draw_text.color: #xffdd95 draw_text.text_style: theme.font_bold{font_size: 13.0} }
+            freq := Label{ width: Fill padding: 0 text: "" draw_text.color: #xf7eefb draw_text.text_style: theme.font_bold{font_size: 9.75} }
+            db := Label{ width: Fit padding: 0 text: "0" draw_text.color: #xffdd95 draw_text.text_style: theme.font_bold{font_size: 9.75} }
         }
         controls := View{
             width: Fill height: 48 flow: Right align: Align{y: 0.5}
@@ -842,7 +842,7 @@ script_mod! {
                     width: 36 height: 36 align: Center
                     draw_bg.color: #x302a39 draw_bg.border_radius: 9.0
                     draw_bg.border_size: 1.0 draw_bg.border_color: #x463e52
-                    Label{padding: 0 text: "−" draw_text.color: #xfff8ff draw_text.text_style: theme.font_bold{font_size: 16.0}}
+                    Label{padding: 0 text: "−" draw_text.color: #xfff8ff draw_text.text_style: theme.font_bold{font_size: 12.0}}
                 }
                 press_pad := mod.widgets.TouchPad{ width: Fill height: Fill radius: 9.0 a11y_name: "Уменьшить на 0,5 дБ" }
             }
@@ -853,7 +853,7 @@ script_mod! {
                     width: 36 height: 36 align: Center
                     draw_bg.color: #x302a39 draw_bg.border_radius: 9.0
                     draw_bg.border_size: 1.0 draw_bg.border_color: #x463e52
-                    Label{padding: 0 text: "+" draw_text.color: #xfff8ff draw_text.text_style: theme.font_bold{font_size: 16.0}}
+                    Label{padding: 0 text: "+" draw_text.color: #xfff8ff draw_text.text_style: theme.font_bold{font_size: 12.0}}
                 }
                 press_pad := mod.widgets.TouchPad{ width: Fill height: Fill radius: 9.0 a11y_name: "Увеличить на 0,5 дБ" }
             }
@@ -872,7 +872,7 @@ script_mod! {
         width: Fill padding: 0 max_lines: 1 text_overflow: Ellipsis
         align: Align{x: 0.5}
         text: "" draw_text.color: #xc3bfca
-        draw_text.text_style: theme.font_bold{font_size: 11.0}
+        draw_text.text_style: theme.font_bold{font_size: 8.25}
     }
     mod.widgets.ClassicTabItem = View{
         width: Fill height: 64
@@ -895,12 +895,12 @@ script_mod! {
     mod.widgets.ClassicScreenTitle = Label{
         width: Fill padding: 0 max_lines: 1 text_overflow: Ellipsis
         text: "" draw_text.color: #xfff8ff
-        draw_text.text_style: theme.font_regular{font_size: 21.0}
+        draw_text.text_style: theme.font_regular{font_size: 15.75}
     }
     mod.widgets.ClassicScreenKicker = Label{
         width: Fit padding: 0 max_lines: 1 text_overflow: Ellipsis
         text: "" draw_text.color: #xfff8ff
-        draw_text.text_style: theme.font_bold{font_size: 15.0}
+        draw_text.text_style: theme.font_bold{font_size: 11.25}
     }
 
     mod.widgets.ClassicChoiceButton = RoundedView{
@@ -922,7 +922,7 @@ script_mod! {
                 max_lines: 2 text_overflow: Ellipsis
                 text: ""
                 draw_text.color: #xfff8ff
-                draw_text.text_style: theme.font_bold{font_size: 13.0}
+                draw_text.text_style: theme.font_bold{font_size: 9.75}
             }
         }
         press_pad := mod.widgets.TouchPad{ width: Fill height: Fill radius: 6.0 }
@@ -945,23 +945,23 @@ script_mod! {
 
     mod.widgets.ClassicMiniCard = View{
         width: Fill height: Fill
-        flow: Right spacing: 8
+        flow: Right spacing: 10
         align: Align{y: 0.5}
         cover_wrap := RoundedView{
-            width: 42 height: 42 flow: Overlay align: Center padding: 1
+            width: 38 height: 38 flow: Overlay align: Center padding: 0
             draw_bg.color: #x20202a
-            draw_bg.border_radius: 4.0
+            draw_bg.border_radius: 3.0
             draw_bg.border_size: 1.0
             draw_bg.border_color: #x30303c
             placeholder := View{
                 visible: true width: Fit height: Fit
-                mod.widgets.ClassicRecord{ width: 26 height: 26 }
+                mod.widgets.ClassicRecord{ width: 24 height: 24 }
             }
             mini_cover := Image{
                 visible: false
                 width: Fill height: Fill
                 fit: ImageFit.CropToFill
-                draw_bg.border_radius: 3.5
+                draw_bg.border_radius: 3.0
             }
         }
         View{
@@ -972,14 +972,14 @@ script_mod! {
                 max_lines: 1 text_overflow: Ellipsis
                 text: ""
                 draw_text.color: #xffffff
-                draw_text.text_style: theme.font_bold{font_size: 12.5}
+                draw_text.text_style: theme.font_bold{font_size: 10.25}
             }
             mini_artist := Label{
                 width: Fill padding: 0
                 max_lines: 1 text_overflow: Ellipsis
                 text: ""
                 draw_text.color: #x8e8e9a
-                draw_text.text_style: theme.font_regular{font_size: 11.5}
+                draw_text.text_style: theme.font_regular{font_size: 8.75}
             }
         }
     }
@@ -1029,14 +1029,14 @@ script_mod! {
             max_lines: 2 text_overflow: Ellipsis
             text: ""
             draw_text.color: #xffffff
-            draw_text.text_style: theme.font_bold{font_size: 18.0}
+            draw_text.text_style: theme.font_bold{font_size: 13.5}
         }
         np_artist := Label{
             width: Fill padding: 0
             max_lines: 1 text_overflow: Ellipsis
             text: ""
             draw_text.color: #xccc1d0
-            draw_text.text_style: theme.font_regular{font_size: 14.5}
+            draw_text.text_style: theme.font_regular{font_size: 11.0}
         }
     }
 }

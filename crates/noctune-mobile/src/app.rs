@@ -497,6 +497,12 @@ impl App {
             screens::overlays::show_auth_overlay(&self.ui, cx, &mut self.state, false, false);
             return true;
         }
+        if self.state.auth_visible && !self.state.auth_pick_style {
+            self.state.auth_pick_style = true;
+            screens::overlays::sync_auth_overlay(&self.ui, cx, &self.state);
+            self.ui.redraw(cx);
+            return true;
+        }
         if self.state.pending_track.is_some() {
             screens::overlays::close_track_actions(&self.ui, cx, &mut self.state);
             return true;
@@ -1419,18 +1425,25 @@ impl App {
                     if self.auth_flow.is_some() {
                         self.finish_auth(cx, "Вход отменён");
                     } else {
-                        self.ui.label(cx, ids!(auth_error)).set_text(cx, "");
-                        self.ui
-                            .label(cx, ids!(login_hint))
-                            .set_text(cx, "Открываем Яндекс…");
-                        self.ui
-                            .label(cx, ids!(btn_login.label))
-                            .set_text(cx, "Отменить");
+                        self.state.auth_error.clear();
+                        self.state.auth_busy = true;
+                        self.state.auth_code = None;
+                        self.state.auth_copied = false;
+                        self.state.confirm_url = None;
+                        screens::overlays::sync_auth_overlay(&self.ui, cx, &self.state);
+                        self.ui.redraw(cx);
                         self.auth_flow = Some(crate::login::Login::begin());
                     }
                 }
                 UiAction::CancelAuth(msg) => self.finish_auth(cx, &msg),
-                UiAction::OpenOAuthUrl(url) => self.open_login(cx, &url),
+                UiAction::OpenOAuthUrl(url) => {
+                    if let Some(code) = self.state.auth_code.clone() {
+                        cx.copy_to_clipboard(&code);
+                        self.state.auth_copied = true;
+                        screens::overlays::sync_auth_overlay(&self.ui, cx, &self.state);
+                    }
+                    self.open_login(cx, &url);
+                }
                 UiAction::EnterLocalAccess => {
                     self.finish_auth(cx, "");
                     screens::overlays::show_auth_overlay(
@@ -1582,6 +1595,48 @@ impl App {
                 UiAction::CopyToClipboard(text) => {
                     cx.copy_to_clipboard(&text);
                 }
+                UiAction::PickAuthInterface(interface) => {
+                    if let Some(core) = runtime::get_core() {
+                        core.mutate_settings(|settings| settings.switch_mobile_interface(interface));
+                    } else {
+                        self.state.interface = interface;
+                    }
+                    self.sync_ui(cx);
+                }
+                UiAction::PickAuthAccent(accent_id) => {
+                    if let Some(core) = runtime::get_core() {
+                        core.mutate_settings(|settings| {
+                            settings.theme_accent = accent_id.to_owned();
+                        });
+                    }
+                    self.sync_ui(cx);
+                }
+                UiAction::CompleteOnboarding => {
+                    if let Some(core) = runtime::get_core() {
+                        core.mutate_settings(|settings| {
+                            settings.mobile_onboarding_done = true;
+                        });
+                    }
+                    self.state.auth_pick_style = false;
+                    screens::overlays::sync_auth_overlay(&self.ui, cx, &self.state);
+                    self.ui.redraw(cx);
+                }
+                UiAction::OpenStylePicker => {
+                    if self.auth_flow.is_some() {
+                        self.finish_auth(cx, "");
+                    }
+                    self.state.auth_pick_style = true;
+                    screens::overlays::sync_auth_overlay(&self.ui, cx, &self.state);
+                    self.ui.redraw(cx);
+                }
+                UiAction::CopyAuthCode => {
+                    if let Some(code) = self.state.auth_code.clone() {
+                        cx.copy_to_clipboard(&code);
+                        self.state.auth_copied = true;
+                        screens::overlays::sync_auth_overlay(&self.ui, cx, &self.state);
+                        self.show_toast(cx, "Код скопирован в буфер обмена");
+                    }
+                }
             }
         }
         self.update_tick_timer(cx);
@@ -1589,24 +1644,24 @@ impl App {
 
     fn finish_auth(&mut self, cx: &mut Cx, message: &str) {
         self.auth_flow = None;
+        self.state.auth_busy = false;
+        self.state.auth_code = None;
+        self.state.auth_copied = false;
         self.state.confirm_url = None;
-        self.ui
-            .label(cx, ids!(btn_login.label))
-            .set_text(cx, "Войти через Яндекс");
-        self.ui.label(cx, ids!(login_hint)).set_text(cx, "");
-        self.ui.label(cx, ids!(auth_error)).set_text(cx, message);
-        self.ui.view(cx, ids!(btn_open_oauth)).set_visible(cx, false);
+        self.state.auth_error = message.to_owned();
+        screens::overlays::sync_auth_overlay(&self.ui, cx, &self.state);
+        self.ui.redraw(cx);
     }
 
-    fn open_login(&self, cx: &mut Cx, url: &str) {
+    fn open_login(&mut self, cx: &mut Cx, url: &str) {
         #[cfg(target_os = "android")]
         {
             use crate::android_auto::{open_activity, Destination};
             if open_activity(Destination::Login(url)).is_err() {
-                self.ui.label(cx, ids!(auth_error)).set_text(
-                    cx,
-                    "Не удалось открыть браузер. Проверьте браузер по умолчанию.",
-                );
+                self.state.auth_error =
+                    "Не удалось открыть браузер. Проверьте браузер по умолчанию.".into();
+                screens::overlays::sync_auth_overlay(&self.ui, cx, &self.state);
+                self.ui.redraw(cx);
             }
         }
         #[cfg(not(target_os = "android"))]
@@ -1616,11 +1671,15 @@ impl App {
     fn poll_login(&mut self, cx: &mut Cx) {
         match self.auth_flow.as_mut().and_then(|login| login.next()) {
             Some(crate::login::Update::Confirm { url, code }) => {
-                self.ui.label(cx, ids!(login_hint)).set_text(cx, &code);
-                self.ui.view(cx, ids!(auth_code_card)).set_visible(cx, true);
-                self.ui.view(cx, ids!(btn_open_oauth)).set_visible(cx, true);
+                cx.copy_to_clipboard(&code);
+                self.state.auth_busy = true;
+                self.state.auth_code = Some(code);
+                self.state.auth_copied = true;
+                self.state.confirm_url = Some(url.clone());
+                self.state.auth_error.clear();
+                screens::overlays::sync_auth_overlay(&self.ui, cx, &self.state);
+                self.show_toast(cx, "Код скопирован в буфер обмена");
                 self.open_login(cx, &url);
-                self.state.confirm_url = Some(url);
             }
             Some(crate::login::Update::Failed(message)) => self.finish_auth(cx, message),
             None => {}
@@ -1691,16 +1750,47 @@ impl App {
                 CoreNotification::AuthReady(_) => {
                     self.state.local_access = false;
                     self.auth_flow = None;
+                    self.state.auth_busy = false;
+                    self.state.auth_code = None;
+                    self.state.auth_copied = false;
+                    self.state.auth_error.clear();
+                    self.state.auth_pick_style = false;
                     self.state.confirm_url = None;
                     self.state.auth_visible = false;
+                    if let Some(core) = runtime::get_core()
+                        && !core.state.read().settings.mobile_onboarding_done
+                    {
+                        core.mutate_settings(|s| s.mobile_onboarding_done = true);
+                    }
                 }
                 CoreNotification::AuthRequired(err) => {
+                    let has_saved = load_saved_auth().is_some();
+                    let first_run = !has_saved
+                        && runtime::get_core()
+                            .is_some_and(|c| !c.state.read().settings.mobile_onboarding_done);
+                    if first_run && let Some(core) = runtime::get_core() {
+                        let needs_default_monolith = {
+                            let s = &core.state.read().settings;
+                            s.mobile_interface == crate::state::MobileInterface::Classic
+                                && s.mobile_alternate_theme.is_none()
+                        };
+                        if needs_default_monolith {
+                            core.mutate_settings(|s| {
+                                s.switch_mobile_interface(crate::state::MobileInterface::Monolith);
+                            });
+                        }
+                    }
                     self.state.local_access = err.is_some()
-                        && load_saved_auth().is_some()
+                        && has_saved
                         && runtime::get_core()
                             .is_some_and(|c| !c.state.read().offline_tracks.is_empty());
                     self.auth_flow = None;
+                    self.state.auth_busy = false;
+                    self.state.auth_code = None;
+                    self.state.auth_copied = false;
                     self.state.confirm_url = None;
+                    self.state.auth_error = err.unwrap_or_default();
+                    self.state.auth_pick_style = first_run;
                     self.state.auth_visible = true;
                     self.state.auth_dismissible = self.state.local_access;
                 }
@@ -1880,8 +1970,13 @@ impl App {
             match n {
                 CoreNotification::AuthReady(_) => {
                     self.state.local_access = false;
+                    self.state.auth_pick_style = false;
+                    if let Some(core) = runtime::get_core()
+                        && !core.state.read().settings.mobile_onboarding_done
+                    {
+                        core.mutate_settings(|s| s.mobile_onboarding_done = true);
+                    }
                     self.refresh_storage(false);
-                    self.ui.view(cx, ids!(btn_local)).set_visible(cx, false);
                     self.finish_auth(cx, "");
                     screens::overlays::show_auth_overlay(
                         &self.ui,
@@ -1890,15 +1985,31 @@ impl App {
                         false,
                         false,
                     );
-                    self.ui.label(cx, ids!(auth_error)).set_text(cx, "");
                     need_rebuild = true;
                 }
                 CoreNotification::AuthRequired(err) => {
+                    let has_saved = load_saved_auth().is_some();
+                    let first_run = !has_saved
+                        && runtime::get_core()
+                            .is_some_and(|c| !c.state.read().settings.mobile_onboarding_done);
+                    if first_run && let Some(core) = runtime::get_core() {
+                        let needs_default_monolith = {
+                            let s = &core.state.read().settings;
+                            s.mobile_interface == crate::state::MobileInterface::Classic
+                                && s.mobile_alternate_theme.is_none()
+                        };
+                        if needs_default_monolith {
+                            core.mutate_settings(|s| {
+                                s.switch_mobile_interface(crate::state::MobileInterface::Monolith);
+                            });
+                        }
+                    }
                     self.state.local_access = err.is_some()
-                        && load_saved_auth().is_some()
+                        && has_saved
                         && runtime::get_core()
                             .is_some_and(|c| !c.state.read().offline_tracks.is_empty());
-                    self.finish_auth(cx, "");
+                    self.state.auth_pick_style = first_run;
+                    self.finish_auth(cx, err.as_deref().unwrap_or(""));
                     let dismissible = self.state.local_access;
                     screens::overlays::show_auth_overlay(
                         &self.ui,
@@ -1907,9 +2018,6 @@ impl App {
                         true,
                         dismissible,
                     );
-                    self.ui
-                        .label(cx, ids!(auth_error))
-                        .set_text(cx, err.as_deref().unwrap_or(""));
                 }
                 CoreNotification::LastWaveUpdated(last) => self.state.studio.last_wave = last,
                 CoreNotification::RotorCatalogLoaded {
@@ -2261,7 +2369,7 @@ impl App {
         if !query.is_empty() {
             self.ui.text_input(cx, ids!(search_field.input)).set_text(cx, &query);
         }
-        self.ui.view(cx, ids!(auth_overlay)).set_visible(cx, self.state.auth_visible);
+        screens::overlays::sync_auth_overlay(&self.ui, cx, &self.state);
         self.ui.view(cx, ids!(player_shade)).set_visible(cx, false);
         self.ui
             .view(cx, ids!(shell_view))
@@ -2447,6 +2555,26 @@ impl MatchEvent for App {
         runtime::ensure_core_started(data_dir);
         self.state.studio.request.track_count = 25;
         self.state.stats_days = Some(7);
+        if load_saved_auth().is_none()
+            && let Some(core) = runtime::get_core()
+        {
+            let first_run = !core.state.read().settings.mobile_onboarding_done;
+            if first_run {
+                let needs_default_monolith = {
+                    let s = &core.state.read().settings;
+                    s.mobile_interface == crate::state::MobileInterface::Classic
+                        && s.mobile_alternate_theme.is_none()
+                };
+                if needs_default_monolith {
+                    core.mutate_settings(|s| {
+                        s.switch_mobile_interface(crate::state::MobileInterface::Monolith);
+                    });
+                }
+            }
+            self.state.auth_pick_style = first_run;
+            self.state.auth_visible = true;
+            self.state.auth_dismissible = false;
+        }
         screens::apply_palette_all(&self.ui, cx, &self.state.palette);
         self.navigate(cx, NavRoute::Home);
     }

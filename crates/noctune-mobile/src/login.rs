@@ -39,7 +39,7 @@ impl Login {
             let Ok(device) = core.start_device_login().await else {
                 return fail("Не удалось связаться с Яндексом. Проверьте сеть и повторите.");
             };
-            let url = device.verification_url_complete();
+            let url = mobile_verification_url(&device.verification_url_complete());
             if ![
                 "https://ya.ru/",
                 "https://yandex.ru/",
@@ -89,5 +89,53 @@ impl Login {
             fail("Время подтверждения истекло. Начните вход заново.");
         });
         Self { events, task }
+    }
+}
+
+/// Prefer `https://oauth.yandex.ru/device?...` over `https://ya.ru/device?...` so Android
+/// App Links for `ya.ru` do not hijack the intent and drop the `?user_code=` parameter.
+pub(crate) fn mobile_verification_url(complete_url: &str) -> String {
+    if let Some(rest) = complete_url.strip_prefix("https://ya.ru/device") {
+        format!("https://oauth.yandex.ru/device{rest}")
+    } else {
+        complete_url.to_owned()
+    }
+}
+
+/// Format a short device verification code for clear visual reading (while keeping the
+/// raw code intact when copying to clipboard).
+pub(crate) fn format_display_code(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let chars: Vec<char> = trimmed.chars().collect();
+    if chars.len() == 8 && !trimmed.contains(['-', ' ', '·']) {
+        let left: String = chars[..4].iter().collect();
+        let right: String = chars[4..].iter().collect();
+        format!("{left} · {right}")
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mobile_verification_url_bypasses_ya_ru_redirect_while_preserving_code() {
+        assert_eq!(
+            mobile_verification_url("https://ya.ru/device?user_code=uqhlygex"),
+            "https://oauth.yandex.ru/device?user_code=uqhlygex"
+        );
+        assert_eq!(
+            mobile_verification_url("https://oauth.yandex.ru/device?user_code=abc"),
+            "https://oauth.yandex.ru/device?user_code=abc"
+        );
+    }
+
+    #[test]
+    fn format_display_code_splits_8_char_codes_cleanly() {
+        assert_eq!(format_display_code("8472K9P1"), "8472 · K9P1");
+        assert_eq!(format_display_code("uqhlygex"), "uqhl · ygex");
+        assert_eq!(format_display_code("abc-123"), "abc-123");
     }
 }

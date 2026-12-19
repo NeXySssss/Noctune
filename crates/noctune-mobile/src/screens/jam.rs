@@ -33,13 +33,13 @@ script_mod! {
                     width: Fill padding: 0 text: "Noctune Jam"
                     max_lines: 1 text_overflow: Ellipsis
                     draw_text.color: #xf3efe8
-                    draw_text.text_style: theme.font_bold{font_size: 28.0}
+                    draw_text.text_style: theme.font_bold{font_size: 20.0}
                 }
                 jam_role := Label{
                     width: Fill padding: 0 text: "КОМНАТА НЕ АКТИВНА"
                     max_lines: 1 text_overflow: Ellipsis
                     draw_text.color: #x8a8680
-                    draw_text.text_style: theme.font_code{font_size: 11.0}
+                    draw_text.text_style: theme.font_code{font_size: 8.25}
                 }
             }
 
@@ -67,7 +67,7 @@ script_mod! {
                             width: Fill padding: 0 text: "СВЯЗЬ НАСТРОЕНА · СИНХРОННО"
                             max_lines: 2 text_overflow: Ellipsis
                             draw_text.color: #x38d9a9
-                            draw_text.text_style: theme.font_code{font_size: 11.0}
+                            draw_text.text_style: theme.font_code{font_size: 8.25}
                         }
                     }
 
@@ -79,7 +79,7 @@ script_mod! {
                                 width: Fill padding: 0 text: ""
                                 max_lines: 2 text_overflow: Ellipsis
                                 draw_text.color: #xf3efe8
-                                draw_text.text_style: theme.font_code{font_size: 16.5}
+                                draw_text.text_style: theme.font_code{font_size: 12.25}
                             }
                             btn_jam_copy := RoundedView{
                                 flow: Overlay
@@ -100,7 +100,7 @@ script_mod! {
                                         max_lines: 1 text_overflow: Ellipsis
                                         text: "Код"
                                         draw_text.color: #xf3efe8
-                                        draw_text.text_style: theme.font_bold{font_size: 13.0}
+                                        draw_text.text_style: theme.font_bold{font_size: 9.75}
                                     }
                                 }
                                 press_pad := TouchPad{
@@ -113,7 +113,7 @@ script_mod! {
                             width: Fill padding: 0 text: ""
                             max_lines: 2 text_overflow: Ellipsis
                             draw_text.color: #x9c9891
-                            draw_text.text_style: theme.font_regular{font_size: 13.0}
+                            draw_text.text_style: theme.font_regular{font_size: 9.75}
                         }
                     }
 
@@ -162,13 +162,13 @@ script_mod! {
                         btn_jam_queue := IvoryBtn{
                             width: Fill height: 48
                             content.padding: Inset{left: 8 right: 8}
-                            content.label.draw_text.text_style: theme.font_bold{font_size: 13.0}
+                            content.label.draw_text.text_style: theme.font_bold{font_size: 9.75}
                             content.label.text: "Общая очередь"
                         }
                         btn_leave := DestructiveBtn{
                             width: Fit height: 48
                             content.padding: Inset{left: 14 right: 14}
-                            content.label.draw_text.text_style: theme.font_bold{font_size: 13.0}
+                            content.label.draw_text.text_style: theme.font_bold{font_size: 9.75}
                             content.label.text: "Завершить"
                         }
                     }
@@ -178,7 +178,7 @@ script_mod! {
                     width: Fill padding: 0 text: ""
                     max_lines: 4 text_overflow: Ellipsis
                     draw_text.color: #x9c9891
-                    draw_text.text_style: theme.font_regular{font_size: 12.0}
+                    draw_text.text_style: theme.font_regular{font_size: 9.0}
                 }
 
                 jam_live_div := SolidView{ width: Fill height: 1 draw_bg.color: #xffffff1c }
@@ -199,7 +199,7 @@ script_mod! {
                     width: Fill padding: Inset{top: 2} text: "ВОЙТИ ПО КОДУ ИЛИ АДРЕСУ"
                     max_lines: 1 text_overflow: Ellipsis
                     draw_text.color: #x8a8680
-                    draw_text.text_style: theme.font_code{font_size: 11.0}
+                    draw_text.text_style: theme.font_code{font_size: 8.25}
                 }
 
                 jam_code_input := TextField{
@@ -211,13 +211,13 @@ script_mod! {
                     btn_join := MatteBtn{
                         width: Fill height: 48
                         content.padding: Inset{left: 6 right: 6}
-                        content.label.draw_text.text_style: theme.font_bold{font_size: 12.5}
+                        content.label.draw_text.text_style: theme.font_bold{font_size: 9.5}
                         content.label.text: "Присоединиться"
                     }
                     btn_lan := MatteBtn{
                         width: Fill height: 48
                         content.padding: Inset{left: 6 right: 6}
-                        content.label.draw_text.text_style: theme.font_bold{font_size: 12.5}
+                        content.label.draw_text.text_style: theme.font_bold{font_size: 9.5}
                         content.label.text: "Локальная сеть"
                     }
                 }

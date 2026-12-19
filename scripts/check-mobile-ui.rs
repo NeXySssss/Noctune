@@ -305,7 +305,10 @@ fn main() {
     }
     assert!(Path::new("docs/noctune-mobile.png").is_file());
 
-    // 1. Monolith minimum font size (>= 11.0 dp)
+    // 1. Monolith minimum visual font size (>= 11.0 dp).
+    // Makepad interprets `font_size` in typographic points (72 pt/in) and multiplies by
+    // 96/72 = 4/3 to get logical pixels (dp), so 11.0 dp visual == 8.25 pt.
+    const MAKEPAD_PT_TO_DP: f64 = 96.0 / 72.0;
     let mut font_count = 0usize;
     for (path, text) in &file_texts {
         for (line_idx, line) in text.lines().enumerate() {
@@ -318,9 +321,10 @@ fn main() {
                     .unwrap_or_else(|| {
                         panic!("Unparseable font_size at {}:{}", path.display(), line_idx + 1)
                     });
+                let dp_val = val * MAKEPAD_PT_TO_DP;
                 assert!(
-                    val >= 11.0,
-                    "Font size < 11.0 dp at {}:{}: {}",
+                    dp_val >= 11.0 - 1e-6,
+                    "Visual font size < 11.0 dp at {}:{}: {} pt ({dp_val:.2} dp)",
                     path.display(),
                     line_idx + 1,
                     val

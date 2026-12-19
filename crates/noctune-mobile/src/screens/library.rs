@@ -28,17 +28,17 @@ script_mod! {
         draw_bg.color: #x08080a
 
         ScreenBar{
-            padding: Inset{left: 16 right: 24}
+            padding: Inset{left: 12 right: 16}
             btn_lib_back := HeaderIcon{
                 visible: false
                 IconBack{}
                 press_pad.a11y_name: "Назад"
             }
             lib_header_label := ScreenTitle{
-                padding: Inset{left: 8}
+                padding: Inset{left: 4}
                 text: "Медиатека"
                 draw_text.color: #xf3efe8
-                draw_text.text_style: theme.font_bold{font_size: 28.0}
+                draw_text.text_style: theme.font_bold{font_size: 18.0}
             }
             lib_opened_kicker := Label{
                 visible: false
@@ -47,14 +47,14 @@ script_mod! {
                 max_lines: 1 text_overflow: Ellipsis
                 text: ""
                 draw_text.color: #x8a8680
-                draw_text.text_style: theme.font_code{font_size: 11.0}
+                draw_text.text_style: theme.font_code{font_size: 8.25}
             }
             lib_count_label := Label{
                 width: Fit padding: 0
                 max_lines: 1
                 text: ""
                 draw_text.color: #x8a8680
-                draw_text.text_style: theme.font_code{font_size: 11.0}
+                draw_text.text_style: theme.font_code{font_size: 8.25}
             }
         }
 
@@ -75,8 +75,8 @@ script_mod! {
                 btn_lib_likes := SegChip{
                     idle.base_wrap.visible: false active.base_wrap.visible: false
                     idle.padding: Inset{left: 0 right: 1} active.padding: Inset{left: 0 right: 1}
-                    idle.lbl.draw_text.text_style: theme.font_regular{font_size: 11.0}
-                    active.lbl.draw_text.text_style: theme.font_bold{font_size: 11.0}
+                    idle.lbl.draw_text.text_style: theme.font_regular{font_size: 9.25}
+                    active.lbl.draw_text.text_style: theme.font_bold{font_size: 9.25}
                     idle.lbl.text: "Любимые" active.lbl.text: "Любимые"
                     press_pad.a11y_name: "Любимые"
                 }
@@ -84,8 +84,8 @@ script_mod! {
                 btn_lib_playlists := SegChip{
                     idle.base_wrap.visible: false active.base_wrap.visible: false
                     idle.padding: Inset{left: 1 right: 1} active.padding: Inset{left: 1 right: 1}
-                    idle.lbl.draw_text.text_style: theme.font_regular{font_size: 11.0}
-                    active.lbl.draw_text.text_style: theme.font_bold{font_size: 11.0}
+                    idle.lbl.draw_text.text_style: theme.font_regular{font_size: 9.25}
+                    active.lbl.draw_text.text_style: theme.font_bold{font_size: 9.25}
                     idle.lbl.text: "Плейлисты" active.lbl.text: "Плейлисты"
                     press_pad.a11y_name: "Плейлисты"
                 }
@@ -93,8 +93,8 @@ script_mod! {
                 btn_lib_albums := SegChip{
                     idle.base_wrap.visible: false active.base_wrap.visible: false
                     idle.padding: Inset{left: 1 right: 1} active.padding: Inset{left: 1 right: 1}
-                    idle.lbl.draw_text.text_style: theme.font_regular{font_size: 11.0}
-                    active.lbl.draw_text.text_style: theme.font_bold{font_size: 11.0}
+                    idle.lbl.draw_text.text_style: theme.font_regular{font_size: 9.25}
+                    active.lbl.draw_text.text_style: theme.font_bold{font_size: 9.25}
                     idle.lbl.text: "Альбомы" active.lbl.text: "Альбомы"
                     press_pad.a11y_name: "Альбомы"
                 }
@@ -102,8 +102,8 @@ script_mod! {
                 btn_lib_offline := SegChip{
                     idle.base_wrap.visible: false active.base_wrap.visible: false
                     idle.padding: Inset{left: 1 right: 1} active.padding: Inset{left: 1 right: 1}
-                    idle.lbl.draw_text.text_style: theme.font_regular{font_size: 11.0}
-                    active.lbl.draw_text.text_style: theme.font_bold{font_size: 11.0}
+                    idle.lbl.draw_text.text_style: theme.font_regular{font_size: 9.25}
+                    active.lbl.draw_text.text_style: theme.font_bold{font_size: 9.25}
                     idle.lbl.text: "Офлайн" active.lbl.text: "Офлайн"
                     idle.lbl.draw_text.color: #x38d9a9
                     active.lbl.draw_text.color: #x38d9a9
@@ -113,8 +113,8 @@ script_mod! {
                 btn_lib_history := SegChip{
                     idle.base_wrap.visible: false active.base_wrap.visible: false
                     idle.padding: Inset{left: 1 right: 0} active.padding: Inset{left: 1 right: 0}
-                    idle.lbl.draw_text.text_style: theme.font_regular{font_size: 11.0}
-                    active.lbl.draw_text.text_style: theme.font_bold{font_size: 11.0}
+                    idle.lbl.draw_text.text_style: theme.font_regular{font_size: 9.25}
+                    active.lbl.draw_text.text_style: theme.font_bold{font_size: 9.25}
                     idle.lbl.text: "История" active.lbl.text: "История"
                     press_pad.a11y_name: "История"
                 }
@@ -132,7 +132,7 @@ script_mod! {
                 max_lines: 1 text_overflow: Ellipsis
                 text: "СОХРАНЁННЫЕ АЛЬБОМЫ"
                 draw_text.color: #x8a8680
-                draw_text.text_style: theme.font_code{font_size: 11.0}
+                draw_text.text_style: theme.font_code{font_size: 8.25}
             }
             btn_lib_albums_mode := TabItem{
                 width: Fit height: 48
@@ -140,7 +140,7 @@ script_mod! {
                     padding: Inset{left: 8 right: 0}
                     text: "Артисты"
                     draw_text.color: #xff6b2c
-                    draw_text.text_style: theme.font_bold{font_size: 12.0}
+                    draw_text.text_style: theme.font_bold{font_size: 9.0}
                 }
                 press_pad := TouchPad{ width: Fill height: Fill a11y_name: "Переключить альбомы и артистов" }
             }
@@ -168,7 +168,7 @@ script_mod! {
                         padding: Inset{left: 6 right: 0}
                         text: "Создать"
                         draw_text.color: #xff6b2c
-                        draw_text.text_style: theme.font_bold{font_size: 13.0}
+                        draw_text.text_style: theme.font_bold{font_size: 9.75}
                     }
                     press_pad := TouchPad{ width: Fill height: Fill a11y_name: "Создать папку" }
                 }
@@ -239,21 +239,21 @@ script_mod! {
                     max_lines: 1 text_overflow: Ellipsis
                     text: ""
                     draw_text.color: #x38d9a9
-                    draw_text.text_style: theme.font_code{font_size: 11.0}
+                    draw_text.text_style: theme.font_code{font_size: 8.25}
                 }
                 lib_pl_title := Label{
                     width: Fill padding: 0
                     max_lines: 3 text_overflow: Ellipsis
                     text: ""
                     draw_text.color: #xf3efe8
-                    draw_text.text_style: theme.font_bold{font_size: 26.0}
+                    draw_text.text_style: theme.font_bold{font_size: 19.5}
                 }
                 lib_pl_sub := Label{
                     width: Fill padding: 0
                     max_lines: 1 text_overflow: Ellipsis
                     text: ""
                     draw_text.color: #x9c9891
-                    draw_text.text_style: theme.font_regular{font_size: 12.5}
+                    draw_text.text_style: theme.font_regular{font_size: 9.5}
                 }
             }
         }
@@ -262,8 +262,8 @@ script_mod! {
         library_controls := View{
             visible: false
             width: Fill height: Fit
-            padding: Inset{left: 24 right: 24 top: 4 bottom: 14}
-            flow: Right spacing: 12
+            padding: Inset{left: 16 right: 16 top: 2 bottom: 8}
+            flow: Right spacing: 10
 
             btn_lib_play := IvoryBtn{
                 width: Fill height: 48
@@ -277,7 +277,7 @@ script_mod! {
                         padding: 0
                         text: "Слушать"
                         draw_text.color: #x08080a
-                        draw_text.text_style: theme.font_bold{font_size: 14.5}
+                        draw_text.text_style: theme.font_bold{font_size: 11.0}
                     }
                 }
                 press_pad.a11y_name: "Слушать"
@@ -295,7 +295,7 @@ script_mod! {
                         padding: 0
                         text: "Режимы · DJ"
                         draw_text.color: #xf3efe8
-                        draw_text.text_style: theme.font_bold{font_size: 12.0}
+                        draw_text.text_style: theme.font_bold{font_size: 9.0}
                     }
                     IconChevronDown{ width: 14 height: 14 }
                 }
@@ -317,7 +317,7 @@ script_mod! {
                     max_lines: 1 text_overflow: Ellipsis
                     text: "РЕЛИЗЫ АРТИСТА"
                     draw_text.color: #x8a8680
-                    draw_text.text_style: theme.font_code{font_size: 11.0}
+                    draw_text.text_style: theme.font_code{font_size: 8.25}
                 }
                 btn_artist_releases_mode := TabItem{
                     width: Fit height: 48
@@ -325,7 +325,7 @@ script_mod! {
                         padding: Inset{left: 8 right: 0}
                         text: "Все релизы"
                         draw_text.color: #xff6b2c
-                        draw_text.text_style: theme.font_bold{font_size: 12.0}
+                        draw_text.text_style: theme.font_bold{font_size: 9.0}
                     }
                     press_pad := TouchPad{ width: Fill height: Fill a11y_name: "Переключить релизы и треки артиста" }
                 }
@@ -353,14 +353,14 @@ script_mod! {
                 width: Fit padding: 0
                 text: "ТРЕКИ · СВАЙП ИЛИ"
                 draw_text.color: #x8a8680
-                draw_text.text_style: theme.font_code{font_size: 11.0}
+                draw_text.text_style: theme.font_code{font_size: 8.25}
             }
             IconMoreDots{ width: 14 height: 14 }
             lib_tracks_lbl_b := Label{
                 width: Fit padding: 0
                 text: "ДЛЯ ДЕЙСТВИЙ"
                 draw_text.color: #x8a8680
-                draw_text.text_style: theme.font_code{font_size: 11.0}
+                draw_text.text_style: theme.font_code{font_size: 8.25}
             }
         }
 
@@ -787,7 +787,7 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Optio
         cover_wrap.walk.height = Size::Fixed(sz);
     }
     if let Some(mut title_lbl) = ui.label(cx, ids!(lib_pl_title)).borrow_mut() {
-        title_lbl.draw_text.text_style.font_size = if compact_artist_chrome { 20.0 } else { 26.0 };
+        title_lbl.draw_text.text_style.font_size = if compact_artist_chrome { 15.0 } else { 19.5 };
     }
     if let Some(mut ctrl) = ui.view(cx, ids!(library_controls)).borrow_mut() {
         ctrl.layout.padding.bottom = if compact_artist_chrome { 6.0 } else { 14.0 };

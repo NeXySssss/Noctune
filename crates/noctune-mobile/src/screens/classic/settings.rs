@@ -63,7 +63,7 @@ script_mod! {
 
         ClassicScreenBar{
             padding: Inset{left: 16 right: 16}
-            ClassicScreenTitle{ text: "Настройки" draw_text.text_style: theme.font_bold{font_size: 24.0} }
+            ClassicScreenTitle{ text: "Настройки" draw_text.text_style: theme.font_bold{font_size: 18.0} }
         }
 
         ScrollYView{
@@ -90,14 +90,14 @@ script_mod! {
                             padding: 0
                             text: "Яндекс ID"
                             draw_text.color: #x99999f
-                            draw_text.text_style: theme.font_regular{font_size: 11.5}
+                            draw_text.text_style: theme.font_regular{font_size: 8.75}
                         }
                         account_label := Label{
                             width: Fill padding: 0
                             max_lines: 1 text_overflow: Ellipsis
                             text: "Мой профиль"
                             draw_text.color: #xffffff
-                            draw_text.text_style: theme.font_bold{font_size: 15.0}
+                            draw_text.text_style: theme.font_bold{font_size: 11.25}
                         }
                     }
                     btn_account_action := ClassicSubtleBtn{ height: 48 content.label.text: "Выйти" }

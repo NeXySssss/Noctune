@@ -6,6 +6,22 @@ use noctune_cache::palette::{ACCENT_PRESETS, BG_PRESETS};
 /// Minimum interactive touch target size in logical density-independent points.
 pub const MIN_TOUCH_DP: f64 = 48.0;
 
+/// Makepad's text layouter (`makepad-draw/src/text/layouter.rs`) treats `font_size` as
+/// typographic points (72 pt/in) and scales to logical pixels (96 lpx/in = Android dp)
+/// by `96.0 / 72.0 = 4/3`.
+pub const MAKEPAD_PT_TO_DP: f64 = 96.0 / 72.0;
+
+/// Minimum visual text size in logical density-independent pixels (dp / lpx).
+pub const MIN_FONT_DP: f64 = 11.0;
+
+/// Convert desired visual text size in dp (lpx) into Makepad `font_size` in points.
+pub const fn dp_to_font_pt(dp: f64) -> f64 {
+    dp * 72.0 / 96.0
+}
+
+/// Minimum Makepad `font_size` (in pt) that still renders at `>= MIN_FONT_DP` dp.
+pub const MIN_FONT_PT: f64 = dp_to_font_pt(MIN_FONT_DP);
+
 /// Makepad's `Sdf2d::box` renders corners of `2.0 * border_radius` logical points.
 /// Convert a desired visual corner radius in points into the corresponding SDF `border_radius`.
 pub const fn half_radius(visual_pt: f64) -> f64 {
@@ -317,6 +333,8 @@ mod tests {
         assert_eq!(half_radius(8.0), RADIUS_ART_SM);
         assert_eq!(half_radius(16.0), RADIUS_ART_LG);
         assert_eq!(MIN_TOUCH_DP, 48.0);
+        assert!((MIN_FONT_PT * MAKEPAD_PT_TO_DP - MIN_FONT_DP).abs() < 1e-6);
+        assert!((dp_to_font_pt(14.0) - 10.5).abs() < 1e-6);
     }
 
     #[test]

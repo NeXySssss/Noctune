@@ -19,30 +19,30 @@ script_mod! {
             }
             lib_header_label := ClassicScreenTitle{
                 text: "Медиатека"
-                draw_text.text_style: theme.font_bold{font_size: 23.0}
+                draw_text.text_style: theme.font_bold{font_size: 17.25}
             }
             lib_count_label := Label{
                 width: Fit padding: 0
                 max_lines: 1
                 text: ""
                 draw_text.color: #x8e8e9a
-                draw_text.text_style: theme.font_regular{font_size: 12.5}
+                draw_text.text_style: theme.font_regular{font_size: 9.5}
             }
         }
 
         lib_tabs_bar := View{
-            width: Fill height: 58
-            padding: Inset{left: 8 right: 8 top: 0 bottom: 10}
+            width: Fill height: 48
+            padding: Inset{left: 10 right: 10 top: 0 bottom: 2}
             flow: Right spacing: 2
-            btn_lib_likes := ClassicSegChip{ idle.padding: Inset{left: 2 right: 2} active.padding: Inset{left: 2 right: 2} idle.lbl.draw_text.text_style: theme.font_regular{font_size: 11.0} active.lbl.draw_text.text_style: theme.font_bold{font_size: 11.0} idle.lbl.text: "Любимые" active.lbl.text: "Любимые" press_pad.a11y_name: "Любимые" }
+            btn_lib_likes := ClassicSegChip{ idle.padding: Inset{left: 2 right: 2} active.padding: Inset{left: 2 right: 2} idle.lbl.draw_text.text_style: theme.font_regular{font_size: 9.25} active.lbl.draw_text.text_style: theme.font_bold{font_size: 9.25} idle.lbl.text: "Любимые" active.lbl.text: "Любимые" press_pad.a11y_name: "Любимые" }
             Filler{}
-            btn_lib_playlists := ClassicSegChip{ idle.padding: Inset{left: 2 right: 2} active.padding: Inset{left: 2 right: 2} idle.lbl.draw_text.text_style: theme.font_regular{font_size: 11.0} active.lbl.draw_text.text_style: theme.font_bold{font_size: 11.0} idle.lbl.text: "Плейлисты" active.lbl.text: "Плейлисты" press_pad.a11y_name: "Плейлисты" }
+            btn_lib_playlists := ClassicSegChip{ idle.padding: Inset{left: 2 right: 2} active.padding: Inset{left: 2 right: 2} idle.lbl.draw_text.text_style: theme.font_regular{font_size: 9.25} active.lbl.draw_text.text_style: theme.font_bold{font_size: 9.25} idle.lbl.text: "Плейлисты" active.lbl.text: "Плейлисты" press_pad.a11y_name: "Плейлисты" }
             Filler{}
-            btn_lib_albums := ClassicSegChip{ idle.padding: Inset{left: 2 right: 2} active.padding: Inset{left: 2 right: 2} idle.lbl.draw_text.text_style: theme.font_regular{font_size: 11.0} active.lbl.draw_text.text_style: theme.font_bold{font_size: 11.0} idle.lbl.text: "Альбомы" active.lbl.text: "Альбомы" press_pad.a11y_name: "Альбомы" }
+            btn_lib_albums := ClassicSegChip{ idle.padding: Inset{left: 2 right: 2} active.padding: Inset{left: 2 right: 2} idle.lbl.draw_text.text_style: theme.font_regular{font_size: 9.25} active.lbl.draw_text.text_style: theme.font_bold{font_size: 9.25} idle.lbl.text: "Альбомы" active.lbl.text: "Альбомы" press_pad.a11y_name: "Альбомы" }
             Filler{}
-            btn_lib_offline := ClassicSegChip{ idle.padding: Inset{left: 2 right: 2} active.padding: Inset{left: 2 right: 2} idle.lbl.draw_text.text_style: theme.font_regular{font_size: 11.0} active.lbl.draw_text.text_style: theme.font_bold{font_size: 11.0} idle.lbl.text: "Офлайн" active.lbl.text: "Офлайн" press_pad.a11y_name: "Офлайн" }
+            btn_lib_offline := ClassicSegChip{ idle.padding: Inset{left: 2 right: 2} active.padding: Inset{left: 2 right: 2} idle.lbl.draw_text.text_style: theme.font_regular{font_size: 9.25} active.lbl.draw_text.text_style: theme.font_bold{font_size: 9.25} idle.lbl.text: "Офлайн" active.lbl.text: "Офлайн" press_pad.a11y_name: "Офлайн" }
             Filler{}
-            btn_lib_history := ClassicSegChip{ idle.padding: Inset{left: 2 right: 2} active.padding: Inset{left: 2 right: 2} idle.lbl.draw_text.text_style: theme.font_regular{font_size: 11.0} active.lbl.draw_text.text_style: theme.font_bold{font_size: 11.0} idle.lbl.text: "История" active.lbl.text: "История" press_pad.a11y_name: "История" }
+            btn_lib_history := ClassicSegChip{ idle.padding: Inset{left: 2 right: 2} active.padding: Inset{left: 2 right: 2} idle.lbl.draw_text.text_style: theme.font_regular{font_size: 9.25} active.lbl.draw_text.text_style: theme.font_bold{font_size: 9.25} idle.lbl.text: "История" active.lbl.text: "История" press_pad.a11y_name: "История" }
         }
 
         lib_albums_mode_bar := View{
@@ -55,7 +55,7 @@ script_mod! {
                 max_lines: 1 text_overflow: Ellipsis
                 text: "Альбомы"
                 draw_text.color: #x8e8e9a
-                draw_text.text_style: theme.font_bold{font_size: 13.0}
+                draw_text.text_style: theme.font_bold{font_size: 9.75}
             }
             btn_lib_albums_mode := ClassicTabItem{
                 width: Fit height: 48
@@ -63,7 +63,7 @@ script_mod! {
                     padding: Inset{left: 8 right: 4}
                     text: "Артисты"
                     draw_text.color: #xffcc00
-                    draw_text.text_style: theme.font_bold{font_size: 13.0}
+                    draw_text.text_style: theme.font_bold{font_size: 9.75}
                 }
                 press_pad := TouchPad{ width: Fill height: Fill a11y_name: "Переключить альбомы и артистов" }
             }
@@ -82,7 +82,7 @@ script_mod! {
                     max_lines: 1 text_overflow: Ellipsis
                     text: "Релизы"
                     draw_text.color: #xf5f5f7
-                    draw_text.text_style: theme.font_bold{font_size: 16.0}
+                    draw_text.text_style: theme.font_bold{font_size: 12.0}
                 }
                 btn_artist_releases_mode := ClassicTabItem{
                     width: Fit height: 48
@@ -90,7 +90,7 @@ script_mod! {
                         padding: Inset{left: 8 right: 4}
                         text: "Все релизы"
                         draw_text.color: #xffcc00
-                        draw_text.text_style: theme.font_bold{font_size: 13.0}
+                        draw_text.text_style: theme.font_bold{font_size: 9.75}
                     }
                     press_pad := TouchPad{ width: Fill height: Fill a11y_name: "Переключить релизы и треки артиста" }
                 }
@@ -127,7 +127,7 @@ script_mod! {
 
         library_controls := View{
             width: Fill height: Fit
-            padding: Inset{left: 16 right: 16 top: 0 bottom: 10}
+            padding: Inset{left: 16 right: 16 top: 2 bottom: 8}
             flow: Right spacing: 8
             btn_lib_play := ClassicAccentBtn{
                 width: Fill height: 48
@@ -141,7 +141,7 @@ script_mod! {
                         padding: 0
                         text: "Слушать"
                         draw_text.color: #x08080a
-                        draw_text.text_style: theme.font_bold{font_size: 13.5}
+                        draw_text.text_style: theme.font_bold{font_size: 10.25}
                     }
                 }
                 press_pad.a11y_name: "Слушать"

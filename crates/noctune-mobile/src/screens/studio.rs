@@ -44,8 +44,8 @@ script_mod! {
                     active.padding: Inset{left: 4 right: 6}
                     idle.lbl.text: "Микшер волны"
                     active.lbl.text: "Микшер волны"
-                    idle.lbl.draw_text.text_style: theme.font_regular{font_size: 13.0}
-                    active.lbl.draw_text.text_style: theme.font_bold{font_size: 13.0}
+                    idle.lbl.draw_text.text_style: theme.font_regular{font_size: 9.75}
+                    active.lbl.draw_text.text_style: theme.font_bold{font_size: 9.75}
                     idle.base_wrap.visible: false
                     active.base_wrap.visible: false
                     active.indicator_wrap.indicator.width: 72
@@ -58,8 +58,8 @@ script_mod! {
                     active.padding: Inset{left: 4 right: 6}
                     idle.lbl.text: "AI-плейлист"
                     active.lbl.text: "AI-плейлист"
-                    idle.lbl.draw_text.text_style: theme.font_regular{font_size: 13.0}
-                    active.lbl.draw_text.text_style: theme.font_bold{font_size: 13.0}
+                    idle.lbl.draw_text.text_style: theme.font_regular{font_size: 9.75}
+                    active.lbl.draw_text.text_style: theme.font_bold{font_size: 9.75}
                     idle.base_wrap.visible: false
                     active.base_wrap.visible: false
                     active.indicator_wrap.indicator.width: 64
@@ -107,7 +107,7 @@ script_mod! {
                         lbl := Label{
                             padding: 0 text: "ДРАЙВ 90-Х"
                             draw_text.color: #xff6b2c
-                            draw_text.text_style: theme.font_code{font_size: 11.0}
+                            draw_text.text_style: theme.font_code{font_size: 8.25}
                         }
                         press_pad := TouchPad{ width: Fill height: Fill a11y_name: "Драйв 90-х" }
                     }
@@ -117,7 +117,7 @@ script_mod! {
                         lbl := Label{
                             padding: 0 text: "БЕЗ СЛОВ"
                             draw_text.color: #x8a8680
-                            draw_text.text_style: theme.font_code{font_size: 11.0}
+                            draw_text.text_style: theme.font_code{font_size: 8.25}
                         }
                         press_pad := TouchPad{ width: Fill height: Fill a11y_name: "Без слов" }
                     }
@@ -127,7 +127,7 @@ script_mod! {
                         lbl := Label{
                             padding: 0 text: "СПОРТ 130+"
                             draw_text.color: #x8a8680
-                            draw_text.text_style: theme.font_code{font_size: 11.0}
+                            draw_text.text_style: theme.font_code{font_size: 8.25}
                         }
                         press_pad := TouchPad{ width: Fill height: Fill a11y_name: "Спорт 130+" }
                     }
@@ -137,7 +137,7 @@ script_mod! {
                         lbl := Label{
                             padding: 0 text: "ИНДИ"
                             draw_text.color: #x8a8680
-                            draw_text.text_style: theme.font_code{font_size: 11.0}
+                            draw_text.text_style: theme.font_code{font_size: 8.25}
                         }
                         press_pad := TouchPad{ width: Fill height: Fill a11y_name: "Инди" }
                     }
@@ -155,10 +155,10 @@ script_mod! {
                 ai_hdr_length := SectionTitle{ padding: Inset{top: 10 bottom: 0} text: "КОЛИЧЕСТВО ТРЕКОВ" }
                 View{
                     width: Fill height: 48 flow: Right spacing: 0
-                    opt_length_0 := SegBtn{ height: 48 idle.lbl.text: "15" active.lbl.text: "15" idle.lbl.draw_text.text_style: theme.font_code{font_size: 12.5} active.lbl.draw_text.text_style: theme.font_code{font_size: 12.5} }
-                    opt_length_1 := SegBtn{ height: 48 idle.lbl.text: "25" active.lbl.text: "25" idle.lbl.draw_text.text_style: theme.font_code{font_size: 12.5} active.lbl.draw_text.text_style: theme.font_code{font_size: 12.5} }
-                    opt_length_2 := SegBtn{ height: 48 idle.lbl.text: "40" active.lbl.text: "40" idle.lbl.draw_text.text_style: theme.font_code{font_size: 12.5} active.lbl.draw_text.text_style: theme.font_code{font_size: 12.5} }
-                    opt_length_3 := SegBtn{ height: 48 idle.lbl.text: "60" active.lbl.text: "60" idle.lbl.draw_text.text_style: theme.font_code{font_size: 12.5} active.lbl.draw_text.text_style: theme.font_code{font_size: 12.5} }
+                    opt_length_0 := SegBtn{ height: 48 idle.lbl.text: "15" active.lbl.text: "15" idle.lbl.draw_text.text_style: theme.font_code{font_size: 9.5} active.lbl.draw_text.text_style: theme.font_code{font_size: 9.5} }
+                    opt_length_1 := SegBtn{ height: 48 idle.lbl.text: "25" active.lbl.text: "25" idle.lbl.draw_text.text_style: theme.font_code{font_size: 9.5} active.lbl.draw_text.text_style: theme.font_code{font_size: 9.5} }
+                    opt_length_2 := SegBtn{ height: 48 idle.lbl.text: "40" active.lbl.text: "40" idle.lbl.draw_text.text_style: theme.font_code{font_size: 9.5} active.lbl.draw_text.text_style: theme.font_code{font_size: 9.5} }
+                    opt_length_3 := SegBtn{ height: 48 idle.lbl.text: "60" active.lbl.text: "60" idle.lbl.draw_text.text_style: theme.font_code{font_size: 9.5} active.lbl.draw_text.text_style: theme.font_code{font_size: 9.5} }
                 }
 
                 ai_arc_header := SectionTitle{ padding: Inset{top: 10 bottom: 0} text: "ДИНАМИКА · ВОЛНА" }
@@ -179,9 +179,9 @@ script_mod! {
                 View{
                     width: Fill height: 48 flow: Right spacing: 0
                     opt_tempo_0 := SegBtn{ height: 48 idle.lbl.text: "Любой" active.lbl.text: "Любой" }
-                    opt_tempo_1 := SegBtn{ height: 48 idle.lbl.text: "<105" active.lbl.text: "<105" idle.lbl.draw_text.text_style: theme.font_code{font_size: 12.0} active.lbl.draw_text.text_style: theme.font_code{font_size: 12.0} }
-                    opt_tempo_2 := SegBtn{ height: 48 idle.lbl.text: "105–130" active.lbl.text: "105–130" idle.lbl.draw_text.text_style: theme.font_code{font_size: 12.0} active.lbl.draw_text.text_style: theme.font_code{font_size: 12.0} }
-                    opt_tempo_3 := SegBtn{ height: 48 idle.lbl.text: "130+" active.lbl.text: "130+" idle.lbl.draw_text.text_style: theme.font_code{font_size: 12.0} active.lbl.draw_text.text_style: theme.font_code{font_size: 12.0} }
+                    opt_tempo_1 := SegBtn{ height: 48 idle.lbl.text: "<105" active.lbl.text: "<105" idle.lbl.draw_text.text_style: theme.font_code{font_size: 9.0} active.lbl.draw_text.text_style: theme.font_code{font_size: 9.0} }
+                    opt_tempo_2 := SegBtn{ height: 48 idle.lbl.text: "105–130" active.lbl.text: "105–130" idle.lbl.draw_text.text_style: theme.font_code{font_size: 9.0} active.lbl.draw_text.text_style: theme.font_code{font_size: 9.0} }
+                    opt_tempo_3 := SegBtn{ height: 48 idle.lbl.text: "130+" active.lbl.text: "130+" idle.lbl.draw_text.text_style: theme.font_code{font_size: 9.0} active.lbl.draw_text.text_style: theme.font_code{font_size: 9.0} }
                 }
             }
 
@@ -304,7 +304,7 @@ script_mod! {
                     width: Fill padding: 0 text: ""
                     max_lines: 3 text_overflow: Ellipsis
                     draw_text.color: #x9c9891
-                    draw_text.text_style: theme.font_regular{font_size: 12.5}
+                    draw_text.text_style: theme.font_regular{font_size: 9.5}
                 }
                 station_0 := MatteBtn{ width: Fill height: 48 draw_bg.color: #x18181c content.label.text: "" }
                 station_1 := MatteBtn{ width: Fill height: 48 draw_bg.color: #x18181c content.label.text: "" }
@@ -319,7 +319,7 @@ script_mod! {
                     width: Fill padding: 0 text: ""
                     max_lines: 2 text_overflow: Ellipsis
                     draw_text.color: #x8a8680
-                    draw_text.text_style: theme.font_code{font_size: 11.0}
+                    draw_text.text_style: theme.font_code{font_size: 8.25}
                 }
             }
 
@@ -341,7 +341,7 @@ script_mod! {
                         lbl := Label{
                             padding: 0 text: "Вдохновение"
                             draw_text.color: #xf3efe8
-                            draw_text.text_style: theme.font_bold{font_size: 11.5}
+                            draw_text.text_style: theme.font_bold{font_size: 8.75}
                         }
                         press_pad := TouchPad{ width: Fill height: Fill a11y_name: "Нейромузыка: Вдохновение" }
                     }
@@ -350,7 +350,7 @@ script_mod! {
                         lbl := Label{
                             padding: 0 text: "Спокойствие"
                             draw_text.color: #x9c9891
-                            draw_text.text_style: theme.font_regular{font_size: 11.5}
+                            draw_text.text_style: theme.font_regular{font_size: 8.75}
                         }
                         press_pad := TouchPad{ width: Fill height: Fill a11y_name: "Нейромузыка: Спокойствие" }
                     }
@@ -359,7 +359,7 @@ script_mod! {
                         lbl := Label{
                             padding: 0 text: "Бодрость"
                             draw_text.color: #x9c9891
-                            draw_text.text_style: theme.font_regular{font_size: 11.5}
+                            draw_text.text_style: theme.font_regular{font_size: 8.75}
                         }
                         press_pad := TouchPad{ width: Fill height: Fill a11y_name: "Нейромузыка: Бодрость" }
                     }
@@ -368,7 +368,7 @@ script_mod! {
                         lbl := Label{
                             padding: 0 text: "Повезёт"
                             draw_text.color: #x9c9891
-                            draw_text.text_style: theme.font_regular{font_size: 11.5}
+                            draw_text.text_style: theme.font_regular{font_size: 8.75}
                         }
                         press_pad := TouchPad{ width: Fill height: Fill a11y_name: "Нейромузыка: Повезёт" }
                     }
@@ -412,7 +412,7 @@ script_mod! {
                                 mv_badge_1 := Label{
                                     padding: 0 text: "В"
                                     draw_text.color: #xf3efe8
-                                    draw_text.text_style: theme.font_code{font_size: 12.0}
+                                    draw_text.text_style: theme.font_code{font_size: 9.0}
                                 }
                             }
                             View{
@@ -426,7 +426,7 @@ script_mod! {
                                     mv_badge_2 := Label{
                                         padding: 0 text: "N"
                                         draw_text.color: #x38d9a9
-                                        draw_text.text_style: theme.font_code{font_size: 12.0}
+                                        draw_text.text_style: theme.font_code{font_size: 9.0}
                                     }
                                 }
                             }
@@ -439,7 +439,7 @@ script_mod! {
                                 max_lines: 1 text_overflow: Ellipsis
                                 text: "ВОЛНА НА ДВОИХ"
                                 draw_text.color: #x38d9a9
-                                draw_text.text_style: theme.font_code{font_size: 11.0}
+                                draw_text.text_style: theme.font_code{font_size: 8.25}
                             }
                             room_info := Label{
                                 width: Fill padding: 0
@@ -447,7 +447,7 @@ script_mod! {
                                 max_lines: 2 text_overflow: Ellipsis
                                 text: "Создайте комнату или войдите по ссылке"
                                 draw_text.color: #xf3efe8
-                                draw_text.text_style: theme.font_bold{font_size: 13.0}
+                                draw_text.text_style: theme.font_bold{font_size: 9.75}
                             }
                         }
                     }
@@ -466,7 +466,7 @@ script_mod! {
                             lbl := Label{
                                 padding: Inset{right: 4} text: "Слушать"
                                 draw_text.color: #xf3efe8
-                                draw_text.text_style: theme.font_bold{font_size: 12.0}
+                                draw_text.text_style: theme.font_bold{font_size: 9.0}
                             }
                             press_pad := TouchPad{ width: Fill height: Fill a11y_name: "Слушать волну на двоих" }
                         }
@@ -476,7 +476,7 @@ script_mod! {
                             lbl := Label{
                                 padding: Inset{right: 4} text: "Вместе (Jam)"
                                 draw_text.color: #xff6b2c
-                                draw_text.text_style: theme.font_bold{font_size: 12.0}
+                                draw_text.text_style: theme.font_bold{font_size: 9.0}
                             }
                             press_pad := TouchPad{ width: Fill height: Fill a11y_name: "Слушать вместе через Jam" }
                         }
@@ -488,7 +488,7 @@ script_mod! {
                                 lbl := Label{
                                     padding: 0 text: "Создать / Ссылка"
                                     draw_text.color: #x9c9891
-                                    draw_text.text_style: theme.font_regular{font_size: 11.5}
+                                    draw_text.text_style: theme.font_regular{font_size: 8.75}
                                 }
                                 IconChevronRight{ width: 14 height: 14 }
                             }
@@ -508,7 +508,7 @@ script_mod! {
                             max_lines: 2 text_overflow: Ellipsis
                             text: ""
                             draw_text.color: #x8a8680
-                            draw_text.text_style: theme.font_code{font_size: 11.0}
+                            draw_text.text_style: theme.font_code{font_size: 8.25}
                         }
 
                         View{
@@ -543,7 +543,7 @@ script_mod! {
                     start_lbl := Label{
                         padding: 0 text: "Запустить микс"
                         draw_text.color: #x08080a
-                        draw_text.text_style: theme.font_bold{font_size: 14.5}
+                        draw_text.text_style: theme.font_bold{font_size: 11.0}
                     }
                 }
                 press_pad.a11y_name: "Запустить"
@@ -560,7 +560,7 @@ script_mod! {
                     lbl := Label{
                         padding: 0 text: "Сохранить пресет"
                         draw_text.color: #xff6b2c
-                        draw_text.text_style: theme.font_bold{font_size: 12.0}
+                        draw_text.text_style: theme.font_bold{font_size: 9.0}
                     }
                     press_pad := TouchPad{ width: Fill height: Fill a11y_name: "Сохранить пресет" }
                 }
@@ -570,7 +570,7 @@ script_mod! {
                     lbl := Label{
                         padding: 0 text: "Моя волна заново"
                         draw_text.color: #x9c9891
-                        draw_text.text_style: theme.font_regular{font_size: 12.0}
+                        draw_text.text_style: theme.font_regular{font_size: 9.0}
                     }
                     press_pad := TouchPad{ width: Fill height: Fill a11y_name: "Моя волна заново" }
                 }
@@ -606,7 +606,7 @@ script_mod! {
                 max_lines: 4 text_overflow: Ellipsis
                 text: ""
                 draw_text.color: #x9c9891
-                draw_text.text_style: theme.font_regular{font_size: 12.5}
+                draw_text.text_style: theme.font_regular{font_size: 9.5}
             }
 
             // ===== M6: MATTE AI RESULT CARD =====
@@ -626,7 +626,7 @@ script_mod! {
                     max_lines: 2 text_overflow: Ellipsis
                     text: "ГОТОВО"
                     draw_text.color: #x38d9a9
-                    draw_text.text_style: theme.font_code{font_size: 11.0}
+                    draw_text.text_style: theme.font_code{font_size: 8.25}
                 }
                 ai_res_sep := SolidView{
                     width: Fill height: 1
@@ -643,7 +643,7 @@ script_mod! {
                             lbl := Label{
                                 padding: 0 text: "Открыть треки"
                                 draw_text.color: #xf3efe8
-                                draw_text.text_style: theme.font_bold{font_size: 13.5}
+                                draw_text.text_style: theme.font_bold{font_size: 10.25}
                             }
                             IconChevronRight{}
                         }
@@ -657,7 +657,7 @@ script_mod! {
                         lbl := Label{
                             padding: 0 text: "Сохранить в плейлисты"
                             draw_text.color: #xff6b2c
-                            draw_text.text_style: theme.font_bold{font_size: 13.0}
+                            draw_text.text_style: theme.font_bold{font_size: 9.75}
                         }
                         press_pad := TouchPad{ width: Fill height: Fill a11y_name: "Сохранить в плейлисты" }
                     }
@@ -718,7 +718,7 @@ impl StudioBody {
         if let Some(mut neuro) = self.view.view(cx, ids!(neuro_row)).borrow_mut() {
             neuro.layout.spacing = if ultra_narrow { 8.0 } else { 10.0 };
         }
-        let neuro_size = if width < 405.0 { 11.5 } else { 12.0 };
+        let neuro_size = if width < 405.0 { 8.75 } else { 9.0 };
         for id in [
             ids!(gen_focus.lbl) as &[LiveId],
             ids!(gen_relax.lbl),

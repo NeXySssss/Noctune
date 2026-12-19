@@ -23,7 +23,7 @@ script_mod! {
                 width: Fill padding: 0 text: "Статистика"
                 max_lines: 1 text_overflow: Ellipsis
                 draw_text.color: #xfafafa
-                draw_text.text_style: theme.font_bold{font_size: 31.0}
+                draw_text.text_style: theme.font_bold{font_size: 23.0}
             }
 
             View{
@@ -47,13 +47,13 @@ script_mod! {
                     width: Fill padding: 0 text: "Загрузка…"
                     max_lines: 1 text_overflow: Ellipsis
                     draw_text.color: #x08080a
-                    draw_text.text_style: theme.font_bold{font_size: 42.0}
+                    draw_text.text_style: theme.font_bold{font_size: 31.5}
                 }
                 stats_counts := Label{
                     width: Fill padding: 0 text: ""
                     max_lines: 3 text_overflow: Ellipsis
                     draw_text.color: #x121216
-                    draw_text.text_style: theme.font_bold{font_size: 14.0}
+                    draw_text.text_style: theme.font_bold{font_size: 10.5}
                 }
                 stats_hour_chart := HourChart{}
                 View{
@@ -72,7 +72,7 @@ script_mod! {
                     width: Fill padding: 0 text: ""
                     max_lines: 3 text_overflow: Ellipsis
                     draw_text.color: #x2a2104
-                    draw_text.text_style: theme.font_bold{font_size: 13.0}
+                    draw_text.text_style: theme.font_bold{font_size: 9.75}
                 }
             }
 
@@ -84,7 +84,7 @@ script_mod! {
                     width: Fill padding: 0 text: "Топ треков"
                     max_lines: 1 text_overflow: Ellipsis
                     draw_text.color: #xfafafa
-                    draw_text.text_style: theme.font_bold{font_size: 19.0}
+                    draw_text.text_style: theme.font_bold{font_size: 14.25}
                 }
                 stats_card_tracks := RoundedView{
                     width: Fill height: Fit
@@ -110,7 +110,7 @@ script_mod! {
                     width: Fill padding: 0 text: "Топ артистов"
                     max_lines: 1 text_overflow: Ellipsis
                     draw_text.color: #xfafafa
-                    draw_text.text_style: theme.font_bold{font_size: 19.0}
+                    draw_text.text_style: theme.font_bold{font_size: 14.25}
                 }
                 stats_card_artists := RoundedView{
                     width: Fill height: Fit
@@ -136,7 +136,7 @@ script_mod! {
                     width: Fill padding: 0 text: "Часто пропускаете"
                     max_lines: 1 text_overflow: Ellipsis
                     draw_text.color: #xfafafa
-                    draw_text.text_style: theme.font_bold{font_size: 19.0}
+                    draw_text.text_style: theme.font_bold{font_size: 14.25}
                 }
                 stats_card_skips := RoundedView{
                     width: Fill height: Fit
@@ -160,7 +160,7 @@ script_mod! {
                     width: Fill padding: 0 text: "По часам"
                     max_lines: 1 text_overflow: Ellipsis
                     draw_text.color: #xfafafa
-                    draw_text.text_style: theme.font_bold{font_size: 19.0}
+                    draw_text.text_style: theme.font_bold{font_size: 14.25}
                 }
                 stats_card_hours := RoundedView{
                     width: Fill height: Fit
@@ -174,49 +174,49 @@ script_mod! {
                         width: Fill padding: 0 text: ""
                         max_lines: 2 text_overflow: Ellipsis
                         draw_text.color: #xf5f5f5
-                        draw_text.text_style: theme.font_bold{font_size: 13.0}
+                        draw_text.text_style: theme.font_bold{font_size: 9.75}
                     }
                     rank_hours_1 := Label{
                         width: Fill padding: 0 text: ""
                         max_lines: 2 text_overflow: Ellipsis
                         draw_text.color: #xf5f5f5
-                        draw_text.text_style: theme.font_bold{font_size: 13.0}
+                        draw_text.text_style: theme.font_bold{font_size: 9.75}
                     }
                     rank_hours_2 := Label{
                         width: Fill padding: 0 text: ""
                         max_lines: 2 text_overflow: Ellipsis
                         draw_text.color: #xf5f5f5
-                        draw_text.text_style: theme.font_bold{font_size: 13.0}
+                        draw_text.text_style: theme.font_bold{font_size: 9.75}
                     }
                     rank_hours_3 := Label{
                         width: Fill padding: 0 text: ""
                         max_lines: 2 text_overflow: Ellipsis
                         draw_text.color: #xf5f5f5
-                        draw_text.text_style: theme.font_bold{font_size: 13.0}
+                        draw_text.text_style: theme.font_bold{font_size: 9.75}
                     }
                     rank_hours_4 := Label{
                         width: Fill padding: 0 text: ""
                         max_lines: 2 text_overflow: Ellipsis
                         draw_text.color: #xf5f5f5
-                        draw_text.text_style: theme.font_bold{font_size: 13.0}
+                        draw_text.text_style: theme.font_bold{font_size: 9.75}
                     }
                     rank_hours_5 := Label{
                         width: Fill padding: 0 text: ""
                         max_lines: 2 text_overflow: Ellipsis
                         draw_text.color: #xf5f5f5
-                        draw_text.text_style: theme.font_bold{font_size: 13.0}
+                        draw_text.text_style: theme.font_bold{font_size: 9.75}
                     }
                     rank_hours_6 := Label{
                         width: Fill padding: 0 text: ""
                         max_lines: 2 text_overflow: Ellipsis
                         draw_text.color: #xf5f5f5
-                        draw_text.text_style: theme.font_bold{font_size: 13.0}
+                        draw_text.text_style: theme.font_bold{font_size: 9.75}
                     }
                     rank_hours_7 := Label{
                         width: Fill padding: 0 text: ""
                         max_lines: 2 text_overflow: Ellipsis
                         draw_text.color: #xf5f5f5
-                        draw_text.text_style: theme.font_bold{font_size: 13.0}
+                        draw_text.text_style: theme.font_bold{font_size: 9.75}
                     }
                 }
             }
@@ -229,7 +229,7 @@ script_mod! {
                 width: Fill padding: 0 text: "Только на этом устройстве"
                 max_lines: 1 text_overflow: Ellipsis
                 draw_text.color: #x8e8e9a
-                draw_text.text_style: theme.font_bold{font_size: 12.0}
+                draw_text.text_style: theme.font_bold{font_size: 9.0}
             }
         }
     }

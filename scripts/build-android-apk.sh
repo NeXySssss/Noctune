@@ -18,7 +18,6 @@ cargo makepad android \
   --abi="$ABI" \
   --package-name="ru.nexys.ymrust" \
   --app-label="Noctune" \
-  --no-icon \
   build \
   -p noctune-mobile \
   --release

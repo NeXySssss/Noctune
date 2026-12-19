@@ -102,13 +102,13 @@ script_mod! {
                     text: "Настройки"
                     max_lines: 1 text_overflow: Ellipsis
                     draw_text.color: #xf3efe8
-                    draw_text.text_style: theme.font_bold{font_size: 28.0}
+                    draw_text.text_style: theme.font_bold{font_size: 20.0}
                 }
                 settings_version := Label{
                     width: Fit padding: 0
                     text: "0.8.1"
                     draw_text.color: #x8a8680
-                    draw_text.text_style: theme.font_code{font_size: 11.0}
+                    draw_text.text_style: theme.font_code{font_size: 8.25}
                 }
             }
 
@@ -130,14 +130,14 @@ script_mod! {
                         padding: 0
                         text: "ЯНДЕКС ID"
                         draw_text.color: #x8a8680
-                        draw_text.text_style: theme.font_code{font_size: 11.0}
+                        draw_text.text_style: theme.font_code{font_size: 8.25}
                     }
                     account_label := Label{
                         width: Fill padding: 0
                         max_lines: 1 text_overflow: Ellipsis
                         text: "Мой профиль"
                         draw_text.color: #xf3efe8
-                        draw_text.text_style: theme.font_bold{font_size: 15.0}
+                        draw_text.text_style: theme.font_bold{font_size: 11.25}
                     }
                 }
                 btn_account_action := TabItem{
@@ -150,7 +150,7 @@ script_mod! {
                             padding: 0
                             text: "Выйти"
                             draw_text.color: #x9c9891
-                            draw_text.text_style: theme.font_regular{font_size: 13.0}
+                            draw_text.text_style: theme.font_regular{font_size: 9.75}
                         }
                     }
                     press_pad := TouchPad{ width: Fill height: Fill a11y_name: "Аккаунт Яндекс ID" }

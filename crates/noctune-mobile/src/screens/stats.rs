@@ -40,7 +40,7 @@ script_mod! {
                     width: Fill padding: 0 text: "Статистика"
                     max_lines: 1 text_overflow: Ellipsis
                     draw_text.color: #xf3efe8
-                    draw_text.text_style: theme.font_bold{font_size: 22.0}
+                    draw_text.text_style: theme.font_bold{font_size: 16.5}
                 }
             }
 
@@ -69,7 +69,7 @@ script_mod! {
                         width: Fit padding: 0 text: "…"
                         max_lines: 1 text_overflow: Ellipsis
                         draw_text.color: #xf3efe8
-                        draw_text.text_style: theme.font_code{font_size: 27.0}
+                        draw_text.text_style: theme.font_code{font_size: 20.25}
                     }
                     Filler{}
                     stats_details_top := Label{
@@ -77,7 +77,7 @@ script_mod! {
                         max_lines: 1 text_overflow: Ellipsis
                         align: Align{x: 1.0}
                         draw_text.color: #xff6b2c
-                        draw_text.text_style: theme.font_code{font_size: 11.0}
+                        draw_text.text_style: theme.font_code{font_size: 8.25}
                     }
                 }
 
@@ -85,22 +85,22 @@ script_mod! {
                     width: Fill padding: 0 text: ""
                     max_lines: 2 text_overflow: Ellipsis
                     draw_text.color: #x9c9891
-                    draw_text.text_style: theme.font_regular{font_size: 11.5}
+                    draw_text.text_style: theme.font_regular{font_size: 8.75}
                 }
 
                 stats_hour_chart := HourChart{ height: 64 }
 
                 View{
                     width: Fill height: Fit flow: Right
-                    stats_h00 := Label{ padding: 0 text: "00" draw_text.color: #x8a8680 draw_text.text_style: theme.font_code{font_size: 11.0} }
+                    stats_h00 := Label{ padding: 0 text: "00" draw_text.color: #x8a8680 draw_text.text_style: theme.font_code{font_size: 8.25} }
                     Filler{}
-                    stats_h06 := Label{ padding: 0 text: "06" draw_text.color: #x8a8680 draw_text.text_style: theme.font_code{font_size: 11.0} }
+                    stats_h06 := Label{ padding: 0 text: "06" draw_text.color: #x8a8680 draw_text.text_style: theme.font_code{font_size: 8.25} }
                     Filler{}
-                    stats_h12 := Label{ padding: 0 text: "12" draw_text.color: #x8a8680 draw_text.text_style: theme.font_code{font_size: 11.0} }
+                    stats_h12 := Label{ padding: 0 text: "12" draw_text.color: #x8a8680 draw_text.text_style: theme.font_code{font_size: 8.25} }
                     Filler{}
-                    stats_h18 := Label{ padding: 0 text: "18" draw_text.color: #x8a8680 draw_text.text_style: theme.font_code{font_size: 11.0} }
+                    stats_h18 := Label{ padding: 0 text: "18" draw_text.color: #x8a8680 draw_text.text_style: theme.font_code{font_size: 8.25} }
                     Filler{}
-                    stats_h23 := Label{ padding: 0 text: "23" draw_text.color: #x8a8680 draw_text.text_style: theme.font_code{font_size: 11.0} }
+                    stats_h23 := Label{ padding: 0 text: "23" draw_text.color: #x8a8680 draw_text.text_style: theme.font_code{font_size: 8.25} }
                 }
             }
 
@@ -165,49 +165,49 @@ script_mod! {
                         width: Fill padding: Inset{top: 3 bottom: 3} text: ""
                         max_lines: 2 text_overflow: Ellipsis
                         draw_text.color: #x9c9891
-                        draw_text.text_style: theme.font_code{font_size: 11.0}
+                        draw_text.text_style: theme.font_code{font_size: 8.25}
                     }
                     rank_hours_1 := Label{
                         width: Fill padding: Inset{top: 3 bottom: 3} text: ""
                         max_lines: 2 text_overflow: Ellipsis
                         draw_text.color: #x9c9891
-                        draw_text.text_style: theme.font_code{font_size: 11.0}
+                        draw_text.text_style: theme.font_code{font_size: 8.25}
                     }
                     rank_hours_2 := Label{
                         width: Fill padding: Inset{top: 3 bottom: 3} text: ""
                         max_lines: 2 text_overflow: Ellipsis
                         draw_text.color: #x9c9891
-                        draw_text.text_style: theme.font_code{font_size: 11.0}
+                        draw_text.text_style: theme.font_code{font_size: 8.25}
                     }
                     rank_hours_3 := Label{
                         width: Fill padding: Inset{top: 3 bottom: 3} text: ""
                         max_lines: 2 text_overflow: Ellipsis
                         draw_text.color: #x9c9891
-                        draw_text.text_style: theme.font_code{font_size: 11.0}
+                        draw_text.text_style: theme.font_code{font_size: 8.25}
                     }
                     rank_hours_4 := Label{
                         width: Fill padding: Inset{top: 3 bottom: 3} text: ""
                         max_lines: 2 text_overflow: Ellipsis
                         draw_text.color: #x9c9891
-                        draw_text.text_style: theme.font_code{font_size: 11.0}
+                        draw_text.text_style: theme.font_code{font_size: 8.25}
                     }
                     rank_hours_5 := Label{
                         width: Fill padding: Inset{top: 3 bottom: 3} text: ""
                         max_lines: 2 text_overflow: Ellipsis
                         draw_text.color: #x9c9891
-                        draw_text.text_style: theme.font_code{font_size: 11.0}
+                        draw_text.text_style: theme.font_code{font_size: 8.25}
                     }
                     rank_hours_6 := Label{
                         width: Fill padding: Inset{top: 3 bottom: 3} text: ""
                         max_lines: 2 text_overflow: Ellipsis
                         draw_text.color: #x9c9891
-                        draw_text.text_style: theme.font_code{font_size: 11.0}
+                        draw_text.text_style: theme.font_code{font_size: 8.25}
                     }
                     rank_hours_7 := Label{
                         width: Fill padding: Inset{top: 3 bottom: 3} text: ""
                         max_lines: 2 text_overflow: Ellipsis
                         draw_text.color: #x9c9891
-                        draw_text.text_style: theme.font_code{font_size: 11.0}
+                        draw_text.text_style: theme.font_code{font_size: 8.25}
                     }
                 }
             }

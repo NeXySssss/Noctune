@@ -18,7 +18,7 @@ script_mod! {
             View{
                 width: Fill height: 48 flow: Right align: Align{y: 0.5} spacing: 12
                 btn_eq_back := ClassicGlassPill{ height: 48 content.label.text: "Назад" }
-                Label{padding: 0 text: "Эквалайзер" draw_text.color: #xffffff draw_text.text_style: theme.font_bold{font_size: 18.5}}
+                Label{padding: 0 text: "Эквалайзер" draw_text.color: #xffffff draw_text.text_style: theme.font_bold{font_size: 14.0}}
             }
 
             eq_group := ClassicSettingsGroup{

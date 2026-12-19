@@ -26,7 +26,7 @@ script_mod! {
                 brand := Label{
                     width: Fill padding: 0 text: "Noctune" max_lines: 1 text_overflow: Ellipsis
                     draw_text.color: #xffcc00
-                    draw_text.text_style: theme.font_bold{font_size: 19.0}
+                    draw_text.text_style: theme.font_bold{font_size: 14.25}
                 }
                 shortcut_tree := ClassicTabItem{
                     visible: false width: 48 height: 48
@@ -49,7 +49,7 @@ script_mod! {
                         shortcut_stats_lbl := Label{
                             padding: 0 text: "Итоги"
                             draw_text.color: #xffffff
-                            draw_text.text_style: theme.font_bold{font_size: 12.0}
+                            draw_text.text_style: theme.font_bold{font_size: 9.0}
                         }
                     }
                     press_pad := TouchPad{ a11y_name: "Статистика прослушиваний" }
@@ -84,7 +84,7 @@ script_mod! {
                         wave_title_lbl := Label{
                             padding: 0 text: "Моя волна"
                             draw_text.color: #xffffff
-                            draw_text.text_style: theme.font_bold{font_size: 32.0}
+                            draw_text.text_style: theme.font_bold{font_size: 24.0}
                         }
                         wave_play_disc := RoundedView{
                             width: 80 height: 80 align: Center flow: Overlay
@@ -115,7 +115,7 @@ script_mod! {
                         max_lines: 1 text_overflow: Ellipsis
                         text: "Бесконечный поток под ваш вкус"
                         draw_text.color: #xebe6e0
-                        draw_text.text_style: theme.font_regular{font_size: 12.5}
+                        draw_text.text_style: theme.font_regular{font_size: 9.5}
                     }
 
                     wave_resume := RoundedView{
@@ -137,7 +137,7 @@ script_mod! {
                                     resume_title := Label{
                                         width: Fill padding: 0 max_lines: 1 text_overflow: Ellipsis
                                         draw_text.color: #xffffff
-                                        draw_text.text_style: theme.font_bold{font_size: 13.0}
+                                        draw_text.text_style: theme.font_bold{font_size: 9.75}
                                     }
                                     resume_artist := ClassicNote{ max_lines: 1 text_overflow: Ellipsis }
                                 }
@@ -178,7 +178,7 @@ script_mod! {
                         max_lines: 1 text_overflow: Ellipsis
                         text: "Новые релизы"
                         draw_text.color: #xf5f5f7
-                        draw_text.text_style: theme.font_bold{font_size: 19.0}
+                        draw_text.text_style: theme.font_bold{font_size: 14.25}
                     }
                     btn_home_releases_filter := ClassicTabItem{
                         width: Fit height: 48
@@ -186,7 +186,7 @@ script_mod! {
                             padding: Inset{left: 8 right: 4}
                             text: "Все"
                             draw_text.color: #xffcc00
-                            draw_text.text_style: theme.font_bold{font_size: 13.0}
+                            draw_text.text_style: theme.font_bold{font_size: 9.75}
                         }
                         press_pad := TouchPad{ width: Fill height: Fill a11y_name: "Фильтр новых релизов" }
                     }
@@ -209,7 +209,7 @@ script_mod! {
                         padding: 0
                         text: "Для вас"
                         draw_text.color: #xf5f5f7
-                        draw_text.text_style: theme.font_bold{font_size: 19.0}
+                        draw_text.text_style: theme.font_bold{font_size: 14.25}
                     }
                 }
                 editorial_carousel := ClassicEditorialCarousel{}
@@ -223,7 +223,7 @@ script_mod! {
                     padding: 0
                     text: "Коллекция"
                     draw_text.color: #xf5f5f7
-                    draw_text.text_style: theme.font_bold{font_size: 19.0}
+                    draw_text.text_style: theme.font_bold{font_size: 14.25}
                 }
             }
             home_collection_card := RoundedView{
@@ -282,7 +282,7 @@ script_mod! {
                         padding: 0
                         text: "Ваши плейлисты"
                         draw_text.color: #xf5f5f7
-                        draw_text.text_style: theme.font_bold{font_size: 19.0}
+                        draw_text.text_style: theme.font_bold{font_size: 14.25}
                     }
                 }
                 playlists_carousel := ClassicPlaylistsCarousel{}

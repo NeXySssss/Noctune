@@ -98,7 +98,7 @@ mod dsl {
                 }
 
                 mini_player := mod.widgets.MiniPlayerView{
-                    height: 58
+                    height: 54
                     margin: 0
                     draw_bg.color: #x08080a
                     draw_bg.border_radius: 0.0
@@ -110,19 +110,19 @@ mod dsl {
                 bottom_nav_divider := SolidView{
                     visible: false
                     width: Fill height: 1
-                    margin: Inset{left: 24 right: 24}
+                    margin: Inset{left: 16 right: 16}
                     draw_bg.color: #xffffff0f
                 }
 
                 bottom_nav := SolidView{
                     new_batch: true
-                    width: Fill height: 54
-                    padding: Inset{left: 12 right: 12}
+                    width: Fill height: 50
+                    padding: Inset{left: 10 right: 10}
                     flow: Right align: Align{y: 0.5}
                     draw_bg.color: #x08080a
 
                     nav_home := TabItem{
-                        height: 54
+                        height: 50
                         idle := View{
                             visible: false
                             width: Fill height: Fill
@@ -130,7 +130,7 @@ mod dsl {
                             caption := NavCaption{
                                 text: "Главная"
                                 draw_text.color: #x8a8680
-                                draw_text.text_style: theme.font_regular{font_size: 12.0}
+                                draw_text.text_style: theme.font_regular{font_size: 9.0}
                             }
                         }
                         selected := View{
@@ -140,7 +140,7 @@ mod dsl {
                             caption := NavCaption{
                                 text: "Главная"
                                 draw_text.color: #xf3efe8
-                                draw_text.text_style: theme.font_bold{font_size: 12.0}
+                                draw_text.text_style: theme.font_bold{font_size: 9.0}
                             }
                             dot := RoundedView{
                                 width: 4 height: 4
@@ -151,7 +151,7 @@ mod dsl {
                         press_pad := TouchPad{ width: Fill height: Fill a11y_name: "Главная" }
                     }
                     nav_search := TabItem{
-                        height: 54
+                        height: 50
                         idle := View{
                             visible: true
                             width: Fill height: Fill
@@ -159,7 +159,7 @@ mod dsl {
                             caption := NavCaption{
                                 text: "Поиск"
                                 draw_text.color: #x8a8680
-                                draw_text.text_style: theme.font_regular{font_size: 12.0}
+                                draw_text.text_style: theme.font_regular{font_size: 9.0}
                             }
                         }
                         selected := View{
@@ -169,7 +169,7 @@ mod dsl {
                             caption := NavCaption{
                                 text: "Поиск"
                                 draw_text.color: #xf3efe8
-                                draw_text.text_style: theme.font_bold{font_size: 12.0}
+                                draw_text.text_style: theme.font_bold{font_size: 9.0}
                             }
                             dot := RoundedView{
                                 width: 4 height: 4
@@ -180,7 +180,7 @@ mod dsl {
                         press_pad := TouchPad{ width: Fill height: Fill a11y_name: "Поиск" }
                     }
                     nav_library := TabItem{
-                        height: 54
+                        height: 50
                         idle := View{
                             visible: true
                             width: Fill height: Fill
@@ -188,7 +188,7 @@ mod dsl {
                             caption := NavCaption{
                                 text: "Медиа"
                                 draw_text.color: #x8a8680
-                                draw_text.text_style: theme.font_regular{font_size: 12.0}
+                                draw_text.text_style: theme.font_regular{font_size: 9.0}
                             }
                         }
                         selected := View{
@@ -198,7 +198,7 @@ mod dsl {
                             caption := NavCaption{
                                 text: "Медиа"
                                 draw_text.color: #xf3efe8
-                                draw_text.text_style: theme.font_bold{font_size: 12.0}
+                                draw_text.text_style: theme.font_bold{font_size: 9.0}
                             }
                             dot := RoundedView{
                                 width: 4 height: 4
@@ -209,7 +209,7 @@ mod dsl {
                         press_pad := TouchPad{ width: Fill height: Fill a11y_name: "Медиатека" }
                     }
                     nav_jam := TabItem{
-                        height: 54
+                        height: 50
                         idle := View{
                             visible: true
                             width: Fill height: Fill
@@ -217,7 +217,7 @@ mod dsl {
                             caption := NavCaption{
                                 text: "Jam"
                                 draw_text.color: #x8a8680
-                                draw_text.text_style: theme.font_regular{font_size: 12.0}
+                                draw_text.text_style: theme.font_regular{font_size: 9.0}
                             }
                         }
                         selected := View{
@@ -227,7 +227,7 @@ mod dsl {
                             caption := NavCaption{
                                 text: "Jam"
                                 draw_text.color: #xf3efe8
-                                draw_text.text_style: theme.font_bold{font_size: 12.0}
+                                draw_text.text_style: theme.font_bold{font_size: 9.0}
                             }
                             dot := RoundedView{
                                 width: 4 height: 4
@@ -238,7 +238,7 @@ mod dsl {
                         press_pad := TouchPad{ width: Fill height: Fill a11y_name: "Jam" }
                     }
                     nav_settings := TabItem{
-                        height: 54
+                        height: 50
                         idle := View{
                             visible: true
                             width: Fill height: Fill
@@ -246,7 +246,7 @@ mod dsl {
                             caption := NavCaption{
                                 text: "Опции"
                                 draw_text.color: #x8a8680
-                                draw_text.text_style: theme.font_regular{font_size: 12.0}
+                                draw_text.text_style: theme.font_regular{font_size: 9.0}
                             }
                         }
                         selected := View{
@@ -256,7 +256,7 @@ mod dsl {
                             caption := NavCaption{
                                 text: "Опции"
                                 draw_text.color: #xf3efe8
-                                draw_text.text_style: theme.font_bold{font_size: 12.0}
+                                draw_text.text_style: theme.font_bold{font_size: 9.0}
                             }
                             dot := RoundedView{
                                 width: 4 height: 4

@@ -355,6 +355,8 @@ pub struct AppSettings {
     pub mobile_reduce_motion: bool,
     pub mobile_nav_labels: bool,
     pub mobile_interface: MobileInterface,
+    #[serde(default)]
+    pub mobile_onboarding_done: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mobile_alternate_theme: Option<(String, String)>,
     pub mobile_follow_lyrics: bool,
@@ -462,6 +464,7 @@ impl Default for AppSettings {
             mobile_reduce_motion: false,
             mobile_nav_labels: false,
             mobile_interface: MobileInterface::default(),
+            mobile_onboarding_done: false,
             mobile_alternate_theme: None,
             mobile_follow_lyrics: true,
             mobile_lyrics_offset_ms: 180,

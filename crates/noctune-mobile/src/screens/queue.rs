@@ -42,7 +42,7 @@ script_mod! {
                     padding: 0
                     text: "Сведение"
                     draw_text.color: #xff6b2c
-                    draw_text.text_style: theme.font_bold{font_size: 13.0}
+                    draw_text.text_style: theme.font_bold{font_size: 9.75}
                 }
                 press_pad.a11y_name: "Настройки сведения"
             }
@@ -61,8 +61,8 @@ script_mod! {
                 active.padding: Inset{left: 2 right: 2}
                 idle.lbl.text: "Далее · 0"
                 active.lbl.text: "Далее · 0"
-                idle.lbl.draw_text.text_style: theme.font_regular{font_size: 11.5}
-                active.lbl.draw_text.text_style: theme.font_bold{font_size: 11.5}
+                idle.lbl.draw_text.text_style: theme.font_regular{font_size: 8.75}
+                active.lbl.draw_text.text_style: theme.font_bold{font_size: 8.75}
                 press_pad.a11y_name: "Следующие треки"
             }
             tab_queue_played := SegBtn{
@@ -71,8 +71,8 @@ script_mod! {
                 active.padding: Inset{left: 2 right: 2}
                 idle.lbl.text: "Уже прозвучали · 0"
                 active.lbl.text: "Уже прозвучали · 0"
-                idle.lbl.draw_text.text_style: theme.font_regular{font_size: 11.5}
-                active.lbl.draw_text.text_style: theme.font_bold{font_size: 11.5}
+                idle.lbl.draw_text.text_style: theme.font_regular{font_size: 8.75}
+                active.lbl.draw_text.text_style: theme.font_bold{font_size: 8.75}
                 press_pad.a11y_name: "Уже прозвучавшие треки"
             }
         }
@@ -116,12 +116,12 @@ script_mod! {
                             queue_now_title := Label{
                                 width: Fill padding: 0 max_lines: 1 text_overflow: Ellipsis
                                 text: "" draw_text.color: #xf3efe8
-                                draw_text.text_style: theme.font_bold{font_size: 15.0}
+                                draw_text.text_style: theme.font_bold{font_size: 11.25}
                             }
                             queue_now_artist := Label{
                                 width: Fill padding: 0 max_lines: 1 text_overflow: Ellipsis
                                 text: "" draw_text.color: #x9c9891
-                                draw_text.text_style: theme.font_regular{font_size: 12.5}
+                                draw_text.text_style: theme.font_regular{font_size: 9.5}
                             }
                         }
                     }
@@ -156,13 +156,13 @@ script_mod! {
                         width: Fill padding: 0 max_lines: 1 text_overflow: Ellipsis
                         text: "АВТОСВЕДЕНИЕ · 8 С"
                         draw_text.color: #xf3efe8
-                        draw_text.text_style: theme.font_code{font_size: 11.0}
+                        draw_text.text_style: theme.font_code{font_size: 8.25}
                     }
                     queue_bridge_sub := Label{
                         width: Fill padding: 0 max_lines: 1 text_overflow: Ellipsis
                         text: "ОБМЕН БАСОМ · РОВНЫЙ ТЕМП"
                         draw_text.color: #x38d9a9
-                        draw_text.text_style: theme.font_code{font_size: 11.0}
+                        draw_text.text_style: theme.font_code{font_size: 8.25}
                     }
                 }
                 IconChevronRight{}
@@ -214,7 +214,7 @@ script_mod! {
                     padding: 0
                     text: "Убрать всё"
                     draw_text.color: #x9c9891
-                    draw_text.text_style: theme.font_regular{font_size: 12.5}
+                    draw_text.text_style: theme.font_regular{font_size: 9.5}
                 }
                 press_pad := TouchPad{ width: Fill height: Fill a11y_name: "Убрать следующие треки" }
             }
@@ -237,14 +237,14 @@ script_mod! {
                     width: Fill height: 48
                     content.padding: Inset{left: 8 right: 8}
                     content.label.text: "+ Рекомендации"
-                    content.label.draw_text.text_style: theme.font_bold{font_size: 13.0}
+                    content.label.draw_text.text_style: theme.font_bold{font_size: 9.75}
                     press_pad.a11y_name: "Добавить рекомендации в очередь"
                 }
                 btn_queue_save := MatteBtn{
                     width: Fill height: 48
                     content.padding: Inset{left: 8 right: 8}
                     content.label.text: "В плейлист"
-                    content.label.draw_text.text_style: theme.font_bold{font_size: 13.0}
+                    content.label.draw_text.text_style: theme.font_bold{font_size: 9.75}
                     press_pad.a11y_name: "Сохранить очередь в плейлист"
                 }
             }

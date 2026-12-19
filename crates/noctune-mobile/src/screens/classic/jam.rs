@@ -17,13 +17,13 @@ script_mod! {
                 width: Fill padding: 0 text: "Noctune Jam"
                 max_lines: 1 text_overflow: Ellipsis
                 draw_text.color: #xfafafa
-                draw_text.text_style: theme.font_bold{font_size: 31.0}
+                draw_text.text_style: theme.font_bold{font_size: 23.0}
             }
             jam_role := Label{
                 width: Fill padding: 0 text: "Слушайте вместе"
                 max_lines: 1 text_overflow: Ellipsis
                 draw_text.color: #xffcc00
-                draw_text.text_style: theme.font_bold{font_size: 16.0}
+                draw_text.text_style: theme.font_bold{font_size: 12.0}
             }
 
             jam_lobby := View{
@@ -34,7 +34,7 @@ script_mod! {
                     width: Fill padding: 0 text: "Войти по коду или адресу"
                     max_lines: 1 text_overflow: Ellipsis
                     draw_text.color: #xfafafa
-                    draw_text.text_style: theme.font_bold{font_size: 15.0}
+                    draw_text.text_style: theme.font_bold{font_size: 11.25}
                 }
                 jam_code_input := ClassicTextField{
                     input.empty_text: "NOCT-XXXX-XXXX или ws://…"
@@ -60,7 +60,7 @@ script_mod! {
                             width: Fill padding: 0 text: ""
                             max_lines: 3 text_overflow: Ellipsis
                             draw_text.color: #xf5f5f7
-                            draw_text.text_style: theme.font_bold{font_size: 21.0}
+                            draw_text.text_style: theme.font_bold{font_size: 15.75}
                         }
                         btn_jam_copy := ClassicSubtleBtn{
                             width: Fit height: 48
@@ -73,7 +73,7 @@ script_mod! {
                         width: Fill padding: 0 text: ""
                         max_lines: 2 text_overflow: Ellipsis
                         draw_text.color: #xc3bfca
-                        draw_text.text_style: theme.font_bold{font_size: 13.0}
+                        draw_text.text_style: theme.font_bold{font_size: 9.75}
                     }
 
                     jam_wave_art := RoundedView{
@@ -103,7 +103,7 @@ script_mod! {
                     width: Fill padding: 0 text: ""
                     max_lines: 4 text_overflow: Ellipsis
                     draw_text.color: #x8e8e9a
-                    draw_text.text_style: theme.font_bold{font_size: 13.0}
+                    draw_text.text_style: theme.font_bold{font_size: 9.75}
                 }
                 btn_jam_queue := ClassicAccentBtn{ width: Fill height: 48 content.label.text: "Общая очередь" }
                 btn_leave := ClassicDestructiveBtn{ width: Fill height: 48 content.label.text: "Выйти" }
@@ -111,7 +111,7 @@ script_mod! {
                     width: Fill padding: 0 text: ""
                     max_lines: 4 text_overflow: Ellipsis
                     draw_text.color: #xc3bfca
-                    draw_text.text_style: theme.font_bold{font_size: 13.0}
+                    draw_text.text_style: theme.font_bold{font_size: 9.75}
                 }
             }
 

@@ -76,13 +76,13 @@ script_mod! {
                         width: Fill padding: 0
                         text: "DJ-сведение"
                         draw_text.color: #xf3efe8
-                        draw_text.text_style: theme.font_bold{font_size: 26.0}
+                        draw_text.text_style: theme.font_bold{font_size: 19.5}
                     }
                     dj_subtitle := Label{
                         width: Fill padding: Inset{bottom: 6}
                         text: "Настройте, как один трек переходит в другой"
                         draw_text.color: #x9c9891
-                        draw_text.text_style: theme.font_regular{font_size: 12.5}
+                        draw_text.text_style: theme.font_regular{font_size: 9.5}
                     }
 
                     dj_curve := mod.widgets.DjCurveView{}
@@ -104,8 +104,8 @@ script_mod! {
                             active.padding: Inset{left: 2 right: 2}
                             idle.lbl.text: "Авто"
                             active.lbl.text: "Авто"
-                            idle.lbl.draw_text.text_style: theme.font_regular{font_size: 12.0}
-                            active.lbl.draw_text.text_style: theme.font_bold{font_size: 12.0}
+                            idle.lbl.draw_text.text_style: theme.font_regular{font_size: 9.0}
+                            active.lbl.draw_text.text_style: theme.font_bold{font_size: 9.0}
                             press_pad.a11y_name: "Тип перехода: Авто"
                         }
                         dj_style_1 := SegBtn{
@@ -114,8 +114,8 @@ script_mod! {
                             active.padding: Inset{left: 2 right: 2}
                             idle.lbl.text: "Обмен басом"
                             active.lbl.text: "Обмен басом"
-                            idle.lbl.draw_text.text_style: theme.font_regular{font_size: 12.0}
-                            active.lbl.draw_text.text_style: theme.font_bold{font_size: 12.0}
+                            idle.lbl.draw_text.text_style: theme.font_regular{font_size: 9.0}
+                            active.lbl.draw_text.text_style: theme.font_bold{font_size: 9.0}
                             press_pad.a11y_name: "Тип перехода: Обмен басом"
                         }
                         dj_style_2 := SegBtn{
@@ -124,8 +124,8 @@ script_mod! {
                             active.padding: Inset{left: 2 right: 2}
                             idle.lbl.text: "Эхо"
                             active.lbl.text: "Эхо"
-                            idle.lbl.draw_text.text_style: theme.font_regular{font_size: 12.0}
-                            active.lbl.draw_text.text_style: theme.font_bold{font_size: 12.0}
+                            idle.lbl.draw_text.text_style: theme.font_regular{font_size: 9.0}
+                            active.lbl.draw_text.text_style: theme.font_bold{font_size: 9.0}
                             press_pad.a11y_name: "Тип перехода: Затухание с эхом"
                         }
                     }
@@ -137,8 +137,8 @@ script_mod! {
                             active.padding: Inset{left: 2 right: 2}
                             idle.lbl.text: "Через фильтр"
                             active.lbl.text: "Через фильтр"
-                            idle.lbl.draw_text.text_style: theme.font_regular{font_size: 12.0}
-                            active.lbl.draw_text.text_style: theme.font_bold{font_size: 12.0}
+                            idle.lbl.draw_text.text_style: theme.font_regular{font_size: 9.0}
+                            active.lbl.draw_text.text_style: theme.font_bold{font_size: 9.0}
                             press_pad.a11y_name: "Тип перехода: Через фильтр"
                         }
                         dj_style_4 := SegBtn{
@@ -147,8 +147,8 @@ script_mod! {
                             active.padding: Inset{left: 2 right: 2}
                             idle.lbl.text: "Быстрый"
                             active.lbl.text: "Быстрый"
-                            idle.lbl.draw_text.text_style: theme.font_regular{font_size: 12.0}
-                            active.lbl.draw_text.text_style: theme.font_bold{font_size: 12.0}
+                            idle.lbl.draw_text.text_style: theme.font_regular{font_size: 9.0}
+                            active.lbl.draw_text.text_style: theme.font_bold{font_size: 9.0}
                             press_pad.a11y_name: "Тип перехода: Быстрый"
                         }
                     }
@@ -165,8 +165,8 @@ script_mod! {
                             active.padding: Inset{left: 2 right: 2}
                             idle.lbl.text: "В середине трека"
                             active.lbl.text: "В середине трека"
-                            idle.lbl.draw_text.text_style: theme.font_regular{font_size: 11.5}
-                            active.lbl.draw_text.text_style: theme.font_bold{font_size: 11.5}
+                            idle.lbl.draw_text.text_style: theme.font_regular{font_size: 8.75}
+                            active.lbl.draw_text.text_style: theme.font_bold{font_size: 8.75}
                             press_pad.a11y_name: "Начинать в середине трека"
                         }
                         dj_mode_1 := SegBtn{
@@ -175,8 +175,8 @@ script_mod! {
                             active.padding: Inset{left: 2 right: 2}
                             idle.lbl.text: "В конце трека"
                             active.lbl.text: "В конце трека"
-                            idle.lbl.draw_text.text_style: theme.font_regular{font_size: 11.5}
-                            active.lbl.draw_text.text_style: theme.font_bold{font_size: 11.5}
+                            idle.lbl.draw_text.text_style: theme.font_regular{font_size: 8.75}
+                            active.lbl.draw_text.text_style: theme.font_bold{font_size: 8.75}
                             press_pad.a11y_name: "Начинать в конце трека"
                         }
                     }
@@ -191,24 +191,24 @@ script_mod! {
                             height: 48
                             idle.lbl.text: "6 с"
                             active.lbl.text: "6 с"
-                            idle.lbl.draw_text.text_style: theme.font_code{font_size: 11.0}
-                            active.lbl.draw_text.text_style: theme.font_code{font_size: 11.0}
+                            idle.lbl.draw_text.text_style: theme.font_code{font_size: 8.25}
+                            active.lbl.draw_text.text_style: theme.font_code{font_size: 8.25}
                             press_pad.a11y_name: "Длительность 6 секунд"
                         }
                         dj_dur_1 := SegBtn{
                             height: 48
                             idle.lbl.text: "8 с"
                             active.lbl.text: "8 с"
-                            idle.lbl.draw_text.text_style: theme.font_code{font_size: 11.0}
-                            active.lbl.draw_text.text_style: theme.font_code{font_size: 11.0}
+                            idle.lbl.draw_text.text_style: theme.font_code{font_size: 8.25}
+                            active.lbl.draw_text.text_style: theme.font_code{font_size: 8.25}
                             press_pad.a11y_name: "Длительность 8 секунд"
                         }
                         dj_dur_2 := SegBtn{
                             height: 48
                             idle.lbl.text: "12 с"
                             active.lbl.text: "12 с"
-                            idle.lbl.draw_text.text_style: theme.font_code{font_size: 11.0}
-                            active.lbl.draw_text.text_style: theme.font_code{font_size: 11.0}
+                            idle.lbl.draw_text.text_style: theme.font_code{font_size: 8.25}
+                            active.lbl.draw_text.text_style: theme.font_code{font_size: 8.25}
                             press_pad.a11y_name: "Длительность 12 секунд"
                         }
                     }
@@ -230,7 +230,7 @@ script_mod! {
                         max_lines: 2 text_overflow: Ellipsis
                         text: ""
                         draw_text.color: #x8a8680
-                        draw_text.text_style: theme.font_code{font_size: 11.0}
+                        draw_text.text_style: theme.font_code{font_size: 8.25}
                     }
 
                     btn_dj_mix_now := IvoryBtn{

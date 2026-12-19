@@ -19,7 +19,7 @@ script_mod! {
             }
             search_title := ClassicScreenTitle{
                 text: "Поиск"
-                draw_text.text_style: theme.font_bold{font_size: 25.0}
+                draw_text.text_style: theme.font_bold{font_size: 18.75}
             }
         }
 

@@ -8,20 +8,20 @@ script_mod! {
     mod.widgets.ClassicMiniPlayerView = RoundedView{
         new_batch: true
         visible: false
-        width: Fill height: 60
-        margin: Inset{left: 10 right: 10 top: 4 bottom: 8}
+        width: Fill height: 56
+        margin: Inset{left: 8 right: 8 top: 2 bottom: 4}
         flow: Overlay
         draw_bg.color: #x232325
-        draw_bg.border_radius: 12.0
+        draw_bg.border_radius: 10.0
         draw_bg.border_size: 1.0
         draw_bg.border_color: #x30303c
 
         mini_progress := mod.widgets.ProgressFill{}
 
         View{
-            width: Fill height: 60
-            padding: Inset{left: 9 right: 6}
-            flow: Right spacing: 2
+            width: Fill height: 56
+            padding: Inset{left: 8 right: 4}
+            flow: Right spacing: 0
             align: Align{y: 0.5}
 
             mini_open_hit := View{
@@ -31,14 +31,14 @@ script_mod! {
                 row_pad := mod.widgets.TouchPad{pull_player: true swipe_tracks: true}
             }
             btn_mini_like := ClassicTabItem{
-                width: 48 height: 48
+                width: 40 height: 48
                 liked := View{visible: false width: Fit height: Fit ClassicIconHeartFilled{}}
                 unliked := View{width: Fit height: Fit ClassicIconHeartOutline{}}
                 press_pad := mod.widgets.TouchPad{ a11y_name: "Отметить трек сердечком" }
             }
             btn_mini_play := View{
                 flow: Overlay
-                width: 48 height: 48
+                width: 40 height: 48
                 align: Center
                 show_bg: true
                 cursor: MouseCursor.Hand
@@ -49,7 +49,7 @@ script_mod! {
             }
             btn_mini_next := View{
                 flow: Overlay
-                width: 48 height: 48
+                width: 40 height: 48
                 align: Center
                 show_bg: true
                 cursor: MouseCursor.Hand
@@ -106,7 +106,7 @@ script_mod! {
                     padding: 0
                     text: "FLAC"
                     draw_text.color: #xe4e4ec
-                    draw_text.text_style: theme.font_bold{font_size: 11.0}
+                    draw_text.text_style: theme.font_bold{font_size: 8.25}
                 }
             }
             Filler{}
@@ -203,9 +203,9 @@ script_mod! {
                         width: Fill height: Fit
                         padding: Inset{left: 6 right: 6}
                         flow: Right
-                        np_pos_label := Label{ padding: 0 text: "0:00" draw_text.color: #x99999f draw_text.text_style: theme.font_regular{font_size: 11.5} }
+                        np_pos_label := Label{ padding: 0 text: "0:00" draw_text.color: #x99999f draw_text.text_style: theme.font_regular{font_size: 8.75} }
                         Filler{}
-                        np_dur_label := Label{ padding: 0 text: "0:00" draw_text.color: #x99999f draw_text.text_style: theme.font_regular{font_size: 11.5} }
+                        np_dur_label := Label{ padding: 0 text: "0:00" draw_text.color: #x99999f draw_text.text_style: theme.font_regular{font_size: 8.75} }
                     }
                 }
 

@@ -20,13 +20,13 @@ script_mod! {
                 width: Fill padding: 0 text: "Микшер волны"
                 max_lines: 4 text_overflow: Ellipsis
                 draw_text.color: #xf5f5f7
-                draw_text.text_style: theme.font_bold{font_size: 26.0}
+                draw_text.text_style: theme.font_bold{font_size: 19.5}
             }
             studio_hint := Label{
                 width: Fill padding: 0 max_lines: 2
                 text: "Повторное нажатие на жанр снимает выбор."
                 draw_text.color: #x8e8e9a
-                draw_text.text_style: theme.font_regular{font_size: 13.0}
+                draw_text.text_style: theme.font_regular{font_size: 9.75}
             }
             ai_options := View{
                 width: Fill height: Fit flow: Down spacing: 10
@@ -46,7 +46,7 @@ script_mod! {
                 Label{
                     padding: 0 text: "Доля своей музыки"
                     draw_text.color: #xc3bfca
-                    draw_text.text_style: theme.font_bold{font_size: 14.0}
+                    draw_text.text_style: theme.font_bold{font_size: 10.5}
                 }
                 View{
                     width: Fill height: 48 flow: Right spacing: 4
@@ -58,7 +58,7 @@ script_mod! {
                 Label{
                     padding: 0 text: "Количество треков"
                     draw_text.color: #xc3bfca
-                    draw_text.text_style: theme.font_bold{font_size: 14.0}
+                    draw_text.text_style: theme.font_bold{font_size: 10.5}
                 }
                 View{
                     width: Fill height: 48 flow: Right spacing: 4
@@ -70,7 +70,7 @@ script_mod! {
                 Label{
                     padding: 0 text: "Динамика"
                     draw_text.color: #xc3bfca
-                    draw_text.text_style: theme.font_bold{font_size: 14.0}
+                    draw_text.text_style: theme.font_bold{font_size: 10.5}
                 }
                 View{
                     width: Fill height: 48 flow: Right spacing: 4
@@ -85,7 +85,7 @@ script_mod! {
                 Label{
                     padding: 0 text: "Темп · BPM"
                     draw_text.color: #xc3bfca
-                    draw_text.text_style: theme.font_bold{font_size: 14.0}
+                    draw_text.text_style: theme.font_bold{font_size: 10.5}
                 }
                 View{
                     width: Fill height: 48 flow: Right spacing: 4
@@ -103,7 +103,7 @@ script_mod! {
                 Label{
                     padding: 0 text: "Характер"
                     draw_text.color: #xc3bfca
-                    draw_text.text_style: theme.font_bold{font_size: 14.0}
+                    draw_text.text_style: theme.font_bold{font_size: 10.5}
                 }
                 View{
                     width: Fill height: 48 flow: Right spacing: 4
@@ -118,7 +118,7 @@ script_mod! {
                 Label{
                     padding: 0 text: "Язык"
                     draw_text.color: #xc3bfca
-                    draw_text.text_style: theme.font_bold{font_size: 14.0}
+                    draw_text.text_style: theme.font_bold{font_size: 10.5}
                 }
                 View{
                     width: Fill height: 48 flow: Right spacing: 4
@@ -133,7 +133,7 @@ script_mod! {
                 Label{
                     padding: 0 text: "Настроение"
                     draw_text.color: #xc3bfca
-                    draw_text.text_style: theme.font_bold{font_size: 14.0}
+                    draw_text.text_style: theme.font_bold{font_size: 10.5}
                 }
                 View{
                     width: Fill height: 48 flow: Right spacing: 4
@@ -144,7 +144,7 @@ script_mod! {
                 Label{
                     padding: 0 text: "Энергия"
                     draw_text.color: #xc3bfca
-                    draw_text.text_style: theme.font_bold{font_size: 14.0}
+                    draw_text.text_style: theme.font_bold{font_size: 10.5}
                 }
                 View{
                     width: Fill height: 48 flow: Right spacing: 4
@@ -166,7 +166,7 @@ script_mod! {
                 width: Fill padding: 0 text: "Жанры и станции"
                 max_lines: 4 text_overflow: Ellipsis
                 draw_text.color: #xf5f5f7
-                draw_text.text_style: theme.font_bold{font_size: 19.0}
+                draw_text.text_style: theme.font_bold{font_size: 14.25}
             }
             station_query_field := ClassicTextField{
                 input.empty_text: "Поиск по названию или тегу"
@@ -180,7 +180,7 @@ script_mod! {
                 width: Fill padding: 0 text: ""
                 max_lines: 4 text_overflow: Ellipsis
                 draw_text.color: #xf5f5f7
-                draw_text.text_style: theme.font_bold{font_size: 14.0}
+                draw_text.text_style: theme.font_bold{font_size: 10.5}
             }
             station_0 := ClassicSubtleBtn{ width: Fill height: 48 content.label.text: "" }
             station_1 := ClassicSubtleBtn{ width: Fill height: 48 content.label.text: "" }
@@ -195,7 +195,7 @@ script_mod! {
                 width: Fill padding: 0 text: ""
                 max_lines: 4 text_overflow: Ellipsis
                 draw_text.color: #xf5f5f7
-                draw_text.text_style: theme.font_bold{font_size: 14.0}
+                draw_text.text_style: theme.font_bold{font_size: 10.5}
             }
             studio_restart := ClassicSubtleBtn{ width: Fill height: 48 content.label.text: "Моя волна заново" }
             studio_start := ClassicAccentBtn{ width: Fill height: 48 content.label.text: "Запустить микс" }
@@ -203,7 +203,7 @@ script_mod! {
                 width: Fill padding: 0 text: ""
                 max_lines: 4 text_overflow: Ellipsis
                 draw_text.color: #xf5f5f7
-                draw_text.text_style: theme.font_bold{font_size: 14.0}
+                draw_text.text_style: theme.font_bold{font_size: 10.5}
             }
             ai_result := View{
                 width: Fill height: Fit flow: Down spacing: 10
@@ -216,7 +216,7 @@ script_mod! {
                 neuro_title := Label{
                     padding: 0 text: "Нейромузыка"
                     draw_text.color: #xf5f5f7
-                    draw_text.text_style: theme.font_bold{font_size: 19.0}
+                    draw_text.text_style: theme.font_bold{font_size: 14.25}
                 }
                 View{
                     width: Fill height: Fit flow: Right spacing: 6
@@ -232,7 +232,7 @@ script_mod! {
                     width: Fill padding: 0 text: "Пресеты и недавние"
                     max_lines: 4 text_overflow: Ellipsis
                     draw_text.color: #xf5f5f7
-                    draw_text.text_style: theme.font_bold{font_size: 19.0}
+                    draw_text.text_style: theme.font_bold{font_size: 14.25}
                 }
                 preset_next := ClassicSubtleBtn{ width: Fill height: 48 content.label.text: "Выберите волну" }
                 preset_play := ClassicSubtleBtn{ width: Fill height: 48 content.label.text: "Слушать выбранную волну" }
@@ -244,7 +244,7 @@ script_mod! {
                     width: Fill padding: 0 text: "Волна на двоих"
                     max_lines: 4 text_overflow: Ellipsis
                     draw_text.color: #xf5f5f7
-                    draw_text.text_style: theme.font_bold{font_size: 19.0}
+                    draw_text.text_style: theme.font_bold{font_size: 14.25}
                 }
                 View{
                     width: Fill height: Fit flow: Right spacing: 6
@@ -259,7 +259,7 @@ script_mod! {
                     width: Fill padding: 0 text: ""
                     max_lines: 4 text_overflow: Ellipsis
                     draw_text.color: #xf5f5f7
-                    draw_text.text_style: theme.font_bold{font_size: 14.0}
+                    draw_text.text_style: theme.font_bold{font_size: 10.5}
                 }
                 View{
                     width: Fill height: Fit flow: Right spacing: 6

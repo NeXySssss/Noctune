@@ -38,7 +38,7 @@ script_mod! {
                 max_lines: 1 text_overflow: Ellipsis
                 text: "Noctune"
                 draw_text.color: #xf3efe8
-                draw_text.text_style: theme.font_bold{font_size: 28.0}
+                draw_text.text_style: theme.font_bold{font_size: 20.0}
             }
             home_quality := View{
                 width: Fit height: Fit
@@ -51,7 +51,7 @@ script_mod! {
                 home_quality_lbl := Label{
                     padding: 0 text: "FLAC"
                     draw_text.color: #x9c9891
-                    draw_text.text_style: theme.font_code{font_size: 11.0}
+                    draw_text.text_style: theme.font_code{font_size: 8.25}
                 }
             }
             shortcut_tree := TabItem{
@@ -75,7 +75,7 @@ script_mod! {
                     shortcut_stats_lbl := Label{
                         padding: 0 text: "Итоги"
                         draw_text.color: #xf3efe8
-                        draw_text.text_style: theme.font_bold{font_size: 13.0}
+                        draw_text.text_style: theme.font_bold{font_size: 9.75}
                     }
                 }
                 press_pad := TouchPad{ a11y_name: "Статистика прослушиваний" }
@@ -135,7 +135,7 @@ script_mod! {
                         max_lines: 1 text_overflow: Ellipsis
                         text: "Моя волна"
                         draw_text.color: #xf3efe8
-                        draw_text.text_style: theme.font_bold{font_size: 19.0}
+                        draw_text.text_style: theme.font_bold{font_size: 14.25}
                     }
 
                     wave_sub_lbl := Label{
@@ -145,7 +145,7 @@ script_mod! {
                         max_lines: 1 text_overflow: Ellipsis
                         text: "Бесконечный поток под ваш вкус"
                         draw_text.color: #x9c9891
-                        draw_text.text_style: theme.font_regular{font_size: 12.0}
+                        draw_text.text_style: theme.font_regular{font_size: 9.0}
                     }
                 }
             }
@@ -169,7 +169,7 @@ script_mod! {
                             resume_title := Label{
                                 width: Fill padding: 0 max_lines: 1 text_overflow: Ellipsis
                                 draw_text.color: #xf3efe8
-                                draw_text.text_style: theme.font_bold{font_size: 13.0}
+                                draw_text.text_style: theme.font_bold{font_size: 9.75}
                             }
                             resume_artist := Note{ max_lines: 1 text_overflow: Ellipsis }
                         }
@@ -201,7 +201,7 @@ script_mod! {
                         max_lines: 1 text_overflow: Ellipsis
                         text: "Настроить волну · На двоих"
                         draw_text.color: #xf3efe8
-                        draw_text.text_style: theme.font_bold{font_size: 13.0}
+                        draw_text.text_style: theme.font_bold{font_size: 9.75}
                     }
                     IconChevronRightAmber{ width: 14 height: 14 }
                 }
@@ -217,7 +217,7 @@ script_mod! {
                 padding: 0
                 text: "КОЛЛЕКЦИЯ"
                 draw_text.color: #x8a8680
-                draw_text.text_style: theme.font_code{font_size: 11.0}
+                draw_text.text_style: theme.font_code{font_size: 8.25}
             }
         }
         home_coll_list := View{
@@ -263,7 +263,7 @@ script_mod! {
                     max_lines: 1 text_overflow: Ellipsis
                     text: "НОВЫЕ РЕЛИЗЫ"
                     draw_text.color: #x8a8680
-                    draw_text.text_style: theme.font_code{font_size: 11.0}
+                    draw_text.text_style: theme.font_code{font_size: 8.25}
                 }
                 btn_home_releases_filter := TabItem{
                     width: Fit height: 48
@@ -271,7 +271,7 @@ script_mod! {
                         padding: Inset{left: 8 right: 0}
                         text: "Все"
                         draw_text.color: #xff6b2c
-                        draw_text.text_style: theme.font_bold{font_size: 12.0}
+                        draw_text.text_style: theme.font_bold{font_size: 9.0}
                     }
                     press_pad := TouchPad{ width: Fill height: Fill a11y_name: "Фильтр новых релизов" }
                 }
@@ -294,7 +294,7 @@ script_mod! {
                     padding: 0
                     text: "ДЛЯ ВАС · ПРЕСЕТЫ ВОЛНЫ"
                     draw_text.color: #x8a8680
-                    draw_text.text_style: theme.font_code{font_size: 11.0}
+                    draw_text.text_style: theme.font_code{font_size: 8.25}
                 }
             }
             editorial_carousel := EditorialCarousel{}
@@ -312,7 +312,7 @@ script_mod! {
                     padding: 0
                     text: "ВАШИ ПЛЕЙЛИСТЫ"
                     draw_text.color: #x8a8680
-                    draw_text.text_style: theme.font_code{font_size: 11.0}
+                    draw_text.text_style: theme.font_code{font_size: 8.25}
                 }
             }
             playlists_carousel := PlaylistsCarousel{}
@@ -376,7 +376,7 @@ impl HomeBody {
             hero.walk.margin.right = gutter;
         }
         if let Some(mut brand) = self.view.label(cx, ids!(brand)).borrow_mut() {
-            brand.draw_text.text_style.font_size = if ultra_narrow { 16.0 } else if narrow { 20.0 } else { 23.0 };
+            brand.draw_text.text_style.font_size = if ultra_narrow { 12.0 } else if narrow { 15.0 } else { 17.25 };
         }
         if let Some(mut tune_wrap) = self
             .view
@@ -392,7 +392,7 @@ impl HomeBody {
             .label(cx, ids!(btn_wave_tune.content.label))
             .borrow_mut()
         {
-            tune.draw_text.text_style.font_size = if ultra_narrow { 11.5 } else { 13.0 };
+            tune.draw_text.text_style.font_size = if ultra_narrow { 8.75 } else { 9.75 };
         }
         for row_id in [
             ids!(row_home_likes) as &[LiveId],
@@ -408,7 +408,7 @@ impl HomeBody {
                 body.layout.spacing = if ultra_narrow { 4.0 } else { 8.0 };
             }
             if let Some(mut title) = row.label(cx, ids!(content.row_top.body.title)).borrow_mut() {
-                title.draw_text.text_style.font_size = if ultra_narrow { 12.5 } else { 14.5 };
+                title.draw_text.text_style.font_size = if ultra_narrow { 9.5 } else { 11.0 };
             }
         }
     }

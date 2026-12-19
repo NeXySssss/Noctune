@@ -6,8 +6,10 @@ pub(crate) mod classic;
 use crate::gestures::Contact;
 use crate::motion::{sheet_target_height, SheetMotion, SHEET_SCRIM_MAX_ALPHA};
 use crate::runtime;
-use crate::state::{render_snapshot, ChoiceEntry, ChoiceValue, MobileState, UiAction};
-use crate::theme::ThemePalette;
+use crate::state::{
+    render_snapshot, ChoiceEntry, ChoiceValue, MobileInterface, MobileState, UiAction,
+};
+use crate::theme::{srgb, ThemePalette};
 use crate::widgets::lists::visible_cover;
 use crate::widgets::primitives::{tint, tint_with_border};
 use crate::widgets::touch_pad::{contact, tapped};
@@ -27,6 +29,15 @@ const SLEEP_STRIP_BTNS: [(&[LiveId], Option<u64>); 5] = [
     (ids!(sleep_30), Some(30)),
     (ids!(sleep_45), Some(45)),
     (ids!(sleep_60), Some(60)),
+];
+
+const WELCOME_ACCENTS: [(&[LiveId], &'static str, u32); 6] = [
+    (ids!(pick_accent_amber), "amber", 0xff6b2c),
+    (ids!(pick_accent_gold), "gold", 0xffcc00),
+    (ids!(pick_accent_crimson), "crimson", 0xff375f),
+    (ids!(pick_accent_spotify), "spotify", 0x1ed760),
+    (ids!(pick_accent_cyber), "cyber", 0x00d4ff),
+    (ids!(pick_accent_amethyst), "amethyst", 0xa855f7),
 ];
 
 script_mod! {
@@ -52,7 +63,7 @@ script_mod! {
                     max_lines: 1 text_overflow: Ellipsis
                     text: ""
                     draw_text.color: #xf3efe8
-                    draw_text.text_style: theme.font_regular{font_size: 14.5}
+                    draw_text.text_style: theme.font_regular{font_size: 11.0}
                 }
                 meta := Label{
                     width: Fit padding: 0
@@ -60,7 +71,7 @@ script_mod! {
                     align: Align{x: 1.0}
                     text: ""
                     draw_text.color: #xff6b2c
-                    draw_text.text_style: theme.font_code{font_size: 11.0}
+                    draw_text.text_style: theme.font_code{font_size: 8.25}
                 }
             }
             div_wrap := View{
@@ -80,7 +91,7 @@ script_mod! {
             align: Align{x: 0.5}
             text: ""
             draw_text.color: #x9c9891
-            draw_text.text_style: theme.font_code{font_size: 11.0}
+            draw_text.text_style: theme.font_code{font_size: 8.25}
         }
         press_pad := mod.widgets.TouchPad{ width: Fill height: Fill radius: 6.0 }
     }
@@ -147,12 +158,12 @@ script_mod! {
                     action_title := Label{
                         width: Fill padding: 0 max_lines: 1 text_overflow: Ellipsis
                         text: "" draw_text.color: #xf3efe8
-                        draw_text.text_style: theme.font_bold{font_size: 16.0}
+                        draw_text.text_style: theme.font_bold{font_size: 12.0}
                     }
                     action_artist := Label{
                         width: Fill padding: 0 max_lines: 1 text_overflow: Ellipsis
                         text: "" draw_text.color: #x9c9891
-                        draw_text.text_style: theme.font_regular{font_size: 12.5}
+                        draw_text.text_style: theme.font_regular{font_size: 9.5}
                     }
                 }
 
@@ -265,9 +276,28 @@ script_mod! {
                 max_lines: 2 text_overflow: Ellipsis
                 text: ""
                 draw_text.color: #xf3efe8
-                draw_text.text_style: theme.font_regular{font_size: 12.5}
+                draw_text.text_style: theme.font_regular{font_size: 9.5}
             }
         }
+    }
+
+    mod.widgets.WelcomeAccentDot = TabItem{
+        width: Fill height: 48
+        ring := RoundedView{
+            width: 34 height: 34 align: Center padding: 0
+            draw_bg.color: #x00000000
+            draw_bg.border_radius: 8.5
+            draw_bg.border_size: 2.0
+            draw_bg.border_color: #x00000000
+            dot := RoundedView{
+                width: 24 height: 24
+                draw_bg.color: #xff6b2c
+                draw_bg.border_radius: 6.0
+                draw_bg.border_size: 0.0
+                draw_bg.border_color: #x00000000
+            }
+        }
+        press_pad := mod.widgets.TouchPad{ width: Fill height: Fill radius: 12.0 }
     }
 
     mod.widgets.AuthOverlay = View{
@@ -294,17 +324,34 @@ script_mod! {
             View{
                 width: Fill height: Fit
                 padding: Inset{
-                    left: mod.widgets.SAFE_INSET_PAD_LEFT + 24.0
-                    right: mod.widgets.SAFE_INSET_PAD_RIGHT + 24.0
-                    top: mod.widgets.SAFE_INSET_PAD_TOP + 16.0
+                    left: mod.widgets.SAFE_INSET_PAD_LEFT + 22.0
+                    right: mod.widgets.SAFE_INSET_PAD_RIGHT + 22.0
+                    top: mod.widgets.SAFE_INSET_PAD_TOP + 10.0
                     bottom: mod.widgets.SAFE_INSET_PAD_BOTTOM + 24.0
                 }
-                flow: Down spacing: 14
+                flow: Down spacing: 12
                 align: Align{x: 0.5}
 
                 View{
                     width: Fill height: 48
                     flow: Right align: Align{y: 0.5}
+                    btn_auth_style := TabItem{
+                        visible: false
+                        width: Fit height: 48
+                        content := View{
+                            width: Fit height: Fill
+                            padding: Inset{left: 2 right: 10}
+                            flow: Right spacing: 6 align: Align{y: 0.5}
+                            mod.widgets.IconBack{ width: 16 height: 16 }
+                            label := Label{
+                                padding: 0
+                                text: "Стиль"
+                                draw_text.color: #x9c9891
+                                draw_text.text_style: theme.font_regular{font_size: 10.0}
+                            }
+                        }
+                        press_pad := mod.widgets.TouchPad{ width: Fill height: Fill a11y_name: "Выбрать стиль интерфейса" }
+                    }
                     Filler{}
                     btn_auth_close := mod.widgets.HeaderIcon{
                         visible: false
@@ -314,137 +361,372 @@ script_mod! {
                     }
                 }
 
-                auth_emblem := View{
-                    width: 88 height: 88
-                    margin: Inset{top: 12 bottom: 8}
-                    show_bg: true
-                    draw_bg +: {
-                        ring: #x111114
-                        core: #xff6b2c
-                        hole: #x08080a
-                        pixel: fn() {
-                            let p = (self.pos - vec2(0.5, 0.5)) * 2.0
-                            let r = length(p)
-                            let px = 2.0 / 88.0
-                            let outer = 1.0 - smoothstep(0.98 - px, 1.0, r)
-                            let stroke = (1.0 - smoothstep(0.0, px * 1.4, abs(r - 0.97))) * 0.12
-                            let groove = (1.0 - smoothstep(0.0, px * 1.4, abs(r - 0.68))) * 0.08
-                            let disc = self.ring.rgb + vec3(stroke + groove)
-                            let core_mask = 1.0 - smoothstep(0.32 - px, 0.32 + px, r)
-                            let hole_mask = 1.0 - smoothstep(0.07 - px, 0.07 + px, r)
-                            let c1 = mix(disc, self.core.rgb, core_mask)
-                            let c2 = mix(c1, self.hole.rgb, hole_mask)
-                            return vec4(c2 * outer, outer)
-                        }
-                    }
-                }
-
-                auth_title := Label{
-                    width: Fill padding: 0
-                    align: Align{x: 0.5}
-                    text: "Noctune"
-                    draw_text.color: #xf3efe8
-                    draw_text.text_style: theme.font_bold{font_size: 34.0}
-                }
-
-                auth_kicker := Label{
-                    width: Fill padding: 0
-                    align: Align{x: 0.5}
-                    text: "ЯНДЕКС МУЗЫКА · FLAC · NOCTUNE JAM"
-                    draw_text.color: #x9c9891
-                    draw_text.text_style: theme.font_code{font_size: 11.0}
-                }
-
-                auth_desc := Label{
-                    width: Fill padding: Inset{left: 8 right: 8 top: 6 bottom: 6}
-                    align: Align{x: 0.5}
-                    text: "Подтвердите вход в Яндексе и вернитесь в Noctune. Пароль остаётся у Яндекса."
-                    draw_text.color: #x9c9891
-                    draw_text.text_style: theme.font_regular{font_size: 14.0}
-                }
-
-                auth_code_card := RoundedView{
+                // Step 1: First-run interface & accent picker
+                auth_welcome_step := View{
                     visible: false
                     width: Fill height: Fit
-                    padding: Inset{left: 16 right: 16 top: 16 bottom: 16}
-                    flow: Down spacing: 6
+                    flow: Down spacing: 12
                     align: Align{x: 0.5}
-                    draw_bg.color: #x111114
-                    draw_bg.border_radius: 8.0
-                    draw_bg.border_size: 0.0
-                    draw_bg.border_color: #x00000000
 
-                    auth_code_kicker := Label{
-                        width: Fill padding: 0
-                        align: Align{x: 0.5}
-                        text: "КОД ПОДТВЕРЖДЕНИЯ"
-                        draw_text.color: #x8a8680
-                        draw_text.text_style: theme.font_code{font_size: 11.0}
-                    }
-
-                    login_hint := Label{
-                        width: Fill padding: 0
-                        align: Align{x: 0.5}
-                        max_lines: 2 text_overflow: Ellipsis
-                        text: ""
-                        draw_text.color: #xff6b2c
-                        draw_text.text_style: theme.font_code{font_size: 22.0}
-                    }
-                }
-
-                btn_login := IvoryBtn{
-                    width: Fill height: 50
-                    content.label.text: "Войти через Яндекс"
-                }
-
-                btn_open_oauth := MatteBtn{
-                    visible: false
-                    width: Fill height: 48
-                    content.label.text: "Открыть Яндекс ещё раз"
-                }
-
-                auth_error := Label{
-                    width: Fill padding: 0
-                    align: Align{x: 0.5}
-                    text: ""
-                    draw_text.color: #xf06a6a
-                    draw_text.text_style: theme.font_regular{font_size: 12.5}
-                }
-
-                auth_local_div := SolidView{
-                    visible: false
-                    width: Fill height: 1
-                    margin: Inset{top: 8 bottom: 4}
-                    draw_bg.color: #xffffff0f
-                }
-
-                btn_local := TabItem{
-                    visible: false
-                    width: Fill height: 48
-                    content := View{
-                        width: Fit height: Fill
-                        flow: Right spacing: 8 align: Align{y: 0.5}
-                        mod.widgets.IconDownloadMint{}
-                        label := Label{
-                            padding: 0
-                            max_lines: 1 text_overflow: Ellipsis
-                            text: "Открыть скачанные треки"
-                            draw_text.color: #x38d9a9
-                            draw_text.text_style: theme.font_bold{font_size: 14.0}
+                    welcome_emblem := View{
+                        width: 68 height: 68
+                        margin: Inset{top: 2 bottom: 2}
+                        show_bg: true
+                        draw_bg +: {
+                            ring: #x111114
+                            core: #xff6b2c
+                            hole: #x08080a
+                            pixel: fn() {
+                                let p = (self.pos - vec2(0.5, 0.5)) * 2.0
+                                let r = length(p)
+                                let px = 2.0 / 68.0
+                                let outer = 1.0 - smoothstep(0.98 - px, 1.0, r)
+                                let stroke = (1.0 - smoothstep(0.0, px * 1.4, abs(r - 0.97))) * 0.12
+                                let groove = (1.0 - smoothstep(0.0, px * 1.4, abs(r - 0.68))) * 0.08
+                                let disc = self.ring.rgb + vec3(stroke + groove)
+                                let core_mask = 1.0 - smoothstep(0.32 - px, 0.32 + px, r)
+                                let hole_mask = 1.0 - smoothstep(0.07 - px, 0.07 + px, r)
+                                let c1 = mix(disc, self.core.rgb, core_mask)
+                                let c2 = mix(c1, self.hole.rgb, hole_mask)
+                                return vec4(c2 * outer, outer)
+                            }
                         }
                     }
-                    press_pad := mod.widgets.TouchPad{
-                        width: Fill height: Fill
-                        a11y_name: "Открыть скачанные треки"
+
+                    welcome_title := Label{
+                        width: Fill padding: 0
+                        align: Align{x: 0.5}
+                        text: "Выберите стиль Noctune"
+                        draw_text.color: #xf3efe8
+                        draw_text.text_style: theme.font_bold{font_size: 18.0}
+                    }
+
+                    welcome_desc := Label{
+                        width: Fill padding: Inset{left: 6 right: 6 bottom: 4}
+                        align: Align{x: 0.5}
+                        text: "Интерфейс и акцент всегда можно переключить позже в настройках."
+                        draw_text.color: #x9c9891
+                        draw_text.text_style: theme.font_regular{font_size: 9.75}
+                    }
+
+                    btn_pick_monolith := RoundedView{
+                        width: Fill height: 84
+                        flow: Overlay cursor: MouseCursor.Hand
+                        draw_bg.color: #x111114
+                        draw_bg.border_radius: 7.0
+                        draw_bg.border_size: 1.5
+                        draw_bg.border_color: #xff6b2c
+                        body := View{
+                            width: Fill height: Fill
+                            padding: Inset{left: 14 right: 14 top: 10 bottom: 10}
+                            flow: Right spacing: 14 align: Align{y: 0.5}
+
+                            // Mini Monolith OLED preview swatch
+                            RoundedView{
+                                width: 46 height: 60
+                                padding: Inset{left: 6 right: 6 top: 8 bottom: 8}
+                                flow: Down spacing: 5
+                                draw_bg.color: #x08080a
+                                draw_bg.border_radius: 4.0
+                                draw_bg.border_size: 1.0
+                                draw_bg.border_color: #xffffff1c
+                                RoundedView{ width: 20 height: 3 draw_bg.color: #xf3efe8 draw_bg.border_radius: 0.75 }
+                                RoundedView{ width: Fill height: 2 draw_bg.color: #xff6b2c draw_bg.border_radius: 0.5 }
+                                RoundedView{ width: Fill height: 14 draw_bg.color: #x141418 draw_bg.border_radius: 2.0 }
+                                Filler{}
+                                RoundedView{ width: Fill height: 8 draw_bg.color: #xf3efe8 draw_bg.border_radius: 2.0 }
+                            }
+
+                            View{
+                                width: Fill height: Fit flow: Down spacing: 3
+                                View{
+                                    width: Fill height: Fit flow: Right spacing: 8 align: Align{y: 0.5}
+                                    title := Label{
+                                        width: Fit padding: 0
+                                        text: "Monolith"
+                                        draw_text.color: #xf3efe8
+                                        draw_text.text_style: theme.font_bold{font_size: 12.0}
+                                    }
+                                    badge := Label{
+                                        width: Fit padding: 0
+                                        text: "НОВЫЙ"
+                                        draw_text.color: #xff6b2c
+                                        draw_text.text_style: theme.font_code{font_size: 8.25}
+                                    }
+                                }
+                                desc := Label{
+                                    width: Fill padding: 0 max_lines: 2 text_overflow: Ellipsis
+                                    text: "Чистый OLED, аналоговый янтарь, минимум шума и рамок"
+                                    draw_text.color: #x9c9891
+                                    draw_text.text_style: theme.font_regular{font_size: 9.25}
+                                }
+                            }
+
+                            check := View{
+                                visible: true width: 20 height: 20 align: Center
+                                mod.widgets.IconCheck{}
+                            }
+                        }
+                        press_pad := mod.widgets.TouchPad{ width: Fill height: Fill radius: 7.0 a11y_name: "Выбрать стиль Monolith" }
+                    }
+
+                    btn_pick_classic := RoundedView{
+                        width: Fill height: 84
+                        flow: Overlay cursor: MouseCursor.Hand
+                        draw_bg.color: #x111114
+                        draw_bg.border_radius: 7.0
+                        draw_bg.border_size: 1.0
+                        draw_bg.border_color: #xffffff1c
+                        body := View{
+                            width: Fill height: Fill
+                            padding: Inset{left: 14 right: 14 top: 10 bottom: 10}
+                            flow: Right spacing: 14 align: Align{y: 0.5}
+
+                            // Mini Classic preview swatch
+                            RoundedView{
+                                width: 46 height: 60
+                                padding: Inset{left: 6 right: 6 top: 8 bottom: 8}
+                                flow: Down spacing: 5
+                                draw_bg.color: #x0b0c10
+                                draw_bg.border_radius: 4.0
+                                draw_bg.border_size: 1.0
+                                draw_bg.border_color: #x2c2c38
+                                RoundedView{ width: 22 height: 3 draw_bg.color: #xffffff draw_bg.border_radius: 0.75 }
+                                RoundedView{ width: Fill height: 12 draw_bg.color: #xffcc00 draw_bg.border_radius: 3.0 }
+                                RoundedView{ width: Fill height: 12 draw_bg.color: #x1e212b draw_bg.border_radius: 2.5 }
+                                Filler{}
+                                RoundedView{ width: Fill height: 6 draw_bg.color: #x232328 draw_bg.border_radius: 2.0 }
+                            }
+
+                            View{
+                                width: Fill height: Fit flow: Down spacing: 3
+                                title := Label{
+                                    width: Fill padding: 0
+                                    text: "Классический"
+                                    draw_text.color: #xf3efe8
+                                    draw_text.text_style: theme.font_bold{font_size: 12.0}
+                                }
+                                desc := Label{
+                                    width: Fill padding: 0 max_lines: 2 text_overflow: Ellipsis
+                                    text: "Привычный Noctune с контрастными карточками и золотым акцентом"
+                                    draw_text.color: #x9c9891
+                                    draw_text.text_style: theme.font_regular{font_size: 9.25}
+                                }
+                            }
+
+                            check := View{
+                                visible: false width: 20 height: 20 align: Center
+                                mod.widgets.IconCheck{}
+                            }
+                        }
+                        press_pad := mod.widgets.TouchPad{ width: Fill height: Fill radius: 7.0 a11y_name: "Выбрать классический стиль" }
+                    }
+
+                    welcome_accent_kicker := Label{
+                        width: Fill padding: Inset{top: 4 bottom: 0}
+                        align: Align{x: 0.5}
+                        text: "АКЦЕНТ"
+                        draw_text.color: #x8a8680
+                        draw_text.text_style: theme.font_code{font_size: 8.25}
+                    }
+
+                    View{
+                        width: Fill height: 48
+                        flow: Right spacing: 4 align: Align{y: 0.5}
+                        pick_accent_amber := mod.widgets.WelcomeAccentDot{ ring.dot.draw_bg.color: #xff6b2c press_pad.a11y_name: "Акцент Янтарь" }
+                        pick_accent_gold := mod.widgets.WelcomeAccentDot{ ring.dot.draw_bg.color: #xffcc00 press_pad.a11y_name: "Акцент Золото" }
+                        pick_accent_crimson := mod.widgets.WelcomeAccentDot{ ring.dot.draw_bg.color: #xff375f press_pad.a11y_name: "Акцент Рубин" }
+                        pick_accent_spotify := mod.widgets.WelcomeAccentDot{ ring.dot.draw_bg.color: #x1ed760 press_pad.a11y_name: "Акцент Изумруд" }
+                        pick_accent_cyber := mod.widgets.WelcomeAccentDot{ ring.dot.draw_bg.color: #x00d4ff press_pad.a11y_name: "Акцент Кибер" }
+                        pick_accent_amethyst := mod.widgets.WelcomeAccentDot{ ring.dot.draw_bg.color: #xa855f7 press_pad.a11y_name: "Акцент Аметист" }
+                    }
+
+                    btn_welcome_continue := IvoryBtn{
+                        width: Fill height: 50
+                        margin: Inset{top: 6}
+                        content.label.text: "Продолжить"
+                        press_pad.a11y_name: "Продолжить к входу"
                     }
                 }
 
-                auth_footer := Label{
-                    width: Fill padding: Inset{top: 12}
+                // Step 2: M16 Yandex ID Device OAuth login screen
+                auth_login_step := View{
+                    visible: true
+                    width: Fill height: Fit
+                    flow: Down spacing: 12
                     align: Align{x: 0.5}
-                    text: "NOCTUNE · 0.8.1"
-                    draw_text.color: #x8a8680
-                    draw_text.text_style: theme.font_code{font_size: 11.0}
+
+                    auth_emblem := View{
+                        width: 84 height: 84
+                        margin: Inset{top: 8 bottom: 4}
+                        show_bg: true
+                        draw_bg +: {
+                            ring: #x111114
+                            core: #xff6b2c
+                            hole: #x08080a
+                            pixel: fn() {
+                                let p = (self.pos - vec2(0.5, 0.5)) * 2.0
+                                let r = length(p)
+                                let px = 2.0 / 84.0
+                                let outer = 1.0 - smoothstep(0.98 - px, 1.0, r)
+                                let stroke = (1.0 - smoothstep(0.0, px * 1.4, abs(r - 0.97))) * 0.12
+                                let groove = (1.0 - smoothstep(0.0, px * 1.4, abs(r - 0.68))) * 0.08
+                                let disc = self.ring.rgb + vec3(stroke + groove)
+                                let core_mask = 1.0 - smoothstep(0.32 - px, 0.32 + px, r)
+                                let hole_mask = 1.0 - smoothstep(0.07 - px, 0.07 + px, r)
+                                let c1 = mix(disc, self.core.rgb, core_mask)
+                                let c2 = mix(c1, self.hole.rgb, hole_mask)
+                                return vec4(c2 * outer, outer)
+                            }
+                        }
+                    }
+
+                    auth_title := Label{
+                        width: Fill padding: 0
+                        align: Align{x: 0.5}
+                        text: "Noctune"
+                        draw_text.color: #xf3efe8
+                        draw_text.text_style: theme.font_bold{font_size: 24.0}
+                    }
+
+                    auth_kicker := Label{
+                        width: Fill padding: 0
+                        align: Align{x: 0.5}
+                        text: "ЯНДЕКС МУЗЫКА · FLAC · NOCTUNE JAM"
+                        draw_text.color: #x9c9891
+                        draw_text.text_style: theme.font_code{font_size: 8.25}
+                    }
+
+                    auth_desc := Label{
+                        width: Fill padding: Inset{left: 8 right: 8 top: 4 bottom: 4}
+                        align: Align{x: 0.5}
+                        text: "Подтвердите вход в Яндексе и вернитесь в Noctune. Пароль остаётся у Яндекса."
+                        draw_text.color: #x9c9891
+                        draw_text.text_style: theme.font_regular{font_size: 10.5}
+                    }
+
+                    auth_code_card := RoundedView{
+                        visible: false
+                        width: Fill height: Fit
+                        padding: Inset{left: 16 right: 16 top: 14 bottom: 12}
+                        flow: Down spacing: 6
+                        align: Align{x: 0.5}
+                        draw_bg.color: #x111114
+                        draw_bg.border_radius: 8.0
+                        draw_bg.border_size: 1.0
+                        draw_bg.border_color: #xffffff14
+
+                        auth_code_tap := View{
+                            width: Fill height: Fit
+                            flow: Overlay cursor: MouseCursor.Hand
+                            View{
+                                width: Fill height: Fit
+                                padding: Inset{top: 2 bottom: 4}
+                                flow: Down spacing: 6
+                                align: Align{x: 0.5}
+
+                                auth_code_kicker := Label{
+                                    width: Fill padding: 0
+                                    align: Align{x: 0.5}
+                                    text: "КОД ПОДТВЕРЖДЕНИЯ"
+                                    draw_text.color: #x8a8680
+                                    draw_text.text_style: theme.font_code{font_size: 8.25}
+                                }
+
+                                login_hint := Label{
+                                    width: Fill padding: 0
+                                    align: Align{x: 0.5}
+                                    max_lines: 2 text_overflow: Ellipsis
+                                    text: ""
+                                    draw_text.color: #xff6b2c
+                                    draw_text.text_style: theme.font_code{font_size: 18.0}
+                                }
+
+                                auth_code_status := Label{
+                                    visible: false
+                                    width: Fill padding: 0
+                                    align: Align{x: 0.5}
+                                    text: "Скопирован в буфер обмена"
+                                    draw_text.color: #x38d9a9
+                                    draw_text.text_style: theme.font_regular{font_size: 8.75}
+                                }
+                            }
+                            press_pad := mod.widgets.TouchPad{ width: Fill height: Fill radius: 6.0 a11y_name: "Скопировать код подтверждения" }
+                        }
+
+                        btn_copy_code := MatteBtn{
+                            visible: false
+                            width: Fill height: 48
+                            content.label.visible: false
+                            content.label.text: ""
+                            content +: {
+                                flow: Right spacing: 8 align: Align{y: 0.5}
+                                mod.widgets.IconCopy{ width: 16 height: 16 }
+                                copy_label := Label{
+                                    padding: 0
+                                    text: "Скопировать код"
+                                    draw_text.color: #xf3efe8
+                                    draw_text.text_style: theme.font_bold{font_size: 10.25}
+                                }
+                            }
+                            press_pad.a11y_name: "Скопировать код подтверждения"
+                        }
+                    }
+
+                    btn_login := IvoryBtn{
+                        width: Fill height: 50
+                        content.label.text: "Войти через Яндекс"
+                    }
+
+                    btn_open_oauth := MatteBtn{
+                        visible: false
+                        width: Fill height: 48
+                        content.label.text: "Открыть Яндекс ещё раз"
+                    }
+
+                    auth_error := Label{
+                        width: Fill padding: 0
+                        align: Align{x: 0.5}
+                        text: ""
+                        draw_text.color: #xf06a6a
+                        draw_text.text_style: theme.font_regular{font_size: 9.5}
+                    }
+
+                    auth_local_div := SolidView{
+                        visible: false
+                        width: Fill height: 1
+                        margin: Inset{top: 8 bottom: 4}
+                        draw_bg.color: #xffffff0f
+                    }
+
+                    btn_local := TabItem{
+                        visible: false
+                        width: Fill height: 48
+                        content := View{
+                            width: Fit height: Fill
+                            flow: Right spacing: 8 align: Align{y: 0.5}
+                            mod.widgets.IconDownloadMint{}
+                            label := Label{
+                                padding: 0
+                                max_lines: 1 text_overflow: Ellipsis
+                                text: "Открыть скачанные треки"
+                                draw_text.color: #x38d9a9
+                                draw_text.text_style: theme.font_bold{font_size: 10.5}
+                            }
+                        }
+                        press_pad := mod.widgets.TouchPad{
+                            width: Fill height: Fill
+                            a11y_name: "Открыть скачанные треки"
+                        }
+                    }
+
+                    auth_footer := Label{
+                        width: Fill padding: Inset{top: 10}
+                        align: Align{x: 0.5}
+                        text: "NOCTUNE · 0.8.1"
+                        draw_text.color: #x8a8680
+                        draw_text.text_style: theme.font_code{font_size: 8.25}
+                    }
                 }
             }
         }
@@ -482,7 +764,7 @@ script_mod! {
                 choice_title := Label{
                     width: Fill padding: 0 max_lines: 1 text_overflow: Ellipsis
                     text: "" draw_text.color: #xf3efe8
-                    draw_text.text_style: theme.font_bold{font_size: 17.0}
+                    draw_text.text_style: theme.font_bold{font_size: 12.75}
                 }
                 choice_hint := Note{}
                 choice_list := mod.widgets.ChoiceList{}
@@ -560,6 +842,103 @@ pub(crate) fn tick_toast(ui: &WidgetRef, cx: &mut Cx, state: &mut MobileState) {
     }
 }
 
+pub(crate) fn sync_auth_overlay(ui: &WidgetRef, cx: &mut Cx, state: &MobileState) {
+    let vis = state.auth_visible;
+    let pick = state.auth_pick_style;
+    ui.view(cx, ids!(auth_overlay)).set_visible(cx, vis);
+    if !vis {
+        return;
+    }
+    ui.view(cx, ids!(auth_welcome_step)).set_visible(cx, pick);
+    ui.view(cx, ids!(auth_login_step)).set_visible(cx, !pick);
+    ui.view(cx, ids!(btn_auth_style)).set_visible(cx, !pick);
+    ui.view(cx, ids!(btn_auth_close))
+        .set_visible(cx, state.auth_dismissible || state.local_access);
+
+    let is_mono = state.interface == MobileInterface::Monolith;
+    let p = state.palette;
+    ui.view(cx, ids!(btn_pick_monolith.body.check))
+        .set_visible(cx, is_mono);
+    ui.view(cx, ids!(btn_pick_classic.body.check))
+        .set_visible(cx, !is_mono);
+    tint_with_border(
+        cx,
+        ui.widget(cx, ids!(btn_pick_monolith)),
+        p.bg_card,
+        if is_mono {
+            p.accent_primary
+        } else {
+            p.hairline_hi
+        },
+    );
+    tint_with_border(
+        cx,
+        ui.widget(cx, ids!(btn_pick_classic)),
+        p.bg_card,
+        if !is_mono {
+            p.accent_primary
+        } else {
+            p.hairline_hi
+        },
+    );
+
+    for (dot_id, accent_id, hex) in WELCOME_ACCENTS {
+        let selected = p.accent_id == accent_id;
+        let dot_widget = ui.widget(cx, dot_id);
+        tint_with_border(
+            cx,
+            dot_widget.widget(cx, ids!(ring)),
+            Vec4f::default(),
+            if selected { p.ivory } else { Vec4f::default() },
+        );
+        tint(cx, dot_widget.widget(cx, ids!(ring.dot)), srgb(hex));
+    }
+
+    let has_code = state.auth_code.is_some();
+    let show_card = has_code || state.auth_busy;
+    ui.view(cx, ids!(auth_code_card)).set_visible(cx, show_card);
+    if let Some(ref code) = state.auth_code {
+        let formatted = crate::login::format_display_code(code);
+        ui.label(cx, ids!(login_hint)).set_text(cx, &formatted);
+        ui.label(cx, ids!(auth_code_status)).set_text(
+            cx,
+            if state.auth_copied {
+                "Код скопирован в буфер — просто нажмите «Вставить»"
+            } else {
+                "Нажмите на код, чтобы скопировать"
+            },
+        );
+        ui.label(cx, ids!(auth_code_status)).set_visible(cx, true);
+        ui.view(cx, ids!(btn_copy_code)).set_visible(cx, true);
+    } else if state.auth_busy {
+        ui.label(cx, ids!(login_hint))
+            .set_text(cx, "Открываем Яндекс…");
+        ui.label(cx, ids!(auth_code_status)).set_visible(cx, false);
+        ui.view(cx, ids!(btn_copy_code)).set_visible(cx, false);
+    } else {
+        ui.label(cx, ids!(login_hint)).set_text(cx, "");
+        ui.label(cx, ids!(auth_code_status)).set_visible(cx, false);
+        ui.view(cx, ids!(btn_copy_code)).set_visible(cx, false);
+    }
+
+    ui.label(cx, ids!(btn_login.label)).set_text(
+        cx,
+        if state.auth_busy || has_code {
+            "Отменить"
+        } else {
+            "Войти через Яндекс"
+        },
+    );
+    ui.view(cx, ids!(btn_open_oauth))
+        .set_visible(cx, state.confirm_url.is_some());
+    ui.label(cx, ids!(auth_error))
+        .set_text(cx, &state.auth_error);
+    ui.view(cx, ids!(btn_local))
+        .set_visible(cx, state.local_access);
+    ui.view(cx, ids!(auth_local_div))
+        .set_visible(cx, state.local_access);
+}
+
 pub(crate) fn show_auth_overlay(
     ui: &WidgetRef,
     cx: &mut Cx,
@@ -569,14 +948,7 @@ pub(crate) fn show_auth_overlay(
 ) {
     state.auth_visible = visible;
     state.auth_dismissible = dismissible;
-    ui.view(cx, ids!(auth_overlay)).set_visible(cx, visible);
-    ui.view(cx, ids!(btn_auth_close))
-        .set_visible(cx, visible && (dismissible || state.local_access));
-    ui.view(cx, ids!(auth_local_div))
-        .set_visible(cx, visible && state.local_access);
-    let has_hint = !ui.label(cx, ids!(login_hint)).text().is_empty() || state.confirm_url.is_some();
-    ui.view(cx, ids!(auth_code_card))
-        .set_visible(cx, visible && has_hint);
+    sync_auth_overlay(ui, cx, state);
     ui.redraw(cx);
 }
 
@@ -1052,17 +1424,7 @@ pub(crate) fn sync(
         ui.label(cx, ids!(toast_label)).set_text(cx, msg);
     }
     update_toast_placement(ui, cx, state);
-    ui.view(cx, ids!(auth_overlay))
-        .set_visible(cx, state.auth_visible);
-    ui.view(cx, ids!(btn_local))
-        .set_visible(cx, state.auth_visible && state.local_access);
-    ui.view(cx, ids!(auth_local_div))
-        .set_visible(cx, state.auth_visible && state.local_access);
-    ui.view(cx, ids!(btn_auth_close))
-        .set_visible(cx, state.auth_visible && (state.auth_dismissible || state.local_access));
-    let has_hint = !ui.label(cx, ids!(login_hint)).text().is_empty() || state.confirm_url.is_some();
-    ui.view(cx, ids!(auth_code_card))
-        .set_visible(cx, state.auth_visible && has_hint);
+    sync_auth_overlay(ui, cx, state);
 
     ui.view(cx, ids!(choice_sheet))
         .set_visible(cx, state.choice_open);
@@ -1187,6 +1549,15 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
     ui.label(cx, ids!(btn_remove_entry.label))
         .set_text_color(cx, palette.danger_fg);
 
+    apply_auth_overlay_palette(ui, cx, palette, false);
+}
+
+pub(crate) fn apply_auth_overlay_palette(
+    ui: &WidgetRef,
+    cx: &mut Cx,
+    palette: &ThemePalette,
+    is_classic: bool,
+) {
     let mut auth = ui.widget(cx, ids!(auth_overlay));
     let glow = palette.accent_surface;
     script_apply_eval!(cx, auth, {
@@ -1195,16 +1566,60 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
             glow_color: #(glow)
         }
     });
-    let mut emblem = ui.widget(cx, ids!(auth_emblem));
-    script_apply_eval!(cx, emblem, {
-        draw_bg +: {
-            ring: #(palette.bg_card)
-            core: #(palette.accent_primary)
-            hole: #(palette.bg_outer)
-        }
-    });
+    for emblem_id in [ids!(welcome_emblem) as &[LiveId], ids!(auth_emblem)] {
+        let mut emblem = ui.widget(cx, emblem_id);
+        script_apply_eval!(cx, emblem, {
+            draw_bg +: {
+                ring: #(palette.bg_card)
+                core: #(palette.accent_primary)
+                hole: #(palette.bg_outer)
+            }
+        });
+    }
+    let primary_fg = if is_classic {
+        palette.text_primary
+    } else {
+        palette.ivory
+    };
+    let cta_bg = if is_classic {
+        palette.accent_primary
+    } else {
+        palette.cta_bg
+    };
+    let cta_fg = if is_classic {
+        palette.on_accent
+    } else {
+        palette.cta_fg
+    };
+
+    ui.label(cx, ids!(btn_auth_style.content.label))
+        .set_text_color(cx, palette.text_secondary);
+    ui.label(cx, ids!(welcome_title))
+        .set_text_color(cx, primary_fg);
+    ui.label(cx, ids!(welcome_desc))
+        .set_text_color(cx, palette.text_secondary);
+    ui.label(cx, ids!(welcome_accent_kicker))
+        .set_text_color(cx, palette.text_muted);
+    for card_id in [ids!(btn_pick_monolith) as &[LiveId], ids!(btn_pick_classic)] {
+        let card = ui.widget(cx, card_id);
+        card.label(cx, ids!(body.title))
+            .set_text_color(cx, primary_fg);
+        card.label(cx, ids!(body.desc))
+            .set_text_color(cx, palette.text_secondary);
+    }
+    ui.label(cx, ids!(btn_pick_monolith.body.badge))
+        .set_text_color(cx, palette.accent_primary);
+    tint_with_border(
+        cx,
+        ui.widget(cx, ids!(btn_welcome_continue)),
+        cta_bg,
+        Vec4f::default(),
+    );
+    ui.label(cx, ids!(btn_welcome_continue.label))
+        .set_text_color(cx, cta_fg);
+
     ui.label(cx, ids!(auth_title))
-        .set_text_color(cx, palette.ivory);
+        .set_text_color(cx, primary_fg);
     ui.label(cx, ids!(auth_kicker))
         .set_text_color(cx, palette.text_secondary);
     ui.label(cx, ids!(auth_desc))
@@ -1213,28 +1628,38 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
         cx,
         ui.widget(cx, ids!(auth_code_card)),
         palette.bg_card,
-        Vec4f::default(),
+        palette.hairline_hi,
     );
     ui.label(cx, ids!(auth_code_kicker))
         .set_text_color(cx, palette.text_muted);
     ui.label(cx, ids!(login_hint))
         .set_text_color(cx, palette.accent_primary);
+    ui.label(cx, ids!(auth_code_status))
+        .set_text_color(cx, palette.mint);
+    tint_with_border(
+        cx,
+        ui.widget(cx, ids!(btn_copy_code)),
+        palette.bg_hover,
+        palette.hairline_hi,
+    );
+    ui.label(cx, ids!(btn_copy_code.copy_label))
+        .set_text_color(cx, primary_fg);
     tint_with_border(
         cx,
         ui.widget(cx, ids!(btn_login)),
-        palette.cta_bg,
+        cta_bg,
         Vec4f::default(),
     );
     ui.label(cx, ids!(btn_login.label))
-        .set_text_color(cx, palette.cta_fg);
+        .set_text_color(cx, cta_fg);
     tint_with_border(
         cx,
         ui.widget(cx, ids!(btn_open_oauth)),
         palette.bg_card,
-        Vec4f::default(),
+        palette.hairline_hi,
     );
     ui.label(cx, ids!(btn_open_oauth.label))
-        .set_text_color(cx, palette.ivory);
+        .set_text_color(cx, primary_fg);
     tint(cx, ui.widget(cx, ids!(auth_local_div)), palette.hairline);
     ui.label(cx, ids!(btn_local.label))
         .set_text_color(cx, palette.mint);
@@ -1376,7 +1801,6 @@ pub(crate) fn handle_actions(
         if (state.auth_dismissible || state.local_access)
             && tapped(ui.widget(cx, ids!(btn_auth_close)), actions, cx)
         {
-            ui.view(cx, ids!(auth_code_card)).set_visible(cx, false);
             out.push(UiAction::CancelAuth(String::new()));
             out.push(UiAction::ShowAuthOverlay {
                 visible: false,
@@ -1384,8 +1808,39 @@ pub(crate) fn handle_actions(
             });
             return out;
         }
+        if state.auth_pick_style {
+            if tapped(ui.widget(cx, ids!(btn_pick_monolith)), actions, cx) {
+                out.push(UiAction::PickAuthInterface(MobileInterface::Monolith));
+                return out;
+            }
+            if tapped(ui.widget(cx, ids!(btn_pick_classic)), actions, cx) {
+                out.push(UiAction::PickAuthInterface(MobileInterface::Classic));
+                return out;
+            }
+            for (dot_id, accent_id, _) in WELCOME_ACCENTS {
+                if tapped(ui.widget(cx, dot_id), actions, cx) {
+                    out.push(UiAction::PickAuthAccent(accent_id));
+                    return out;
+                }
+            }
+            if tapped(ui.widget(cx, ids!(btn_welcome_continue)), actions, cx) {
+                out.push(UiAction::CompleteOnboarding);
+                return out;
+            }
+            return out;
+        }
+        if tapped(ui.widget(cx, ids!(btn_auth_style)), actions, cx) {
+            out.push(UiAction::OpenStylePicker);
+            return out;
+        }
+        if state.auth_code.is_some()
+            && (tapped(ui.widget(cx, ids!(btn_copy_code)), actions, cx)
+                || tapped(ui.widget(cx, ids!(auth_code_tap)), actions, cx))
+        {
+            out.push(UiAction::CopyAuthCode);
+            return out;
+        }
         if state.local_access && tapped(ui.widget(cx, ids!(btn_local)), actions, cx) {
-            ui.view(cx, ids!(auth_code_card)).set_visible(cx, false);
             out.push(UiAction::EnterLocalAccess);
             return out;
         }
@@ -1396,9 +1851,6 @@ pub(crate) fn handle_actions(
             return out;
         }
         if tapped(ui.widget(cx, ids!(btn_login)), actions, cx) {
-            let cancelling = ui.label(cx, ids!(btn_login.label)).text() == "Отменить";
-            ui.view(cx, ids!(auth_code_card))
-                .set_visible(cx, !cancelling);
             out.push(UiAction::StartAuth);
             return out;
         }

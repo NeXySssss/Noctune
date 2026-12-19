@@ -29,7 +29,7 @@ script_mod! {
                 draw_bg.color: #x172624 draw_bg.border_radius: 10.5
                 initials := Label{
                     text: "" padding: 0 draw_text.color: #xf3efe8
-                    draw_text.text_style: theme.font_bold{font_size: 12.0}
+                    draw_text.text_style: theme.font_bold{font_size: 9.0}
                 }
                 fallback_note := View{
                     visible: true width: Fit height: Fit
@@ -69,7 +69,7 @@ script_mod! {
                 Label{
                     width: Fill padding: 0 text: "Музыкальная ёлка"
                     align: Align{x: 0.5} draw_text.color: #xf3efe8
-                    draw_text.text_style: theme.font_bold{font_size: 17.0}
+                    draw_text.text_style: theme.font_bold{font_size: 12.75}
                 }
                 View{width: 48 height: 1}
             }
@@ -121,12 +121,12 @@ script_mod! {
             tree_hint := Label{
                 width: Fill padding: Inset{left: 20 right: 20 top: 8 bottom: 12}
                 align: Align{x: 0.5} draw_text.color: #xff6b2c
-                draw_text.text_style: theme.font_bold{font_size: 13.0}
+                draw_text.text_style: theme.font_bold{font_size: 9.75}
             }
             tree_names := Label{
                 width: Fill padding: Inset{left: 24 right: 24}
                 align: Align{x: 0.5} draw_text.color: #x9c9891
-                draw_text.text_style: theme.font_regular{font_size: 12.5}
+                draw_text.text_style: theme.font_regular{font_size: 9.5}
             }
         }
     }

@@ -116,7 +116,7 @@ script_mod! {
             Line := mod.widgets.LyricsRow{}
             ActiveLine := mod.widgets.LyricsRow{
                 draw_bg.active: 1.0
-                line.draw_text.text_style: theme.font_bold{font_size: 24.0}
+                line.draw_text.text_style: theme.font_bold{font_size: 18.0}
             }
             Empty := CachedView{mod.widgets.EmptyRow{}}
         }
@@ -169,18 +169,12 @@ pub fn project_flat_row(entry: &ListEntry, row_width: f64) -> FlatRowProjection 
     } else {
         entry.subtitle.clone()
     };
-    let narrow = row_width > 0.0 && row_width < 390.0;
-    let fold_meta = narrow && entry.can_like && !entry.meta.is_empty();
-    let subtitle = if fold_meta {
-        if base_subtitle.is_empty() {
-            entry.meta.clone()
-        } else {
-            format!("{base_subtitle} · {}", entry.meta)
-        }
-    } else {
-        base_subtitle
-    };
-    let show_meta = !entry.meta.is_empty() && !fold_meta;
+    // On phone portrait widths (< 520dp), never clutter track artist lines with duration
+    // (matches Yandex Music / Spotify and keeps full track/artist names legible).
+    // Non-track rows (folders, albums, playlists) always keep their right-side meta badge.
+    let show_meta = !entry.meta.is_empty()
+        && (!entry.can_like || row_width == 0.0 || row_width >= 520.0);
+    let subtitle = base_subtitle;
     let show_like = entry.can_like && !matches!(entry.action, EntryAction::JumpQueue { .. });
     let show_more = entry.can_like || matches!(entry.action, EntryAction::FiledPlaylist { .. });
     let motif = (entry
@@ -361,6 +355,8 @@ fn draw_flat_list(
     empty_msg: &str,
     queue_index: usize,
     current_track_id: Option<&str>,
+    numbered: bool,
+    hide_like: bool,
 ) -> DrawStep {
     let palette = render_snapshot().read().palette;
     let (lossless_setting, current_badge_flac) = runtime::get_core()
@@ -402,13 +398,14 @@ fn draw_flat_list(
                     let item = list.item(cx, item_id, tmpl);
 
                     item.view(cx, ids!(lead_bar)).set_visible(cx, active);
-                    let show_num = entry.can_like
-                        || !matches!(
-                            entry.action,
-                            EntryAction::Folder(_)
-                                | EntryAction::LoadMoreArtistAlbums { .. }
-                                | EntryAction::LoadMoreSearch { .. }
-                        );
+                    let show_num = numbered
+                        && (entry.can_like
+                            || !matches!(
+                                entry.action,
+                                EntryAction::Folder(_)
+                                    | EntryAction::LoadMoreArtistAlbums { .. }
+                                    | EntryAction::LoadMoreSearch { .. }
+                            ));
                     let row_num = item.label(cx, ids!(row_num));
                     row_num.set_visible(cx, show_num);
                     if show_num {
@@ -444,7 +441,8 @@ fn draw_flat_list(
                         .set_visible(cx, item_id + 1 < entries.len());
 
                     item.view(cx, ids!(more_hit)).set_visible(cx, proj.show_more);
-                    item.view(cx, ids!(like_hit)).set_visible(cx, proj.show_like);
+                    item.view(cx, ids!(like_hit))
+                        .set_visible(cx, proj.show_like && !hide_like);
                     item.view(cx, ids!(like_hit.heart_off))
                         .set_visible(cx, !entry.is_liked);
                     item.view(cx, ids!(like_hit.heart_on))
@@ -576,6 +574,8 @@ impl Widget for SearchList {
             message,
             queue_index,
             current_track_id.as_deref(),
+            false,
+            false,
         )
     }
 
@@ -592,13 +592,15 @@ pub struct LibraryList {
 
 impl Widget for LibraryList {
     fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
-        let (entries, message, queue_index, current_track_id) = {
+        let (entries, message, queue_index, current_track_id, numbered, hide_like) = {
             let snap = render_snapshot().read();
             (
                 snap.library_entries.clone(),
                 snap.library_empty_message,
                 snap.queue_index,
                 snap.current_track_id.clone(),
+                snap.library_numbered,
+                snap.library_hide_like,
             )
         };
         draw_flat_list(
@@ -610,6 +612,8 @@ impl Widget for LibraryList {
             message,
             queue_index,
             current_track_id.as_deref(),
+            numbered,
+            hide_like,
         )
     }
 
@@ -652,6 +656,8 @@ impl Widget for QueueList {
             message,
             queue_index,
             current_track_id.as_deref(),
+            true,
+            false,
         )
     }
 
@@ -896,7 +902,7 @@ mod tests {
     }
 
     #[test]
-    fn flat_row_folds_meta_below_390dp_and_keeps_like_and_more_visible() {
+    fn flat_row_hides_duration_on_phone_widths_and_keeps_clean_artist_subtitle() {
         let track = Arc::new(vec![sample_track("t1", "Song", "Artist")]);
         let entry = ListEntry {
             title: "Song".into(),
@@ -912,17 +918,17 @@ mod tests {
             },
         };
 
-        let wide = project_flat_row(&entry, 412.0);
-        assert_eq!(wide.subtitle, "AI · Artist");
-        assert!(wide.show_meta);
-        assert!(wide.show_like);
-        assert!(wide.show_more);
+        let tablet = project_flat_row(&entry, 560.0);
+        assert_eq!(tablet.subtitle, "AI · Artist");
+        assert!(tablet.show_meta);
+        assert!(tablet.show_like);
+        assert!(tablet.show_more);
 
-        let narrow = project_flat_row(&entry, 320.0);
-        assert_eq!(narrow.subtitle, "AI · Artist · 3:05");
-        assert!(!narrow.show_meta);
-        assert!(narrow.show_like);
-        assert!(narrow.show_more);
+        let phone = project_flat_row(&entry, 384.0);
+        assert_eq!(phone.subtitle, "AI · Artist");
+        assert!(!phone.show_meta);
+        assert!(phone.show_like);
+        assert!(phone.show_more);
 
         let folder = ListEntry {
             title: "Chill".into(),
@@ -1022,7 +1028,7 @@ mod tests {
     }
 
     #[test]
-    fn project_flat_row_width_boundaries_319_320_389_9_390_412() {
+    fn project_flat_row_width_boundaries_phone_vs_tablet() {
         let tracks = Arc::new(vec![sample_track("t1", "Song", "Artist")]);
         let entry = ListEntry {
             title: "Song".into(),
@@ -1034,13 +1040,13 @@ mod tests {
             can_like: true,
             action: EntryAction::PlayTrackInList { tracks, index: 0 },
         };
-        for w in [319.0, 320.0, 389.9] {
+        for w in [320.0, 384.0, 412.0, 519.9] {
             let p = project_flat_row(&entry, w);
-            assert_eq!(p.subtitle, "Artist · 3:05", "width {w}");
+            assert_eq!(p.subtitle, "Artist", "width {w}");
             assert!(!p.show_meta, "width {w}");
             assert!(p.show_like && p.show_more);
         }
-        for w in [0.0, 390.0, 412.0] {
+        for w in [0.0, 520.0, 720.0] {
             let p = project_flat_row(&entry, w);
             assert_eq!(p.subtitle, "Artist", "width {w}");
             assert!(p.show_meta, "width {w}");

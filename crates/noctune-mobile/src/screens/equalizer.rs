@@ -65,7 +65,7 @@ script_mod! {
                     padding: 0
                     text: "СБРОС"
                     draw_text.color: #x9c9891
-                    draw_text.text_style: theme.font_code{font_size: 11.0}
+                    draw_text.text_style: theme.font_code{font_size: 8.25}
                 }
                 press_pad := TouchPad{ width: Fill height: Fill a11y_name: "Сбросить эквалайзер" }
             }
@@ -103,19 +103,19 @@ script_mod! {
                         eq_axis_top := Label{
                             width: Fill padding: 0 max_lines: 1 text: "+12"
                             draw_text.color: #x8a8680
-                            draw_text.text_style: theme.font_code{font_size: 11.0}
+                            draw_text.text_style: theme.font_code{font_size: 8.25}
                         }
                         Filler{}
                         eq_axis_mid := Label{
                             width: Fill padding: 0 max_lines: 1 text: "0"
                             draw_text.color: #x8a8680
-                            draw_text.text_style: theme.font_code{font_size: 11.0}
+                            draw_text.text_style: theme.font_code{font_size: 8.25}
                         }
                         Filler{}
                         eq_axis_bot := Label{
                             width: Fill padding: 0 max_lines: 1 text: "-12"
                             draw_text.color: #x8a8680
-                            draw_text.text_style: theme.font_code{font_size: 11.0}
+                            draw_text.text_style: theme.font_code{font_size: 8.25}
                         }
                     }
                     eq_plot := HourChart{ equalizer: true width: Fill height: Fill }
@@ -127,32 +127,32 @@ script_mod! {
                         height: 48
                         idle.lbl.text: "16+"
                         active.lbl.text: "16+"
-                        idle.lbl.draw_text.text_style: theme.font_code{font_size: 11.0}
-                        active.lbl.draw_text.text_style: theme.font_code{font_size: 11.0}
+                        idle.lbl.draw_text.text_style: theme.font_code{font_size: 8.25}
+                        active.lbl.draw_text.text_style: theme.font_code{font_size: 8.25}
                         press_pad.a11y_name: "Диапазон 16 Герц и выше"
                     }
                     range_eq_1 := SegBtn{
                         height: 48
                         idle.lbl.text: "100+"
                         active.lbl.text: "100+"
-                        idle.lbl.draw_text.text_style: theme.font_code{font_size: 11.0}
-                        active.lbl.draw_text.text_style: theme.font_code{font_size: 11.0}
+                        idle.lbl.draw_text.text_style: theme.font_code{font_size: 8.25}
+                        active.lbl.draw_text.text_style: theme.font_code{font_size: 8.25}
                         press_pad.a11y_name: "Диапазон 100 Герц и выше"
                     }
                     range_eq_2 := SegBtn{
                         height: 48
                         idle.lbl.text: "630+"
                         active.lbl.text: "630+"
-                        idle.lbl.draw_text.text_style: theme.font_code{font_size: 11.0}
-                        active.lbl.draw_text.text_style: theme.font_code{font_size: 11.0}
+                        idle.lbl.draw_text.text_style: theme.font_code{font_size: 8.25}
+                        active.lbl.draw_text.text_style: theme.font_code{font_size: 8.25}
                         press_pad.a11y_name: "Диапазон 630 Герц и выше"
                     }
                     range_eq_3 := SegBtn{
                         height: 48
                         idle.lbl.text: "4k+"
                         active.lbl.text: "4k+"
-                        idle.lbl.draw_text.text_style: theme.font_code{font_size: 11.0}
-                        active.lbl.draw_text.text_style: theme.font_code{font_size: 11.0}
+                        idle.lbl.draw_text.text_style: theme.font_code{font_size: 8.25}
+                        active.lbl.draw_text.text_style: theme.font_code{font_size: 8.25}
                         press_pad.a11y_name: "Диапазон 4 килогерца и выше"
                     }
                 }
@@ -187,7 +187,7 @@ script_mod! {
                         padding: 0
                         text: "Сбросить эквалайзер"
                         draw_text.color: #xf06a6a
-                        draw_text.text_style: theme.font_regular{font_size: 13.5}
+                        draw_text.text_style: theme.font_regular{font_size: 10.25}
                     }
                     press_pad := TouchPad{ width: Fill height: Fill a11y_name: "Сбросить эквалайзер" }
                 }

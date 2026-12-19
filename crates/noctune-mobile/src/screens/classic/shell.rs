@@ -42,7 +42,7 @@ script_mod! {
 
             bottom_nav := View{
                 new_batch: true
-                width: Fill height: 70
+                width: Fill height: 56
                 padding: Inset{left: 4 right: 4 top: 2 bottom: 2}
                 flow: Right align: Align{y: 0.5}
 
@@ -122,7 +122,7 @@ script_mod! {
         now_playing_overlay := mod.widgets.ClassicNowPlayingOverlay{}
         track_actions := mod.widgets.ClassicTrackActionsSheet{}
         toast_layer := mod.widgets.ClassicToastBar{}
-        auth_overlay := mod.widgets.ClassicAuthOverlay{}
+        auth_overlay := mod.widgets.AuthOverlay{}
         choice_sheet := mod.widgets.ClassicChoiceSheet{}
     }
     }

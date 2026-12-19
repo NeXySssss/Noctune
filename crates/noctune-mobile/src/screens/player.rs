@@ -86,7 +86,7 @@ script_mod! {
     mod.widgets.MiniPlayerView = RoundedView{
         new_batch: true
         visible: false
-        width: Fill height: 58
+        width: Fill height: 54
         margin: 0
         flow: Overlay
         draw_bg.color: #x08080a
@@ -100,8 +100,8 @@ script_mod! {
 
         View{
             width: Fill height: Fill
-            padding: Inset{left: 24 right: 8 top: 2}
-            flow: Right spacing: 2
+            padding: Inset{left: 16 right: 4 top: 2}
+            flow: Right spacing: 0
             align: Align{y: 0.5}
 
             mini_open_hit := View{
@@ -111,14 +111,14 @@ script_mod! {
                 row_pad := mod.widgets.TouchPad{pull_player: true swipe_tracks: true}
             }
             btn_mini_like := TabItem{
-                width: 48 height: 48
+                width: 40 height: 48
                 liked := View{visible: false width: Fit height: Fit IconHeartFilled{}}
                 unliked := View{width: Fit height: Fit IconHeartOutline{}}
                 press_pad := mod.widgets.TouchPad{ a11y_name: "Отметить трек сердечком" }
             }
             btn_mini_play := View{
                 flow: Overlay
-                width: 48 height: 48
+                width: 40 height: 48
                 align: Center
                 show_bg: true
                 cursor: MouseCursor.Hand
@@ -129,7 +129,7 @@ script_mod! {
             }
             btn_mini_next := View{
                 flow: Overlay
-                width: 48 height: 48
+                width: 40 height: 48
                 align: Center
                 show_bg: true
                 cursor: MouseCursor.Hand
@@ -188,7 +188,7 @@ script_mod! {
                     padding: 0
                     text: "FLAC"
                     draw_text.color: #x9c9891
-                    draw_text.text_style: theme.font_code{font_size: 11.0}
+                    draw_text.text_style: theme.font_code{font_size: 8.25}
                 }
             }
             Filler{}
@@ -201,7 +201,7 @@ script_mod! {
                         padding: 0
                         text: "EQ"
                         draw_text.color: #xf3efe8
-                        draw_text.text_style: theme.font_code{font_size: 11.5}
+                        draw_text.text_style: theme.font_code{font_size: 8.75}
                     }
                     np_eq_dot := RoundedView{
                         visible: false
@@ -251,14 +251,14 @@ script_mod! {
                     max_lines: 1 text_overflow: Ellipsis
                     text: ""
                     draw_text.color: #xf3efe8
-                    draw_text.text_style: theme.font_bold{font_size: 15.0}
+                    draw_text.text_style: theme.font_bold{font_size: 11.25}
                 }
                 lyrics_artist := Label{
                     width: Fill padding: 0
                     max_lines: 1 text_overflow: Ellipsis
                     text: ""
                     draw_text.color: #x9c9891
-                    draw_text.text_style: theme.font_regular{font_size: 12.0}
+                    draw_text.text_style: theme.font_regular{font_size: 9.0}
                 }
             }
             btn_lyrics_offset := TabItem{
@@ -271,7 +271,7 @@ script_mod! {
                         padding: 0
                         text: "СДВИГ 0ms"
                         draw_text.color: #x9c9891
-                        draw_text.text_style: theme.font_code{font_size: 11.0}
+                        draw_text.text_style: theme.font_code{font_size: 8.25}
                     }
                 }
                 press_pad := mod.widgets.TouchPad{ a11y_name: "Сдвиг текста" }
@@ -342,7 +342,7 @@ script_mod! {
                                     padding: 0
                                     text: "К текущей строке"
                                     draw_text.color: #xf3efe8
-                                    draw_text.text_style: theme.font_regular{font_size: 12.0}
+                                    draw_text.text_style: theme.font_regular{font_size: 9.0}
                                 }
                             }
                             press_pad := mod.widgets.TouchPad{ width: Fill height: Fill a11y_name: "К текущей строке" }
@@ -404,7 +404,7 @@ script_mod! {
                         np_pos_label := Label{
                             width: Fit padding: 0 text: "0:00"
                             draw_text.color: #xff6b2c
-                            draw_text.text_style: theme.font_code{font_size: 11.0}
+                            draw_text.text_style: theme.font_code{font_size: 8.25}
                         }
                         np_source_label := Label{
                             width: Fill padding: Inset{left: 8 right: 8}
@@ -412,12 +412,12 @@ script_mod! {
                             max_lines: 1 text_overflow: Ellipsis
                             text: ""
                             draw_text.color: #x8a8680
-                            draw_text.text_style: theme.font_code{font_size: 11.0}
+                            draw_text.text_style: theme.font_code{font_size: 8.25}
                         }
                         np_dur_label := Label{
                             width: Fit padding: 0 text: "0:00"
                             draw_text.color: #x9c9891
-                            draw_text.text_style: theme.font_code{font_size: 11.0}
+                            draw_text.text_style: theme.font_code{font_size: 8.25}
                         }
                     }
                 }
@@ -683,13 +683,13 @@ impl NowPlayingOverlay {
             });
         }
         let title_size = if compact {
-            18.5
+            14.0
         } else if ultra_narrow {
-            18.5
+            14.0
         } else if narrow {
-            20.0
+            15.0
         } else {
-            24.0
+            18.0
         };
         for id in [
             ids!(caption_current.np_title) as &[LiveId],

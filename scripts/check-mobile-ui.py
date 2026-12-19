@@ -121,15 +121,23 @@ for event in (
 ):
     check(f"CoreNotification::{event}" in src, f"Missing notification: {event}")
 
-# 1. Monolith minimum font size (>= 11.0 dp)
+# 1. Monolith minimum visual font size (>= 11.0 dp).
+# Makepad's layouter (`makepad-draw/src/text/layouter.rs`) interprets `font_size` in
+# typographic points (72 pt/in) and multiplies by 96/72 = 4/3 to get logical pixels (dp).
+# So 11.0 dp visual == 8.25 pt in Makepad DSL.
+MAKEPAD_PT_TO_DP = 96.0 / 72.0
 font_sizes = []
 for path, text in file_texts.items():
     rel = path.relative_to(root)
     for line_no, line in enumerate(text.splitlines(), 1):
         for m in re.finditer(r"\bfont_size:\s*([0-9]+(?:\.[0-9]+)?)", line):
             val = float(m.group(1))
+            dp_val = val * MAKEPAD_PT_TO_DP
             font_sizes.append(val)
-            check(val >= 11.0, f"Font size < 11.0 dp at {rel}:{line_no}: {val}")
+            check(
+                dp_val >= 11.0 - 1e-6,
+                f"Visual font size < 11.0 dp at {rel}:{line_no}: {val} pt ({dp_val:.2f} dp)",
+            )
 check(len(font_sizes) > 0, "No font_size declarations found")
 
 # 2. Monolith minimum touch target (>= 48.0 dp)
