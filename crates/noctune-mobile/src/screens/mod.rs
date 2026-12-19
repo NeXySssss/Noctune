@@ -289,7 +289,7 @@ mod dsl {
         player_shade := SolidView{
             visible: false width: Fill height: Fill
             draw_bg.color: #x00000000
-            TouchPad{}
+            TouchPad{ press_feedback: false }
         }
         now_playing_overlay := mod.widgets.NowPlayingOverlay{}
         track_actions := mod.widgets.TrackActionsSheet{}
@@ -857,7 +857,8 @@ pub(crate) fn apply_route_visibility(ui: &WidgetRef, cx: &mut Cx, state: &Mobile
         matches!(selected, NavRoute::Settings | NavRoute::Profile | NavRoute::Equalizer),
     );
 
-    if !classic {
+    let transitioning = stage.is_transitioning();
+    if !classic && !transitioning {
         let has_track = runtime::get_core()
             .map(|c| c.state.read().current_track.is_some())
             .unwrap_or_else(|| render_snapshot().read().current_track_id.is_some());
@@ -865,7 +866,6 @@ pub(crate) fn apply_route_visibility(ui: &WidgetRef, cx: &mut Cx, state: &Mobile
     }
 
     let home_showing = keep_visible(live_id!(page_home), NavRoute::Home);
-    let transitioning = stage.is_transitioning();
     render_snapshot().write().wave_visible = !transitioning
         && !state.suspended
         && home_showing

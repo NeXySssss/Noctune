@@ -285,7 +285,14 @@ impl Widget for TouchPad {
             Hit::FingerDown(fe) => {
                 self.fade = None;
                 let size = self.area.rect(cx).size;
-                if self.press_feedback && !self.pull_player && size.x >= 24.0 && size.y >= 24.0 {
+                if self.press_feedback
+                    && !self.pull_player
+                    && size.x.is_finite()
+                    && size.y.is_finite()
+                    && size.x >= 24.0
+                    && size.y >= 24.0
+                    && size.y < 240.0
+                {
                     self.feedback.amount = 1.0;
                     self.area.redraw(cx);
                 }
@@ -440,10 +447,21 @@ impl Widget for TouchPad {
 
     fn draw_walk(&mut self, cx: &mut Cx2d, _scope: &mut Scope, walk: Walk) -> DrawStep {
         cx.begin_turtle(walk, self.layout);
-        if self.feedback.amount > 0.0 {
-            self.feedback.radius = if self.radius >= 0.0 { self.radius } else { 8.0 };
+        if self.press_feedback && !self.pull_player && self.feedback.amount > 0.0 {
             let rect = cx.turtle().rect();
-            self.feedback.draw_abs(cx, rect);
+            if rect.pos.x.is_finite()
+                && rect.pos.y.is_finite()
+                && rect.size.x.is_finite()
+                && rect.size.y.is_finite()
+                && rect.size.x >= 1.0
+                && rect.size.y >= 1.0
+                && rect.size.y < 240.0
+            {
+                let max_r = (rect.size.x.min(rect.size.y) as f32) * 0.5;
+                let desired_r = if self.radius >= 0.0 { self.radius } else { 8.0 };
+                self.feedback.radius = desired_r.min(max_r);
+                self.feedback.draw_abs(cx, rect);
+            }
         }
         cx.end_turtle_with_area(&mut self.area);
         DrawStep::done()

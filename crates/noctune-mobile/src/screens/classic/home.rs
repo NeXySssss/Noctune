@@ -13,12 +13,6 @@ script_mod! {
         View{
             width: Fill height: Fit flow: Down
             padding: Inset{bottom: 28}
-            light_strip := View{
-                visible: false
-                width: Fill height: 36
-                clip_x: true clip_y: true
-                WinterLayer{bulbs: true}
-            }
             View{
                 width: Fill height: 48
                 padding: Inset{left: 16 right: 8}
@@ -59,6 +53,13 @@ script_mod! {
                     ClassicIconSearchOn{}
                     press_pad := TouchPad{ a11y_name: "Поиск" }
                 }
+            }
+            light_strip := View{
+                visible: false
+                width: Fill height: 36
+                margin: Inset{top: 2 bottom: 2}
+                clip_x: true clip_y: true
+                WinterLayer{bulbs: true}
             }
 
             wave_stage := View{

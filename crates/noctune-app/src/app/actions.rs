@@ -244,7 +244,10 @@ impl NoctuneApp {
             }
             CoreNotification::LibraryUpdated => {
                 // Covers load lazily on demand via `cover_img()` to keep RAM lean.
-                if self.tree_visible && !self.holiday_tree_synced_after_auth {
+                if self.tree_visible
+                    && self.page == Page::Home
+                    && !self.holiday_tree_synced_after_auth
+                {
                     self.holiday_tree_synced_after_auth = true;
                     self.core
                         .load_holiday_tree_artists(crate::holiday_tree::MAX_ORNAMENTS);
@@ -267,7 +270,6 @@ impl NoctuneApp {
                             for e in b.entities.iter().take(10) {
                                 let pl_val = e.data.get("data").unwrap_or(&e.data);
                                 if let Ok(pl) = serde_json::from_value::<Playlist>(pl_val.clone()) {
-                                    self.request_cover(pl.cover_url(300));
                                     items.push(pl);
                                 }
                             }
@@ -279,9 +281,6 @@ impl NoctuneApp {
                             let mut items = Vec::new();
                             for e in &b.entities {
                                 if let Ok(alb) = serde_json::from_value::<Album>(e.data.clone()) {
-                                    if items.len() < 16 {
-                                        self.request_cover(alb.cover_url(300));
-                                    }
                                     items.push(alb);
                                 }
                             }
@@ -301,13 +300,16 @@ impl NoctuneApp {
                                         .and_then(|v| serde_json::from_value::<Track>(v).ok())
                                 })
                                 .collect();
-                            self.prefetch_tracks(&tracks, 12);
                             if !tracks.is_empty() {
                                 parsed.push(HomeBlock::Chart { title, tracks });
                             }
                         }
                         _ => {}
                     }
+                }
+                self.home_shelf_scrolls.resize_with(parsed.len(), SmoothScrollX::new);
+                for scroll in &mut self.home_shelf_scrolls {
+                    scroll.reset();
                 }
                 self.landing_blocks = parsed;
                 self.landing_loaded = true;
@@ -862,16 +864,19 @@ impl NoctuneApp {
                 if self.cover_paths.get(&url) == Some(&path) {
                     return;
                 }
-                if self.cover_paths.len() >= 2000 {
-                    self.cover_paths.clear();
-                    self.cover_ambients.clear();
+                if self.cover_paths.len() >= 512 {
+                    let keep: Vec<String> = self
+                        .cover_paths
+                        .keys()
+                        .filter(|k| self.is_ambient_cover_url(k))
+                        .cloned()
+                        .collect();
+                    self.cover_paths.retain(|k, _| keep.iter().any(|x| x == k));
+                    self.cover_ambients.retain(|k, _| keep.iter().any(|x| x == k));
                     self.requested_covers.borrow_mut().clear();
                 }
                 self.cover_paths.insert(url.clone(), path.clone());
-                if ["/600x600", "/400x400", "/300x300", "/200x200"]
-                    .iter()
-                    .any(|size| url.contains(size))
-                {
+                if self.is_ambient_cover_url(&url) && !self.cover_ambients.contains_key(&url) {
                     let sample = cx.background_executor().spawn(async move {
                         (theme::sample_ambient_color(&path), path)
                     });
@@ -895,7 +900,11 @@ impl NoctuneApp {
             CoreNotification::UpdateAvailable(info) => {
                 self.update_checking = false;
                 self.update_status_msg = Some(format!("Доступна версия v{}", info.version));
-                self.show_toast(format!("Доступно обновление v{}", info.version));
+                if self.update_banner_dismissed_ver.as_deref() != Some(info.version.as_str()) {
+                    self.update_banner_dismissed_ver = None;
+                }
+                self.show_toast(format!("Вышла новая версия Noctune v{}", info.version));
+                self.toast_ttl_secs = 6.5;
                 self.available_update = Some(info);
             }
             CoreNotification::UpdatePendingBuild(ver) => {
@@ -1040,6 +1049,10 @@ impl NoctuneApp {
                 }
             }
             Page::Home => {
+                if self.tree_visible && !self.holiday_tree_loaded && !self.auth_required {
+                    self.core
+                        .load_holiday_tree_artists(crate::holiday_tree::MAX_ORNAMENTS);
+                }
                 let stale = self
                     .landing_fetched_at
                     .is_none_or(|t| t.elapsed() >= LANDING_TTL);
@@ -1065,21 +1078,10 @@ impl NoctuneApp {
                     self.scan_cache_usage(cx);
                 }
             }
-            Page::Collection(CollectionTab::Albums) => {
-                let albs = self.ui.liked_albums.clone();
-                for a in albs.iter().take(30) {
-                    self.request_cover(a.cover_url(200));
-                }
-            }
-            Page::Collection(CollectionTab::Artists) => {
-                let arts = self.ui.liked_artists.clone();
-                for a in arts.iter().take(36) {
-                    self.request_cover(a.cover_url(200));
-                }
-            }
-            Page::Collection(CollectionTab::History) => {
-                let hist = self.ui.history_tracks.clone();
-                self.prefetch_tracks(&hist, 24);
+            Page::Collection(
+                CollectionTab::Albums | CollectionTab::Artists | CollectionTab::History,
+            ) => {
+                // Covers load lazily on demand via `cover_img()` when rendered.
             }
             Page::Stats => {
                 if force_reload || self.stats_report.is_none() {

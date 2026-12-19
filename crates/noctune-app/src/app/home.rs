@@ -996,6 +996,18 @@ impl NoctuneApp {
                     .gap_4()
                     .overflow_x_scroll()
                     .pb_2();
+                if let Some(scroll) = self.home_shelf_scrolls.get(bi) {
+                    shelf = shelf.track_scroll(scroll).on_scroll(cx.listener(
+                        move |this, ev: &gpui::ScrollEvent, _, cx| {
+                            if let Some(s) = this.home_shelf_scrolls.get_mut(bi)
+                                && s.on_wheel(ev)
+                            {
+                                cx.stop_propagation();
+                                cx.notify();
+                            }
+                        },
+                    ));
+                }
                 for (ei, pl) in items.iter().take(8).enumerate() {
                     let owner = pl.owner_uid();
                     let kind = pl.kind;
@@ -1222,12 +1234,25 @@ impl NoctuneApp {
                         .gap_4()
                         .pb_2()
                 } else {
-                    div()
+                    let mut s = div()
                         .id(SharedString::from(format!("shelf_nr_{bi}")))
                         .flex()
                         .gap_4()
                         .overflow_x_scroll()
-                        .pb_2()
+                        .pb_2();
+                    if let Some(scroll) = self.home_shelf_scrolls.get(bi) {
+                        s = s.track_scroll(scroll).on_scroll(cx.listener(
+                            move |this, ev: &gpui::ScrollEvent, _, cx| {
+                                if let Some(sc) = this.home_shelf_scrolls.get_mut(bi)
+                                    && sc.on_wheel(ev)
+                                {
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                }
+                            },
+                        ));
+                    }
+                    s
                 };
                 for (ei, alb) in filtered.iter().enumerate() {
                     let aid = alb.id.clone();

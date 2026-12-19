@@ -140,7 +140,7 @@ script_mod! {
                 width: Fill height: Fill
                 flow: Overlay
                 clip_x: true clip_y: true
-                edge_zone_dp: 56.0
+                edge_zone_dp: 28.0
                 allow_full_width_swipe: true
 
                 np_cover_stage := RoundedView{
@@ -347,13 +347,21 @@ pub(crate) fn sync(
     };
     let live_pos = core.live_position_secs();
     let st = core.state.read();
-    let show_mini =
-        st.current_track.is_some() && !(state.route == NavRoute::Queue && !state.queue_show_played);
-    ui.view(cx, ids!(mini_player)).set_visible(cx, show_mini);
+    let stage_transitioning = ui.route_stage(cx, ids!(content_area)).is_transitioning();
+    if !stage_transitioning {
+        let show_mini =
+            st.current_track.is_some() && !(state.route == NavRoute::Queue && !state.queue_show_played);
+        ui.view(cx, ids!(mini_player)).set_visible(cx, show_mini);
+    }
 
     if let Some(ref tr) = st.current_track {
+        let clamped_pos = if st.duration_secs > 0.0 {
+            live_pos.clamp(0.0, st.duration_secs)
+        } else {
+            0.0
+        };
         let frac = if st.duration_secs > 0.5 {
-            (live_pos / st.duration_secs).clamp(0.0, 1.0) as f32
+            (clamped_pos / st.duration_secs).clamp(0.0, 1.0) as f32
         } else {
             0.0
         };
@@ -363,7 +371,7 @@ pub(crate) fn sync(
             if snap.seek_dragging {
                 snap.seek_preview_frac as f64 * st.duration_secs
             } else {
-                live_pos
+                clamped_pos
             }
         };
 
@@ -452,13 +460,13 @@ pub(crate) fn sync(
         if let Some(ref p) = resolved_cover {
             let _ = ui
                 .image(cx, ids!(mini_current.cover_wrap.mini_cover))
-                .load_image_file_by_path_async(cx, p);
+                .load_image_file_in_background(cx, p);
             let _ = ui
                 .image(cx, ids!(art_current.np_cover))
-                .load_image_file_by_path_async(cx, p);
+                .load_image_file_in_background(cx, p);
             let _ = ui
                 .image(cx, ids!(queue_now_cover))
-                .load_image_file_by_path_async(cx, p);
+                .load_image_file_in_background(cx, p);
         } else if let Some(url) = tr.cover_url(400) {
             let _ = visible_cover(&url);
         }

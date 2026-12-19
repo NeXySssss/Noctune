@@ -129,6 +129,7 @@ script_mod! {
             width: Fill height: Fill spacing: 6
             scroll_bar: ScrollBar{}
             Shade := mod.widgets.ShadeOption{}
+            Interface := mod.widgets.InterfaceOption{}
             Option := mod.widgets.ChoiceButton{}
             Current := mod.widgets.ChoiceButton{
                 draw_bg.color: #x18181c
@@ -158,6 +159,7 @@ pub struct FlatRowProjection {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChoiceTemplateKind {
     Shade,
+    InterfacePreview,
     Option,
     Current,
     Destructive,
@@ -259,6 +261,7 @@ pub fn lyrics_line_brightness(
 pub fn choice_template_kind(value: &ChoiceValue, current: bool) -> ChoiceTemplateKind {
     match (value, current) {
         (ChoiceValue::Accent(_) | ChoiceValue::Background(_), _) => ChoiceTemplateKind::Shade,
+        (ChoiceValue::Interface(_), _) => ChoiceTemplateKind::InterfacePreview,
         (
             ChoiceValue::Logout
             | ChoiceValue::ResetEq
@@ -272,9 +275,25 @@ pub fn choice_template_kind(value: &ChoiceValue, current: bool) -> ChoiceTemplat
     }
 }
 
-/// Only materialize covers for visible rows. Failed fetches can retry after a short cooldown.
+/// Immediately resolve already-cached covers without waiting queues, and kick off
+/// non-blocking network fetches directly when uncached on disk.
 pub fn visible_cover(url: &str) -> Option<PathBuf> {
     let now = std::time::Instant::now();
+    {
+        let snap = render_snapshot().read();
+        if let Some(path) = snap.cover_paths.get(url) {
+            return Some(path.clone());
+        }
+    }
+    if let Some(core) = runtime::get_core() {
+        // O(1) in-memory disk cache index hit — zero blocking I/O and zero frame delay.
+        if let Some(path) = core.cached_cover_path(url) {
+            let mut snap = render_snapshot().write();
+            snap.cover_requests.remove(url);
+            snap.insert_cover_path(url.to_owned(), path.clone());
+            return Some(path);
+        }
+    }
     {
         let mut snap = render_snapshot().write();
         if let Some(path) = snap.cover_paths.get(url) {
@@ -297,8 +316,7 @@ pub fn visible_cover(url: &str) -> Option<PathBuf> {
         snap.cover_requests.insert(url.to_owned(), now);
     }
     if let Some(core) = runtime::get_core() {
-        let url = url.to_owned();
-        runtime::tokio_rt().spawn_blocking(move || core.request_cover(url));
+        core.request_cover(url.to_owned());
     }
     None
 }
@@ -337,7 +355,7 @@ fn draw_shelf(
                 if let Some(ref p) = cover {
                     let _ = item
                         .image(cx, ids!(art_wrap.art))
-                        .load_image_file_by_path_async(cx, p);
+                        .load_image_file_in_background(cx, p);
                 }
                 item.draw_all_unscoped(cx);
             }
@@ -465,7 +483,7 @@ fn draw_flat_list(
                     if let Some(ref p) = cover {
                         let _ = item
                             .image(cx, ids!(cover_wrap.cover))
-                            .load_image_file_by_path_async(cx, p);
+                            .load_image_file_in_background(cx, p);
                     }
                     item.draw_all_unscoped(cx);
                 }
@@ -806,12 +824,54 @@ impl Widget for ChoiceList {
                     let kind = choice_template_kind(&option.value, option.current);
                     let template = match kind {
                         ChoiceTemplateKind::Shade => id!(Shade),
+                        ChoiceTemplateKind::InterfacePreview => id!(Interface),
                         ChoiceTemplateKind::Destructive => id!(Destructive),
                         ChoiceTemplateKind::Current => id!(Current),
                         ChoiceTemplateKind::Option => id!(Option),
                     };
                     let item = list.item(cx, index, template);
-                    if template == id!(Shade) {
+                    if template == id!(Interface) {
+                        let is_monolith = matches!(
+                            option.value,
+                            ChoiceValue::Interface(crate::state::MobileInterface::Monolith)
+                        );
+                        tint_with_border(
+                            cx,
+                            item.clone(),
+                            palette.bg_hover,
+                            if option.current {
+                                palette.accent_primary
+                            } else {
+                                palette.border_subtle
+                            },
+                        );
+                        item.view(cx, ids!(body.preview_monolith))
+                            .set_visible(cx, is_monolith);
+                        item.view(cx, ids!(body.preview_classic))
+                            .set_visible(cx, !is_monolith);
+                        let mono_bar = item.widget(cx, ids!(body.preview_monolith.accent_bar));
+                        tint(cx, mono_bar, palette.accent_primary);
+                        let classic_bar = item.widget(cx, ids!(body.preview_classic.accent_bar));
+                        tint(cx, classic_bar, palette.accent_primary);
+                        let title = item.label(cx, ids!(body.title));
+                        title.set_text(cx, &option.label);
+                        title.set_text_color(cx, palette.ivory);
+                        let badge = item.label(cx, ids!(body.badge));
+                        badge.set_visible(cx, is_monolith);
+                        badge.set_text_color(cx, palette.accent_primary);
+                        let desc = item.label(cx, ids!(body.desc));
+                        desc.set_text(
+                            cx,
+                            if is_monolith {
+                                "Чистый OLED, минимум рамок и компактные строки"
+                            } else {
+                                "Классические карточки и привычная нижняя панель"
+                            },
+                        );
+                        desc.set_text_color(cx, palette.text_muted);
+                        item.view(cx, ids!(body.check_icon))
+                            .set_visible(cx, option.current);
+                    } else if template == id!(Shade) {
                         let color = match option.value {
                             ChoiceValue::Accent(id) => ACCENT_PRESETS
                                 .iter()
@@ -857,7 +917,9 @@ impl Widget for ChoiceList {
                             ChoiceTemplateKind::Destructive => {
                                 (palette.danger_bg, palette.danger_bg, palette.danger_fg)
                             }
-                            ChoiceTemplateKind::Option | ChoiceTemplateKind::Shade => {
+                            ChoiceTemplateKind::Option
+                            | ChoiceTemplateKind::Shade
+                            | ChoiceTemplateKind::InterfacePreview => {
                                 (palette.bg_hover, palette.border_subtle, palette.ivory)
                             }
                         };
@@ -1012,6 +1074,13 @@ mod tests {
         assert_eq!(
             choice_template_kind(&ChoiceValue::Accent("gold"), true),
             ChoiceTemplateKind::Shade
+        );
+        assert_eq!(
+            choice_template_kind(
+                &ChoiceValue::Interface(crate::state::MobileInterface::Monolith),
+                true
+            ),
+            ChoiceTemplateKind::InterfacePreview
         );
         assert_eq!(
             choice_template_kind(&ChoiceValue::Logout, false),

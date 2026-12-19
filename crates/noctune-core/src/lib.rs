@@ -41,9 +41,9 @@ use noctune_audio::{
     DjTransitionStyle, PlayTrackRequest,
 };
 use noctune_cache::{AppSettings, CacheStore, CloudSyncConfig, PlaybackSession};
-use noctune_os_media::{
-    mobile_bridge, DiscordRpcClient, OsMediaController,
-};
+#[cfg(any(target_os = "android", target_os = "ios"))]
+use noctune_os_media::mobile_bridge;
+use noctune_os_media::{DiscordRpcClient, OsMediaController};
 
 fn saved_queue_path(uid: u64, wave: bool) -> PathBuf {
     let kind = if wave { "wave" } else { "queue" };
@@ -146,6 +146,9 @@ impl PlayerCore {
         };
         audio.send(AudioCommand::SetCrossfadeSecs(settings.crossfade_secs));
         audio.send(AudioCommand::SetDjConfig(dj_cfg));
+        let spectrum_needed = settings.modules.visualizer
+            || settings.show_holiday_lights(chrono::Local::now().date_naive());
+        audio.set_spectrum_enabled(spectrum_needed);
 
         let (os_media, mut media_rx) = OsMediaController::start(bus_suffix, enable_tray).await?;
         os_media.set_menubar_widget_enabled(settings.macos_menubar_widget);
@@ -164,8 +167,11 @@ impl PlayerCore {
             .into_iter()
             .map(|(t, e)| (t, e.size_bytes))
             .collect();
-        let track_tags = cache.load_all_tags();
-        let track_ratings = cache.load_all_ratings();
+        let (track_tags, track_ratings) = if settings.modules.tagify {
+            (cache.load_all_tags(), cache.load_all_ratings())
+        } else {
+            (HashMap::new(), HashMap::new())
+        };
         let (jam_event_tx, mut jam_event_rx) = mpsc::unbounded_channel();
         let http = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(5))
@@ -430,14 +436,17 @@ impl PlayerCore {
         }
 
         // Background task 1b: Handle incoming Android Auto / iOS MediaSession commands
-        core.sync_mobile_browse_tree();
-        let mut mobile_rx = mobile_bridge::register_command_channel();
-        let core_mob = core.clone();
-        tokio::spawn(async move {
-            while let Some(cmd) = mobile_rx.recv().await {
-                core_mob.handle_mobile_command(cmd).await;
-            }
-        });
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        {
+            core.sync_mobile_browse_tree();
+            let mut mobile_rx = mobile_bridge::register_command_channel();
+            let core_mob = core.clone();
+            tokio::spawn(async move {
+                while let Some(cmd) = mobile_rx.recv().await {
+                    core_mob.handle_mobile_command(cmd).await;
+                }
+            });
+        }
 
         // Background task 2: core telemetry, MPRIS sync, gapless detection & auto-advance
         let core_tick = core.clone();
@@ -473,10 +482,24 @@ impl PlayerCore {
     }
 
     /// Wait-free audio-clock position in seconds for native-VSync seekbar & karaoke rendering.
+    /// Never leaks the outgoing track's clock while a track skip/load is resolving.
     pub fn live_position_secs(&self) -> f64 {
+        if self.loading_inflight.load(std::sync::atomic::Ordering::Acquire) > 0 {
+            return self.state.read().position_secs;
+        }
         self.audio
             .position_secs()
             .unwrap_or_else(|| self.state.read().position_secs)
+    }
+
+    /// Synchronize lazy audio FFT allocation with whether visualizer or holiday lights need it.
+    pub fn sync_audio_spectrum_needed(&self) {
+        let needed = {
+            let st = self.state.read();
+            st.settings.modules.visualizer
+                || st.settings.show_holiday_lights(chrono::Local::now().date_naive())
+        };
+        self.audio.set_spectrum_enabled(needed);
     }
 
     /// Persist the current playback session (track, exact timestamp, queue, active wave) atomically on a blocking worker.

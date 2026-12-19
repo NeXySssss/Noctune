@@ -35,8 +35,8 @@ script_mod! {
                 IconBack{} press_pad.a11y_name: "Назад"
             }
             ScreenTitle{ text: "Очередь" }
-            btn_queue_dj := HeaderIcon{
-                width: Fit
+            btn_queue_dj := TabItem{
+                width: Fit height: 48
                 padding: Inset{left: 6 right: 6}
                 dj_btn_label := Label{
                     padding: 0
@@ -44,7 +44,7 @@ script_mod! {
                     draw_text.color: #xff6b2c
                     draw_text.text_style: theme.font_bold{font_size: 9.75}
                 }
-                press_pad.a11y_name: "Настройки сведения"
+                press_pad := TouchPad{ width: Fill height: Fill radius: 8.0 a11y_name: "Настройки сведения" }
             }
             btn_queue_more := HeaderIcon{
                 IconMoreDots{} press_pad.a11y_name: "Действия с очередью"
@@ -420,7 +420,7 @@ pub(crate) fn sync_state(
         if let Some(ref path) = resolved_cover {
             let _ = ui
                 .image(cx, ids!(queue_now_cover))
-                .load_image_file_by_path_async(cx, path);
+                .load_image_file_in_background(cx, path);
         } else if let Some(url) = track.cover_url(400) {
             let _ = visible_cover(&url);
         }

@@ -222,14 +222,11 @@ impl PlayerCore {
         }
         self.emit(CoreNotification::AuthReady(status.clone()));
 
-        // Kick off landing, wave settings, library & Ynison IN PARALLEL so Home renders in <300ms!
+        // Kick off landing, library & Ynison IN PARALLEL so Home renders in <300ms!
+        // Wave settings are fetched lazily when the user opens Wave / AI Playlist.
         let me1 = self.clone();
         self.rt_handle.spawn(async move {
             me1.load_landing().await;
-        });
-        let me2 = self.clone();
-        self.rt_handle.spawn(async move {
-            me2.load_wave_settings().await;
         });
         let me3 = self.clone();
         self.rt_handle.spawn(async move {
@@ -1464,13 +1461,24 @@ impl PlayerCore {
         }
     }
 
+    /// Fast O(1) in-memory check for an already-cached cover without touching disk or spawning tasks.
+    pub fn cached_cover_path(&self, url: &str) -> Option<PathBuf> {
+        if let Some(p) = self.cover_map.read().get(url).cloned() {
+            return Some(p);
+        }
+        if let Some(disk_path) = self.cache.existing_cover_path(url) {
+            self.insert_cover_map(url, disk_path.clone());
+            return Some(disk_path);
+        }
+        None
+    }
+
     pub fn request_cover(self: &Arc<Self>, url: String) {
         if let Some(p) = self.cover_map.read().get(&url).cloned() {
             self.emit(CoreNotification::CoverReady { url, path: p });
             return;
         }
-        let disk_path = self.cache.cover_cache_path(&url);
-        if disk_path.exists() {
+        if let Some(disk_path) = self.cache.existing_cover_path(&url) {
             self.insert_cover_map(&url, disk_path.clone());
             self.maybe_update_current_cover(&url, &disk_path);
             self.emit(CoreNotification::CoverReady {

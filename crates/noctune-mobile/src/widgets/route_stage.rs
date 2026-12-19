@@ -55,7 +55,7 @@ script_mod! {
         flow: Overlay
         clip_x: true
         clip_y: true
-        edge_zone_dp: 52.0
+        edge_zone_dp: 28.0
         allow_full_width_swipe: true
     }
 }
@@ -764,30 +764,37 @@ impl RouteStage {
                 }
                 let delta = touch.abs - cand.start_abs;
                 if cand.from_edge {
-                    // Priority left-edge zone beats track-row horizontal swipes.
-                    if (delta.y.abs() >= 10.0 && delta.y.abs() > delta.x.abs() * 1.25)
+                    // Priority left-edge zone beats track-row horizontal swipes,
+                    // while still yielding to vertical scrolling or horizontal carousels.
+                    let digit_id = live_id_num!(touch, touch.uid).into();
+                    if cx.fingers.scroll_drag_owner(digit_id, Vec2Index::X).is_some()
+                        || (delta.y.abs() >= 10.0 && delta.y.abs() > delta.x.abs() * 1.15)
                         || delta.x <= -8.0
                     {
                         self.candidate = None;
                         self.forward_to_active_or_view(cx, event, scope);
                         return;
                     }
-                    if delta.x >= 6.0 && delta.x >= delta.y.abs() * 1.25 {
+                    if delta.x >= 10.0 && delta.x >= delta.y.abs() * 1.5 {
                         self.claim_touch_drag(cx, e, touch, scope);
                         return;
                     }
                     self.forward_to_active_or_view(cx, event, scope);
                 } else {
-                    // Non-edge: let sliders and horizontal carousels claim first.
+                    // Non-edge: let horizontal carousels, sliders, and vertical scrolls claim first.
                     self.forward_to_active_or_view(cx, event, scope);
                     if is_swipe_taken(cx, touch.uid) || cx.sweep_lock_area().is_some() {
                         self.candidate = None;
                         return;
                     }
-                    if delta.length() < 12.0 {
+                    if delta.y.abs() >= 10.0 || delta.x <= -8.0 {
+                        self.candidate = None;
                         return;
                     }
-                    if delta.x >= 12.0 && delta.x >= delta.y.abs() * 1.6 {
+                    if delta.length() < 24.0 {
+                        return;
+                    }
+                    if delta.x >= 24.0 && delta.x >= delta.y.abs() * 2.2 {
                         self.claim_touch_drag(cx, e, touch, scope);
                     } else {
                         self.candidate = None;
@@ -1186,6 +1193,7 @@ fn is_swipe_taken(cx: &Cx, uid: u64) -> bool {
     let digit_id = live_id_num!(touch, uid).into();
     let key_focus = cx.key_focus();
     cx.fingers.is_touch_drag_claimed(uid)
+        || cx.fingers.is_drag_claimed(digit_id)
         || cx.fingers.scroll_drag_owner(digit_id, Vec2Index::X).is_some()
         || (!key_focus.is_empty()
             && cx.fingers.is_press_keeping_key_focus(digit_id)
@@ -1382,6 +1390,13 @@ mod tests {
         assert!(stage.transition.is_none());
         cx.release_touch_captures(claimed_uid);
         stage.handle_event(&mut cx, &touch_event(claimed_uid, TouchState::Stop, 190.0, 300.0, 4.032), &mut Scope::empty());
+
+        // 5. Diagonal thumb scroll starting near mid-screen (e.g. x=44..180) must NOT hijack into back-swipe.
+        stage.handle_event(&mut cx, &touch_event(5, TouchState::Start, 44.0, 420.0, 5.00), &mut Scope::empty());
+        stage.handle_event(&mut cx, &touch_event(5, TouchState::Move, 60.0, 405.0, 5.016), &mut Scope::empty());
+        stage.handle_event(&mut cx, &touch_event(5, TouchState::Move, 95.0, 395.0, 5.032), &mut Scope::empty());
+        assert!(stage.transition.is_none());
+        stage.handle_event(&mut cx, &touch_event(5, TouchState::Stop, 95.0, 395.0, 5.048), &mut Scope::empty());
     }
 
     #[test]

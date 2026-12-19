@@ -14,7 +14,7 @@ script_mod! {
             flow: Overlay
             width: Fill height: Fill show_bg: true
             draw_bg.color: #x00000000
-            press_pad := mod.widgets.TouchPad{ a11y_name: "Закрыть меню действий" }
+            press_pad := mod.widgets.TouchPad{ press_feedback: false a11y_name: "Закрыть меню действий" }
         }
 
         track_actions_panel := RoundedView{
@@ -90,7 +90,7 @@ script_mod! {
         choice_scrim := SolidView{
             width: Fill height: Fill flow: Overlay
             draw_bg.color: #x00000000
-            press_pad := mod.widgets.TouchPad{ a11y_name: "Закрыть выбор" }
+            press_pad := mod.widgets.TouchPad{ press_feedback: false a11y_name: "Закрыть выбор" }
         }
 
         choice_panel := RoundedView{

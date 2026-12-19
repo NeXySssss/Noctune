@@ -1532,6 +1532,84 @@ script_mod! {
         }
     }
 
+    mod.widgets.InterfaceOption = RoundedView{
+        width: Fill height: 86
+        flow: Overlay cursor: MouseCursor.Hand
+        draw_bg.color: #x18181c
+        draw_bg.border_radius: 7.0
+        draw_bg.border_size: 1.0
+        draw_bg.border_color: #x252529
+        body := View{
+            width: Fill height: Fill
+            padding: Inset{left: 14 right: 14 top: 10 bottom: 10}
+            flow: Right spacing: 14 align: Align{y: 0.5}
+
+            preview_monolith := RoundedView{
+                visible: true
+                width: 46 height: 62
+                padding: Inset{left: 6 right: 6 top: 8 bottom: 8}
+                flow: Down spacing: 5
+                draw_bg.color: #x08080a
+                draw_bg.border_radius: 4.0
+                draw_bg.border_size: 1.0
+                draw_bg.border_color: #xffffff22
+                RoundedView{ width: 20 height: 3 draw_bg.color: #xf3efe8 draw_bg.border_radius: 0.75 }
+                accent_bar := RoundedView{ width: Fill height: 2.5 draw_bg.color: #xff6b2c draw_bg.border_radius: 0.5 }
+                RoundedView{ width: Fill height: 15 draw_bg.color: #x141418 draw_bg.border_radius: 2.0 }
+                Filler{}
+                RoundedView{ width: Fill height: 8 draw_bg.color: #xf3efe8 draw_bg.border_radius: 2.0 }
+            }
+
+            preview_classic := RoundedView{
+                visible: false
+                width: 46 height: 62
+                padding: Inset{left: 6 right: 6 top: 8 bottom: 8}
+                flow: Down spacing: 5
+                draw_bg.color: #x0b0c10
+                draw_bg.border_radius: 4.0
+                draw_bg.border_size: 1.0
+                draw_bg.border_color: #x2c2c38
+                RoundedView{ width: 22 height: 3 draw_bg.color: #xffffff draw_bg.border_radius: 0.75 }
+                accent_bar := RoundedView{ width: Fill height: 12 draw_bg.color: #xffcc00 draw_bg.border_radius: 3.0 }
+                RoundedView{ width: Fill height: 12 draw_bg.color: #x1e212b draw_bg.border_radius: 2.5 }
+                Filler{}
+                RoundedView{ width: Fill height: 6 draw_bg.color: #x232328 draw_bg.border_radius: 2.0 }
+            }
+
+            View{
+                width: Fill height: Fit flow: Down spacing: 3
+                View{
+                    width: Fill height: Fit flow: Right spacing: 8 align: Align{y: 0.5}
+                    title := Label{
+                        width: Fit padding: 0
+                        text: ""
+                        draw_text.color: #xf3efe8
+                        draw_text.text_style: theme.font_bold{font_size: 11.5}
+                    }
+                    badge := Label{
+                        visible: false
+                        width: Fit padding: 0
+                        text: "НОВЫЙ"
+                        draw_text.color: #xff6b2c
+                        draw_text.text_style: theme.font_code{font_size: 8.0}
+                    }
+                }
+                desc := Label{
+                    width: Fill padding: 0 max_lines: 2 text_overflow: Ellipsis
+                    text: ""
+                    draw_text.color: #x9c9891
+                    draw_text.text_style: theme.font_regular{font_size: 9.0}
+                }
+            }
+
+            check_icon := View{
+                visible: false width: Fit height: Fit
+                mod.widgets.IconCheck{}
+            }
+        }
+        press_pad := mod.widgets.TouchPad{ width: Fill height: Fill radius: 7.0 }
+    }
+
     mod.widgets.MiniCard = View{
         width: Fill height: Fill
         flow: Right spacing: 10

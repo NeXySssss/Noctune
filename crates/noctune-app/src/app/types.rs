@@ -483,6 +483,141 @@ impl std::ops::Deref for SmoothScroll {
     }
 }
 
+/// Pure horizontal wheel math shared by `SmoothScrollX` and unit tests.
+/// Returns `Some(new_target_x)` when the horizontal shelf should consume the wheel event,
+/// or `None` when the shelf cannot scroll further in that direction (allowing parent vertical scroll).
+pub(super) fn compute_horizontal_wheel_target(
+    cur_x: f32,
+    prev_target_x: f32,
+    active_x: bool,
+    max_x: f32,
+    dx: f32,
+    dy: f32,
+) -> Option<f32> {
+    if max_x <= 0.5 {
+        return None;
+    }
+    let delta = if dx.abs() >= dy.abs() { dx } else { dy };
+    if delta.abs() < 0.05 {
+        return None;
+    }
+    let base = if active_x { prev_target_x } else { cur_x };
+    let next = (base + delta).clamp(-max_x, 0.0);
+    if (next - cur_x).abs() <= 0.35 && (next - base).abs() <= 0.35 {
+        return None;
+    }
+    Some(next)
+}
+
+/// Inertial monitor-VSync smooth horizontal scroll wrapper around GPUI's `ScrollHandle`.
+/// Converts vertical mouse-wheel ticks over horizontal shelves into smooth horizontal scrolling.
+pub(super) struct SmoothScrollX {
+    pub(super) handle: ScrollHandle,
+    pub(super) target_x: f32,
+    pub(super) active_x: bool,
+}
+
+impl SmoothScrollX {
+    pub(super) fn new() -> Self {
+        Self {
+            handle: ScrollHandle::new(),
+            target_x: 0.0,
+            active_x: false,
+        }
+    }
+
+    pub(super) fn on_wheel(&mut self, ev: &gpui::ScrollEvent) -> bool {
+        let (dx, dy) = match ev.delta {
+            gpui::ScrollDelta::Lines(d) => (d.x * 92.0, d.y * 92.0),
+            gpui::ScrollDelta::Pixels(p) => (f32::from(p.x), f32::from(p.y)),
+        };
+        let max_x = f32::from(self.handle.max_offset().x).max(0.0);
+        let cur_x = f32::from(self.handle.offset().x);
+        let Some(next) =
+            compute_horizontal_wheel_target(cur_x, self.target_x, self.active_x, max_x, dx, dy)
+        else {
+            return false;
+        };
+        self.target_x = next;
+        self.active_x = (self.target_x - cur_x).abs() > 0.35;
+        true
+    }
+
+    pub(super) fn tick(&mut self, dt: f32) -> bool {
+        if !self.active_x {
+            return false;
+        }
+        let cur = self.handle.offset();
+        let cur_x = f32::from(cur.x);
+        let max_x = f32::from(self.handle.max_offset().x).max(0.0);
+        self.target_x = self.target_x.clamp(-max_x, 0.0);
+        let next_x = theme::damp(cur_x, self.target_x, 14.0, dt);
+        if (next_x - self.target_x).abs() <= 0.35 {
+            self.handle.set_offset(point(px(self.target_x), cur.y));
+            self.active_x = false;
+            return true;
+        }
+        self.handle.set_offset(point(px(next_x), cur.y));
+        true
+    }
+
+    pub(super) fn reset(&mut self) {
+        self.target_x = 0.0;
+        self.active_x = false;
+        self.handle.set_offset(point(px(0.), px(0.)));
+    }
+}
+
+impl std::ops::Deref for SmoothScrollX {
+    type Target = ScrollHandle;
+    fn deref(&self) -> &Self::Target {
+        &self.handle
+    }
+}
+
+#[cfg(test)]
+mod smooth_scroll_x_tests {
+    use super::compute_horizontal_wheel_target;
+
+    #[test]
+    fn wheel_down_scrolls_right_and_clamps_to_shelf_bounds() {
+        // Wheel down (negative dy) over a 600px overflowing shelf moves offset.x negative (right)
+        let t1 = compute_horizontal_wheel_target(0.0, 0.0, false, 600.0, 0.0, -92.0);
+        assert_eq!(t1, Some(-92.0));
+        // Further wheel down accumulates toward -600.0 and clamps
+        let t2 = compute_horizontal_wheel_target(-550.0, -550.0, false, 600.0, 0.0, -120.0);
+        assert_eq!(t2, Some(-600.0));
+        // Already at right edge -> passthrough (None) so parent page can scroll vertically
+        assert_eq!(
+            compute_horizontal_wheel_target(-600.0, -600.0, false, 600.0, 0.0, -92.0),
+            None
+        );
+        // Wheel up from right edge scrolls left back toward 0.0
+        assert_eq!(
+            compute_horizontal_wheel_target(-600.0, -600.0, false, 600.0, 0.0, 92.0),
+            Some(-508.0)
+        );
+        // Already at left edge -> wheel up passes through
+        assert_eq!(
+            compute_horizontal_wheel_target(0.0, 0.0, false, 600.0, 0.0, 92.0),
+            None
+        );
+    }
+
+    #[test]
+    fn non_overflowing_shelf_passes_through_and_native_dx_takes_precedence() {
+        assert_eq!(
+            compute_horizontal_wheel_target(0.0, 0.0, false, 0.0, 0.0, -92.0),
+            None
+        );
+        // Trackpad horizontal swipe (dx) wins over smaller dy
+        assert_eq!(
+            compute_horizontal_wheel_target(-100.0, -100.0, false, 500.0, -60.0, 10.0),
+            Some(-160.0)
+        );
+    }
+}
+
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum SidebarFilter {

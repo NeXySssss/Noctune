@@ -83,15 +83,13 @@ impl NoctuneApp {
             .flex_1()
             .min_w_0()
             .overflow_x_scroll()
-            .on_scroll(|ev: &gpui::ScrollEvent, _, cx| {
-                let (dx, dy) = match ev.delta {
-                    gpui::ScrollDelta::Lines(d) => (d.x.abs(), d.y.abs()),
-                    gpui::ScrollDelta::Pixels(p) => (f32::from(p.x).abs(), f32::from(p.y).abs()),
-                };
-                if dx > dy && dx > 0.01 {
+            .track_scroll(&self.eq_faders_scroll)
+            .on_scroll(cx.listener(|this, ev: &gpui::ScrollEvent, _, cx| {
+                if this.eq_faders_scroll.on_wheel(ev) {
                     cx.stop_propagation();
+                    cx.notify();
                 }
-            })
+            }))
             .flex()
             .items_start()
             .gap(px(4.0))

@@ -397,7 +397,7 @@ pub(crate) fn sync(
             if let Some(ref p) = avatar_path {
                 let _ = ui
                     .image(cx, ids!(account_avatar_img))
-                    .load_image_file_by_path_async(cx, p);
+                    .load_image_file_in_background(cx, p);
             }
             ui.label(cx, ids!(btn_account_action.label)).set_text(
                 cx,

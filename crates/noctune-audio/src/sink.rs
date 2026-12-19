@@ -587,7 +587,9 @@ pub struct OutputShared {
     pub eq_dirty: Mutex<Option<EqSettings>>,
     pub spectrum: [AtomicU32; SPECTRUM_BANDS],
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    spectrum_analyzer: Mutex<Box<SpectrumAnalyzer>>,
+    spectrum_enabled: AtomicBool,
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    spectrum_analyzer: Mutex<Option<Box<SpectrumAnalyzer>>>,
     beat_atomics: BeatAtomics,
     beat_tracker: Mutex<BeatTracker>,
     sink_wake: (Mutex<bool>, Condvar),
@@ -613,7 +615,9 @@ impl OutputShared {
             eq_dirty: Mutex::new(None),
             spectrum: std::array::from_fn(|_| AtomicU32::new(0)),
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
-            spectrum_analyzer: Mutex::new(Box::new(SpectrumAnalyzer::new(OUTPUT_SAMPLE_RATE))),
+            spectrum_enabled: AtomicBool::new(true),
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            spectrum_analyzer: Mutex::new(None),
             beat_atomics: BeatAtomics::new(),
             beat_tracker: Mutex::new(BeatTracker::new(OUTPUT_SAMPLE_RATE)),
             sink_wake: (Mutex::new(false), Condvar::new()),
@@ -653,6 +657,23 @@ impl OutputShared {
         self.muted.store(muted, Ordering::Release);
     }
 
+    /// Enable or disable the 2048-pt FFT spectrum analyzer lazily.
+    /// When disabled, any allocated FFT planner/buffers are dropped immediately and bands are zeroed.
+    pub fn set_spectrum_enabled(&self, enabled: bool) {
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        {
+            self.spectrum_enabled.store(enabled, Ordering::Release);
+            if !enabled {
+                *self.spectrum_analyzer.lock() = None;
+                for b in &self.spectrum {
+                    b.store(0, Ordering::Relaxed);
+                }
+            }
+        }
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        let _ = enabled;
+    }
+
     /// Lock-free snapshot of the 32 logarithmic real-time spectrum bands (`0.0..=1.0`).
     pub fn spectrum(&self) -> [f32; SPECTRUM_BANDS] {
         std::array::from_fn(|i| f32::from_bits(self.spectrum[i].load(Ordering::Relaxed)))
@@ -664,11 +685,16 @@ impl OutputShared {
     }
 
     /// Non-blocking update from interleaved 48 kHz stereo PCM (never blocks RT callback).
-    /// On Android mobile (where no FFT spectrum visualizer exists), skips the 2048-pt FFT
-    /// while keeping the lightweight 3-band BeatTracker active for garland visuals.
+    /// On Android mobile (where no FFT spectrum visualizer exists), or when desktop spectrum
+    /// consumers (visualizer/lights) are disabled, skips the 2048-pt FFT completely while
+    /// keeping the lightweight 3-band BeatTracker active.
     pub fn update_spectrum(&self, interleaved: &[f32]) {
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
-        if let Some(mut analyzer) = self.spectrum_analyzer.try_lock() {
+        if self.spectrum_enabled.load(Ordering::Acquire)
+            && let Some(mut slot) = self.spectrum_analyzer.try_lock()
+        {
+            let analyzer = slot
+                .get_or_insert_with(|| Box::new(SpectrumAnalyzer::new(OUTPUT_SAMPLE_RATE)));
             analyzer.process_interleaved(interleaved, &self.spectrum);
         }
         if let Some(mut tracker) = self.beat_tracker.try_lock() {
@@ -679,7 +705,10 @@ impl OutputShared {
     /// Non-blocking smooth decay toward 0.0 when paused/silent (never blocks RT callback).
     pub fn decay_spectrum(&self) {
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
-        if let Some(mut analyzer) = self.spectrum_analyzer.try_lock() {
+        if self.spectrum_enabled.load(Ordering::Acquire)
+            && let Some(mut slot) = self.spectrum_analyzer.try_lock()
+            && let Some(analyzer) = slot.as_mut()
+        {
             analyzer.decay_silence(&self.spectrum);
         }
         if let Some(mut tracker) = self.beat_tracker.try_lock() {
@@ -1477,5 +1506,33 @@ mod tests {
                 "missed quiet-track kick at {kt:.2}s! detected at {q_hits:?}"
             );
         }
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[test]
+    fn spectrum_analyzer_is_lazy_and_drops_when_disabled() {
+        let shared = OutputShared::new(1.0);
+        // Never allocated before audio arrives or when disabled.
+        assert!(shared.spectrum_analyzer.lock().is_none());
+        shared.set_spectrum_enabled(false);
+        let tone: Vec<f32> = (0..4096)
+            .flat_map(|n| {
+                let s = 0.5 * (2.0 * PI * 440.0 * n as f32 / OUTPUT_SAMPLE_RATE as f32).sin();
+                [s, s]
+            })
+            .collect();
+        shared.update_spectrum(&tone);
+        assert!(shared.spectrum_analyzer.lock().is_none());
+        assert_eq!(shared.spectrum(), [0.0; SPECTRUM_BANDS]);
+
+        // Enabling lazily allocates on first block; disabling immediately drops & zeroes.
+        shared.set_spectrum_enabled(true);
+        shared.update_spectrum(&tone);
+        assert!(shared.spectrum_analyzer.lock().is_some());
+        assert!(shared.spectrum().iter().any(|&v| v > 0.05));
+
+        shared.set_spectrum_enabled(false);
+        assert!(shared.spectrum_analyzer.lock().is_none());
+        assert_eq!(shared.spectrum(), [0.0; SPECTRUM_BANDS]);
     }
 }

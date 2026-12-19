@@ -25,18 +25,19 @@ pub(crate) fn drag_area(height: f32) -> impl IntoElement {
 
 pub(crate) fn window_buttons(maximized: bool) -> impl IntoElement {
     use WindowControlArea::{Close, Max, Min};
-    let button = |area, glyph: &'static str, color| {
+    let button = |area, glyph: &'static str, hover_bg| {
         div()
             .window_control_area(area)
             .h(px(32.))
             .w(px(BUTTON_WIDTH))
+            .bg(rgba(0x00000000))
             .flex()
             .items_center()
             .justify_center()
             .font_family("Segoe MDL2 Assets")
             .text_size(px(10.))
-            .text_color(rgb(0xeeeeee))
-            .hover(move |style| style.bg(color))
+            .text_color(rgb(0xf4f4f6))
+            .hover(move |style| style.bg(hover_bg))
             .child(glyph)
     };
 
@@ -46,15 +47,16 @@ pub(crate) fn window_buttons(maximized: bool) -> impl IntoElement {
         .top_0()
         .w(px(CONTROLS_WIDTH))
         .h(px(32.))
+        .bg(rgba(0x00000000))
         .occlude()
         .flex()
-        .child(button(Min, "\u{e921}", rgba(0xffffff21)))
+        .child(button(Min, "\u{e921}", rgba(0xffffff24)))
         .child(button(
             Max,
             if maximized { "\u{e923}" } else { "\u{e922}" },
-            rgba(0xffffff21),
+            rgba(0xffffff24),
         ))
-        .child(button(Close, "\u{e8bb}", rgba(0xe81123ff)))
+        .child(button(Close, "\u{e8bb}", rgba(0xe81123cc)))
 }
 
 enum Action {

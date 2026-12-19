@@ -200,7 +200,7 @@ pub(crate) fn sync_state(
         if let Some(ref path) = resolved_cover {
             let _ = ui
                 .image(cx, ids!(queue_now_cover))
-                .load_image_file_by_path_async(cx, path);
+                .load_image_file_in_background(cx, path);
         } else if let Some(url) = track.cover_url(400) {
             let _ = visible_cover(&url);
         }

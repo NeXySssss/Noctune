@@ -29,9 +29,9 @@ use crate::icons::{icon, Icon};
 use crate::theme::{self};
 use crate::widgets::soft_card_shadow;
 use gpui::{
-    div, img, linear_color_stop, linear_gradient, point, prelude::*, px, rgb, rgba,
-    Context, FocusHandle, FontWeight, Hsla, MouseButton, NavigationDirection,
-    ObjectFit, Pixels, SharedString, Window,
+    canvas, div, fill, img, linear_color_stop, linear_gradient, point, prelude::*, px, rgb, rgba,
+    size, Bounds, Context, FocusHandle, FontWeight, Hsla, MouseButton, NavigationDirection,
+    ObjectFit, PathBuilder, Pixels, SharedString, Window,
 };
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -263,6 +263,8 @@ pub struct NoctuneApp {
     sidebar_scroll: SmoothScroll,
     folder_scroll: SmoothScroll,
     modal_scroll: SmoothScroll,
+    home_shelf_scrolls: Vec<SmoothScrollX>,
+    eq_faders_scroll: SmoothScrollX,
     lyrics_user_cooldown: f32,
     toast_text: Option<String>,
     toast_undo: Option<ToastUndoAction>,
@@ -271,6 +273,7 @@ pub struct NoctuneApp {
 
     // Auto-Updater
     available_update: Option<updater::UpdateInfo>,
+    update_banner_dismissed_ver: Option<String>,
     update_checking: bool,
     update_progress: Option<f32>,
     update_status_msg: Option<String>,
@@ -558,12 +561,15 @@ impl NoctuneApp {
             sidebar_scroll: SmoothScroll::new(),
             folder_scroll: SmoothScroll::new(),
             modal_scroll: SmoothScroll::new(),
+            home_shelf_scrolls: Vec::new(),
+            eq_faders_scroll: SmoothScrollX::new(),
             lyrics_user_cooldown: 0.0,
             toast_text: None,
             toast_undo: None,
             toast_ttl_secs: 0.0,
             toast_anim: 0.0,
             available_update: None,
+            update_banner_dismissed_ver: None,
             update_checking: false,
             update_progress: None,
             update_status_msg: None,
@@ -634,7 +640,7 @@ impl NoctuneApp {
         if app.ui.settings.stream_widget_enabled {
             app.set_stream_widget_enabled(true, cx);
         }
-        if app.tree_visible {
+        if app.tree_visible && !app.auth_required && app.page == Page::Home {
             app.core
                 .load_holiday_tree_artists(crate::holiday_tree::MAX_ORNAMENTS);
         }
@@ -1591,11 +1597,424 @@ impl NoctuneApp {
     }
 
     fn lights_width(&self) -> f32 {
-        #[cfg(windows)]
-        let controls = crate::desktop::CONTROLS_WIDTH;
-        #[cfg(not(windows))]
-        let controls = 0.0;
-        (self.viewport_w - controls).max(0.0)
+        // Span the full window width so garland light falls behind transparent window controls.
+        self.viewport_w.max(0.0)
+    }
+
+    pub(super) fn is_ambient_cover_url(&self, url: &str) -> bool {
+        let track_match = self.ui.current_track.as_ref().is_some_and(|tr| {
+            [600, 400, 300, 200]
+                .iter()
+                .any(|&sz| tr.cover_url(sz).as_deref() == Some(url))
+        });
+        if track_match {
+            return true;
+        }
+        if self
+            .album_detail
+            .as_ref()
+            .and_then(|a| a.cover_url(300))
+            .as_deref()
+            == Some(url)
+        {
+            return true;
+        }
+        if self
+            .playlist_detail
+            .as_ref()
+            .and_then(|p| p.cover_url(300))
+            .as_deref()
+            == Some(url)
+        {
+            return true;
+        }
+        if self
+            .artist_detail
+            .as_ref()
+            .and_then(|a| a.artist.cover_url(300))
+            .as_deref()
+            == Some(url)
+        {
+            return true;
+        }
+        self.ui
+            .account
+            .as_ref()
+            .and_then(|a| a.avatar_url())
+            .as_deref()
+            == Some(url)
+    }
+
+    fn render_update_banner(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        if self.fullscreen {
+            return None;
+        }
+        let info = self.available_update.as_ref()?;
+        if self.update_banner_dismissed_ver.as_deref() == Some(info.version.as_str()) {
+            return None;
+        }
+        let info_install = info.clone();
+        let ver_dismiss = info.version.clone();
+        let ver_label = format!("Вышла новая версия v{}", info.version);
+        let prog = self.update_progress;
+        let top_offset = self.top_inset() + 12.0;
+
+        Some(
+            div()
+                .id("floating_update_banner")
+                .absolute()
+                .top(px(top_offset))
+                .right(px(20.))
+                .w(px(348.))
+                .occlude()
+                .p_3()
+                .rounded(px(12.))
+                .bg(theme::with_alpha(theme::bg_popover(), 0.96))
+                .border_1()
+                .border_color(theme::with_alpha(theme::accent_gold(), 0.45))
+                .shadow(soft_card_shadow())
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    div()
+                        .flex()
+                        .items_start()
+                        .gap_2p5()
+                        .child(
+                            div()
+                                .mt_0p5()
+                                .size(px(26.))
+                                .rounded_full()
+                                .flex_shrink_0()
+                                .bg(theme::with_alpha(theme::accent_gold(), 0.16))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(icon(Icon::Sparkles, 14.0, theme::accent_gold())),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap_0p5()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(theme::white())
+                                        .child(ver_label),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .text_color(theme::text_secondary())
+                                        .child(if let Some(p) = prog {
+                                            format!("Загрузка обновления: {:.0}%", (p * 100.0).clamp(0.0, 100.0))
+                                        } else {
+                                            "Доступно обновление Noctune на GitHub".to_owned()
+                                        }),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("update_banner_close")
+                                .p_1()
+                                .rounded_full()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(theme::bg_chip()))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.update_banner_dismissed_ver = Some(ver_dismiss.clone());
+                                    cx.notify();
+                                }))
+                                .child(icon(Icon::Close, 12.0, theme::text_muted())),
+                        ),
+                )
+                .when_some(prog, |d, p| {
+                    d.child(
+                        div()
+                            .w_full()
+                            .h(px(4.))
+                            .rounded_full()
+                            .bg(rgba(0xffffff1a))
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .h_full()
+                                    .w(px(322.0 * p.clamp(0.0, 1.0)))
+                                    .rounded_full()
+                                    .bg(theme::accent_gold()),
+                            ),
+                    )
+                })
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_end()
+                        .gap_2()
+                        .child(
+                            div()
+                                .id("update_banner_details")
+                                .px_2p5()
+                                .py_1()
+                                .rounded(px(7.))
+                                .cursor_pointer()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme::text_secondary())
+                                .bg(theme::bg_chip())
+                                .hover(|s| s.bg(theme::bg_chip_hover()).text_color(theme::white()))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if !this.auth_required {
+                                        this.navigate(Page::Settings, cx);
+                                    }
+                                }))
+                                .child("Подробнее"),
+                        )
+                        .when(prog.is_none(), |d| {
+                            d.child(
+                                div()
+                                    .id("update_banner_install")
+                                    .px_3()
+                                    .py_1()
+                                    .rounded(px(7.))
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .font_weight(FontWeight::BOLD)
+                                    .bg(theme::accent_gold())
+                                    .text_color(theme::text_on_accent())
+                                    .hover(|s| s.bg(theme::accent_gold_hover()))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let c = this.core.clone();
+                                        let info = info_install.clone();
+                                        this.update_progress = Some(0.0);
+                                        this.rt.spawn(async move {
+                                            c.install_update(info).await;
+                                        });
+                                        cx.notify();
+                                    }))
+                                    .child("Обновить"),
+                            )
+                        }),
+                )
+                .into_any_element(),
+        )
+    }
+
+    fn render_cat_rage_overlay(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let rage = self.garland.cat_rage();
+        let (slashing_t, shattered_t, seed) = match rage {
+            crate::garland::CatRage::Calm => return None,
+            crate::garland::CatRage::Slashing { elapsed, seed } => {
+                ((elapsed / 1.35).clamp(0.0, 1.0), 0.0f32, seed)
+            }
+            crate::garland::CatRage::Shattered { elapsed, seed } => {
+                (1.0f32, (elapsed / 0.85).clamp(0.15, 1.0), seed)
+            }
+        };
+        let scares = self.garland.cat_scare_count();
+        let show_recovery = shattered_t >= 0.35;
+
+        Some(
+            div()
+                .id("cat_rage_overlay")
+                .absolute()
+                .inset_0()
+                .occlude()
+                .child(
+                    canvas(
+                        |_, _, _| (),
+                        move |bounds: Bounds<Pixels>, _, window, _| {
+                            let w = f32::from(bounds.size.width).max(1.0);
+                            let h = f32::from(bounds.size.height).max(1.0);
+                            let at = |x: f32, y: f32| bounds.origin + point(px(x), px(y));
+                            let rect = |x: f32, y: f32, rw: f32, rh: f32| {
+                                Bounds::new(at(x, y), size(px(rw), px(rh)))
+                            };
+
+                            // 1. Chaotic shredded UI "каша" glitch stripes & displaced glass shards once shattered
+                            if shattered_t > 0.0 {
+                                window.paint_quad(fill(
+                                    bounds,
+                                    rgba(0x0b070a00 | (((shattered_t * 168.0) as u32) & 0xff)),
+                                ));
+                                let mut rng = seed ^ 0x9e37_79b9_7f4a_7c15;
+                                let mut next_f = || -> f32 {
+                                    rng ^= rng << 13;
+                                    rng ^= rng >> 7;
+                                    rng ^= rng << 17;
+                                    ((rng >> 40) as f32) / ((1u32 << 24) as f32)
+                                };
+                                let palette = [
+                                    rgba(0xff335552),
+                                    rgba(0x18151fd0),
+                                    rgba(0xffcc0048),
+                                    rgba(0x38d9a944),
+                                    rgba(0x09080de2),
+                                    rgba(0xff6b2c52),
+                                    rgba(0xffffff2c),
+                                ];
+                                let strip_count = (28.0 + shattered_t * 28.0) as usize;
+                                for i in 0..strip_count {
+                                    let sy = next_f() * h;
+                                    let sh = 6.0 + next_f() * 34.0;
+                                    let sx = (next_f() - 0.15) * w * 0.9;
+                                    let sw = w * (0.18 + next_f() * 0.65);
+                                    let col = palette[i % palette.len()];
+                                    window.paint_quad(
+                                        fill(rect(sx, sy, sw, sh), col).corner_radii(px(2.0)),
+                                    );
+                                    // Offset chromatic tear edge
+                                    if i % 3 == 0 {
+                                        window.paint_quad(fill(
+                                            rect(sx + 8.0, sy + sh * 0.4, sw * 0.85, 2.0),
+                                            rgba(0xff2a4a99),
+                                        ));
+                                    }
+                                }
+
+                                // Spiderweb fracture cracks from two impact points
+                                for (cx_f, cy_f, rays) in [(0.30f32, 0.36f32, 11usize), (0.72f32, 0.62f32, 9usize)] {
+                                    let ox = w * cx_f;
+                                    let oy = h * cy_f;
+                                    for r in 0..rays {
+                                        let ang = (r as f32 / rays as f32) * std::f32::consts::TAU
+                                            + next_f() * 0.25;
+                                        let len = (w.min(h) * (0.28 + next_f() * 0.45)) * shattered_t;
+                                        let mut crack = PathBuilder::stroke(px(1.6));
+                                        crack.move_to(at(ox, oy));
+                                        for seg in 1..=4 {
+                                            let frac = seg as f32 / 4.0;
+                                            let jitter = (next_f() - 0.5) * 34.0;
+                                            let px_c = ox + ang.cos() * len * frac - ang.sin() * jitter;
+                                            let py_c = oy + ang.sin() * len * frac + ang.cos() * jitter;
+                                            crack.line_to(at(px_c, py_c));
+                                        }
+                                        if let Ok(path) = crack.build() {
+                                            window.paint_path(path, rgba(0xffffffb8));
+                                        }
+                                    }
+                                }
+
+                                // Furious glowing yellow cat eyes peeking from the top wreckage
+                                let ex = w * 0.5;
+                                let ey = h * 0.24;
+                                for side in [-1.0f32, 1.0] {
+                                    let eye_x = ex + side * 34.0;
+                                    window.paint_quad(
+                                        fill(rect(eye_x - 16.0, ey - 9.0, 32.0, 18.0), rgb(0xffd43b))
+                                            .corner_radii(px(9.0)),
+                                    );
+                                    window.paint_quad(
+                                        fill(rect(eye_x - 3.0, ey - 8.0, 6.0, 16.0), rgb(0x16090e))
+                                            .corner_radii(px(3.0)),
+                                    );
+                                }
+                            }
+
+                            // 2. Three progressive sets of 4 diagonal crimson/white claw slashes
+                            let slash_sets = [
+                                (0.00f32, 0.35f32, (0.12f32, 0.08f32), (0.64f32, 0.72f32)),
+                                (0.30f32, 0.68f32, (0.86f32, 0.14f32), (0.24f32, 0.82f32)),
+                                (0.62f32, 1.00f32, (0.20f32, 0.30f32), (0.88f32, 0.88f32)),
+                            ];
+                            for (t0, t1, (x0, y0), (x1, y1)) in slash_sets {
+                                let p = ((slashing_t - t0) / (t1 - t0)).clamp(0.0, 1.0);
+                                if p <= 0.01 {
+                                    continue;
+                                }
+                                for claw in 0..4 {
+                                    let off = (claw as f32 - 1.5) * 24.0;
+                                    let sx = w * x0 + off;
+                                    let sy = h * y0 - off * 0.35;
+                                    let ex = sx + (w * (x1 - x0)) * p;
+                                    let ey = sy + (h * (y1 - y0)) * p;
+                                    let mx = (sx + ex) * 0.5 + off * 0.4;
+                                    let my = (sy + ey) * 0.5 - 18.0;
+
+                                    let mut glow = PathBuilder::stroke(px(12.0));
+                                    glow.move_to(at(sx, sy));
+                                    glow.curve_to(at(ex, ey), at(mx, my));
+                                    if let Ok(path) = glow.build() {
+                                        window.paint_path(path, rgba(0xe8112388));
+                                    }
+
+                                    let mut core = PathBuilder::stroke(px(4.2));
+                                    core.move_to(at(sx, sy));
+                                    core.curve_to(at(ex, ey), at(mx, my));
+                                    if let Ok(path) = core.build() {
+                                        window.paint_path(path, rgba(0xfff5f0ee));
+                                    }
+                                }
+                            }
+                        },
+                    )
+                    .size_full(),
+                )
+                .when(show_recovery, |d| {
+                    d.child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                div()
+                                    .w(px(390.))
+                                    .p_6()
+                                    .rounded(px(16.))
+                                    .bg(theme::with_alpha(theme::bg_popover(), 0.96))
+                                    .border_1()
+                                    .border_color(rgba(0xe81123aa))
+                                    .shadow(soft_card_shadow())
+                                    .flex()
+                                    .flex_col()
+                                    .items_center()
+                                    .gap_3()
+                                    .child(
+                                        div()
+                                            .text_lg()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(theme::white())
+                                            .child("Кот разнёс Noctune"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme::text_secondary())
+                                            .child(format!(
+                                                "Ты прогнал его {scares} раз подряд — он расцарапал интерфейс в кашу."
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("cat_rage_appease_btn")
+                                            .mt_2()
+                                            .px_5()
+                                            .py_2p5()
+                                            .rounded_full()
+                                            .cursor_pointer()
+                                            .bg(theme::accent_gold())
+                                            .text_color(theme::text_on_accent())
+                                            .text_sm()
+                                            .font_weight(FontWeight::BOLD)
+                                            .hover(|s| s.bg(theme::accent_gold_hover()))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.garland.appease_cat();
+                                                this.show_toast("Кот принял рыбку и починил интерфейс");
+                                                cx.notify();
+                                            }))
+                                            .child("Извиниться и дать рыбку"),
+                                    ),
+                            ),
+                    )
+                })
+                .into_any_element(),
+        )
     }
 
     fn with_garland(&self, root: gpui::Div, cx: &mut Context<Self>) -> gpui::Div {
@@ -1699,14 +2118,18 @@ impl NoctuneApp {
             self.anim_clock = (self.anim_clock + dt) % 628.3185;
         }
 
-        // 2. Smooth inertial VSync scrolling across ALL 7 scrollable panels & popovers
-        let scrolled = self.center_scroll.tick(dt)
+        // 2. Smooth inertial VSync scrolling across ALL scrollable panels, shelves & popovers
+        let mut scrolled = self.center_scroll.tick(dt)
             | self.sidebar_scroll.tick(dt)
             | self.right_scroll.tick(dt)
             | self.lyrics_scroll.tick(dt)
             | self.fs_lyrics_scroll.tick(dt)
             | self.folder_scroll.tick(dt)
-            | self.modal_scroll.tick(dt);
+            | self.modal_scroll.tick(dt)
+            | self.eq_faders_scroll.tick(dt);
+        for shelf in &mut self.home_shelf_scrolls {
+            scrolled |= shelf.tick(dt);
+        }
         if scrolled {
             animating = true;
         }
@@ -1784,13 +2207,15 @@ impl NoctuneApp {
             let rms = playing_lights.then(|| self.core.signal_level());
             let spec = playing_lights.then(|| self.core.spectrum());
             let beat = playing_lights.then(|| self.core.audio_beat());
-            let beat_phase = self
+            let dj_analysis = self
                 .ui
                 .current_track
                 .as_ref()
                 .and_then(|track| self.ui.dj_analyses.get(&track.id))
-                .filter(|a| a.bpm > 0.0)
-                .map(|a| (self.live_pos_secs - a.beat_offset_secs) * f64::from(a.bpm) / 60.0);
+                .filter(|a| a.bpm > 0.0);
+            let beat_phase =
+                dj_analysis.map(|a| (self.live_pos_secs - a.beat_offset_secs) * f64::from(a.bpm) / 60.0);
+            let bpm = dj_analysis.map(|a| a.bpm);
             self.garland.set_cat_coat(self.ui.settings.holiday_cat_coat);
             let _ = self.garland.step_audio(crate::garland::GarlandInput {
                 width: self.lights_width(),
@@ -1800,8 +2225,24 @@ impl NoctuneApp {
                 spectrum: spec.as_ref(),
                 beat,
                 beat_phase,
+                bpm,
                 cat_enabled: self.ui.settings.holiday_cat_repairs,
             });
+            if let Some(scares) = self.garland.take_scare_event() {
+                if scares == crate::garland::CAT_RAGE_SCARES.saturating_sub(2) {
+                    self.show_toast(format!(
+                        "Кот шипит и выпускает когти… ({scares}/{})",
+                        crate::garland::CAT_RAGE_SCARES
+                    ));
+                } else if scares == crate::garland::CAT_RAGE_SCARES.saturating_sub(1) {
+                    self.show_toast(format!(
+                        "Кот в ярости! Ещё раз — и он сломает Noctune ({scares}/{})",
+                        crate::garland::CAT_RAGE_SCARES
+                    ));
+                } else if scares >= crate::garland::CAT_RAGE_SCARES {
+                    self.show_toast("Кот не выдержал и расцарапал приложение!");
+                }
+            }
             // Drive live spectral shockwaves, sparkles & wire bounce at native monitor VSync while
             // playing, and settle cleanly back to 0% CPU when playback pauses.
             animating |= playing_lights || self.garland.has_interactive_motion();
@@ -2045,10 +2486,12 @@ impl Render for NoctuneApp {
                         }),
                     cx,
                 )
+                .when_some(self.render_update_banner(cx), |d, banner| d.child(banner))
                 .when_some(self.toast_text.clone(), |d, msg| {
                     let b = 24.0 - (1.0 - toast_ease) * 16.0;
                     d.child(render_toast_banner(b, msg, cx))
-                });
+                })
+                .when_some(self.render_cat_rage_overlay(cx), |d, rage| d.child(rage));
             return auth;
         }
 
@@ -2427,9 +2870,11 @@ impl Render for NoctuneApp {
             .when(self.power_bar_open, |d| {
                 d.child(self.render_power_bar(cx))
             })
+            .when_some(self.render_update_banner(cx), |d, banner| d.child(banner))
             .when_some(self.toast_text.clone(), |d, msg| {
                 d.child(render_toast_banner(toast_bottom, msg, cx))
-            });
+            })
+            .when_some(self.render_cat_rage_overlay(cx), |d, rage| d.child(rage));
 
         // Kick off fetching for any newly rendered uncached covers immediately!
         self.flush_pending_covers();

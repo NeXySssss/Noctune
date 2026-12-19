@@ -58,7 +58,7 @@ enum TickCadence {
 
 fn image_cache_limit() -> usize {
     if cfg!(any(target_os = "android", target_os = "ios")) {
-        32
+        96
     } else {
         MAX_IMAGE_CACHE_COVERS
     }
@@ -460,8 +460,11 @@ impl App {
             }
         }
         if route == NavRoute::Tree {
-            self.state.tree_artists.clear();
-            screens::tree::render(&self.ui, cx, &self.state, true);
+            if self.state.tree_artists.is_empty() {
+                screens::tree::render(&self.ui, cx, &self.state, true);
+            } else {
+                screens::tree::render(&self.ui, cx, &self.state, false);
+            }
             if let Some(core) = runtime::get_core() {
                 core.load_holiday_tree_artists(screens::tree::SLOTS);
             }
@@ -473,17 +476,6 @@ impl App {
                 None
             };
             self.request_stats(cx, self.state.stats_days);
-        }
-
-        screens::apply_route_visibility(&self.ui, cx, &self.state);
-        if let Some(core) = runtime::get_core() {
-            let st = core.state.read();
-            self.state.rebuild_lists(&st);
-            drop(st);
-            self.sync_ui(cx);
-        } else {
-            screens::sync_all(&self.ui, cx, &self.state, None);
-            self.ui.redraw(cx);
         }
 
         let reduce_motion = render_snapshot().read().reduce_motion || self.state.suspended;
@@ -506,6 +498,18 @@ impl App {
             }
             NavTransition::Auto | NavTransition::Instant => {}
         }
+
+        screens::apply_route_visibility(&self.ui, cx, &self.state);
+        if let Some(core) = runtime::get_core() {
+            let st = core.state.read();
+            self.state.rebuild_lists(&st);
+            drop(st);
+            self.sync_ui(cx);
+        } else {
+            screens::sync_all(&self.ui, cx, &self.state, None);
+            self.ui.redraw(cx);
+        }
+
         {
             let transitioning = stage.is_transitioning();
             let mut snap = render_snapshot().write();
@@ -2358,6 +2362,7 @@ impl App {
                         if needs_default_monolith {
                             core.mutate_settings(|s| {
                                 s.switch_mobile_interface(crate::state::MobileInterface::Monolith);
+                                s.theme_accent = "amber".to_owned();
                             });
                         }
                     }
@@ -2544,6 +2549,7 @@ impl App {
         }
         let mut need_rebuild = false;
         let mut sync = false;
+        let mut any_cover_ready = false;
         for n in notifs {
             if !matches!(&n, CoreNotification::CoverReady { .. }) {
                 sync = true;
@@ -2583,6 +2589,7 @@ impl App {
                         if needs_default_monolith {
                             core.mutate_settings(|s| {
                                 s.switch_mobile_interface(crate::state::MobileInterface::Monolith);
+                                s.theme_accent = "amber".to_owned();
                             });
                         }
                     }
@@ -2799,14 +2806,7 @@ impl App {
                         screens::tree::cover_ready(&self.ui, cx, &self.state, &url);
                     }
                     self.state.note_recent_cover_path(path);
-                    self.enforce_image_cache_budget(cx);
-                    screens::player::preview_cover(
-                        &self.ui,
-                        cx,
-                        &self.state,
-                        &mut self.player_driver,
-                    );
-                    self.ui.redraw(cx);
+                    any_cover_ready = true;
                 }
                 CoreNotification::Toast(msg) => {
                     self.show_toast(cx, &msg);
@@ -2822,6 +2822,15 @@ impl App {
                 _ => {}
             }
         }
+        if any_cover_ready {
+            self.enforce_image_cache_budget(cx);
+            screens::player::preview_cover(
+                &self.ui,
+                cx,
+                &self.state,
+                &mut self.player_driver,
+            );
+        }
         if need_rebuild {
             if let Some(core) = runtime::get_core() {
                 let st = core.state.read();
@@ -2832,6 +2841,11 @@ impl App {
             self.sync_ui(cx);
         } else if self.state.route == NavRoute::Studio {
             screens::studio::sync(&self.ui, cx, &self.state, runtime::get_core().as_deref());
+            if any_cover_ready {
+                self.ui.redraw(cx);
+            }
+        } else if any_cover_ready {
+            self.ui.redraw(cx);
         }
     }
 
@@ -3005,7 +3019,7 @@ impl App {
             self.state.sync_render_flags(&st, date);
             let mut snap = render_snapshot().write();
             snap.eq_settings = st.settings.eq.clone();
-            let lights = snap.lights_enabled;
+            let lights = st.settings.show_holiday_lights(date);
             let snow = snap.snow_enabled;
             drop(snap);
 
@@ -3164,6 +3178,7 @@ impl MatchEvent for App {
                 if needs_default_monolith {
                     core.mutate_settings(|s| {
                         s.switch_mobile_interface(crate::state::MobileInterface::Monolith);
+                        s.theme_accent = "amber".to_owned();
                     });
                 }
             }
@@ -3610,7 +3625,15 @@ impl AppMain for App {
                 snap.wave_visible = wave_vis;
             }
             if was_transitioning && !route_transitioning {
-                self.ui.redraw(cx);
+                screens::apply_route_visibility(&self.ui, cx, &self.state);
+                if self.state.interface == crate::state::MobileInterface::Classic
+                    && let Some(core) = runtime::get_core()
+                {
+                    let has_track = core.state.read().current_track.is_some();
+                    let show_mini = has_track
+                        && !(self.state.route == NavRoute::Queue && !self.state.queue_show_played);
+                    self.ui.view(cx, ids!(mini_player)).set_visible(cx, show_mini);
+                }
             }
         }
 
@@ -4858,5 +4881,117 @@ mod tests {
             screens::route_back_preview(&app.state),
             (true, Some(live_id!(page_profile)))
         );
+    }
+
+    #[test]
+    fn all_touchpads_have_bounded_press_feedback_rects_across_routes() {
+        let _guard = crate::state::snapshot_test_guard();
+        render_snapshot().write().reduce_motion = true;
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.init_cx_os();
+        cx.freeze_font_set();
+        let size = dvec2(390.0, 844.0);
+        cx.display_context.screen_size = size;
+        let mut app = cx.with_vm(|vm| {
+            let value = <App as AppMain>::script_mod(vm);
+            App::script_from_value(vm, value)
+        });
+        let pass = DrawPass::new(&mut cx);
+        let mut draw_list = DrawList2d::new(&mut cx);
+        let draw_frame = |cx: &mut Cx, app: &App, pass: &DrawPass, list: &mut DrawList2d| {
+            pass.set_size(cx, size);
+            let event = DrawEvent::default();
+            let mut draw = CxDraw::new(cx, &event);
+            let mut cx2d = Cx2d::new(&mut draw);
+            cx2d.begin_pass(pass, None);
+            list.begin_always(&mut cx2d);
+            cx2d.begin_root_turtle(size, Layout::flow_down());
+            let host = app.ui.widget(&cx2d, ids!(interface_host));
+            let _ = host.draw_walk(&mut cx2d, &mut Scope::empty(), Walk::fixed(size.x, size.y));
+            cx2d.end_pass_sized_turtle();
+            list.end(&mut cx2d);
+            cx2d.end_pass(pass);
+        };
+
+        fn walk_widget(
+            cx: &Cx,
+            w: &WidgetRef,
+            path: &str,
+            out: &mut Vec<(String, Rect, bool, bool)>,
+        ) {
+            if let Some(pad) = w.borrow::<crate::widgets::TouchPad>() {
+                let r = pad.area().rect(cx);
+                out.push((path.to_owned(), r, pad.press_feedback, pad.pull_player));
+                return;
+            }
+            w.children(&mut |id, child| {
+                let sub = format!("{path}.{id}");
+                walk_widget(cx, &child, &sub, out);
+            });
+        }
+
+        let mut saw_queue_dj = false;
+        for iface in [
+            crate::state::MobileInterface::Monolith,
+            crate::state::MobileInterface::Classic,
+        ] {
+            assert!(app.show_interface(&mut cx, iface));
+            for route in [
+                NavRoute::Home,
+                NavRoute::Search,
+                NavRoute::Library,
+                NavRoute::Jam,
+                NavRoute::Settings,
+                NavRoute::Studio,
+                NavRoute::Stats,
+                NavRoute::Tree,
+                NavRoute::Queue,
+                NavRoute::DjMix,
+                NavRoute::Equalizer,
+                NavRoute::Profile,
+            ] {
+                app.navigate_with(&mut cx, route, NavTransition::Instant);
+                draw_frame(&mut cx, &app, &pass, &mut draw_list);
+                let mut found = Vec::new();
+                walk_widget(&cx, &app.ui.widget(&cx, ids!(interface_host)), "root", &mut found);
+                for (p, r, fb, pull) in &found {
+                    if *fb && !*pull && (r.size.x > 0.0 || r.size.y > 0.0) {
+                        assert!(
+                            r.size.x.is_finite() && r.size.y.is_finite() && r.size.y < 240.0,
+                            "oversized press_feedback TouchPad [{iface:?} {route:?}] {p}: {r:?}"
+                        );
+                    }
+                    if iface == crate::state::MobileInterface::Monolith
+                        && route == NavRoute::Queue
+                        && p.contains("btn_queue_dj.press_pad")
+                    {
+                        saw_queue_dj = true;
+                        assert!(
+                            r.size.x >= 24.0 && r.size.y >= 24.0,
+                            "btn_queue_dj.press_pad should have non-zero hit rect, got {r:?}"
+                        );
+                    }
+                }
+            }
+            app.ui.view(&mut cx, ids!(player_shade)).set_visible(&mut cx, true);
+            app.ui.view(&mut cx, ids!(now_playing_overlay)).set_visible(&mut cx, true);
+            app.ui.view(&mut cx, ids!(track_actions)).set_visible(&mut cx, true);
+            app.ui.view(&mut cx, ids!(choice_sheet)).set_visible(&mut cx, true);
+            draw_frame(&mut cx, &app, &pass, &mut draw_list);
+            let mut found = Vec::new();
+            walk_widget(&cx, &app.ui.widget(&cx, ids!(interface_host)), "root", &mut found);
+            for (p, r, fb, pull) in &found {
+                if *fb && !*pull && (r.size.x > 0.0 || r.size.y > 0.0) {
+                    assert!(
+                        r.size.x.is_finite() && r.size.y.is_finite() && r.size.y < 240.0,
+                        "oversized overlay press_feedback TouchPad [{iface:?}] {p}: {r:?}"
+                    );
+                }
+                if p.contains("player_shade") || p.contains("actions_scrim") || p.contains("choice_scrim") {
+                    assert!(!*fb, "scrim {p} must have press_feedback=false");
+                }
+            }
+        }
+        assert!(saw_queue_dj, "expected to audit Monolith btn_queue_dj.press_pad");
     }
 }

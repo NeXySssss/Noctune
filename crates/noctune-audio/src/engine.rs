@@ -290,6 +290,65 @@ struct DecoderClock {
     has_active_track: Arc<AtomicBool>,
 }
 
+fn clear_track_switch_state(
+    has_active_track: &AtomicBool,
+    pending_seek_frames: &AtomicU64,
+    telemetry: &Mutex<AudioTelemetry>,
+) {
+    has_active_track.store(false, Ordering::Release);
+    pending_seek_frames.store(NO_PENDING_SEEK, Ordering::Release);
+    let mut tel = telemetry.lock();
+    tel.track_id = None;
+    tel.position_secs = 0.0;
+    tel.duration_secs = 0.0;
+    tel.is_buffering = true;
+}
+
+fn read_live_position_secs(
+    has_active_track: &AtomicBool,
+    pending_seek_frames: &AtomicU64,
+    pos_seq: &AtomicU64,
+    base_pos_frames: &AtomicU64,
+    played_frames: &AtomicU64,
+) -> Option<f64> {
+    let pending = pending_seek_frames.load(Ordering::Acquire);
+    if pending != NO_PENDING_SEEK {
+        return Some(pending as f64 / OUTPUT_SAMPLE_RATE as f64);
+    }
+    if !has_active_track.load(Ordering::Acquire) {
+        return None;
+    }
+    let total_frames = read_consistent_frames(pos_seq, base_pos_frames, played_frames);
+    Some(total_frames as f64 / OUTPUT_SAMPLE_RATE as f64)
+}
+
+fn build_telemetry_snapshot(
+    telemetry: &Mutex<AudioTelemetry>,
+    has_active_track: &AtomicBool,
+    pending_seek_frames: &AtomicU64,
+    pos_seq: &AtomicU64,
+    base_pos_frames: &AtomicU64,
+    shared: &OutputShared,
+) -> AudioTelemetry {
+    let mut snap = telemetry.lock().clone();
+    let pending = pending_seek_frames.load(Ordering::Acquire);
+    let has_active = has_active_track.load(Ordering::Acquire);
+    if pending != NO_PENDING_SEEK {
+        snap.position_secs = pending as f64 / OUTPUT_SAMPLE_RATE as f64;
+    } else if has_active {
+        let total_frames = read_consistent_frames(pos_seq, base_pos_frames, &shared.played_frames);
+        snap.position_secs = total_frames as f64 / OUTPUT_SAMPLE_RATE as f64;
+    } else {
+        snap.track_id = None;
+        snap.position_secs = 0.0;
+    }
+    if snap.duration_secs > 0.0 && snap.position_secs > snap.duration_secs {
+        snap.position_secs = snap.duration_secs;
+    }
+    snap.is_playing = shared.playing.load(Ordering::Acquire);
+    snap
+}
+
 const NO_PENDING_SEEK: u64 = u64::MAX;
 
 impl Drop for AudioEngine {
@@ -356,11 +415,9 @@ impl AudioEngine {
                 self.telemetry.lock().is_playing = *p;
             }
             AudioCommand::LoadTrack(req) => {
-                // Immediately hide the previous track's audio clock so callers (Jam host sync,
-                // seekbar, lyrics) never read the outgoing track's timestamp while opening HTTP.
-                self.has_active_track.store(false, Ordering::Release);
-                self.pending_seek_frames
-                    .store(NO_PENDING_SEEK, Ordering::Release);
+                // Immediately hide the previous track's audio clock & telemetry so callers
+                // (seekbar, media_sync, lyrics) never read the outgoing track's timestamp.
+                self.prepare_track_switch();
                 self.shared.stopped.store(false, Ordering::Release);
                 if req.start_playing {
                     self.shared.wake_sink();
@@ -406,17 +463,30 @@ impl AudioEngine {
         let _ = self.cmd_tx.send(cmd);
     }
 
+    /// Immediately hide the outgoing track's live audio clock before async URL resolution begins
+    /// so seekbars & lyrics never read the old track's position against the incoming track's duration.
+    pub fn prepare_track_switch(&self) {
+        clear_track_switch_state(
+            &self.has_active_track,
+            &self.pending_seek_frames,
+            &self.telemetry,
+        );
+    }
+
+    /// Enable or disable the 2048-pt FFT spectrum analyzer lazily (drops FFT buffers when off).
+    pub fn set_spectrum_enabled(&self, enabled: bool) {
+        self.shared.set_spectrum_enabled(enabled);
+    }
+
     /// Wait-free, lock-free audio position in seconds without mutex locking or heap allocations.
     pub fn position_secs(&self) -> Option<f64> {
-        let pending = self.pending_seek_frames.load(Ordering::Acquire);
-        if pending != NO_PENDING_SEEK {
-            return Some(pending as f64 / OUTPUT_SAMPLE_RATE as f64);
-        }
-        if !self.has_active_track.load(Ordering::Acquire) {
-            return None;
-        }
-        let total_frames = read_consistent_frames(&self.pos_seq, &self.base_pos_frames, &self.shared.played_frames);
-        Some(total_frames as f64 / OUTPUT_SAMPLE_RATE as f64)
+        read_live_position_secs(
+            &self.has_active_track,
+            &self.pending_seek_frames,
+            &self.pos_seq,
+            &self.base_pos_frames,
+            &self.shared.played_frames,
+        )
     }
 
     /// Approximate RMS of the latest output block before volume scaling.
@@ -435,19 +505,14 @@ impl AudioEngine {
     }
 
     pub fn snapshot(&self) -> AudioTelemetry {
-        let mut snap = self.telemetry.lock().clone();
-        let pending = self.pending_seek_frames.load(Ordering::Acquire);
-        let total_frames = if pending != NO_PENDING_SEEK {
-            pending
-        } else {
-            read_consistent_frames(&self.pos_seq, &self.base_pos_frames, &self.shared.played_frames)
-        };
-        snap.position_secs = total_frames as f64 / OUTPUT_SAMPLE_RATE as f64;
-        if snap.duration_secs > 0.0 && snap.position_secs > snap.duration_secs {
-            snap.position_secs = snap.duration_secs;
-        }
-        snap.is_playing = self.shared.playing.load(Ordering::Acquire);
-        snap
+        build_telemetry_snapshot(
+            &self.telemetry,
+            &self.has_active_track,
+            &self.pending_seek_frames,
+            &self.pos_seq,
+            &self.base_pos_frames,
+            &self.shared,
+        )
     }
 
     pub fn take_gapless_switch(&self) -> Option<String> {
@@ -2886,5 +2951,65 @@ mod tests {
             pos < 0.15,
             "gapless switch clock must start near 0.0s (not +1.0s ahead from Track A's tail!), got {pos:.3}s"
         );
+    }
+
+    #[test]
+    fn prepare_track_switch_hides_stale_position_in_snapshot_and_clock() {
+        use crate::sink::OutputShared;
+        use std::sync::atomic::{AtomicBool, AtomicU64};
+
+        let shared = OutputShared::new(0.8);
+        let telemetry = parking_lot::Mutex::new(AudioTelemetry {
+            track_id: Some("old-track".into()),
+            duration_secs: 200.0,
+            ..Default::default()
+        });
+        let base_pos_frames = AtomicU64::new(185 * OUTPUT_SAMPLE_RATE as u64);
+        let pos_seq = AtomicU64::new(0);
+        let pending_seek_frames = AtomicU64::new(super::NO_PENDING_SEEK);
+        let has_active_track = AtomicBool::new(true);
+
+        let before_pos = super::read_live_position_secs(
+            &has_active_track,
+            &pending_seek_frames,
+            &pos_seq,
+            &base_pos_frames,
+            &shared.played_frames,
+        );
+        assert!(before_pos.unwrap() >= 184.9);
+        let before_snap = super::build_telemetry_snapshot(
+            &telemetry,
+            &has_active_track,
+            &pending_seek_frames,
+            &pos_seq,
+            &base_pos_frames,
+            &shared,
+        );
+        assert!(before_snap.position_secs >= 184.9);
+
+        // Switching tracks must immediately hide the stale 185s timestamp from BOTH readers
+        super::clear_track_switch_state(&has_active_track, &pending_seek_frames, &telemetry);
+        assert_eq!(
+            super::read_live_position_secs(
+                &has_active_track,
+                &pending_seek_frames,
+                &pos_seq,
+                &base_pos_frames,
+                &shared.played_frames,
+            ),
+            None
+        );
+        let snap = super::build_telemetry_snapshot(
+            &telemetry,
+            &has_active_track,
+            &pending_seek_frames,
+            &pos_seq,
+            &base_pos_frames,
+            &shared,
+        );
+        assert_eq!(snap.track_id, None);
+        assert_eq!(snap.position_secs, 0.0);
+        assert_eq!(snap.duration_secs, 0.0);
+        assert!(snap.is_buffering);
     }
 }

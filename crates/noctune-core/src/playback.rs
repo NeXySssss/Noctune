@@ -350,15 +350,24 @@ impl PlayerCore {
 
         *self.play_session_id.write() = Uuid::new_v4().to_string();
         self.clear_preload_sync();
+        // Immediately invalidate the outgoing track's live audio clock BEFORE async URL resolution
+        // so seekbars & lyrics never render the previous track's position against the new duration.
+        self.audio.prepare_track_switch();
 
         {
+            let dur = track.duration_secs();
+            let initial_pos = if start_position_secs > 0.0 && dur > 1.0 {
+                start_position_secs.clamp(0.0, (dur - 0.5).max(0.0))
+            } else {
+                start_position_secs.max(0.0)
+            };
             let mut st = self.state.write();
             st.queue_index = target_idx.min(st.queue.len().saturating_sub(1));
             st.current_track = Some(track.clone());
             st.is_playing = effective_start_playing;
             st.is_buffering = effective_start_playing;
-            st.position_secs = 0.0;
-            st.duration_secs = track.duration_secs();
+            st.position_secs = initial_pos;
+            st.duration_secs = dur;
             st.last_error = None;
             st.ab_loop_a = None;
             st.ab_loop_b = None;

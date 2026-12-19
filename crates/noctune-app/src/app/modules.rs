@@ -359,6 +359,25 @@ impl NoctuneApp {
             match k {
                 "speed_pitch" => self.set_sp(1.0, 0.0, cx),
                 "visualizer" => self.visualizer_dock_open = false,
+                "dj_info_credits" => {
+                    self.track_credits_id = None;
+                    self.track_credits.clear();
+                    self.track_credits_loading = false;
+                }
+                "lyrics_plus" => {
+                    self.lyrics_translate_enabled = false;
+                    self.lyrics_translations_track_id = None;
+                    self.lyrics_translations.clear();
+                    self.lyrics_translating = false;
+                }
+                "listening_stats" => {
+                    self.stats_report = None;
+                    self.stats_resolved_tracks.clear();
+                    self.stats_loading = false;
+                }
+                "tagify" => {
+                    self.track_tag_filter = None;
+                }
                 "sleep_timer" => {
                     self.core.set_sleep_timer_mins(None);
                     self.ui.sleep_timer_end_ts = None;

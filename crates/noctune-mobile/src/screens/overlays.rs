@@ -4,7 +4,9 @@
 pub(crate) mod classic;
 
 use crate::gestures::Contact;
-use crate::motion::{sheet_target_height, SheetMotion, SHEET_SCRIM_MAX_ALPHA};
+use crate::motion::{
+    sheet_target_height_with_item_height, SheetMotion, SHEET_SCRIM_MAX_ALPHA,
+};
 use crate::runtime;
 use crate::state::{
     render_snapshot, ChoiceEntry, ChoiceValue, MobileInterface, MobileState, UiAction,
@@ -106,7 +108,7 @@ script_mod! {
             flow: Overlay
             width: Fill height: Fill show_bg: true
             draw_bg.color: #x00000000
-            press_pad := mod.widgets.TouchPad{ a11y_name: "Закрыть меню действий" }
+            press_pad := mod.widgets.TouchPad{ press_feedback: false a11y_name: "Закрыть меню действий" }
         }
 
         track_actions_panel := RoundedView{
@@ -740,7 +742,7 @@ script_mod! {
         choice_scrim := SolidView{
             width: Fill height: Fill flow: Overlay
             draw_bg.color: #x00000000
-            press_pad := mod.widgets.TouchPad{ a11y_name: "Закрыть выбор" }
+            press_pad := mod.widgets.TouchPad{ press_feedback: false a11y_name: "Закрыть выбор" }
         }
 
         choice_panel := RoundedView{
@@ -1117,7 +1119,7 @@ pub(crate) fn open_track_actions(
     if let Some(ref p) = cover_path {
         let _ = ui
             .image(cx, ids!(action_cover_wrap.action_cover))
-            .load_image_file_by_path_async(cx, p);
+            .load_image_file_in_background(cx, p);
     }
 
     ui.view(cx, ids!(btn_remove_entry))
@@ -1192,7 +1194,17 @@ fn choice_sheet_height(
         .as_view()
         .borrow()
         .map_or(0.0, |v| (v.layout.padding.bottom - 12.0).max(0.0));
-    sheet_target_height(count, has_hint, available - inset) + inset
+    let item_height = if render_snapshot()
+        .read()
+        .choice_entries
+        .iter()
+        .any(|row| matches!(row.value, ChoiceValue::Interface(_)))
+    {
+        92.0
+    } else {
+        56.0
+    };
+    sheet_target_height_with_item_height(count, item_height, has_hint, available - inset) + inset
 }
 
 fn apply_open_choice_geometry(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, height: f64) {

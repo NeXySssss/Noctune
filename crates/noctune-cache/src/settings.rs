@@ -387,14 +387,15 @@ impl AppSettings {
         if self.mobile_interface == next {
             return;
         }
-        let (accent, bg) = self.mobile_alternate_theme.take().unwrap_or_else(|| {
-            let (accent, bg) = next.default_colors();
-            (accent.to_owned(), bg.to_owned())
-        });
-        self.mobile_alternate_theme = Some((
-            std::mem::replace(&mut self.theme_accent, accent),
-            std::mem::replace(&mut self.theme_bg, bg),
-        ));
+        // Preserve the user's chosen accent across Classic <-> Monolith swaps;
+        // only swap the layout-specific background preset.
+        let bg = self
+            .mobile_alternate_theme
+            .take()
+            .map(|(_, bg)| bg)
+            .unwrap_or_else(|| next.default_colors().1.to_owned());
+        let prev_bg = std::mem::replace(&mut self.theme_bg, bg);
+        self.mobile_alternate_theme = Some((self.theme_accent.clone(), prev_bg));
         self.mobile_interface = next;
     }
 
@@ -1430,25 +1431,27 @@ mod tests {
     }
 
     #[test]
-    fn mobile_layout_survives_restart_and_keeps_each_palette() {
+    fn mobile_layout_survives_restart_and_preserves_accent_across_swaps() {
         use super::MobileInterface;
         let mut settings: AppSettings = serde_json::from_str(
             r#"{"theme_accent":"cyan","theme_bg":"midnight","mobile_nav_labels":true}"#,
         ).unwrap();
         assert_eq!(settings.mobile_interface, MobileInterface::Classic);
         settings.switch_mobile_interface(MobileInterface::Monolith);
-        assert_eq!(settings.theme_accent, "amber");
+        assert_eq!(settings.theme_accent, "cyan");
+        assert_eq!(settings.theme_bg, "monolith");
         settings.theme_accent = "crimson".into();
         settings.switch_mobile_interface(MobileInterface::Monolith);
         let mut saved: AppSettings =
             serde_json::from_str(&serde_json::to_string(&settings).unwrap()).unwrap();
         assert_eq!(saved.mobile_interface, MobileInterface::Monolith);
         saved.switch_mobile_interface(MobileInterface::Classic);
-        assert_eq!(saved.theme_accent, "cyan");
+        assert_eq!(saved.theme_accent, "crimson");
         assert_eq!(saved.theme_bg, "midnight");
         assert!(saved.mobile_nav_labels);
         saved.switch_mobile_interface(MobileInterface::Monolith);
         assert_eq!(saved.theme_accent, "crimson");
+        assert_eq!(saved.theme_bg, "monolith");
     }
 
     #[test]

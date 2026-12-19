@@ -154,7 +154,7 @@ fn portrait(ball: &WidgetRef, cx: &mut Cx, artist: Option<&HolidayTreeArtist>) {
         .and_then(|a| a.cover_url.as_deref())
         .and_then(visible_cover);
     let image = ball.image(cx, ids!(portrait));
-    let loaded = path.is_some_and(|p| image.load_image_file_by_path_async(cx, &p).is_ok());
+    let loaded = path.is_some_and(|p| image.load_image_file_in_background(cx, &p).is_ok());
     ball.widget(cx, ids!(portrait)).set_visible(cx, loaded);
 }
 

@@ -1,12 +1,14 @@
 use serde_json::{Value, json};
 use std::io::{Read, Write};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Official Noctune Discord Application ID ("Noctune - Клиент для Я.Музыки").
 pub const DEFAULT_DISCORD_APP_ID: &str = "1583191868290764975";
 pub const NOCTUNE_DISCORD_BRAND: &str = "Noctune - Клиент для Яндекс Музыки";
 pub const NOCTUNE_GITHUB_URL: &str = "https://github.com/NeXySssss/Noctune";
+pub const NOCTUNE_DOWNLOAD_URL: &str = "https://github.com/NeXySssss/Noctune/releases/latest";
 pub const NOCTUNE_ICON_URL: &str =
     "https://raw.githubusercontent.com/NeXySssss/Noctune/main/assets/icon.png";
 
@@ -33,30 +35,80 @@ enum RpcMsg {
 }
 
 pub struct DiscordRpcClient {
-    tx: mpsc::Sender<RpcMsg>,
+    enabled: AtomicBool,
+    tx: Mutex<Option<mpsc::Sender<RpcMsg>>>,
+    latest: Mutex<Option<DiscordPresence>>,
 }
 
 impl DiscordRpcClient {
     pub fn start(initial_enabled: bool) -> Self {
+        let client = Self {
+            enabled: AtomicBool::new(initial_enabled),
+            tx: Mutex::new(None),
+            latest: Mutex::new(None),
+        };
+        if initial_enabled {
+            client.ensure_worker_started();
+        }
+        client
+    }
+
+    fn ensure_worker_started(&self) {
+        let mut guard = self.tx.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_some() {
+            return;
+        }
         let (tx, rx) = mpsc::channel::<RpcMsg>();
-        let _ = std::thread::Builder::new()
+        if let Some(latest) = self.latest.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+            let _ = tx.send(RpcMsg::Update(latest));
+        }
+        if std::thread::Builder::new()
             .name("noctune-discord-rpc".into())
-            .spawn(move || worker_loop(rx, initial_enabled));
-        Self { tx }
+            .spawn(move || worker_loop(rx, true))
+            .is_ok()
+        {
+            *guard = Some(tx);
+        }
     }
 
     pub fn update(&self, presence: DiscordPresence) {
-        let _ = self.tx.send(RpcMsg::Update(presence));
+        *self.latest.lock().unwrap_or_else(|e| e.into_inner()) = Some(presence.clone());
+        if !self.enabled.load(Ordering::Acquire) {
+            return;
+        }
+        self.ensure_worker_started();
+        if let Some(tx) = self.tx.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            let _ = tx.send(RpcMsg::Update(presence));
+        }
     }
 
     pub fn set_enabled(&self, enabled: bool) {
-        let _ = self.tx.send(RpcMsg::SetEnabled(enabled));
+        self.enabled.store(enabled, Ordering::Release);
+        if enabled {
+            self.ensure_worker_started();
+            if let Some(tx) = self.tx.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                let _ = tx.send(RpcMsg::SetEnabled(true));
+                if let Some(latest) = self.latest.lock().unwrap_or_else(|e| e.into_inner()).clone()
+                {
+                    let _ = tx.send(RpcMsg::Update(latest));
+                }
+            }
+        } else if let Some(tx) = self.tx.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = tx.send(RpcMsg::Shutdown);
+        }
+    }
+
+    #[cfg(test)]
+    fn has_active_worker(&self) -> bool {
+        self.tx.lock().unwrap_or_else(|e| e.into_inner()).is_some()
     }
 }
 
 impl Drop for DiscordRpcClient {
     fn drop(&mut self) {
-        let _ = self.tx.send(RpcMsg::Shutdown);
+        if let Some(tx) = self.tx.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = tx.send(RpcMsg::Shutdown);
+        }
     }
 }
 
@@ -316,8 +368,8 @@ fn listening_activity(p: &DiscordPresence, start_ms: i64, end_ms: i64) -> Value 
         }));
     }
     buttons.push(json!({
-        "label": "Noctune на GitHub",
-        "url": NOCTUNE_GITHUB_URL,
+        "label": "Скачать Noctune",
+        "url": NOCTUNE_DOWNLOAD_URL,
     }));
     activity.insert("buttons".into(), Value::Array(buttons));
 
@@ -507,7 +559,7 @@ mod tests {
             activity["buttons"],
             json!([
                 { "label": "Открыть трек", "url": p.track_url },
-                { "label": "Noctune на GitHub", "url": NOCTUNE_GITHUB_URL }
+                { "label": "Скачать Noctune", "url": NOCTUNE_DOWNLOAD_URL }
             ])
         );
 
@@ -518,8 +570,20 @@ mod tests {
         assert_eq!(fallback["assets"]["large_text"], NOCTUNE_DISCORD_BRAND);
         assert_eq!(
             fallback["buttons"],
-            json!([{ "label": "Noctune на GitHub", "url": NOCTUNE_GITHUB_URL }])
+            json!([{ "label": "Скачать Noctune", "url": NOCTUNE_DOWNLOAD_URL }])
         );
+    }
+
+    #[test]
+    fn discord_rpc_worker_starts_lazily_and_stops_when_disabled() {
+        let client = DiscordRpcClient::start(false);
+        assert!(!client.has_active_worker());
+        client.update(playing());
+        assert!(!client.has_active_worker());
+        client.set_enabled(true);
+        assert!(client.has_active_worker());
+        client.set_enabled(false);
+        assert!(!client.has_active_worker());
     }
 
     #[test]

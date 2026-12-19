@@ -3,9 +3,11 @@ use std::sync::Arc;
 use noctune_api::Track;
 use noctune_audio::AudioCommand;
 use noctune_cache::RepeatMode;
+#[cfg(any(target_os = "android", target_os = "ios"))]
+use noctune_os_media::{MobileCommand, MobileMediaItem};
 use noctune_os_media::{
     mobile_bridge, DiscordPresence, MediaEvent, MediaStateSnapshot,
-    MobileCommand, MobileMediaItem, MobilePlaybackSnapshot, PlaybackStatus,
+    MobilePlaybackSnapshot, PlaybackStatus,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -73,16 +75,21 @@ impl PlayerCore {
         let load_busy = self.loading_inflight.load(std::sync::atomic::Ordering::Acquire) > 0;
         let (needs_write, transition_sync, ab_enabled, ab_a, ab_b, sleep_mod_on, sleep_end, user_vol) = {
             let st = self.state.read();
-            let pos_changed = snap.track_id.is_some()
+            let snap_matches_current = snap.track_id.as_deref().is_some_and(|sid| {
+                st.current_track.as_ref().is_some_and(|t| t.id == sid)
+            });
+            let pos_changed = snap_matches_current
                 && !load_busy
                 && (st.position_secs - snap.position_secs).abs() > 1e-6;
             let speed_changed = snap.track_id.is_some()
                 && ((st.playback_speed - snap.speed).abs() > 1e-5
                     || (st.pitch_semitones - snap.pitch_semitones).abs() > 1e-5);
-            let dur_changed = snap.duration_secs > 0.0
+            let dur_changed = snap_matches_current
+                && snap.duration_secs > 0.0
                 && !load_busy
                 && (st.duration_secs - snap.duration_secs).abs() > 1e-6;
-            let playing_changed = !load_busy && st.is_playing != snap.is_playing;
+            let playing_changed =
+                snap_matches_current && !load_busy && st.is_playing != snap.is_playing;
             let discord_changed = snap.is_playing && snap.track_id != st.discord_played_track;
             let new_buffering = snap.is_buffering || (load_busy && st.is_playing);
             let buffering_changed = st.is_buffering != new_buffering;
@@ -144,17 +151,20 @@ impl PlayerCore {
 
         if needs_write {
             let mut st = self.state.write();
-            if snap.track_id.is_some() && !load_busy {
+            let snap_matches_current = snap.track_id.as_deref().is_some_and(|sid| {
+                st.current_track.as_ref().is_some_and(|t| t.id == sid)
+            });
+            if snap_matches_current && !load_busy {
                 st.position_secs = snap.position_secs;
             }
             if snap.track_id.is_some() {
                 st.playback_speed = snap.speed;
                 st.pitch_semitones = snap.pitch_semitones;
             }
-            if snap.duration_secs > 0.0 && !load_busy {
+            if snap_matches_current && snap.duration_secs > 0.0 && !load_busy {
                 st.duration_secs = snap.duration_secs;
             }
-            if !load_busy {
+            if snap_matches_current && !load_busy {
                 st.is_playing = snap.is_playing;
             }
             if snap.is_playing && snap.track_id != st.discord_played_track {
@@ -384,7 +394,7 @@ impl PlayerCore {
             self.maybe_refill_rotor().await;
             self.maybe_preload_next().await;
             self.push_mpris_now().await;
-        } else if finished_now {
+        } else if finished_now && !load_busy {
             // Track finished without gapless preload — advance automatically!
             if snap.last_finished_was_error {
                 let cur_gen = self
@@ -678,6 +688,11 @@ impl PlayerCore {
     }
 
     /// Refresh the Android Auto / CarPlay browse tree from the current in-memory library & queue.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    pub fn sync_mobile_browse_tree(&self) {}
+
+    /// Refresh the Android Auto / CarPlay browse tree from the current in-memory library & queue.
+    #[cfg(any(target_os = "android", target_os = "ios"))]
     pub fn sync_mobile_browse_tree(&self) {
         let st = self.state.read();
 
@@ -794,6 +809,7 @@ impl PlayerCore {
         mobile_bridge::set_browse_children("offline", offline_items);
     }
 
+    #[cfg(any(target_os = "android", target_os = "ios"))]
     pub(super) async fn handle_mobile_command(self: &Arc<Self>, cmd: MobileCommand) {
         match cmd {
             MobileCommand::Play => self.play(),

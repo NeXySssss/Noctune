@@ -5,8 +5,8 @@ use gpui::{
 use std::collections::HashMap;
 use std::sync::Arc;
 
-const MAX_CACHED_IMAGES: usize = 256;
-const HARD_CAP_IMAGES: usize = 1024;
+const MAX_CACHED_IMAGES: usize = 96;
+const HARD_CAP_IMAGES: usize = 256;
 const STALE_FRAME_GRACE: u64 = 6;
 
 /// Select cache keys eligible for eviction once total count exceeds `max_cached`.
@@ -46,7 +46,7 @@ pub struct LruImageCache {
 impl LruImageCache {
     pub fn new(cx: &mut App) -> Entity<Self> {
         let entity = cx.new(|_| Self {
-            entries: HashMap::with_capacity(MAX_CACHED_IMAGES),
+            entries: HashMap::new(),
             current_frame: 1,
         });
         cx.observe_release(&entity, |cache, cx| {

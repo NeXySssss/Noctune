@@ -118,7 +118,7 @@ script_mod! {
         player_shade := SolidView{
             visible: false width: Fill height: Fill
             draw_bg.color: #x00000000
-            TouchPad{}
+            TouchPad{ press_feedback: false }
         }
         now_playing_overlay := mod.widgets.ClassicNowPlayingOverlay{}
         track_actions := mod.widgets.ClassicTrackActionsSheet{}

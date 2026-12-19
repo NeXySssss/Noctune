@@ -103,6 +103,7 @@ script_mod! {
             width: Fill height: Fill spacing: 4
             scroll_bar: ScrollBar{}
             Shade := mod.widgets.ClassicShadeOption{}
+            Interface := mod.widgets.ClassicInterfaceOption{}
             Option := mod.widgets.ClassicChoiceButton{}
             Current := mod.widgets.ClassicChoiceButton{
                 draw_bg.color: #x514128

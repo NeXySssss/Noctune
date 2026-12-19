@@ -1,7 +1,7 @@
 use crate::settings::{cache_dir, data_dir};
 use anyhow::Result;
 use chrono::Utc;
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -34,6 +34,8 @@ pub struct CacheStore {
     covers_dir: PathBuf,
     offline_dir: PathBuf,
     http: reqwest::Client,
+    /// In-memory O(1) index of 24-char hex stems currently materialized in `covers_dir`.
+    cover_index: RwLock<HashSet<String>>,
 }
 
 impl CacheStore {
@@ -119,11 +121,14 @@ impl CacheStore {
             .timeout(std::time::Duration::from_secs(12))
             .build()?;
 
+        let cover_index = scan_cover_index(&cdir);
+
         Ok(Self {
             conn: Mutex::new(conn),
             covers_dir: cdir,
             offline_dir: odir,
             http,
+            cover_index: RwLock::new(cover_index),
         })
     }
 
@@ -140,6 +145,7 @@ impl CacheStore {
             covers_dir: PathBuf::new(),
             offline_dir: PathBuf::new(),
             http,
+            cover_index: RwLock::new(HashSet::new()),
         })
     }
 
@@ -368,22 +374,49 @@ impl CacheStore {
         Ok(())
     }
 
-    pub fn cover_cache_path(&self, url: &str) -> PathBuf {
+    fn cover_cache_stem(url: &str) -> String {
         let mut hasher = Sha256::new();
         hasher.update(url.as_bytes());
         let hash = hex::encode(hasher.finalize());
-        self.covers_dir.join(format!("{}.jpg", &hash[..24]))
+        hash[..24].to_owned()
+    }
+
+    pub fn cover_cache_path(&self, url: &str) -> PathBuf {
+        let stem = Self::cover_cache_stem(url);
+        self.covers_dir.join(format!("{stem}.jpg"))
+    }
+
+    /// Lock-free-fast O(1) lookup for already-cached covers without hitting the filesystem.
+    pub fn existing_cover_path(&self, url: &str) -> Option<PathBuf> {
+        if self.covers_dir.as_os_str().is_empty() {
+            return None;
+        }
+        let stem = Self::cover_cache_stem(url);
+        if self.cover_index.read().contains(&stem) {
+            Some(self.covers_dir.join(format!("{stem}.jpg")))
+        } else {
+            None
+        }
+    }
+
+    /// Record a known-good cover file in the in-memory index (used when verified externally).
+    pub fn mark_cover_indexed(&self, url: &str) {
+        let stem = Self::cover_cache_stem(url);
+        self.cover_index.write().insert(stem);
     }
 
     /// Download cover image to disk cache if missing and return its local path.
     pub async fn ensure_cover_cached(&self, url: &str) -> Result<PathBuf> {
-        let path = self.cover_cache_path(url);
+        let stem = Self::cover_cache_stem(url);
+        let path = self.covers_dir.join(format!("{stem}.jpg"));
         if path.exists() {
             if let Ok(head) = std::fs::read(&path)
                 && is_valid_image_bytes(&head) {
+                    self.cover_index.write().insert(stem);
                     return Ok(path);
                 }
             let _ = std::fs::remove_file(&path);
+            self.cover_index.write().remove(&stem);
         }
         let resp = self.http.get(url).send().await?.error_for_status()?;
         let bytes = resp.bytes().await?;
@@ -393,6 +426,7 @@ impl CacheStore {
         let tmp = path.with_extension("tmp");
         tokio::fs::write(&tmp, &bytes).await?;
         tokio::fs::rename(&tmp, &path).await?;
+        self.cover_index.write().insert(stem);
         Ok(path)
     }
 
@@ -436,6 +470,18 @@ impl CacheStore {
                 total = total.saturating_sub(size);
             }
         }
+        if !removed.is_empty() {
+            let mut idx = self.cover_index.write();
+            for p in &removed {
+                if let Some(stem) = p
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .and_then(|n| n.strip_suffix(".jpg"))
+                {
+                    idx.remove(stem);
+                }
+            }
+        }
         Ok(removed)
     }
 
@@ -445,6 +491,7 @@ impl CacheStore {
                 let _ = std::fs::remove_file(e.path());
             }
         }
+        self.cover_index.write().clear();
         Ok(())
     }
 
@@ -761,6 +808,26 @@ fn is_valid_image_bytes(b: &[u8]) -> bool {
         || (&b[0..4] == b"GIF8")
 }
 
+fn scan_cover_index(covers_dir: &std::path::Path) -> HashSet<String> {
+    let mut set = HashSet::new();
+    if let Ok(entries) = std::fs::read_dir(covers_dir) {
+        for e in entries.flatten() {
+            let path = e.path();
+            let Some(stem) = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|n| n.strip_suffix(".jpg"))
+            else {
+                continue;
+            };
+            if stem.len() == 24 && stem.bytes().all(|c| c.is_ascii_hexdigit()) {
+                set.insert(stem.to_owned());
+            }
+        }
+    }
+    set
+}
+
 fn dir_size(path: &std::path::Path) -> u64 {
     let mut sum = 0u64;
     if let Ok(entries) = std::fs::read_dir(path) {
@@ -940,5 +1007,39 @@ mod tests {
             assert_eq!(wal_auto, 100);
         }
         store.trim_memory();
+    }
+
+    #[test]
+    fn cover_index_resolves_cached_covers_and_updates_on_trim_and_clear() {
+        let dir = std::env::temp_dir().join(format!(
+            "noctune-cover-idx-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut store = CacheStore::open_in_memory().unwrap();
+        store.covers_dir = dir.clone();
+
+        let url = "https://avatars.yandex.net/get-music-content/1/test/200x200";
+        assert!(store.existing_cover_path(url).is_none());
+
+        let path = store.cover_cache_path(url);
+        std::fs::write(&path, [0xFF, 0xD8, 0xFF, 0xE0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]).unwrap();
+        store.cover_index = super::RwLock::new(super::scan_cover_index(&dir));
+        assert_eq!(store.existing_cover_path(url), Some(path.clone()));
+
+        let evicted = store.trim_cover_cache(0).unwrap();
+        assert!(evicted.contains(&path));
+        assert!(store.existing_cover_path(url).is_none());
+
+        std::fs::write(&path, [0xFF, 0xD8, 0xFF, 0xE0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]).unwrap();
+        store.mark_cover_indexed(url);
+        assert_eq!(store.existing_cover_path(url), Some(path));
+        store.clear_cover_cache().unwrap();
+        assert!(store.existing_cover_path(url).is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

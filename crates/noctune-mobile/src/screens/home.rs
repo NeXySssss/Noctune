@@ -22,13 +22,6 @@ script_mod! {
         flow: Down spacing: 0
         padding: Inset{bottom: 28}
 
-        light_strip := View{
-            visible: false
-            width: Fill height: 36
-            clip_x: true clip_y: true
-            WinterLayer{bulbs: true}
-        }
-
         home_header := View{
             width: Fill height: 56
             padding: Inset{left: 24 right: 24}
@@ -80,6 +73,14 @@ script_mod! {
                 }
                 press_pad := TouchPad{ a11y_name: "Статистика прослушиваний" }
             }
+        }
+
+        light_strip := View{
+            visible: false
+            width: Fill height: 36
+            margin: Inset{top: 2 bottom: 2}
+            clip_x: true clip_y: true
+            WinterLayer{bulbs: true}
         }
 
         wave_hero_card := RoundedView{

@@ -103,6 +103,7 @@ impl PlayerCore {
             f(&mut st.settings);
             let _ = st.settings.save();
         }
+        self.sync_audio_spectrum_needed();
         self.mark_sync_dirty();
         self.sync_mobile_browse_tree();
         self.emit(CoreNotification::LibraryUpdated);

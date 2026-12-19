@@ -116,7 +116,7 @@ impl NoctuneApp {
             .justify_between()
             .gap_2()
             .px_7()
-            .pt_5()
+            .pt(px(self.top_inset() + 14.0))
             .pb_3()
             .flex_shrink_0()
             .child(
@@ -952,10 +952,9 @@ impl NoctuneApp {
         div()
             .absolute()
             .inset_0()
-            .top(px(self.top_inset()))
             .opacity(ease)
             .p(px(inset_pad))
-            .bg(theme::bg_outer())
+            .bg(top_col)
             .child(
                 div()
                     .relative()

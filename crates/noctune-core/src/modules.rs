@@ -23,13 +23,38 @@ impl PlayerCore {
         self.audio.audio_beat()
     }
 
-    /// Mutate and persist `settings.modules` atomically, notifying listeners.
+    /// Mutate and persist `settings.modules` atomically, notifying listeners and
+    /// lazily loading/releasing module memory caches when modules are toggled.
     pub fn mutate_modules(&self, f: impl FnOnce(&mut ModulesConfig)) {
-        {
+        let (tagify_before, tagify_after, uncensor_after) = {
             let mut st = self.state.write();
+            let before_tagify = st.settings.modules.tagify;
             f(&mut st.settings.modules);
+            let after_tagify = st.settings.modules.tagify;
+            let after_uncensor = st.settings.modules.prefer_original_tracks;
+            if before_tagify && !after_tagify {
+                st.track_tags.clear();
+                st.track_tags.shrink_to_fit();
+                st.track_ratings.clear();
+                st.track_ratings.shrink_to_fit();
+            }
             let _ = st.settings.save();
+            (before_tagify, after_tagify, after_uncensor)
+        };
+        if !tagify_before && tagify_after {
+            let tags = self.cache.load_all_tags();
+            let ratings = self.cache.load_all_ratings();
+            let mut st = self.state.write();
+            st.track_tags = tags;
+            st.track_ratings = ratings;
         }
+        if !uncensor_after {
+            let mut c = self.uncensor_cache.write();
+            c.clear();
+            c.shrink_to_fit();
+            *self.uncensor_manifest.write() = None;
+        }
+        self.sync_audio_spectrum_needed();
         self.mark_sync_dirty();
         self.emit(CoreNotification::LibraryUpdated);
     }

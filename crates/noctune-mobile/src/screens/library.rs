@@ -937,7 +937,7 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Optio
         if let Some(ref path) = cover {
             let _ = ui
                 .image(cx, ids!(lib_pl_cover))
-                .load_image_file_by_path_async(cx, path);
+                .load_image_file_in_background(cx, path);
         }
     }
 }

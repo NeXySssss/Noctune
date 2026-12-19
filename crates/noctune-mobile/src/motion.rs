@@ -23,7 +23,7 @@ pub const ROUTE_LEAVING_OVERSHOOT: f64 = 0.04;
 pub const ROUTE_LANDING_PX: f64 = 0.5;
 pub const ROUTE_MAX_RELEASE_VELOCITY_PX_S: f64 = 8000.0;
 pub const ROUTE_STALE_RELEASE_SECS: f64 = 0.045;
-pub const BACK_EDGE_ZONE_DP: f64 = 52.0;
+pub const BACK_EDGE_ZONE_DP: f64 = 28.0;
 pub const CAROUSEL_WAIT_TIMEOUT_SECS: f64 = 1.5;
 pub const KARAOKE_MANUAL_TIMEOUT_SECS: f64 = 5.0;
 
@@ -303,8 +303,17 @@ impl CarouselMotion {
 }
 
 pub fn sheet_target_height(item_count: usize, has_hint: bool, available_height: f64) -> f64 {
+    sheet_target_height_with_item_height(item_count, 56.0, has_hint, available_height)
+}
+
+pub fn sheet_target_height_with_item_height(
+    item_count: usize,
+    item_height: f64,
+    has_hint: bool,
+    available_height: f64,
+) -> f64 {
     let base = if has_hint { 192.0 } else { 144.0 };
-    let wanted = base + 56.0 * item_count as f64;
+    let wanted = base + item_height.max(48.0) * item_count as f64;
     wanted.min((available_height - 24.0).max(190.0)).min(590.0)
 }
 

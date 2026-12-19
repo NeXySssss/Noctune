@@ -9,10 +9,26 @@ use noctune_audio::AudioBeatSnapshot;
 use noctune_cache::settings::CatCoat;
 
 pub(crate) const HEIGHT: f32 = 48.0;
+pub(crate) const CAT_RAGE_SCARES: u32 = 6;
+const CAT_SLASH_DURATION: f32 = 1.35;
 const PIN_Y: f32 = 3.0;
 const BURST: f32 = 0.48;
 const RELIGHT: f32 = 1.65;
 const RESTORED: f32 = RELIGHT + 0.42;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) enum CatRage {
+    #[default]
+    Calm,
+    Slashing {
+        elapsed: f32,
+        seed: u64,
+    },
+    Shattered {
+        elapsed: f32,
+        seed: u64,
+    },
+}
 
 /// Keep the hooks in the gaps between bulbs, even when the window is resized.
 #[derive(Clone, Copy)]
@@ -253,12 +269,15 @@ impl RepairCat {
         self.elapsed = 0.;
     }
 
-    fn scare(&mut self) {
+    fn scare(&mut self) -> bool {
         if self.visible() && !self.scared {
             self.scared = true;
             self.target = None;
             self.speed = 0.;
             self.transition(CatPhase::Startled);
+            true
+        } else {
+            false
         }
     }
 
@@ -437,6 +456,9 @@ struct AudioReact {
     wire_bounce: f32,
     wire_vel: f32,
     sparkle_seed: u64,
+    kick_fired_this_step: bool,
+    since_last_kick: f32,
+    estimated_bpm: f32,
 }
 
 impl AudioReact {
@@ -456,6 +478,9 @@ impl AudioReact {
         self.sparkles.fill(0.0);
         self.wire_bounce = 0.0;
         self.wire_vel = 0.0;
+        self.kick_fired_this_step = false;
+        self.since_last_kick = 0.0;
+        self.estimated_bpm = 0.0;
         // Preserve monotonic last_kick_seq / last_snare_seq so the first beat after resume fires.
     }
 
@@ -477,6 +502,16 @@ impl AudioReact {
         self.kick_flash = self.kick_flash.max(s);
         self.bass_hit = self.bass_hit.max(s);
         self.wire_vel += s * 30.0;
+        self.kick_fired_this_step = true;
+        if (0.20..=1.25).contains(&self.since_last_kick) {
+            let instant_bpm = 60.0 / self.since_last_kick;
+            self.estimated_bpm = if self.estimated_bpm > 1.0 {
+                self.estimated_bpm * 0.72 + instant_bpm * 0.28
+            } else {
+                instant_bpm
+            };
+        }
+        self.since_last_kick = 0.0;
     }
 
     fn trigger_snare(&mut self, strength: f32, bulb_count: usize) {
@@ -506,6 +541,12 @@ impl AudioReact {
     ) {
         if self.sparkles.len() != bulb_count {
             self.sparkles.resize(bulb_count, 0.0);
+        }
+
+        self.kick_fired_this_step = false;
+        self.since_last_kick = (self.since_last_kick + dt).min(4.0);
+        if self.since_last_kick > 1.8 {
+            self.estimated_bpm = theme::damp(self.estimated_bpm, 0.0, 2.5, dt);
         }
 
         for s in &mut self.sparkles {
@@ -721,6 +762,12 @@ pub(crate) struct Garland {
     power: f32,
     clock: f32,
     using_audio_beats: bool,
+    burnout_heat: f32,
+    burnout_cooldown: f32,
+    burnout_rng: u64,
+    scare_count: u32,
+    pending_scare_event: Option<u32>,
+    rage: CatRage,
 }
 
 pub(crate) struct GarlandInput<'a> {
@@ -731,6 +778,7 @@ pub(crate) struct GarlandInput<'a> {
     pub(crate) spectrum: Option<&'a [f32; 32]>,
     pub(crate) beat: Option<AudioBeatSnapshot>,
     pub(crate) beat_phase: Option<f64>,
+    pub(crate) bpm: Option<f32>,
     pub(crate) cat_enabled: bool,
 }
 
@@ -770,8 +818,102 @@ impl Garland {
             spectrum: None,
             beat: None,
             beat_phase,
+            bpm: None,
             cat_enabled,
         })
+    }
+
+    fn next_burnout_unit(&mut self) -> f32 {
+        if self.burnout_rng == 0 {
+            self.burnout_rng = 0xd1b5_4a32_d192_ed03;
+        }
+        let mut x = self.burnout_rng;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.burnout_rng = x;
+        ((x >> 40) as f32) / ((1u32 << 24) as f32)
+    }
+
+    fn step_burnout(&mut self, dt: f32, rms: Option<f32>, bpm: Option<f32>) {
+        self.burnout_cooldown = (self.burnout_cooldown - dt).max(0.0);
+        let Some(level) = rms else {
+            self.burnout_heat = (self.burnout_heat - dt * 0.45).max(0.0);
+            return;
+        };
+        let eff_bpm = bpm
+            .filter(|b| b.is_finite() && *b > 1.0)
+            .unwrap_or(self.audio.estimated_bpm);
+        let bpm_stress = if eff_bpm >= 136.0 && level >= 0.08 {
+            ((eff_bpm - 136.0) / 48.0).clamp(0.15, 1.4)
+        } else {
+            0.0
+        };
+        let peak_stress = if level >= 0.27 && (self.audio.bass_hit >= 0.70 || self.audio.snare_flash >= 0.85) {
+            ((level - 0.24) * 3.5).clamp(0.20, 1.3)
+        } else {
+            0.0
+        };
+        let stress = bpm_stress.max(peak_stress);
+        if stress > 0.0 {
+            self.burnout_heat = (self.burnout_heat + dt * stress * 0.38).min(2.5);
+        } else {
+            self.burnout_heat = (self.burnout_heat - dt * 0.28).max(0.0);
+        }
+
+        let peak_hit = self.audio.kick_fired_this_step || self.audio.snare_flash > 0.86;
+        if self.burnout_cooldown > 0.0 || self.burnout_heat < 1.0 || !peak_hit {
+            return;
+        }
+        let intact: Vec<usize> = self
+            .bulbs
+            .iter()
+            .enumerate()
+            .filter_map(|(i, b)| (!b.broken && b.age.is_none()).then_some(i))
+            .collect();
+        // Keep at least 2 bulbs glowing so the strip never goes completely dark by itself.
+        if intact.len() <= 2 {
+            return;
+        }
+        let chance = (0.16 + (self.burnout_heat - 1.0) * 0.22 + bpm_stress * 0.12).clamp(0.16, 0.52);
+        let roll = self.next_burnout_unit();
+        if roll < chance {
+            let pick = ((self.next_burnout_unit() * intact.len() as f32) as usize)
+                .min(intact.len() - 1);
+            let idx = intact[pick];
+            self.bulbs[idx].pop();
+            self.burnout_heat *= 0.35;
+            self.burnout_cooldown = 5.5 + self.next_burnout_unit() * 4.0;
+        }
+    }
+
+    pub(crate) fn cat_rage(&self) -> CatRage {
+        self.rage
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_cat_enraged(&self) -> bool {
+        !matches!(self.rage, CatRage::Calm)
+    }
+
+    pub(crate) fn cat_scare_count(&self) -> u32 {
+        self.scare_count
+    }
+
+    pub(crate) fn take_scare_event(&mut self) -> Option<u32> {
+        self.pending_scare_event.take()
+    }
+
+    pub(crate) fn appease_cat(&mut self) {
+        self.rage = CatRage::Calm;
+        self.scare_count = 0;
+        self.pending_scare_event = None;
+        self.cat.scared = false;
+        for bulb in &mut self.bulbs {
+            if bulb.broken {
+                bulb.repair();
+            }
+        }
     }
 
     /// Live 32-band spectral + audio-thread onset step locked to monitor VSync while audio plays.
@@ -784,6 +926,7 @@ impl Garland {
             spectrum,
             beat,
             beat_phase,
+            bpm,
             cat_enabled,
         } = input;
         let playing = rms.is_some();
@@ -830,8 +973,30 @@ impl Garland {
         let level = (rms.unwrap_or_default() * 4.2).clamp(0.0, 1.0);
         let speed = if level > self.level { 24.0 } else { 6.0 };
         self.level = theme::damp(self.level, level, speed, dt);
+        self.step_burnout(dt, rms, bpm);
+        let mut rage_moving = false;
+        match &mut self.rage {
+            CatRage::Calm => {}
+            CatRage::Slashing { elapsed, seed } => {
+                *elapsed += dt;
+                rage_moving = true;
+                if *elapsed >= CAT_SLASH_DURATION {
+                    self.rage = CatRage::Shattered {
+                        elapsed: 0.0,
+                        seed: *seed,
+                    };
+                }
+            }
+            CatRage::Shattered { elapsed, .. } => {
+                if *elapsed < 1.2 {
+                    *elapsed += dt;
+                    rage_moving = true;
+                }
+            }
+        }
         let mut moving = fading
             || changing
+            || rage_moving
             || (self.power > 0.0 && (self.level - level).abs() > 0.002)
             || (self.power > 0.0 && self.audio.has_active_energy());
         for (i, bulb) in self.bulbs.iter_mut().enumerate() {
@@ -898,6 +1063,8 @@ impl Garland {
     pub(crate) fn has_interactive_motion(&self) -> bool {
         (self.power > 0.001 && self.power < 0.999)
             || (self.power > 0.001 && self.audio.has_active_energy())
+            || matches!(self.rage, CatRage::Slashing { .. })
+            || matches!(self.rage, CatRage::Shattered { elapsed, .. } if elapsed < 1.2)
             || self.bulbs.iter().enumerate().any(|(i, b)| {
                 let target_hover = if self.hovered == Some(i) { 1.0 } else { 0.0 };
                 b.age.is_some() || (b.hover - target_hover).abs() > 0.001
@@ -906,7 +1073,25 @@ impl Garland {
     }
 
     fn scare_cat(&mut self) {
-        self.cat.scare();
+        if self.cat.scare() {
+            self.scare_count = self.scare_count.saturating_add(1);
+            self.pending_scare_event = Some(self.scare_count);
+            if self.scare_count >= CAT_RAGE_SCARES && matches!(self.rage, CatRage::Calm) {
+                let seed = self
+                    .burnout_rng
+                    .wrapping_add(0x9e37_79b9_7f4a_7c15)
+                    .wrapping_mul(self.scare_count as u64 + 1);
+                self.rage = CatRage::Slashing {
+                    elapsed: 0.0,
+                    seed: if seed == 0 { 0x517c_c1b7_2722_0a95 } else { seed },
+                };
+                for (i, bulb) in self.bulbs.iter_mut().enumerate() {
+                    if i % 2 == 0 {
+                        bulb.pop();
+                    }
+                }
+            }
+        }
     }
 
     pub(crate) fn render<T: 'static>(
@@ -1561,6 +1746,7 @@ mod tests {
                 spectrum: Some(&quiet),
                 beat: None,
                 beat_phase: None,
+                bpm: None,
                 cat_enabled: false,
             });
         }
@@ -1581,6 +1767,7 @@ mod tests {
             spectrum: Some(&kick),
             beat: None,
             beat_phase: None,
+            bpm: None,
             cat_enabled: false,
         });
         assert!(lights.audio.kick_flash > 0.5, "kick should trigger instant punch");
@@ -1600,6 +1787,7 @@ mod tests {
                 spectrum: None,
                 beat: None,
                 beat_phase: None,
+                bpm: None,
                 cat_enabled: false,
             });
         }
@@ -1672,6 +1860,7 @@ mod tests {
                 spectrum: Some(&spec),
                 beat: Some(beat),
                 beat_phase: None,
+                bpm: None,
                 cat_enabled: false,
             });
 
@@ -1724,5 +1913,114 @@ mod tests {
                 snare_times[idx]
             );
         }
+    }
+
+    #[test]
+    fn high_bpm_overload_eventually_burns_out_a_bulb_while_calm_music_never_does() {
+        let mut calm = Garland::default();
+        let mut kick_seq = 1u32;
+        for step in 0..900 {
+            if step % 45 == 0 {
+                kick_seq += 1;
+            }
+            let beat = AudioBeatSnapshot {
+                kick_seq,
+                kick_strength: 0.65,
+                bands: [0.3, 0.25, 0.2],
+                ..Default::default()
+            };
+            calm.step_audio(GarlandInput {
+                width: 980.0,
+                dt: 1.0 / 60.0,
+                ambient: None,
+                rms: Some(0.12),
+                spectrum: None,
+                beat: Some(beat),
+                beat_phase: None,
+                bpm: Some(92.0),
+                cat_enabled: false,
+            });
+        }
+        assert!(
+            calm.bulbs.iter().all(|b| !b.broken),
+            "calm 92 BPM track should never burn out bulbs"
+        );
+
+        let mut fast = Garland::default();
+        let mut fast_kick = 1u32;
+        for step in 0..1200 {
+            // ~180 BPM kicks (every ~20 frames at 60Hz)
+            if step % 20 == 0 {
+                fast_kick += 1;
+            }
+            let beat = AudioBeatSnapshot {
+                kick_seq: fast_kick,
+                kick_strength: 0.95,
+                bands: [0.9, 0.7, 0.6],
+                ..Default::default()
+            };
+            fast.step_audio(GarlandInput {
+                width: 980.0,
+                dt: 1.0 / 60.0,
+                ambient: None,
+                rms: Some(0.32),
+                spectrum: None,
+                beat: Some(beat),
+                beat_phase: None,
+                bpm: Some(180.0),
+                cat_enabled: false,
+            });
+        }
+        let broken = fast.bulbs.iter().filter(|b| b.broken).count();
+        let intact = fast.bulbs.iter().filter(|b| !b.broken).count();
+        assert!(broken >= 1, "180 BPM heavy track should burn out at least one bulb");
+        assert!(intact >= 2, "burnout must always leave at least 2 bulbs intact");
+    }
+
+    #[test]
+    fn scaring_the_cat_repeatedly_triggers_rage_shatter_and_appease_restores_calm() {
+        let mut lights = Garland::default();
+        let width = 600.0;
+        lights.step(width, 0.0, None, None, None, true);
+        lights.bulbs[0].pop();
+
+        for expected in 1..CAT_RAGE_SCARES {
+            // Let cat enter from edge so it is visible
+            for _ in 0..6 {
+                lights.step(width, 1.0 / 60.0, None, None, None, true);
+            }
+            assert!(lights.cat.visible(), "cat should be visible before scare #{expected}");
+            lights.scare_cat();
+            assert_eq!(lights.cat_scare_count(), expected);
+            assert_eq!(lights.take_scare_event(), Some(expected));
+            assert!(!lights.is_cat_enraged());
+            // Let cat flee off-screen, then lure it back with fish
+            for _ in 0..160 {
+                lights.step(width, 1.0 / 60.0, None, None, None, true);
+            }
+            assert!(lights.cat.can_lure(), "cat should be lureable after scare #{expected}");
+            lights.cat.lure(width);
+        }
+
+        // Final scare pushes the cat over the edge!
+        for _ in 0..6 {
+            lights.step(width, 1.0 / 60.0, None, None, None, true);
+        }
+        lights.scare_cat();
+        assert_eq!(lights.cat_scare_count(), CAT_RAGE_SCARES);
+        assert!(matches!(lights.cat_rage(), CatRage::Slashing { .. }));
+        assert!(lights.bulbs.iter().filter(|b| b.broken).count() >= 3);
+
+        // Advance past slash duration -> Shattered ("каша") state
+        for _ in 0..100 {
+            lights.step(width, 1.0 / 60.0, None, None, None, true);
+        }
+        assert!(matches!(lights.cat_rage(), CatRage::Shattered { .. }));
+
+        // Appeasing with fish restores calm and repairs the bulbs
+        lights.appease_cat();
+        assert_eq!(lights.cat_rage(), CatRage::Calm);
+        assert_eq!(lights.cat_scare_count(), 0);
+        assert!(lights.bulbs.iter().all(|b| !b.broken));
     }
 }
