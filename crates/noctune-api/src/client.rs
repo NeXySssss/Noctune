@@ -160,17 +160,26 @@ impl NoctuneApiClient {
 
     /// Fetch signed `encraw` download info for a track at the requested quality.
     /// Avoids HE-AAC (SBR) on primary requests because Symphonia's AAC decoder drops SBR highs,
-    /// falling back to HE-AAC only when no FLAC/AAC-LC/MP3 stream is available.
+    /// falling back to a lower tier / HE-AAC only when no FLAC/AAC-LC/MP3 stream is available.
     pub async fn get_file_info(&self, track_id: &str, quality: AudioQuality) -> Result<DownloadFileInfo> {
         let codecs = quality.codecs();
         match self.request_file_info(track_id, quality.api_str(), codecs).await {
             Ok(info) => Ok(info),
             Err(primary_err) => {
-                let fallback = quality.fallback_codecs();
-                if fallback == codecs {
+                let err_str = primary_err.to_string();
+                if err_str.contains("no-rights")
+                    || err_str.contains("track-download-info-error")
+                    || err_str.contains("401")
+                    || err_str.contains("403")
+                {
                     return Err(primary_err);
                 }
-                self.request_file_info(track_id, quality.api_str(), fallback)
+                let fallback_q = quality.fallback_api_str();
+                let fallback_codecs = quality.fallback_codecs();
+                if fallback_q == quality.api_str() && fallback_codecs == codecs {
+                    return Err(primary_err);
+                }
+                self.request_file_info(track_id, fallback_q, fallback_codecs)
                     .await
                     .map_err(|_| primary_err)
             }

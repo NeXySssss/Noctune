@@ -2,12 +2,13 @@
 use super::{
     cpal_output::CpalOutput, render_audio_block_blocking, AudioSinkHandle, OutputShared,
 };
-#[cfg(target_os = "android")]
 use crate::dsp::OUTPUT_SAMPLE_RATE;
 #[cfg(target_os = "android")]
 use anyhow::{Context, Result};
 #[cfg(target_os = "android")]
-use jni::objects::{GlobalRef, JFloatArray, JObject, JShortArray, JValue};
+use jni::objects::{GlobalRef, JFloatArray, JMethodID, JObject, JShortArray, JValue};
+#[cfg(target_os = "android")]
+use jni::signature::{Primitive, ReturnType};
 #[cfg(target_os = "android")]
 use jni::sys::jint;
 #[cfg(target_os = "android")]
@@ -23,7 +24,7 @@ use std::sync::mpsc::{channel, sync_channel, TryRecvError};
 #[cfg(target_os = "android")]
 use std::sync::Arc;
 #[cfg(target_os = "android")]
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Stereo frames rendered per `AudioTrack.write` call (~10.67 ms at 48 kHz).
 /// Keeps pause/seek/EQ response crisp while the deep ~160 ms AudioTrack buffer absorbs OS jitter.
@@ -31,9 +32,18 @@ use std::time::Duration;
 const CHUNK_FRAMES: usize = 512;
 #[cfg(target_os = "android")]
 const CHUNK_SAMPLES: usize = CHUNK_FRAMES * 2;
+/// Minimum decoded samples in ringbuf before starting `AudioTrack.play()` after cold start / flush.
+#[cfg(target_os = "android")]
+const PREFILL_SAMPLES: usize = CHUNK_SAMPLES * 2;
+/// Number of chunks pre-written into `AudioTrack`'s FIFO before calling `play()` so `AudioFlinger`
+/// never pulls from an empty buffer (`FrmRdy = 0`) on the first hardware period.
+#[cfg(target_os = "android")]
+const PREWRITE_CHUNKS: usize = 2;
 /// Target AudioTrack buffer duration (ms) for jitter-free music playback & deep-buffer routing.
 const TARGET_BUFFER_MS: usize = 160;
 
+#[cfg(target_os = "android")]
+const STREAM_MUSIC: jint = 3;
 #[cfg(target_os = "android")]
 const USAGE_MEDIA: jint = 1;
 #[cfg(target_os = "android")]
@@ -68,6 +78,17 @@ const EXTRA_AUDIO_SESSION: &str = "android.media.extra.AUDIO_SESSION";
 const EXTRA_PACKAGE_NAME: &str = "android.media.extra.PACKAGE_NAME";
 #[cfg(target_os = "android")]
 const EXTRA_CONTENT_TYPE: &str = "android.media.extra.CONTENT_TYPE";
+
+/// Choose the Android `AudioTrack` sample rate from `AudioTrack.getNativeOutputSampleRate`.
+/// Matches 44.1 kHz mixers (e.g. 44.1 kHz HAL / Bluetooth A2DP) directly with our high-precision
+/// sinc rate adapter, and defaults to 48 kHz for standard 48 kHz and non-standard/unknown HAL rates.
+pub(super) fn select_android_output_rate(native_rate: i32) -> u32 {
+    match native_rate {
+        44_100 => 44_100,
+        48_000 => 48_000,
+        _ => OUTPUT_SAMPLE_RATE,
+    }
+}
 
 /// Compute frame-aligned AudioTrack buffer size (>= 2x min buffer and >= 160 ms).
 pub(super) fn compute_audio_track_buffer_bytes(
@@ -137,6 +158,13 @@ impl TrackEncoding {
             Self::I16 => 4,   // 2 ch * 2 bytes
         }
     }
+
+    fn write_signature(self) -> &'static str {
+        match self {
+            Self::Float => "([FIII)I",
+            Self::I16 => "([SIII)I",
+        }
+    }
 }
 
 #[cfg(target_os = "android")]
@@ -157,6 +185,47 @@ fn set_audio_thread_priority(env: &mut JNIEnv) {
     if res.is_err() {
         clear_exception(env);
     }
+}
+
+#[cfg(target_os = "android")]
+fn query_native_output_sample_rate(env: &mut JNIEnv) -> u32 {
+    let rate = env
+        .call_static_method(
+            "android/media/AudioTrack",
+            "getNativeOutputSampleRate",
+            "(I)I",
+            &[JValue::Int(STREAM_MUSIC)],
+        )
+        .and_then(|v| v.i());
+    match rate {
+        Ok(hz) => select_android_output_rate(hz),
+        Err(_) => {
+            clear_exception(env);
+            OUTPUT_SAMPLE_RATE
+        }
+    }
+}
+
+#[cfg(target_os = "android")]
+fn probe_audio_track_available(env: &mut JNIEnv) -> Result<()> {
+    let min_bytes = env
+        .call_static_method(
+            "android/media/AudioTrack",
+            "getMinBufferSize",
+            "(III)I",
+            &[
+                JValue::Int(OUTPUT_SAMPLE_RATE as jint),
+                JValue::Int(CHANNEL_OUT_STEREO),
+                JValue::Int(ENCODING_PCM_16BIT),
+            ],
+        )
+        .inspect_err(|_| clear_exception(env))?
+        .i()?;
+    anyhow::ensure!(
+        min_bytes > 0,
+        "Android AudioTrack.getMinBufferSize probe failed ({min_bytes})"
+    );
+    Ok(())
 }
 
 #[cfg(target_os = "android")]
@@ -221,6 +290,7 @@ fn broadcast_effect_session(
 struct NativeAudioTrack {
     track: GlobalRef,
     pcm_array: GlobalRef,
+    write_mid: JMethodID,
     encoding: TrackEncoding,
     session_id: i32,
     effect_session_open: bool,
@@ -232,24 +302,37 @@ struct NativeAudioTrack {
 #[cfg(target_os = "android")]
 impl NativeAudioTrack {
     fn open(env: &mut JNIEnv) -> Result<Self> {
-        // Prefer 32-bit float + Android deep-buffer music path (matching ExoPlayer/Yandex Music).
-        const CANDIDATES: [(TrackEncoding, jint); 4] = [
+        // Prefer the active HAL mixer's native sample rate (44.1 or 48 kHz) with 32-bit float
+        // + Android deep-buffer music path, falling back to 48 kHz / PCM_16BIT if needed.
+        const CONFIGS: [(TrackEncoding, jint); 4] = [
             (TrackEncoding::Float, PERFORMANCE_MODE_POWER_SAVING),
             (TrackEncoding::Float, PERFORMANCE_MODE_NONE),
             (TrackEncoding::I16, PERFORMANCE_MODE_POWER_SAVING),
             (TrackEncoding::I16, PERFORMANCE_MODE_NONE),
         ];
 
+        let preferred_rate = query_native_output_sample_rate(env);
+        let rates: [u32; 2] = if preferred_rate != OUTPUT_SAMPLE_RATE {
+            [preferred_rate, OUTPUT_SAMPLE_RATE]
+        } else {
+            [OUTPUT_SAMPLE_RATE, 0]
+        };
+
         let mut last_err = anyhow::anyhow!("No supported Android AudioTrack configuration");
-        for (encoding, perf_mode) in CANDIDATES {
-            match Self::try_open_candidate(env, encoding, perf_mode) {
-                Ok(track) => return Ok(track),
-                Err(err) => {
-                    clear_exception(env);
-                    tracing::debug!(
-                        "AudioTrack candidate ({encoding:?}, perf={perf_mode}) rejected: {err:#}"
-                    );
-                    last_err = err;
+        for rate in rates {
+            if rate == 0 {
+                continue;
+            }
+            for (encoding, perf_mode) in CONFIGS {
+                match Self::try_open_candidate(env, rate, encoding, perf_mode) {
+                    Ok(track) => return Ok(track),
+                    Err(err) => {
+                        clear_exception(env);
+                        tracing::debug!(
+                            "AudioTrack candidate (rate={rate}, {encoding:?}, perf={perf_mode}) rejected: {err:#}"
+                        );
+                        last_err = err;
+                    }
                 }
             }
         }
@@ -258,6 +341,7 @@ impl NativeAudioTrack {
 
     fn try_open_candidate(
         env: &mut JNIEnv,
+        target_rate: u32,
         encoding: TrackEncoding,
         perf_mode: jint,
     ) -> Result<Self> {
@@ -268,21 +352,22 @@ impl NativeAudioTrack {
                 "getMinBufferSize",
                 "(III)I",
                 &[
-                    JValue::Int(OUTPUT_SAMPLE_RATE as jint),
+                    JValue::Int(target_rate as jint),
                     JValue::Int(CHANNEL_OUT_STEREO),
                     JValue::Int(android_enc),
                 ],
             )?
             .i()?;
         let buf_bytes = compute_audio_track_buffer_bytes(
-            OUTPUT_SAMPLE_RATE,
+            target_rate,
             min_bytes,
             encoding.frame_bytes(),
         )
         .ok_or_else(|| anyhow::anyhow!("AudioTrack.getMinBufferSize returned {min_bytes}"))?;
 
-        let (track_ref, array_ref, session_id, actual_rate) =
-            env.with_local_frame(32, |env| -> Result<(GlobalRef, GlobalRef, i32, u32)> {
+        let (track_ref, array_ref, write_mid, session_id, actual_rate) = env.with_local_frame(
+            32,
+            |env| -> Result<(GlobalRef, GlobalRef, JMethodID, i32, u32)> {
                 // AudioAttributes: USAGE_MEDIA + CONTENT_TYPE_MUSIC (defaults to SPATIALIZATION_BEHAVIOR_AUTO)
                 let attr_b = env.new_object("android/media/AudioAttributes$Builder", "()V", &[])?;
                 let _ = env.call_method(
@@ -301,7 +386,7 @@ impl NativeAudioTrack {
                     .call_method(&attr_b, "build", "()Landroid/media/AudioAttributes;", &[])?
                     .l()?;
 
-                // AudioFormat: 48 kHz stereo PCM_FLOAT (or PCM_16BIT fallback)
+                // AudioFormat: stereo PCM_FLOAT (or PCM_16BIT fallback) at native mixer sample rate
                 let fmt_b = env.new_object("android/media/AudioFormat$Builder", "()V", &[])?;
                 let _ = env.call_method(
                     &fmt_b,
@@ -313,7 +398,7 @@ impl NativeAudioTrack {
                     &fmt_b,
                     "setSampleRate",
                     "(I)Landroid/media/AudioFormat$Builder;",
-                    &[JValue::Int(OUTPUT_SAMPLE_RATE as jint)],
+                    &[JValue::Int(target_rate as jint)],
                 )?;
                 let _ = env.call_method(
                     &fmt_b,
@@ -375,6 +460,15 @@ impl NativeAudioTrack {
                     .i()?
                     .max(1) as u32;
 
+                // Cache `AudioTrack.write` JMethodID once so hot-path writes do zero JNI reflection
+                // and zero heap allocations on the audio writer thread.
+                let track_cls = env.get_object_class(&track)?;
+                let write_mid = env.get_method_id(
+                    &track_cls,
+                    "write",
+                    encoding.write_signature(),
+                )?;
+
                 let array_ref = match encoding {
                     TrackEncoding::Float => {
                         let arr = env.new_float_array(CHUNK_SAMPLES as jint)?;
@@ -386,12 +480,13 @@ impl NativeAudioTrack {
                     }
                 };
                 let track_ref = env.new_global_ref(track)?;
-                Ok((track_ref, array_ref, session_id, actual_rate))
-            })?;
+                Ok((track_ref, array_ref, write_mid, session_id, actual_rate))
+            },
+        )?;
 
         let rate_adapter = if actual_rate != OUTPUT_SAMPLE_RATE {
-            tracing::warn!(
-                "Android AudioTrack opened at {actual_rate} Hz instead of {OUTPUT_SAMPLE_RATE} Hz; engaging sinc rate adapter"
+            tracing::info!(
+                "Android AudioTrack opened at native {actual_rate} Hz (engine {OUTPUT_SAMPLE_RATE} Hz); engaging blocking sinc rate adapter"
             );
             Some(CpalOutput::new(actual_rate, 2)?)
         } else {
@@ -405,6 +500,7 @@ impl NativeAudioTrack {
         Ok(Self {
             track: track_ref,
             pcm_array: array_ref,
+            write_mid,
             encoding,
             session_id,
             effect_session_open: false,
@@ -437,12 +533,15 @@ impl NativeAudioTrack {
         }
     }
 
-    fn flush(&self, env: &mut JNIEnv) {
+    fn flush(&mut self, env: &mut JNIEnv) {
         if env
             .call_method(self.track.as_obj(), "flush", "()V", &[])
             .is_err()
         {
             clear_exception(env);
+        }
+        if let Some(ref mut adapter) = self.rate_adapter {
+            adapter.reset();
         }
     }
 
@@ -454,7 +553,7 @@ impl NativeAudioTrack {
         pcm_buf: &mut [f32; CHUNK_SAMPLES],
     ) -> std::result::Result<(), i32> {
         if let Some(ref mut adapter) = self.rate_adapter {
-            adapter.render(cons, shared, pcm_buf);
+            adapter.render_blocking(cons, shared, pcm_buf);
         } else {
             render_audio_block_blocking(cons, shared, pcm_buf);
         }
@@ -492,29 +591,21 @@ impl NativeAudioTrack {
         let mut zero_writes = 0u8;
         while offset < pcm.len() {
             let remaining = (pcm.len() - offset) as jint;
-            let res = match self.encoding {
-                TrackEncoding::Float => env.call_method(
+            let args = [
+                JValue::Object(self.pcm_array.as_obj()).as_jni(),
+                JValue::Int(offset as jint).as_jni(),
+                JValue::Int(remaining).as_jni(),
+                JValue::Int(WRITE_BLOCKING).as_jni(),
+            ];
+            // SAFETY: `self.write_mid` was resolved from `self.track`'s `AudioTrack` class with
+            // the exact signature (`([FIII)I` or `([SIII)I`) matching `self.pcm_array` and `args`.
+            let res = unsafe {
+                env.call_method_unchecked(
                     self.track.as_obj(),
-                    "write",
-                    "([FIII)I",
-                    &[
-                        JValue::Object(self.pcm_array.as_obj()),
-                        JValue::Int(offset as jint),
-                        JValue::Int(remaining),
-                        JValue::Int(WRITE_BLOCKING),
-                    ],
-                ),
-                TrackEncoding::I16 => env.call_method(
-                    self.track.as_obj(),
-                    "write",
-                    "([SIII)I",
-                    &[
-                        JValue::Object(self.pcm_array.as_obj()),
-                        JValue::Int(offset as jint),
-                        JValue::Int(remaining),
-                        JValue::Int(WRITE_BLOCKING),
-                    ],
-                ),
+                    self.write_mid,
+                    ReturnType::Primitive(Primitive::Int),
+                    &args,
+                )
             };
             let written = match res.and_then(|v| v.i()) {
                 Ok(n) => n,
@@ -557,6 +648,13 @@ impl NativeAudioTrack {
             clear_exception(env);
         }
     }
+}
+
+#[cfg(target_os = "android")]
+fn has_pending_flush(shared: &OutputShared, last_flush_gen: u64) -> bool {
+    shared.flush_generation.load(Ordering::Acquire) != last_flush_gen
+        || shared.flush_requested.load(Ordering::Acquire)
+        || shared.skip_stale_samples.load(Ordering::Acquire) > 0
 }
 
 /// Start native Android `AudioTrack` sink (`USAGE_MEDIA`, `CONTENT_TYPE_MUSIC`, 32-bit float PCM,
@@ -607,7 +705,14 @@ pub(super) fn start_android_sink(
             let app_ctx = unsafe { JObject::from_raw(ctx_ptr.cast()) };
             set_audio_thread_priority(&mut env);
 
-            let mut started = false;
+            // Fail fast at startup if Android AudioTrack JNI is unavailable, without holding
+            // an AudioFlinger deep-buffer track open before playback actually begins.
+            if let Err(err) = probe_audio_track_available(&mut env) {
+                let _ = ready_tx.send(Err(err));
+                return;
+            }
+            let _ = ready_tx.send(Ok(()));
+
             let mut backoff_idx = 0usize;
             let mut last_flush_gen = shared.flush_generation.load(Ordering::Acquire);
             let mut pcm_buf = [0.0f32; CHUNK_SAMPLES];
@@ -616,33 +721,33 @@ pub(super) fn start_android_sink(
                 if !matches!(stop_rx.try_recv(), Err(TryRecvError::Empty)) {
                     return;
                 }
-                // After initial open, never recreate hardware output while paused/stopped.
-                if started && !shared.playing.load(Ordering::Acquire) {
+
+                // Never hold an AudioFlinger track while idle/stopped before playback begins
+                // or after Stop; still drain any paused-seek ringbuf flushes immediately.
+                if !shared.playing.load(Ordering::Acquire) {
+                    if has_pending_flush(&shared, last_flush_gen) {
+                        last_flush_gen = shared.flush_generation.load(Ordering::Acquire);
+                        render_audio_block_blocking(&mut cons, &shared, &mut []);
+                    }
                     shared.prepare_sink_wait();
                     if !matches!(stop_rx.try_recv(), Err(TryRecvError::Empty)) {
                         return;
                     }
-                    if !shared.playing.load(Ordering::Acquire) {
+                    if !shared.playing.load(Ordering::Acquire)
+                        && !has_pending_flush(&shared, last_flush_gen)
+                    {
                         shared.wait_sink_if_not_signaled(None);
-                        continue;
                     }
+                    continue;
                 }
 
                 let mut track = match NativeAudioTrack::open(&mut env) {
                     Ok(t) => {
                         backoff_idx = 0;
-                        if !started {
-                            let _ = ready_tx.send(Ok(()));
-                            started = true;
-                        }
                         t
                     }
-                    Err(err) if !started => {
-                        let _ = ready_tx.send(Err(err));
-                        return;
-                    }
                     Err(err) => {
-                        tracing::warn!("Android AudioTrack reopen failed: {err:#}");
+                        tracing::warn!("Android AudioTrack open failed: {err:#}");
                         let delay = Duration::from_millis(REOPEN_BACKOFF_MS[backoff_idx]);
                         backoff_idx = (backoff_idx + 1).min(REOPEN_BACKOFF_MS.len() - 1);
                         shared.prepare_sink_wait();
@@ -655,6 +760,8 @@ pub(super) fn start_android_sink(
                 };
 
                 let mut track_playing = false;
+                let mut has_buffered_audio = false;
+                let mut release_for_stop = false;
                 shared.stream_playing.store(false, Ordering::Release);
 
                 loop {
@@ -673,71 +780,134 @@ pub(super) fn start_android_sink(
                             shared.dsp.lock().reset_play_env();
                             shared.decay_spectrum();
                         }
-                        let cur_gen = shared.flush_generation.load(Ordering::Acquire);
-                        if cur_gen != last_flush_gen {
+                        if has_pending_flush(&shared, last_flush_gen) {
                             track.flush(&mut env);
-                            last_flush_gen = cur_gen;
+                            has_buffered_audio = false;
+                            last_flush_gen = shared.flush_generation.load(Ordering::Acquire);
+                            render_audio_block_blocking(&mut cons, &shared, &mut []);
+                        }
+                        if shared.stopped.load(Ordering::Acquire) {
+                            // Release AudioTrack & close AudioEffect session cleanly on Stop / queue end.
+                            release_for_stop = true;
+                            break;
                         }
                         shared.prepare_sink_wait();
                         if !matches!(stop_rx.try_recv(), Err(TryRecvError::Empty)) {
                             track.release(&mut env, &app_ctx);
                             return;
                         }
-                        if !shared.playing.load(Ordering::Acquire) {
+                        if !shared.playing.load(Ordering::Acquire)
+                            && !shared.stopped.load(Ordering::Acquire)
+                            && !has_pending_flush(&shared, last_flush_gen)
+                        {
                             shared.wait_sink_if_not_signaled(None);
-                            continue;
                         }
                         continue;
                     }
 
-                    // Flush stale AudioFlinger buffer & ringbuf on any seek/track switch/stop boundary.
-                    let cur_gen = shared.flush_generation.load(Ordering::Acquire);
-                    let need_flush = cur_gen != last_flush_gen
-                        || shared.flush_requested.load(Ordering::Acquire)
-                        || shared.skip_stale_samples.load(Ordering::Acquire) > 0;
-                    if need_flush {
+                    // Flush stale AudioFlinger buffer & ringbuf on any seek/track-switch boundary.
+                    if has_pending_flush(&shared, last_flush_gen) {
                         if track_playing {
                             track.pause(&mut env);
                             track_playing = false;
                             shared.stream_playing.store(false, Ordering::Release);
                         }
                         track.flush(&mut env);
-                        last_flush_gen = cur_gen;
+                        has_buffered_audio = false;
+                        last_flush_gen = shared.flush_generation.load(Ordering::Acquire);
                         shared.dsp.lock().reset_play_env();
                         render_audio_block_blocking(&mut cons, &shared, &mut []);
-                        // Give the decoder a brief window to push fresh post-seek/new-track PCM
-                        // right after clearing `flush_requested` so playback starts without a gap.
-                        let mut stopped = false;
-                        for _ in 0..12 {
-                            if !matches!(stop_rx.try_recv(), Err(TryRecvError::Empty)) {
-                                stopped = true;
-                                break;
-                            }
-                            if cons.occupied_len() >= CHUNK_SAMPLES
-                                || !shared.playing.load(Ordering::Acquire)
-                            {
-                                break;
-                            }
-                            std::thread::sleep(Duration::from_millis(2));
-                        }
-                        if stopped {
-                            shared.stream_playing.store(false, Ordering::Release);
-                            track.release(&mut env, &app_ctx);
-                            return;
-                        }
-                        if !shared.playing.load(Ordering::Acquire) {
-                            continue;
-                        }
                     }
 
                     if !track_playing {
-                        shared.dsp.lock().reset_play_env();
+                        if !has_buffered_audio {
+                            // Wait cleanly for decoded PCM instead of flooding AudioTrack with
+                            // 160 ms of silence on slow network seeks/loads.
+                            let wait_start = Instant::now();
+                            let mut aborted = false;
+                            let mut recheck = false;
+                            loop {
+                                if !matches!(stop_rx.try_recv(), Err(TryRecvError::Empty)) {
+                                    aborted = true;
+                                    break;
+                                }
+                                if !shared.playing.load(Ordering::Acquire)
+                                    || has_pending_flush(&shared, last_flush_gen)
+                                {
+                                    recheck = true;
+                                    break;
+                                }
+                                let avail = cons.occupied_len();
+                                if avail >= PREFILL_SAMPLES
+                                    || (avail > 0 && wait_start.elapsed() >= Duration::from_millis(16))
+                                {
+                                    break;
+                                }
+                                std::thread::sleep(Duration::from_millis(2));
+                            }
+                            if aborted {
+                                shared.stream_playing.store(false, Ordering::Release);
+                                track.release(&mut env, &app_ctx);
+                                return;
+                            }
+                            if recheck {
+                                continue;
+                            }
+
+                            // Pre-fill AudioTrack's FIFO before `play()` so AudioFlinger starts
+                            // with `FrmRdy > 0` and fade-in begins on the first real audio frame.
+                            shared.dsp.lock().reset_play_env();
+                            let mut write_failed = false;
+                            for idx in 0..PREWRITE_CHUNKS {
+                                if idx > 0 && cons.occupied_len() < CHUNK_SAMPLES {
+                                    break;
+                                }
+                                if has_pending_flush(&shared, last_flush_gen)
+                                    || !shared.playing.load(Ordering::Acquire)
+                                {
+                                    recheck = true;
+                                    break;
+                                }
+                                if let Err(code) = track.render_and_write(
+                                    &mut env,
+                                    &mut cons,
+                                    &shared,
+                                    &mut pcm_buf,
+                                ) {
+                                    tracing::warn!(
+                                        "Android AudioTrack pre-write failed (code={code}); recreating AudioTrack"
+                                    );
+                                    write_failed = true;
+                                    break;
+                                }
+                            }
+                            if write_failed {
+                                break;
+                            }
+                            if recheck {
+                                continue;
+                            }
+                        } else {
+                            // Quick Pause -> Resume: AudioFlinger still holds buffered frames.
+                            shared.dsp.lock().reset_play_env();
+                        }
+
+                        if !shared.playing.load(Ordering::Acquire)
+                            || has_pending_flush(&shared, last_flush_gen)
+                        {
+                            continue;
+                        }
                         if let Err(err) = track.play(&mut env, &app_ctx) {
                             tracing::warn!("Android AudioTrack.play() failed: {err:#}");
                             break;
                         }
                         track_playing = true;
+                        has_buffered_audio = true;
                         shared.stream_playing.store(true, Ordering::Release);
+                    }
+
+                    if has_pending_flush(&shared, last_flush_gen) {
+                        continue;
                     }
 
                     if let Err(code) =
@@ -755,6 +925,10 @@ pub(super) fn start_android_sink(
 
                 if !matches!(stop_rx.try_recv(), Err(TryRecvError::Empty)) {
                     return;
+                }
+                if release_for_stop {
+                    backoff_idx = 0;
+                    continue;
                 }
                 let delay = Duration::from_millis(REOPEN_BACKOFF_MS[backoff_idx]);
                 backoff_idx = (backoff_idx + 1).min(REOPEN_BACKOFF_MS.len() - 1);
@@ -778,7 +952,19 @@ pub(super) fn start_android_sink(
 
 #[cfg(test)]
 mod tests {
-    use super::{compute_audio_track_buffer_bytes, dither_f32_to_i16};
+    use super::{
+        compute_audio_track_buffer_bytes, dither_f32_to_i16, select_android_output_rate,
+    };
+    use crate::dsp::OUTPUT_SAMPLE_RATE;
+
+    #[test]
+    fn select_android_output_rate_picks_valid_hardware_mixer_rate() {
+        assert_eq!(select_android_output_rate(44_100), 44_100);
+        assert_eq!(select_android_output_rate(48_000), 48_000);
+        assert_eq!(select_android_output_rate(0), OUTPUT_SAMPLE_RATE);
+        assert_eq!(select_android_output_rate(-1), OUTPUT_SAMPLE_RATE);
+        assert_eq!(select_android_output_rate(96_000), OUTPUT_SAMPLE_RATE);
+    }
 
     #[test]
     fn buffer_sizing_enforces_deep_buffer_and_frame_alignment() {

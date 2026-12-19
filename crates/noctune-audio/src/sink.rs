@@ -571,6 +571,7 @@ impl SpectrumAnalyzer {
 pub struct OutputShared {
     pub dsp: Mutex<DspProcessor>,
     pub playing: AtomicBool,
+    pub stopped: AtomicBool,
     pub stream_playing: AtomicBool,
     pub flush_requested: AtomicBool,
     pub flush_generation: AtomicU64,
@@ -596,6 +597,7 @@ impl OutputShared {
         Self {
             dsp: Mutex::new(DspProcessor::new(OUTPUT_SAMPLE_RATE, vol)),
             playing: AtomicBool::new(false),
+            stopped: AtomicBool::new(true),
             stream_playing: AtomicBool::new(false),
             flush_requested: AtomicBool::new(false),
             flush_generation: AtomicU64::new(0),
@@ -710,6 +712,16 @@ pub(super) fn render_audio_block_blocking(
     out: &mut [f32],
 ) {
     let flushed = shared.flush_requested.swap(false, Ordering::AcqRel);
+    render_engine_frames_blocking(cons, shared, out, flushed);
+}
+
+#[cfg(target_os = "android")]
+pub(super) fn render_engine_frames_blocking(
+    cons: &mut HeapCons<f32>,
+    shared: &OutputShared,
+    out: &mut [f32],
+    flushed: bool,
+) {
     let _flush_guard = shared.flush_sync.lock();
     let mut dsp = shared.dsp.lock();
     render_engine_frames_locked(cons, shared, &mut dsp, out, flushed, true);
@@ -763,7 +775,7 @@ fn render_engine_frames_locked(
     let muted = shared.muted.load(Ordering::Acquire);
 
     if did_flush {
-        dsp.reset_source_frame_accum();
+        dsp.reset_for_flush();
         shared.reset_beat_tracker();
     }
     if blocking {
@@ -795,6 +807,11 @@ fn render_engine_frames_locked(
             OUTPUT_SHORT_BLOCKS.fetch_add(1, Ordering::Relaxed);
         }
         out[popped..].fill(0.0);
+    }
+    if popped == 0 && is_playing {
+        // Never ramp `play_env` up to 1.0 on pure underrun/buffering silence so returning
+        // audio always fades in smoothly over 8 ms with zero pop/click.
+        dsp.set_playing(false);
     }
     if popped > 0 {
         let speed = f32::from_bits(shared.speed_bits.load(Ordering::Relaxed)) as f64;

@@ -336,14 +336,21 @@ impl AudioEngine {
         // Apply latency-critical commands IMMEDIATELY before the decoder thread even wakes up!
         match &cmd {
             AudioCommand::SetPlaying(p) => {
+                if *p {
+                    self.shared.stopped.store(false, Ordering::Release);
+                }
                 self.shared.playing.store(*p, Ordering::Release);
                 self.shared.wake_sink();
                 self.telemetry.lock().is_playing = *p;
             }
-            AudioCommand::LoadTrack(req) if req.start_playing => {
-                self.shared.wake_sink();
+            AudioCommand::LoadTrack(req) => {
+                self.shared.stopped.store(false, Ordering::Release);
+                if req.start_playing {
+                    self.shared.wake_sink();
+                }
             }
             AudioCommand::Stop => {
+                self.shared.stopped.store(true, Ordering::Release);
                 self.shared.playing.store(false, Ordering::Release);
                 self.shared.wake_sink();
             }
@@ -534,9 +541,11 @@ struct ActiveDecoder {
     src_rate: u32,
     sample_buf: Option<(u64, symphonia::core::audio::SignalSpec, SampleBuffer<f32>)>,
     resampler: Option<FftFixedInOut<f32>>,
+    resamp_trim_delay: usize,
     resamp_in_l: Vec<f32>,
     resamp_in_r: Vec<f32>,
     resamp_scratch: [Vec<f32>; 2],
+    resamp_out_scratch: [Vec<f32>; 2],
     pending_out: Vec<f32>,
     pending_offset: usize,
     decoded_frames: u64,
@@ -574,15 +583,18 @@ impl ActiveDecoder {
         let decoder =
             symphonia::default::get_codecs().make(&track.codec_params, &DecoderOptions::default())?;
 
-        let resampler = if src_rate != OUTPUT_SAMPLE_RATE {
-            Some(FftFixedInOut::<f32>::new(
+        let (resampler, resamp_trim_delay, resamp_out_cap) = if src_rate != OUTPUT_SAMPLE_RATE {
+            let rs = FftFixedInOut::<f32>::new(
                 src_rate as usize,
                 OUTPUT_SAMPLE_RATE as usize,
                 1024,
                 2,
-            )?)
+            )?;
+            let delay = rs.output_delay();
+            let out_cap = rs.output_frames_max();
+            (Some(rs), delay, out_cap)
         } else {
-            None
+            (None, 0, 0)
         };
 
         Ok(Self {
@@ -594,9 +606,11 @@ impl ActiveDecoder {
             src_rate,
             sample_buf: None,
             resampler,
+            resamp_trim_delay,
             resamp_in_l: Vec::with_capacity(4096),
             resamp_in_r: Vec::with_capacity(4096),
             resamp_scratch: [Vec::with_capacity(1024), Vec::with_capacity(1024)],
+            resamp_out_scratch: [vec![0.0; resamp_out_cap], vec![0.0; resamp_out_cap]],
             pending_out: Vec::with_capacity(8192),
             pending_offset: 0,
             decoded_frames: 0,
@@ -622,6 +636,9 @@ impl ActiveDecoder {
         self.decoder.reset();
         if let Some(ref mut rs) = self.resampler {
             rs.reset();
+            self.resamp_trim_delay = rs.output_delay();
+        } else {
+            self.resamp_trim_delay = 0;
         }
         self.resamp_in_l.clear();
         self.resamp_in_r.clear();
@@ -645,34 +662,54 @@ impl ActiveDecoder {
                     if e.kind() == std::io::ErrorKind::UnexpectedEof =>
                 {
                     self.eof = true;
-                    // Flush any buffered partial resampler tail so gapless transitions never clip the last ~23 ms.
-                    if let Some(ref mut rs) = self.resampler
-                        && !self.resamp_in_l.is_empty()
-                    {
+                    // Flush both buffered partial input and FftFixedInOut's internal overlap-add
+                    // delay so gapless 44.1 kHz tracks never clip their final ~11.7 ms tail.
+                    if let Some(ref mut rs) = self.resampler {
                         let remaining = self.resamp_in_l.len();
-                        let needed = rs.input_frames_next();
-                        self.resamp_scratch[0].clear();
-                        self.resamp_scratch[1].clear();
-                        self.resamp_scratch[0].append(&mut self.resamp_in_l);
-                        self.resamp_scratch[1].append(&mut self.resamp_in_r);
-                        self.resamp_scratch[0].resize(needed, 0.0);
-                        self.resamp_scratch[1].resize(needed, 0.0);
-                        if let Ok(out) = rs.process(&self.resamp_scratch, None)
-                            && out.len() == 2
-                        {
-                            let expected = ((remaining as f64 * f64::from(OUTPUT_SAMPLE_RATE)
-                                / f64::from(self.src_rate.max(1)))
-                            .round() as usize)
-                                .min(out[0].len());
+                        let delay_out = rs.output_delay();
+                        let expected_tail = ((remaining as f64 * f64::from(OUTPUT_SAMPLE_RATE))
+                            / f64::from(self.src_rate.max(1)))
+                        .round() as usize;
+                        let mut need_out =
+                            expected_tail + delay_out.saturating_sub(self.resamp_trim_delay);
+                        if need_out > 0 {
+                            let needed = rs.input_frames_next();
                             self.pending_out.clear();
                             self.pending_offset = 0;
-                            self.pending_out.reserve(expected * 2);
-                            for i in 0..expected {
-                                self.pending_out.push(out[0][i]);
-                                self.pending_out.push(out[1][i]);
+                            self.pending_out.reserve(need_out * 2);
+                            let mut first_block = true;
+                            for _ in 0..3 {
+                                if need_out == 0 {
+                                    break;
+                                }
+                                self.resamp_scratch[0].clear();
+                                self.resamp_scratch[1].clear();
+                                if first_block {
+                                    self.resamp_scratch[0].append(&mut self.resamp_in_l);
+                                    self.resamp_scratch[1].append(&mut self.resamp_in_r);
+                                    first_block = false;
+                                }
+                                self.resamp_scratch[0].resize(needed, 0.0);
+                                self.resamp_scratch[1].resize(needed, 0.0);
+                                let Ok((_, out_n)) = rs.process_into_buffer(
+                                    &self.resamp_scratch,
+                                    &mut self.resamp_out_scratch,
+                                    None,
+                                ) else {
+                                    break;
+                                };
+                                let skip = self.resamp_trim_delay.min(out_n);
+                                self.resamp_trim_delay -= skip;
+                                let avail = out_n.saturating_sub(skip);
+                                let take = avail.min(need_out);
+                                for i in skip..(skip + take) {
+                                    self.pending_out.push(self.resamp_out_scratch[0][i]);
+                                    self.pending_out.push(self.resamp_out_scratch[1][i]);
+                                }
+                                need_out -= take;
                             }
                             if !self.pending_out.is_empty() {
-                                self.decoded_frames += expected as u64;
+                                self.decoded_frames += (self.pending_out.len() / 2) as u64;
                                 return Ok(true);
                             }
                         }
@@ -710,16 +747,22 @@ impl ActiveDecoder {
                 self.src_rate = spec.rate;
                 self.resamp_in_l.clear();
                 self.resamp_in_r.clear();
-                self.resampler = if self.src_rate != OUTPUT_SAMPLE_RATE {
-                    Some(FftFixedInOut::<f32>::new(
+                if self.src_rate != OUTPUT_SAMPLE_RATE {
+                    let rs = FftFixedInOut::<f32>::new(
                         self.src_rate as usize,
                         OUTPUT_SAMPLE_RATE as usize,
                         1024,
                         2,
-                    )?)
+                    )?;
+                    let out_cap = rs.output_frames_max();
+                    self.resamp_trim_delay = rs.output_delay();
+                    self.resamp_out_scratch[0].resize(out_cap, 0.0);
+                    self.resamp_out_scratch[1].resize(out_cap, 0.0);
+                    self.resampler = Some(rs);
                 } else {
-                    None
-                };
+                    self.resampler = None;
+                    self.resamp_trim_delay = 0;
+                }
             }
 
             let cap = decoded.capacity() as u64;
@@ -752,14 +795,18 @@ impl ActiveDecoder {
                     self.resamp_scratch[1].clear();
                     self.resamp_scratch[0].extend(self.resamp_in_l.drain(..needed));
                     self.resamp_scratch[1].extend(self.resamp_in_r.drain(..needed));
-                    let out = rs.process(&self.resamp_scratch, None)?;
-                    if out.len() == 2 {
-                        let n = out[0].len();
-                        self.pending_out.reserve(n * 2);
-                        for i in 0..n {
-                            self.pending_out.push(out[0][i]);
-                            self.pending_out.push(out[1][i]);
-                        }
+                    let (_, out_n) = rs.process_into_buffer(
+                        &self.resamp_scratch,
+                        &mut self.resamp_out_scratch,
+                        None,
+                    )?;
+                    let skip = self.resamp_trim_delay.min(out_n);
+                    self.resamp_trim_delay -= skip;
+                    let emit = out_n.saturating_sub(skip);
+                    self.pending_out.reserve(emit * 2);
+                    for i in skip..out_n {
+                        self.pending_out.push(self.resamp_out_scratch[0][i]);
+                        self.pending_out.push(self.resamp_out_scratch[1][i]);
                     }
                 }
                 if !self.pending_out.is_empty() {
@@ -823,6 +870,7 @@ fn request_ring_flush(
             *flush_ring = false;
         }
     }
+    shared.wake_sink();
 }
 
 fn decoder_loop(
@@ -893,11 +941,13 @@ fn decoder_loop(
 
             match cmd {
                 Ok(AudioCommand::Shutdown) | Err(TryRecvError::Disconnected) => {
+                    shared.stopped.store(true, Ordering::Release);
                     shared.playing.store(false, Ordering::Release);
                     shared.wake_sink();
                     return;
                 }
                 Ok(AudioCommand::LoadTrack(req)) => {
+                    shared.stopped.store(false, Ordering::Release);
                     shared.playing.store(false, Ordering::Release);
                     dj_proc = None;
                     active_neural = None;
@@ -1110,6 +1160,7 @@ fn decoder_loop(
                     }
                 }
                 Ok(AudioCommand::Stop) => {
+                    shared.stopped.store(true, Ordering::Release);
                     shared.playing.store(false, Ordering::Release);
                     request_ring_flush(&prod, &shared, &mut flush_ring);
                     shared.wake_sink();
@@ -1813,6 +1864,7 @@ fn decoder_loop(
                     dj_proc = None;
                     preload_inflight_id = None;
                     has_active_track.store(false, Ordering::Release);
+                    shared.stopped.store(true, Ordering::Release);
                     shared.playing.store(false, Ordering::Release);
                     shared.wake_sink();
                     let mut t = telemetry.lock();
@@ -1832,6 +1884,7 @@ fn decoder_loop(
                 dj_proc = None;
                 preload_inflight_id = None;
                 has_active_track.store(false, Ordering::Release);
+                shared.stopped.store(true, Ordering::Release);
                 shared.playing.store(false, Ordering::Release);
                 shared.wake_sink();
                 let mut t = telemetry.lock();
@@ -2312,5 +2365,99 @@ mod tests {
             crossings.abs_diff(expected_crossings) <= 2,
             "expected ~{expected_crossings} zero-crossings for 440 Hz at 48 kHz, got {crossings}"
         );
+
+        // Verify ZERO leading silence gap (output_delay trimmed) and ZERO clipped EOF tail!
+        let frames_slice = all_out.as_chunks::<2>().0;
+        let head_peak = frames_slice[..256]
+            .iter()
+            .map(|f| f[0].abs())
+            .fold(0.0f32, f32::max);
+        let tail_peak = frames_slice[out_frames - 256..]
+            .iter()
+            .map(|f| f[0].abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            head_peak > 0.4,
+            "expected no leading FFT resampler silence gap, got head_peak={head_peak}"
+        );
+        assert!(
+            tail_peak > 0.4,
+            "expected full EOF overlap tail without 11.7 ms truncation, got tail_peak={tail_peak}"
+        );
+    }
+
+    #[test]
+    fn active_decoder_flushes_overlap_tail_even_when_input_is_exact_block_multiple() {
+        use crate::source::TrackMediaInput;
+        use std::io::Write;
+
+        // Exact multiple of 1029 frames (10 * 1029 = 10_290 frames @ 44.1 kHz -> 11_200 frames @ 48 kHz),
+        // leaving `resamp_in_l` completely empty on EOF while 560 frames remain in FFT overlap!
+        let src_sr = 44_100u32;
+        let total_frames = 10_290usize;
+        let data_bytes = (total_frames * 2 * 2) as u32;
+        let wav_path = std::env::temp_dir().join(format!(
+            "noctune-resample-exact-{}-{}.wav",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        {
+            let mut f = std::fs::File::create(&wav_path).unwrap();
+            f.write_all(b"RIFF").unwrap();
+            f.write_all(&(36 + data_bytes).to_le_bytes()).unwrap();
+            f.write_all(b"WAVEfmt ").unwrap();
+            f.write_all(&16u32.to_le_bytes()).unwrap();
+            f.write_all(&1u16.to_le_bytes()).unwrap();
+            f.write_all(&2u16.to_le_bytes()).unwrap();
+            f.write_all(&src_sr.to_le_bytes()).unwrap();
+            f.write_all(&(src_sr * 4).to_le_bytes()).unwrap();
+            f.write_all(&4u16.to_le_bytes()).unwrap();
+            f.write_all(&16u16.to_le_bytes()).unwrap();
+            f.write_all(b"data").unwrap();
+            f.write_all(&data_bytes.to_le_bytes()).unwrap();
+            let mut buf = Vec::with_capacity(total_frames * 4);
+            for n in 0..total_frames {
+                let s = (0.5 * (2.0 * PI * 440.0 * n as f32 / src_sr as f32).sin() * 32767.0)
+                    .round() as i16;
+                let bytes = s.to_le_bytes();
+                buf.extend_from_slice(&bytes);
+                buf.extend_from_slice(&bytes);
+            }
+            f.write_all(&buf).unwrap();
+        }
+
+        let req = super::PlayTrackRequest {
+            track_id: "test-44k-exact".into(),
+            media: TrackMediaInput::LocalFile {
+                path: wav_path.clone(),
+                codec_hint: Some("wav".into()),
+            },
+            duration_ms: 233,
+            r128_lufs: None,
+            r128_peak: None,
+            start_playing: true,
+            start_position_secs: 0.0,
+            dj_analysis: None,
+        };
+        let mut dec = super::ActiveDecoder::open(req).unwrap();
+        let mut all_out = Vec::new();
+        while dec.decode_next_packet().unwrap() {
+            all_out.extend_from_slice(&dec.pending_out);
+        }
+        let _ = std::fs::remove_file(&wav_path);
+
+        let out_frames = all_out.len() / 2;
+        assert_eq!(
+            out_frames, 11_200,
+            "exact block multiple must still flush all 560 overlap frames on EOF"
+        );
+        let tail_peak = all_out.as_chunks::<2>().0[out_frames - 256..]
+            .iter()
+            .map(|f| f[0].abs())
+            .fold(0.0f32, f32::max);
+        assert!(tail_peak > 0.4, "tail must contain full audio, got {tail_peak}");
     }
 }

@@ -276,11 +276,19 @@ impl SyncedProfile {
     }
 
     fn apply_to_settings(&self, s: &mut AppSettings) {
+        self.apply_to_settings_for_platform(s, cfg!(target_os = "android"));
+    }
+
+    fn apply_to_settings_for_platform(&self, s: &mut AppSettings, is_android: bool) {
         s.theme_accent = self.theme_accent.clone();
         s.theme_bg = self.theme_bg.clone();
         s.layout_mode = self.layout_mode;
         s.quality = self.quality;
-        s.normalization = self.normalization;
+        // Loudness normalization is device-local on Android (where desktop's -14 LUFS
+        // default would attenuate mobile playback 6-9 dB below official Yandex Music).
+        if !is_android {
+            s.normalization = self.normalization;
+        }
         s.crossfade_secs = self.crossfade_secs;
         s.eq = self.eq.clone();
         s.holiday_lights = self.holiday_lights;
@@ -1422,11 +1430,23 @@ impl PlayerCore {
                 .merge_tags_and_ratings(&merged.track_tags, &merged.track_ratings)?;
             let updated_tags = self.cache.load_all_tags();
             let updated_ratings = self.cache.load_all_ratings();
-            let mut st = self.state.write();
-            merged.apply_to_settings(&mut st.settings);
-            let _ = st.settings.save();
-            st.track_tags = updated_tags;
-            st.track_ratings = updated_ratings;
+            let (eq, norm, crossfade) = {
+                let mut st = self.state.write();
+                merged.apply_to_settings(&mut st.settings);
+                let _ = st.settings.save();
+                st.track_tags = updated_tags;
+                st.track_ratings = updated_ratings;
+                (
+                    st.settings.eq.clone(),
+                    st.settings.normalization,
+                    st.settings.crossfade_secs.clamp(0.0, 10.0),
+                )
+            };
+            self.audio.send(noctune_audio::AudioCommand::SetEq(eq));
+            self.audio
+                .send(noctune_audio::AudioCommand::SetNormalization(norm));
+            self.audio
+                .send(noctune_audio::AudioCommand::SetCrossfadeSecs(crossfade));
         }
 
         Ok((merged, changed_local, remote_needs_push))
@@ -1605,5 +1625,32 @@ mod tests {
         }
         println!("WORKING NIP-78 RELAYS ({}): {:?}", working.len(), working);
         assert!(!working.is_empty(), "expected at least one working NIP-78 relay");
+    }
+
+    #[test]
+    fn cloud_sync_preserves_android_local_normalization_while_syncing_desktop() {
+        let remote = SyncedProfile {
+            normalization: true,
+            crossfade_secs: 4.0,
+            ..Default::default()
+        };
+
+        let mut android_settings = AppSettings {
+            normalization: false,
+            ..Default::default()
+        };
+        remote.apply_to_settings_for_platform(&mut android_settings, true);
+        assert!(
+            !android_settings.normalization,
+            "Android must not adopt desktop -14 LUFS normalization via Cloud Sync"
+        );
+        assert_eq!(android_settings.crossfade_secs, 4.0);
+
+        let mut desktop_settings = AppSettings {
+            normalization: false,
+            ..Default::default()
+        };
+        remote.apply_to_settings_for_platform(&mut desktop_settings, false);
+        assert!(desktop_settings.normalization);
     }
 }

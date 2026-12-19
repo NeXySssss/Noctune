@@ -1,5 +1,4 @@
 use serde::{Deserialize, Serialize};
-use std::f32::consts::PI;
 
 pub const OUTPUT_SAMPLE_RATE: u32 = 48_000;
 pub const EQ_BANDS_COUNT: usize = 32;
@@ -232,15 +231,15 @@ impl EqSettings {
 #[derive(Debug, Clone, Copy)]
 struct Biquad {
     active: bool,
-    b0: f32,
-    b1: f32,
-    b2: f32,
-    a1: f32,
-    a2: f32,
-    z1_l: f32,
-    z2_l: f32,
-    z1_r: f32,
-    z2_r: f32,
+    b0: f64,
+    b1: f64,
+    b2: f64,
+    a1: f64,
+    a2: f64,
+    z1_l: f64,
+    z2_l: f64,
+    z1_r: f64,
+    z2_r: f64,
 }
 
 impl Biquad {
@@ -259,6 +258,13 @@ impl Biquad {
         }
     }
 
+    fn reset_state(&mut self) {
+        self.z1_l = 0.0;
+        self.z2_l = 0.0;
+        self.z1_r = 0.0;
+        self.z2_r = 0.0;
+    }
+
     fn set_peaking(&mut self, freq_hz: f32, sample_rate: f32, q: f32, gain_db: f32) {
         if gain_db.abs() < 0.05 {
             self.active = false;
@@ -267,16 +273,13 @@ impl Biquad {
             self.b2 = 0.0;
             self.a1 = 0.0;
             self.a2 = 0.0;
-            self.z1_l = 0.0;
-            self.z2_l = 0.0;
-            self.z1_r = 0.0;
-            self.z2_r = 0.0;
+            self.reset_state();
             return;
         }
-        let a = 10f32.powf(gain_db / 40.0);
-        let w0 = 2.0 * PI * (freq_hz / sample_rate).clamp(0.0001, 0.47);
+        let a = 10f64.powf(f64::from(gain_db) / 40.0);
+        let w0 = 2.0 * std::f64::consts::PI * (f64::from(freq_hz) / f64::from(sample_rate)).clamp(0.0001, 0.47);
         let cos_w0 = w0.cos();
-        let alpha = w0.sin() / (2.0 * q);
+        let alpha = w0.sin() / (2.0 * f64::from(q));
 
         let b0 = 1.0 + alpha * a;
         let b1 = -2.0 * cos_w0;
@@ -294,7 +297,7 @@ impl Biquad {
     }
 
     #[inline]
-    fn process_stereo(&mut self, l: f32, r: f32) -> (f32, f32) {
+    fn process_stereo(&mut self, l: f64, r: f64) -> (f64, f64) {
         let out_l = self.b0 * l + self.z1_l;
         self.z1_l = self.b1 * l - self.a1 * out_l + self.z2_l;
         self.z2_l = self.b2 * l - self.a2 * out_l;
@@ -307,11 +310,17 @@ impl Biquad {
     }
 }
 
-/// Ceiling where the stereo-linked peak limiter and protective ceiling engage (-0.13 dBFS).
-/// All normal mastered audio up to -0.13 dBFS passes 100% bit-transparently (0.000% THD).
-const LIMITER_THRESHOLD: f32 = 0.985;
-const LIMITER_HEADROOM: f32 = 0.005; // 0.985 + 0.005 = 0.990 <= 0.99 < 1.0
-const LIMITER_RELEASE_SECS: f32 = 0.100;
+/// 2.0 ms lookahead (96 stereo frames at 48 kHz) for smooth, zero-hard-clip brickwall limiting.
+pub const LOOKAHEAD_FRAMES: usize = 96;
+/// Ceiling for EQ-active safety limiting (-0.105 dBFS, guarantees output <= 0.99 under heavy boost).
+const EQ_LIMITER_THRESHOLD: f32 = 0.988;
+/// Ceiling when EQ is bypassed (0.0 dBFS: 100% bit-identical for all 16/24-bit FLAC masters).
+const TRANSPARENT_LIMITER_THRESHOLD: f32 = 1.0;
+const SOFT_LIMIT_KNEE: f32 = 0.985;
+const SOFT_LIMIT_HEADROOM: f32 = 0.005; // 0.985 + 0.005 = 0.990 <= 0.99 < 1.0
+/// 25 ms peak-hold bridges low-frequency (40–60 Hz) half-cycles without gain ripple or pumping.
+const LIMITER_HOLD_SECS: f32 = 0.025;
+const LIMITER_RELEASE_SECS: f32 = 0.120;
 
 #[inline]
 fn soft_limit(x: f32) -> f32 {
@@ -319,19 +328,164 @@ fn soft_limit(x: f32) -> f32 {
         return 0.0;
     }
     let ax = x.abs();
-    if ax <= LIMITER_THRESHOLD {
+    if ax <= SOFT_LIMIT_KNEE {
         x
     } else {
         // C1-smooth safety catch above -0.13 dBFS, asymptotic <= 0.99
-        let excess = (ax - LIMITER_THRESHOLD) / LIMITER_HEADROOM;
-        x.signum() * (LIMITER_THRESHOLD + LIMITER_HEADROOM * excess.tanh())
+        let excess = (ax - SOFT_LIMIT_KNEE) / SOFT_LIMIT_HEADROOM;
+        x.signum() * (SOFT_LIMIT_KNEE + SOFT_LIMIT_HEADROOM * excess.tanh())
+    }
+}
+
+/// Zero-allocation O(1) stereo-linked lookahead peak limiter:
+/// - Passes all samples <= threshold 100% bit-identically (0.000% THD, 0.000% IMD).
+/// - Ramps gain smoothly across the full 2 ms lookahead before any peak exits the delay line,
+///   eliminating rising-edge hard-clipping corners.
+/// - Holds peak gain for 25 ms before 120 ms exponential release so 40–60 Hz bass never pumps.
+struct LookaheadLimiter {
+    delay: [[f32; 2]; LOOKAHEAD_FRAMES],
+    delay_pos: usize,
+    sample_index: u64,
+    max_deque: [(u64, f32); LOOKAHEAD_FRAMES],
+    dq_head: usize,
+    dq_len: usize,
+    held_peak: f32,
+    hold_remaining: u32,
+    gain_ring: [f64; LOOKAHEAD_FRAMES],
+    gain_sum: f64,
+    unity_streak: usize,
+}
+
+impl LookaheadLimiter {
+    fn new() -> Self {
+        Self {
+            delay: [[0.0; 2]; LOOKAHEAD_FRAMES],
+            delay_pos: 0,
+            sample_index: 0,
+            max_deque: [(0, 0.0); LOOKAHEAD_FRAMES],
+            dq_head: 0,
+            dq_len: 0,
+            held_peak: 0.0,
+            hold_remaining: 0,
+            gain_ring: [1.0; LOOKAHEAD_FRAMES],
+            gain_sum: LOOKAHEAD_FRAMES as f64,
+            unity_streak: LOOKAHEAD_FRAMES,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.delay = [[0.0; 2]; LOOKAHEAD_FRAMES];
+        self.delay_pos = 0;
+        self.sample_index = 0;
+        self.dq_head = 0;
+        self.dq_len = 0;
+        self.held_peak = 0.0;
+        self.hold_remaining = 0;
+        self.gain_ring = [1.0; LOOKAHEAD_FRAMES];
+        self.gain_sum = LOOKAHEAD_FRAMES as f64;
+        self.unity_streak = LOOKAHEAD_FRAMES;
+    }
+
+    #[inline]
+    fn process_frame(
+        &mut self,
+        in_l: f32,
+        in_r: f32,
+        threshold: f32,
+        eq_active: bool,
+        hold_frames: u32,
+        release_coeff: f32,
+    ) -> (f32, f32) {
+        // 1. Apply the already-ramped moving-average gain to the frame exiting the 2 ms delay line.
+        let [del_l, del_r] = self.delay[self.delay_pos];
+        let smooth_gain = if self.unity_streak == LOOKAHEAD_FRAMES {
+            self.gain_sum = LOOKAHEAD_FRAMES as f64;
+            1.0f32
+        } else {
+            (self.gain_sum / LOOKAHEAD_FRAMES as f64).clamp(0.0, 1.0) as f32
+        };
+
+        let (out_l, out_r) = if smooth_gain == 1.0 {
+            if eq_active {
+                (soft_limit(del_l), soft_limit(del_r))
+            } else {
+                (del_l.clamp(-1.0, 1.0), del_r.clamp(-1.0, 1.0))
+            }
+        } else if eq_active {
+            (soft_limit(del_l * smooth_gain), soft_limit(del_r * smooth_gain))
+        } else {
+            (
+                (del_l * smooth_gain).clamp(-1.0, 1.0),
+                (del_r * smooth_gain).clamp(-1.0, 1.0),
+            )
+        };
+
+        // 2. Push new frame into the delay line and update the O(1) sliding-window peak deque.
+        self.delay[self.delay_pos] = [in_l, in_r];
+        let peak = in_l.abs().max(in_r.abs());
+        let idx = self.sample_index;
+
+        while self.dq_len > 0
+            && idx.wrapping_sub(self.max_deque[self.dq_head].0) >= LOOKAHEAD_FRAMES as u64
+        {
+            self.dq_head = (self.dq_head + 1) % LOOKAHEAD_FRAMES;
+            self.dq_len -= 1;
+        }
+        while self.dq_len > 0 {
+            let tail = (self.dq_head + self.dq_len - 1) % LOOKAHEAD_FRAMES;
+            if self.max_deque[tail].1 <= peak {
+                self.dq_len -= 1;
+            } else {
+                break;
+            }
+        }
+        let insert_pos = (self.dq_head + self.dq_len) % LOOKAHEAD_FRAMES;
+        self.max_deque[insert_pos] = (idx, peak);
+        self.dq_len += 1;
+        let window_peak = self.max_deque[self.dq_head].1;
+
+        // 3. Peak hold + smooth exponential release.
+        if window_peak >= self.held_peak {
+            self.held_peak = window_peak;
+            if window_peak > threshold {
+                self.hold_remaining = hold_frames;
+            }
+        } else if self.hold_remaining > 0 {
+            self.hold_remaining -= 1;
+        } else {
+            let target = window_peak.max(threshold);
+            self.held_peak += (target - self.held_peak) * release_coeff;
+            if window_peak <= threshold && (self.held_peak - threshold).abs() < 1e-6 {
+                self.held_peak = threshold;
+            }
+        }
+
+        // 4. Feed required gain into the LOOKAHEAD_FRAMES moving-average FIR smoother so the gain
+        //    ramps smoothly across all 96 frames and reaches exact attenuation as the peak exits.
+        let req_gain = if self.held_peak > threshold {
+            f64::from(threshold) / f64::from(self.held_peak)
+        } else {
+            1.0
+        };
+        let old_gain = self.gain_ring[self.delay_pos];
+        self.gain_ring[self.delay_pos] = req_gain;
+        self.gain_sum += req_gain - old_gain;
+        if req_gain >= 1.0 {
+            self.unity_streak = (self.unity_streak + 1).min(LOOKAHEAD_FRAMES);
+        } else {
+            self.unity_streak = 0;
+        }
+
+        self.delay_pos = (self.delay_pos + 1) % LOOKAHEAD_FRAMES;
+        self.sample_index = self.sample_index.wrapping_add(1);
+        (out_l, out_r)
     }
 }
 
 pub struct DspProcessor {
     sample_rate: f32,
     eq_enabled: bool,
-    eq_preamp: f32,
+    eq_preamp: f64,
     bands: [Biquad; EQ_BANDS_COUNT],
     active_bands: Vec<usize>,
     /// Smoothly ramped volume gain (10 ms ramp)
@@ -340,8 +494,10 @@ pub struct DspProcessor {
     /// Instant 8 ms pause/play envelope (0.0 = paused, 1.0 = playing)
     play_env: f32,
     play_target: f32,
-    /// Stereo-linked transparent peak limiter gain (1.0 when below -0.13 dBFS).
-    limiter_gain: f32,
+    /// Counts silent frames after `play_env` reaches 0 so the 2 ms lookahead tail flushes cleanly.
+    silent_tail_frames: usize,
+    /// Stereo-linked transparent 2 ms lookahead brickwall peak limiter.
+    limiter: LookaheadLimiter,
     /// Fractional accumulator for source-frame position tracking under non-1.0 playback speed.
     source_frame_accum: f64,
 }
@@ -359,7 +515,8 @@ impl DspProcessor {
             target_gain: gain,
             play_env: 0.0,
             play_target: 0.0,
-            limiter_gain: 1.0,
+            silent_tail_frames: LOOKAHEAD_FRAMES,
+            limiter: LookaheadLimiter::new(),
             source_frame_accum: 0.0,
         }
     }
@@ -367,7 +524,18 @@ impl DspProcessor {
     /// Reset the play/pause fade envelope and peak limiter so route/track switches fade in cleanly.
     pub fn reset_play_env(&mut self) {
         self.play_env = 0.0;
-        self.limiter_gain = 1.0;
+        self.silent_tail_frames = LOOKAHEAD_FRAMES;
+        self.limiter.reset();
+    }
+
+    /// Clear all stateful DSP buffers (EQ biquads, lookahead limiter delay, source frame fraction)
+    /// on seek or track-switch flush so no stale audio tail ever leaks across boundaries.
+    pub fn reset_for_flush(&mut self) {
+        self.source_frame_accum = 0.0;
+        self.limiter.reset();
+        for b in &mut self.bands {
+            b.reset_state();
+        }
     }
 
     pub fn set_volume(&mut self, vol: f32, muted: bool) {
@@ -376,6 +544,9 @@ impl DspProcessor {
 
     pub fn set_playing(&mut self, playing: bool) {
         self.play_target = if playing { 1.0 } else { 0.0 };
+        if playing {
+            self.silent_tail_frames = 0;
+        }
     }
 
     pub fn apply_eq(&mut self, eq: &EqSettings) {
@@ -385,7 +556,7 @@ impl DspProcessor {
         } else {
             0.0
         };
-        self.eq_preamp = 10f32.powf(preamp_db / 20.0);
+        self.eq_preamp = 10f64.powf(f64::from(preamp_db) / 20.0);
 
         let gains = eq.normalized_gains();
         self.active_bands.clear();
@@ -399,7 +570,9 @@ impl DspProcessor {
     }
 
     pub fn is_effectively_silent(&self) -> bool {
-        self.play_target == 0.0 && self.play_env < 0.0002
+        self.play_target == 0.0
+            && self.play_env < 0.0002
+            && self.silent_tail_frames >= LOOKAHEAD_FRAMES
     }
 
     /// Convert consumed output frames into whole source track frames at `speed`,
@@ -415,33 +588,44 @@ impl DspProcessor {
         self.source_frame_accum = 0.0;
     }
 
-    /// Stage 1: Apply 32-band EQ + preamp in-place (pre-volume, so spectrum metering reflects EQ).
+    #[inline]
+    fn is_eq_active(&self) -> bool {
+        self.eq_enabled && (!self.active_bands.is_empty() || (self.eq_preamp - 1.0).abs() > 1e-4)
+    }
+
+    /// Stage 1: Apply 32-band `f64` EQ + preamp in-place (pre-volume, so spectrum metering reflects EQ).
     pub fn apply_eq_interleaved(&mut self, samples: &mut [f32]) {
-        let run_eq =
-            self.eq_enabled && (!self.active_bands.is_empty() || (self.eq_preamp - 1.0).abs() > 1e-4);
-        if !run_eq {
+        if !self.is_eq_active() {
             return;
         }
         for frame in samples.as_chunks_mut::<2>().0 {
-            let mut l = frame[0] * self.eq_preamp;
-            let mut r = frame[1] * self.eq_preamp;
+            let mut l = f64::from(frame[0]) * self.eq_preamp;
+            let mut r = f64::from(frame[1]) * self.eq_preamp;
             for &idx in &self.active_bands {
                 let (nl, nr) = self.bands[idx].process_stereo(l, r);
                 l = nl;
                 r = nr;
             }
-            frame[0] = l;
-            frame[1] = r;
+            frame[0] = l as f32;
+            frame[1] = r as f32;
         }
     }
 
-    /// Stage 2: Apply smooth 10 ms volume ramp, 8 ms play/pause envelope, and transparent
-    /// stereo-linked peak limiting (0.000% THD below -0.13 dBFS, clean gain reduction on overdrive).
+    /// Stage 2: Apply smooth 10 ms volume ramp, 8 ms play/pause envelope, and transparent 2 ms
+    /// stereo-linked lookahead peak limiting (0.000% THD up to 0.0 dBFS with EQ off, clean
+    /// zero-corner gain reduction on AAC/MP3 overshoots and heavy EQ overdrive).
     pub fn apply_output_gain(&mut self, samples: &mut [f32]) {
         let vol_step = 1.0 / (self.sample_rate * 0.010).max(1.0);
         let env_step = 1.0 / (self.sample_rate * 0.008).max(1.0);
+        let hold_frames = (self.sample_rate * LIMITER_HOLD_SECS).round().max(1.0) as u32;
         let release_coeff =
             1.0 - (-1.0 / (self.sample_rate * LIMITER_RELEASE_SECS).max(1.0)).exp();
+        let eq_active = self.is_eq_active();
+        let threshold = if eq_active {
+            EQ_LIMITER_THRESHOLD
+        } else {
+            TRANSPARENT_LIMITER_THRESHOLD
+        };
 
         for frame in samples.as_chunks_mut::<2>().0 {
             let diff_g = self.target_gain - self.current_gain;
@@ -458,41 +642,35 @@ impl DspProcessor {
                 self.play_env += diff_e.signum() * env_step;
             }
 
+            if self.play_target == 0.0 && self.play_env < 0.0002 {
+                self.silent_tail_frames = (self.silent_tail_frames + 1).min(LOOKAHEAD_FRAMES);
+            } else {
+                self.silent_tail_frames = 0;
+            }
+
             let total_gain = self.current_gain * self.play_env;
-            let l = frame[0] * total_gain;
-            let r = frame[1] * total_gain;
-            if !l.is_finite() || !r.is_finite() {
-                frame[0] = 0.0;
-                frame[1] = 0.0;
-                continue;
-            }
-
-            let peak = l.abs().max(r.abs());
-            let needed = if peak > LIMITER_THRESHOLD {
-                LIMITER_THRESHOLD / peak
+            let raw_l = frame[0] * total_gain;
+            let raw_r = frame[1] * total_gain;
+            let (in_l, in_r) = if raw_l.is_finite() && raw_r.is_finite() {
+                (raw_l, raw_r)
             } else {
-                1.0
+                (0.0, 0.0)
             };
-            if needed < self.limiter_gain {
-                self.limiter_gain = needed;
-            } else if self.limiter_gain < 1.0 {
-                self.limiter_gain += (needed - self.limiter_gain) * release_coeff;
-                if needed >= 1.0 && (1.0 - self.limiter_gain) < 1e-5 {
-                    self.limiter_gain = 1.0;
-                }
-            }
 
-            if self.limiter_gain == 1.0 {
-                frame[0] = l;
-                frame[1] = r;
-            } else {
-                frame[0] = soft_limit(l * self.limiter_gain);
-                frame[1] = soft_limit(r * self.limiter_gain);
-            }
+            let (out_l, out_r) = self.limiter.process_frame(
+                in_l,
+                in_r,
+                threshold,
+                eq_active,
+                hold_frames,
+                release_coeff,
+            );
+            frame[0] = out_l;
+            frame[1] = out_r;
         }
     }
 
-    /// Process interleaved stereo f32 frames in-place with EQ, smooth volume/pause ramps, and soft-clip safety.
+    /// Process interleaved stereo f32 frames in-place with EQ, smooth volume/pause ramps, and lookahead limiting.
     pub fn process_interleaved(&mut self, samples: &mut [f32]) {
         self.apply_eq_interleaved(samples);
         self.apply_output_gain(samples);
@@ -502,6 +680,7 @@ impl DspProcessor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::f32::consts::PI;
 
     #[test]
     fn test_studio_gain_curve() {
@@ -620,45 +799,58 @@ mod tests {
         let mut warmup = vec![0.0f32; 1024];
         dsp.process_interleaved(&mut warmup);
 
-        // Mastered stereo music with strong -0.2 dBFS peaks (0.977): bass + treble two-tone
-        // must pass completely untouched (0.000% THD, 0.000% IMD, zero stereo shift).
+        // Mastered stereo music hitting full 0.0 dBFS (-1.0 / +1.0, exact 16/24-bit FLAC peaks):
+        // must pass 100% bit-identically untouched after the fixed 2 ms lookahead delay!
         let frames = 2048usize;
-        let mut original = Vec::with_capacity(frames * 2);
+        let mut original = Vec::with_capacity((frames + LOOKAHEAD_FRAMES) * 2);
         for n in 0..frames {
             let t = n as f32 / OUTPUT_SAMPLE_RATE as f32;
-            let l = 0.67 * (2.0 * PI * 60.0 * t).sin() + 0.30 * (2.0 * PI * 3000.0 * t).sin();
-            let r = 0.50 * (2.0 * PI * 110.0 * t).sin() + 0.45 * (2.0 * PI * 5000.0 * t).sin();
+            let l = if n == 500 {
+                -1.0
+            } else if n == 501 {
+                1.0
+            } else {
+                0.70 * (2.0 * PI * 60.0 * t).sin() + 0.30 * (2.0 * PI * 3000.0 * t).sin()
+            };
+            let r = 0.50 * (2.0 * PI * 110.0 * t).sin() + 0.49 * (2.0 * PI * 5000.0 * t).sin();
             original.push(l);
             original.push(r);
         }
+        original.resize((frames + LOOKAHEAD_FRAMES) * 2, 0.0);
         let mut processed = original.clone();
         dsp.process_interleaved(&mut processed);
 
-        let max_err = original
+        let aligned_in = &original[..frames * 2];
+        let aligned_out = &processed[LOOKAHEAD_FRAMES * 2..(frames + LOOKAHEAD_FRAMES) * 2];
+        let max_err = aligned_in
             .iter()
-            .zip(processed.iter())
+            .zip(aligned_out.iter())
             .map(|(a, b)| (a - b).abs())
             .fold(0.0f32, f32::max);
-        assert!(
-            max_err < 1e-6,
-            "expected transparent pass-through up to -0.13 dBFS, got max_err={max_err}"
+        assert_eq!(
+            max_err, 0.0,
+            "expected bit-exact pass-through up to 0.0 dBFS, got max_err={max_err}"
         );
     }
 
     #[test]
     fn test_stereo_linked_limiter_preserves_pan_and_low_thd_under_eq_overdrive() {
         let mut dsp = DspProcessor::new(OUTPUT_SAMPLE_RATE, 1.0);
+        let mut eq = EqSettings::flat();
+        eq.enabled = true;
+        eq.preamp_db = 6.0;
+        dsp.apply_eq(&eq);
         dsp.set_playing(true);
 
-        // Warm up envelope + let limiter settle on an asymmetric +6 dBFS stereo sine
-        // (left = 2.0, right = 1.0 -> L/R ratio must remain 2:1!).
-        let warmup_frames = 4096usize;
-        let eval_frames = 4096usize;
+        // Warm up envelope + let lookahead limiter settle on an asymmetric 50 Hz +6 dBFS stereo bass
+        // (left = 1.0 * +6 dB = 2.0, right = 0.5 * +6 dB = 1.0 -> L/R ratio must remain 2:1!).
+        let warmup_frames = 4800usize;
+        let eval_frames = 4800usize; // exact 5 cycles of 50 Hz at 48 kHz
         let mut buf = Vec::with_capacity((warmup_frames + eval_frames) * 2);
         for n in 0..(warmup_frames + eval_frames) {
-            let s = (2.0 * PI * 16.0 * n as f32 / eval_frames as f32).sin();
-            buf.push(2.0 * s);
-            buf.push(1.0 * s);
+            let s = (2.0 * PI * 50.0 * n as f32 / OUTPUT_SAMPLE_RATE as f32).sin();
+            buf.push(s);
+            buf.push(0.5 * s);
         }
         dsp.process_interleaved(&mut buf);
 
@@ -674,13 +866,13 @@ mod tests {
         // Stereo-linked limiting preserves exact 2:1 channel ratio
         let ratio = peak_l / peak_r.max(1e-6);
         assert!(
-            (ratio - 2.0).abs() < 0.02,
-            "stereo-linked limiter must preserve L/R balance (expected ~2.0, got {ratio:.3})"
+            (ratio - 2.0).abs() < 0.01,
+            "stereo-linked limiter must preserve L/R balance (expected ~2.0, got {ratio:.4})"
         );
 
-        // Verify low THD (< 1.5%, compared to >23% with a memoryless 0.78 tanh waveshaper!)
+        // With 2 ms lookahead + 25 ms peak hold, 50 Hz bass overdrive has ultra-low THD (< 0.1%)
         let dft_mag = |harmonic: usize| -> f32 {
-            let k = harmonic * 16;
+            let k = harmonic * 5;
             let mut re = 0.0f32;
             let mut im = 0.0f32;
             for (n, frame) in tail.as_chunks::<2>().0.iter().enumerate() {
@@ -691,11 +883,122 @@ mod tests {
             (re * re + im * im).sqrt() * 2.0 / eval_frames as f32
         };
         let f1 = dft_mag(1);
-        let harm_sq: f32 = (2..=9).map(|h| dft_mag(h).powi(2)).sum();
+        let harm_sq: f32 = (2..=40).map(|h| dft_mag(h).powi(2)).sum();
         let thd_pct = 100.0 * harm_sq.sqrt() / f1.max(1e-9);
         assert!(
-            thd_pct < 1.5,
-            "expected clean envelope limiting THD < 1.5% at +6 dBFS overdrive, got {thd_pct:.3}%"
+            thd_pct < 0.1,
+            "expected lookahead limiter 50 Hz THD < 0.1% at +6 dBFS overdrive, got {thd_pct:.4}%"
+        );
+    }
+
+    #[test]
+    fn test_lookahead_limiter_handles_dirac_step_and_aac_overshoot_without_imd() {
+        // 1. Instantaneous Dirac step (0 -> 10.0) must never overshoot 1.0 even on the exact spike sample.
+        let mut dsp = DspProcessor::new(OUTPUT_SAMPLE_RATE, 1.0);
+        dsp.set_playing(true);
+        let mut warmup = vec![0.0f32; 1024];
+        dsp.process_interleaved(&mut warmup);
+
+        let mut impulse = vec![0.0f32; 512 * 2];
+        impulse[100 * 2] = 10.0;
+        impulse[100 * 2 + 1] = -5.0;
+        dsp.process_interleaved(&mut impulse);
+        for (idx, &s) in impulse.iter().enumerate() {
+            assert!(
+                s.is_finite() && s.abs() <= 1.0,
+                "Dirac impulse sample {idx} overshot 1.0: {s}"
+            );
+        }
+
+        // 2. AAC +1.2 dBFS two-tone overshoot (50 Hz bass + 3 kHz vocal) must have < 0.05% IMD sidebands.
+        let mut dsp2 = DspProcessor::new(OUTPUT_SAMPLE_RATE, 1.0);
+        dsp2.set_playing(true);
+        let warmup_frames = 4800usize;
+        let eval_frames = 4800usize;
+        let mut buf = Vec::with_capacity((warmup_frames + eval_frames) * 2);
+        for n in 0..(warmup_frames + eval_frames) {
+            let t = n as f32 / OUTPUT_SAMPLE_RATE as f32;
+            let s = 0.85 * (2.0 * PI * 50.0 * t).sin() + 0.30 * (2.0 * PI * 3000.0 * t).sin();
+            buf.push(s);
+            buf.push(s);
+        }
+        dsp2.process_interleaved(&mut buf);
+        let tail = &buf[warmup_frames * 2..];
+        let dft_bin = |freq_hz: usize| -> f32 {
+            let k = freq_hz / 10;
+            let mut re = 0.0f32;
+            let mut im = 0.0f32;
+            for (n, frame) in tail.as_chunks::<2>().0.iter().enumerate() {
+                let ang = 2.0 * PI * (k * n) as f32 / eval_frames as f32;
+                re += frame[0] * ang.cos();
+                im += frame[0] * ang.sin();
+            }
+            (re * re + im * im).sqrt() * 2.0 / eval_frames as f32
+        };
+        let main_3k = dft_bin(3000);
+        let side = (dft_bin(2900).powi(2)
+            + dft_bin(3100).powi(2)
+            + dft_bin(2950).powi(2)
+            + dft_bin(3050).powi(2))
+        .sqrt();
+        let imd_pct = 100.0 * side / main_3k.max(1e-9);
+        assert!(
+            imd_pct < 0.05,
+            "expected < 0.05% vocal IMD under +1.2 dBFS AAC overshoot, got {imd_pct:.4}%"
+        );
+    }
+
+    #[test]
+    fn test_f64_subbass_biquad_has_clean_noise_floor_and_resets_on_flush() {
+        let mut dsp = DspProcessor::new(OUTPUT_SAMPLE_RATE, 1.0);
+        let mut eq = EqSettings::flat();
+        eq.enabled = true;
+        eq.set_gain(0, 6.0); // 16 Hz +6 dB
+        dsp.apply_eq(&eq);
+        dsp.set_playing(true);
+
+        // Excite 16 Hz filter (tau ≈ 121 ms) until steady state and verify exact +6.0 dB gain.
+        let sr = OUTPUT_SAMPLE_RATE as f32;
+        let frames = OUTPUT_SAMPLE_RATE as usize * 3;
+        let mut sub = Vec::with_capacity(frames * 2);
+        for n in 0..frames {
+            let s = 0.1 * (2.0 * PI * 16.0 * n as f32 / sr).sin();
+            sub.push(s);
+            sub.push(s);
+        }
+        dsp.process_interleaved(&mut sub);
+        let steady_peak = sub[(OUTPUT_SAMPLE_RATE as usize * 2) * 2..]
+            .iter()
+            .map(|v| v.abs())
+            .fold(0.0f32, f32::max);
+        let gain_db = 20.0 * (steady_peak / 0.1).log10();
+        assert!(
+            (gain_db - 6.0).abs() < 0.05,
+            "expected accurate +6.0 dB gain at 16 Hz in f64 biquad, got {gain_db:+.3} dB"
+        );
+
+        // After 3 s of silence (~25 time constants), f64 TDF-II decays cleanly below -140 dB
+        // without the limit-cycle rumble floor seen in f32 sub-bass biquads.
+        let mut silence = vec![0.0f32; frames * 2];
+        dsp.process_interleaved(&mut silence);
+        let tail_peak = silence[(frames - 2048) * 2..]
+            .iter()
+            .map(|v| v.abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            tail_peak < 1e-7,
+            "expected clean f64 sub-bass decay without limit-cycle noise, got {tail_peak:.2e}"
+        );
+
+        // Flush reset must immediately silence active biquad & lookahead delay states so the
+        // ~0.5 s natural 16 Hz ring never bleeds across track switches or seeks.
+        dsp.process_interleaved(&mut sub[..OUTPUT_SAMPLE_RATE as usize * 2]);
+        dsp.reset_for_flush();
+        let mut post_flush = vec![0.0f32; 512 * 2];
+        dsp.process_interleaved(&mut post_flush);
+        assert!(
+            post_flush.iter().all(|&s| s == 0.0),
+            "reset_for_flush must discard biquad and lookahead history completely"
         );
     }
 }

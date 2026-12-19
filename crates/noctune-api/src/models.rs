@@ -51,6 +51,15 @@ impl AudioQuality {
     pub fn api_str(self) -> &'static str {
         match self {
             Self::Lossless => "lossless",
+            Self::High => "hq",
+            Self::Standard => "nq",
+        }
+    }
+
+    /// Lower-tier API quality string used only if the primary request fails.
+    pub fn fallback_api_str(self) -> &'static str {
+        match self {
+            Self::Lossless => "lossless",
             Self::High => "nq",
             Self::Standard => "lq",
         }
@@ -61,8 +70,7 @@ impl AudioQuality {
     pub fn codecs(self) -> &'static [&'static str] {
         match self {
             Self::Lossless => &["flac", "flac-mp4", "aac-mp4", "aac", "mp3"],
-            Self::High => &["aac-mp4", "aac", "mp3"],
-            Self::Standard => &["aac-mp4", "aac", "mp3"],
+            Self::High | Self::Standard => &["aac-mp4", "aac", "mp3"],
         }
     }
 
@@ -1678,6 +1686,13 @@ mod tests {
 
     #[test]
     fn audio_quality_excludes_he_aac_from_primary_codecs() {
+        assert_eq!(super::AudioQuality::Lossless.api_str(), "lossless");
+        assert_eq!(super::AudioQuality::High.api_str(), "hq");
+        assert_eq!(super::AudioQuality::Standard.api_str(), "nq");
+        assert_eq!(super::AudioQuality::Lossless.fallback_api_str(), "lossless");
+        assert_eq!(super::AudioQuality::High.fallback_api_str(), "nq");
+        assert_eq!(super::AudioQuality::Standard.fallback_api_str(), "lq");
+
         for q in [
             super::AudioQuality::Lossless,
             super::AudioQuality::High,

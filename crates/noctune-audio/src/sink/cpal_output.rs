@@ -1,4 +1,8 @@
-use super::{OutputShared, render_audio_block, render_engine_frames};
+#[cfg(any(not(target_os = "android"), test))]
+use super::{render_audio_block, render_engine_frames};
+#[cfg(target_os = "android")]
+use super::{render_audio_block_blocking, render_engine_frames_blocking};
+use super::OutputShared;
 use crate::dsp::OUTPUT_SAMPLE_RATE;
 use anyhow::Result;
 use ringbuf::HeapCons;
@@ -55,14 +59,42 @@ impl CpalOutput {
         })
     }
 
+    #[cfg(any(target_os = "android", test))]
+    pub(super) fn reset(&mut self) {
+        if let Some(ref mut rate) = self.converter {
+            rate.filter.reset();
+        }
+    }
+
+    #[cfg(any(not(target_os = "android"), test))]
     pub(super) fn render(
         &mut self,
         cons: &mut HeapCons<f32>,
         shared: &OutputShared,
         data: &mut [f32],
     ) {
+        self.render_inner(cons, shared, data, false);
+    }
+
+    #[cfg(target_os = "android")]
+    pub(super) fn render_blocking(
+        &mut self,
+        cons: &mut HeapCons<f32>,
+        shared: &OutputShared,
+        data: &mut [f32],
+    ) {
+        self.render_inner(cons, shared, data, true);
+    }
+
+    fn render_inner(
+        &mut self,
+        cons: &mut HeapCons<f32>,
+        shared: &OutputShared,
+        data: &mut [f32],
+        blocking: bool,
+    ) {
         if self.converter.is_none() && self.channels == 2 {
-            render_audio_block(cons, shared, data);
+            render_block(cons, shared, data, blocking);
             return;
         }
 
@@ -73,7 +105,7 @@ impl CpalOutput {
                 continue;
             }
             if let Some(rate) = &mut self.converter {
-                if rate.convert(cons, shared, frames).is_err() {
+                if rate.convert(cons, shared, frames, blocking).is_err() {
                     // A callback must deliver initialized data even on a filter error.
                     rate.filter.reset();
                     chunk.fill(0.0);
@@ -88,7 +120,7 @@ impl CpalOutput {
                 }
             } else {
                 let mut stereo = [0.0; BLOCK * 2];
-                render_audio_block(cons, shared, &mut stereo[..frames * 2]);
+                render_block(cons, shared, &mut stereo[..frames * 2], blocking);
                 for (dst, &[l, r]) in chunk
                     .chunks_exact_mut(self.channels)
                     .zip(stereo.as_chunks::<2>().0)
@@ -98,6 +130,48 @@ impl CpalOutput {
             }
         }
     }
+}
+
+#[cfg(target_os = "android")]
+fn render_block(
+    cons: &mut HeapCons<f32>,
+    shared: &OutputShared,
+    data: &mut [f32],
+    _blocking: bool,
+) {
+    render_audio_block_blocking(cons, shared, data);
+}
+
+#[cfg(not(target_os = "android"))]
+fn render_block(
+    cons: &mut HeapCons<f32>,
+    shared: &OutputShared,
+    data: &mut [f32],
+    _blocking: bool,
+) {
+    render_audio_block(cons, shared, data);
+}
+
+#[cfg(target_os = "android")]
+fn render_frames(
+    cons: &mut HeapCons<f32>,
+    shared: &OutputShared,
+    stereo: &mut [f32],
+    flushed: bool,
+    _blocking: bool,
+) {
+    render_engine_frames_blocking(cons, shared, stereo, flushed);
+}
+
+#[cfg(not(target_os = "android"))]
+fn render_frames(
+    cons: &mut HeapCons<f32>,
+    shared: &OutputShared,
+    stereo: &mut [f32],
+    flushed: bool,
+    _blocking: bool,
+) {
+    render_engine_frames(cons, shared, stereo, flushed);
 }
 
 fn write_frame(dst: &mut [f32], l: f32, r: f32) {
@@ -118,6 +192,7 @@ impl DeviceRate {
         cons: &mut HeapCons<f32>,
         shared: &OutputShared,
         frames: usize,
+        blocking: bool,
     ) -> rubato::ResampleResult<()> {
         // Reset the filter and the engine on the same seek/track-change boundary.
         let flushed = shared.flush_requested.swap(false, Ordering::AcqRel);
@@ -129,7 +204,7 @@ impl DeviceRate {
         // and run DSP in the engine's 48 kHz clock, never in the device clock.
         let stereo = &mut self.stereo[..2 * self.filter.input_frames_next()];
         if !stereo.is_empty() || flushed {
-            render_engine_frames(cons, shared, stereo, flushed);
+            render_frames(cons, shared, stereo, flushed, blocking);
         }
         let [left, right] = &mut self.input;
         for (&[l, r], (a, b)) in stereo
@@ -221,6 +296,26 @@ mod tests {
         output.render(&mut cons, &shared, &mut data);
         assert!(data.iter().all(|v| *v == 0.0));
         assert_eq!(shared.played_frames.load(Ordering::Relaxed), position);
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_reset_clears_sinc_history_after_preconsumed_flush() -> Result<()> {
+        let (mut cons, shared) = source();
+        let mut output = CpalOutput::new(44_100, 2)?;
+        let mut data = [0.0; 1024];
+        output.render(&mut cons, &shared, &mut data);
+        assert!(data.iter().any(|v| v.abs() > 0.01));
+
+        // Simulate Android's flush sequence where `render_audio_block_blocking` consumes
+        // `flush_requested` first, then `output.reset()` clears the sinc filter history.
+        shared.flush_requested.store(true, Ordering::Release);
+        render_audio_block(&mut cons, &shared, &mut []);
+        assert!(!shared.flush_requested.load(Ordering::Acquire));
+        output.reset();
+
+        output.render(&mut cons, &shared, &mut data);
+        assert!(data.iter().all(|v| *v == 0.0));
         Ok(())
     }
 
