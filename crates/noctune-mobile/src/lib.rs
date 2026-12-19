@@ -1,6 +1,7 @@
 pub use makepad_widgets;
 
 pub mod gestures;
+pub mod live_activity_wire;
 mod login;
 pub mod app;
 pub mod metrics;

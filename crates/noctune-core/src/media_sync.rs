@@ -5,7 +5,138 @@ use noctune_audio::AudioCommand;
 use noctune_cache::RepeatMode;
 #[cfg(any(target_os = "android", target_os = "ios"))]
 use noctune_os_media::{mobile_bridge, MobileCommand, MobileMediaItem, MobilePlaybackSnapshot};
-use noctune_os_media::{DiscordPresence, MediaEvent, MediaStateSnapshot, PlaybackStatus};
+use noctune_os_media::{
+    mobile_bridge as la_bridge, DiscordPresence, LiveActivitySnapshot, MediaEvent,
+    MediaStateSnapshot, PlaybackStatus,
+};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct LiveActivitySyncState {
+    snap: LiveActivitySnapshot,
+    pushed_at: Instant,
+}
+
+pub(crate) fn truncate_utf8_chars(s: &str, max_chars: usize) -> String {
+    let trimmed = s.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_owned();
+    }
+    if max_chars <= 1 {
+        return trimmed.chars().take(max_chars).collect();
+    }
+    let mut out: String = trimmed.chars().take(max_chars - 1).collect();
+    out.push('…');
+    out
+}
+
+pub(crate) fn active_lyric_pair(
+    lyrics: &noctune_api::TrackLyrics,
+    effective_pos_secs: f64,
+) -> (String, String) {
+    if !lyrics.synced || lyrics.lines.is_empty() {
+        return (String::new(), String::new());
+    }
+    let pos = if effective_pos_secs.is_finite() {
+        effective_pos_secs.max(0.0)
+    } else {
+        0.0
+    };
+    let mut active_idx: Option<usize> = None;
+    for (i, line) in lyrics.lines.iter().enumerate() {
+        if line.time_secs <= pos + 0.08 {
+            active_idx = Some(i);
+        } else {
+            break;
+        }
+    }
+    let Some(idx) = active_idx else {
+        let upcoming = lyrics
+            .lines
+            .iter()
+            .map(|l| l.text.trim())
+            .find(|t| !t.is_empty())
+            .unwrap_or("");
+        return (String::new(), upcoming.to_owned());
+    };
+    let cur = lyrics
+        .lines
+        .get(idx)
+        .map(|l| l.text.trim())
+        .unwrap_or("")
+        .to_owned();
+    let next = lyrics
+        .lines
+        .iter()
+        .skip(idx + 1)
+        .map(|l| l.text.trim())
+        .find(|t| !t.is_empty())
+        .unwrap_or("")
+        .to_owned();
+    (cur, next)
+}
+
+pub(crate) fn build_live_activity_mode_tag(
+    dj_mixing: bool,
+    dj_enabled: bool,
+    jam: &crate::jam::JamSnapshot,
+    wave_active: bool,
+) -> String {
+    if dj_mixing {
+        return "DJ · MIX".into();
+    }
+    if jam.role != crate::jam::JamRole::Off {
+        if jam.peer_count > 0 {
+            return format!("JAM · {}", jam.peer_count);
+        }
+        return "JAM".into();
+    }
+    if dj_enabled {
+        return "DJ".into();
+    }
+    if wave_active {
+        return "ВОЛНА".into();
+    }
+    String::new()
+}
+
+pub(crate) fn should_push_live_activity(
+    prev: Option<&LiveActivitySyncState>,
+    next: &LiveActivitySnapshot,
+    now: Instant,
+) -> bool {
+    let Some(prev) = prev else {
+        return true;
+    };
+    let p = &prev.snap;
+    if p.active != next.active
+        || p.track_id != next.track_id
+        || p.title != next.title
+        || p.artist != next.artist
+        || p.is_playing != next.is_playing
+        || p.is_liked != next.is_liked
+        || p.lyric_current != next.lyric_current
+        || p.lyric_next != next.lyric_next
+        || p.quality_badge != next.quality_badge
+        || p.mode_tag != next.mode_tag
+        || p.bpm != next.bpm
+        || p.accent_hex != next.accent_hex
+        || p.secondary_hex != next.secondary_hex
+        || p.cover_path != next.cover_path
+        || (p.duration_secs - next.duration_secs).abs() > 0.5
+        || (p.playback_speed - next.playback_speed).abs() > 0.01
+    {
+        return true;
+    }
+    if next.is_playing {
+        let rate = next.playback_speed.clamp(0.25, 4.0);
+        let expected = p.elapsed_secs + prev.pushed_at.elapsed().as_secs_f64() * rate;
+        let _ = now;
+        (next.elapsed_secs - expected).abs() > 1.5
+    } else {
+        (next.elapsed_secs - p.elapsed_secs).abs() > 0.5
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct MprisFingerprint {
@@ -523,6 +654,7 @@ impl PlayerCore {
                 self.push_mpris_now().await;
             }
         }
+        self.sync_live_activity();
         snap.is_playing
             || snap.is_buffering
             || load_busy
@@ -705,6 +837,189 @@ impl PlayerCore {
             mobile_bridge::notify_playback_service_if_alive();
         }
         self.os_media.update(mpris).await;
+        self.sync_live_activity();
+    }
+
+    pub(crate) fn sync_live_activity(&self) {
+        if !la_bridge::has_live_activity_hooks() {
+            return;
+        }
+        let (enabled, track_info, is_playing, is_liked, elapsed_raw, duration_raw, speed_raw, lyrics_offset_ms, quality_badge, mode_tag, bpm, cover_path) = {
+            let st = self.state.read();
+            let enabled = st.settings.ios_live_activity;
+            let track_info = st.current_track.as_ref().map(|t| {
+                (t.id.clone(), t.display_title(), t.artist_names())
+            });
+            let is_liked = st
+                .current_track
+                .as_ref()
+                .is_some_and(|t| st.liked_ids.contains(&t.id));
+            let mode_tag = build_live_activity_mode_tag(
+                st.dj_mixing,
+                st.dj_enabled,
+                &st.jam,
+                st.wave_active,
+            );
+            let bpm = st
+                .current_track
+                .as_ref()
+                .and_then(|t| {
+                    st.dj_analyses
+                        .get(&t.id)
+                        .map(|a| a.bpm)
+                        .or_else(|| st.wave_track_params.get(&t.id).and_then(|p| p.bpm))
+                })
+                .filter(|b| b.is_finite() && *b > 0.0 && *b < 400.0)
+                .map(|b| b.round() as u16)
+                .unwrap_or(0);
+            let cover_path = st
+                .current_cover_path
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default();
+            (
+                enabled,
+                track_info,
+                st.is_playing,
+                is_liked,
+                st.position_secs,
+                st.duration_secs,
+                st.playback_speed as f64,
+                st.settings.mobile_lyrics_offset_ms,
+                st.quality_badge.clone(),
+                mode_tag,
+                bpm,
+                cover_path,
+            )
+        };
+
+        let Some((track_id, title, artist)) = track_info.filter(|_| enabled) else {
+            let was_active = {
+                let mut prev = self.last_live_activity.lock();
+                let active = prev.as_ref().is_some_and(|s| s.snap.active);
+                *prev = None;
+                active
+            };
+            if was_active {
+                la_bridge::end_live_activity(true);
+            }
+            return;
+        };
+
+        if !track_id.is_empty() && !track_id.starts_with("generative:") {
+            let should_fetch = {
+                let mut req = self.live_lyrics_requested.write();
+                if req.as_deref() != Some(track_id.as_str()) {
+                    *req = Some(track_id.clone());
+                    true
+                } else {
+                    false
+                }
+            };
+            if should_fetch {
+                {
+                    let mut cur = self.live_lyrics.write();
+                    if cur.as_ref().is_some_and(|l| l.track_id != track_id) {
+                        *cur = None;
+                    }
+                }
+                if let Some(cli) = self.client() {
+                    let tid = track_id.clone();
+                    let lyrics_slot = Arc::clone(&self.live_lyrics);
+                    let state_slot = Arc::clone(&self.state);
+                    let wake = Arc::clone(&self.tick_wake);
+                    self.rt_handle.spawn(async move {
+                        if let Ok(lyr) = cli.get_lyrics(&tid).await {
+                            let still_cur = state_slot
+                                .read()
+                                .current_track
+                                .as_ref()
+                                .is_some_and(|t| t.id == tid);
+                            if still_cur {
+                                *lyrics_slot.write() = Some(lyr);
+                                wake.notify_one();
+                            }
+                        }
+                    });
+                }
+            }
+        }
+
+        let safe_duration = if duration_raw.is_finite() && duration_raw > 0.0 {
+            duration_raw
+        } else {
+            0.0
+        };
+        let safe_elapsed = if elapsed_raw.is_finite() && elapsed_raw > 0.0 {
+            if safe_duration > 0.0 {
+                elapsed_raw.min(safe_duration)
+            } else {
+                elapsed_raw
+            }
+        } else {
+            0.0
+        };
+        let safe_speed = if speed_raw.is_finite() {
+            speed_raw.clamp(0.25, 4.0)
+        } else {
+            1.0
+        };
+        let now_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(0.0);
+        let anchor_epoch_secs = if is_playing && safe_duration > 0.0 {
+            now_unix - (safe_elapsed / safe_speed)
+        } else {
+            0.0
+        };
+        let effective_pos = (safe_elapsed - (lyrics_offset_ms as f64 / 1000.0)).max(0.0);
+        let (lyric_current, lyric_next) = self
+            .live_lyrics
+            .read()
+            .as_ref()
+            .filter(|l| l.track_id == track_id)
+            .map(|l| active_lyric_pair(l, effective_pos))
+            .unwrap_or_default();
+        let (accent_hex, secondary_hex) = *self.live_activity_accent.read();
+
+        let snap = LiveActivitySnapshot {
+            active: true,
+            track_id,
+            title: truncate_utf8_chars(&title, 96),
+            artist: truncate_utf8_chars(&artist, 96),
+            is_playing,
+            is_liked,
+            duration_secs: safe_duration,
+            elapsed_secs: safe_elapsed,
+            anchor_epoch_secs,
+            playback_speed: safe_speed,
+            lyric_current: truncate_utf8_chars(&lyric_current, 120),
+            lyric_next: truncate_utf8_chars(&lyric_next, 100),
+            quality_badge: truncate_utf8_chars(&quality_badge, 24),
+            mode_tag: truncate_utf8_chars(&mode_tag, 24),
+            bpm,
+            accent_hex,
+            secondary_hex,
+            cover_path,
+        };
+
+        let now = Instant::now();
+        let should_push = {
+            let mut prev = self.last_live_activity.lock();
+            if should_push_live_activity(prev.as_ref(), &snap, now) {
+                *prev = Some(LiveActivitySyncState {
+                    snap: snap.clone(),
+                    pushed_at: now,
+                });
+                true
+            } else {
+                false
+            }
+        };
+        if should_push {
+            la_bridge::update_live_activity(&snap);
+        }
     }
 
     /// Refresh the Android Auto / CarPlay browse tree from the current in-memory library & queue.
@@ -1007,5 +1322,63 @@ mod tests {
             enrich_quality_badge("", "OPUS").as_deref(),
             Some("OPUS")
         );
+    }
+
+    #[test]
+    fn live_activity_helpers_handle_utf8_lyrics_modes_and_throttling() {
+        use super::{
+            active_lyric_pair, build_live_activity_mode_tag, should_push_live_activity,
+            truncate_utf8_chars, LiveActivitySyncState,
+        };
+        use crate::jam::{JamRole, JamSnapshot};
+        use noctune_api::{LyricLine, TrackLyrics};
+        use noctune_os_media::LiveActivitySnapshot;
+        use std::time::{Duration, Instant};
+
+        assert_eq!(truncate_utf8_chars("Привет, мир!", 7), "Привет…");
+        assert_eq!(truncate_utf8_chars("Коротко", 10), "Коротко");
+
+        let lyrics = TrackLyrics {
+            track_id: "1".into(),
+            synced: true,
+            lines: vec![
+                LyricLine { time_secs: 5.0, text: "Первая".into() },
+                LyricLine { time_secs: 10.0, text: "   ".into() },
+                LyricLine { time_secs: 12.0, text: "Вторая".into() },
+                LyricLine { time_secs: 20.0, text: "Финал".into() },
+            ],
+            writers: vec![],
+        };
+        assert_eq!(active_lyric_pair(&lyrics, 1.0), ("".into(), "Первая".into()));
+        assert_eq!(active_lyric_pair(&lyrics, 6.0), ("Первая".into(), "Вторая".into()));
+        assert_eq!(active_lyric_pair(&lyrics, 21.0), ("Финал".into(), "".into()));
+        let unsynced = TrackLyrics { synced: false, ..lyrics };
+        assert_eq!(active_lyric_pair(&unsynced, 6.0), ("".into(), "".into()));
+
+        let mut jam = JamSnapshot::default();
+        assert_eq!(build_live_activity_mode_tag(true, true, &jam, true), "DJ · MIX");
+        assert_eq!(build_live_activity_mode_tag(false, true, &jam, true), "DJ");
+        assert_eq!(build_live_activity_mode_tag(false, false, &jam, true), "ВОЛНА");
+        jam.role = JamRole::Host;
+        jam.peer_count = 3;
+        assert_eq!(build_live_activity_mode_tag(false, true, &jam, true), "JAM · 3");
+
+        let base = LiveActivitySnapshot {
+            active: true,
+            track_id: "1".into(),
+            is_playing: true,
+            duration_secs: 180.0,
+            elapsed_secs: 10.0,
+            playback_speed: 1.0,
+            ..Default::default()
+        };
+        let now = Instant::now();
+        let prev = LiveActivitySyncState { snap: base.clone(), pushed_at: now - Duration::from_millis(500) };
+        let small_tick = LiveActivitySnapshot { elapsed_secs: 10.5, ..base.clone() };
+        assert!(!should_push_live_activity(Some(&prev), &small_tick, now));
+        let big_seek = LiveActivitySnapshot { elapsed_secs: 25.0, ..base.clone() };
+        assert!(should_push_live_activity(Some(&prev), &big_seek, now));
+        let lyric_change = LiveActivitySnapshot { lyric_current: "Новая".into(), ..small_tick };
+        assert!(should_push_live_activity(Some(&prev), &lyric_change, now));
     }
 }

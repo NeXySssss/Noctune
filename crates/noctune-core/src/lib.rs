@@ -115,6 +115,10 @@ pub struct PlayerCore {
     sync_dirty: Arc<std::sync::atomic::AtomicBool>,
     tick_wake: Arc<tokio::sync::Notify>,
     last_mpris_fp: Arc<parking_lot::Mutex<Option<media_sync::MprisFingerprint>>>,
+    live_lyrics: Arc<RwLock<Option<noctune_api::TrackLyrics>>>,
+    live_lyrics_requested: Arc<RwLock<Option<String>>>,
+    live_activity_accent: Arc<RwLock<(u32, u32)>>,
+    last_live_activity: Arc<parking_lot::Mutex<Option<media_sync::LiveActivitySyncState>>>,
     jam_last_heartbeat_at: Arc<RwLock<Option<std::time::Instant>>>,
     jam_host_was_buffering: Arc<std::sync::atomic::AtomicBool>,
 }
@@ -352,6 +356,10 @@ impl PlayerCore {
             sync_dirty: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             tick_wake: Arc::new(tokio::sync::Notify::new()),
             last_mpris_fp: Arc::new(parking_lot::Mutex::new(None)),
+            live_lyrics: Arc::new(RwLock::new(None)),
+            live_lyrics_requested: Arc::new(RwLock::new(None)),
+            live_activity_accent: Arc::new(RwLock::new((0xFF6B2C, 0x2A140B))),
+            last_live_activity: Arc::new(parking_lot::Mutex::new(None)),
             jam_last_heartbeat_at: Arc::new(RwLock::new(None)),
             jam_host_was_buffering: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         });
@@ -483,6 +491,17 @@ impl PlayerCore {
         });
 
         Ok((core, notify_rx))
+    }
+
+    /// Update the RGB accent palette shown in iOS Live Activities & Dynamic Island.
+    pub fn set_live_activity_accent(&self, accent_rgb: u32, secondary_rgb: u32) {
+        let next = (accent_rgb & 0x00FF_FFFF, secondary_rgb & 0x00FF_FFFF);
+        let mut slot = self.live_activity_accent.write();
+        if *slot != next {
+            *slot = next;
+            drop(slot);
+            self.tick_wake.notify_one();
+        }
     }
 
     pub fn cache(&self) -> &Arc<CacheStore> {

@@ -2869,6 +2869,50 @@ impl App {
                     }
                     self.sync_ui(cx);
                 }
+                crate::qr_scan::PlatformEvent::OpenPlayer => {
+                    if !self.state.auth_visible {
+                        self.state.lyrics_open = false;
+                        screens::player::slide_player(
+                            &self.ui,
+                            cx,
+                            &mut self.state,
+                            &mut self.player_driver,
+                            true,
+                        );
+                        self.sync_ui(cx);
+                    }
+                }
+                crate::qr_scan::PlatformEvent::OpenLyrics => {
+                    if !self.state.auth_visible {
+                        self.state.lyrics_open = true;
+                        screens::player::slide_player(
+                            &self.ui,
+                            cx,
+                            &mut self.state,
+                            &mut self.player_driver,
+                            true,
+                        );
+                        if let Some(core) = runtime::get_core() {
+                            let tid = core
+                                .state
+                                .read()
+                                .current_track
+                                .as_ref()
+                                .map(|t| t.id.clone());
+                            if let Some(tid) = tid {
+                                screens::player::request_lyrics(
+                                    &self.ui,
+                                    cx,
+                                    &mut self.state,
+                                    &mut self.player_driver,
+                                    &core,
+                                    tid,
+                                );
+                            }
+                        }
+                        self.sync_ui(cx);
+                    }
+                }
             }
         }
     }
@@ -3779,6 +3823,12 @@ impl App {
 
         if self.state.apply_palette(&accent_id, &bg_id) {
             screens::apply_palette_all(&self.ui, cx, &self.state.palette);
+            let a = self.state.palette.accent_primary;
+            let to_u8 = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u32;
+            let accent_hex = (to_u8(a.x) << 16) | (to_u8(a.y) << 8) | to_u8(a.z);
+            let secondary_hex =
+                (to_u8(a.x * 0.18) << 16) | (to_u8(a.y * 0.18) << 8) | to_u8(a.z * 0.18);
+            core.set_live_activity_accent(accent_hex, secondary_hex);
         }
 
         self.ui.view(cx, ids!(light_strip)).set_visible(cx, lights);

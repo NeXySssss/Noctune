@@ -192,7 +192,10 @@ pub fn ensure_core_started(storage_root: Option<PathBuf>) {
     }
 
     #[cfg(target_os = "ios")]
-    crate::ios_bridge::init_memory_warning_hook();
+    {
+        crate::ios_bridge::init_memory_warning_hook();
+        crate::ios_bridge::init_live_activity_bridge();
+    }
 
     let rt = tokio_rt();
     rt.spawn(async move {

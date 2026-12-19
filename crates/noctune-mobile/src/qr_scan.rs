@@ -15,6 +15,8 @@ pub enum QrPayload {
 pub enum PlatformEvent {
     QrScanned(String),
     PermissionResult { permission: String, granted: bool },
+    OpenPlayer,
+    OpenLyrics,
 }
 
 static PLATFORM_EVENTS: LazyLock<Mutex<VecDeque<PlatformEvent>>> =

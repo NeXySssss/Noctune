@@ -33,10 +33,11 @@ pub const QUALITIES: [(AudioQuality, &str); 3] = [
     (AudioQuality::Standard, "192 кбит/с"),
 ];
 
-const SWITCH_IDS: [&[LiveId]; 12] = [
+const SWITCH_IDS: [&[LiveId]; 13] = [
     ids!(btn_norm_toggle),
     ids!(pref_uncensor),
     ids!(pref_motion),
+    ids!(pref_ios_live_activity),
     ids!(pref_follow),
     ids!(pref_sync_auto),
     ids!(pref_sync_profile),
@@ -57,7 +58,7 @@ const HEADING_IDS: [&[LiveId]; 6] = [
     ids!(settings_heading_winter),
 ];
 
-const PREF_IDS: [&[LiveId]; 32] = [
+const PREF_IDS: [&[LiveId]; 33] = [
     ids!(pref_sync_mode),
     ids!(pref_sync_paste),
     ids!(pref_sync_auto),
@@ -75,6 +76,7 @@ const PREF_IDS: [&[LiveId]; 32] = [
     ids!(pref_bg),
     ids!(pref_reset_colors),
     ids!(pref_motion),
+    ids!(pref_ios_live_activity),
     ids!(pref_follow),
     ids!(pref_offset),
     ids!(pref_offline),
@@ -345,6 +347,11 @@ script_mod! {
                 pref_col.row.title_col.name.text: "Меньше движения"
                 press_pad.a11y_name: "Меньше движения"
             }
+            pref_ios_live_activity := TogglePreference{
+                visible: false
+                pref_col.row.title_col.name.text: "Dynamic Island и Live Activity"
+                press_pad.a11y_name: "Dynamic Island и Live Activity"
+            }
             motion_hint := Note{
                 visible: false
                 padding: Inset{top: 2 bottom: 4}
@@ -510,6 +517,7 @@ pub(crate) fn sync_preferences(
         (ids!(pref_lights), s.holiday_lights),
         (ids!(pref_cat), s.holiday_cat_repairs),
         (ids!(pref_motion), s.mobile_reduce_motion),
+        (ids!(pref_ios_live_activity), s.ios_live_activity),
         (ids!(pref_follow), s.mobile_follow_lyrics),
         (ids!(pref_stats), s.modules.listening_stats),
         (ids!(pref_ynison), s.ynison_enabled),
@@ -519,6 +527,8 @@ pub(crate) fn sync_preferences(
     ] {
         set_switch_visual(ui, cx, id, enabled);
     }
+    ui.view(cx, ids!(pref_ios_live_activity))
+        .set_visible(cx, cfg!(target_os = "ios"));
 
     ui.label(cx, ids!(motion_hint))
         .set_visible(cx, s.mobile_reduce_motion);
@@ -1172,6 +1182,10 @@ pub(crate) fn handle_actions(
     }
     if tap!(pref_motion) {
         core.mutate_settings(|s| s.mobile_reduce_motion = !s.mobile_reduce_motion);
+        return vec![UiAction::SyncUi];
+    }
+    if tap!(pref_ios_live_activity) {
+        core.mutate_settings(|s| s.ios_live_activity = !s.ios_live_activity);
         return vec![UiAction::SyncUi];
     }
     if tap!(pref_follow) {

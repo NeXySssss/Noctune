@@ -14,6 +14,7 @@ set -euo pipefail
 #   ./scripts/build-ios-linux.sh --debug                # Build debug profile (faster compile)
 #   ./scripts/build-ios-linux.sh --bundle-id <ID>       # Custom CFBundleIdentifier (default: ru.nexys.noctune.ios)
 #   ./scripts/build-ios-linux.sh --out <PATH>           # Custom output .ipa path (default: dist/Noctune-iOS.ipa)
+#   ./scripts/build-ios-linux.sh --live-activity-dir <DIR> # Bundle prebuilt NoctuneLiveActivityHost.framework + NoctuneLiveActivity.appex
 #   ./scripts/build-ios-linux.sh --sdk-root <DIR>       # Override SDK cache dir (default: ~/.local/share/noctune-ios-sdk)
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -31,6 +32,7 @@ SKIP_BUILD=0
 SIGNER="plumesign"
 ANISETTE_URL="${PLUME_ANISETTE_URL:-}"
 UDID=""
+LIVE_ACTIVITY_DIR=""
 OUT_IPA="${ROOT}/dist/Noctune-iOS.ipa"
 
 usage() {
@@ -73,6 +75,10 @@ while [[ $# -gt 0 ]]; do
             ;;
         --out)
             OUT_IPA="${2:?--out requires a path}"
+            shift 2
+            ;;
+        --live-activity-dir)
+            LIVE_ACTIVITY_DIR="${2:?--live-activity-dir requires a directory}"
             shift 2
             ;;
         --sdk-root)
@@ -317,6 +323,43 @@ d["CFBundleSupportedPlatforms"] = ["iPhoneOS"]
 with open(dst_plist, "wb") as f:
     plistlib.dump(d, f, fmt=plistlib.FMT_XML)
 PY
+
+# Optional: stage prebuilt macOS Swift Live Activity host framework & WidgetKit extension
+LA_STAGE_DIR="$LIVE_ACTIVITY_DIR"
+if [[ -z "$LA_STAGE_DIR" && -d "$SDK_ROOT/live-activity" ]]; then
+    LA_STAGE_DIR="$SDK_ROOT/live-activity"
+fi
+if [[ -n "$LA_STAGE_DIR" && -d "$LA_STAGE_DIR/NoctuneLiveActivityHost.framework" && -d "$LA_STAGE_DIR/NoctuneLiveActivity.appex" ]]; then
+    echo "==> Bundling prebuilt Live Activities from $LA_STAGE_DIR..."
+    mkdir -p "$APP_DIR/Frameworks" "$APP_DIR/PlugIns"
+    rm -rf "$APP_DIR/Frameworks/NoctuneLiveActivityHost.framework" "$APP_DIR/PlugIns/NoctuneLiveActivity.appex"
+    cp -R "$LA_STAGE_DIR/NoctuneLiveActivityHost.framework" "$APP_DIR/Frameworks/"
+    cp -R "$LA_STAGE_DIR/NoctuneLiveActivity.appex" "$APP_DIR/PlugIns/"
+    rm -rf "$APP_DIR/Frameworks/NoctuneLiveActivityHost.framework/_CodeSignature"
+    rm -rf "$APP_DIR/PlugIns/NoctuneLiveActivity.appex/_CodeSignature"
+    python3 - "$APP_DIR/Info.plist" "$APP_DIR/PlugIns/NoctuneLiveActivity.appex/Info.plist" "$BUNDLE_ID" <<'PY'
+import os, plistlib, sys
+app_plist, ext_plist, bundle_id = sys.argv[1:]
+if os.path.isfile(ext_plist):
+    with open(app_plist, "rb") as f:
+        app_d = plistlib.load(f)
+    with open(ext_plist, "rb") as f:
+        ext_d = plistlib.load(f)
+    ext_d["CFBundleIdentifier"] = f"{bundle_id}.LiveActivity"
+    if "CFBundleShortVersionString" in app_d:
+        ext_d["CFBundleShortVersionString"] = app_d["CFBundleShortVersionString"]
+    if "CFBundleVersion" in app_d:
+        ext_d["CFBundleVersion"] = app_d["CFBundleVersion"]
+    with open(ext_plist, "wb") as f:
+        plistlib.dump(ext_d, f, fmt=plistlib.FMT_XML)
+PY
+    [[ -f "$APP_DIR/Frameworks/NoctuneLiveActivityHost.framework/NoctuneLiveActivityHost" ]] && \
+        chmod 755 "$APP_DIR/Frameworks/NoctuneLiveActivityHost.framework/NoctuneLiveActivityHost"
+    [[ -f "$APP_DIR/PlugIns/NoctuneLiveActivity.appex/NoctuneLiveActivity" ]] && \
+        chmod 755 "$APP_DIR/PlugIns/NoctuneLiveActivity.appex/NoctuneLiveActivity"
+else
+    echo "    NOTE: Live Activities Swift targets (.framework/.appex) not bundled (build them on macOS via './scripts/build-ios-ipa.sh --xcode' or '--export-live-activity <dir>')."
+fi
 
 # Package .ipa (Payload/Noctune.app) preserving Unix file modes (0755 on executable)
 rm -f "$OUT_IPA"

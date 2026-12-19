@@ -829,7 +829,20 @@ impl PlayerCore {
             return;
         };
         match cli.get_lyrics(&track_id).await {
-            Ok(lyr) => self.emit(CoreNotification::LyricsLoaded(lyr)),
+            Ok(lyr) => {
+                if self
+                    .state
+                    .read()
+                    .current_track
+                    .as_ref()
+                    .is_some_and(|t| t.id == lyr.track_id)
+                {
+                    *self.live_lyrics.write() = Some(lyr.clone());
+                    *self.live_lyrics_requested.write() = Some(lyr.track_id.clone());
+                    self.tick_wake.notify_one();
+                }
+                self.emit(CoreNotification::LyricsLoaded(lyr));
+            }
             Err(e) => self.emit(CoreNotification::LyricsFailed {
                 track_id,
                 error: e.to_string(),

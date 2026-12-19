@@ -63,9 +63,34 @@ struct BridgeState {
     cmd_tx: Option<mpsc::UnboundedSender<MobileCommand>>,
 }
 
+/// Snapshot pushed to iOS `ActivityKit` Live Activities & Dynamic Island (`< 2 KB` wire JSON).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct LiveActivitySnapshot {
+    pub active: bool,
+    pub track_id: String,
+    pub title: String,
+    pub artist: String,
+    pub is_playing: bool,
+    pub is_liked: bool,
+    pub duration_secs: f64,
+    pub elapsed_secs: f64,
+    pub anchor_epoch_secs: f64,
+    pub playback_speed: f64,
+    pub lyric_current: String,
+    pub lyric_next: String,
+    pub quality_badge: String,
+    pub mode_tag: String,
+    pub bpm: u16,
+    pub accent_hex: u32,
+    pub secondary_hex: u32,
+    pub cover_path: String,
+}
+
 static BRIDGE: OnceLock<RwLock<BridgeState>> = OnceLock::new();
 static SERVICE_START_HOOK: OnceLock<fn()> = OnceLock::new();
 static SERVICE_NOTIFY_HOOK: OnceLock<fn()> = OnceLock::new();
+static LIVE_ACTIVITY_UPDATE_HOOK: OnceLock<fn(&LiveActivitySnapshot)> = OnceLock::new();
+static LIVE_ACTIVITY_END_HOOK: OnceLock<fn(bool)> = OnceLock::new();
 
 pub fn set_service_start_hook(hook: fn()) {
     let _ = SERVICE_START_HOOK.set(hook);
@@ -73,6 +98,27 @@ pub fn set_service_start_hook(hook: fn()) {
 
 pub fn set_service_notify_hook(hook: fn()) {
     let _ = SERVICE_NOTIFY_HOOK.set(hook);
+}
+
+pub fn set_live_activity_hooks(update: fn(&LiveActivitySnapshot), end: fn(bool)) {
+    let _ = LIVE_ACTIVITY_UPDATE_HOOK.set(update);
+    let _ = LIVE_ACTIVITY_END_HOOK.set(end);
+}
+
+pub fn has_live_activity_hooks() -> bool {
+    LIVE_ACTIVITY_UPDATE_HOOK.get().is_some() || LIVE_ACTIVITY_END_HOOK.get().is_some()
+}
+
+pub fn update_live_activity(snap: &LiveActivitySnapshot) {
+    if let Some(hook) = LIVE_ACTIVITY_UPDATE_HOOK.get() {
+        hook(snap);
+    }
+}
+
+pub fn end_live_activity(immediate: bool) {
+    if let Some(hook) = LIVE_ACTIVITY_END_HOOK.get() {
+        hook(immediate);
+    }
 }
 
 pub fn request_playback_service_start() {
@@ -191,5 +237,41 @@ pub fn send_command(cmd: MobileCommand) -> bool {
         tx.send(cmd).is_ok()
     } else {
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::LiveActivitySnapshot;
+
+    #[test]
+    fn live_activity_snapshot_defaults_and_roundtrips_json() {
+        let def = LiveActivitySnapshot::default();
+        assert!(!def.active);
+        assert_eq!(def.bpm, 0);
+
+        let snap = LiveActivitySnapshot {
+            active: true,
+            track_id: "42".into(),
+            title: "Тоска".into(),
+            artist: "pyrokinesis".into(),
+            is_playing: true,
+            is_liked: true,
+            duration_secs: 204.5,
+            elapsed_secs: 37.2,
+            anchor_epoch_secs: 1_797_700_000.0,
+            playback_speed: 1.0,
+            lyric_current: "Строка 1".into(),
+            lyric_next: "Строка 2".into(),
+            quality_badge: "FLAC".into(),
+            mode_tag: "JAM · 2".into(),
+            bpm: 128,
+            accent_hex: 0xFF6B2C,
+            secondary_hex: 0x2A140B,
+            cover_path: "/tmp/c.jpg".into(),
+        };
+        let json = serde_json::to_string(&snap).expect("serialize");
+        let back: LiveActivitySnapshot = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(back, snap);
     }
 }

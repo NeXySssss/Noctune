@@ -419,6 +419,7 @@ pub struct AppSettings {
     pub mobile_lyrics_offset_ms: i32,
     #[serde(default)]
     pub mobile_audio_profile: u8,
+    pub ios_live_activity: bool,
     pub last_fireworks_year: Option<i32>,
     pub sidebar_width: f32,
     pub right_panel_width: f32,
@@ -527,6 +528,7 @@ impl Default for AppSettings {
             mobile_follow_lyrics: true,
             mobile_lyrics_offset_ms: 0,
             mobile_audio_profile: if cfg!(any(target_os = "android", target_os = "ios")) { 1 } else { 0 },
+            ios_live_activity: true,
             last_fireworks_year: None,
             sidebar_width: 274.0,
             right_panel_width: 302.0,

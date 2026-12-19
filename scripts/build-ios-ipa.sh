@@ -24,6 +24,9 @@ set -euo pipefail
 #   --sim                                 Build for iOS Simulator and launch on booted simulator
 #   --debug                               Build debug profile instead of release
 #   --bundle-id <ID>                      CFBundleIdentifier (default: ru.nexys.noctune; auto-matched from --profile if non-wildcard)
+#   --no-live-activity                    Skip Swift Live Activity framework/extension targets in --xcode project
+#   --app-group <GROUP_ID>                Enable optional App Group cover sharing for Live Activities (paid cert / TrollStore)
+#   --export-live-activity <DIR>          Build & export NoctuneLiveActivityHost.framework + NoctuneLiveActivity.appex into <DIR>
 #   --out <PATH>                          Output .ipa path (default: dist/Noctune-iOS.ipa)
 #   -h | --help                           Show this help
 
@@ -40,6 +43,9 @@ INSTALL_DEVICE=""
 DO_INSTALL=0
 SIM_MODE=0
 XCODE_MODE=0
+WITH_LIVE_ACTIVITY=1
+APP_GROUP_ID=""
+EXPORT_LA_DIR=""
 PROFILE="release"
 OUT_IPA="${ROOT}/dist/Noctune-iOS.ipa"
 
@@ -82,6 +88,19 @@ while [[ $# -gt 0 ]]; do
         --xcode)
             XCODE_MODE=1
             shift
+            ;;
+        --no-live-activity)
+            WITH_LIVE_ACTIVITY=0
+            shift
+            ;;
+        --app-group)
+            APP_GROUP_ID="${2:?--app-group requires a group identifier}"
+            shift 2
+            ;;
+        --export-live-activity)
+            EXPORT_LA_DIR="${2:?--export-live-activity requires a directory}"
+            XCODE_MODE=1
+            shift 2
             ;;
         --debug)
             PROFILE="debug"
@@ -426,8 +445,8 @@ echo "  Signing:   $SIGN_MODE"
 
 if [[ "$XCODE_MODE" -eq 1 ]]; then
     PROJ_DIR="$TARGET_DIR/NoctuneXcode"
-    echo "==> Generating Xcode wrapper project: $PROJ_DIR/Noctune.xcodeproj"
-    python3 - "$ROOT" "$PROJ_DIR" "$APP_DIR" "$SRC_BIN" "$BUNDLE_ID" "$PROFILE" <<'PY'
+    echo "==> Generating Xcode project: $PROJ_DIR/Noctune.xcodeproj (live_activity=$WITH_LIVE_ACTIVITY)"
+    python3 - "$ROOT" "$PROJ_DIR" "$APP_DIR" "$SRC_BIN" "$BUNDLE_ID" "$PROFILE" "$WITH_LIVE_ACTIVITY" "$APP_GROUP_ID" <<'PY'
 import os, plistlib, re, shutil, sys
 from pathlib import Path
 
@@ -437,6 +456,8 @@ app_dir = Path(sys.argv[3])
 src_bin = Path(sys.argv[4])
 bundle_id = sys.argv[5]
 profile = sys.argv[6]
+with_la = sys.argv[7] == "1"
+app_group = sys.argv[8].strip()
 cfg_name = "Debug" if profile == "debug" else "Release"
 
 existing_team = None
@@ -447,7 +468,8 @@ if old_pbx.is_file():
         existing_team = m.group(1)
     m_bid = re.search(r'PRODUCT_BUNDLE_IDENTIFIER\s*=\s*"?([^";]+)"?\s*;', old_pbx.read_text(errors="ignore"))
     if m_bid and bundle_id == "ru.nexys.noctune":
-        bundle_id = m_bid.group(1)
+        bid = m_bid.group(1)
+        bundle_id = bid[:-len(".LiveActivity")] if bid.endswith(".LiveActivity") else bid
 team_line = f'\t\t\t\tDEVELOPMENT_TEAM = {existing_team};\n' if existing_team else ''
 
 if proj_dir.exists():
@@ -461,6 +483,8 @@ d["CFBundleIdentifier"] = "$(PRODUCT_BUNDLE_IDENTIFIER)"
 d["CFBundleExecutable"] = "$(EXECUTABLE_NAME)"
 d["CFBundleInfoDictionaryVersion"] = "6.0"
 d.pop("UIDeviceFamily", None)
+if app_group:
+    d["NoctuneAppGroupID"] = app_group
 with open(proj_dir / "Noctune/Info.plist", "wb") as f:
     plistlib.dump(d, f, fmt=plistlib.FMT_XML)
 
@@ -468,6 +492,28 @@ shutil.copytree(
     root / "crates/noctune-mobile/packaging/ios/icons/Assets.xcassets",
     proj_dir / "Noctune/Assets.xcassets",
 )
+
+ent_line_app = ""
+ent_line_ext = ""
+if app_group:
+    ent_xml = plistlib.dumps({"com.apple.security.application-groups": [app_group]}, fmt=plistlib.FMT_XML)
+    (proj_dir / "Noctune/Noctune.entitlements").write_bytes(ent_xml)
+    ent_line_app = '\t\t\t\tCODE_SIGN_ENTITLEMENTS = Noctune/Noctune.entitlements;\n'
+
+la_src = root / "crates/noctune-mobile/packaging/ios/live_activity"
+if with_la and la_src.is_dir():
+    shutil.copytree(la_src, proj_dir / "LiveActivity")
+    if app_group:
+        (proj_dir / "LiveActivity/Extension/NoctuneLiveActivity.entitlements").write_bytes(ent_xml)
+        ent_line_ext = '\t\t\t\tCODE_SIGN_ENTITLEMENTS = LiveActivity/Extension/NoctuneLiveActivity.entitlements;\n'
+        ext_plist_path = proj_dir / "LiveActivity/Extension/Info.plist"
+        with open(ext_plist_path, "rb") as f:
+            ed = plistlib.load(f)
+        ed["NoctuneAppGroupID"] = app_group
+        with open(ext_plist_path, "wb") as f:
+            plistlib.dump(ed, f, fmt=plistlib.FMT_XML)
+else:
+    with_la = False
 
 app_dir_escaped = str(app_dir).replace("\\", "\\\\").replace('"', '\\"')
 src_bin_escaped = str(src_bin).replace("\\", "\\\\").replace('"', '\\"')
@@ -491,6 +537,288 @@ shell_script = (
     'done\\n'
 )
 
+if with_la:
+    extra_build_files = '''
+		BB0000010000000000000001 /* NoctuneLiveActivityAttributes.swift in Sources (Host) */ = {isa = PBXBuildFile; fileRef = BB0000020000000000000001 /* NoctuneLiveActivityAttributes.swift */; };
+		BB0000010000000000000002 /* NoctuneLiveActivityIntents.swift in Sources (Host) */ = {isa = PBXBuildFile; fileRef = BB0000020000000000000002 /* NoctuneLiveActivityIntents.swift */; };
+		BB0000010000000000000003 /* NoctuneLiveActivityHost.swift in Sources (Host) */ = {isa = PBXBuildFile; fileRef = BB0000020000000000000003 /* NoctuneLiveActivityHost.swift */; };
+		BB0000010000000000000004 /* NoctuneLiveActivityAttributes.swift in Sources (Ext) */ = {isa = PBXBuildFile; fileRef = BB0000020000000000000001 /* NoctuneLiveActivityAttributes.swift */; };
+		BB0000010000000000000005 /* NoctuneLiveActivityIntents.swift in Sources (Ext) */ = {isa = PBXBuildFile; fileRef = BB0000020000000000000002 /* NoctuneLiveActivityIntents.swift */; };
+		BB0000010000000000000006 /* NoctuneLiveActivityWidget.swift in Sources (Ext) */ = {isa = PBXBuildFile; fileRef = BB0000020000000000000004 /* NoctuneLiveActivityWidget.swift */; };
+		BB0000010000000000000007 /* NoctuneLiveActivityHost.framework in Embed Frameworks */ = {isa = PBXBuildFile; fileRef = BB0000020000000000000007 /* NoctuneLiveActivityHost.framework */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
+		BB0000010000000000000008 /* NoctuneLiveActivity.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = BB0000020000000000000008 /* NoctuneLiveActivity.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };'''
+    extra_file_refs = '''
+		BB0000020000000000000001 /* NoctuneLiveActivityAttributes.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Shared/NoctuneLiveActivityAttributes.swift; sourceTree = "<group>"; };
+		BB0000020000000000000002 /* NoctuneLiveActivityIntents.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Shared/NoctuneLiveActivityIntents.swift; sourceTree = "<group>"; };
+		BB0000020000000000000003 /* NoctuneLiveActivityHost.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Host/NoctuneLiveActivityHost.swift; sourceTree = "<group>"; };
+		BB0000020000000000000004 /* NoctuneLiveActivityWidget.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Extension/NoctuneLiveActivityWidget.swift; sourceTree = "<group>"; };
+		BB0000020000000000000005 /* Host Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Host/Info.plist; sourceTree = "<group>"; };
+		BB0000020000000000000006 /* Extension Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Extension/Info.plist; sourceTree = "<group>"; };
+		BB0000020000000000000007 /* NoctuneLiveActivityHost.framework */ = {isa = PBXFileReference; explicitFileType = wrapper.framework; includeInIndex = 0; path = NoctuneLiveActivityHost.framework; sourceTree = BUILT_PRODUCTS_DIR; };
+		BB0000020000000000000008 /* NoctuneLiveActivity.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = NoctuneLiveActivity.appex; sourceTree = BUILT_PRODUCTS_DIR; };'''
+    main_group_la = '\t\t\t\tBB0000030000000000000001 /* LiveActivity */,\n'
+    products_la = (
+        '\t\t\t\tBB0000020000000000000007 /* NoctuneLiveActivityHost.framework */,\n'
+        '\t\t\t\tBB0000020000000000000008 /* NoctuneLiveActivity.appex */,\n'
+    )
+    la_group_def = '''
+		BB0000030000000000000001 /* LiveActivity */ = {
+			isa = PBXGroup;
+			children = (
+				BB0000020000000000000001 /* NoctuneLiveActivityAttributes.swift */,
+				BB0000020000000000000002 /* NoctuneLiveActivityIntents.swift */,
+				BB0000020000000000000003 /* NoctuneLiveActivityHost.swift */,
+				BB0000020000000000000004 /* NoctuneLiveActivityWidget.swift */,
+				BB0000020000000000000005 /* Host Info.plist */,
+				BB0000020000000000000006 /* Extension Info.plist */,
+			);
+			path = LiveActivity;
+			sourceTree = "<group>";
+		};'''
+    app_extra_phases = (
+        '\t\t\t\tBB0000060000000000000001 /* Embed Frameworks */,\n'
+        '\t\t\t\tBB0000060000000000000002 /* Embed Foundation Extensions */,\n'
+    )
+    app_deps = (
+        '\t\t\t\tBB00000B0000000000000001 /* PBXTargetDependency */,\n'
+        '\t\t\t\tBB00000B0000000000000002 /* PBXTargetDependency */,\n'
+    )
+    extra_targets = '''
+		BB0000040000000000000001 /* NoctuneLiveActivityHost */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = BB0000070000000000000001 /* Build configuration list for PBXNativeTarget "NoctuneLiveActivityHost" */;
+			buildPhases = (
+				BB0000050000000000000001 /* Sources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = NoctuneLiveActivityHost;
+			productName = NoctuneLiveActivityHost;
+			productReference = BB0000020000000000000007 /* NoctuneLiveActivityHost.framework */;
+			productType = "com.apple.product-type.framework";
+		};
+		BB0000040000000000000002 /* NoctuneLiveActivity */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = BB0000070000000000000002 /* Build configuration list for PBXNativeTarget "NoctuneLiveActivity" */;
+			buildPhases = (
+				BB0000050000000000000002 /* Sources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = NoctuneLiveActivity;
+			productName = NoctuneLiveActivity;
+			productReference = BB0000020000000000000008 /* NoctuneLiveActivity.appex */;
+			productType = "com.apple.product-type.app-extension";
+		};'''
+    extra_proj_attrs = '''
+					BB0000040000000000000001 = {
+						ProvisioningStyle = Automatic;
+					};
+					BB0000040000000000000002 = {
+						ProvisioningStyle = Automatic;
+					};'''
+    extra_proj_targets = (
+        '\t\t\t\tBB0000040000000000000001 /* NoctuneLiveActivityHost */,\n'
+        '\t\t\t\tBB0000040000000000000002 /* NoctuneLiveActivity */,\n'
+    )
+    extra_sections = f'''
+/* Begin PBXContainerItemProxy section */
+		BB00000A0000000000000001 /* PBXContainerItemProxy */ = {{
+			isa = PBXContainerItemProxy;
+			containerPortal = AA0000080000000000000001 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = BB0000040000000000000001;
+			remoteInfo = NoctuneLiveActivityHost;
+		}};
+		BB00000A0000000000000002 /* PBXContainerItemProxy */ = {{
+			isa = PBXContainerItemProxy;
+			containerPortal = AA0000080000000000000001 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = BB0000040000000000000002;
+			remoteInfo = NoctuneLiveActivity;
+		}};
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXCopyFilesBuildPhase section */
+		BB0000060000000000000001 /* Embed Frameworks */ = {{
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "";
+			dstSubfolderSpec = 10;
+			files = (
+				BB0000010000000000000007 /* NoctuneLiveActivityHost.framework in Embed Frameworks */,
+			);
+			name = "Embed Frameworks";
+			runOnlyForDeploymentPostprocessing = 0;
+		}};
+		BB0000060000000000000002 /* Embed Foundation Extensions */ = {{
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "";
+			dstSubfolderSpec = 13;
+			files = (
+				BB0000010000000000000008 /* NoctuneLiveActivity.appex in Embed Foundation Extensions */,
+			);
+			name = "Embed Foundation Extensions";
+			runOnlyForDeploymentPostprocessing = 0;
+		}};
+/* End PBXCopyFilesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		BB0000050000000000000001 /* Sources */ = {{
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				BB0000010000000000000001 /* NoctuneLiveActivityAttributes.swift in Sources (Host) */,
+				BB0000010000000000000002 /* NoctuneLiveActivityIntents.swift in Sources (Host) */,
+				BB0000010000000000000003 /* NoctuneLiveActivityHost.swift in Sources (Host) */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		}};
+		BB0000050000000000000002 /* Sources */ = {{
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				BB0000010000000000000004 /* NoctuneLiveActivityAttributes.swift in Sources (Ext) */,
+				BB0000010000000000000005 /* NoctuneLiveActivityIntents.swift in Sources (Ext) */,
+				BB0000010000000000000006 /* NoctuneLiveActivityWidget.swift in Sources (Ext) */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		}};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		BB00000B0000000000000001 /* PBXTargetDependency */ = {{
+			isa = PBXTargetDependency;
+			target = BB0000040000000000000001 /* NoctuneLiveActivityHost */;
+			targetProxy = BB00000A0000000000000001 /* PBXContainerItemProxy */;
+		}};
+		BB00000B0000000000000002 /* PBXTargetDependency */ = {{
+			isa = PBXTargetDependency;
+			target = BB0000040000000000000002 /* NoctuneLiveActivity */;
+			targetProxy = BB00000A0000000000000002 /* PBXContainerItemProxy */;
+		}};
+/* End PBXTargetDependency section */
+'''
+    extra_build_cfgs = f'''
+		BB0000090000000000000001 /* Debug */ = {{
+			isa = XCBuildConfiguration;
+			buildSettings = {{
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 44;
+				DEFINES_MODULE = YES;
+{team_line}				DYLIB_INSTALL_NAME_BASE = "@rpath";
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = LiveActivity/Host/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 15.0;
+				LD_RUNPATH_SEARCH_PATHS = ("$(inherited)", "@executable_path/Frameworks", "@loader_path/Frameworks", );
+				MARKETING_VERSION = 0.8.2;
+				OTHER_LDFLAGS = ("-weak_framework", "ActivityKit", "-weak_framework", "AppIntents", );
+				PRODUCT_BUNDLE_IDENTIFIER = "{bundle_id}.LiveActivityHost";
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = YES;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			}};
+			name = Debug;
+		}};
+		BB0000090000000000000002 /* Release */ = {{
+			isa = XCBuildConfiguration;
+			buildSettings = {{
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 44;
+				DEFINES_MODULE = YES;
+{team_line}				DYLIB_INSTALL_NAME_BASE = "@rpath";
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = LiveActivity/Host/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 15.0;
+				LD_RUNPATH_SEARCH_PATHS = ("$(inherited)", "@executable_path/Frameworks", "@loader_path/Frameworks", );
+				MARKETING_VERSION = 0.8.2;
+				OTHER_LDFLAGS = ("-weak_framework", "ActivityKit", "-weak_framework", "AppIntents", );
+				PRODUCT_BUNDLE_IDENTIFIER = "{bundle_id}.LiveActivityHost";
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = YES;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			}};
+			name = Release;
+		}};
+		BB0000090000000000000003 /* Debug */ = {{
+			isa = XCBuildConfiguration;
+			buildSettings = {{
+{ent_line_ext}				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 44;
+{team_line}				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = LiveActivity/Extension/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 16.1;
+				LD_RUNPATH_SEARCH_PATHS = ("$(inherited)", "@executable_path/Frameworks", "@executable_path/../../Frameworks", );
+				MARKETING_VERSION = 0.8.2;
+				OTHER_LDFLAGS = ("-framework", "WidgetKit", "-framework", "SwiftUI", "-framework", "ActivityKit", "-weak_framework", "AppIntents", );
+				PRODUCT_BUNDLE_IDENTIFIER = "{bundle_id}.LiveActivity";
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = YES;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			}};
+			name = Debug;
+		}};
+		BB0000090000000000000004 /* Release */ = {{
+			isa = XCBuildConfiguration;
+			buildSettings = {{
+{ent_line_ext}				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 44;
+{team_line}				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = LiveActivity/Extension/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 16.1;
+				LD_RUNPATH_SEARCH_PATHS = ("$(inherited)", "@executable_path/Frameworks", "@executable_path/../../Frameworks", );
+				MARKETING_VERSION = 0.8.2;
+				OTHER_LDFLAGS = ("-framework", "WidgetKit", "-framework", "SwiftUI", "-framework", "ActivityKit", "-weak_framework", "AppIntents", );
+				PRODUCT_BUNDLE_IDENTIFIER = "{bundle_id}.LiveActivity";
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = YES;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			}};
+			name = Release;
+		}};'''
+    extra_cfg_lists = f'''
+		BB0000070000000000000001 /* Build configuration list for PBXNativeTarget "NoctuneLiveActivityHost" */ = {{
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				BB0000090000000000000001 /* Debug */,
+				BB0000090000000000000002 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = {cfg_name};
+		}};
+		BB0000070000000000000002 /* Build configuration list for PBXNativeTarget "NoctuneLiveActivity" */ = {{
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				BB0000090000000000000003 /* Debug */,
+				BB0000090000000000000004 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = {cfg_name};
+		}};'''
+else:
+    extra_build_files = ""
+    extra_file_refs = ""
+    main_group_la = ""
+    products_la = ""
+    la_group_def = ""
+    app_extra_phases = ""
+    app_deps = ""
+    extra_targets = ""
+    extra_proj_attrs = ""
+    extra_proj_targets = ""
+    extra_sections = ""
+    extra_build_cfgs = ""
+    extra_cfg_lists = ""
+
 pbx = f'''// !$*UTF8*$!
 {{
 	archiveVersion = 1;
@@ -500,13 +828,13 @@ pbx = f'''// !$*UTF8*$!
 	objects = {{
 
 /* Begin PBXBuildFile section */
-		AA0000010000000000000001 /* Assets.xcassets in Resources */ = {{isa = PBXBuildFile; fileRef = AA0000020000000000000001 /* Assets.xcassets */; }};
+		AA0000010000000000000001 /* Assets.xcassets in Resources */ = {{isa = PBXBuildFile; fileRef = AA0000020000000000000001 /* Assets.xcassets */; }};{extra_build_files}
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
 		AA0000020000000000000001 /* Assets.xcassets */ = {{isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; }};
 		AA0000020000000000000002 /* Info.plist */ = {{isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; }};
-		AA0000020000000000000003 /* Noctune.app */ = {{isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Noctune.app; sourceTree = BUILT_PRODUCTS_DIR; }};
+		AA0000020000000000000003 /* Noctune.app */ = {{isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Noctune.app; sourceTree = BUILT_PRODUCTS_DIR; }};{extra_file_refs}
 /* End PBXFileReference section */
 
 /* Begin PBXGroup section */
@@ -514,7 +842,7 @@ pbx = f'''// !$*UTF8*$!
 			isa = PBXGroup;
 			children = (
 				AA0000030000000000000002 /* Noctune */,
-				AA0000030000000000000003 /* Products */,
+{main_group_la}				AA0000030000000000000003 /* Products */,
 			);
 			sourceTree = "<group>";
 		}};
@@ -526,12 +854,12 @@ pbx = f'''// !$*UTF8*$!
 			);
 			path = Noctune;
 			sourceTree = "<group>";
-		}};
+		}};{la_group_def}
 		AA0000030000000000000003 /* Products */ = {{
 			isa = PBXGroup;
 			children = (
 				AA0000020000000000000003 /* Noctune.app */,
-			);
+{products_la}			);
 			name = Products;
 			sourceTree = "<group>";
 		}};
@@ -544,16 +872,16 @@ pbx = f'''// !$*UTF8*$!
 			buildPhases = (
 				AA0000060000000000000001 /* Copy Prebuilt Noctune Binary & Makepad Assets */,
 				AA0000050000000000000001 /* Resources */,
-			);
+{app_extra_phases}			);
 			buildRules = (
 			);
 			dependencies = (
-			);
+{app_deps}			);
 			name = Noctune;
 			productName = Noctune;
 			productReference = AA0000020000000000000003 /* Noctune.app */;
 			productType = "com.apple.product-type.application";
-		}};
+		}};{extra_targets}
 /* End PBXNativeTarget section */
 
 /* Begin PBXProject section */
@@ -565,7 +893,7 @@ pbx = f'''// !$*UTF8*$!
 				TargetAttributes = {{
 					AA0000040000000000000001 = {{
 						ProvisioningStyle = Automatic;
-					}};
+					}};{extra_proj_attrs}
 				}};
 			}};
 			buildConfigurationList = AA0000070000000000000001 /* Build configuration list for PBXProject "Noctune" */;
@@ -582,7 +910,7 @@ pbx = f'''// !$*UTF8*$!
 			projectRoot = "";
 			targets = (
 				AA0000040000000000000001 /* Noctune */,
-			);
+{extra_proj_targets}			);
 		}};
 /* End PBXProject section */
 
@@ -615,7 +943,7 @@ pbx = f'''// !$*UTF8*$!
 			shellScript = "{shell_script}";
 		}};
 /* End PBXShellScriptBuildPhase section */
-
+{extra_sections}
 /* Begin XCBuildConfiguration section */
 		AA0000090000000000000001 /* Debug */ = {{
 			isa = XCBuildConfiguration;
@@ -647,11 +975,12 @@ pbx = f'''// !$*UTF8*$!
 			isa = XCBuildConfiguration;
 			buildSettings = {{
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
-				CODE_SIGN_STYLE = Automatic;
+{ent_line_app}				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 44;
 {team_line}				EXECUTABLE_NAME = "noctune-mobile";
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = Noctune/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = ("$(inherited)", "@executable_path/Frameworks", );
 				MARKETING_VERSION = 0.8.2;
 				PRODUCT_BUNDLE_IDENTIFIER = "{bundle_id}";
 				PRODUCT_NAME = Noctune;
@@ -663,18 +992,19 @@ pbx = f'''// !$*UTF8*$!
 			isa = XCBuildConfiguration;
 			buildSettings = {{
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
-				CODE_SIGN_STYLE = Automatic;
+{ent_line_app}				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 44;
 {team_line}				EXECUTABLE_NAME = "noctune-mobile";
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = Noctune/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = ("$(inherited)", "@executable_path/Frameworks", );
 				MARKETING_VERSION = 0.8.2;
 				PRODUCT_BUNDLE_IDENTIFIER = "{bundle_id}";
 				PRODUCT_NAME = Noctune;
 				TARGETED_DEVICE_FAMILY = "1,2";
 			}};
 			name = Release;
-		}};
+		}};{extra_build_cfgs}
 /* End XCBuildConfiguration section */
 
 /* Begin XCConfigurationList section */
@@ -695,7 +1025,7 @@ pbx = f'''// !$*UTF8*$!
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = {cfg_name};
-		}};
+		}};{extra_cfg_lists}
 /* End XCConfigurationList section */
 	}};
 	rootObject = AA0000080000000000000001 /* Project object */;
@@ -721,8 +1051,31 @@ scheme = f'''<?xml version="1.0" encoding="UTF-8"?>
 '''
 (proj_dir / "Noctune.xcodeproj/xcshareddata/xcschemes/Noctune.xcscheme").write_text(scheme)
 PY
-    open -a /Applications/Xcode.app "$PROJ_DIR/Noctune.xcodeproj"
-    echo "Opened in Xcode: select Personal Team in Signing & Capabilities and press Cmd+R."
+    if [[ -n "$EXPORT_LA_DIR" ]]; then
+        CFG_NAME="Release"
+        [[ "$PROFILE" == "debug" ]] && CFG_NAME="Debug"
+        echo "==> Building & exporting Live Activity targets into $EXPORT_LA_DIR..."
+        mkdir -p "$EXPORT_LA_DIR"
+        DERIVED="$TMP_WORK/la-derived"
+        for tgt in NoctuneLiveActivityHost NoctuneLiveActivity; do
+            xcodebuild -project "$PROJ_DIR/Noctune.xcodeproj" \
+                -target "$tgt" \
+                -configuration "$CFG_NAME" \
+                -sdk "$XCODE_SDK" \
+                -derivedDataPath "$DERIVED" \
+                SYMROOT="$DERIVED/Build/Products" \
+                CODE_SIGNING_ALLOWED=NO \
+                build
+        done
+        PROD_DIR="$DERIVED/Build/Products/${CFG_NAME}-${XCODE_SDK}"
+        rm -rf "$EXPORT_LA_DIR/NoctuneLiveActivityHost.framework" "$EXPORT_LA_DIR/NoctuneLiveActivity.appex"
+        cp -R "$PROD_DIR/NoctuneLiveActivityHost.framework" "$EXPORT_LA_DIR/"
+        cp -R "$PROD_DIR/NoctuneLiveActivity.appex" "$EXPORT_LA_DIR/"
+        echo "==> Exported Live Activity artifacts to $EXPORT_LA_DIR (copy to ~/.local/share/noctune-ios-sdk/live-activity on Linux)."
+    else
+        open -a /Applications/Xcode.app "$PROJ_DIR/Noctune.xcodeproj"
+        echo "Opened in Xcode: select Personal Team in Signing & Capabilities and press Cmd+R."
+    fi
 fi
 
 if [[ "$DO_INSTALL" -eq 1 ]]; then

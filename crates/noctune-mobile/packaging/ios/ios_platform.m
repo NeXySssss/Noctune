@@ -1,9 +1,11 @@
 #import <AVFoundation/AVFoundation.h>
+#import <CoreFoundation/CoreFoundation.h>
 #import <Foundation/Foundation.h>
 #import <QuartzCore/QuartzCore.h>
 #import <UIKit/UIKit.h>
 #import <UserNotifications/UserNotifications.h>
 #import <objc/runtime.h>
+#include <dlfcn.h>
 #include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -151,15 +153,18 @@ willConnectToSession:(UISceneSession *)session
     }
 }
 
+static BOOL noctune_try_handle_la_url(NSURL *url);
+
 - (void)scene:(UIScene *)scene openURLContexts:(NSSet<UIOpenURLContext *> *)URLContexts {
     (void)scene;
     UIApplication *app = [UIApplication sharedApplication];
     id<UIApplicationDelegate> del = app.delegate;
-    if (![del respondsToSelector:@selector(application:openURL:options:)]) {
-        return;
-    }
     for (UIOpenURLContext *ctx in URLContexts) {
-        if (ctx.URL) {
+        if (!ctx.URL) continue;
+        if (noctune_try_handle_la_url(ctx.URL)) {
+            continue;
+        }
+        if ([del respondsToSelector:@selector(application:openURL:options:)]) {
             [del application:app openURL:ctx.URL options:@{}];
         }
     }
@@ -838,4 +843,268 @@ bool noctune_ios_open_qr_scanner(
         [presenter presentViewController:scanner animated:YES completion:nil];
     });
     return true;
+}
+
+// -----------------------------------------------------------------------------
+// iOS Live Activities & Dynamic Island Bridge
+//
+// Dynamically loads NoctuneLiveActivityHost.framework (when built via Xcode on
+// macOS) without any `@available(...)` checks so Linux `-nodefaultlibs` links
+// cleanly. Supports:
+// - iOS 17+ zero-App-Group interactive LiveActivityIntent callbacks
+// - Darwin notification fallback for cross-process intent execution
+// - `noctune://` deep-links (player / lyrics / iOS 16 fallback buttons)
+// - Optional App Group cover JPEG downscaling (<=180x180, newest 3 kept)
+// -----------------------------------------------------------------------------
+
+typedef void (*NoctuneIosLaActionCallback)(int32_t action);
+typedef void (*NoctuneLaHostInitFn)(NoctuneIosLaActionCallback cb);
+typedef bool (*NoctuneLaHostSupportedFn)(void);
+typedef void (*NoctuneLaHostUpdateFn)(const char *json_utf8);
+typedef void (*NoctuneLaHostEndFn)(bool immediate);
+
+static NoctuneIosLaActionCallback g_la_action_cb = NULL;
+static int32_t g_pending_la_action = 0;
+static void *g_la_host_handle = NULL;
+static NoctuneLaHostInitFn g_la_host_init = NULL;
+static NoctuneLaHostSupportedFn g_la_host_is_supported = NULL;
+static NoctuneLaHostUpdateFn g_la_host_update = NULL;
+static NoctuneLaHostEndFn g_la_host_end = NULL;
+static BOOL g_la_darwin_registered = NO;
+
+static void noctune_dispatch_la_action(int32_t action) {
+    if (action <= 0) return;
+    NoctuneIosLaActionCallback cb = g_la_action_cb;
+    if (cb != NULL) {
+        cb(action);
+    } else {
+        g_pending_la_action = action;
+    }
+}
+
+static void noctune_on_la_darwin_notification(
+    CFNotificationCenterRef center,
+    void *observer,
+    CFNotificationName name,
+    const void *object,
+    CFDictionaryRef userInfo
+) {
+    (void)center;
+    (void)observer;
+    (void)object;
+    (void)userInfo;
+    if (!name) return;
+    NSString *str = (__bridge NSString *)name;
+    if ([str hasSuffix:@".la.play_pause"]) {
+        noctune_dispatch_la_action(1);
+    } else if ([str hasSuffix:@".la.next"]) {
+        noctune_dispatch_la_action(2);
+    } else if ([str hasSuffix:@".la.prev"]) {
+        noctune_dispatch_la_action(3);
+    } else if ([str hasSuffix:@".la.like"]) {
+        noctune_dispatch_la_action(4);
+    }
+}
+
+static void noctune_register_la_darwin_observers(void) {
+    if (g_la_darwin_registered) return;
+    g_la_darwin_registered = YES;
+    NSString *bid = [[NSBundle mainBundle] bundleIdentifier];
+    if (!bid || bid.length == 0) bid = @"ru.nexys.noctune";
+    CFNotificationCenterRef center = CFNotificationCenterGetDarwinNotifyCenter();
+    if (!center) return;
+    NSArray<NSString *> *suffixes = @[@"play_pause", @"next", @"prev", @"like"];
+    for (NSString *suf in suffixes) {
+        NSString *full = [NSString stringWithFormat:@"%@.la.%@", bid, suf];
+        CFNotificationCenterAddObserver(
+            center,
+            NULL,
+            noctune_on_la_darwin_notification,
+            (__bridge CFStringRef)full,
+            NULL,
+            CFNotificationSuspensionBehaviorDeliverImmediately
+        );
+    }
+}
+
+static BOOL noctune_try_handle_la_url(NSURL *url) {
+    if (!url || !url.scheme || ![url.scheme.lowercaseString isEqualToString:@"noctune"]) {
+        return NO;
+    }
+    NSString *host = url.host ? url.host.lowercaseString : @"";
+    NSString *path = url.path ? url.path.lowercaseString : @"";
+    if ([host isEqualToString:@"la"]) {
+        if ([path isEqualToString:@"/play_pause"]) {
+            noctune_dispatch_la_action(1);
+            return YES;
+        }
+        if ([path isEqualToString:@"/next"]) {
+            noctune_dispatch_la_action(2);
+            return YES;
+        }
+        if ([path isEqualToString:@"/prev"]) {
+            noctune_dispatch_la_action(3);
+            return YES;
+        }
+        if ([path isEqualToString:@"/like"]) {
+            noctune_dispatch_la_action(4);
+            return YES;
+        }
+    } else if ([host isEqualToString:@"player"]) {
+        noctune_dispatch_la_action(5);
+        return YES;
+    } else if ([host isEqualToString:@"lyrics"]) {
+        noctune_dispatch_la_action(6);
+        return YES;
+    }
+    return NO;
+}
+
+static void noctune_load_la_host_once(void) {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        NSString *fwDir = [[NSBundle mainBundle] privateFrameworksPath];
+        if (!fwDir || fwDir.length == 0) return;
+        NSString *path = [fwDir stringByAppendingPathComponent:
+            @"NoctuneLiveActivityHost.framework/NoctuneLiveActivityHost"];
+        if (![[NSFileManager defaultManager] fileExistsAtPath:path]) return;
+        g_la_host_handle = dlopen([path fileSystemRepresentation], RTLD_NOW | RTLD_LOCAL);
+        if (!g_la_host_handle) return;
+        g_la_host_init = (NoctuneLaHostInitFn)dlsym(g_la_host_handle, "noctune_la_host_init");
+        g_la_host_is_supported =
+            (NoctuneLaHostSupportedFn)dlsym(g_la_host_handle, "noctune_la_host_is_supported");
+        g_la_host_update = (NoctuneLaHostUpdateFn)dlsym(g_la_host_handle, "noctune_la_host_update");
+        g_la_host_end = (NoctuneLaHostEndFn)dlsym(g_la_host_handle, "noctune_la_host_end");
+    });
+}
+
+static NSString *noctune_resolved_app_group_id(void) {
+    id configured = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"NoctuneAppGroupID"];
+    if ([configured isKindOfClass:[NSString class]] && [(NSString *)configured length] > 0) {
+        return (NSString *)configured;
+    }
+    NSString *bid = [[NSBundle mainBundle] bundleIdentifier];
+    if (!bid || bid.length == 0) return nil;
+    return [NSString stringWithFormat:@"group.%@", bid];
+}
+
+void noctune_ios_live_activity_init(NoctuneIosLaActionCallback cb) {
+    g_la_action_cb = cb;
+    noctune_register_la_darwin_observers();
+    noctune_load_la_host_once();
+    if (g_la_host_init != NULL) {
+        g_la_host_init(noctune_dispatch_la_action);
+    }
+    int32_t pending = g_pending_la_action;
+    g_pending_la_action = 0;
+    if (pending > 0 && cb != NULL) {
+        cb(pending);
+    }
+}
+
+bool noctune_ios_live_activity_is_available(void) {
+    noctune_load_la_host_once();
+    if (g_la_host_is_supported == NULL) {
+        return false;
+    }
+    return g_la_host_is_supported();
+}
+
+void noctune_ios_live_activity_update(const char *json_utf8) {
+    if (!json_utf8 || json_utf8[0] == '\0') return;
+    noctune_load_la_host_once();
+    if (g_la_host_update != NULL) {
+        g_la_host_update(json_utf8);
+    }
+}
+
+void noctune_ios_live_activity_end(bool immediate) {
+    noctune_load_la_host_once();
+    if (g_la_host_end != NULL) {
+        g_la_host_end(immediate);
+    }
+}
+
+char *noctune_ios_live_activity_prepare_cover(const char *src_path_c, const char *track_id_c) {
+    if (!src_path_c || !track_id_c || src_path_c[0] == '\0' || track_id_c[0] == '\0') {
+        return NULL;
+    }
+    NSString *groupId = noctune_resolved_app_group_id();
+    if (!groupId || groupId.length == 0) return NULL;
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSURL *container = [fm containerURLForSecurityApplicationGroupIdentifier:groupId];
+    if (!container) {
+        // Free Apple ID without App Group entitlement -> SwiftUI renders glowing vinyl fallback.
+        return NULL;
+    }
+    NSString *srcPath = [NSString stringWithUTF8String:src_path_c];
+    NSString *trackId = [NSString stringWithUTF8String:track_id_c];
+    if (!srcPath || !trackId) return NULL;
+
+    // Sanitize trackId into a safe single-segment JPEG filename.
+    NSCharacterSet *allowed = [NSCharacterSet characterSetWithCharactersInString:
+        @"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-"];
+    NSMutableString *safe = [NSMutableString stringWithCapacity:trackId.length];
+    for (NSUInteger i = 0; i < trackId.length && safe.length < 48; i++) {
+        unichar ch = [trackId characterAtIndex:i];
+        [safe appendString:([allowed characterIsMember:ch] ? [NSString stringWithCharacters:&ch length:1] : @"_")];
+    }
+    if (safe.length == 0) return NULL;
+    NSString *fileName = [safe stringByAppendingString:@".jpg"];
+
+    NSURL *dirUrl = [container URLByAppendingPathComponent:@"live_covers" isDirectory:YES];
+    NSError *err = nil;
+    if (![fm createDirectoryAtURL:dirUrl withIntermediateDirectories:YES attributes:nil error:&err]) {
+        return NULL;
+    }
+    NSURL *dstUrl = [dirUrl URLByAppendingPathComponent:fileName isDirectory:NO];
+    if ([fm fileExistsAtPath:dstUrl.path]) {
+        return strdup([fileName UTF8String]);
+    }
+
+    UIImage *srcImg = [UIImage imageWithContentsOfFile:srcPath];
+    if (!srcImg || srcImg.size.width <= 0.0 || srcImg.size.height <= 0.0) {
+        return NULL;
+    }
+    CGFloat maxDim = 180.0;
+    CGFloat scale = fmin(1.0, fmin(maxDim / srcImg.size.width, maxDim / srcImg.size.height));
+    CGSize outSize = CGSizeMake(
+        fmax(1.0, floor(srcImg.size.width * scale)),
+        fmax(1.0, floor(srcImg.size.height * scale))
+    );
+    UIGraphicsImageRendererFormat *fmt = [[UIGraphicsImageRendererFormat alloc] init];
+    fmt.scale = 1.0;
+    fmt.opaque = YES;
+    UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:outSize format:fmt];
+    UIImage *scaled = [renderer imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
+        (void)ctx;
+        [srcImg drawInRect:CGRectMake(0.0, 0.0, outSize.width, outSize.height)];
+    }];
+    NSData *jpeg = UIImageJPEGRepresentation(scaled, 0.82);
+    if (!jpeg || jpeg.length == 0 || jpeg.length > 64 * 1024) {
+        return NULL;
+    }
+    if (![jpeg writeToURL:dstUrl options:NSDataWritingAtomic error:&err]) {
+        return NULL;
+    }
+
+    // Prune stale covers, keeping at most the 3 newest files.
+    NSArray<NSURL *> *files = [fm contentsOfDirectoryAtURL:dirUrl
+                                includingPropertiesForKeys:@[NSURLContentModificationDateKey]
+                                                   options:NSDirectoryEnumerationSkipsHiddenFiles
+                                                     error:nil];
+    if (files.count > 3) {
+        NSArray<NSURL *> *sorted = [files sortedArrayUsingComparator:^NSComparisonResult(NSURL *a, NSURL *b) {
+            NSDate *da = nil;
+            NSDate *db = nil;
+            [a getResourceValue:&da forKey:NSURLContentModificationDateKey error:nil];
+            [b getResourceValue:&db forKey:NSURLContentModificationDateKey error:nil];
+            return [(db ?: [NSDate distantPast]) compare:(da ?: [NSDate distantPast])];
+        }];
+        for (NSUInteger i = 3; i < sorted.count; i++) {
+            [fm removeItemAtURL:sorted[i] error:nil];
+        }
+    }
+
+    return strdup([fileName UTF8String]);
 }

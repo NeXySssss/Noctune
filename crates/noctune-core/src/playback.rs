@@ -896,6 +896,7 @@ impl PlayerCore {
         st.discord_played_track = None;
         st.position_secs = 0.0;
         drop(st);
+        self.sync_live_activity();
         self.tick_wake.notify_one();
         noctune_os_media::mobile_bridge::notify_playback_service_if_alive();
     }
