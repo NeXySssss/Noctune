@@ -33,8 +33,9 @@ pub const QUALITIES: [(AudioQuality, &str); 3] = [
     (AudioQuality::Standard, "192 кбит/с"),
 ];
 
-const SWITCH_IDS: [&[LiveId]; 11] = [
+const SWITCH_IDS: [&[LiveId]; 12] = [
     ids!(btn_norm_toggle),
+    ids!(pref_uncensor),
     ids!(pref_motion),
     ids!(pref_follow),
     ids!(pref_sync_auto),
@@ -47,15 +48,16 @@ const SWITCH_IDS: [&[LiveId]; 11] = [
     ids!(pref_cat),
 ];
 
-const HEADING_IDS: [&[LiveId]; 5] = [
+const HEADING_IDS: [&[LiveId]; 6] = [
     ids!(settings_heading_sync),
     ids!(settings_heading_audio),
+    ids!(settings_heading_uncensor),
     ids!(settings_heading_theme),
     ids!(settings_heading_storage),
     ids!(settings_heading_winter),
 ];
 
-const PREF_IDS: [&[LiveId]; 28] = [
+const PREF_IDS: [&[LiveId]; 32] = [
     ids!(pref_sync_mode),
     ids!(pref_sync_paste),
     ids!(pref_sync_auto),
@@ -65,6 +67,10 @@ const PREF_IDS: [&[LiveId]; 28] = [
     ids!(btn_norm_toggle),
     ids!(pref_fade),
     ids!(open_eq),
+    ids!(pref_uncensor),
+    ids!(pref_uncensor_manifests),
+    ids!(pref_local_audio_dir),
+    ids!(pref_uncensor_overrides),
     ids!(pref_accent),
     ids!(pref_bg),
     ids!(pref_reset_colors),
@@ -285,6 +291,33 @@ script_mod! {
                 press_pad.a11y_name: "Эквалайзер"
             }
 
+            settings_heading_uncensor := SettingsHeading{ text: "ОРИГИНАЛЬНЫЕ И EXPLICIT ВЕРСИИ" }
+            pref_uncensor := TogglePreference{
+                pref_col.row.title_col.name.text: "Автоподбор оригиналов"
+                press_pad.a11y_name: "Автоподбор оригинальных и Explicit версий"
+            }
+            pref_uncensor_manifests := Preference{
+                pref_col.row.title_col.name.text: "Базы подмен"
+                pref_col.row.value.text: "Выкл"
+                press_pad.a11y_name: "Базы подмен Uncensor"
+            }
+            pref_local_audio_dir := Preference{
+                pref_col.row.title_col.name.text: "Папка локальных файлов"
+                pref_col.row.value.text: "local_audio"
+                press_pad.a11y_name: "Папка локальных аудиофайлов"
+            }
+            pref_uncensor_overrides := Preference{
+                pref_col.row.title_col.name.text: "Замены треков"
+                pref_col.row.value.text: "Нет"
+                pref_col.pref_div.visible: false
+                press_pad.a11y_name: "Управление заменами треков и сброс"
+            }
+            uncensor_status_note := Note{
+                padding: Inset{top: 2 bottom: 6}
+                max_lines: 3 text_overflow: Ellipsis
+                text: "Выключено (кэш и базы в памяти очищены)."
+            }
+
             settings_heading_theme := SettingsHeading{ text: "ОФОРМЛЕНИЕ И ТЕКСТ" }
             pref_interface := Preference{
                 pref_col.row.title_col.name.text: "Интерфейс"
@@ -481,6 +514,7 @@ pub(crate) fn sync_preferences(
         (ids!(pref_stats), s.modules.listening_stats),
         (ids!(pref_ynison), s.ynison_enabled),
         (ids!(btn_norm_toggle), s.normalization),
+        (ids!(pref_uncensor), s.modules.prefer_original_tracks),
         (ids!(pref_measure), metrics_enabled),
     ] {
         set_switch_visual(ui, cx, id, enabled);
@@ -651,6 +685,36 @@ pub(crate) fn sync(
                     state.palette.text_secondary
                 },
             );
+
+            // Uncensor / Original & Explicit versions status
+            let unc_summary =
+                crate::uncensor_ui::settings_uncensor_summary(&st, core.uncensor_cache_len());
+            let man_val = ui.label(cx, ids!(pref_uncensor_manifests.value));
+            man_val.set_text(cx, &unc_summary.manifests_value);
+            man_val.set_text_color(
+                cx,
+                if unc_summary.enabled && st.uncensor_manifest_count > 0 {
+                    state.palette.mint
+                } else if !st.settings.modules.effective_uncensor_manifest_urls().is_empty() {
+                    state.palette.accent_primary
+                } else {
+                    state.palette.text_secondary
+                },
+            );
+            ui.label(cx, ids!(pref_local_audio_dir.value))
+                .set_text(cx, &unc_summary.local_dir_value);
+            let ov_val = ui.label(cx, ids!(pref_uncensor_overrides.value));
+            ov_val.set_text(cx, &unc_summary.overrides_value);
+            ov_val.set_text_color(
+                cx,
+                if st.settings.modules.manual_uncensor_override_count() > 0 {
+                    state.palette.accent_primary
+                } else {
+                    state.palette.text_secondary
+                },
+            );
+            ui.label(cx, ids!(uncensor_status_note))
+                .set_text(cx, &unc_summary.status_note);
 
             // Runtime permission badges (Android 13+ notifications & camera)
             let notif_val = ui.label(cx, ids!(pref_notifications.value));
@@ -857,7 +921,12 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
         palette.accent_primary,
         srgba(0xffffff, 0.30),
     );
-    for id in [ids!(motion_hint), ids!(perf_status), ids!(winter_note)] {
+    for id in [
+        ids!(motion_hint),
+        ids!(perf_status),
+        ids!(winter_note),
+        ids!(uncensor_status_note),
+    ] {
         ui.label(cx, id)
             .set_text_color(cx, palette.text_secondary);
     }
@@ -951,6 +1020,63 @@ pub(crate) fn handle_actions(
         state.eq_from_player = false;
         state.eq_origin = Some(state.route);
         return vec![UiAction::Navigate(NavRoute::Equalizer)];
+    }
+    if tap!(pref_uncensor) {
+        let next = !core.state.read().settings.modules.prefer_original_tracks;
+        core.mutate_modules(|m| m.prefer_original_tracks = next);
+        if next
+            && !core
+                .state
+                .read()
+                .settings
+                .modules
+                .effective_uncensor_manifest_urls()
+                .is_empty()
+        {
+            let c = core.clone();
+            runtime::spawn(async move {
+                c.reload_uncensor_manifests(false).await;
+            });
+        }
+        return vec![
+            UiAction::ShowToast(
+                if next {
+                    "Оригинальные и Explicit версии включены"
+                } else {
+                    "Модуль выключен — кэш и базы в памяти очищены"
+                }
+                .into(),
+            ),
+            UiAction::SyncUi,
+        ];
+    }
+    if tap!(pref_uncensor_manifests) {
+        let st = core.state.read();
+        let (title, hint, options) = crate::uncensor_ui::build_manifest_choices(&st);
+        return vec![UiAction::OpenChoices {
+            title,
+            hint,
+            options,
+        }];
+    }
+    if tap!(pref_local_audio_dir) {
+        let st = core.state.read();
+        let (title, hint, options) = crate::uncensor_ui::build_local_dir_choices(&st);
+        return vec![UiAction::OpenChoices {
+            title,
+            hint,
+            options,
+        }];
+    }
+    if tap!(pref_uncensor_overrides) {
+        let st = core.state.read();
+        let (title, hint, options) =
+            crate::uncensor_ui::build_overrides_choices(&st, core.uncensor_cache_len());
+        return vec![UiAction::OpenChoices {
+            title,
+            hint,
+            options,
+        }];
     }
     if tap!(pref_interface) {
         use crate::state::MobileInterface::{Classic, Monolith};

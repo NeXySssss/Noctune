@@ -15,15 +15,36 @@ impl PlayerCore {
         track: &Track,
         start_playing: bool,
     ) -> Result<(PlayTrackRequest, String, Option<String>)> {
-        let (cached_dj, local_override, prefer_original, quality) = {
+        let (
+            cached_dj,
+            local_override,
+            manual_track_override,
+            manual_track_label,
+            prefer_original,
+            quality,
+        ) = {
             let st = self.state.read();
             (
                 st.dj_analyses.get(&track.id).cloned(),
                 st.settings.modules.local_audio_overrides.get(&track.id).cloned(),
+                st.settings
+                    .modules
+                    .uncensor_track_overrides
+                    .get(&track.id)
+                    .cloned(),
+                st.settings
+                    .modules
+                    .uncensor_track_override_labels
+                    .get(&track.id)
+                    .cloned(),
                 st.settings.modules.prefer_original_tracks,
                 st.settings.quality,
             )
         };
+        let pinned_original = manual_track_override.as_deref() == Some(track.id.as_str());
+        let manual_catalog_id =
+            manual_track_override.filter(|id| !id.is_empty() && id != &track.id);
+        let auto_uncensor = prefer_original && !pinned_original;
 
         // 1. Local audio override takes highest priority
         if let Some(path_str) = local_override {
@@ -55,6 +76,81 @@ impl PlayerCore {
             )));
         }
 
+        // 1b. Explicit per-track Yandex catalog version override takes priority over original offline cache
+        if let Some(ref alt_id) = manual_catalog_id {
+            let manual_badge = if manual_track_label
+                .as_deref()
+                .is_some_and(|l| l.to_ascii_lowercase().contains("explicit") || l.contains("[E]"))
+            {
+                "EXPLICIT".to_string()
+            } else {
+                "ORIGINAL".to_string()
+            };
+            if let Some(off) = self.cache.get_offline_track(alt_id) {
+                let badge = format!("OFFLINE {}", off.codec.to_uppercase());
+                return Ok((
+                    PlayTrackRequest {
+                        track_id: track.id.clone(),
+                        media: TrackMediaInput::LocalFile {
+                            path: off.file_path,
+                            codec_hint: Some(off.codec),
+                        },
+                        duration_ms: track.duration_ms,
+                        r128_lufs: track.r128.as_ref().map(|r| r.i),
+                        r128_peak: track.r128.as_ref().map(|r| r.tp),
+                        start_playing,
+                        start_position_secs: 0.0,
+                        dj_analysis: cached_dj,
+                    },
+                    badge,
+                    Some(manual_badge),
+                ));
+            }
+            if let Some(cli) = self.client() {
+                match cli.get_file_info(alt_id, quality).await {
+                    Ok(info) => {
+                        if let Some(url) = info.best_url().map(|s| s.to_string()) {
+                            let badge = info.badge();
+                            let key_hex = if info.transport == "encraw" {
+                                info.key.clone()
+                            } else {
+                                None
+                            };
+                            return Ok((
+                                PlayTrackRequest {
+                                    track_id: track.id.clone(),
+                                    media: TrackMediaInput::EncrawUrl {
+                                        url,
+                                        key_hex,
+                                        codec_hint: Some(info.codec.clone()),
+                                    },
+                                    duration_ms: track.duration_ms,
+                                    r128_lufs: track.r128.as_ref().map(|r| r.i),
+                                    r128_peak: track.r128.as_ref().map(|r| r.tp),
+                                    start_playing,
+                                    start_position_secs: 0.0,
+                                    dj_analysis: cached_dj,
+                                },
+                                badge,
+                                Some(manual_badge),
+                            ));
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            "Manual uncensor catalog override {} failed for track {} ({err}); falling back",
+                            alt_id,
+                            track.id
+                        );
+                        self.emit(CoreNotification::Toast(format!(
+                            "Выбранная версия для «{}» недоступна — играет исходный трек",
+                            track.display_title()
+                        )));
+                    }
+                }
+            }
+        }
+
         // 2. Offline local file takes priority — zero network, instant play!
         if let Some(off) = self.cache.get_offline_track(&track.id) {
             let badge = format!("OFFLINE {}", off.codec.to_uppercase());
@@ -78,7 +174,7 @@ impl PlayerCore {
         }
 
         // 3. Optional user-configured `list_v2.json` replacement manifest
-        if prefer_original {
+        if auto_uncensor {
             let manifest_urls = self
                 .uncensor_manifest
                 .read()
@@ -149,7 +245,7 @@ impl PlayerCore {
             .client()
             .ok_or_else(|| anyhow::anyhow!("Не авторизован"))?;
 
-        if prefer_original {
+        if auto_uncensor {
             let alt_source_id = self
                 .uncensor_manifest
                 .read()
@@ -186,7 +282,7 @@ impl PlayerCore {
                     }
         }
 
-        let (stream_track_id, mut uncensor_badge) = if prefer_original {
+        let (stream_track_id, mut uncensor_badge) = if auto_uncensor {
             let (resolved, tag) =
                 crate::uncensor::resolve_original_track(&cli, track, &self.uncensor_cache).await;
             (resolved.id, tag.map(|s| s.to_uppercase()))

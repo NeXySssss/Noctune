@@ -47,6 +47,7 @@ script_mod! {
                 btn_append := ClassicSubtleBtn{ width: Fill height: 50 content.label.text: "В конец очереди" }
                 btn_track_like := ClassicSubtleBtn{ visible: false width: Fill height: 50 content.label.text: "В избранное" }
                 btn_save_track := ClassicSubtleBtn{ width: Fill height: 50 content.label.text: "Скачать для офлайна" }
+                btn_track_uncensor := ClassicSubtleBtn{ width: Fill height: 50 content.label.text: "Оригинал / Explicit" }
                 btn_remove_entry := ClassicDestructiveBtn{ width: Fill height: 50 content.label.text: "Убрать из очереди" }
                 btn_actions_back := ClassicGlassPill{ width: Fill height: 48 content.label.text: "Отмена" }
             }
@@ -185,7 +186,12 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
     );
     ui.label(cx, ids!(btn_next_up.label))
         .set_text_color(cx, palette.on_accent);
-    for id in [ids!(btn_append), ids!(btn_track_like), ids!(btn_save_track)] {
+    for id in [
+        ids!(btn_append),
+        ids!(btn_track_like),
+        ids!(btn_save_track),
+        ids!(btn_track_uncensor),
+    ] {
         tint_with_border(
             cx,
             ui.widget(cx, id),

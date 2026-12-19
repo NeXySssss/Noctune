@@ -749,23 +749,27 @@ pub(crate) fn format_np_quality(badge: &str) -> String {
 }
 
 pub fn format_np_source(st: &PlayerUiState, saved: bool) -> String {
-    let source = if st.wave_generative_active {
-        Some("НЕЙРОМУЗЫКА")
+    let mut parts: Vec<&'static str> = Vec::with_capacity(3);
+    if st.wave_generative_active {
+        parts.push("НЕЙРОМУЗЫКА");
     } else if st.wave_active {
-        Some("МОЯ ВОЛНА")
+        parts.push("МОЯ ВОЛНА");
     } else if st.jam.role != JamRole::Off {
-        Some("NOCTUNE JAM")
+        parts.push("NOCTUNE JAM");
     } else if st.dj_mixing {
-        Some("DJ-СЕТ")
-    } else {
-        None
-    };
-    match (source, saved) {
-        (Some(src), true) => format!("{src} · СКАЧАНО"),
-        (Some(src), false) => src.to_owned(),
-        (None, true) => "СКАЧАНО".to_owned(),
-        (None, false) => String::new(),
+        parts.push("DJ-СЕТ");
     }
+    if saved {
+        parts.push("СКАЧАНО");
+    }
+    if let Some(badge) = st
+        .current_track_uncensor_badge
+        .as_deref()
+        .filter(|b| !b.trim().is_empty())
+    {
+        parts.push(crate::uncensor_ui::uncensor_source_badge(badge));
+    }
+    parts.join(" · ")
 }
 
 fn translate_x(cx: &mut Cx, view: WidgetRef, x: f64) {
@@ -1660,8 +1664,25 @@ pub(crate) fn sync(
         ui.view(cx, ids!(np_rep_dot)).set_visible(cx, rep_on);
 
         let qual = format_np_quality(&st.quality_badge);
-        let is_lossless = qual.to_ascii_uppercase().contains("FLAC");
-        ui.label(cx, ids!(np_quality_label)).set_text(cx, &qual);
+        let unc_badge = st
+            .current_track_uncensor_badge
+            .as_deref()
+            .filter(|b| !b.trim().is_empty());
+        let is_local_unc = unc_badge.is_some_and(|b| b.eq_ignore_ascii_case("LOCAL"));
+        let is_lossless = qual.to_ascii_uppercase().contains("FLAC") || is_local_unc;
+        let qual_display = match unc_badge {
+            Some(b) => {
+                let short = crate::uncensor_ui::uncensor_short_badge(b);
+                if qual.eq_ignore_ascii_case(short) || qual.eq_ignore_ascii_case("MANIFEST") {
+                    crate::uncensor_ui::uncensor_source_badge(b).to_owned()
+                } else {
+                    format!("{qual} · {short}")
+                }
+            }
+            None => qual,
+        };
+        ui.label(cx, ids!(np_quality_label))
+            .set_text(cx, &qual_display);
         let palette = render_snapshot().read().palette;
         tint(
             cx,
@@ -1673,8 +1694,18 @@ pub(crate) fn sync(
             },
         );
 
-        ui.label(cx, ids!(np_source_label))
-            .set_text(cx, &format_np_source(&st, saved));
+        let src_lbl = ui.label(cx, ids!(np_source_label));
+        src_lbl.set_text(cx, &format_np_source(&st, saved));
+        src_lbl.set_text_color(
+            cx,
+            if is_local_unc {
+                palette.mint
+            } else if unc_badge.is_some() {
+                palette.accent_primary
+            } else {
+                palette.text_muted
+            },
+        );
         ui.label(cx, ids!(np_pos_label))
             .set_text(cx, &fmt_time(display_pos));
         ui.label(cx, ids!(np_dur_label))
@@ -2051,6 +2082,12 @@ mod tests {
         st.wave_active = true;
         assert_eq!(format_np_source(&st, true), "МОЯ ВОЛНА · СКАЧАНО");
         assert_eq!(format_np_source(&st, false), "МОЯ ВОЛНА");
+
+        st.current_track_uncensor_badge = Some("EXPLICIT".into());
+        assert_eq!(format_np_source(&st, false), "МОЯ ВОЛНА · EXPLICIT");
+        st.wave_active = false;
+        st.current_track_uncensor_badge = Some("LOCAL".into());
+        assert_eq!(format_np_source(&st, false), "ЛОКАЛЬНЫЙ ФАЙЛ");
     }
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]

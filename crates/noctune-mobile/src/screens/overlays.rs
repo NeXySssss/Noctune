@@ -218,6 +218,11 @@ script_mod! {
                 row_shell.row_body.label.text: "Скачать для офлайна"
                 press_pad.a11y_name: "Скачать для офлайна"
             }
+            btn_track_uncensor := mod.widgets.SheetActionRow{
+                row_shell.row_body.icon +: { mod.widgets.IconSparkAmber{} }
+                row_shell.row_body.label.text: "Оригинал / Explicit версия"
+                press_pad.a11y_name: "Найти оригинальную или локальную версию трека"
+            }
             btn_sleep_menu := mod.widgets.SheetActionRow{
                 row_shell.row_body.icon +: { mod.widgets.IconMoon{} }
                 row_shell.row_body.label.text: "Таймер сна"
@@ -1046,7 +1051,9 @@ pub(crate) fn open_track_actions(
         .current_track
         .as_ref()
         .is_some_and(|cur| cur.id == track.id);
-    let artist_line = if is_current && !st.quality_badge.trim().is_empty() {
+    let unc_status = crate::uncensor_ui::track_uncensor_status(&st, &track);
+    let unc_meta = unc_status.short_meta();
+    let base_artist = if is_current && !st.quality_badge.trim().is_empty() {
         format!(
             "{} · {}",
             track.artist_names(),
@@ -1054,6 +1061,11 @@ pub(crate) fn open_track_actions(
         )
     } else {
         track.artist_names()
+    };
+    let artist_line = if !unc_meta.is_empty() {
+        format!("{base_artist} · {unc_meta}")
+    } else {
+        base_artist
     };
     let save_meta = if let Some(bytes) = offline_bytes {
         let mb = bytes as f64 / 1_048_576.0;
@@ -1135,6 +1147,28 @@ pub(crate) fn open_track_actions(
     );
     ui.label(cx, ids!(btn_save_track.meta))
         .set_text(cx, &save_meta);
+    if crate::screens::is_classic(ui, cx) {
+        let classic_unc_label = if unc_meta.is_empty() {
+            "Оригинал / Explicit".to_owned()
+        } else {
+            format!("Оригинал / Explicit · {unc_meta}")
+        };
+        ui.label(cx, ids!(btn_track_uncensor.label))
+            .set_text(cx, &classic_unc_label);
+    } else {
+        ui.label(cx, ids!(btn_track_uncensor.label))
+            .set_text(cx, "Оригинал / Explicit версия");
+        ui.label(cx, ids!(btn_track_uncensor.meta))
+            .set_text(cx, unc_meta);
+        ui.label(cx, ids!(btn_track_uncensor.meta)).set_text_color(
+            cx,
+            if matches!(unc_status, crate::uncensor_ui::TrackUncensorStatus::LocalFile(_)) {
+                palette.mint
+            } else {
+                palette.accent_primary
+            },
+        );
+    }
 
     sync_sleep_strip(ui, cx, &palette, sleep_after, sleep_end_ts);
 
@@ -1418,7 +1452,8 @@ pub(crate) fn handle_choice_actions(
             .get(index)
             .map(|row| (row.value.clone(), row.current));
         if let Some((value, current)) = selected {
-            if current {
+            let allow_reselect = matches!(value, ChoiceValue::UncensorToggleManifest(_));
+            if current && !allow_reselect {
                 dismiss_sheet(ui, cx, state, driver);
                 return Vec::new();
             }
@@ -1549,6 +1584,7 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
         ids!(btn_mix_now),
         ids!(btn_track_like),
         ids!(btn_save_track),
+        ids!(btn_track_uncensor),
         ids!(btn_sleep_menu),
     ] {
         let row = ui.widget(cx, id);
@@ -1738,6 +1774,7 @@ pub(crate) fn handle_actions(
         }
         let remove = tapped(ui.widget(cx, ids!(btn_remove_entry)), actions, cx);
         let like = tapped(ui.widget(cx, ids!(btn_track_like)), actions, cx);
+        let uncensor = tapped(ui.widget(cx, ids!(btn_track_uncensor)), actions, cx);
         let send = tapped(ui.widget(cx, ids!(btn_send_jam)), actions, cx);
         if send
             || next
@@ -1747,6 +1784,7 @@ pub(crate) fn handle_actions(
             || save
             || remove
             || like
+            || uncensor
             || tapped(ui.widget(cx, ids!(actions_scrim)), actions, cx)
             || tapped(ui.widget(cx, ids!(btn_actions_back)), actions, cx)
         {
@@ -1754,7 +1792,10 @@ pub(crate) fn handle_actions(
             let was_confirming = state.confirm_download_removal;
             close_track_actions(ui, cx, state);
             if let (Some((track, slot)), Some(core)) = (pending, runtime::get_core()) {
-                if send {
+                if uncensor {
+                    out.push(UiAction::ApplyChoice(ChoiceValue::UncensorSearchTrack(track)));
+                    return out;
+                } else if send {
                     if core.state.read().jam.role == JamRole::Guest {
                         core.jam_guest_add_track(track);
                         out.push(UiAction::ShowToast("Запрос отправлен ведущему".into()));

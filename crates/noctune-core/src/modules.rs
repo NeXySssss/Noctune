@@ -12,6 +12,14 @@ use noctune_api::Track;
 use noctune_audio::{AudioCommand, DjConfig, DjSetMode, DjTransitionStyle};
 use noctune_cache::{ModulesConfig, NoctuneBackup, TrackBookmark};
 
+fn clear_uncensor_ui_state(st: &mut PlayerUiState) {
+    st.uncensor_manifest_count = 0;
+    st.uncensor_manifest_ids.clear();
+    st.uncensor_manifest_ids.shrink_to_fit();
+    st.uncensor_manifest_statuses.clear();
+    st.uncensor_manifest_statuses.shrink_to_fit();
+}
+
 impl PlayerCore {
     /// 32-band real-time FFT spectrum from the audio engine (`0.0..=1.0`).
     pub fn spectrum(&self) -> [f32; 32] {
@@ -26,9 +34,10 @@ impl PlayerCore {
     /// Mutate and persist `settings.modules` atomically, notifying listeners and
     /// lazily loading/releasing module memory caches when modules are toggled.
     pub fn mutate_modules(&self, f: impl FnOnce(&mut ModulesConfig)) {
-        let (tagify_before, tagify_after, uncensor_after) = {
+        let (tagify_before, tagify_after, uncensor_before, uncensor_after) = {
             let mut st = self.state.write();
             let before_tagify = st.settings.modules.tagify;
+            let before_uncensor = st.settings.modules.prefer_original_tracks;
             f(&mut st.settings.modules);
             let after_tagify = st.settings.modules.tagify;
             let after_uncensor = st.settings.modules.prefer_original_tracks;
@@ -38,8 +47,11 @@ impl PlayerCore {
                 st.track_ratings.clear();
                 st.track_ratings.shrink_to_fit();
             }
+            if before_uncensor && !after_uncensor {
+                clear_uncensor_ui_state(&mut st);
+            }
             let _ = st.settings.save();
-            (before_tagify, after_tagify, after_uncensor)
+            (before_tagify, after_tagify, before_uncensor, after_uncensor)
         };
         if !tagify_before && tagify_after {
             let tags = self.cache.load_all_tags();
@@ -53,6 +65,9 @@ impl PlayerCore {
             c.clear();
             c.shrink_to_fit();
             *self.uncensor_manifest.write() = None;
+        }
+        if uncensor_before != uncensor_after {
+            self.clear_preload_sync();
         }
         self.sync_audio_spectrum_needed();
         self.mark_sync_dirty();
@@ -617,6 +632,28 @@ impl PlayerCore {
         });
     }
 
+    fn reload_current_track_if_matching(self: &Arc<Self>, track_id: &str) {
+        let reload_info = {
+            let st = self.state.read();
+            let is_cur = st
+                .current_track
+                .as_ref()
+                .is_some_and(|t| t.id == track_id)
+                && st
+                    .queue
+                    .get(st.queue_index)
+                    .is_some_and(|t| t.id == track_id);
+            is_cur.then_some(st.is_playing)
+        };
+        if let Some(was_playing) = reload_info {
+            let pos = self.live_position_secs();
+            let me = self.clone();
+            self.rt_handle.spawn(async move {
+                me.play_current_index_at(was_playing, pos).await;
+            });
+        }
+    }
+
     pub fn set_local_audio_override(&self, track_id: String, path: String) {
         let tid = track_id.trim().to_string();
         let clean_path = path.trim().to_string();
@@ -625,16 +662,30 @@ impl PlayerCore {
         }
         {
             let mut st = self.state.write();
+            st.settings.modules.uncensor_track_overrides.remove(&tid);
+            st.settings
+                .modules
+                .uncensor_track_override_labels
+                .remove(&tid);
             st.settings
                 .modules
                 .local_audio_overrides
-                .insert(tid, clean_path.clone());
+                .insert(tid.clone(), clean_path.clone());
             let _ = st.settings.save();
         }
+        self.uncensor_cache.write().remove(&tid);
+        self.clear_preload_sync();
         self.emit(CoreNotification::LibraryUpdated);
         self.emit(CoreNotification::Toast(format!(
             "Локальный аудиофайл привязан: {clean_path}"
         )));
+    }
+
+    /// Bind a local audio file to `track_id` and immediately reload playback if it is currently playing.
+    pub fn apply_local_audio_override(self: &Arc<Self>, track_id: String, path: String) {
+        let tid = track_id.trim().to_string();
+        self.set_local_audio_override(tid.clone(), path);
+        self.reload_current_track_if_matching(&tid);
     }
 
     pub fn clear_local_audio_override(&self, track_id: &str) {
@@ -652,11 +703,191 @@ impl PlayerCore {
             existed
         };
         if removed {
+            self.clear_preload_sync();
             self.emit(CoreNotification::LibraryUpdated);
             self.emit(CoreNotification::Toast(
                 "Локальная подмена аудио удалена".into(),
             ));
         }
+    }
+
+    /// Bind an explicit Yandex catalog track ID (`replacement_id`) for `track_id`, replacing
+    /// any local override and immediately reloading playback if `track_id` is currently loaded.
+    pub fn set_uncensor_track_override(
+        self: &Arc<Self>,
+        track_id: String,
+        replacement_id: String,
+        label: Option<String>,
+    ) {
+        let tid = track_id.trim().to_string();
+        let rep = replacement_id.trim().to_string();
+        if tid.is_empty() || rep.is_empty() {
+            return;
+        }
+        let clean_label = label
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        {
+            let mut st = self.state.write();
+            st.settings.modules.local_audio_overrides.remove(&tid);
+            st.settings
+                .modules
+                .uncensor_track_overrides
+                .insert(tid.clone(), rep.clone());
+            if let Some(ref lbl) = clean_label {
+                st.settings
+                    .modules
+                    .uncensor_track_override_labels
+                    .insert(tid.clone(), lbl.clone());
+            } else {
+                st.settings
+                    .modules
+                    .uncensor_track_override_labels
+                    .remove(&tid);
+            }
+            let _ = st.settings.save();
+        }
+        self.uncensor_cache.write().remove(&tid);
+        self.clear_preload_sync();
+        self.emit(CoreNotification::LibraryUpdated);
+        let msg = if rep == tid {
+            "Закреплена исходная версия трека".to_string()
+        } else if let Some(lbl) = clean_label {
+            format!("Применена версия: {lbl}")
+        } else {
+            "Выбрана оригинальная версия трека".to_string()
+        };
+        self.emit(CoreNotification::Toast(msg));
+        self.reload_current_track_if_matching(&tid);
+    }
+
+    /// Revert a track back to its original Yandex catalog version.
+    /// When `pin_original_if_auto` is true and auto-uncensor is active, pins `track_id -> track_id`
+    /// so automatic replacement won't immediately substitute it again.
+    pub fn revert_track_uncensor(self: &Arc<Self>, track_id: &str, pin_original_if_auto: bool) {
+        let tid = track_id.trim().to_string();
+        if tid.is_empty() {
+            return;
+        }
+        let unpinned = {
+            let mut st = self.state.write();
+            st.settings.modules.local_audio_overrides.remove(&tid);
+            let prev_catalog = st.settings.modules.uncensor_track_overrides.remove(&tid);
+            st.settings
+                .modules
+                .uncensor_track_override_labels
+                .remove(&tid);
+            let was_pinned = prev_catalog.as_deref() == Some(tid.as_str());
+            if pin_original_if_auto
+                && st.settings.modules.prefer_original_tracks
+                && !was_pinned
+            {
+                st.settings
+                    .modules
+                    .uncensor_track_overrides
+                    .insert(tid.clone(), tid.clone());
+            }
+            let _ = st.settings.save();
+            was_pinned
+        };
+        self.uncensor_cache.write().remove(&tid);
+        self.clear_preload_sync();
+        self.emit(CoreNotification::LibraryUpdated);
+        self.emit(CoreNotification::Toast(
+            if unpinned {
+                "Закрепление снято — снова работает автоподбор"
+            } else {
+                "Возвращена исходная версия трека"
+            }
+            .into(),
+        ));
+        self.reload_current_track_if_matching(&tid);
+    }
+
+    /// Configure the custom local audio directory (empty resets to platform default).
+    pub fn set_local_audio_dir(&self, dir: String) {
+        let clean = dir.trim().to_string();
+        {
+            let mut st = self.state.write();
+            st.settings.modules.local_audio_dir = clean;
+            let _ = st.settings.save();
+        }
+        self.emit(CoreNotification::LibraryUpdated);
+    }
+
+    /// Number of entries currently cached in the in-memory auto-uncensor lookup cache.
+    pub fn uncensor_cache_len(&self) -> usize {
+        self.uncensor_cache.read().len()
+    }
+
+    /// Release the in-memory auto-uncensor search cache without touching manual overrides.
+    pub fn clear_uncensor_cache(&self) {
+        let mut c = self.uncensor_cache.write();
+        c.clear();
+        c.shrink_to_fit();
+        drop(c);
+        self.clear_preload_sync();
+        self.emit(CoreNotification::LibraryUpdated);
+        self.emit(CoreNotification::Toast(
+            "Кэш автоподбора очищен".into(),
+        ));
+    }
+
+    /// Remove all manual local & catalog track overrides and clear the in-memory uncensor cache.
+    pub fn clear_all_uncensor_overrides(self: &Arc<Self>) {
+        let cur_affected = {
+            let mut st = self.state.write();
+            let cur_id = st.current_track.as_ref().map(|t| t.id.clone());
+            let had_override = cur_id.as_ref().is_some_and(|id| {
+                st.settings.modules.local_audio_overrides.contains_key(id)
+                    || st.settings.modules.uncensor_track_overrides.contains_key(id)
+                    || st.current_track_uncensor_badge.is_some()
+            });
+            st.settings.modules.local_audio_overrides.clear();
+            st.settings.modules.uncensor_track_overrides.clear();
+            st.settings.modules.uncensor_track_override_labels.clear();
+            let _ = st.settings.save();
+            had_override.then_some(cur_id).flatten()
+        };
+        {
+            let mut c = self.uncensor_cache.write();
+            c.clear();
+            c.shrink_to_fit();
+        }
+        self.clear_preload_sync();
+        self.emit(CoreNotification::LibraryUpdated);
+        self.emit(CoreNotification::Toast(
+            "Все ручные подмены треков сброшены".into(),
+        ));
+        if let Some(tid) = cur_affected {
+            self.reload_current_track_if_matching(&tid);
+        }
+    }
+
+    /// Disconnect all configured external/local replacement manifests and release manifest RAM.
+    pub fn clear_all_uncensor_manifests(self: &Arc<Self>) {
+        {
+            let mut st = self.state.write();
+            st.settings.modules.uncensor_manifest_urls.clear();
+            st.settings.modules.uncensor_manifest_url.clear();
+            clear_uncensor_ui_state(&mut st);
+            let _ = st.settings.save();
+        }
+        *self.uncensor_manifest.write() = None;
+        self.clear_preload_sync();
+        self.emit(CoreNotification::LibraryUpdated);
+        self.emit(CoreNotification::Toast("Все базы подмен отключены".into()));
+    }
+
+    /// Search Yandex Music catalog for original / explicit / alternative editions of `track`.
+    pub async fn search_uncensor_candidates(
+        &self,
+        track: &Track,
+    ) -> anyhow::Result<Vec<crate::uncensor::UncensorCandidate>> {
+        let cli = self
+            .client()
+            .ok_or_else(|| anyhow::anyhow!("Не авторизован"))?;
+        crate::uncensor::search_original_candidates(&cli, track).await
     }
 
     pub fn add_uncensor_manifest_url(self: &Arc<Self>, url: String) {
@@ -666,6 +897,7 @@ impl PlayerCore {
         }
         {
             let mut st = self.state.write();
+            st.settings.modules.prefer_original_tracks = true;
             let mut list = st.settings.modules.effective_uncensor_manifest_urls();
             if !list.iter().any(|u| u == &trimmed) {
                 list.push(trimmed);
@@ -682,21 +914,20 @@ impl PlayerCore {
 
     pub fn remove_uncensor_manifest_url(self: &Arc<Self>, url: &str) {
         let target = url.trim().to_string();
-        let is_empty = {
+        let (is_empty, enabled) = {
             let mut st = self.state.write();
             let mut list = st.settings.modules.effective_uncensor_manifest_urls();
             list.retain(|u| u != &target);
             let empty = list.is_empty();
             st.settings.modules.uncensor_manifest_urls = list;
             st.settings.modules.uncensor_manifest_url.clear();
-            if empty {
-                st.uncensor_manifest_count = 0;
-                st.uncensor_manifest_statuses.clear();
+            if empty || !st.settings.modules.prefer_original_tracks {
+                clear_uncensor_ui_state(&mut st);
             }
             let _ = st.settings.save();
-            empty
+            (empty, st.settings.modules.prefer_original_tracks)
         };
-        if is_empty {
+        if is_empty || !enabled {
             *self.uncensor_manifest.write() = None;
             self.emit(CoreNotification::LibraryUpdated);
             self.emit(CoreNotification::Toast("Листы подмен отключены".into()));
@@ -715,27 +946,31 @@ impl PlayerCore {
     }
 
     pub async fn reload_uncensor_manifests(&self, notify_toast: bool) {
-        let urls = self
-            .state
-            .read()
-            .settings
-            .modules
-            .effective_uncensor_manifest_urls();
-        if urls.is_empty() {
+        let (enabled, urls) = {
+            let st = self.state.read();
+            (
+                st.settings.modules.prefer_original_tracks,
+                st.settings.modules.effective_uncensor_manifest_urls(),
+            )
+        };
+        if !enabled || urls.is_empty() {
             *self.uncensor_manifest.write() = None;
             {
                 let mut st = self.state.write();
-                st.uncensor_manifest_count = 0;
-                st.uncensor_manifest_ids.clear();
-                st.uncensor_manifest_statuses.clear();
+                clear_uncensor_ui_state(&mut st);
             }
             self.emit(CoreNotification::LibraryUpdated);
-            if notify_toast {
+            if notify_toast && urls.is_empty() {
                 self.emit(CoreNotification::Toast("Листы подмен очищены".into()));
             }
             return;
         }
         let (merged, statuses) = crate::uncensor::load_manifests(&self.http, &urls).await;
+        // Guard against module being disabled while manifests were downloading.
+        if !self.state.read().settings.modules.prefer_original_tracks {
+            *self.uncensor_manifest.write() = None;
+            return;
+        }
         let total = merged.unique_track_count();
         let ok_count = statuses.iter().filter(|s| s.error.is_none()).count();
         let err_count = statuses.len().saturating_sub(ok_count);
@@ -1622,5 +1857,24 @@ mod tests {
         assert_eq!(items[2].name, "Wisp");
         assert_eq!(items[2].plays, 2);
         assert!(!items[2].from_history);
+    }
+
+    #[test]
+    fn clear_uncensor_ui_state_releases_manifest_ids_and_statuses_memory() {
+        let mut st = PlayerUiState::default();
+        st.uncensor_manifest_count = 3300;
+        for i in 0..500 {
+            st.uncensor_manifest_ids.insert(format!("track-{i}"));
+        }
+        st.uncensor_manifest_statuses
+            .push(("https://example.com/list_v2.json".into(), 3300, None));
+
+        clear_uncensor_ui_state(&mut st);
+
+        assert_eq!(st.uncensor_manifest_count, 0);
+        assert!(st.uncensor_manifest_ids.is_empty());
+        assert_eq!(st.uncensor_manifest_ids.capacity(), 0);
+        assert!(st.uncensor_manifest_statuses.is_empty());
+        assert_eq!(st.uncensor_manifest_statuses.capacity(), 0);
     }
 }

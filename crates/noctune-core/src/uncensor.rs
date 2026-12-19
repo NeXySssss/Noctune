@@ -6,6 +6,40 @@ use noctune_api::{Track, NoctuneApiClient};
 
 const MAX_DURATION_DIFF_MS: u64 = 12_000;
 const MAX_CACHE_ENTRIES: usize = 1000;
+const MAX_LOCAL_SCAN_DEPTH: usize = 4;
+
+/// Audio file extensions accepted when scanning a local replacement directory.
+pub const LOCAL_AUDIO_EXTENSIONS: &[&str] = &[
+    "flac", "mp3", "m4a", "aac", "ogg", "opus", "wav", "alac", "aiff", "aif", "wma",
+];
+
+/// Classification of a candidate catalog version returned by [`search_original_candidates`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UncensorCandidateKind {
+    /// Official Yandex `track.substituted` original counterpart.
+    SubstitutedOriginal,
+    /// Exact explicit catalog twin (same primary artist, normalized title, duration <= 12s).
+    ExplicitTwin,
+    /// Other available Yandex catalog edition matching artist & normalized title.
+    CatalogAlternative,
+}
+
+/// A candidate Yandex Music catalog track offered for manual version replacement.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UncensorCandidate {
+    pub track: Track,
+    pub kind: UncensorCandidateKind,
+}
+
+/// Discovered local audio file on device storage for per-track local replacement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalAudioFile {
+    pub path: PathBuf,
+    pub file_name: String,
+    pub codec: String,
+    pub size_bytes: u64,
+    pub score: u32,
+}
 
 /// Verified community replacement manifest preset (`list_v2.json` or v1 `list.json`).
 #[derive(Debug, Clone, Copy)]
@@ -435,6 +469,278 @@ pub async fn resolve_original_track(
     }
 }
 
+fn same_primary_artist(track: &Track, candidate: &Track) -> bool {
+    let (Some(track_artist), Some(cand_artist)) =
+        (track.artists.first(), candidate.artists.first())
+    else {
+        return false;
+    };
+    if !track_artist.id.is_empty() && !cand_artist.id.is_empty() {
+        track_artist.id == cand_artist.id
+    } else {
+        let t_name = track_artist.name.trim().to_lowercase();
+        let c_name = cand_artist.name.trim().to_lowercase();
+        !t_name.is_empty() && t_name == c_name
+    }
+}
+
+/// Rank and deduplicate available Yandex catalog alternatives for `track`
+/// (`substituted` original first, then exact explicit twins, then matching catalog versions).
+pub fn rank_catalog_candidates(track: &Track, results: Vec<Track>) -> Vec<UncensorCandidate> {
+    let mut out = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    seen.insert(track.id.clone());
+
+    if let Some(orig) = track.substituted.as_deref()
+        && orig.available
+        && !orig.id.is_empty()
+        && seen.insert(orig.id.clone())
+    {
+        out.push(UncensorCandidate {
+            track: orig.clone(),
+            kind: UncensorCandidateKind::SubstitutedOriginal,
+        });
+    }
+
+    let track_base = base_title(&track.title);
+    let mut scored: Vec<(u8, u64, UncensorCandidate)> = Vec::new();
+    for cand in results {
+        if cand.id.is_empty() || !cand.available || !seen.insert(cand.id.clone()) {
+            continue;
+        }
+        if is_explicit_twin(track, &cand) {
+            scored.push((
+                0,
+                cand.duration_ms.abs_diff(track.duration_ms),
+                UncensorCandidate {
+                    track: cand,
+                    kind: UncensorCandidateKind::ExplicitTwin,
+                },
+            ));
+            continue;
+        }
+        let cand_base = base_title(&cand.title);
+        let title_matches = !track_base.is_empty()
+            && !cand_base.is_empty()
+            && (cand_base == track_base
+                || cand_base.contains(&track_base)
+                || track_base.contains(&cand_base));
+        if !title_matches {
+            continue;
+        }
+        let artist_matches = same_primary_artist(track, &cand) || track.artists.is_empty();
+        if !artist_matches {
+            continue;
+        }
+        let tier = if cand.is_explicit() {
+            1
+        } else if !cand.is_clean_version() {
+            2
+        } else {
+            3
+        };
+        scored.push((
+            tier,
+            cand.duration_ms.abs_diff(track.duration_ms),
+            UncensorCandidate {
+                track: cand,
+                kind: UncensorCandidateKind::CatalogAlternative,
+            },
+        ));
+    }
+
+    scored.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    out.extend(scored.into_iter().take(12).map(|(_, _, c)| c));
+    out
+}
+
+/// Search Yandex Music catalog for original / explicit / alternative editions of `track`.
+pub async fn search_original_candidates(
+    cli: &NoctuneApiClient,
+    track: &Track,
+) -> anyhow::Result<Vec<UncensorCandidate>> {
+    let base = base_title(&track.title);
+    let artists = track.artist_names();
+    let query = if artists.trim().is_empty() {
+        base
+    } else if base.is_empty() {
+        artists
+    } else {
+        format!("{artists} {base}")
+    };
+    if query.trim().is_empty() {
+        return Ok(rank_catalog_candidates(track, Vec::new()));
+    }
+    let resp = cli.search(&query, "track", 0).await?;
+    let results: Vec<Track> = resp
+        .tracks
+        .into_iter()
+        .flat_map(|bucket| bucket.results)
+        .collect();
+    Ok(rank_catalog_candidates(track, results))
+}
+
+/// Returns `true` if `path` has a supported local audio file extension.
+pub fn is_supported_audio_file(path: &std::path::Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            let lower = ext.to_ascii_lowercase();
+            LOCAL_AUDIO_EXTENSIONS.contains(&lower.as_str())
+        })
+}
+
+/// Normalize a pasted file or folder path (strips surrounding quotes, `file://` prefix, expands `~/`).
+pub fn normalize_local_path_input(raw: &str) -> PathBuf {
+    let trimmed = raw
+        .trim()
+        .trim_matches('"')
+        .trim_matches('\'')
+        .trim();
+    let stripped = trimmed
+        .strip_prefix("file://")
+        .unwrap_or(trimmed);
+    if let Some(rest) = stripped.strip_prefix("~/")
+        && let Some(home) = dirs::home_dir()
+    {
+        return home.join(rest);
+    }
+    PathBuf::from(stripped)
+}
+
+/// Recursively scan `root` (up to depth 4 and `max_files` cap) for supported audio files.
+/// Returns `Err` only when `root` itself cannot be opened; unreadable subdirectories are skipped.
+pub fn scan_local_audio_dir(
+    root: &std::path::Path,
+    max_files: usize,
+) -> std::io::Result<Vec<LocalAudioFile>> {
+    if !root.exists() {
+        return Ok(Vec::new());
+    }
+    // Verify top-level readability so permission errors surface clearly to the UI.
+    let _ = std::fs::read_dir(root)?;
+
+    let cap = max_files.max(1);
+    let mut out = Vec::new();
+    let mut stack: Vec<(PathBuf, usize)> = vec![(root.to_path_buf(), 0)];
+    while let Some((dir, depth)) = stack.pop() {
+        if out.len() >= cap {
+            break;
+        }
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut subdirs = Vec::new();
+        for entry in entries.flatten() {
+            if out.len() >= cap {
+                break;
+            }
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            let path = entry.path();
+            if ft.is_dir() {
+                if depth < MAX_LOCAL_SCAN_DEPTH {
+                    subdirs.push(path);
+                }
+            } else if ft.is_file() && is_supported_audio_file(&path) {
+                let file_name = entry.file_name().to_string_lossy().into_owned();
+                let codec = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|s| s.to_ascii_uppercase())
+                    .unwrap_or_default();
+                let size_bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                out.push(LocalAudioFile {
+                    path,
+                    file_name,
+                    codec,
+                    size_bytes,
+                    score: 0,
+                });
+            }
+        }
+        for sub in subdirs {
+            stack.push((sub, depth + 1));
+        }
+    }
+    out.sort_by(|a, b| {
+        a.file_name
+            .to_lowercase()
+            .cmp(&b.file_name.to_lowercase())
+    });
+    Ok(out)
+}
+
+fn normalized_match_tokens(s: &str) -> Vec<String> {
+    s.to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|tok| tok.chars().count() >= 3)
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Score and sort discovered local audio files by relevance to `track` (best matches first).
+pub fn match_local_audio_for_track(
+    mut files: Vec<LocalAudioFile>,
+    track: &Track,
+) -> Vec<LocalAudioFile> {
+    let title_base = base_title(&track.title);
+    let artist_lower = track
+        .artists
+        .first()
+        .map(|a| a.name.trim().to_lowercase())
+        .unwrap_or_default();
+    let title_tokens = normalized_match_tokens(&title_base);
+    let artist_tokens = normalized_match_tokens(&artist_lower);
+    let tid = track.id.trim();
+
+    for f in &mut files {
+        let stem = f
+            .path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&f.file_name);
+        let stem_clean = base_title(stem).replace(['_', '.'], " ");
+        let stem_lower = stem.trim().to_lowercase();
+        let mut score = 0u32;
+
+        if !tid.is_empty() && (stem_lower == tid || stem_lower.contains(&format!("_{tid}")) || stem_lower.starts_with(&format!("{tid} "))) {
+            score = score.max(100);
+        }
+        if !title_base.is_empty() && stem_clean == title_base {
+            score = score.max(85);
+        } else if !title_base.is_empty() && stem_clean.contains(&title_base) {
+            if !artist_lower.is_empty() && stem_clean.contains(&artist_lower) {
+                score = score.max(95);
+            } else {
+                score = score.max(70);
+            }
+        }
+        if score == 0 && (!title_tokens.is_empty() || !artist_tokens.is_empty()) {
+            let stem_tokens: HashSet<String> = normalized_match_tokens(&stem_clean).into_iter().collect();
+            let title_hits = title_tokens.iter().filter(|t| stem_tokens.contains(*t)).count() as u32;
+            let artist_hits = artist_tokens.iter().filter(|t| stem_tokens.contains(*t)).count() as u32;
+            if title_hits > 0 {
+                score = (title_hits * 18 + artist_hits * 10).min(65);
+            } else if artist_hits > 0 {
+                score = (artist_hits * 8).min(24);
+            }
+        }
+        f.score = score;
+    }
+
+    files.sort_by(|a, b| {
+        b.score
+            .cmp(&a.score)
+            .then_with(|| a.file_name.to_lowercase().cmp(&b.file_name.to_lowercase()))
+    });
+    files
+}
+
 fn is_suffix_marker(inner: &str) -> bool {
     let normalized = inner.trim();
     if normalized.is_empty() {
@@ -773,5 +1079,94 @@ mod tests {
             )
         );
         assert_eq!(merged.audio_source_ids.get("111").map(String::as_str), Some("999"));
+    }
+
+    #[test]
+    fn rank_catalog_candidates_orders_substituted_then_explicit_twin_then_alternatives() {
+        let mut clean = make_track(
+            "1001",
+            "Starboy (Clean)",
+            "art-1",
+            "The Weeknd",
+            230_000,
+            true,
+            Some("clean"),
+        );
+        clean.substituted = Some(Box::new(make_track(
+            "1000",
+            "Starboy",
+            "art-1",
+            "The Weeknd",
+            230_000,
+            true,
+            Some("explicit"),
+        )));
+
+        let results = vec![
+            // Duplicate of original track itself -> excluded
+            make_track("1001", "Starboy (Clean)", "art-1", "The Weeknd", 230_000, true, Some("clean")),
+            // Unavailable -> excluded
+            make_track("1009", "Starboy (Explicit)", "art-1", "The Weeknd", 230_000, false, Some("explicit")),
+            // Wrong artist -> excluded
+            make_track("1010", "Starboy (Explicit)", "art-other", "Cover Band", 230_000, true, Some("explicit")),
+            // Non-explicit alternative with same title/artist
+            make_track("1004", "Starboy (Live)", "art-1", "The Weeknd", 260_000, true, None),
+            // Exact explicit twin
+            make_track("1002", "Starboy (Explicit)", "art-1", "The Weeknd", 233_000, true, Some("explicit")),
+            // Duplicate of substituted -> deduplicated
+            make_track("1000", "Starboy", "art-1", "The Weeknd", 230_000, true, Some("explicit")),
+            // Explicit alternative with larger duration diff (>12s)
+            make_track("1003", "Starboy (Extended)", "art-1", "The Weeknd", 280_000, true, Some("explicit")),
+        ];
+
+        let ranked = rank_catalog_candidates(&clean, results);
+        assert_eq!(ranked.len(), 4);
+        assert_eq!(ranked[0].track.id, "1000");
+        assert_eq!(ranked[0].kind, UncensorCandidateKind::SubstitutedOriginal);
+        assert_eq!(ranked[1].track.id, "1002");
+        assert_eq!(ranked[1].kind, UncensorCandidateKind::ExplicitTwin);
+        assert_eq!(ranked[2].track.id, "1003");
+        assert_eq!(ranked[2].kind, UncensorCandidateKind::CatalogAlternative);
+        assert_eq!(ranked[3].track.id, "1004");
+        assert_eq!(ranked[3].kind, UncensorCandidateKind::CatalogAlternative);
+    }
+
+    #[test]
+    fn scan_and_match_local_audio_dir_handles_nested_files_and_missing_dir() {
+        let missing = std::env::temp_dir().join(format!("noctune-missing-{}", uuid::Uuid::new_v4()));
+        assert!(scan_local_audio_dir(&missing, 50).unwrap().is_empty());
+
+        let dir = std::env::temp_dir().join(format!("noctune-local-audio-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("nested")).unwrap();
+        std::fs::write(dir.join("readme.txt"), b"not audio").unwrap();
+        std::fs::write(dir.join("The Weeknd - Starboy.flac"), b"flac").unwrap();
+        std::fs::write(dir.join("nested/1001.mp3"), b"mp3").unwrap();
+        std::fs::write(dir.join("nested/Random Song.m4a"), b"m4a").unwrap();
+
+        let files = scan_local_audio_dir(&dir, 50).unwrap();
+        assert_eq!(files.len(), 3);
+
+        let track = make_track("1001", "Starboy (Clean)", "art-1", "The Weeknd", 230_000, true, Some("clean"));
+        let matched = match_local_audio_for_track(files, &track);
+        assert_eq!(matched[0].file_name, "1001.mp3");
+        assert!(matched[0].score >= 100);
+        assert_eq!(matched[1].file_name, "The Weeknd - Starboy.flac");
+        assert!(matched[1].score >= 90);
+        assert_eq!(matched[2].file_name, "Random Song.m4a");
+        assert_eq!(matched[2].score, 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn normalize_local_path_input_strips_quotes_and_file_scheme() {
+        assert_eq!(
+            normalize_local_path_input("  \"file:///storage/emulated/0/Music/test.flac\"  "),
+            PathBuf::from("/storage/emulated/0/Music/test.flac")
+        );
+        assert_eq!(
+            normalize_local_path_input("'/tmp/track.mp3'"),
+            PathBuf::from("/tmp/track.mp3")
+        );
     }
 }

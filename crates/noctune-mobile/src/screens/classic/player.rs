@@ -204,9 +204,16 @@ script_mod! {
                     View{
                         width: Fill height: Fit
                         padding: Inset{left: 6 right: 6}
-                        flow: Right
+                        flow: Right align: Align{y: 0.5}
                         np_pos_label := Label{ padding: 0 text: "0:00" draw_text.color: #x99999f draw_text.text_style: theme.font_regular{font_size: 8.75} }
-                        Filler{}
+                        np_source_label := Label{
+                            width: Fill padding: Inset{left: 8 right: 8}
+                            align: Align{x: 0.5}
+                            max_lines: 1 text_overflow: Ellipsis
+                            text: ""
+                            draw_text.color: #x99999f
+                            draw_text.text_style: theme.font_code{font_size: 8.25}
+                        }
                         np_dur_label := Label{ padding: 0 text: "0:00" draw_text.color: #x99999f draw_text.text_style: theme.font_regular{font_size: 8.75} }
                     }
                 }
@@ -425,12 +432,39 @@ pub(crate) fn sync(
         ui.view(cx, ids!(np_rep_off)).set_visible(cx, !rep_on);
         ui.view(cx, ids!(np_rep_on)).set_visible(cx, rep_on);
 
-        ui.label(cx, ids!(np_quality_label)).set_text(
+        let unc_badge = st
+            .current_track_uncensor_badge
+            .as_deref()
+            .filter(|b| !b.trim().is_empty());
+        let is_local_unc = unc_badge.is_some_and(|b| b.eq_ignore_ascii_case("LOCAL"));
+        let base_qual = if st.quality_badge.is_empty() {
+            "Аудио".to_owned()
+        } else {
+            super::format_np_quality(&st.quality_badge)
+        };
+        let qual_display = match unc_badge {
+            Some(b) => {
+                let short = crate::uncensor_ui::uncensor_short_badge(b);
+                if base_qual.eq_ignore_ascii_case(short) || base_qual.eq_ignore_ascii_case("MANIFEST") {
+                    crate::uncensor_ui::uncensor_source_badge(b).to_owned()
+                } else {
+                    format!("{base_qual} · {short}")
+                }
+            }
+            None => base_qual,
+        };
+        ui.label(cx, ids!(np_quality_label))
+            .set_text(cx, &qual_display);
+        let src_lbl = ui.label(cx, ids!(np_source_label));
+        src_lbl.set_text(cx, &super::format_np_source(&st, saved));
+        src_lbl.set_text_color(
             cx,
-            if st.quality_badge.is_empty() {
-                "Аудио"
+            if is_local_unc {
+                state.palette.mint
+            } else if unc_badge.is_some() {
+                state.palette.accent_primary
             } else {
-                &st.quality_badge
+                state.palette.text_muted
             },
         );
         ui.label(cx, ids!(np_pos_label))
@@ -528,6 +562,8 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
     );
     ui.label(cx, ids!(np_quality_label))
         .set_text_color(cx, palette.text_primary);
+    ui.label(cx, ids!(np_source_label))
+        .set_text_color(cx, palette.text_muted);
 
     tint_with_border(
         cx,
