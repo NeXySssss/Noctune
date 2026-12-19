@@ -77,6 +77,27 @@ fn parse_iso_date(raw: Option<&str>) -> Option<chrono::NaiveDate> {
     None
 }
 
+fn is_podcast_kind(album_type: Option<&str>, meta_type: Option<&str>) -> bool {
+    let check = |s: &str| {
+        s.eq_ignore_ascii_case("podcast")
+            || s.eq_ignore_ascii_case("audiobook")
+            || s.eq_ignore_ascii_case("fairy-tale")
+    };
+    album_type.is_some_and(check) || meta_type.is_some_and(check)
+}
+
+fn album_kind_label(album_type: Option<&str>, meta_type: Option<&str>) -> &'static str {
+    if album_type.is_some_and(|t| t.eq_ignore_ascii_case("single")) {
+        "Сингл"
+    } else if is_podcast_kind(album_type, meta_type) {
+        "Подкаст"
+    } else if album_type.is_some_and(|t| t.eq_ignore_ascii_case("compilation")) {
+        "Сборник"
+    } else {
+        "Альбом"
+    }
+}
+
 fn format_short_ru_date(date: chrono::NaiveDate) -> String {
     use chrono::Datelike;
     const MONTHS: [&str; 12] = [
@@ -640,13 +661,7 @@ impl Album {
     }
 
     pub fn is_podcast(&self) -> bool {
-        let check = |s: &str| {
-            s.eq_ignore_ascii_case("podcast")
-                || s.eq_ignore_ascii_case("audiobook")
-                || s.eq_ignore_ascii_case("fairy-tale")
-        };
-        self.album_type.as_deref().is_some_and(check)
-            || self.meta_type.as_deref().is_some_and(check)
+        is_podcast_kind(self.album_type.as_deref(), self.meta_type.as_deref())
     }
 
     /// Yandex Music returns `type: null` for regular full-length studio albums.
@@ -659,19 +674,7 @@ impl Album {
     }
 
     pub fn kind_label(&self) -> &'static str {
-        if self.is_single() {
-            "Сингл"
-        } else if self.is_podcast() {
-            "Подкаст"
-        } else if self
-            .album_type
-            .as_deref()
-            .is_some_and(|t| t.eq_ignore_ascii_case("compilation"))
-        {
-            "Сборник"
-        } else {
-            "Альбом"
-        }
+        album_kind_label(self.album_type.as_deref(), self.meta_type.as_deref())
     }
 
     pub fn release_date_naive(&self) -> Option<chrono::NaiveDate> {
@@ -1543,31 +1546,7 @@ impl AlbumWithTracks {
     }
 
     pub fn kind_label(&self) -> &'static str {
-        if self
-            .album_type
-            .as_deref()
-            .is_some_and(|t| t.eq_ignore_ascii_case("single"))
-        {
-            "Сингл"
-        } else if self
-            .album_type
-            .as_deref()
-            .is_some_and(|t| t.eq_ignore_ascii_case("podcast") || t.eq_ignore_ascii_case("audiobook"))
-            || self
-                .meta_type
-                .as_deref()
-                .is_some_and(|t| t.eq_ignore_ascii_case("podcast") || t.eq_ignore_ascii_case("audiobook"))
-        {
-            "Подкаст"
-        } else if self
-            .album_type
-            .as_deref()
-            .is_some_and(|t| t.eq_ignore_ascii_case("compilation"))
-        {
-            "Сборник"
-        } else {
-            "Альбом"
-        }
+        album_kind_label(self.album_type.as_deref(), self.meta_type.as_deref())
     }
 
     pub fn release_date_short(&self) -> Option<String> {
@@ -2105,5 +2084,10 @@ mod tests {
         assert_eq!(alb.track_count, Some(1));
         assert_eq!(alb.release_date.as_deref(), Some("2026-12-18T00:00:00+03:00"));
         assert!(alb.og_image.is_some());
+
+        let ft_json = r#"{"id": 77, "title": "Сказка", "type": "fairy-tale"}"#;
+        let ft: super::AlbumWithTracks = serde_json::from_str(ft_json).unwrap();
+        assert_eq!(ft.kind_label(), "Подкаст");
+        assert_eq!(ft.to_album().kind_label(), "Подкаст");
     }
 }

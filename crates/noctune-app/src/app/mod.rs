@@ -40,8 +40,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use noctune_api::{
-    load_saved_auth, AccountStatus, AlbumWithTracks, ArtistBriefInfo, Playlist, PlusInfo,
-    RotorLastWave, RotorStationItem, SearchResponse, Track, TrackCreditItem, TrackLyrics,
+    load_saved_auth, AccountStatus, Album, AlbumWithTracks, ArtistBriefInfo, Pager, Playlist,
+    PlusInfo, RotorLastWave, RotorStationItem, SearchResponse, Track, TrackCreditItem, TrackLyrics,
     UserAccount, WaveSettingsResponse,
 };
 use noctune_core::{
@@ -174,6 +174,7 @@ pub struct NoctuneApp {
     search_tab: SearchTab,
     search_result: Option<SearchResponse>,
     search_page: u32,
+    search_exhausted: bool,
     search_loading: bool,
     search_loading_more: bool,
     search_error: Option<String>,
@@ -183,6 +184,10 @@ pub struct NoctuneApp {
     artist_album_sort: ArtistAlbumSort,
     artist_album_filter: ReleaseFilter,
     artist_albums_loading: bool,
+    artist_popular_albums: Vec<Album>,
+    artist_popular_pager: Option<Pager>,
+    artist_popular_loaded: bool,
+    artist_popular_loading: bool,
     album_detail: Option<AlbumWithTracks>,
     playlist_detail: Option<Playlist>,
     playlist_rename_input: String,
@@ -468,6 +473,7 @@ impl NoctuneApp {
             search_tab: SearchTab::All,
             search_result: None,
             search_page: 0,
+            search_exhausted: false,
             search_loading: false,
             search_loading_more: false,
             search_error: None,
@@ -477,6 +483,10 @@ impl NoctuneApp {
             artist_album_sort: ArtistAlbumSort::Newest,
             artist_album_filter: ReleaseFilter::All,
             artist_albums_loading: false,
+            artist_popular_albums: Vec::new(),
+            artist_popular_pager: None,
+            artist_popular_loaded: false,
+            artist_popular_loading: false,
             album_detail: None,
             playlist_detail: None,
             playlist_rename_input: String::new(),

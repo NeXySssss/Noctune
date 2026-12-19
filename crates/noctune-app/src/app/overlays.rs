@@ -28,7 +28,9 @@ impl NoctuneApp {
             && let Some(alb) = a
                 .albums
                 .iter()
+                .chain(a.last_releases.iter())
                 .chain(a.also_albums.iter())
+                .chain(self.artist_popular_albums.iter())
                 .find(|alb| alb.id == album_id)
         {
             return alb.clone();

@@ -330,7 +330,10 @@ script_mod! {
                     press_pad := TouchPad{ width: Fill height: Fill a11y_name: "Переключить релизы и треки артиста" }
                 }
             }
-            artist_releases_carousel := ArtistReleasesCarousel{ height: 196 }
+            artist_releases_carousel_wrap := View{
+                width: Fill height: Fit
+                artist_releases_carousel := ArtistReleasesCarousel{ height: 196 }
+            }
         }
 
         lib_tracks_divider := View{
@@ -379,12 +382,26 @@ pub(crate) fn has_back_button(ui: &WidgetRef, cx: &mut Cx) -> bool {
     ui.view(cx, ids!(btn_lib_back)).visible()
 }
 
+pub(crate) fn reset_detail_scroll(ui: &WidgetRef, cx: &mut Cx, reset_artist_carousel: bool) {
+    let list = ui.portal_list(cx, ids!(library_list.list));
+    list.stop_scrolling();
+    list.set_first_id_and_scroll(0, 0.0);
+    if reset_artist_carousel {
+        let carousel = ui
+            .widget(cx, ids!(artist_releases_carousel))
+            .portal_list(cx, ids!(list));
+        carousel.stop_scrolling();
+        carousel.set_first_id_and_scroll(0, 0.0);
+    }
+}
+
 pub(crate) fn go_back(ui: &WidgetRef, cx: &mut Cx, state: &mut MobileState) -> Vec<UiAction> {
     discard_folder_input(ui, cx);
     if state.moving_playlist.take().is_some() {
         return vec![UiAction::RebuildLists, UiAction::SyncUi];
     }
     if state.opened_playlist.take().is_some() {
+        reset_detail_scroll(ui, cx, false);
         if state.opened_artist.is_some() {
             return vec![UiAction::RebuildLists, UiAction::SyncUi];
         }
@@ -396,12 +413,14 @@ pub(crate) fn go_back(ui: &WidgetRef, cx: &mut Cx, state: &mut MobileState) -> V
     if state.opened_artist.take().is_some() {
         state.artist_show_all_releases = false;
         state.artist_albums_loading = false;
+        reset_detail_scroll(ui, cx, true);
         if let Some(origin) = state.return_route.take() {
             return vec![UiAction::Navigate(origin)];
         }
         return vec![UiAction::RebuildLists, UiAction::SyncUi];
     }
     if state.folder.take().is_some() {
+        reset_detail_scroll(ui, cx, false);
         return vec![UiAction::RebuildLists, UiAction::SyncUi];
     }
     vec![UiAction::RebuildLists, UiAction::SyncUi]
@@ -705,7 +724,8 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Optio
     );
 
     // Artist releases section (carousel + toggle to full discography)
-    let show_artist_releases = opened_art.is_some() && artist_release_count > 0;
+    let has_artist_also = opened_art.is_some_and(|a| !a.also_albums.is_empty());
+    let show_artist_releases = opened_art.is_some() && (artist_release_count > 0 || has_artist_also);
     ui.view(cx, ids!(artist_releases_section))
         .set_visible(cx, show_artist_releases);
     if let Some(artist) = opened_art {
@@ -715,12 +735,18 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Optio
             .map(|p| p.total as usize)
             .filter(|&t| t > artist.albums.len())
             .unwrap_or(artist.albums.len());
-        let show_carousel = !state.artist_show_all_releases && !artist.popular_tracks.is_empty();
-        ui.view(cx, ids!(artist_releases_carousel))
+        let display_rel = if total_rel > 0 {
+            total_rel
+        } else {
+            artist.also_albums.len()
+        };
+        let show_carousel =
+            !state.artist_show_all_releases && !artist.popular_tracks.is_empty() && artist_release_count > 0;
+        ui.view(cx, ids!(artist_releases_carousel_wrap))
             .set_visible(cx, show_carousel);
         ui.label(cx, ids!(lib_artist_releases_kicker)).set_text(
             cx,
-            &format!("РЕЛИЗЫ · {total_rel}"),
+            &format!("РЕЛИЗЫ · {display_rel}"),
         );
         let toggle_visible = !artist.popular_tracks.is_empty();
         ui.view(cx, ids!(btn_artist_releases_mode))
@@ -749,6 +775,24 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Optio
     ui.view(cx, ids!(library_controls))
         .set_visible(cx, !guest && can_play_current);
 
+    // Compact editorial header & controls for Artist view so vertical space stays generous on 360–390dp phones.
+    let compact_artist_chrome = opened_art.is_some();
+    if let Some(mut hdr) = ui.view(cx, ids!(lib_editorial_header)).borrow_mut() {
+        hdr.layout.padding.top = if compact_artist_chrome { 2.0 } else { 6.0 };
+        hdr.layout.padding.bottom = if compact_artist_chrome { 8.0 } else { 16.0 };
+    }
+    if let Some(mut cover_wrap) = ui.view(cx, ids!(lib_cover_wrap)).borrow_mut() {
+        let sz = if compact_artist_chrome { 72.0 } else { 132.0 };
+        cover_wrap.walk.width = Size::Fixed(sz);
+        cover_wrap.walk.height = Size::Fixed(sz);
+    }
+    if let Some(mut title_lbl) = ui.label(cx, ids!(lib_pl_title)).borrow_mut() {
+        title_lbl.draw_text.text_style.font_size = if compact_artist_chrome { 20.0 } else { 26.0 };
+    }
+    if let Some(mut ctrl) = ui.view(cx, ids!(library_controls)).borrow_mut() {
+        ctrl.layout.padding.bottom = if compact_artist_chrome { 6.0 } else { 14.0 };
+    }
+
     // M8 Editorial header & header chrome
     ui.view(cx, ids!(lib_editorial_header))
         .set_visible(cx, is_opened_detail);
@@ -759,12 +803,13 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Optio
     ui.label(cx, ids!(lib_count_label))
         .set_visible(cx, !is_opened_detail);
 
-    let showing_detail_tracks = opened_pl.is_some_and(|c| !c.tracks.is_empty())
+    let show_pl_tracks_kicker = opened_pl.is_some_and(|c| !c.tracks.is_empty());
+    let showing_detail_tracks = show_pl_tracks_kicker
         || opened_art.is_some_and(|a| !state.artist_show_all_releases && !a.popular_tracks.is_empty());
     ui.view(cx, ids!(lib_tracks_divider))
         .set_visible(cx, showing_detail_tracks);
     ui.view(cx, ids!(lib_tracks_kicker))
-        .set_visible(cx, showing_detail_tracks);
+        .set_visible(cx, show_pl_tracks_kicker);
 
     if let Some(col) = opened_pl {
         ui.view(cx, ids!(btn_lib_back)).set_visible(cx, true);
@@ -862,7 +907,7 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Optio
                 LibrarySubTab::Playlists => {
                     plural_ru(entry_count, "элемент", "элемента", "элементов").to_uppercase()
                 }
-                LibrarySubTab::Albums if state.lib_albums_show_artists => {
+                LibrarySubTab::Albums if state.lib_albums_show_artists && liked_artists_count > 0 => {
                     plural_ru(entry_count, "артист", "артиста", "артистов").to_uppercase()
                 }
                 LibrarySubTab::Albums => {

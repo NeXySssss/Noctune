@@ -646,7 +646,7 @@ impl App {
         });
     }
 
-    fn apply_artist_loaded(&mut self, info: ArtistBriefInfo) {
+    fn apply_artist_loaded(&mut self, info: ArtistBriefInfo, set_route: bool) {
         if self.state.route != NavRoute::Library {
             self.state.return_route = Some(self.state.route);
         }
@@ -654,26 +654,144 @@ impl App {
         self.state.opened_artist = Some(info);
         self.state.artist_show_all_releases = false;
         self.state.artist_albums_loading = false;
-        self.state.route = NavRoute::Library;
+        if set_route {
+            self.state.route = NavRoute::Library;
+        }
     }
 
-    fn apply_artist_albums_page(&mut self, artist_id: &str, pager: Pager, albums: Vec<Album>) {
+    fn apply_artist_albums_page(
+        &mut self,
+        artist_id: &str,
+        sort_by: &str,
+        page: u32,
+        mut pager: Pager,
+        albums: Vec<Album>,
+    ) {
+        if sort_by != "year" {
+            return;
+        }
         self.state.artist_albums_loading = false;
         if let Some(ref mut artist) = self.state.opened_artist
             && artist.artist.id == artist_id
         {
             let mut existing: HashSet<String> =
                 artist.albums.iter().map(|a| a.id.clone()).collect();
+            let mut added = 0usize;
             for alb in albums {
                 if alb.id.is_empty() || existing.insert(alb.id.clone()) {
                     artist.albums.push(alb);
+                    added += 1;
                 }
+            }
+            if added == 0 && page > 0 {
+                pager.total = artist.albums.len() as u32;
             }
             artist.albums_pager = Some(pager);
         }
     }
 
-    fn apply_album_loaded(&mut self, album: AlbumWithTracks) -> bool {
+    fn apply_search_page_loaded(
+        &mut self,
+        query: &str,
+        kind: &str,
+        page: u32,
+        response: SearchResponse,
+    ) {
+        self.state.search_loading_more = false;
+        if self.state.search_query.trim() != query {
+            return;
+        }
+        let filter_idx = match kind {
+            "track" => 0,
+            "artist" => 1,
+            "album" => 2,
+            "playlist" => 3,
+            _ => return,
+        };
+        let mut added = 0usize;
+        if let Some(ref mut cur) = self.state.search_resp {
+            match filter_idx {
+                0 => {
+                    if let Some(next) = response.tracks {
+                        let bucket = cur.tracks.get_or_insert_default();
+                        bucket.total = next.total.max(bucket.total);
+                        if next.per_page > 0 {
+                            bucket.per_page = next.per_page;
+                        }
+                        let mut existing: HashSet<String> =
+                            bucket.results.iter().map(|t| t.id.clone()).collect();
+                        for t in next.results {
+                            if existing.insert(t.id.clone()) {
+                                bucket.results.push(t);
+                                added += 1;
+                            }
+                        }
+                    }
+                }
+                1 => {
+                    if let Some(next) = response.artists {
+                        let bucket = cur.artists.get_or_insert_default();
+                        bucket.total = next.total.max(bucket.total);
+                        if next.per_page > 0 {
+                            bucket.per_page = next.per_page;
+                        }
+                        let mut existing: HashSet<String> =
+                            bucket.results.iter().map(|a| a.id.clone()).collect();
+                        for a in next.results {
+                            if existing.insert(a.id.clone()) {
+                                bucket.results.push(a);
+                                added += 1;
+                            }
+                        }
+                    }
+                }
+                2 => {
+                    if let Some(next) = response.albums {
+                        let bucket = cur.albums.get_or_insert_default();
+                        bucket.total = next.total.max(bucket.total);
+                        if next.per_page > 0 {
+                            bucket.per_page = next.per_page;
+                        }
+                        let mut existing: HashSet<String> =
+                            bucket.results.iter().map(|a| a.id.clone()).collect();
+                        for a in next.results {
+                            if existing.insert(a.id.clone()) {
+                                bucket.results.push(a);
+                                added += 1;
+                            }
+                        }
+                    }
+                }
+                3 => {
+                    if let Some(next) = response.playlists {
+                        let bucket = cur.playlists.get_or_insert_default();
+                        bucket.total = next.total.max(bucket.total);
+                        if next.per_page > 0 {
+                            bucket.per_page = next.per_page;
+                        }
+                        let mut existing: HashSet<(u64, u64)> = bucket
+                            .results
+                            .iter()
+                            .map(|p| (p.owner_uid(), p.kind))
+                            .collect();
+                        for p in next.results {
+                            if existing.insert((p.owner_uid(), p.kind)) {
+                                bucket.results.push(p);
+                                added += 1;
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.state.search_pages[filter_idx] = page;
+        if added == 0 {
+            self.state.search_exhausted[filter_idx] = true;
+        }
+    }
+
+    fn apply_album_loaded(&mut self, album: AlbumWithTracks, set_route: bool) -> bool {
         let tracks = album.all_tracks();
         if tracks.is_empty() {
             return false;
@@ -702,11 +820,13 @@ impl App {
             cover_url: album.cover_url(400),
             tracks,
         });
-        self.state.route = NavRoute::Library;
+        if set_route {
+            self.state.route = NavRoute::Library;
+        }
         true
     }
 
-    fn apply_playlist_loaded(&mut self, pl: Playlist) -> bool {
+    fn apply_playlist_loaded(&mut self, pl: Playlist, set_route: bool) -> bool {
         let tracks: Vec<Track> = pl.tracks.iter().filter_map(|i| i.track.clone()).collect();
         if tracks.is_empty() {
             return false;
@@ -722,12 +842,41 @@ impl App {
             cover_url: pl.cover_url(400),
             tracks,
         });
-        self.state.route = NavRoute::Library;
+        if set_route {
+            self.state.route = NavRoute::Library;
+        }
         true
+    }
+
+    fn detail_header_matches_cover(&self, url: &str) -> bool {
+        if self.state.route != NavRoute::Library {
+            return false;
+        }
+        if let Some(ref col) = self.state.opened_playlist {
+            if col.cover_url.as_deref() == Some(url) {
+                return true;
+            }
+            if let Some(first) = col.tracks.first()
+                && [200, 400]
+                    .iter()
+                    .any(|&sz| first.cover_url(sz).as_deref() == Some(url))
+            {
+                return true;
+            }
+        } else if let Some(ref artist) = self.state.opened_artist
+            && artist.artist.cover_url(400).as_deref() == Some(url)
+        {
+            return true;
+        }
+        false
     }
 
     fn submit_search(&mut self, cx: &mut Cx, explicit_query: Option<String>) {
         let is_explicit = explicit_query.is_some();
+        if is_explicit {
+            cx.stop_timer(self.search_timer);
+            self.search_timer = Timer::empty();
+        }
         let q = explicit_query
             .unwrap_or_else(|| screens::search::query_text(&self.ui, cx))
             .trim()
@@ -747,6 +896,9 @@ impl App {
         }
         self.state.search_query = q.clone();
         self.state.search_resp = None;
+        self.state.search_pages = [0; 4];
+        self.state.search_exhausted = [false; 4];
+        self.state.search_loading_more = false;
         let Some(client) = runtime::get_core().and_then(|core| core.client()) else {
             self.search_rx = None;
             let mut snap = render_snapshot().write();
@@ -1077,6 +1229,24 @@ impl App {
                 runtime::spawn(async move {
                     core.load_artist_albums_page(artist_id, next_page, "year".to_owned())
                         .await;
+                });
+            }
+            EntryAction::LoadMoreSearch {
+                query,
+                kind,
+                next_page,
+                ..
+            } => {
+                if self.state.search_loading_more {
+                    return;
+                }
+                self.state.search_loading_more = true;
+                let st = core.state.read();
+                self.state.rebuild_lists(&st);
+                drop(st);
+                self.ui.redraw(cx);
+                runtime::spawn(async move {
+                    core.search_page(query, kind, next_page).await;
                 });
             }
             EntryAction::JumpQueue { index, revision } => {
@@ -1559,25 +1729,37 @@ impl App {
                 CoreNotification::LibraryUpdated => {
                     // Handled on Resume via `bg_sync_dirty` -> `rebuild_lists(&st)`.
                 }
+                CoreNotification::SearchPageLoaded {
+                    query,
+                    kind,
+                    page,
+                    response,
+                } => {
+                    self.apply_search_page_loaded(&query, &kind, page, response);
+                }
+                CoreNotification::SearchPageFailed(_) => {
+                    self.state.search_loading_more = false;
+                }
                 CoreNotification::ArtistLoaded(info) => {
-                    self.apply_artist_loaded(info);
+                    self.apply_artist_loaded(info, true);
                 }
                 CoreNotification::ArtistAlbumsPageLoaded {
                     artist_id,
+                    sort_by,
+                    page,
                     pager,
                     albums,
-                    ..
                 } => {
-                    self.apply_artist_albums_page(&artist_id, pager, albums);
+                    self.apply_artist_albums_page(&artist_id, &sort_by, page, pager, albums);
                 }
                 CoreNotification::ArtistAlbumsPageFailed { .. } => {
                     self.state.artist_albums_loading = false;
                 }
                 CoreNotification::AlbumLoaded(album) => {
-                    let _ = self.apply_album_loaded(album);
+                    let _ = self.apply_album_loaded(album, true);
                 }
                 CoreNotification::PlaylistLoaded(pl) => {
-                    let _ = self.apply_playlist_loaded(pl);
+                    let _ = self.apply_playlist_loaded(pl, true);
                 }
                 CoreNotification::CoverReady { url, path } => {
                     let mut snap = render_snapshot().write();
@@ -1736,19 +1918,34 @@ impl App {
                 CoreNotification::LandingLoadFailed(_) => {
                     self.state.landing_failed = true;
                 }
+                CoreNotification::SearchPageLoaded {
+                    query,
+                    kind,
+                    page,
+                    response,
+                } => {
+                    self.apply_search_page_loaded(&query, &kind, page, response);
+                    need_rebuild = true;
+                }
+                CoreNotification::SearchPageFailed(_) => {
+                    self.state.search_loading_more = false;
+                    need_rebuild = true;
+                }
                 CoreNotification::ArtistLoaded(info) => {
-                    self.apply_artist_loaded(info);
+                    self.apply_artist_loaded(info, false);
+                    screens::library::reset_detail_scroll(&self.ui, cx, true);
                     self.navigate(cx, NavRoute::Library);
                     need_rebuild = false;
                     sync = false;
                 }
                 CoreNotification::ArtistAlbumsPageLoaded {
                     artist_id,
+                    sort_by,
+                    page,
                     pager,
                     albums,
-                    ..
                 } => {
-                    self.apply_artist_albums_page(&artist_id, pager, albums);
+                    self.apply_artist_albums_page(&artist_id, &sort_by, page, pager, albums);
                     need_rebuild = true;
                 }
                 CoreNotification::ArtistAlbumsPageFailed { .. } => {
@@ -1756,7 +1953,8 @@ impl App {
                     need_rebuild = true;
                 }
                 CoreNotification::AlbumLoaded(album) => {
-                    if self.apply_album_loaded(album) {
+                    if self.apply_album_loaded(album, false) {
+                        screens::library::reset_detail_scroll(&self.ui, cx, false);
                         self.navigate(cx, NavRoute::Library);
                         need_rebuild = false;
                         sync = false;
@@ -1765,7 +1963,8 @@ impl App {
                     }
                 }
                 CoreNotification::PlaylistLoaded(pl) => {
-                    if self.apply_playlist_loaded(pl) {
+                    if self.apply_playlist_loaded(pl, false) {
+                        screens::library::reset_detail_scroll(&self.ui, cx, false);
                         self.navigate(cx, NavRoute::Library);
                         need_rebuild = false;
                         sync = false;
@@ -1788,6 +1987,7 @@ impl App {
                                 .any(|&size| track.cover_url(size).as_ref() == Some(&url))
                         });
                     }
+                    sync |= self.detail_header_matches_cover(&url);
                     let evicted = {
                         let mut snap = render_snapshot().write();
                         snap.cover_requests.remove(&url);
@@ -2208,6 +2408,16 @@ impl MatchEvent for App {
         }
 
         if let Some(route) = screens::handle_nav_actions(&self.ui, cx, actions) {
+            if route == NavRoute::Library
+                && (self.state.opened_playlist.is_some() || self.state.opened_artist.is_some())
+            {
+                self.state.opened_playlist = None;
+                self.state.opened_artist = None;
+                self.state.return_route = None;
+                self.state.artist_show_all_releases = false;
+                self.state.artist_albums_loading = false;
+                screens::library::reset_detail_scroll(&self.ui, cx, true);
+            }
             self.navigate(cx, route);
             return;
         }
@@ -2309,6 +2519,9 @@ impl AppMain for App {
             }
             self.state.playback_stamp = None;
             let dirty = std::mem::take(&mut self.bg_sync_dirty);
+            if dirty {
+                screens::apply_route_visibility(&self.ui, cx, &self.state);
+            }
             if dirty && self.state.route == NavRoute::Tree {
                 screens::tree::render(&self.ui, cx, &self.state, false);
             }
@@ -2654,7 +2867,7 @@ mod tests {
         app.handle_event(&mut cx, &Event::Resume);
         assert!(!app.bg_sync_dirty);
 
-        // 4. New releases shelf, Library Albums tab, and Artist releases widgets exist in both skins
+        // 4. New releases shelf, Library Albums tab, and Artist releases widgets exist and toggle visibility in both skins
         for interface in [
             crate::state::MobileInterface::Monolith,
             crate::state::MobileInterface::Classic,
@@ -2663,12 +2876,14 @@ mod tests {
             assert!(app.show_interface(&mut cx, interface));
             for id in [
                 ids!(releases_section) as &[LiveId],
+                ids!(releases_carousel_wrap),
                 ids!(releases_carousel),
                 ids!(btn_home_releases_filter.press_pad),
                 ids!(btn_lib_albums.press_pad),
                 ids!(lib_albums_mode_bar),
                 ids!(btn_lib_albums_mode.press_pad),
                 ids!(artist_releases_section),
+                ids!(artist_releases_carousel_wrap),
                 ids!(artist_releases_carousel),
                 ids!(btn_artist_releases_mode.press_pad),
             ] {
@@ -2676,43 +2891,122 @@ mod tests {
             }
         }
 
-        // 5. Search -> Artist -> Album -> Back (to Artist) -> Back (to Search) navigation stack
+        // 5. Search -> Artist -> Album -> Back (to Artist) -> Back (to Search) navigation stack,
+        //    plus Search timer cancellation and carousel wrap visibility in BOTH skins
         app.navigate(&mut cx, NavRoute::Search);
-        app.apply_artist_loaded(ArtistBriefInfo {
-            artist: noctune_api::Artist {
-                id: "6373919".into(),
-                name: "плм".into(),
+        app.search_timer = cx.start_timeout(0.35);
+        assert!(!app.search_timer.is_empty());
+        app.apply_artist_loaded(
+            ArtistBriefInfo {
+                artist: noctune_api::Artist {
+                    id: "6373919".into(),
+                    name: "плм".into(),
+                    cover: Some(noctune_api::Cover {
+                        uri: Some("avatars.yandex.net/get-music-content/1/art/%%".into()),
+                        items_uri: Vec::new(),
+                    }),
+                    ..Default::default()
+                },
+                albums: vec![Album {
+                    id: "45451495".into(),
+                    title: "коммершл".into(),
+                    year: Some(2026),
+                    release_date: Some("2026-12-18T00:00:00+03:00".into()),
+                    ..Default::default()
+                }],
+                popular_tracks: vec![Track {
+                    id: "t1".into(),
+                    title: "track".into(),
+                    ..Default::default()
+                }],
+                albums_pager: Some(Pager {
+                    page: 0,
+                    per_page: 1,
+                    total: 5,
+                }),
                 ..Default::default()
             },
-            albums: vec![Album {
+            false,
+        );
+        // Route must still be Search until navigate() runs so search_timer & IME get cleaned up.
+        assert_eq!(app.state.route, NavRoute::Search);
+        app.navigate(&mut cx, NavRoute::Library);
+        assert!(app.search_timer.is_empty());
+        assert_eq!(app.state.return_route, Some(NavRoute::Search));
+        assert!(app.state.opened_artist.is_some());
+        assert!(app.detail_header_matches_cover(
+            "https://avatars.yandex.net/get-music-content/1/art/400x400"
+        ));
+
+        // Verify artist_releases_carousel_wrap actually toggles visibility in BOTH skins!
+        let ui_empty = noctune_core::PlayerUiState::default();
+        for interface in [
+            crate::state::MobileInterface::Monolith,
+            crate::state::MobileInterface::Classic,
+            crate::state::MobileInterface::Monolith,
+        ] {
+            assert!(app.show_interface(&mut cx, interface));
+            app.state.artist_show_all_releases = false;
+            app.state.rebuild_lists(&ui_empty);
+            screens::library::sync(&app.ui, &mut cx, &app.state, None);
+            assert!(app.ui.view(&mut cx, ids!(artist_releases_section)).visible());
+            assert!(
+                app.ui
+                    .view(&mut cx, ids!(artist_releases_carousel_wrap))
+                    .visible()
+            );
+
+            app.state.artist_show_all_releases = true;
+            app.state.rebuild_lists(&ui_empty);
+            screens::library::sync(&app.ui, &mut cx, &app.state, None);
+            assert!(app.ui.view(&mut cx, ids!(artist_releases_section)).visible());
+            assert!(
+                !app.ui
+                    .view(&mut cx, ids!(artist_releases_carousel_wrap))
+                    .visible()
+            );
+        }
+        app.state.artist_show_all_releases = false;
+
+        // Verify empty page on ArtistAlbumsPageLoaded stops pagination cleanly.
+        app.apply_artist_albums_page(
+            "6373919",
+            "year",
+            1,
+            Pager {
+                page: 1,
+                per_page: 1,
+                total: 5,
+            },
+            Vec::new(),
+        );
+        assert!(
+            !app.state
+                .opened_artist
+                .as_ref()
+                .and_then(|a| a.albums_pager.as_ref())
+                .is_some_and(Pager::has_more)
+        );
+
+        assert!(app.apply_album_loaded(
+            AlbumWithTracks {
                 id: "45451495".into(),
                 title: "коммершл".into(),
                 year: Some(2026),
-                release_date: Some("2026-12-18T00:00:00+03:00".into()),
+                cover_uri: Some("avatars.yandex.net/get-music-content/1/alb/%%".into()),
+                volumes: vec![vec![Track {
+                    id: "t2".into(),
+                    title: "t2".into(),
+                    ..Default::default()
+                }]],
                 ..Default::default()
-            }],
-            popular_tracks: vec![Track {
-                id: "t1".into(),
-                title: "track".into(),
-                ..Default::default()
-            }],
-            ..Default::default()
-        });
+            },
+            false,
+        ));
         app.navigate(&mut cx, NavRoute::Library);
-        assert_eq!(app.state.return_route, Some(NavRoute::Search));
-        assert!(app.state.opened_artist.is_some());
-        assert!(app.apply_album_loaded(AlbumWithTracks {
-            id: "45451495".into(),
-            title: "коммершл".into(),
-            year: Some(2026),
-            volumes: vec![vec![Track {
-                id: "t2".into(),
-                title: "t2".into(),
-                ..Default::default()
-            }]],
-            ..Default::default()
-        }));
-        app.navigate(&mut cx, NavRoute::Library);
+        assert!(app.detail_header_matches_cover(
+            "https://avatars.yandex.net/get-music-content/1/alb/400x400"
+        ));
         assert!(app.state.opened_playlist.is_some());
         assert!(app.state.opened_artist.is_some());
         assert!(app.go_back(&mut cx));
@@ -2723,10 +3017,137 @@ mod tests {
         assert!(app.state.opened_artist.is_none());
         assert_eq!(app.state.route, NavRoute::Search);
 
-        // 6. Repeat explicit submit_search is never blocked by previous search_resp
+        // 6. Background ArtistLoaded + Event::Resume must switch visible page to page_library.
+        app.navigate(&mut cx, NavRoute::Home);
+        assert!(app.ui.view(&mut cx, ids!(page_home)).visible());
+        assert!(!app.ui.view(&mut cx, ids!(page_library)).visible());
+        app.handle_event(&mut cx, &Event::Background);
+        app.apply_artist_loaded(
+            ArtistBriefInfo {
+                artist: noctune_api::Artist {
+                    id: "6373919".into(),
+                    name: "плм".into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            true,
+        );
+        app.bg_sync_dirty = true;
+        app.handle_event(&mut cx, &Event::Resume);
+        assert_eq!(app.state.route, NavRoute::Library);
+        assert!(app.ui.view(&mut cx, ids!(page_library)).visible());
+        assert!(!app.ui.view(&mut cx, ids!(page_home)).visible());
+        app.state.opened_artist = None;
+        app.state.return_route = None;
+
+        // 7. Home releases_carousel_wrap hides when filtered to 0 full albums in both skins.
+        let single_only = Album {
+            id: "1".into(),
+            title: "only single".into(),
+            album_type: Some("single".into()),
+            ..Default::default()
+        };
+        app.state.landing = Some(noctune_api::LandingResponse {
+            blocks: vec![noctune_api::LandingBlock {
+                id: "new-releases".into(),
+                block_type: "new-releases".into(),
+                title: "Новые релизы".into(),
+                entities: vec![noctune_api::LandingEntity {
+                    id: "1".into(),
+                    entity_type: "album".into(),
+                    data: serde_json::to_value(&single_only).unwrap(),
+                }],
+            }],
+        });
+        for interface in [
+            crate::state::MobileInterface::Monolith,
+            crate::state::MobileInterface::Classic,
+            crate::state::MobileInterface::Monolith,
+        ] {
+            assert!(app.show_interface(&mut cx, interface));
+            app.state.new_releases_albums_only = false;
+            app.state.rebuild_lists(&ui_empty);
+            screens::home::sync(&app.ui, &mut cx, &app.state, None);
+            assert!(app.ui.view(&mut cx, ids!(releases_section)).visible());
+            assert!(app.ui.view(&mut cx, ids!(releases_carousel_wrap)).visible());
+
+            app.state.new_releases_albums_only = true;
+            app.state.rebuild_lists(&ui_empty);
+            screens::home::sync(&app.ui, &mut cx, &app.state, None);
+            assert!(app.ui.view(&mut cx, ids!(releases_section)).visible());
+            assert!(!app.ui.view(&mut cx, ids!(releases_carousel_wrap)).visible());
+        }
+
+        // 8. Repeat explicit submit_search clears search_timer and search_resp; search pagination merges and exhausts.
         app.state.search_query = "плм".into();
-        app.state.search_resp = Some(SearchResponse::default());
+        app.state.search_resp = Some(SearchResponse {
+            albums: Some(noctune_api::SearchBucket {
+                total: 25,
+                per_page: 10,
+                results: vec![Album {
+                    id: "10".into(),
+                    title: "alb10".into(),
+                    ..Default::default()
+                }],
+            }),
+            ..Default::default()
+        });
+        app.apply_search_page_loaded(
+            "плм",
+            "album",
+            1,
+            SearchResponse {
+                albums: Some(noctune_api::SearchBucket {
+                    total: 25,
+                    per_page: 10,
+                    results: vec![
+                        Album {
+                            id: "10".into(),
+                            title: "alb10".into(),
+                            ..Default::default()
+                        },
+                        Album {
+                            id: "11".into(),
+                            title: "alb11".into(),
+                            ..Default::default()
+                        },
+                    ],
+                }),
+                ..Default::default()
+            },
+        );
+        assert_eq!(app.state.search_pages[2], 1);
+        assert!(!app.state.search_exhausted[2]);
+        assert_eq!(
+            app.state
+                .search_resp
+                .as_ref()
+                .and_then(|r| r.albums.as_ref())
+                .map(|b| b.results.len()),
+            Some(2)
+        );
+        // Empty next page marks bucket exhausted.
+        app.apply_search_page_loaded(
+            "плм",
+            "album",
+            2,
+            SearchResponse {
+                albums: Some(noctune_api::SearchBucket {
+                    total: 25,
+                    per_page: 10,
+                    results: Vec::new(),
+                }),
+                ..Default::default()
+            },
+        );
+        assert!(app.state.search_exhausted[2]);
+
+        app.search_timer = cx.start_timeout(0.35);
         app.submit_search(&mut cx, Some("плм".into()));
+        assert!(app.search_timer.is_empty());
         assert!(app.state.search_resp.is_none());
+        assert_eq!(app.state.search_pages, [0; 4]);
+        assert_eq!(app.state.search_exhausted, [false; 4]);
     }
 }

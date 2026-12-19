@@ -268,8 +268,9 @@ impl NoctuneApp {
 
         let today = chrono::Local::now().date_naive();
 
-        // Spotlight card for the latest release (determined strictly by `last_releases` / `release_date`).
-        let latest_release = info.last_releases.first().or_else(|| info.albums.first());
+        // Spotlight card for the latest release: pick the strictly newest release across
+        // `last_releases` and `albums` by `release_sort_key()` (breaking ties in favor of `albums[0]`).
+        let latest_release = pick_latest_release(&info.last_releases, &info.albums);
         let latest_card = latest_release.map(|alb| {
             let aid = alb.id.clone();
             let aid_play = alb.id.clone();
@@ -426,32 +427,43 @@ impl NoctuneApp {
             pop_list = pop_list.child(self.render_track_row(tr, i, TrackSource::ArtistPopular, None, cx));
         }
 
-        let all_count = info.albums.len();
-        let albums_count = info.albums.iter().filter(|a| a.is_full_album()).count();
-        let singles_count = info.albums.iter().filter(|a| a.is_single()).count();
+        let use_rating_list = self.artist_album_sort == ArtistAlbumSort::Popular
+            && self.artist_popular_loaded
+            && !self.artist_popular_albums.is_empty();
+        let active_albums_slice: &[Album] = if use_rating_list {
+            &self.artist_popular_albums
+        } else {
+            &info.albums
+        };
+        let active_pager = if use_rating_list {
+            self.artist_popular_pager.as_ref()
+        } else {
+            info.albums_pager.as_ref()
+        };
+        let active_loading = if self.artist_album_sort == ArtistAlbumSort::Popular
+            && (use_rating_list || self.artist_popular_loading)
+        {
+            self.artist_popular_loading
+        } else {
+            self.artist_albums_loading
+        };
 
-        let mut visible_albums: Vec<&Album> = info
-            .albums
+        let all_count = active_albums_slice.len();
+        let albums_count = active_albums_slice
+            .iter()
+            .filter(|a| a.is_full_album())
+            .count();
+        let singles_count = active_albums_slice
+            .iter()
+            .filter(|a| a.is_single())
+            .count();
+
+        let mut visible_albums: Vec<&Album> = active_albums_slice
             .iter()
             .filter(|a| self.artist_album_filter.matches(a))
             .collect();
-        if self.artist_album_sort == ArtistAlbumSort::Popular {
-            let pop_rank: HashMap<&str, usize> = info
-                .popular_album_ids
-                .iter()
-                .enumerate()
-                .map(|(i, id)| (id.as_str(), i))
-                .collect();
-            visible_albums.sort_by(|a, b| {
-                let likes_cmp = b.likes_count.unwrap_or(0).cmp(&a.likes_count.unwrap_or(0));
-                if likes_cmp != std::cmp::Ordering::Equal {
-                    return likes_cmp;
-                }
-                let ra = pop_rank.get(a.id.as_str()).copied().unwrap_or(usize::MAX);
-                let rb = pop_rank.get(b.id.as_str()).copied().unwrap_or(usize::MAX);
-                ra.cmp(&rb)
-                    .then_with(|| b.release_sort_key().cmp(&a.release_sort_key()))
-            });
+        if self.artist_album_sort == ArtistAlbumSort::Popular && !use_rating_list {
+            sort_albums_popular_local(&mut visible_albums, &info.popular_album_ids);
         }
 
         let mut albs = div().flex().flex_wrap().gap_4().px_6();
@@ -465,19 +477,14 @@ impl NoctuneApp {
         }
 
         let has_tracks = !info.popular_tracks.is_empty();
-        let has_albums = !info.albums.is_empty();
+        let has_albums = !info.albums.is_empty() || !self.artist_popular_albums.is_empty();
         let has_also = !info.also_albums.is_empty();
 
-        let total_albums = info
-            .albums_pager
-            .as_ref()
+        let total_albums = active_pager
             .map(|p| p.total as usize)
             .filter(|&t| t > all_count)
             .unwrap_or(all_count);
-        let has_more_albums = info
-            .albums_pager
-            .as_ref()
-            .is_some_and(|p| p.has_more());
+        let has_more_albums = active_pager.is_some_and(|p| p.has_more());
 
         let mut page = div()
             .flex()
@@ -592,10 +599,16 @@ impl NoctuneApp {
                             }
                         })
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.artist_album_sort = sort;
-                            cx.notify();
+                            this.set_artist_album_sort(sort, cx);
                         }))
-                        .child(sort.label()),
+                        .child(if sort == ArtistAlbumSort::Popular
+                            && self.artist_popular_loading
+                            && !self.artist_popular_loaded
+                        {
+                            "Популярные..."
+                        } else {
+                            sort.label()
+                        }),
                 );
             }
 
@@ -668,7 +681,7 @@ impl NoctuneApp {
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.load_more_artist_albums(cx);
                             }))
-                            .child(if self.artist_albums_loading {
+                            .child(if active_loading {
                                 "Загружаю ещё...".to_string()
                             } else {
                                 format!("Показать ещё ({all_count} из {total_albums})")
@@ -1799,4 +1812,83 @@ impl NoctuneApp {
             .child(list)
     }
 
+}
+
+fn pick_latest_release<'a>(last_releases: &'a [Album], albums: &'a [Album]) -> Option<&'a Album> {
+    match (last_releases.first(), albums.first()) {
+        (Some(lr), Some(alb)) => {
+            if alb.release_sort_key() >= lr.release_sort_key() {
+                Some(alb)
+            } else {
+                Some(lr)
+            }
+        }
+        (Some(lr), None) => Some(lr),
+        (None, Some(alb)) => Some(alb),
+        (None, None) => None,
+    }
+}
+
+fn sort_albums_popular_local(visible_albums: &mut [&Album], popular_album_ids: &[String]) {
+    let pop_rank: HashMap<&str, usize> = popular_album_ids
+        .iter()
+        .enumerate()
+        .map(|(i, id)| (id.as_str(), i))
+        .collect();
+    visible_albums.sort_by(|a, b| {
+        let ra = pop_rank.get(a.id.as_str()).copied().unwrap_or(usize::MAX);
+        let rb = pop_rank.get(b.id.as_str()).copied().unwrap_or(usize::MAX);
+        ra.cmp(&rb)
+            .then_with(|| b.likes_count.unwrap_or(0).cmp(&a.likes_count.unwrap_or(0)))
+            .then_with(|| b.release_sort_key().cmp(&a.release_sort_key()))
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_alb(id: &str, date: &str, likes: Option<u64>) -> Album {
+        Album {
+            id: id.into(),
+            title: id.into(),
+            year: date.get(..4).and_then(|s| s.parse().ok()),
+            release_date: Some(date.into()),
+            likes_count: likes,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn pick_latest_release_prefers_strictly_newer_date_over_stale_last_releases() {
+        let stale_last = vec![mk_alb("old_lr", "2026-06-26T00:00:00+03:00", None)];
+        let direct = vec![mk_alb("45451495", "2026-12-18T00:00:00+03:00", None)];
+        assert_eq!(
+            pick_latest_release(&stale_last, &direct).map(|a| a.id.as_str()),
+            Some("45451495")
+        );
+
+        let newer_last = vec![mk_alb("brand_new", "2026-12-19T00:00:00+03:00", None)];
+        assert_eq!(
+            pick_latest_release(&newer_last, &direct).map(|a| a.id.as_str()),
+            Some("brand_new")
+        );
+    }
+
+    #[test]
+    fn sort_albums_popular_local_respects_yandex_popular_rank_before_likes() {
+        let a = mk_alb("38108249", "2025-10-03", Some(5328));
+        let b = mk_alb("27532032", "2023-10-13", Some(20132));
+        let c = mk_alb("34322224", "2025-01-24", Some(29619));
+        let d = mk_alb("unranked_hi", "2026-01-01", Some(99999));
+        let e = mk_alb("unranked_lo", "2026-02-01", Some(100));
+        let mut list = vec![&e, &d, &c, &b, &a];
+        let pop_ids = vec!["38108249".into(), "27532032".into(), "34322224".into()];
+        sort_albums_popular_local(&mut list, &pop_ids);
+        let ids: Vec<&str> = list.iter().map(|x| x.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec!["38108249", "27532032", "34322224", "unranked_hi", "unranked_lo"]
+        );
+    }
 }

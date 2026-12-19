@@ -150,6 +150,9 @@ pub(crate) fn reset_scroll(ui: &WidgetRef, cx: &mut Cx) {
 pub(crate) fn clear(ui: &WidgetRef, cx: &mut Cx, state: &mut MobileState) {
     state.search_query.clear();
     state.search_resp = None;
+    state.search_pages = [0; 4];
+    state.search_exhausted = [false; 4];
+    state.search_loading_more = false;
     ui.text_input(cx, ids!(search_field.input)).set_text(cx, "");
     ui.view(cx, ids!(btn_search_clear)).set_visible(cx, false);
     ui.view(cx, ids!(btn_search_back)).set_visible(cx, false);
@@ -295,6 +298,9 @@ pub(crate) fn handle_actions(
         let text = input.text();
         state.search_query = text.clone();
         state.search_resp = None;
+        state.search_pages = [0; 4];
+        state.search_exhausted = [false; 4];
+        state.search_loading_more = false;
         {
             let mut snap = render_snapshot().write();
             snap.search_entries = Arc::default();

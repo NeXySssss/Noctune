@@ -208,12 +208,17 @@ impl NoctuneApp {
                 self.artist_fetched_at = None;
                 self.artist_refreshing = false;
                 self.artist_albums_loading = false;
+                self.artist_popular_albums.clear();
+                self.artist_popular_pager = None;
+                self.artist_popular_loaded = false;
+                self.artist_popular_loading = false;
                 self.album_detail = None;
                 self.playlist_detail = None;
                 self.detail_loading = false;
                 self.detail_error = None;
                 self.search_result = None;
                 self.search_page = 0;
+                self.search_exhausted = false;
                 self.search_loading_more = false;
                 self.search_error = None;
                 self.search_query.clear();
@@ -451,6 +456,7 @@ impl NoctuneApp {
                 self.search_loading = false;
                 self.search_loading_more = false;
                 self.search_page = 0;
+                self.search_exhausted = false;
                 self.search_error = None;
                 if let Some(ref tb) = sr.tracks {
                     self.prefetch_tracks(&tb.results, 20);
@@ -482,6 +488,7 @@ impl NoctuneApp {
                 if self.search_query.trim() == query && self.search_tab.api_type() == kind {
                     let mut prefetch_tracks_list = Vec::new();
                     let mut prefetch_covers = Vec::new();
+                    let mut added_count = 0usize;
                     if let Some(ref mut cur) = self.search_result {
                         if let Some(next) = response.tracks {
                             let bucket = cur.tracks.get_or_insert_default();
@@ -489,13 +496,14 @@ impl NoctuneApp {
                             if next.per_page > 0 {
                                 bucket.per_page = next.per_page;
                             }
-                            let existing: HashSet<String> =
+                            let mut existing: HashSet<String> =
                                 bucket.results.iter().map(|t| t.id.clone()).collect();
                             let added: Vec<Track> = next
                                 .results
                                 .into_iter()
-                                .filter(|t| !existing.contains(&t.id))
+                                .filter(|t| existing.insert(t.id.clone()))
                                 .collect();
+                            added_count += added.len();
                             prefetch_tracks_list.extend(added.iter().take(12).cloned());
                             bucket.results.extend(added);
                         }
@@ -505,16 +513,17 @@ impl NoctuneApp {
                             if next.per_page > 0 {
                                 bucket.per_page = next.per_page;
                             }
-                            let existing: HashSet<String> =
+                            let mut existing: HashSet<String> =
                                 bucket.results.iter().map(|a| a.id.clone()).collect();
                             for a in next.results {
-                                if !existing.contains(&a.id) {
+                                if existing.insert(a.id.clone()) {
                                     if prefetch_covers.len() < 16
                                         && let Some(u) = a.cover_url(200)
                                     {
                                         prefetch_covers.push(u);
                                     }
                                     bucket.results.push(a);
+                                    added_count += 1;
                                 }
                             }
                         }
@@ -524,16 +533,17 @@ impl NoctuneApp {
                             if next.per_page > 0 {
                                 bucket.per_page = next.per_page;
                             }
-                            let existing: HashSet<String> =
+                            let mut existing: HashSet<String> =
                                 bucket.results.iter().map(|a| a.id.clone()).collect();
                             for a in next.results {
-                                if !existing.contains(&a.id) {
+                                if existing.insert(a.id.clone()) {
                                     if prefetch_covers.len() < 16
                                         && let Some(u) = a.cover_url(200)
                                     {
                                         prefetch_covers.push(u);
                                     }
                                     bucket.results.push(a);
+                                    added_count += 1;
                                 }
                             }
                         }
@@ -543,24 +553,29 @@ impl NoctuneApp {
                             if next.per_page > 0 {
                                 bucket.per_page = next.per_page;
                             }
-                            let existing: HashSet<(u64, u64)> = bucket
+                            let mut existing: HashSet<(u64, u64)> = bucket
                                 .results
                                 .iter()
                                 .map(|p| (p.owner_uid(), p.kind))
                                 .collect();
                             for p in next.results {
-                                if !existing.contains(&(p.owner_uid(), p.kind)) {
+                                if existing.insert((p.owner_uid(), p.kind)) {
                                     if prefetch_covers.len() < 16
                                         && let Some(u) = p.cover_url(200)
                                     {
                                         prefetch_covers.push(u);
                                     }
                                     bucket.results.push(p);
+                                    added_count += 1;
                                 }
                             }
                         }
                     } else {
+                        added_count = 1;
                         self.search_result = Some(response);
+                    }
+                    if added_count == 0 {
+                        self.search_exhausted = true;
                     }
                     if !prefetch_tracks_list.is_empty() {
                         self.prefetch_tracks(&prefetch_tracks_list, 12);
@@ -579,6 +594,10 @@ impl NoctuneApp {
                     self.detail_loading = false;
                     self.artist_refreshing = false;
                     self.artist_albums_loading = false;
+                    self.artist_popular_albums.clear();
+                    self.artist_popular_pager = None;
+                    self.artist_popular_loaded = false;
+                    self.artist_popular_loading = false;
                     self.detail_error = None;
                     self.artist_fetched_at = Some(Instant::now());
                     self.request_cover(a.artist.cover_url(300));
@@ -589,7 +608,18 @@ impl NoctuneApp {
                     for alb in a.albums.iter().take(24) {
                         self.request_cover(alb.cover_url(200));
                     }
+                    let need_rating_refresh = self.artist_album_sort == ArtistAlbumSort::Popular
+                        && a.albums_pager.as_ref().is_some_and(|p| p.has_more());
+                    let artist_id = a.artist.id.clone();
                     self.artist_detail = Some(a);
+                    if need_rating_refresh {
+                        self.artist_popular_loading = true;
+                        let c = self.core.clone();
+                        self.rt.spawn(async move {
+                            c.load_artist_albums_page(artist_id, 0, "rating".to_string())
+                                .await;
+                        });
+                    }
                 }
             }
             CoreNotification::ArtistLoadFailed { artist_id, error } => {
@@ -597,6 +627,7 @@ impl NoctuneApp {
                     self.detail_loading = false;
                     self.artist_refreshing = false;
                     self.artist_albums_loading = false;
+                    self.artist_popular_loading = false;
                     if self.artist_detail.is_none() {
                         self.detail_error = Some(error);
                     }
@@ -604,40 +635,83 @@ impl NoctuneApp {
             }
             CoreNotification::ArtistAlbumsPageLoaded {
                 artist_id,
-                pager,
+                sort_by,
+                page,
+                mut pager,
                 albums,
-                ..
             } => {
                 let mut prefetch_covers = Vec::new();
                 if let Some(ref mut cur) = self.artist_detail
                     && cur.artist.id == artist_id
                 {
-                    self.artist_albums_loading = false;
-                    let mut existing: HashSet<String> =
-                        cur.albums.iter().map(|a| a.id.clone()).collect();
-                    for alb in albums {
-                        if alb.id.is_empty() || existing.insert(alb.id.clone()) {
-                            if prefetch_covers.len() < 16
-                                && let Some(u) = alb.cover_url(200)
-                            {
-                                prefetch_covers.push(u);
-                            }
-                            cur.albums.push(alb);
+                    if sort_by == "rating" {
+                        self.artist_popular_loading = false;
+                        self.artist_popular_loaded = true;
+                        if page == 0 {
+                            self.artist_popular_albums.clear();
                         }
+                        let mut existing: HashSet<String> = self
+                            .artist_popular_albums
+                            .iter()
+                            .map(|a| a.id.clone())
+                            .collect();
+                        let mut added = 0usize;
+                        for alb in albums {
+                            if alb.id.is_empty() || existing.insert(alb.id.clone()) {
+                                if prefetch_covers.len() < 16
+                                    && let Some(u) = alb.cover_url(200)
+                                {
+                                    prefetch_covers.push(u);
+                                }
+                                self.artist_popular_albums.push(alb);
+                                added += 1;
+                            }
+                        }
+                        if added == 0 && page > 0 {
+                            pager.total = self.artist_popular_albums.len() as u32;
+                        }
+                        self.artist_popular_pager = Some(pager);
+                    } else {
+                        self.artist_albums_loading = false;
+                        let mut existing: HashSet<String> =
+                            cur.albums.iter().map(|a| a.id.clone()).collect();
+                        let mut added = 0usize;
+                        for alb in albums {
+                            if alb.id.is_empty() || existing.insert(alb.id.clone()) {
+                                if prefetch_covers.len() < 16
+                                    && let Some(u) = alb.cover_url(200)
+                                {
+                                    prefetch_covers.push(u);
+                                }
+                                cur.albums.push(alb);
+                                added += 1;
+                            }
+                        }
+                        if added == 0 && page > 0 {
+                            pager.total = cur.albums.len() as u32;
+                        }
+                        cur.albums_pager = Some(pager);
                     }
-                    cur.albums_pager = Some(pager);
                 }
                 for url in prefetch_covers {
                     self.request_cover(Some(url));
                 }
             }
-            CoreNotification::ArtistAlbumsPageFailed { artist_id, .. } => {
+            CoreNotification::ArtistAlbumsPageFailed {
+                artist_id,
+                sort_by,
+                ..
+            } => {
                 if self
                     .artist_detail
                     .as_ref()
                     .is_some_and(|a| a.artist.id == artist_id)
                 {
-                    self.artist_albums_loading = false;
+                    if sort_by == "rating" {
+                        self.artist_popular_loading = false;
+                    } else {
+                        self.artist_albums_loading = false;
+                    }
                 }
             }
             CoreNotification::AlbumLoaded(alb) => {
@@ -914,13 +988,19 @@ impl NoctuneApp {
                     self.detail_error = None;
                 } else if same {
                     self.detail_loading = false;
-                    self.artist_refreshing = true;
                     self.detail_error = None;
-                    self.rt.spawn(async move { c.load_artist(id).await });
+                    if !self.artist_refreshing {
+                        self.artist_refreshing = true;
+                        self.rt.spawn(async move { c.load_artist(id).await });
+                    }
                 } else {
                     self.detail_loading = true;
                     self.artist_refreshing = false;
                     self.artist_albums_loading = false;
+                    self.artist_popular_albums.clear();
+                    self.artist_popular_pager = None;
+                    self.artist_popular_loaded = false;
+                    self.artist_popular_loading = false;
                     self.artist_album_sort = ArtistAlbumSort::Newest;
                     self.artist_album_filter = ReleaseFilter::All;
                     self.detail_error = None;
@@ -963,7 +1043,9 @@ impl NoctuneApp {
                 let stale = self
                     .landing_fetched_at
                     .is_none_or(|t| t.elapsed() >= LANDING_TTL);
-                if force_reload || !self.landing_loaded || self.landing_error.is_some() || stale {
+                if !self.landing_refreshing
+                    && (force_reload || !self.landing_loaded || self.landing_error.is_some() || stale)
+                {
                     self.landing_error = None;
                     self.landing_refreshing = true;
                     self.rt.spawn(async move { c.load_landing().await });
@@ -1122,6 +1204,7 @@ impl NoctuneApp {
         self.search_loading = true;
         self.search_loading_more = false;
         self.search_page = 0;
+        self.search_exhausted = false;
         self.search_error = None;
         let kind = self.search_tab.api_type().to_string();
         let c = self.core.clone();
@@ -1130,7 +1213,7 @@ impl NoctuneApp {
     }
 
     pub(super) fn load_more_search(&mut self, cx: &mut Context<Self>) {
-        if self.search_loading || self.search_loading_more {
+        if self.search_loading || self.search_loading_more || self.search_exhausted {
             return;
         }
         let q = self.search_query.trim().to_string();
@@ -1146,14 +1229,52 @@ impl NoctuneApp {
         cx.notify();
     }
 
-    pub(super) fn load_more_artist_albums(&mut self, cx: &mut Context<Self>) {
-        if self.artist_albums_loading {
-            return;
+    pub(super) fn set_artist_album_sort(
+        &mut self,
+        sort: ArtistAlbumSort,
+        cx: &mut Context<Self>,
+    ) {
+        self.artist_album_sort = sort;
+        if sort == ArtistAlbumSort::Popular
+            && !self.artist_popular_loaded
+            && !self.artist_popular_loading
+            && let Some(ref info) = self.artist_detail
+            && info.albums_pager.as_ref().is_some_and(|p| p.has_more())
+        {
+            let artist_id = info.artist.id.clone();
+            self.artist_popular_loading = true;
+            let c = self.core.clone();
+            self.rt.spawn(async move {
+                c.load_artist_albums_page(artist_id, 0, "rating".to_string())
+                    .await;
+            });
         }
+        cx.notify();
+    }
+
+    pub(super) fn load_more_artist_albums(&mut self, cx: &mut Context<Self>) {
         let Some(ref info) = self.artist_detail else {
             return;
         };
-        let Some(ref pager) = info.albums_pager else {
+        let use_rating =
+            self.artist_album_sort == ArtistAlbumSort::Popular && self.artist_popular_loaded;
+        let (loading, pager_opt, sort_by) = if use_rating {
+            (
+                self.artist_popular_loading,
+                self.artist_popular_pager.as_ref(),
+                "rating",
+            )
+        } else {
+            (
+                self.artist_albums_loading,
+                info.albums_pager.as_ref(),
+                "year",
+            )
+        };
+        if loading {
+            return;
+        }
+        let Some(pager) = pager_opt else {
             return;
         };
         if !pager.has_more() {
@@ -1161,10 +1282,15 @@ impl NoctuneApp {
         }
         let artist_id = info.artist.id.clone();
         let next_page = pager.page + 1;
-        self.artist_albums_loading = true;
+        if use_rating {
+            self.artist_popular_loading = true;
+        } else {
+            self.artist_albums_loading = true;
+        }
         let c = self.core.clone();
+        let sort_by = sort_by.to_string();
         self.rt.spawn(async move {
-            c.load_artist_albums_page(artist_id, next_page, "year".to_string())
+            c.load_artist_albums_page(artist_id, next_page, sort_by)
                 .await;
         });
         cx.notify();

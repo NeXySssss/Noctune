@@ -17,17 +17,34 @@ fn parse_maybe_wrapped_json<T: DeserializeOwned>(text: &str) -> Result<T> {
         let preview: String = text.chars().take(200).collect();
         format!("Invalid JSON from Yandex API: {preview}")
     })?;
-    if let Some(obj) = val.as_object()
-        && let Some(inner) = obj.get("result")
-    {
-        let is_yandex_envelope = obj
-            .keys()
-            .all(|k| k == "result" || k == "invocationInfo");
-        if is_yandex_envelope {
-            return Ok(serde_json::from_value(inner.clone())?);
-        }
-        if let Ok(parsed) = serde_json::from_value::<T>(inner.clone()) {
-            return Ok(parsed);
+    if let Some(obj) = val.as_object() {
+        if let Some(inner) = obj.get("result") {
+            let is_yandex_envelope = obj
+                .keys()
+                .all(|k| k == "result" || k == "invocationInfo");
+            if is_yandex_envelope {
+                return Ok(serde_json::from_value(inner.clone())?);
+            }
+            if let Ok(parsed) = serde_json::from_value::<T>(inner.clone()) {
+                return Ok(parsed);
+            }
+        } else if let Some(err_val) = obj.get("error")
+            && obj
+                .keys()
+                .all(|k| k == "error" || k == "invocationInfo")
+        {
+            let name = err_val
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("api-error");
+            let msg = err_val
+                .get("message")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if msg.is_empty() {
+                anyhow::bail!("Yandex API error: {name}");
+            }
+            anyhow::bail!("Yandex API error ({name}): {msg}");
         }
     }
     Ok(serde_json::from_value(val)?)
@@ -323,11 +340,17 @@ impl NoctuneApiClient {
     /// Fetch full album metadata for arbitrary album IDs in batches of 100 (`POST /albums`),
     /// preserving Yandex's returned order.
     pub async fn get_albums_by_ids(&self, album_ids: &[String]) -> Result<Vec<Album>> {
-        if album_ids.is_empty() {
+        let valid_ids: Vec<&str> = album_ids
+            .iter()
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .collect();
+        if valid_ids.is_empty() {
             return Ok(Vec::new());
         }
-        let mut out = Vec::with_capacity(album_ids.len());
-        for chunk in album_ids.chunks(100) {
+        let mut out = Vec::with_capacity(valid_ids.len());
+        for chunk in valid_ids.chunks(100) {
             let joined = chunk.join(",");
             let rb = self
                 .request(Method::POST, "albums")
@@ -1249,5 +1272,13 @@ mod tests {
         let albums: Vec<Album> = parse_maybe_wrapped_json(bare_array).unwrap();
         assert_eq!(albums.len(), 1);
         assert_eq!(albums[0].id, "45451495");
+
+        let error_envelope = r#"{
+            "invocationInfo": {"req-id": "err-1"},
+            "error": {"name": "not-found", "message": "Artist not found"}
+        }"#;
+        let err = parse_maybe_wrapped_json::<ArtistBriefInfo>(error_envelope).unwrap_err();
+        assert!(err.to_string().contains("not-found"));
+        assert!(err.to_string().contains("Artist not found"));
     }
 }

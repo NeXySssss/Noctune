@@ -83,11 +83,16 @@ pub enum CoreNotification {
     ArtistLoadFailed { artist_id: String, error: String },
     ArtistAlbumsPageLoaded {
         artist_id: String,
+        sort_by: String,
         page: u32,
         pager: Pager,
         albums: Vec<Album>,
     },
-    ArtistAlbumsPageFailed { artist_id: String, error: String },
+    ArtistAlbumsPageFailed {
+        artist_id: String,
+        sort_by: String,
+        error: String,
+    },
     AlbumLoaded(AlbumWithTracks),
     AlbumLoadFailed { album_id: String, error: String },
     PlaylistLoaded(Playlist),

@@ -316,7 +316,10 @@ fn draw_shelf(
     walk: Walk,
     cards: &[CardEntry],
 ) -> DrawStep {
-    // Both shelves have a fixed-height walk. Preserve their extent even while
+    if !view.visible {
+        return DrawStep::done();
+    }
+    // Shelves have a fixed-height walk. Preserve their extent even while
     // skipping the portal, text layout and cover requests outside the viewport.
     if super::outside_viewport(cx, walk) {
         cx.walk_turtle(walk);
@@ -402,7 +405,9 @@ fn draw_flat_list(
                     let show_num = entry.can_like
                         || !matches!(
                             entry.action,
-                            EntryAction::Folder(_) | EntryAction::LoadMoreArtistAlbums { .. }
+                            EntryAction::Folder(_)
+                                | EntryAction::LoadMoreArtistAlbums { .. }
+                                | EntryAction::LoadMoreSearch { .. }
                         );
                     let row_num = item.label(cx, ids!(row_num));
                     row_num.set_visible(cx, show_num);

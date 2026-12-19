@@ -688,7 +688,9 @@ impl NoctuneApp {
                         .child(grid),
                 );
             }
-            if let Some((loaded, total)) = has_more_in_tab {
+            if !self.search_exhausted
+                && let Some((loaded, total)) = has_more_in_tab
+            {
                 col = col.child(
                     div().pt_1().flex().child(
                         div()

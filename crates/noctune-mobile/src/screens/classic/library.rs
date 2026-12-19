@@ -95,7 +95,10 @@ script_mod! {
                     press_pad := TouchPad{ width: Fill height: Fill a11y_name: "Переключить релизы и треки артиста" }
                 }
             }
-            artist_releases_carousel := ClassicArtistReleasesCarousel{ height: 196 }
+            artist_releases_carousel_wrap := View{
+                width: Fill height: Fit
+                artist_releases_carousel := ClassicArtistReleasesCarousel{ height: 196 }
+            }
         }
 
         folder_controls := RoundedView{
@@ -268,7 +271,8 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Optio
         );
     }
 
-    let show_artist_releases = opened_art.is_some() && artist_release_count > 0;
+    let has_artist_also = opened_art.is_some_and(|a| !a.also_albums.is_empty());
+    let show_artist_releases = opened_art.is_some() && (artist_release_count > 0 || has_artist_also);
     ui.view(cx, ids!(artist_releases_section))
         .set_visible(cx, show_artist_releases);
     if let Some(artist) = opened_art {
@@ -278,11 +282,17 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Optio
             .map(|p| p.total as usize)
             .filter(|&t| t > artist.albums.len())
             .unwrap_or(artist.albums.len());
-        let show_carousel = !state.artist_show_all_releases && !artist.popular_tracks.is_empty();
-        ui.view(cx, ids!(artist_releases_carousel))
+        let display_rel = if total_rel > 0 {
+            total_rel
+        } else {
+            artist.also_albums.len()
+        };
+        let show_carousel =
+            !state.artist_show_all_releases && !artist.popular_tracks.is_empty() && artist_release_count > 0;
+        ui.view(cx, ids!(artist_releases_carousel_wrap))
             .set_visible(cx, show_carousel);
         ui.label(cx, ids!(lib_artist_releases_kicker))
-            .set_text(cx, &format!("Релизы ({total_rel})"));
+            .set_text(cx, &format!("Релизы ({display_rel})"));
         ui.view(cx, ids!(btn_artist_releases_mode))
             .set_visible(cx, !artist.popular_tracks.is_empty());
         ui.label(cx, ids!(btn_artist_releases_mode.lbl)).set_text(
@@ -338,7 +348,7 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Optio
     } else {
         match active_sub {
             LibrarySubTab::Playlists => plural_ru(entry_count, "элемент", "элемента", "элементов"),
-            LibrarySubTab::Albums if state.lib_albums_show_artists => {
+            LibrarySubTab::Albums if state.lib_albums_show_artists && liked_artists_count > 0 => {
                 plural_ru(entry_count, "артист", "артиста", "артистов")
             }
             LibrarySubTab::Albums => plural_ru(entry_count, "альбом", "альбома", "альбомов"),

@@ -276,7 +276,10 @@ script_mod! {
                     press_pad := TouchPad{ width: Fill height: Fill a11y_name: "Фильтр новых релизов" }
                 }
             }
-            releases_carousel := NewReleasesCarousel{}
+            releases_carousel_wrap := View{
+                width: Fill height: Fit
+                releases_carousel := NewReleasesCarousel{}
+            }
         }
 
         // Section: ДЛЯ ВАС · ПРЕСЕТЫ ВОЛНЫ
@@ -556,7 +559,7 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Optio
         )
     };
     ui.view(cx, ids!(releases_section)).set_visible(cx, has_nr);
-    ui.view(cx, ids!(releases_carousel))
+    ui.view(cx, ids!(releases_carousel_wrap))
         .set_visible(cx, nr_shown > 0);
     ui.label(cx, ids!(btn_home_releases_filter.lbl)).set_text(
         cx,

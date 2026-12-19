@@ -170,6 +170,12 @@ pub enum EntryAction {
     Artist(String),
     Album(String),
     LoadMoreArtistAlbums { artist_id: String, next_page: u32 },
+    LoadMoreSearch {
+        query: String,
+        kind: String,
+        filter_idx: usize,
+        next_page: u32,
+    },
     JumpQueue { index: usize, revision: u64 },
 }
 
@@ -598,6 +604,9 @@ pub struct MobileState {
     pub search_query: String,
     pub search_filter: usize,
     pub search_resp: Option<SearchResponse>,
+    pub search_pages: [u32; 4],
+    pub search_exhausted: [bool; 4],
+    pub search_loading_more: bool,
     pub landing: Option<LandingResponse>,
     pub landing_failed: bool,
     pub landing_fetched_at: Option<std::time::Instant>,
@@ -674,6 +683,9 @@ impl Default for MobileState {
             search_query: String::new(),
             search_filter: 0,
             search_resp: None,
+            search_pages: [0; 4],
+            search_exhausted: [false; 4],
+            search_loading_more: false,
             landing: None,
             landing_failed: false,
             landing_fetched_at: None,
@@ -912,7 +924,37 @@ impl MobileState {
 
         // 2. Search list
         let mut search = Vec::new();
+        let trimmed_query = self.search_query.trim();
         if let Some(ref resp) = self.search_resp {
+            let push_more = |list: &mut Vec<ListEntry>,
+                             filter_idx: usize,
+                             kind: &str,
+                             loaded: usize,
+                             total: u32| {
+                if trimmed_query.is_empty() {
+                    return;
+                }
+                let subtitle = if self.search_loading_more {
+                    "Загружаем…".into()
+                } else {
+                    format!("Показано {loaded} из {total}")
+                };
+                list.push(ListEntry {
+                    title: "Показать ещё".into(),
+                    subtitle,
+                    meta: "↓".into(),
+                    is_ai: false,
+                    cover_url: None,
+                    is_liked: false,
+                    can_like: false,
+                    action: EntryAction::LoadMoreSearch {
+                        query: trimmed_query.to_owned(),
+                        kind: kind.to_owned(),
+                        filter_idx,
+                        next_page: self.search_pages[filter_idx] + 1,
+                    },
+                });
+            };
             if let Some(trs) = resp.tracks.as_ref().filter(|_| self.search_filter == 0) {
                 let all_tracks = Arc::new(trs.results.clone());
                 for (i, t) in trs.results.iter().enumerate() {
@@ -930,6 +972,9 @@ impl MobileState {
                         },
                     });
                 }
+                if !self.search_exhausted[0] && trs.has_more(self.search_pages[0]) {
+                    push_more(&mut search, 0, "track", trs.results.len(), trs.total);
+                }
             }
             if let Some(bucket) = resp.artists.as_ref().filter(|_| self.search_filter == 1) {
                 for artist in &bucket.results {
@@ -944,23 +989,32 @@ impl MobileState {
                         action: EntryAction::Artist(artist.id.clone()),
                     });
                 }
+                if !self.search_exhausted[1] && bucket.has_more(self.search_pages[1]) {
+                    push_more(&mut search, 1, "artist", bucket.results.len(), bucket.total);
+                }
             }
             if let Some(bucket) = resp.albums.as_ref().filter(|_| self.search_filter == 2) {
                 for album in &bucket.results {
-                    let meta = match album.year {
-                        Some(y) => format!("{} · {y}", album.kind_label()),
-                        None => album.kind_label().to_string(),
+                    let artists = album.artist_names();
+                    let subtitle = match (artists.is_empty(), album.release_date_short()) {
+                        (false, Some(d)) => format!("{artists} · {d}"),
+                        (false, None) => artists,
+                        (true, Some(d)) => d,
+                        (true, None) => String::new(),
                     };
                     search.push(ListEntry {
                         title: album.display_title(),
-                        subtitle: album.artist_names(),
-                        meta,
+                        subtitle,
+                        meta: album.kind_label().to_owned(),
                         cover_url: album.cover_url(200),
                         is_ai: false,
                         is_liked: false,
                         can_like: false,
                         action: EntryAction::Album(album.id.clone()),
                     });
+                }
+                if !self.search_exhausted[2] && bucket.has_more(self.search_pages[2]) {
+                    push_more(&mut search, 2, "album", bucket.results.len(), bucket.total);
                 }
             }
             if let Some(pls_bucket) = resp.playlists.as_ref().filter(|_| self.search_filter == 3) {
@@ -982,6 +1036,15 @@ impl MobileState {
                             title: pl.title.clone(),
                         },
                     });
+                }
+                if !self.search_exhausted[3] && pls_bucket.has_more(self.search_pages[3]) {
+                    push_more(
+                        &mut search,
+                        3,
+                        "playlist",
+                        pls_bucket.results.len(),
+                        pls_bucket.total,
+                    );
                 }
             }
         }
@@ -1142,7 +1205,7 @@ impl MobileState {
                     }
                 }
                 LibrarySubTab::Albums => {
-                    if self.lib_albums_show_artists {
+                    if self.lib_albums_show_artists && !st.liked_artists.is_empty() {
                         for artist in &st.liked_artists {
                             lib.push(ListEntry {
                                 title: artist.name.clone(),
@@ -1157,14 +1220,17 @@ impl MobileState {
                         }
                     } else {
                         for alb in &st.liked_albums {
-                            let meta = match alb.year {
-                                Some(y) => format!("{} · {y}", alb.kind_label()),
-                                None => alb.kind_label().to_string(),
+                            let artists = alb.artist_names();
+                            let subtitle = match (artists.is_empty(), alb.release_date_short()) {
+                                (false, Some(d)) => format!("{artists} · {d}"),
+                                (false, None) => artists,
+                                (true, Some(d)) => d,
+                                (true, None) => String::new(),
                             };
                             lib.push(ListEntry {
                                 title: alb.display_title(),
-                                subtitle: alb.artist_names(),
-                                meta,
+                                subtitle,
+                                meta: alb.kind_label().to_owned(),
                                 is_ai: false,
                                 cover_url: alb.cover_url(200),
                                 is_liked: false,
@@ -1521,6 +1587,48 @@ mod tests {
             let snap = render_snapshot().read();
             assert_eq!(snap.library_entries.len(), 1);
             assert_eq!(snap.library_entries[0].title, "плм");
+        }
+        // Fallback: if liked_artists becomes empty while lib_albums_show_artists is true, show saved albums instead of trapping user.
+        ui.liked_artists.clear();
+        state.rebuild_lists(&ui);
+        {
+            let snap = render_snapshot().read();
+            assert_eq!(snap.library_entries.len(), 1);
+            assert_eq!(snap.library_entries[0].title, "коммершл");
+            assert!(snap.library_entries[0].subtitle.contains("18 дек 2026"));
+        }
+
+        // 3b. Search Albums tab shows release date and LoadMoreSearch row, and hides it when exhausted.
+        state.search_query = "плм".into();
+        state.search_filter = 2;
+        state.search_resp = Some(SearchResponse {
+            albums: Some(noctune_api::SearchBucket {
+                total: 25,
+                per_page: 10,
+                results: vec![album_full.clone()],
+            }),
+            ..Default::default()
+        });
+        state.rebuild_lists(&ui);
+        {
+            let snap = render_snapshot().read();
+            assert_eq!(snap.search_entries.len(), 2);
+            assert!(snap.search_entries[0].subtitle.contains("18 дек 2026"));
+            assert!(matches!(
+                snap.search_entries[1].action,
+                EntryAction::LoadMoreSearch {
+                    ref kind,
+                    filter_idx: 2,
+                    next_page: 1,
+                    ..
+                } if kind == "album"
+            ));
+        }
+        state.search_exhausted[2] = true;
+        state.rebuild_lists(&ui);
+        {
+            let snap = render_snapshot().read();
+            assert_eq!(snap.search_entries.len(), 1);
         }
 
         // 4. Opened artist projects releases carousel + popular tracks, and full discography + pager in all-releases mode.

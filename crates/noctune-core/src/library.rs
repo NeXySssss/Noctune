@@ -665,6 +665,7 @@ impl PlayerCore {
         let Some(cli) = self.client() else {
             self.emit(CoreNotification::ArtistAlbumsPageFailed {
                 artist_id,
+                sort_by,
                 error: "Нет активной сессии".into(),
             });
             return;
@@ -676,6 +677,7 @@ impl PlayerCore {
             Ok(resp) => {
                 self.emit(CoreNotification::ArtistAlbumsPageLoaded {
                     artist_id,
+                    sort_by,
                     page,
                     pager: resp.pager,
                     albums: resp.albums,
@@ -684,6 +686,7 @@ impl PlayerCore {
             Err(e) => {
                 self.emit(CoreNotification::ArtistAlbumsPageFailed {
                     artist_id,
+                    sort_by,
                     error: e.to_string(),
                 });
                 self.emit(CoreNotification::Toast(format!(
@@ -1810,6 +1813,36 @@ mod tests {
             alb.all_tracks().len(),
             alb.release_date,
             alb.kind_label()
+        );
+
+        // 5. Prolific artist (`9170` Mozart): bounded page-size and `sort-by=rating` vs `year`.
+        let (moz_year, moz_rating) = tokio::join!(
+            cli.get_artist_direct_albums("9170", 0, ARTIST_ALBUMS_PAGE_SIZE, "year"),
+            cli.get_artist_direct_albums("9170", 0, ARTIST_ALBUMS_PAGE_SIZE, "rating"),
+        );
+        let moz_year = moz_year.expect("mozart year");
+        let moz_rating = moz_rating.expect("mozart rating");
+        assert_eq!(moz_year.albums.len(), ARTIST_ALBUMS_PAGE_SIZE as usize);
+        assert!(moz_year.pager.has_more());
+        assert_eq!(moz_rating.albums.len(), ARTIST_ALBUMS_PAGE_SIZE as usize);
+        assert!(moz_rating.pager.has_more());
+        assert_ne!(
+            moz_year.albums[0].id, moz_rating.albums[0].id,
+            "rating and year sorts should diverge for prolific artists"
+        );
+
+        // 6. Search pagination page 0 vs page 1 (`type=album`).
+        let s0 = cli.search("rock", "album", 0).await.expect("search p0");
+        let s1 = cli.search("rock", "album", 1).await.expect("search p1");
+        let b0 = s0.albums.expect("search p0 albums");
+        let b1 = s1.albums.expect("search p1 albums");
+        assert!(!b0.results.is_empty());
+        assert!(!b1.results.is_empty());
+        assert!(b0.has_more(0));
+        let ids0: HashSet<&str> = b0.results.iter().map(|a| a.id.as_str()).collect();
+        assert!(
+            b1.results.iter().any(|a| !ids0.contains(a.id.as_str())),
+            "page 1 search albums must introduce new results"
         );
     }
 }
