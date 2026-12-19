@@ -20,7 +20,18 @@ use std::path::PathBuf;
 use std::sync::{Arc, LazyLock};
 
 pub const MAX_COVER_PATHS: usize = 256;
+#[cfg(any(target_os = "android", target_os = "ios"))]
+pub const MAX_IMAGE_CACHE_COVERS: usize = 96;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub const MAX_IMAGE_CACHE_COVERS: usize = 48;
+pub const MAX_COVER_DECODE_RETRIES: u8 = 2;
+
+#[derive(Clone, Copy, Debug)]
+pub struct CoverRetryState {
+    pub failures: u8,
+    pub retries_issued: u8,
+    pub retry_after: std::time::Instant,
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum NavRoute {
@@ -370,10 +381,26 @@ pub struct RenderSnapshot {
     pub cover_paths: HashMap<String, PathBuf>,
     pub cover_order: VecDeque<String>,
     pub cover_requests: HashMap<String, std::time::Instant>,
+    pub cover_decode_retries: HashMap<String, CoverRetryState>,
+    pub recent_cover_paths: VecDeque<PathBuf>,
+    pub evicted_cover_paths: Vec<PathBuf>,
     pub current_cover_path: Option<PathBuf>,
 }
 
 impl RenderSnapshot {
+    /// Record a cover path hit in real LRU order (oldest at front, most recent at back).
+    pub fn record_recent_cover_path(&mut self, path: PathBuf) {
+        if self.recent_cover_paths.back() == Some(&path) {
+            return;
+        }
+        self.recent_cover_paths.retain(|p| p != &path);
+        self.recent_cover_paths.push_back(path);
+        let cap = MAX_IMAGE_CACHE_COVERS.saturating_mul(2);
+        while self.recent_cover_paths.len() > cap {
+            self.recent_cover_paths.pop_front();
+        }
+    }
+
     /// Insert or refresh a cached cover path while keeping `cover_paths` bounded to `MAX_COVER_PATHS`.
     /// Returns any evicted cover paths so the caller can evict them from Makepad's `ImageCache` if needed.
     pub fn insert_cover_path(&mut self, url: String, path: PathBuf) -> Vec<PathBuf> {
@@ -395,6 +422,90 @@ impl RenderSnapshot {
         evicted
     }
 
+    /// Remove a missing/corrupt cover path from all snapshot maps and return any URLs mapped to it.
+    pub fn invalidate_cover_path(&mut self, path: &std::path::Path) -> Vec<String> {
+        let mut removed_urls = Vec::new();
+        self.cover_paths.retain(|url, p| {
+            if p.as_path() == path {
+                removed_urls.push(url.clone());
+                false
+            } else {
+                true
+            }
+        });
+        if !removed_urls.is_empty() {
+            self.cover_order
+                .retain(|url| !removed_urls.iter().any(|removed| removed == url));
+        }
+        self.recent_cover_paths.retain(|p| p.as_path() != path);
+        self.evicted_cover_paths.retain(|p| p.as_path() != path);
+        if self.current_cover_path.as_deref() == Some(path) {
+            self.current_cover_path = None;
+        }
+        removed_urls
+    }
+
+    /// Record an async image decode failure for `url`.
+    /// Returns `true` if the caller should immediately issue a single retry download.
+    /// Further failures back off and cap total retries at `MAX_COVER_DECODE_RETRIES` per session.
+    pub fn record_cover_decode_failure(&mut self, url: &str, now: std::time::Instant) -> bool {
+        if self.cover_decode_retries.len() >= 512 && !self.cover_decode_retries.contains_key(url) {
+            self.cover_decode_retries
+                .retain(|_, st| st.retries_issued >= MAX_COVER_DECODE_RETRIES);
+            if self.cover_decode_retries.len() >= 512 {
+                return false;
+            }
+        }
+        let state = self
+            .cover_decode_retries
+            .entry(url.to_owned())
+            .or_insert(CoverRetryState {
+                failures: 0,
+                retries_issued: 0,
+                retry_after: now,
+            });
+        state.failures = state.failures.saturating_add(1);
+        self.cover_requests.insert(url.to_owned(), now);
+        if state.retries_issued == 0 && MAX_COVER_DECODE_RETRIES > 0 {
+            state.retries_issued = 1;
+            state.retry_after = now + std::time::Duration::from_secs(15);
+            true
+        } else if state.retries_issued < MAX_COVER_DECODE_RETRIES {
+            state.retry_after = now + std::time::Duration::from_secs(30);
+            false
+        } else {
+            state.retry_after = now + std::time::Duration::from_secs(24 * 60 * 60);
+            false
+        }
+    }
+
+    /// Gate non-blocking cover network requests with 15s deduplication and bounded decode-error backoff.
+    pub fn allow_cover_request(&mut self, url: &str, now: std::time::Instant) -> bool {
+        if let Some(retry) = self.cover_decode_retries.get_mut(url) {
+            if retry.retries_issued >= MAX_COVER_DECODE_RETRIES || now < retry.retry_after {
+                return false;
+            }
+            retry.retries_issued = retry.retries_issued.saturating_add(1);
+            retry.retry_after = now + std::time::Duration::from_secs(30);
+        }
+        if self
+            .cover_requests
+            .get(url)
+            .is_some_and(|t| now.duration_since(*t).as_secs() < 15)
+        {
+            return false;
+        }
+        if self.cover_requests.len() >= 512 {
+            self.cover_requests
+                .retain(|_, t| now.duration_since(*t).as_secs() < 15);
+            if self.cover_requests.len() >= 512 {
+                return false;
+            }
+        }
+        self.cover_requests.insert(url.to_owned(), now);
+        true
+    }
+
     /// Prune `cover_paths` down to `keep_urls` (active + preloaded next track covers), returning evicted paths.
     pub fn prune_cover_paths(&mut self, keep_urls: &HashSet<String>) -> Vec<PathBuf> {
         self.cover_order.retain(|url| keep_urls.contains(url));
@@ -408,6 +519,10 @@ impl RenderSnapshot {
                 false
             }
         });
+        let kept_paths: HashSet<PathBuf> = self.cover_paths.values().cloned().collect();
+        self.recent_cover_paths
+            .retain(|p| kept_paths.contains(p) || self.current_cover_path.as_ref() == Some(p));
+        self.evicted_cover_paths.clear();
         evicted
     }
 
@@ -415,6 +530,9 @@ impl RenderSnapshot {
     pub fn clear_cover_paths(&mut self) -> Vec<PathBuf> {
         self.cover_order.clear();
         self.cover_requests.clear();
+        self.cover_decode_retries.clear();
+        self.recent_cover_paths.clear();
+        self.evicted_cover_paths.clear();
         self.cover_paths.drain().map(|(_, p)| p).collect()
     }
 }
@@ -519,6 +637,9 @@ impl Default for RenderSnapshot {
             cover_paths: HashMap::new(),
             cover_order: VecDeque::new(),
             cover_requests: HashMap::new(),
+            cover_decode_retries: HashMap::new(),
+            recent_cover_paths: VecDeque::new(),
+            evicted_cover_paths: Vec::new(),
             current_cover_path: None,
         }
     }
@@ -714,12 +835,15 @@ pub struct MobileState {
 
     pub stats_days: Option<i64>,
     pub stats_busy: bool,
+    pub stats_cache: Option<(Option<i64>, noctune_core::ListeningStatsReport)>,
+    pub stats_rendered: bool,
     pub studio: StudioState,
     pub eq_group: usize,
 
     pub wave_owner: Option<u64>,
     pub wave_preview: Option<Track>,
     pub tree_artists: Vec<noctune_core::HolidayTreeArtist>,
+    pub tree_loading: bool,
     pub covers_since_trim: usize,
     pub recent_cover_paths: VecDeque<PathBuf>,
     pub storage_sizes: Option<(u64, u64)>,
@@ -800,11 +924,14 @@ impl Default for MobileState {
             queue_snapshot: None,
             stats_days: Some(7),
             stats_busy: false,
+            stats_cache: None,
+            stats_rendered: false,
             studio,
             eq_group: 0,
             wave_owner: None,
             wave_preview: None,
             tree_artists: Vec::new(),
+            tree_loading: false,
             covers_since_trim: 0,
             recent_cover_paths: VecDeque::new(),
             storage_sizes: None,
@@ -889,9 +1016,10 @@ impl MobileState {
         let home = self.route == NavRoute::Home && !self.now_playing_open;
         let lights = home && st.settings.show_holiday_lights(date);
         let snow = home && st.settings.snow_effect && !st.settings.mobile_reduce_motion;
-        let wave_visible = !self.suspended && home && !self.auth_visible;
 
         let mut snap = render_snapshot().write();
+        let wave_visible =
+            !snap.route_transitioning && !self.suspended && home && !self.auth_visible;
         snap.reduce_motion = st.settings.mobile_reduce_motion;
         snap.foreground = !self.suspended;
         snap.wave_visible = wave_visible;
@@ -1788,5 +1916,59 @@ mod tests {
                 EntryAction::LoadMoreArtistAlbums { next_page: 1, .. }
             ));
         }
+    }
+
+    #[test]
+    fn sync_render_flags_keeps_wave_hidden_during_route_transition() {
+        let _guard = snapshot_test_guard();
+        let state = MobileState::new();
+        let ui = PlayerUiState::default();
+        let date = chrono::NaiveDate::from_ymd_opt(2026, 12, 20).unwrap();
+
+        render_snapshot().write().route_transitioning = true;
+        state.sync_render_flags(&ui, date);
+        assert!(
+            !render_snapshot().read().wave_visible,
+            "wave_visible must remain false while route_transitioning is true"
+        );
+
+        render_snapshot().write().route_transitioning = false;
+        state.sync_render_flags(&ui, date);
+        assert!(
+            render_snapshot().read().wave_visible,
+            "wave_visible should turn back on once route_transitioning clears on Home"
+        );
+    }
+
+    #[test]
+    fn cover_decode_failure_invalidates_path_and_caps_retries_with_backoff() {
+        let mut snap = RenderSnapshot::default();
+        let url = "https://example.com/corrupt.jpg";
+        let path = PathBuf::from("/tmp/corrupt_cover.jpg");
+        snap.insert_cover_path(url.to_owned(), path.clone());
+        snap.record_recent_cover_path(path.clone());
+        snap.current_cover_path = Some(path.clone());
+
+        let removed = snap.invalidate_cover_path(&path);
+        assert_eq!(removed, vec![url.to_owned()]);
+        assert!(!snap.cover_paths.contains_key(url));
+        assert!(!snap.recent_cover_paths.contains(&path));
+        assert!(snap.current_cover_path.is_none());
+
+        let t0 = std::time::Instant::now();
+        // Failure #1 -> immediate single retry (retries_issued = 1)
+        assert!(snap.record_cover_decode_failure(url, t0));
+        assert!(!snap.allow_cover_request(url, t0));
+        assert!(!snap.allow_cover_request(url, t0 + std::time::Duration::from_secs(10)));
+
+        // Failure #2 -> backs off 30s without immediate retry
+        assert!(!snap.record_cover_decode_failure(url, t0 + std::time::Duration::from_secs(2)));
+        assert!(!snap.allow_cover_request(url, t0 + std::time::Duration::from_secs(20)));
+        // After 30s backoff, retry #2 is allowed once
+        assert!(snap.allow_cover_request(url, t0 + std::time::Duration::from_secs(35)));
+        // Session cap MAX_COVER_DECODE_RETRIES (2) reached: never re-requests again
+        assert!(!snap.allow_cover_request(url, t0 + std::time::Duration::from_secs(120)));
+        assert!(!snap.record_cover_decode_failure(url, t0 + std::time::Duration::from_secs(121)));
+        assert!(!snap.allow_cover_request(url, t0 + std::time::Duration::from_secs(7200)));
     }
 }

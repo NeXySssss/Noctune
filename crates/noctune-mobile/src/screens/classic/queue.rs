@@ -121,12 +121,12 @@ script_mod! {
     }
 }
 
-pub(crate) fn sync_state(
+fn sync_state_locked(
     ui: &WidgetRef,
     cx: &mut Cx,
     state: &MobileState,
     st: &PlayerUiState,
-) {
+) -> Option<(Option<std::path::PathBuf>, Option<String>)> {
     let has_current = MobileState::current_in_queue(st);
     {
         let mut snap = render_snapshot().write();
@@ -136,7 +136,7 @@ pub(crate) fn sync_state(
     }
 
     if state.route != NavRoute::Queue {
-        return;
+        return None;
     }
 
     let count = MobileState::visible_queue_range(
@@ -160,7 +160,7 @@ pub(crate) fn sync_state(
     ui.view(cx, ids!(btn_queue_upcoming))
         .set_visible(cx, state.queue_show_played);
 
-    if let Some(track) = &st.current_track {
+    let cover_lookup = if let Some(track) = &st.current_track {
         let playback_label = if st.is_buffering {
             "Загрузка"
         } else if st.is_playing {
@@ -180,11 +180,12 @@ pub(crate) fn sync_state(
             .set_visible(cx, !st.is_playing);
         ui.view(cx, ids!(queue_pause_icon))
             .set_visible(cx, st.is_playing);
+        let url400 = track.cover_url(400);
         let resolved_cover = {
             let snap = render_snapshot().read();
-            track
-                .cover_url(400)
-                .and_then(|u| snap.cover_paths.get(&u).cloned())
+            url400
+                .as_deref()
+                .and_then(|u| snap.cover_paths.get(u).cloned())
                 .or_else(|| {
                     track
                         .cover_url(200)
@@ -193,18 +194,10 @@ pub(crate) fn sync_state(
                 .or_else(|| st.current_cover_path.clone())
                 .or_else(|| snap.current_cover_path.clone())
         };
-        ui.view(cx, ids!(queue_now_placeholder))
-            .set_visible(cx, resolved_cover.is_none());
-        ui.widget(cx, ids!(queue_now_cover))
-            .set_visible(cx, resolved_cover.is_some());
-        if let Some(ref path) = resolved_cover {
-            let _ = ui
-                .image(cx, ids!(queue_now_cover))
-                .load_image_file_in_background(cx, path);
-        } else if let Some(url) = track.cover_url(400) {
-            let _ = visible_cover(&url);
-        }
-    }
+        Some((resolved_cover, url400))
+    } else {
+        None
+    };
 
     ui.label(cx, ids!(queue_list_title)).set_text(
         cx,
@@ -216,6 +209,20 @@ pub(crate) fn sync_state(
     );
     ui.label(cx, ids!(queue_count_label))
         .set_text(cx, &plural_ru(count, "трек", "трека", "треков"));
+    cover_lookup
+}
+
+#[allow(dead_code)]
+pub(crate) fn sync_state(
+    ui: &WidgetRef,
+    cx: &mut Cx,
+    state: &MobileState,
+    st: &PlayerUiState,
+) {
+    if let Some((resolved, url400)) = sync_state_locked(ui, cx, state, st) {
+        let resolved = resolved.or_else(|| url400.as_deref().and_then(visible_cover));
+        super::apply_queue_now_cover(ui, cx, resolved);
+    }
 }
 
 pub(crate) fn sync(
@@ -225,8 +232,14 @@ pub(crate) fn sync(
     core: Option<&PlayerCore>,
 ) {
     if let Some(core) = core {
-        let st = core.state.read();
-        sync_state(ui, cx, state, &st);
+        let cover_lookup = {
+            let st = core.state.read();
+            sync_state_locked(ui, cx, state, &st)
+        };
+        if let Some((resolved, url400)) = cover_lookup {
+            let resolved = resolved.or_else(|| url400.as_deref().and_then(visible_cover));
+            super::apply_queue_now_cover(ui, cx, resolved);
+        }
     } else if state.route == NavRoute::Queue {
         let snap = render_snapshot().read();
         let count = MobileState::visible_queue_range(

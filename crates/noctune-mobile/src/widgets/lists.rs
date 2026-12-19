@@ -128,7 +128,30 @@ script_mod! {
         list := PortalList{
             width: Fill height: Fill spacing: 6
             scroll_bar: ScrollBar{}
-            Shade := mod.widgets.ShadeOption{}
+            Shade := View{
+                width: Fill height: 54 flow: Overlay
+                select := mod.widgets.ChoiceButton{
+                    content.padding: Inset{left: 60 right: 16}
+                }
+                View{
+                    width: Fill height: Fill align: Align{y: 0.5} padding: Inset{left: 12}
+                    sample := RoundedView{
+                        width: 36 height: 30
+                        padding: Inset{left: 4 right: 4 top: 4 bottom: 4}
+                        flow: Down spacing: 3 align: Align{y: 0.5}
+                        draw_bg.color: #x08080a draw_bg.border_radius: 5.0
+                        draw_bg.border_size: 1.0 draw_bg.border_color: #xffffff30
+                        sample_accent := RoundedView{
+                            width: Fill height: 4
+                            draw_bg.color: #xff6b2c draw_bg.border_radius: 1.0
+                        }
+                        sample_card := RoundedView{
+                            width: Fill height: 11
+                            draw_bg.color: #x111114 draw_bg.border_radius: 2.0
+                        }
+                    }
+                }
+            }
             Interface := mod.widgets.InterfaceOption{}
             Option := mod.widgets.ChoiceButton{}
             Current := mod.widgets.ChoiceButton{
@@ -283,9 +306,18 @@ pub fn choice_template_kind(value: &ChoiceValue, current: bool) -> ChoiceTemplat
 pub fn visible_cover(url: &str) -> Option<PathBuf> {
     let now = std::time::Instant::now();
     {
-        let snap = render_snapshot().read();
-        if let Some(path) = snap.cover_paths.get(url) {
-            return Some(path.clone());
+        let hit = {
+            let snap = render_snapshot().read();
+            snap.cover_paths.get(url).map(|p| {
+                let needs_touch = snap.recent_cover_paths.back() != Some(p);
+                (p.clone(), needs_touch)
+            })
+        };
+        if let Some((path, needs_touch)) = hit {
+            if needs_touch {
+                render_snapshot().write().record_recent_cover_path(path.clone());
+            }
+            return Some(path);
         }
     }
     if let Some(core) = runtime::get_core() {
@@ -293,30 +325,23 @@ pub fn visible_cover(url: &str) -> Option<PathBuf> {
         if let Some(path) = core.cached_cover_path(url) {
             let mut snap = render_snapshot().write();
             snap.cover_requests.remove(url);
-            snap.insert_cover_path(url.to_owned(), path.clone());
+            let evicted = snap.insert_cover_path(url.to_owned(), path.clone());
+            if !evicted.is_empty() {
+                snap.evicted_cover_paths.extend(evicted);
+            }
+            snap.record_recent_cover_path(path.clone());
             return Some(path);
         }
     }
     {
         let mut snap = render_snapshot().write();
-        if let Some(path) = snap.cover_paths.get(url) {
-            return Some(path.clone());
+        if let Some(path) = snap.cover_paths.get(url).cloned() {
+            snap.record_recent_cover_path(path.clone());
+            return Some(path);
         }
-        if snap
-            .cover_requests
-            .get(url)
-            .is_some_and(|t| now.duration_since(*t).as_secs() < 15)
-        {
+        if !snap.allow_cover_request(url, now) {
             return None;
         }
-        if snap.cover_requests.len() >= 512 {
-            snap.cover_requests
-                .retain(|_, t| now.duration_since(*t).as_secs() < 15);
-            if snap.cover_requests.len() >= 512 {
-                return None;
-            }
-        }
-        snap.cover_requests.insert(url.to_owned(), now);
     }
     if let Some(core) = runtime::get_core() {
         core.request_cover(url.to_owned());
@@ -359,6 +384,8 @@ fn draw_shelf(
                     let _ = item
                         .image(cx, ids!(art_wrap.art))
                         .load_image_file_in_background(cx, p);
+                } else {
+                    item.image(cx, ids!(art_wrap.art)).set_texture(cx, None);
                 }
                 item.draw_all_unscoped(cx);
             }
@@ -487,6 +514,8 @@ fn draw_flat_list(
                         let _ = item
                             .image(cx, ids!(cover_wrap.cover))
                             .load_image_file_in_background(cx, p);
+                    } else {
+                        item.image(cx, ids!(cover_wrap.cover)).set_texture(cx, None);
                     }
                     item.draw_all_unscoped(cx);
                 }
@@ -852,10 +881,37 @@ impl Widget for ChoiceList {
                             .set_visible(cx, is_monolith);
                         item.view(cx, ids!(body.preview_classic))
                             .set_visible(cx, !is_monolith);
-                        let mono_bar = item.widget(cx, ids!(body.preview_monolith.accent_bar));
-                        tint(cx, mono_bar, palette.accent_primary);
-                        let classic_bar = item.widget(cx, ids!(body.preview_classic.accent_bar));
-                        tint(cx, classic_bar, palette.accent_primary);
+                        let mono_preview = item.widget(cx, ids!(body.preview_monolith));
+                        tint_with_border(
+                            cx,
+                            mono_preview.clone(),
+                            palette.bg_outer,
+                            palette.hairline_hi,
+                        );
+                        let mono_title = mono_preview.widget(cx, ids!(title_bar));
+                        tint(cx, mono_title, palette.ivory);
+                        let mono_accent = mono_preview.widget(cx, ids!(accent_bar));
+                        tint(cx, mono_accent, palette.accent_primary);
+                        let mono_card = mono_preview.widget(cx, ids!(card_bg));
+                        tint(cx, mono_card, palette.bg_card);
+                        let mono_dock = mono_preview.widget(cx, ids!(dock_bg));
+                        tint(cx, mono_dock, palette.cta_bg);
+
+                        let classic_preview = item.widget(cx, ids!(body.preview_classic));
+                        tint_with_border(
+                            cx,
+                            classic_preview.clone(),
+                            palette.bg_outer,
+                            palette.border_subtle,
+                        );
+                        let classic_title = classic_preview.widget(cx, ids!(title_bar));
+                        tint(cx, classic_title, palette.text_primary);
+                        let classic_accent = classic_preview.widget(cx, ids!(accent_bar));
+                        tint(cx, classic_accent, palette.accent_primary);
+                        let classic_card = classic_preview.widget(cx, ids!(card_bg));
+                        tint(cx, classic_card, palette.bg_card);
+                        let classic_dock = classic_preview.widget(cx, ids!(dock_bg));
+                        tint(cx, classic_dock, palette.bg_hover);
                         let title = item.label(cx, ids!(body.title));
                         title.set_text(cx, &option.label);
                         title.set_text_color(cx, palette.ivory);
@@ -875,19 +931,52 @@ impl Widget for ChoiceList {
                         item.view(cx, ids!(body.check_icon))
                             .set_visible(cx, option.current);
                     } else if template == id!(Shade) {
-                        let color = match option.value {
-                            ChoiceValue::Accent(id) => ACCENT_PRESETS
-                                .iter()
-                                .find(|p| p.id == id)
-                                .map(|p| p.primary_hex),
-                            ChoiceValue::Background(id) => BG_PRESETS
-                                .iter()
-                                .find(|p| p.id == id)
-                                .map(|p| p.outer_hex),
-                            _ => None,
-                        };
                         let sample = item.widget(cx, ids!(sample));
-                        tint(cx, sample, srgb(color.unwrap_or(0)));
+                        let sample_accent = sample.widget(cx, ids!(sample_accent));
+                        let sample_card = sample.widget(cx, ids!(sample_card));
+                        let has_mini_preview = sample_accent.widget_uid() != WidgetUid(0);
+                        match option.value {
+                            ChoiceValue::Accent(id) => {
+                                if let Some(preset) = ACCENT_PRESETS.iter().find(|p| p.id == id) {
+                                    let primary = srgb(preset.primary_hex);
+                                    if has_mini_preview {
+                                        tint_with_border(
+                                            cx,
+                                            sample,
+                                            palette.bg_outer,
+                                            primary,
+                                        );
+                                        tint(cx, sample_accent, srgb(preset.secondary_hex));
+                                        tint(cx, sample_card, primary);
+                                    } else {
+                                        tint_with_border(
+                                            cx,
+                                            sample,
+                                            primary,
+                                            srgb(preset.hover_hex),
+                                        );
+                                    }
+                                }
+                            }
+                            ChoiceValue::Background(id) => {
+                                if let Some(preset) = BG_PRESETS.iter().find(|p| p.id == id) {
+                                    let outer = srgb(preset.outer_hex);
+                                    let border = if option.current {
+                                        palette.accent_primary
+                                    } else {
+                                        srgb(preset.hover_hex)
+                                    };
+                                    tint_with_border(cx, sample, outer, border);
+                                    if has_mini_preview {
+                                        tint(cx, sample_accent, palette.accent_primary);
+                                        tint(cx, sample_card, srgb(preset.card_hex));
+                                    }
+                                }
+                            }
+                            _ => {
+                                tint(cx, sample, srgb(0));
+                            }
+                        }
                         let select = item.widget(cx, ids!(select));
                         if option.current {
                             tint_with_border(

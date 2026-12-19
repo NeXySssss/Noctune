@@ -42,6 +42,26 @@ const NAV_ITEMS: [&[LiveId]; 5] = [
     ids!(nav_settings),
 ];
 
+const ALL_PAGE_ROUTES: [(&[LiveId], NavRoute); 12] = [
+    (ids!(page_studio), NavRoute::Studio),
+    (ids!(page_stats), NavRoute::Stats),
+    (ids!(page_tree), NavRoute::Tree),
+    (ids!(page_jam), NavRoute::Jam),
+    (ids!(page_home), NavRoute::Home),
+    (ids!(page_search), NavRoute::Search),
+    (ids!(page_library), NavRoute::Library),
+    (ids!(page_queue), NavRoute::Queue),
+    (ids!(page_dj), NavRoute::DjMix),
+    (ids!(page_settings), NavRoute::Settings),
+    (ids!(page_profile), NavRoute::Profile),
+    (ids!(page_eq), NavRoute::Equalizer),
+];
+
+#[cfg(target_os = "ios")]
+pub const NP_STAGE_EDGE_ZONE_DP: f64 = 56.0;
+#[cfg(not(target_os = "ios"))]
+pub const NP_STAGE_EDGE_ZONE_DP: f64 = 28.0;
+
 mod dsl {
     use makepad_widgets::*;
 
@@ -58,10 +78,10 @@ mod dsl {
         width: Fill height: Fill
         flow: Overlay
 
-        // Main shell (safe-inset padded)
+        // Main shell (safe-inset padded, overlay deck so `content_area` never changes height)
         shell_view := SolidView{
             width: Fill height: Fill
-            flow: Down spacing: 0
+            flow: Overlay
             draw_bg.color: #x08080a
             padding: Inset{
                 top: mod.widgets.SAFE_INSET_PAD_TOP
@@ -89,10 +109,13 @@ mod dsl {
                 page_eq := mod.widgets.EqualizerPage{}
             }
 
-            monolith_deck := SolidView{
-                width: Fill height: Fit
-                flow: Down spacing: 0
-                draw_bg.color: #x08080a
+            View{
+                width: Fill height: Fill
+                align: Align{y: 1.0}
+                monolith_deck := SolidView{
+                    width: Fill height: Fit
+                    flow: Down spacing: 0
+                    draw_bg.color: #x08080a
 
                 deck_top_divider := SolidView{
                     visible: false
@@ -269,6 +292,7 @@ mod dsl {
                         }
                         press_pad := TouchPad{ width: Fill height: Fill a11y_name: "Настройки" }
                     }
+                }
                 }
             }
         }
@@ -564,6 +588,68 @@ pub fn deck_visibility(route: NavRoute, has_current_track: bool) -> (bool, bool,
     (show_mini, show_nav, show_top_div, show_nav_div)
 }
 
+pub fn monolith_deck_height(route: NavRoute, has_current_track: bool) -> f64 {
+    let (show_mini, show_nav, show_top_div, show_nav_div) =
+        deck_visibility(route, has_current_track);
+    let mut h = 0.0;
+    if show_top_div {
+        h += 1.0;
+    }
+    if show_mini {
+        h += 54.0;
+    }
+    if show_nav_div {
+        h += 1.0;
+    }
+    if show_nav {
+        h += 50.0;
+    }
+    h
+}
+
+pub fn classic_show_mini(
+    route: NavRoute,
+    has_current_track: bool,
+    queue_show_played: bool,
+) -> bool {
+    has_current_track && !(route == NavRoute::Queue && !queue_show_played)
+}
+
+pub fn classic_deck_height(
+    route: NavRoute,
+    has_current_track: bool,
+    queue_show_played: bool,
+) -> f64 {
+    let nav_h = 56.0;
+    let mini_h = if classic_show_mini(route, has_current_track, queue_show_played) {
+        62.0
+    } else {
+        0.0
+    };
+    nav_h + mini_h
+}
+
+pub(crate) fn apply_page_deck_insets(
+    ui: &WidgetRef,
+    cx: &mut Cx,
+    state: &MobileState,
+    has_current_track: bool,
+) {
+    let classic = state.interface == MobileInterface::Classic;
+    for (page_id, route) in ALL_PAGE_ROUTES {
+        let target = if classic {
+            classic_deck_height(route, has_current_track, state.queue_show_played)
+        } else {
+            monolith_deck_height(route, has_current_track)
+        };
+        if let Some(mut v) = ui.view(cx, page_id).borrow_mut() {
+            if (v.layout.padding.bottom - target).abs() > 0.5 {
+                v.layout.padding.bottom = target;
+            }
+        }
+    }
+}
+
 pub(crate) fn set_tab_active(ui: &WidgetRef, cx: &mut Cx, id: &[LiveId], active: bool) {
     set_tab_visual(ui, cx, id, active);
 }
@@ -576,6 +662,8 @@ pub(crate) fn apply_monolith_deck_visibility(
 ) {
     let (show_mini, show_nav, show_top_div, show_nav_div) =
         deck_visibility(route, has_current_track);
+    ui.view(cx, ids!(monolith_deck))
+        .set_visible(cx, show_top_div);
     ui.view(cx, ids!(deck_top_divider))
         .set_visible(cx, show_top_div);
     ui.view(cx, ids!(mini_player)).set_visible(cx, show_mini);
@@ -626,6 +714,7 @@ pub(crate) fn apply_palette_all(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePale
     overlays::apply_palette(ui, cx, palette);
     if is_classic(ui, cx) {
         tint(cx, ui.widget(cx, ids!(shell_view)), palette.bg_outer);
+        tint(cx, ui.widget(cx, ids!(classic_deck)), palette.bg_outer);
         for id in NAV_ITEMS {
             let item = ui.widget(cx, id);
             item.label(cx, ids!(selected.caption)).set_text_color(cx, palette.accent_primary);
@@ -778,6 +867,9 @@ pub(crate) fn sync_route_stage_config(ui: &WidgetRef, cx: &mut Cx, state: &Mobil
     stage.set_input_blocked(blocked);
 
     let np_stage = ui.route_stage(cx, ids!(np_stage_wrap));
+    if let Some(mut inner) = np_stage.borrow_mut() {
+        inner.edge_zone_dp = NP_STAGE_EDGE_ZONE_DP;
+    }
     np_stage.set_active_page(if state.lyrics_open {
         live_id!(np_lyrics_stage)
     } else {
@@ -858,12 +950,16 @@ pub(crate) fn apply_route_visibility(ui: &WidgetRef, cx: &mut Cx, state: &Mobile
     );
 
     let transitioning = stage.is_transitioning();
-    if !classic && !transitioning {
-        let has_track = runtime::get_core()
-            .map(|c| c.state.read().current_track.is_some())
-            .unwrap_or_else(|| render_snapshot().read().current_track_id.is_some());
+    let has_track = runtime::get_core()
+        .map(|c| c.state.read().current_track.is_some())
+        .unwrap_or_else(|| render_snapshot().read().current_track_id.is_some());
+    if classic {
+        let show_mini = classic_show_mini(route, has_track, state.queue_show_played);
+        ui.view(cx, ids!(mini_player)).set_visible(cx, show_mini);
+    } else {
         apply_monolith_deck_visibility(ui, cx, route, has_track);
     }
+    apply_page_deck_insets(ui, cx, state, has_track);
 
     let home_showing = keep_visible(live_id!(page_home), NavRoute::Home);
     render_snapshot().write().wave_visible = !transitioning
@@ -988,6 +1084,26 @@ mod tests {
         ] {
             assert_eq!(deck_visibility(route, false), (false, false, false, false));
             assert_eq!(deck_visibility(route, true), (false, false, false, false));
+            assert_eq!(monolith_deck_height(route, false), 0.0);
+            assert_eq!(monolith_deck_height(route, true), 0.0);
         }
+    }
+
+    #[test]
+    fn deck_heights_and_np_edge_zone_match_skin_and_platform_contract() {
+        assert_eq!(monolith_deck_height(NavRoute::Home, false), 51.0);
+        assert_eq!(monolith_deck_height(NavRoute::Home, true), 106.0);
+        assert_eq!(monolith_deck_height(NavRoute::Stats, true), 51.0);
+        assert_eq!(monolith_deck_height(NavRoute::Queue, true), 0.0);
+
+        assert_eq!(classic_deck_height(NavRoute::Home, false, false), 56.0);
+        assert_eq!(classic_deck_height(NavRoute::Home, true, false), 118.0);
+        assert_eq!(classic_deck_height(NavRoute::Queue, true, false), 56.0);
+        assert_eq!(classic_deck_height(NavRoute::Queue, true, true), 118.0);
+
+        #[cfg(target_os = "ios")]
+        assert_eq!(NP_STAGE_EDGE_ZONE_DP, 56.0);
+        #[cfg(not(target_os = "ios"))]
+        assert_eq!(NP_STAGE_EDGE_ZONE_DP, 28.0);
     }
 }
