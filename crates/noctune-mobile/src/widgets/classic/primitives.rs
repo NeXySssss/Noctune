@@ -1002,7 +1002,7 @@ script_mod! {
                         width: Fit padding: 0
                         text: "НОВЫЙ"
                         draw_text.color: #xffcc00
-                        draw_text.text_style: theme.font_code{font_size: 8.0}
+                        draw_text.text_style: theme.font_code{font_size: 8.25}
                     }
                 }
                 desc := Label{

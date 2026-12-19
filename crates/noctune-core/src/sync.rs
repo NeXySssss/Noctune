@@ -1301,8 +1301,9 @@ impl PlayerCore {
             } else {
                 None
             };
-            let (merged_profile, changed_local, needs_push) =
-                self.reconcile_profile(remote_profile, cfg.last_sync_ts.unwrap_or(0))?;
+            let (merged_profile, changed_local, needs_push) = self
+                .reconcile_profile(remote_profile, cfg.last_sync_ts.unwrap_or(0))
+                .await?;
             profile_merged = changed_local;
             if needs_push {
                 let gz = gzip_encode_json(&merged_profile)?;
@@ -1378,8 +1379,9 @@ impl PlayerCore {
             let remote_profile = remote_slots
                 .get(PROFILE_SLOT)
                 .and_then(|gz| gzip_decode_json::<SyncedProfile>(gz).ok());
-            let (merged_profile, changed_local, needs_push) =
-                self.reconcile_profile(remote_profile, cfg.last_sync_ts.unwrap_or(0))?;
+            let (merged_profile, changed_local, needs_push) = self
+                .reconcile_profile(remote_profile, cfg.last_sync_ts.unwrap_or(0))
+                .await?;
             profile_merged = changed_local;
             if needs_push {
                 to_publish.push((PROFILE_SLOT.to_string(), gzip_encode_json(&merged_profile)?));
@@ -1400,7 +1402,7 @@ impl PlayerCore {
         })
     }
 
-    fn reconcile_profile(
+    async fn reconcile_profile(
         &self,
         remote: Option<SyncedProfile>,
         local_ts_hint: i64,
@@ -1430,9 +1432,16 @@ impl PlayerCore {
                 .merge_tags_and_ratings(&merged.track_tags, &merged.track_ratings)?;
             let updated_tags = self.cache.load_all_tags();
             let updated_ratings = self.cache.load_all_ratings();
-            let (eq, norm, crossfade) = {
+            let (eq, norm, crossfade, unc_disabled, unc_should_reload) = {
                 let mut st = self.state.write();
+                let before_unc = st.settings.modules.prefer_original_tracks;
+                let before_urls = st.settings.modules.effective_uncensor_manifest_urls();
                 merged.apply_to_settings(&mut st.settings);
+                let after_unc = st.settings.modules.prefer_original_tracks;
+                let after_urls = st.settings.modules.effective_uncensor_manifest_urls();
+                if !after_unc {
+                    crate::modules::clear_uncensor_ui_state(&mut st);
+                }
                 let _ = st.settings.save();
                 st.track_tags = updated_tags;
                 st.track_ratings = updated_ratings;
@@ -1440,8 +1449,20 @@ impl PlayerCore {
                     st.settings.eq.clone(),
                     st.settings.normalization,
                     st.settings.crossfade_secs.clamp(0.0, 10.0),
+                    !after_unc,
+                    after_unc && !after_urls.is_empty() && (!before_unc || before_urls != after_urls),
                 )
             };
+            if unc_disabled {
+                self.uncensor_manifest_gen
+                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                let mut c = self.uncensor_cache.write();
+                c.clear();
+                c.shrink_to_fit();
+                *self.uncensor_manifest.write() = None;
+            } else if unc_should_reload {
+                self.reload_uncensor_manifests(false).await;
+            }
             self.audio.send(noctune_audio::AudioCommand::SetEq(eq));
             self.audio
                 .send(noctune_audio::AudioCommand::SetNormalization(norm));

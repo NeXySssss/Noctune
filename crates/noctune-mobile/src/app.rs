@@ -140,6 +140,18 @@ fn classify_nav_transition(
     NavTransition::Instant
 }
 
+struct UncensorSearchOutcome {
+    track: Track,
+    result: Result<Vec<noctune_core::uncensor::UncensorCandidate>, String>,
+}
+
+struct LocalScanOutcome {
+    target_track: Option<Track>,
+    dir: PathBuf,
+    files: Vec<noctune_core::uncensor::LocalAudioFile>,
+    error: Option<String>,
+}
+
 #[derive(Script, ScriptHook)]
 pub struct App {
     #[live]
@@ -166,6 +178,10 @@ pub struct App {
     search_rx: Option<mpsc::Receiver<Option<SearchResponse>>>,
     #[rust]
     wave_rx: Option<mpsc::Receiver<Option<Track>>>,
+    #[rust]
+    uncensor_search_rx: Option<mpsc::Receiver<UncensorSearchOutcome>>,
+    #[rust]
+    local_scan_rx: Option<mpsc::Receiver<LocalScanOutcome>>,
 }
 
 impl App {
@@ -177,6 +193,8 @@ impl App {
             || self.search_rx.is_some()
             || self.wave_rx.is_some()
             || self.storage_rx.is_some()
+            || self.uncensor_search_rx.is_some()
+            || self.local_scan_rx.is_some()
             || self.player_driver.lyrics_rx.is_some()
             || self.state.toast_ticks > 0
             || self.state.metrics.enabled
@@ -915,6 +933,218 @@ impl App {
         screens::settings::sync(&self.ui, cx, &self.state, runtime::get_core().as_deref());
     }
 
+    fn is_http_url(s: &str) -> bool {
+        (s.len() >= 7 && s[..7].eq_ignore_ascii_case("http://"))
+            || (s.len() >= 8 && s[..8].eq_ignore_ascii_case("https://"))
+    }
+
+    fn read_platform_clipboard() -> Option<String> {
+        #[cfg(target_os = "android")]
+        {
+            crate::android_auto::read_clipboard_text()
+        }
+        #[cfg(target_os = "ios")]
+        {
+            crate::ios_bridge::read_clipboard_text()
+        }
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        {
+            None
+        }
+    }
+
+    fn start_uncensor_track_search(
+        &mut self,
+        cx: &mut Cx,
+        core: &Arc<noctune_core::PlayerCore>,
+        track: Track,
+    ) {
+        if core.client().is_none() {
+            let fallback = noctune_core::uncensor::rank_catalog_candidates(&track, Vec::new());
+            let result = if !fallback.is_empty() {
+                Ok(fallback)
+            } else {
+                Err("нет входа в аккаунт".into())
+            };
+            let st = core.state.read();
+            let (title, hint, options) =
+                crate::uncensor_ui::build_track_versions_choices(&st, &track, result);
+            drop(st);
+            if self.state.pending_track.is_some() {
+                screens::overlays::close_track_actions(&self.ui, cx, &mut self.state);
+            }
+            screens::overlays::open_choices(
+                &self.ui,
+                cx,
+                &mut self.state,
+                &mut self.sheet_driver,
+                &title,
+                &hint,
+                options,
+            );
+            return;
+        }
+        self.show_toast(cx, "Ищем оригинальные и Explicit версии…");
+        let (tx, rx) = mpsc::channel();
+        self.uncensor_search_rx = Some(rx);
+        let core = core.clone();
+        runtime::spawn(async move {
+            let result = core
+                .search_uncensor_candidates(&track)
+                .await
+                .map_err(|e| crate::uncensor_ui::truncate_chars(&e.to_string(), 64));
+            let _ = tx.send(UncensorSearchOutcome { track, result });
+            runtime::notify_ui();
+        });
+        self.update_tick_timer(cx);
+    }
+
+    fn start_local_audio_scan(
+        &mut self,
+        cx: &mut Cx,
+        core: &Arc<noctune_core::PlayerCore>,
+        target_track: Option<Track>,
+    ) {
+        let dir = core.state.read().settings.modules.effective_local_audio_dir();
+        self.show_toast(cx, "Сканируем папку локальных аудиофайлов…");
+        let (tx, rx) = mpsc::channel();
+        self.local_scan_rx = Some(rx);
+        runtime::tokio_rt().spawn_blocking(move || {
+            if dir == noctune_cache::default_local_audio_dir() {
+                let _ = std::fs::create_dir_all(&dir);
+            }
+            let (files, error) = match noctune_core::uncensor::scan_local_audio_dir(&dir, 500) {
+                Ok(mut list) => {
+                    if let Some(ref tr) = target_track {
+                        list = noctune_core::uncensor::match_local_audio_for_track(list, tr);
+                    }
+                    (list, None)
+                }
+                Err(e) => (
+                    Vec::new(),
+                    Some(crate::uncensor_ui::truncate_chars(&e.to_string(), 64)),
+                ),
+            };
+            let _ = tx.send(LocalScanOutcome {
+                target_track,
+                dir,
+                files,
+                error,
+            });
+            runtime::notify_ui();
+        });
+        self.update_tick_timer(cx);
+    }
+
+    fn poll_uncensor_tasks(&mut self, cx: &mut Cx) {
+        let search_done = match self.uncensor_search_rx.as_ref().map(|rx| rx.try_recv()) {
+            Some(Ok(outcome)) => {
+                self.uncensor_search_rx = None;
+                Some(Some(outcome))
+            }
+            Some(Err(mpsc::TryRecvError::Disconnected)) => {
+                self.uncensor_search_rx = None;
+                Some(None)
+            }
+            Some(Err(mpsc::TryRecvError::Empty)) | None => None,
+        };
+        if let Some(Some(outcome)) = search_done {
+            screens::overlays::clear_toast(&self.ui, cx, &mut self.state);
+            if !self.state.auth_visible
+                && let Some(core) = runtime::get_core()
+            {
+                if self.state.pending_track.is_some() {
+                    screens::overlays::close_track_actions(&self.ui, cx, &mut self.state);
+                }
+                let st = core.state.read();
+                let (title, hint, options) = crate::uncensor_ui::build_track_versions_choices(
+                    &st,
+                    &outcome.track,
+                    outcome.result,
+                );
+                drop(st);
+                screens::overlays::open_choices(
+                    &self.ui,
+                    cx,
+                    &mut self.state,
+                    &mut self.sheet_driver,
+                    &title,
+                    &hint,
+                    options,
+                );
+            }
+        }
+        let scan_done = match self.local_scan_rx.as_ref().map(|rx| rx.try_recv()) {
+            Some(Ok(outcome)) => {
+                self.local_scan_rx = None;
+                Some(Some(outcome))
+            }
+            Some(Err(mpsc::TryRecvError::Disconnected)) => {
+                self.local_scan_rx = None;
+                Some(None)
+            }
+            Some(Err(mpsc::TryRecvError::Empty)) | None => None,
+        };
+        if let Some(Some(outcome)) = scan_done {
+            if let Some(track) = outcome.target_track {
+                screens::overlays::clear_toast(&self.ui, cx, &mut self.state);
+                if !self.state.auth_visible
+                    && let Some(core) = runtime::get_core()
+                {
+                    if self.state.pending_track.is_some() {
+                        screens::overlays::close_track_actions(&self.ui, cx, &mut self.state);
+                    }
+                    let st = core.state.read();
+                    let (title, hint, options) = crate::uncensor_ui::build_local_files_choices(
+                        &st,
+                        &track,
+                        &outcome.dir,
+                        outcome.files,
+                        outcome.error,
+                    );
+                    drop(st);
+                    screens::overlays::open_choices(
+                        &self.ui,
+                        cx,
+                        &mut self.state,
+                        &mut self.sheet_driver,
+                        &title,
+                        &hint,
+                        options,
+                    );
+                }
+            } else {
+                let short = crate::uncensor_ui::format_short_dir_label(&outcome.dir);
+                if let Some(err) = outcome.error {
+                    self.show_toast(
+                        cx,
+                        &format!(
+                            "Нет доступа к «{short}»: {err}. Разрешите доступ к аудио или выберите local_audio."
+                        ),
+                    );
+                } else if outcome.files.is_empty() {
+                    self.show_toast(
+                        cx,
+                        &format!("В папке «{short}» аудиофайлов пока нет"),
+                    );
+                } else {
+                    self.show_toast(
+                        cx,
+                        &format!(
+                            "В «{short}» найдено: {}",
+                            crate::state::plural_ru(
+                                outcome.files.len(),
+                                "аудиофайл",
+                                "аудиофайла",
+                                "аудиофайлов",
+                            )
+                        ),
+                    );
+                }
+            }
+        }
+    }
+
     fn maybe_refresh_landing(&mut self, force: bool) {
         let Some(core) = runtime::get_core() else {
             return;
@@ -1316,6 +1546,8 @@ impl App {
             }
             ChoiceValue::Logout => {
                 self.clear_search(cx);
+                self.uncensor_search_rx = None;
+                self.local_scan_rx = None;
                 self.state.opened_playlist = None;
                 self.state.opened_artist = None;
                 self.state.return_route = None;
@@ -1477,6 +1709,253 @@ impl App {
                         "Отсканируйте QR-код на компьютере, чтобы передать параметры",
                     );
                 }
+            }
+            ChoiceValue::UncensorToggleManifest(url) => {
+                let (active, warn_acked) = {
+                    let st = core.state.read();
+                    (
+                        st.settings
+                            .modules
+                            .effective_uncensor_manifest_urls()
+                            .iter()
+                            .any(|u| u == &url),
+                        st.settings.modules.uncensor_external_warn_acked,
+                    )
+                };
+                if active {
+                    core.remove_uncensor_manifest_url(&url);
+                } else {
+                    let is_remote = Self::is_http_url(&url);
+                    if is_remote && !warn_acked {
+                        let name = noctune_core::uncensor::KNOWN_UNCENSOR_MANIFESTS
+                            .iter()
+                            .find(|p| p.url == url)
+                            .map(|p| p.name.to_owned())
+                            .unwrap_or_else(|| crate::uncensor_ui::truncate_chars(&url, 28));
+                        let (title, hint, options) =
+                            crate::uncensor_ui::build_manifest_confirm_choices(&name, url);
+                        screens::overlays::open_choices(
+                            &self.ui,
+                            cx,
+                            &mut self.state,
+                            &mut self.sheet_driver,
+                            &title,
+                            &hint,
+                            options,
+                        );
+                        return;
+                    }
+                    core.add_uncensor_manifest_url(url);
+                    self.show_toast(cx, "Подключаем базу подмен…");
+                }
+            }
+            ChoiceValue::UncensorConfirmManifest(url) => {
+                core.set_uncensor_external_warn_acked(true);
+                core.add_uncensor_manifest_url(url);
+                self.show_toast(cx, "Подключаем стороннюю базу подмен…");
+            }
+            ChoiceValue::UncensorPasteManifest => {
+                let Some(raw) = Self::read_platform_clipboard() else {
+                    self.show_toast(
+                        cx,
+                        "Буфер пуст. Скопируйте ссылку https://…/list_v2.json или путь к .json",
+                    );
+                    return;
+                };
+                let cleaned = raw.trim().trim_matches('"').trim_matches('\'').trim().to_owned();
+                let is_remote = Self::is_http_url(&cleaned);
+                if !is_remote {
+                    let local_path = noctune_core::uncensor::normalize_local_path_input(&cleaned);
+                    if !local_path.is_file() {
+                        self.show_toast(
+                            cx,
+                            "Файл манифеста не найден — скопируйте ссылку https://… или путь к .json",
+                        );
+                        return;
+                    }
+                    core.add_uncensor_manifest_url(local_path.display().to_string());
+                    self.show_toast(cx, "Подключаем локальный манифест…");
+                } else if !core.state.read().settings.modules.uncensor_external_warn_acked {
+                    let name = crate::uncensor_ui::truncate_chars(&cleaned, 28);
+                    let (title, hint, options) =
+                        crate::uncensor_ui::build_manifest_confirm_choices(&name, cleaned);
+                    screens::overlays::open_choices(
+                        &self.ui,
+                        cx,
+                        &mut self.state,
+                        &mut self.sheet_driver,
+                        &title,
+                        &hint,
+                        options,
+                    );
+                    return;
+                } else {
+                    core.add_uncensor_manifest_url(cleaned);
+                    self.show_toast(cx, "Подключаем базу подмен…");
+                }
+            }
+            ChoiceValue::UncensorReloadManifests => {
+                if !core.state.read().settings.modules.prefer_original_tracks {
+                    core.mutate_modules(|m| m.prefer_original_tracks = true);
+                }
+                let c = core.clone();
+                runtime::spawn(async move {
+                    c.reload_uncensor_manifests(true).await;
+                });
+                self.show_toast(cx, "Обновляем базы подмен…");
+            }
+            ChoiceValue::UncensorClearManifests => {
+                core.clear_all_uncensor_manifests();
+            }
+            ChoiceValue::SetLocalAudioDir(raw) => {
+                if raw.trim().is_empty() {
+                    let def = noctune_cache::default_local_audio_dir();
+                    let _ = std::fs::create_dir_all(&def);
+                }
+                core.set_local_audio_dir(raw);
+                let resolved = core.state.read().settings.modules.effective_local_audio_dir();
+                self.show_toast(
+                    cx,
+                    &format!(
+                        "Папка локальных файлов: {}",
+                        crate::uncensor_ui::format_short_dir_label(&resolved)
+                    ),
+                );
+            }
+            ChoiceValue::PasteLocalAudioDir => {
+                let Some(raw) = Self::read_platform_clipboard() else {
+                    self.show_toast(cx, "Буфер пуст. Скопируйте путь к папке с аудиофайлами");
+                    return;
+                };
+                let path = noctune_core::uncensor::normalize_local_path_input(&raw);
+                if !path.is_dir() {
+                    self.show_toast(
+                        cx,
+                        &format!(
+                            "Папка не найдена: {}",
+                            crate::uncensor_ui::truncate_chars(&path.display().to_string(), 42)
+                        ),
+                    );
+                    return;
+                }
+                core.set_local_audio_dir(path.display().to_string());
+                self.show_toast(
+                    cx,
+                    &format!(
+                        "Папка выбрана: {}",
+                        crate::uncensor_ui::format_short_dir_label(&path)
+                    ),
+                );
+            }
+            ChoiceValue::CopyLocalAudioDir(path_str) => {
+                cx.copy_to_clipboard(&path_str);
+                self.show_toast(cx, "Путь папки скопирован в буфер");
+            }
+            ChoiceValue::ScanLocalAudioDir => {
+                self.start_local_audio_scan(cx, &core, None);
+                return;
+            }
+            ChoiceValue::OpenLocalAudioDirPicker => {
+                let st = core.state.read();
+                let (title, hint, options) = crate::uncensor_ui::build_local_dir_choices(&st);
+                drop(st);
+                screens::overlays::open_choices(
+                    &self.ui,
+                    cx,
+                    &mut self.state,
+                    &mut self.sheet_driver,
+                    &title,
+                    &hint,
+                    options,
+                );
+                return;
+            }
+            ChoiceValue::RequestAudioStoragePermission => {
+                #[cfg(target_os = "android")]
+                {
+                    let perm = crate::android_auto::audio_storage_permission();
+                    if crate::android_auto::check_permission_granted(perm) {
+                        self.show_toast(cx, "Доступ к аудиофайлам уже разрешён");
+                    } else if let Err(err) =
+                        crate::android_auto::request_runtime_permission(perm, true)
+                    {
+                        self.show_toast(cx, &format!("Не удалось запросить доступ: {err}"));
+                    }
+                }
+                #[cfg(not(target_os = "android"))]
+                {
+                    self.show_toast(cx, "Дополнительное разрешение не требуется");
+                }
+                return;
+            }
+            ChoiceValue::UncensorSearchTrack(track) => {
+                self.start_uncensor_track_search(cx, &core, track);
+                return;
+            }
+            ChoiceValue::UncensorApplyCatalog {
+                track_id,
+                replacement_id,
+                label,
+            } => {
+                core.set_uncensor_track_override(track_id, replacement_id, Some(label));
+            }
+            ChoiceValue::UncensorPickLocalForTrack(track) => {
+                self.start_local_audio_scan(cx, &core, Some(track));
+                return;
+            }
+            ChoiceValue::UncensorBindLocalFile { track_id, path } => {
+                let p = PathBuf::from(&path);
+                if !p.is_file() {
+                    self.show_toast(
+                        cx,
+                        &format!(
+                            "Файл не найден: {}",
+                            crate::uncensor_ui::truncate_chars(&path, 42)
+                        ),
+                    );
+                    return;
+                }
+                core.apply_local_audio_override(track_id, path);
+            }
+            ChoiceValue::UncensorPasteLocalForTrack(track) => {
+                let Some(raw) = Self::read_platform_clipboard() else {
+                    self.show_toast(
+                        cx,
+                        "Буфер пуст. Скопируйте путь к аудиофайлу (.flac, .mp3, .m4a)",
+                    );
+                    return;
+                };
+                let path = noctune_core::uncensor::normalize_local_path_input(&raw);
+                if !path.is_file() {
+                    self.show_toast(
+                        cx,
+                        &format!(
+                            "Аудиофайл не найден: {}",
+                            crate::uncensor_ui::truncate_chars(&path.display().to_string(), 42)
+                        ),
+                    );
+                    return;
+                }
+                if !noctune_core::uncensor::is_supported_audio_file(&path) {
+                    self.show_toast(
+                        cx,
+                        "Нужен аудиофайл (.flac, .mp3, .m4a, .ogg, .wav)",
+                    );
+                    return;
+                }
+                core.apply_local_audio_override(track.id, path.display().to_string());
+            }
+            ChoiceValue::UncensorRevertTrack {
+                track_id,
+                pin_original,
+            } => {
+                core.revert_track_uncensor(&track_id, pin_original);
+            }
+            ChoiceValue::UncensorClearCache => {
+                core.clear_uncensor_cache();
+            }
+            ChoiceValue::UncensorClearAllOverrides => {
+                core.clear_all_uncensor_overrides();
             }
         }
         self.sync_ui(cx);
@@ -2212,6 +2691,17 @@ impl App {
                                 "Нет доступа к камере"
                             },
                         );
+                    } else if permission.ends_with("READ_MEDIA_AUDIO")
+                        || permission.ends_with("READ_EXTERNAL_STORAGE")
+                    {
+                        self.show_toast(
+                            cx,
+                            if granted {
+                                "Доступ к аудиофайлам разрешён — можно сканировать Музыку и Загрузки"
+                            } else {
+                                "Нет доступа к общей памяти — используйте папку local_audio"
+                            },
+                        );
                     }
                     self.sync_ui(cx);
                 }
@@ -2290,6 +2780,16 @@ impl App {
             self.state.wave_preview = result;
             self.state.playback_stamp = None;
             self.bg_sync_dirty = true;
+        }
+        if let Some(rx) = &self.uncensor_search_rx
+            && !matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty))
+        {
+            self.uncensor_search_rx = None;
+        }
+        if let Some(rx) = &self.local_scan_rx
+            && !matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty))
+        {
+            self.local_scan_rx = None;
         }
         if let Some(report) = self.storage_rx.as_ref().and_then(|r| r.try_recv().ok()) {
             self.storage_rx = None;
@@ -2893,6 +3393,10 @@ impl App {
                     history_tracks_len: st.history_tracks.len(),
                     liked_tracks_len: st.liked_tracks.len(),
                     current_cover_path: st.current_cover_path.clone(),
+                    current_track_uncensor_badge: st.current_track_uncensor_badge.clone(),
+                    uncensor_overrides_len: st.settings.modules.manual_uncensor_override_count(),
+                    prefer_original_tracks: st.settings.modules.prefer_original_tracks,
+                    uncensor_manifest_count: st.uncensor_manifest_count,
                 },
                 st.duration_secs,
             )
@@ -2902,7 +3406,13 @@ impl App {
                 .state
                 .playback_stamp
                 .as_ref()
-                .is_some_and(|old| old.catalog_counts() != stamp.catalog_counts());
+                .is_some_and(|old| {
+                    old.catalog_counts() != stamp.catalog_counts()
+                        || old.current_track_uncensor_badge != stamp.current_track_uncensor_badge
+                        || old.uncensor_overrides_len != stamp.uncensor_overrides_len
+                        || old.prefer_original_tracks != stamp.prefer_original_tracks
+                        || old.uncensor_manifest_count != stamp.uncensor_manifest_count
+                });
             self.state.playback_stamp = Some(stamp);
             if catalog_changed {
                 let st = core.state.read();
@@ -3219,6 +3729,7 @@ impl MatchEvent for App {
         self.process_notifications(cx);
         self.poll_login(cx);
         self.update_storage(cx);
+        self.poll_uncensor_tasks(cx);
         let core = runtime::get_core();
         screens::player::poll_lyrics(
             &self.ui,
@@ -3553,6 +4064,7 @@ impl AppMain for App {
             }
             self.poll_login(cx);
             self.update_storage(cx);
+            self.poll_uncensor_tasks(cx);
             let core = runtime::get_core();
             screens::player::poll_lyrics(
                 &self.ui,
@@ -4993,5 +5505,231 @@ mod tests {
             }
         }
         assert!(saw_queue_dj, "expected to audit Monolith btn_queue_dj.press_pad");
+    }
+
+    #[test]
+    fn uncensor_ui_controls_and_choice_sheets_work_in_both_monolith_and_classic() {
+        let _guard = crate::state::snapshot_test_guard();
+        render_snapshot().write().reduce_motion = true;
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.init_cx_os();
+        cx.freeze_font_set();
+        let size = dvec2(390.0, 844.0);
+        cx.display_context.screen_size = size;
+        let mut app = cx.with_vm(|vm| {
+            let value = <App as AppMain>::script_mod(vm);
+            App::script_from_value(vm, value)
+        });
+
+        let track = Track {
+            id: "t-42".into(),
+            title: "Starboy (Clean)".into(),
+            duration_ms: 230_000,
+            available: true,
+            artists: vec![noctune_api::Artist {
+                id: "a1".into(),
+                name: "The Weeknd".into(),
+                ..Default::default()
+            }],
+            content_warning: Some("clean".into()),
+            ..Default::default()
+        };
+        let mut ui_st = noctune_core::PlayerUiState::default();
+        ui_st.settings.modules.prefer_original_tracks = true;
+        ui_st
+            .settings
+            .modules
+            .uncensor_manifest_urls
+            .push(noctune_core::uncensor::KNOWN_UNCENSOR_MANIFESTS[0].url.into());
+        ui_st.uncensor_manifest_count = 3300;
+        ui_st.current_track = Some(track.clone());
+        ui_st.queue.push(track.clone());
+
+        // Verify list subtitle projection with manual override -> revert
+        ui_st
+            .settings
+            .modules
+            .uncensor_track_overrides
+            .insert("t-42".into(), "t-99".into());
+        ui_st
+            .settings
+            .modules
+            .uncensor_track_override_labels
+            .insert("t-42".into(), "[E] Starboy".into());
+        app.state.rebuild_lists(&ui_st);
+        assert_eq!(
+            render_snapshot().read().queue_entries[0].subtitle,
+            "The Weeknd · Explicit"
+        );
+        ui_st.settings.modules.uncensor_track_overrides.remove("t-42");
+        ui_st
+            .settings
+            .modules
+            .local_audio_overrides
+            .insert("t-42".into(), "/tmp/starboy.flac".into());
+        app.state.rebuild_lists(&ui_st);
+        assert_eq!(
+            render_snapshot().read().queue_entries[0].subtitle,
+            "The Weeknd · Локальный"
+        );
+
+        let pass = DrawPass::new(&mut cx);
+        let mut draw_list = DrawList2d::new(&mut cx);
+        let draw_frame = |cx: &mut Cx, app: &App, pass: &DrawPass, list: &mut DrawList2d, sz: DVec2| {
+            cx.display_context.screen_size = sz;
+            pass.set_size(cx, sz);
+            let event = DrawEvent::default();
+            let mut draw = CxDraw::new(cx, &event);
+            let mut cx2d = Cx2d::new(&mut draw);
+            cx2d.begin_pass(pass, None);
+            list.begin_always(&mut cx2d);
+            cx2d.begin_root_turtle(sz, Layout::flow_down());
+            let host = app.ui.widget(&cx2d, ids!(interface_host));
+            let _ = host.draw_walk(&mut cx2d, &mut Scope::empty(), Walk::fixed(sz.x, sz.y));
+            cx2d.end_pass_sized_turtle();
+            list.end(&mut cx2d);
+            cx2d.end_pass(pass);
+        };
+
+        for iface in [
+            crate::state::MobileInterface::Monolith,
+            crate::state::MobileInterface::Classic,
+        ] {
+            assert!(app.show_interface(&mut cx, iface));
+            app.navigate_with(&mut cx, NavRoute::Settings, NavTransition::Instant);
+            render_snapshot().write().reduce_motion = true;
+            for id in [
+                ids!(pref_uncensor) as &[LiveId],
+                ids!(pref_uncensor_manifests),
+                ids!(pref_local_audio_dir),
+                ids!(pref_uncensor_overrides),
+                ids!(uncensor_status_note),
+                ids!(btn_track_uncensor),
+                ids!(np_quality_label),
+                ids!(np_source_label),
+            ] {
+                assert_ne!(
+                    app.ui.widget(&cx, id).widget_uid(),
+                    WidgetUid(0),
+                    "Missing Uncensor widget {id:?} in {iface:?}"
+                );
+            }
+
+            // Open and draw all Uncensor ChoiceSheets across narrow portrait, standard portrait,
+            // and short landscape screens, asserting choice_list & choice_cancel remain visible.
+            let long_dir = std::path::PathBuf::from(
+                "/storage/emulated/0/Android/data/ru.nexys.ymrust/files/local_audio",
+            );
+            let sheets = [
+                crate::uncensor_ui::build_manifest_choices(&ui_st),
+                crate::uncensor_ui::build_manifest_confirm_choices(
+                    "FkCensorData",
+                    noctune_core::uncensor::KNOWN_UNCENSOR_MANIFESTS[0].url.into(),
+                ),
+                crate::uncensor_ui::build_local_dir_choices(&ui_st),
+                crate::uncensor_ui::build_overrides_choices(&ui_st, 3),
+                crate::uncensor_ui::build_track_versions_choices(&ui_st, &track, Ok(Vec::new())),
+                crate::uncensor_ui::build_local_files_choices(
+                    &ui_st,
+                    &track,
+                    &long_dir,
+                    Vec::new(),
+                    None,
+                ),
+            ];
+            for vp in [dvec2(320.0, 568.0), dvec2(360.0, 640.0), dvec2(640.0, 360.0)] {
+                cx.display_context.screen_size = vp;
+                for (title, hint, options) in &sheets {
+                    assert!(!options.is_empty(), "empty Uncensor choice sheet: {title}");
+                    screens::overlays::open_choices(
+                        &app.ui,
+                        &mut cx,
+                        &mut app.state,
+                        &mut app.sheet_driver,
+                        title,
+                        hint,
+                        options.clone(),
+                    );
+                    assert!(app.state.choice_open);
+                    draw_frame(&mut cx, &app, &pass, &mut draw_list, vp);
+                    let scrim_rect = app.ui.widget(&cx, ids!(choice_scrim)).area().rect(&cx);
+                    let panel_rect = app.ui.widget(&cx, ids!(choice_panel)).area().rect(&cx);
+                    let list_rect = app.ui.widget(&cx, ids!(choice_list)).area().rect(&cx);
+                    let cancel_rect = app.ui.widget(&cx, ids!(choice_cancel)).area().rect(&cx);
+                    assert!(
+                        list_rect.size.y >= 48.0,
+                        "[{iface:?} {vp:?}] choice_list collapsed ({list_rect:?}, panel={panel_rect:?}, scrim={scrim_rect:?}) on sheet '{title}'"
+                    );
+                    assert!(
+                        cancel_rect.pos.y + cancel_rect.size.y <= vp.y + 1.0,
+                        "[{iface:?} {vp:?}] choice_cancel clipped off-screen (cancel={cancel_rect:?}, list={list_rect:?}, panel={panel_rect:?}, scrim={scrim_rect:?}) on sheet '{title}'"
+                    );
+                    screens::overlays::close_choices(
+                        &app.ui,
+                        &mut cx,
+                        &mut app.state,
+                        &mut app.sheet_driver,
+                    );
+                }
+
+                // Verify TrackActionsSheet stays inside viewport (even on 320x568 and 640x360)
+                app.ui.view(&mut cx, ids!(btn_remove_entry)).set_visible(&mut cx, true);
+                app.ui.view(&mut cx, ids!(track_actions)).set_visible(&mut cx, true);
+                let panel = app.ui.widget(&cx, ids!(track_actions_panel));
+                let mut walk = panel.walk(&mut cx);
+                walk.height = Size::Fixed((vp.y - 24.0).min(560.0));
+                panel.as_view().set_walk(&mut cx, walk);
+                draw_frame(&mut cx, &app, &pass, &mut draw_list, vp);
+                let panel_rect = app.ui.widget(&cx, ids!(track_actions_panel)).area().rect(&cx);
+                let back_rect = app.ui.widget(&cx, ids!(btn_actions_back)).area().rect(&cx);
+                assert!(
+                    panel_rect.pos.y >= -1.0 && panel_rect.pos.y + panel_rect.size.y <= vp.y + 1.0,
+                    "[{iface:?} {vp:?}] track_actions_panel overflowed viewport: {panel_rect:?}"
+                );
+                assert!(
+                    back_rect.pos.y + back_rect.size.y <= vp.y + 1.0,
+                    "[{iface:?} {vp:?}] btn_actions_back clipped off-screen: {back_rect:?}"
+                );
+                app.ui.view(&mut cx, ids!(track_actions)).set_visible(&mut cx, false);
+            }
+
+            // Verify NowPlaying top bar with long quality + uncensor badge never pushes np_eq /
+            // btn_np_more off-screen on a 320px narrow phone.
+            let narrow = dvec2(320.0, 568.0);
+            app.ui
+                .label(&mut cx, ids!(np_quality_label))
+                .set_text(&mut cx, "FLAC 24/96 · Б/Ц");
+            app.ui
+                .label(&mut cx, ids!(np_source_label))
+                .set_text(&mut cx, "МОЯ ВОЛНА · БЕЗ ЦЕНЗУРЫ");
+            app.ui.view(&mut cx, ids!(player_shade)).set_visible(&mut cx, true);
+            app.ui.view(&mut cx, ids!(now_playing_overlay)).set_visible(&mut cx, true);
+            draw_frame(&mut cx, &app, &pass, &mut draw_list, narrow);
+            let eq_rect = app.ui.widget(&cx, ids!(np_eq)).area().rect(&cx);
+            assert!(
+                eq_rect.size.x > 0.0 && eq_rect.pos.x + eq_rect.size.x <= narrow.x + 1.0,
+                "[{iface:?}] np_eq pushed off 320px screen: {eq_rect:?}"
+            );
+            let more_rect = app.ui.widget(&cx, ids!(btn_np_more)).area().rect(&cx);
+            assert!(
+                more_rect.size.x > 0.0 && more_rect.pos.x + more_rect.size.x <= narrow.x + 1.0,
+                "[{iface:?}] btn_np_more pushed off 320px screen: {more_rect:?}"
+            );
+            app.ui.view(&mut cx, ids!(now_playing_overlay)).set_visible(&mut cx, false);
+            app.ui.view(&mut cx, ids!(player_shade)).set_visible(&mut cx, false);
+        }
+
+        // Verify disconnected background receivers clear cleanly instead of leaking tick timer.
+        let (tx_s, rx_s) = mpsc::channel::<UncensorSearchOutcome>();
+        let (tx_l, rx_l) = mpsc::channel::<LocalScanOutcome>();
+        drop(tx_s);
+        drop(tx_l);
+        app.uncensor_search_rx = Some(rx_s);
+        app.local_scan_rx = Some(rx_l);
+        assert!(app.needs_active_tick());
+        app.poll_uncensor_tasks(&mut cx);
+        assert!(app.uncensor_search_rx.is_none());
+        assert!(app.local_scan_rx.is_none());
+        assert!(!app.needs_active_tick());
     }
 }

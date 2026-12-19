@@ -112,7 +112,7 @@ script_mod! {
         }
 
         track_actions_panel := RoundedView{
-            width: Fill height: Fit
+            width: Fill height: 520
             flow: Down spacing: 0
             draw_bg.border_radius: 11.0
             draw_bg.border_size: 0.0
@@ -178,79 +178,94 @@ script_mod! {
 
             actions_header_div := SolidView{ width: Fill height: 1 draw_bg.color: #xffffff1c }
 
-            btn_send_jam := mod.widgets.SheetActionRow{
-                visible: false
-                row_shell.row_body.icon +: { mod.widgets.IconPlus{ width: 18 height: 18 } }
-                row_shell.row_body.label.text: "Добавить в Jam"
-                press_pad.a11y_name: "Добавить в Jam"
-            }
-            btn_next_up := mod.widgets.SheetActionRow{
-                row_shell.row_body.icon +: { mod.widgets.IconPlayNext{} }
-                row_shell.row_body.label.text: "Играть следующим"
-                press_pad.a11y_name: "Играть следующим"
-            }
-            btn_append := mod.widgets.SheetActionRow{
-                row_shell.row_body.icon +: { mod.widgets.IconQueue{} }
-                row_shell.row_body.label.text: "В конец очереди"
-                press_pad.a11y_name: "В конец очереди"
-            }
-            btn_track_wave := mod.widgets.SheetActionRow{
-                row_shell.row_body.icon +: { mod.widgets.IconWave{} }
-                row_shell.row_body.label.text: "Волна по треку"
-                press_pad.a11y_name: "Волна по треку"
-            }
-            btn_mix_now := mod.widgets.SheetActionRow{
-                row_shell.row_body.icon +: { mod.widgets.IconSlidersOff{} }
-                row_shell.row_body.label.text: "Свести со следующим"
-                press_pad.a11y_name: "Свести со следующим"
-            }
-            btn_track_like := mod.widgets.SheetActionRow{
-                visible: false
-                row_shell.row_body.icon +: {
-                    heart_off := View{ visible: true width: Fit height: Fit mod.widgets.IconHeartOutline{} }
-                    heart_on := View{ visible: false width: Fit height: Fit mod.widgets.IconHeartFilled{} }
+            actions_scroll := ScrollYView{
+                width: Fill height: Fill
+                flow: Down
+
+                View{
+                    width: Fill height: Fit
+                    flow: Down spacing: 0
+
+                    btn_send_jam := mod.widgets.SheetActionRow{
+                        visible: false
+                        row_shell.row_body.icon +: { mod.widgets.IconPlus{ width: 18 height: 18 } }
+                        row_shell.row_body.label.text: "Добавить в Jam"
+                        press_pad.a11y_name: "Добавить в Jam"
+                    }
+                    btn_next_up := mod.widgets.SheetActionRow{
+                        row_shell.row_body.icon +: { mod.widgets.IconPlayNext{} }
+                        row_shell.row_body.label.text: "Играть следующим"
+                        press_pad.a11y_name: "Играть следующим"
+                    }
+                    btn_append := mod.widgets.SheetActionRow{
+                        row_shell.row_body.icon +: { mod.widgets.IconQueue{} }
+                        row_shell.row_body.label.text: "В конец очереди"
+                        press_pad.a11y_name: "В конец очереди"
+                    }
+                    btn_track_wave := mod.widgets.SheetActionRow{
+                        row_shell.row_body.icon +: { mod.widgets.IconWave{} }
+                        row_shell.row_body.label.text: "Волна по треку"
+                        press_pad.a11y_name: "Волна по треку"
+                    }
+                    btn_mix_now := mod.widgets.SheetActionRow{
+                        row_shell.row_body.icon +: { mod.widgets.IconSlidersOff{} }
+                        row_shell.row_body.label.text: "Свести со следующим"
+                        press_pad.a11y_name: "Свести со следующим"
+                    }
+                    btn_track_like := mod.widgets.SheetActionRow{
+                        visible: false
+                        row_shell.row_body.icon +: {
+                            heart_off := View{ visible: true width: Fit height: Fit mod.widgets.IconHeartOutline{} }
+                            heart_on := View{ visible: false width: Fit height: Fit mod.widgets.IconHeartFilled{} }
+                        }
+                        row_shell.row_body.label.text: "В избранное"
+                        press_pad.a11y_name: "Избранное"
+                    }
+                    btn_save_track := mod.widgets.SheetActionRow{
+                        row_shell.row_body.icon +: { mod.widgets.IconDownload{} }
+                        row_shell.row_body.label.text: "Скачать для офлайна"
+                        press_pad.a11y_name: "Скачать для офлайна"
+                    }
+                    btn_track_uncensor := mod.widgets.SheetActionRow{
+                        row_shell.row_body.icon +: { mod.widgets.IconSparkAmber{} }
+                        row_shell.row_body.label.text: "Оригинал / Explicit версия"
+                        press_pad.a11y_name: "Найти оригинальную или локальную версию трека"
+                    }
+                    btn_sleep_menu := mod.widgets.SheetActionRow{
+                        row_shell.row_body.icon +: { mod.widgets.IconMoon{} }
+                        row_shell.row_body.label.text: "Таймер сна"
+                        row_shell.row_body.meta.text: "ВЫКЛ"
+                        row_shell.div_wrap.div.visible: false
+                        press_pad.a11y_name: "Таймер сна"
+                    }
+
+                    sleep_strip := RoundedView{
+                        width: Fill height: 48
+                        margin: Inset{top: 2 bottom: 4}
+                        padding: Inset{left: 4 right: 4}
+                        flow: Right spacing: 0
+                        align: Align{y: 0.5}
+                        draw_bg.color: #x18181c
+                        draw_bg.border_radius: 5.0
+                        draw_bg.border_size: 0.0
+                        draw_bg.border_color: #x00000000
+
+                        sleep_after := mod.widgets.SleepStripBtn{ label.text: "ПОСЛЕ" press_pad.a11y_name: "Пауза после трека" }
+                        sleep_15 := mod.widgets.SleepStripBtn{ label.text: "15 М" press_pad.a11y_name: "Таймер сна 15 минут" }
+                        sleep_30 := mod.widgets.SleepStripBtn{ label.text: "30 М" press_pad.a11y_name: "Таймер сна 30 минут" }
+                        sleep_45 := mod.widgets.SleepStripBtn{ label.text: "45 М" press_pad.a11y_name: "Таймер сна 45 минут" }
+                        sleep_60 := mod.widgets.SleepStripBtn{ label.text: "60 М" press_pad.a11y_name: "Таймер сна 60 минут" }
+                    }
+
+                    btn_remove_entry := mod.widgets.SheetActionRow{
+                        visible: false
+                        row_shell.row_body.icon +: { mod.widgets.IconTrash{} }
+                        row_shell.row_body.label.text: "Убрать из очереди"
+                        row_shell.row_body.label.draw_text.color: #xf06a6a
+                        row_shell.div_wrap.div.visible: false
+                        press_pad.a11y_name: "Убрать из очереди"
+                    }
                 }
-                row_shell.row_body.label.text: "В избранное"
-                press_pad.a11y_name: "Избранное"
-            }
-            btn_save_track := mod.widgets.SheetActionRow{
-                row_shell.row_body.icon +: { mod.widgets.IconDownload{} }
-                row_shell.row_body.label.text: "Скачать для офлайна"
-                press_pad.a11y_name: "Скачать для офлайна"
-            }
-            btn_sleep_menu := mod.widgets.SheetActionRow{
-                row_shell.row_body.icon +: { mod.widgets.IconMoon{} }
-                row_shell.row_body.label.text: "Таймер сна"
-                row_shell.row_body.meta.text: "ВЫКЛ"
-                row_shell.div_wrap.div.visible: false
-                press_pad.a11y_name: "Таймер сна"
-            }
-
-            sleep_strip := RoundedView{
-                width: Fill height: 48
-                margin: Inset{top: 2 bottom: 4}
-                padding: Inset{left: 4 right: 4}
-                flow: Right spacing: 0
-                align: Align{y: 0.5}
-                draw_bg.color: #x18181c
-                draw_bg.border_radius: 5.0
-                draw_bg.border_size: 0.0
-                draw_bg.border_color: #x00000000
-
-                sleep_after := mod.widgets.SleepStripBtn{ label.text: "ПОСЛЕ" press_pad.a11y_name: "Пауза после трека" }
-                sleep_15 := mod.widgets.SleepStripBtn{ label.text: "15 М" press_pad.a11y_name: "Таймер сна 15 минут" }
-                sleep_30 := mod.widgets.SleepStripBtn{ label.text: "30 М" press_pad.a11y_name: "Таймер сна 30 минут" }
-                sleep_45 := mod.widgets.SleepStripBtn{ label.text: "45 М" press_pad.a11y_name: "Таймер сна 45 минут" }
-                sleep_60 := mod.widgets.SleepStripBtn{ label.text: "60 М" press_pad.a11y_name: "Таймер сна 60 минут" }
-            }
-
-            btn_remove_entry := mod.widgets.SheetActionRow{
-                visible: false
-                row_shell.row_body.icon +: { mod.widgets.IconTrash{} }
-                row_shell.row_body.label.text: "Убрать из очереди"
-                row_shell.row_body.label.draw_text.color: #xf06a6a
-                row_shell.div_wrap.div.visible: false
-                press_pad.a11y_name: "Убрать из очереди"
             }
         }
     }
@@ -1046,7 +1061,9 @@ pub(crate) fn open_track_actions(
         .current_track
         .as_ref()
         .is_some_and(|cur| cur.id == track.id);
-    let artist_line = if is_current && !st.quality_badge.trim().is_empty() {
+    let unc_status = crate::uncensor_ui::track_uncensor_status(&st, &track);
+    let unc_meta = unc_status.short_meta();
+    let base_artist = if is_current && !st.quality_badge.trim().is_empty() {
         format!(
             "{} · {}",
             track.artist_names(),
@@ -1054,6 +1071,11 @@ pub(crate) fn open_track_actions(
         )
     } else {
         track.artist_names()
+    };
+    let artist_line = if !unc_meta.is_empty() {
+        format!("{base_artist} · {unc_meta}")
+    } else {
+        base_artist
     };
     let save_meta = if let Some(bytes) = offline_bytes {
         let mb = bytes as f64 / 1_048_576.0;
@@ -1135,13 +1157,91 @@ pub(crate) fn open_track_actions(
     );
     ui.label(cx, ids!(btn_save_track.meta))
         .set_text(cx, &save_meta);
+    if crate::screens::is_classic(ui, cx) {
+        let classic_unc_label = if unc_meta.is_empty() {
+            "Оригинал / Explicit".to_owned()
+        } else {
+            format!("Оригинал / Explicit · {unc_meta}")
+        };
+        ui.label(cx, ids!(btn_track_uncensor.label))
+            .set_text(cx, &classic_unc_label);
+    } else {
+        ui.label(cx, ids!(btn_track_uncensor.label))
+            .set_text(cx, "Оригинал / Explicit версия");
+        ui.label(cx, ids!(btn_track_uncensor.meta))
+            .set_text(cx, unc_meta);
+        ui.label(cx, ids!(btn_track_uncensor.meta)).set_text_color(
+            cx,
+            if matches!(unc_status, crate::uncensor_ui::TrackUncensorStatus::LocalFile(_)) {
+                palette.mint
+            } else {
+                palette.accent_primary
+            },
+        );
+    }
 
     sync_sleep_strip(ui, cx, &palette, sleep_after, sleep_end_ts);
+
+    apply_track_actions_geometry(ui, cx, state, guest, removable);
 
     state.pending_track = Some((track, slot));
     ui.view(cx, ids!(track_actions)).set_visible(cx, true);
     crate::screens::sync_route_stage_config(ui, cx, state);
     ui.redraw(cx);
+}
+
+fn available_overlay_height(ui: &WidgetRef, cx: &Cx, state: &MobileState) -> f64 {
+    let surface = if state.now_playing_open {
+        ids!(now_playing_overlay)
+    } else {
+        ids!(shell_view)
+    };
+    let screen_h = cx.display_context.screen_size.y;
+    let top_inset = cx.display_context.safe_area_insets.top;
+    if screen_h > 1.0 {
+        (screen_h - top_inset).max(1.0)
+    } else {
+        let area_h = ui.widget(cx, surface).area().rect(cx).size.y;
+        if area_h > 1.0 { area_h } else { 680.0 }
+    }
+}
+
+fn apply_track_actions_geometry(
+    ui: &WidgetRef,
+    cx: &mut Cx,
+    state: &MobileState,
+    guest: bool,
+    removable: bool,
+) {
+    let available = available_overlay_height(ui, cx, state);
+    let panel = ui.widget(cx, ids!(track_actions_panel));
+    let bottom_pad = panel
+        .as_view()
+        .borrow()
+        .map_or(10.0, |v| v.layout.padding.bottom);
+    let is_classic = crate::screens::is_classic(ui, cx);
+    let wanted = if is_classic {
+        // top(20) + title/artist(~66) + spacing(20) + buttons(50 + 8 each) + back(48) + bottom_pad
+        let btn_count = if guest {
+            4usize
+        } else {
+            5usize + usize::from(removable)
+        };
+        20.0 + 68.0 + 20.0 + btn_count as f64 * 58.0 + 48.0 + bottom_pad
+    } else {
+        // top(8) + handle(12) + header(58) + div(1) + rows(48 each) + sleep_strip(54) + bottom_pad
+        let row_count = if guest {
+            5usize
+        } else {
+            8usize + usize::from(removable)
+        };
+        8.0 + 12.0 + 58.0 + 1.0 + row_count as f64 * 48.0 + 54.0 + bottom_pad
+    };
+    let max_h = (available - 24.0).max(200.0);
+    let height = wanted.min(max_h);
+    let mut walk = panel.walk(cx);
+    walk.height = Size::Fixed(height);
+    panel.as_view().set_walk(cx, walk);
 }
 
 pub(crate) fn close_track_actions(ui: &WidgetRef, cx: &mut Cx, state: &mut MobileState) {
@@ -1167,26 +1267,29 @@ fn place_sheet(ui: &WidgetRef, cx: &mut Cx, offset: f64, scrim_alpha: f32) {
     ui.redraw(cx);
 }
 
+fn estimate_extra_hint_height(hint: &str, panel_width: f64) -> f64 {
+    let chars = hint.chars().count();
+    if chars == 0 {
+        return 0.0;
+    }
+    let usable_w = (panel_width - 40.0).max(220.0);
+    // Conservative estimate for 9.5pt Cyrillic prose (~6.6dp per char -> ~33 chars on 320px phone).
+    let chars_per_line = (usable_w / 6.8).max(24.0);
+    let est_lines = (chars as f64 / chars_per_line).ceil() as usize;
+    let extra_lines = est_lines.saturating_sub(2);
+    (extra_lines as f64 * 18.0).min(180.0)
+}
+
 fn choice_sheet_height(
     ui: &WidgetRef,
     cx: &mut Cx,
     state: &MobileState,
     count: usize,
-    has_hint: bool,
+    hint: &str,
 ) -> f64 {
-    let surface = if state.now_playing_open {
-        ids!(now_playing_overlay)
-    } else {
-        ids!(shell_view)
-    };
-    let screen_h = cx.display_context.screen_size.y;
-    let top_inset = cx.display_context.safe_area_insets.top;
-    let available = if screen_h > 1.0 {
-        (screen_h - top_inset).max(1.0)
-    } else {
-        let area_h = ui.widget(cx, surface).area().rect(cx).size.y;
-        if area_h > 1.0 { area_h } else { 680.0 }
-    };
+    let available = available_overlay_height(ui, cx, state);
+    let screen_w = cx.display_context.screen_size.x;
+    let panel_width = if screen_w > 1.0 { screen_w } else { 360.0 };
     // The system navigation inset belongs below the cancel button. Excluding
     // it from the list budget keeps the last option fully tappable.
     let panel = ui.widget(cx, ids!(choice_panel));
@@ -1204,7 +1307,11 @@ fn choice_sheet_height(
     } else {
         56.0
     };
-    sheet_target_height_with_item_height(count, item_height, has_hint, available - inset) + inset
+    let has_hint = !hint.is_empty();
+    let extra_hint = estimate_extra_hint_height(hint, panel_width);
+    let base = sheet_target_height_with_item_height(count, item_height, has_hint, available - inset);
+    let cap = (available - inset - 24.0).clamp(190.0, 640.0);
+    (base + extra_hint).min(cap) + inset
 }
 
 fn apply_open_choice_geometry(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, height: f64) {
@@ -1225,8 +1332,9 @@ pub(crate) fn resync_open_choice(ui: &WidgetRef, cx: &mut Cx, state: &mut Mobile
         return;
     }
     let count = render_snapshot().read().choice_entries.len();
-    let has_hint = !ui.label(cx, ids!(choice_hint)).text().is_empty();
-    let height = choice_sheet_height(ui, cx, state, count, has_hint);
+    let hint_text = ui.label(cx, ids!(choice_hint)).text();
+    let has_hint = !hint_text.is_empty();
+    let height = choice_sheet_height(ui, cx, state, count, &hint_text);
     state.choice_height = height;
     if let Some(motion) = state.sheet_motion.as_mut() {
         motion.height = height.max(0.0);
@@ -1255,7 +1363,7 @@ pub(crate) fn open_choices(
     cx.set_key_focus(Area::Empty);
     cx.hide_text_ime();
 
-    let height = choice_sheet_height(ui, cx, state, count, !hint.is_empty());
+    let height = choice_sheet_height(ui, cx, state, count, hint);
 
     state.choice_open = true;
     state.choice_height = height;
@@ -1418,7 +1526,8 @@ pub(crate) fn handle_choice_actions(
             .get(index)
             .map(|row| (row.value.clone(), row.current));
         if let Some((value, current)) = selected {
-            if current {
+            let allow_reselect = matches!(value, ChoiceValue::UncensorToggleManifest(_));
+            if current && !allow_reselect {
                 dismiss_sheet(ui, cx, state, driver);
                 return Vec::new();
             }
@@ -1447,8 +1556,9 @@ pub(crate) fn sync(
         .set_visible(cx, state.choice_open);
     if state.choice_open {
         let count = render_snapshot().read().choice_entries.len();
-        let choice_has_hint = !ui.label(cx, ids!(choice_hint)).text().is_empty();
-        let height = choice_sheet_height(ui, cx, state, count, choice_has_hint);
+        let choice_hint_text = ui.label(cx, ids!(choice_hint)).text();
+        let choice_has_hint = !choice_hint_text.is_empty();
+        let height = choice_sheet_height(ui, cx, state, count, &choice_hint_text);
         ui.label(cx, ids!(choice_hint))
             .set_visible(cx, choice_has_hint);
         apply_open_choice_geometry(ui, cx, state, height);
@@ -1456,14 +1566,17 @@ pub(crate) fn sync(
 
     ui.view(cx, ids!(track_actions))
         .set_visible(cx, state.pending_track.is_some());
-    if let Some((ref track, _)) = state.pending_track
+    if let Some((ref track, slot)) = state.pending_track
         && let Some(core) = core
     {
         let st = core.state.read();
+        let guest = st.jam.role == JamRole::Guest;
+        let removable = !guest && slot.is_some_and(|(i, _)| i != st.queue_index);
         let liked = st.liked_ids.contains(&track.id);
         let sleep_after = st.sleep_after_current;
         let sleep_end_ts = st.sleep_timer_end_ts;
         drop(st);
+        apply_track_actions_geometry(ui, cx, state, guest, removable);
         ui.view(cx, ids!(btn_track_like.heart_off))
             .set_visible(cx, !liked);
         ui.view(cx, ids!(btn_track_like.heart_on))
@@ -1549,6 +1662,7 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
         ids!(btn_mix_now),
         ids!(btn_track_like),
         ids!(btn_save_track),
+        ids!(btn_track_uncensor),
         ids!(btn_sleep_menu),
     ] {
         let row = ui.widget(cx, id);
@@ -1738,6 +1852,7 @@ pub(crate) fn handle_actions(
         }
         let remove = tapped(ui.widget(cx, ids!(btn_remove_entry)), actions, cx);
         let like = tapped(ui.widget(cx, ids!(btn_track_like)), actions, cx);
+        let uncensor = tapped(ui.widget(cx, ids!(btn_track_uncensor)), actions, cx);
         let send = tapped(ui.widget(cx, ids!(btn_send_jam)), actions, cx);
         if send
             || next
@@ -1747,6 +1862,7 @@ pub(crate) fn handle_actions(
             || save
             || remove
             || like
+            || uncensor
             || tapped(ui.widget(cx, ids!(actions_scrim)), actions, cx)
             || tapped(ui.widget(cx, ids!(btn_actions_back)), actions, cx)
         {
@@ -1754,7 +1870,10 @@ pub(crate) fn handle_actions(
             let was_confirming = state.confirm_download_removal;
             close_track_actions(ui, cx, state);
             if let (Some((track, slot)), Some(core)) = (pending, runtime::get_core()) {
-                if send {
+                if uncensor {
+                    out.push(UiAction::ApplyChoice(ChoiceValue::UncensorSearchTrack(track)));
+                    return out;
+                } else if send {
                     if core.state.read().jam.role == JamRole::Guest {
                         core.jam_guest_add_track(track);
                         out.push(UiAction::ShowToast("Запрос отправлен ведущему".into()));

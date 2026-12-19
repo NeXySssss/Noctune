@@ -267,6 +267,9 @@ pub fn choice_template_kind(value: &ChoiceValue, current: bool) -> ChoiceTemplat
             | ChoiceValue::ResetEq
             | ChoiceValue::ResetColors
             | ChoiceValue::ClearCovers
+            | ChoiceValue::UncensorClearManifests
+            | ChoiceValue::UncensorClearAllOverrides
+            | ChoiceValue::UncensorRevertTrack { .. }
             | ChoiceValue::Queue(QueueChoice::Clear { .. } | QueueChoice::ReviewClear),
             _,
         ) => ChoiceTemplateKind::Destructive,

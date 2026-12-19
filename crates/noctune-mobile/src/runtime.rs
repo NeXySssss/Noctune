@@ -158,7 +158,13 @@ where
 /// Android Auto `MediaBrowserService::onCreate()`.
 pub fn ensure_core_started(storage_root: Option<PathBuf>) {
     #[cfg(target_os = "android")]
-    ensure_ndk_context(std::ptr::null_mut(), std::ptr::null_mut());
+    {
+        ensure_ndk_context(std::ptr::null_mut(), std::ptr::null_mut());
+        if let Some(ext_audio) = crate::android_auto::external_local_audio_dir() {
+            let _ = std::fs::create_dir_all(&ext_audio);
+            noctune_cache::set_local_audio_root(ext_audio);
+        }
+    }
 
     if let Some(root) = storage_root {
         if !root.as_os_str().is_empty() {

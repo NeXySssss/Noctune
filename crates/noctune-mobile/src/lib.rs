@@ -10,6 +10,7 @@ pub mod runtime;
 pub mod screens;
 pub mod state;
 pub mod theme;
+pub mod uncensor_ui;
 pub mod widgets;
 
 #[cfg(target_os = "android")]

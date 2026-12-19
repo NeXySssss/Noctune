@@ -1,7 +1,8 @@
 use super::*;
 
-const SWITCH_IDS: [&[LiveId]; 12] = [
+const SWITCH_IDS: [&[LiveId]; 13] = [
     ids!(btn_norm_toggle),
+    ids!(pref_uncensor),
     ids!(pref_motion),
     ids!(pref_nav_labels),
     ids!(pref_follow),
@@ -15,9 +16,10 @@ const SWITCH_IDS: [&[LiveId]; 12] = [
     ids!(pref_cat),
 ];
 
-const GROUP_IDS: [&[LiveId]; 8] = [
+const GROUP_IDS: [&[LiveId]; 9] = [
     ids!(settings_group_sync),
     ids!(settings_group_audio),
+    ids!(settings_group_uncensor),
     ids!(settings_group_theme),
     ids!(settings_group_lyrics),
     ids!(settings_group_storage),
@@ -26,9 +28,10 @@ const GROUP_IDS: [&[LiveId]; 8] = [
     ids!(settings_group_bg),
 ];
 
-const HEADING_IDS: [&[LiveId]; 9] = [
+const HEADING_IDS: [&[LiveId]; 10] = [
     ids!(settings_heading_sync),
     ids!(settings_heading_audio),
+    ids!(settings_heading_uncensor),
     ids!(settings_heading_theme),
     ids!(settings_heading_lyrics),
     ids!(settings_heading_storage),
@@ -38,13 +41,16 @@ const HEADING_IDS: [&[LiveId]; 9] = [
     ids!(settings_heading_auto),
 ];
 
-const DIVIDER_IDS: [&[LiveId]; 18] = [
+const DIVIDER_IDS: [&[LiveId]; 21] = [
     ids!(settings_div_sync_0),
     ids!(settings_div_sync_1),
     ids!(settings_div_sync_2),
     ids!(settings_div_0),
     ids!(settings_div_1),
     ids!(settings_div_2),
+    ids!(settings_div_unc_0),
+    ids!(settings_div_unc_1),
+    ids!(settings_div_unc_2),
     ids!(settings_div_3),
     ids!(settings_div_4),
     ids!(settings_div_5),
@@ -187,6 +193,21 @@ script_mod! {
                     open_eq := ClassicPreference{ row.name.text: "Эквалайзер" row.value.text: "Ровно" press_pad.a11y_name: "Эквалайзер" }
                 }
 
+                settings_heading_uncensor := ClassicSettingsHeading{text: "Оригинальные и Explicit версии"}
+                settings_group_uncensor := ClassicSettingsGroup{
+                    pref_uncensor := ClassicTogglePreference{ row.name.text: "Автоподбор оригиналов" press_pad.a11y_name: "Автоподбор оригинальных и Explicit версий" }
+                    settings_div_unc_0 := SolidView{width: Fill height: 1 draw_bg.color: #x342f39}
+                    pref_uncensor_manifests := ClassicPreference{ row.name.text: "Базы подмен" row.value.width: Fit row.value.text: "Выкл" press_pad.a11y_name: "Базы подмен Uncensor" }
+                    settings_div_unc_1 := SolidView{width: Fill height: 1 draw_bg.color: #x342f39}
+                    pref_local_audio_dir := ClassicPreference{ row.name.text: "Папка локальных файлов" row.value.width: Fit row.value.text: "local_audio" press_pad.a11y_name: "Папка локальных аудиофайлов" }
+                    settings_div_unc_2 := SolidView{width: Fill height: 1 draw_bg.color: #x342f39}
+                    pref_uncensor_overrides := ClassicPreference{ row.name.text: "Замены треков" row.value.width: Fit row.value.text: "Нет" press_pad.a11y_name: "Управление заменами треков и сброс" }
+                }
+                uncensor_status_note := ClassicNote{
+                    max_lines: 3 text_overflow: Ellipsis
+                    text: "Выключено (кэш и базы в памяти очищены)."
+                }
+
                 settings_heading_theme := ClassicSettingsHeading{text: "Оформление"}
                 settings_group_theme := ClassicSettingsGroup{
                     pref_interface := ClassicPreference{ row.name.text: "Интерфейс" row.value.width: Fit row.value.text: "Классический" press_pad.a11y_name: "Интерфейс" }
@@ -295,6 +316,7 @@ pub(crate) fn sync_preferences(
         (ids!(pref_stats), s.modules.listening_stats),
         (ids!(pref_ynison), s.ynison_enabled),
         (ids!(btn_norm_toggle), s.normalization),
+        (ids!(pref_uncensor), s.modules.prefer_original_tracks),
         (ids!(pref_measure), metrics_enabled),
     ] {
         set_switch_visual(ui, cx, id, enabled);
@@ -434,6 +456,35 @@ pub(crate) fn sync(
                 "Откройте на компьютере Настройки → Синхронизация → «QR для телефона».".into()
             };
             ui.label(cx, ids!(sync_status_note)).set_text(cx, &note_text);
+
+            let unc_summary =
+                crate::uncensor_ui::settings_uncensor_summary(&st, core.uncensor_cache_len());
+            let man_val = ui.label(cx, ids!(pref_uncensor_manifests.value));
+            man_val.set_text(cx, &unc_summary.manifests_value);
+            man_val.set_text_color(
+                cx,
+                if unc_summary.enabled && st.uncensor_manifest_count > 0 {
+                    state.palette.mint
+                } else if !st.settings.modules.effective_uncensor_manifest_urls().is_empty() {
+                    state.palette.accent_primary
+                } else {
+                    state.palette.text_secondary
+                },
+            );
+            ui.label(cx, ids!(pref_local_audio_dir.value))
+                .set_text(cx, &unc_summary.local_dir_value);
+            let ov_val = ui.label(cx, ids!(pref_uncensor_overrides.value));
+            ov_val.set_text(cx, &unc_summary.overrides_value);
+            ov_val.set_text_color(
+                cx,
+                if st.settings.modules.manual_uncensor_override_count() > 0 {
+                    state.palette.accent_primary
+                } else {
+                    state.palette.text_secondary
+                },
+            );
+            ui.label(cx, ids!(uncensor_status_note))
+                .set_text(cx, &unc_summary.status_note);
 
             let notif_val = ui.label(cx, ids!(pref_notifications.value));
             match state.notif_granted {

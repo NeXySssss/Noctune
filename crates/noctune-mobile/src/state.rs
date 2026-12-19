@@ -227,6 +227,35 @@ pub enum ChoiceValue {
     MovePlaylist(String, Option<String>),
     NewPlaylistFolder(String),
     CloudSyncBackend(noctune_cache::CloudSyncBackend),
+    UncensorToggleManifest(String),
+    UncensorConfirmManifest(String),
+    UncensorPasteManifest,
+    UncensorReloadManifests,
+    UncensorClearManifests,
+    SetLocalAudioDir(String),
+    PasteLocalAudioDir,
+    CopyLocalAudioDir(String),
+    ScanLocalAudioDir,
+    OpenLocalAudioDirPicker,
+    RequestAudioStoragePermission,
+    UncensorSearchTrack(Track),
+    UncensorApplyCatalog {
+        track_id: String,
+        replacement_id: String,
+        label: String,
+    },
+    UncensorPickLocalForTrack(Track),
+    UncensorBindLocalFile {
+        track_id: String,
+        path: String,
+    },
+    UncensorPasteLocalForTrack(Track),
+    UncensorRevertTrack {
+        track_id: String,
+        pin_original: bool,
+    },
+    UncensorClearCache,
+    UncensorClearAllOverrides,
 }
 
 #[derive(Clone)]
@@ -577,6 +606,10 @@ pub struct PlaybackStamp {
     pub history_tracks_len: usize,
     pub liked_tracks_len: usize,
     pub current_cover_path: Option<PathBuf>,
+    pub current_track_uncensor_badge: Option<String>,
+    pub uncensor_overrides_len: usize,
+    pub prefer_original_tracks: bool,
+    pub uncensor_manifest_count: usize,
 }
 
 impl PlaybackStamp {
@@ -1028,7 +1061,7 @@ impl MobileState {
                 for (i, t) in trs.results.iter().enumerate() {
                     search.push(ListEntry {
                         title: t.display_title(),
-                        subtitle: t.artist_names(),
+                        subtitle: crate::uncensor_ui::track_list_subtitle(st, t),
                         meta: fmt_time(t.duration_secs()),
                         is_ai: false,
                         cover_url: t.cover_url(200),
@@ -1124,7 +1157,7 @@ impl MobileState {
             for (i, t) in opened.tracks.iter().enumerate() {
                 lib.push(ListEntry {
                     title: t.display_title(),
-                    subtitle: t.artist_names(),
+                    subtitle: crate::uncensor_ui::track_list_subtitle(st, t),
                     meta: fmt_time(t.duration_secs()),
                     is_ai: false,
                     cover_url: t.cover_url(200),
@@ -1197,7 +1230,7 @@ impl MobileState {
                 for (i, t) in artist.popular_tracks.iter().enumerate() {
                     lib.push(ListEntry {
                         title: t.display_title(),
-                        subtitle: t.artist_names(),
+                        subtitle: crate::uncensor_ui::track_list_subtitle(st, t),
                         meta: fmt_time(t.duration_secs()),
                         is_ai: false,
                         cover_url: t.cover_url(200),
@@ -1217,7 +1250,7 @@ impl MobileState {
                     for (i, t) in st.liked_tracks.iter().enumerate() {
                         lib.push(ListEntry {
                             title: t.display_title(),
-                            subtitle: t.artist_names(),
+                            subtitle: crate::uncensor_ui::track_list_subtitle(st, t),
                             meta: fmt_time(t.duration_secs()),
                             is_ai: false,
                             cover_url: t.cover_url(200),
@@ -1319,7 +1352,7 @@ impl MobileState {
                         let mb = *sz as f64 / (1024.0 * 1024.0);
                         lib.push(ListEntry {
                             title: t.display_title(),
-                            subtitle: t.artist_names(),
+                            subtitle: crate::uncensor_ui::track_list_subtitle(st, t),
                             meta: format!("{mb:.1} МБ"),
                             is_ai: false,
                             cover_url: t.cover_url(200),
@@ -1337,7 +1370,7 @@ impl MobileState {
                     for (i, t) in st.history_tracks.iter().enumerate() {
                         lib.push(ListEntry {
                             title: t.display_title(),
-                            subtitle: t.artist_names(),
+                            subtitle: crate::uncensor_ui::track_list_subtitle(st, t),
                             meta: fmt_time(t.duration_secs()),
                             is_ai: false,
                             cover_url: t.cover_url(200),
@@ -1359,7 +1392,7 @@ impl MobileState {
             let is_ai = st.ai_injected_ids.contains(&t.id);
             queue.push(ListEntry {
                 title: t.display_title(),
-                subtitle: t.artist_names(),
+                subtitle: crate::uncensor_ui::track_list_subtitle(st, t),
                 meta: fmt_time(t.duration_secs()),
                 is_ai,
                 cover_url: t.cover_url(200),

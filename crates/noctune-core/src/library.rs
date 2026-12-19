@@ -1553,6 +1553,7 @@ impl PlayerCore {
         let mut unc = self.uncensor_cache.write();
         if unc.len() > 64 {
             unc.clear();
+            unc.shrink_to_fit();
         }
     }
 

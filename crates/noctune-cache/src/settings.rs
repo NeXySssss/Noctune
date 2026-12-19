@@ -7,11 +7,21 @@ use noctune_api::{AudioQuality, RotorFeedbackPayload, Track};
 use noctune_audio::EqSettings;
 
 static STORAGE_ROOT_OVERRIDE: OnceLock<PathBuf> = OnceLock::new();
+static LOCAL_AUDIO_ROOT_OVERRIDE: OnceLock<PathBuf> = OnceLock::new();
 
 /// Set an explicit writable storage root for mobile platforms (Android `getFilesDir()`,
 /// iOS `Documents/`) without mutating process-global environment variables.
 pub fn set_storage_root(root: PathBuf) {
     let _ = STORAGE_ROOT_OVERRIDE.set(root);
+}
+
+/// Set an explicit user-accessible default directory for local replacement audio files
+/// (e.g. Android `Context.getExternalFilesDir("local_audio")` which requires zero runtime
+/// permissions and is visible over USB MTP / file managers, unlike private `getFilesDir()`).
+pub fn set_local_audio_root(root: PathBuf) {
+    if !root.as_os_str().is_empty() {
+        let _ = LOCAL_AUDIO_ROOT_OVERRIDE.set(root);
+    }
 }
 
 /// Persisted playback session (last playing track, exact timestamp, queue, and active wave)
@@ -212,6 +222,17 @@ pub struct ModulesConfig {
     pub uncensor_manifest_urls: Vec<String>,
     pub uncensor_external_warn_acked: bool,
     pub local_audio_overrides: HashMap<String, String>,
+    /// Optional custom directory scanned for local replacement audio files.
+    /// Empty means use [`default_local_audio_dir`].
+    #[serde(default)]
+    pub local_audio_dir: String,
+    /// Explicit per-track Yandex catalog replacements (`track_id -> target_track_id`).
+    /// When `target_track_id == track_id`, auto-uncensor is suppressed and the original plays.
+    #[serde(default)]
+    pub uncensor_track_overrides: HashMap<String, String>,
+    /// Human-readable labels for `uncensor_track_overrides` entries.
+    #[serde(default)]
+    pub uncensor_track_override_labels: HashMap<String, String>,
 }
 
 impl ModulesConfig {
@@ -230,6 +251,36 @@ impl ModulesConfig {
             out.push(legacy.to_string());
         }
         out
+    }
+
+    /// Resolve the active local audio folder (custom user path with `~` / `~/` expansion, or platform default).
+    pub fn effective_local_audio_dir(&self) -> PathBuf {
+        let raw = self.local_audio_dir.trim();
+        if raw.is_empty() {
+            return default_local_audio_dir();
+        }
+        if raw == "~"
+            && let Some(home) = dirs::home_dir()
+        {
+            return home;
+        }
+        if let Some(rest) = raw.strip_prefix("~/")
+            && let Some(home) = dirs::home_dir()
+        {
+            return home.join(rest);
+        }
+        PathBuf::from(raw)
+    }
+
+    /// Count of explicit per-track replacements (local files + manual catalog versions).
+    pub fn manual_uncensor_override_count(&self) -> usize {
+        let mut ids: std::collections::HashSet<&str> = self
+            .local_audio_overrides
+            .keys()
+            .map(String::as_str)
+            .collect();
+        ids.extend(self.uncensor_track_overrides.keys().map(String::as_str));
+        ids.len()
     }
 }
 
@@ -270,6 +321,9 @@ impl Default for ModulesConfig {
             uncensor_manifest_urls: Vec::new(),
             uncensor_external_warn_acked: false,
             local_audio_overrides: HashMap::new(),
+            local_audio_dir: String::new(),
+            uncensor_track_overrides: HashMap::new(),
+            uncensor_track_override_labels: HashMap::new(),
         }
     }
 }
@@ -741,6 +795,53 @@ pub fn cache_dir() -> PathBuf {
         return root.join("cache");
     }
     resolve_app_dir(dirs::cache_dir().unwrap_or_else(|| PathBuf::from(".")))
+}
+
+/// Default directory for user-supplied local replacement audio files.
+/// On Android this prefers `Context.getExternalFilesDir("local_audio")` (user-accessible via
+/// USB MTP & file managers with zero storage permissions) when registered via
+/// [`set_local_audio_root`], then `<storage_root>/local_audio` on iOS/portable builds, and on
+/// desktop falls back to the system Music directory.
+pub fn default_local_audio_dir() -> PathBuf {
+    if let Some(root) = LOCAL_AUDIO_ROOT_OVERRIDE.get() {
+        return root.clone();
+    }
+    if let Some(root) = portable_root() {
+        return root.join("local_audio");
+    }
+    dirs::audio_dir().unwrap_or_else(|| data_dir().join("local_audio"))
+}
+
+/// Well-known platform audio directories offered as quick presets in mobile/desktop settings.
+pub fn platform_local_audio_dirs() -> Vec<(String, PathBuf)> {
+    #[allow(unused_mut)]
+    let mut out = Vec::new();
+    #[cfg(target_os = "android")]
+    {
+        out.push((
+            "Музыка (/storage/emulated/0/Music)".to_owned(),
+            PathBuf::from("/storage/emulated/0/Music"),
+        ));
+        out.push((
+            "Загрузки (/storage/emulated/0/Download)".to_owned(),
+            PathBuf::from("/storage/emulated/0/Download"),
+        ));
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        let default_dir = default_local_audio_dir();
+        if let Some(audio) = dirs::audio_dir()
+            && audio != default_dir
+        {
+            out.push(("Музыка".to_owned(), audio));
+        }
+        if let Some(dl) = dirs::download_dir()
+            && dl != default_dir
+        {
+            out.push(("Загрузки".to_owned(), dl));
+        }
+    }
+    out
 }
 
 pub fn settings_path() -> PathBuf {
@@ -1398,6 +1499,43 @@ mod tests {
                 "https://b.example/list.json",
             ]
         );
+    }
+
+    #[test]
+    fn uncensor_local_dir_and_track_overrides_defaults_and_roundtrip() {
+        let mut m = ModulesConfig::default();
+        assert!(m.local_audio_dir.is_empty());
+        assert!(m.uncensor_track_overrides.is_empty());
+        assert!(m.uncensor_track_override_labels.is_empty());
+        assert_eq!(m.manual_uncensor_override_count(), 0);
+        assert_eq!(m.effective_local_audio_dir(), super::default_local_audio_dir());
+
+        m.local_audio_dir = "/tmp/noctune-custom-audio".to_string();
+        assert_eq!(
+            m.effective_local_audio_dir(),
+            std::path::PathBuf::from("/tmp/noctune-custom-audio")
+        );
+
+        m.local_audio_overrides
+            .insert("100".to_string(), "/tmp/100.flac".to_string());
+        m.uncensor_track_overrides
+            .insert("200".to_string(), "201".to_string());
+        m.uncensor_track_override_labels
+            .insert("200".to_string(), "Artist — Song (Explicit)".to_string());
+        // Overlapping track ID is deduplicated in manual count
+        m.uncensor_track_overrides
+            .insert("100".to_string(), "100".to_string());
+        assert_eq!(m.manual_uncensor_override_count(), 2);
+
+        let json = serde_json::to_string(&m).unwrap();
+        let back: ModulesConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, m);
+
+        // Old JSON without the new keys deserializes cleanly
+        let legacy: ModulesConfig = serde_json::from_str(r#"{"prefer_original_tracks":true}"#).unwrap();
+        assert!(legacy.prefer_original_tracks);
+        assert!(legacy.local_audio_dir.is_empty());
+        assert!(legacy.uncensor_track_overrides.is_empty());
     }
 
     #[test]

@@ -514,6 +514,44 @@ fn main() {
         }
     }
 
+    // 7. Uncensor ("Оригинальные и Explicit версии") parity across Monolith & Classic,
+    //    and zero desktop file-dialog crates/calls on mobile.
+    let settings_mono = include_str!("../crates/noctune-mobile/src/screens/settings.rs");
+    let settings_classic = include_str!("../crates/noctune-mobile/src/screens/classic/settings.rs");
+    let overlays_mono = include_str!("../crates/noctune-mobile/src/screens/overlays.rs");
+    let overlays_classic = include_str!("../crates/noctune-mobile/src/screens/classic/overlays.rs");
+    for widget_id in [
+        "pref_uncensor :=",
+        "pref_uncensor_manifests :=",
+        "pref_local_audio_dir :=",
+        "pref_uncensor_overrides :=",
+        "uncensor_status_note :=",
+    ] {
+        assert!(
+            settings_mono.contains(widget_id),
+            "Missing Monolith settings Uncensor control {widget_id}"
+        );
+        assert!(
+            settings_classic.contains(widget_id),
+            "Missing Classic settings Uncensor control {widget_id}"
+        );
+    }
+    assert!(
+        overlays_mono.contains("btn_track_uncensor :="),
+        "Missing Monolith TrackActionsSheet btn_track_uncensor"
+    );
+    assert!(
+        overlays_classic.contains("btn_track_uncensor :="),
+        "Missing Classic TrackActionsSheet btn_track_uncensor"
+    );
+    for (path, text) in &file_texts {
+        assert!(
+            !text.contains("rfd::") && !text.contains("prompt_for_paths"),
+            "Desktop file dialog reference found in mobile crate at {}",
+            path.display()
+        );
+    }
+
     println!(
         "Mobile UI checks passed, {} widget names, {} font_size checks, Monolith invariants OK",
         declared.len(),
