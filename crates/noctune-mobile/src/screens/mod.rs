@@ -115,6 +115,7 @@ mod dsl {
                 monolith_deck := SolidView{
                     width: Fill height: Fit
                     flow: Down spacing: 0
+                    cursor: MouseCursor.Default
                     draw_bg.color: #x08080a
 
                 deck_top_divider := SolidView{
@@ -953,11 +954,13 @@ pub(crate) fn apply_route_visibility(ui: &WidgetRef, cx: &mut Cx, state: &Mobile
     let has_track = runtime::get_core()
         .map(|c| c.state.read().current_track.is_some())
         .unwrap_or_else(|| render_snapshot().read().current_track_id.is_some());
-    if classic {
-        let show_mini = classic_show_mini(route, has_track, state.queue_show_played);
-        ui.view(cx, ids!(mini_player)).set_visible(cx, show_mini);
-    } else {
-        apply_monolith_deck_visibility(ui, cx, route, has_track);
+    if !transitioning {
+        if classic {
+            let show_mini = classic_show_mini(route, has_track, state.queue_show_played);
+            ui.view(cx, ids!(mini_player)).set_visible(cx, show_mini);
+        } else {
+            apply_monolith_deck_visibility(ui, cx, route, has_track);
+        }
     }
     apply_page_deck_insets(ui, cx, state, has_track);
 

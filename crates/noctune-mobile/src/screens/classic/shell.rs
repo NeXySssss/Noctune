@@ -45,6 +45,7 @@ script_mod! {
                 classic_deck := SolidView{
                     width: Fill height: Fit
                     flow: Down spacing: 0
+                    cursor: MouseCursor.Default
                     draw_bg.color: #x000000
                     mini_player := mod.widgets.ClassicMiniPlayerView{}
 

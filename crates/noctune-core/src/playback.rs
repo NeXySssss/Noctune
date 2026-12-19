@@ -154,6 +154,8 @@ impl PlayerCore {
                         auto_uncensor = false;
                     }
                 }
+            } else {
+                auto_uncensor = false;
             }
         }
 
@@ -543,15 +545,16 @@ impl PlayerCore {
                     }
                     st.dj_neural_status.clear();
                 }
-                self.current_track_gen
-                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-                *self.active_track_req.write() = Some(req.clone());
-                *self.next_track_req.write() = None;
-                self.kill_neural_worker();
-                self.spawn_dj_analyze(&req);
+                let req_copy = req.clone();
                 if !self.audio.load_track_for_switch(req, audio_load_gen) {
                     return;
                 }
+                self.current_track_gen
+                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                self.kill_neural_worker();
+                self.spawn_dj_analyze(&req_copy);
+                *self.active_track_req.write() = Some(req_copy);
+                *self.next_track_req.write() = None;
                 if effective_start_playing {
                     noctune_os_media::mobile_bridge::request_playback_service_start();
                 }
@@ -889,6 +892,7 @@ impl PlayerCore {
         self.audio.send(AudioCommand::Stop);
         let mut st = self.state.write();
         st.is_playing = false;
+        st.is_buffering = false;
         st.discord_played_track = None;
         st.position_secs = 0.0;
         drop(st);

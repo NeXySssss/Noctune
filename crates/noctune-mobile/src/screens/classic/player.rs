@@ -357,11 +357,6 @@ pub(crate) fn sync(
     };
     let clock = core.playback_clock_snapshot();
     let st = core.state.read();
-    let has_track = st.current_track.is_some();
-    let show_mini =
-        crate::screens::classic_show_mini(state.route, has_track, state.queue_show_played);
-    ui.view(cx, ids!(mini_player)).set_visible(cx, show_mini);
-    crate::screens::apply_page_deck_insets(ui, cx, state, has_track);
 
     let cover_candidates = if let Some(ref tr) = st.current_track {
         let clock_matches = clock.track_id.as_deref() == Some(tr.id.as_str());
@@ -540,6 +535,7 @@ pub(crate) fn sync(
                 .set_texture(cx, None);
             ui.image(cx, ids!(art_current.np_cover))
                 .set_texture(cx, None);
+            ui.image(cx, ids!(queue_now_cover)).set_texture(cx, None);
         }
     }
 

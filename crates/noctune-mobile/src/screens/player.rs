@@ -1655,9 +1655,6 @@ pub(crate) fn sync(
     };
     let clock = core.playback_clock_snapshot();
     let st = core.state.read();
-    let has_track = st.current_track.is_some();
-    crate::screens::apply_monolith_deck_visibility(ui, cx, state.route, has_track);
-    crate::screens::apply_page_deck_insets(ui, cx, state, has_track);
 
     let cover_candidates = if let Some(ref tr) = st.current_track {
         let clock_matches = clock.track_id.as_deref() == Some(tr.id.as_str());

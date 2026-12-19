@@ -709,11 +709,16 @@ pub fn normalize_local_path_input(raw: &str) -> PathBuf {
         .trim_matches('\'')
         .trim();
     let decoded_storage: String;
-    let stripped = if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("file://") {
+    let stripped = if trimmed
+        .as_bytes()
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"file://"))
+    {
         let after_scheme = &trimmed[7..];
-        let without_host = if after_scheme.len() >= 10
-            && after_scheme[..9].eq_ignore_ascii_case("localhost")
-            && after_scheme.as_bytes()[9] == b'/'
+        let without_host = if after_scheme
+            .as_bytes()
+            .get(..10)
+            .is_some_and(|p| p[..9].eq_ignore_ascii_case(b"localhost") && p[9] == b'/')
         {
             &after_scheme[9..]
         } else {
@@ -1363,5 +1368,27 @@ mod tests {
         assert!(matched[0].score >= 100);
         assert_eq!(matched[1].file_name, "track_12345.mp3");
         assert_eq!(matched[1].score, 0);
+    }
+
+    #[test]
+    fn normalize_local_path_input_handles_multibyte_utf8_without_panicking() {
+        for input in [
+            "привет!",
+            "абвг",
+            "музыка/трек.flac",
+            "file://музыка/трек.flac",
+            "FILE://абвгд",
+        ] {
+            let p = normalize_local_path_input(input);
+            assert!(!p.as_os_str().is_empty());
+        }
+        assert_eq!(
+            normalize_local_path_input("file://localhost/tmp/a.flac"),
+            PathBuf::from("/tmp/a.flac")
+        );
+        assert_eq!(
+            normalize_local_path_input("FILE://LOCALHOST/tmp/a.flac"),
+            PathBuf::from("/tmp/a.flac")
+        );
     }
 }

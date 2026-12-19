@@ -432,7 +432,7 @@ pub fn build_local_dir_choices(st: &PlayerUiState) -> (String, String, Vec<Choic
     ));
 
     let hint = format!(
-        "Папка: {active_str}. Форматы: .flac, .mp3, .m4a, .ogg, .wav."
+        "Папка: {active_str}. Форматы: .flac, .mp3, .m4a, .ogg, .wav, .mp4, .mka."
     );
     ("Папка локальных файлов".to_owned(), hint, options)
 }
@@ -790,7 +790,7 @@ pub fn build_local_files_choices(
         )
     } else if found_count == 0 {
         format!(
-            "В {dir_disp} нет аудиофайлов (.flac, .mp3, .m4a, .ogg, .wav). Скопируйте файл туда или вставьте путь."
+            "В {dir_disp} нет аудиофайлов (.flac, .mp3, .m4a, .ogg, .wav, .mp4, .mka). Скопируйте файл туда или вставьте путь."
         )
     } else {
         format!(

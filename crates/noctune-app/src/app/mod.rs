@@ -303,7 +303,7 @@ pub struct NoctuneApp {
     update_checking: bool,
     update_progress: Option<f32>,
     update_status_msg: Option<String>,
-    scroll_settings_to_updates: bool,
+    scroll_settings_to_updates_frames: u8,
     settings_updates_y: Arc<AtomicU32>,
     // Zero-cost Cloud Sync (WebDAV / Yandex.Disk + Nostr NIP-78 E2EE)
     sync_backend: noctune_cache::CloudSyncBackend,
@@ -605,7 +605,7 @@ impl NoctuneApp {
             update_checking: false,
             update_progress: None,
             update_status_msg: None,
-            scroll_settings_to_updates: false,
+            scroll_settings_to_updates_frames: 0,
             settings_updates_y: Arc::new(AtomicU32::new(f32::NAN.to_bits())),
             sync_backend: init_sync.backend,
             sync_auto: init_sync.auto_sync,
@@ -1846,7 +1846,7 @@ impl NoctuneApp {
                                         this.settings_updates_y
                                             .store(f32::NAN.to_bits(), Ordering::Relaxed);
                                         this.navigate(Page::Settings, cx);
-                                        this.scroll_settings_to_updates = true;
+                                        this.scroll_settings_to_updates_frames = 12;
                                         cx.notify();
                                     }
                                 }))
@@ -2229,24 +2229,26 @@ impl NoctuneApp {
             self.anim_clock = (self.anim_clock + dt) % 628.3185;
         }
 
-        if self.scroll_settings_to_updates {
+        if self.scroll_settings_to_updates_frames > 0 {
             if self.page != Page::Settings {
-                self.scroll_settings_to_updates = false;
+                self.scroll_settings_to_updates_frames = 0;
             } else {
                 let anchor_y = f32::from_bits(self.settings_updates_y.load(Ordering::Relaxed));
-                if anchor_y.is_finite() {
-                    let max_y = f32::from(self.center_scroll.max_offset().y).max(0.0);
-                    if max_y > 0.5 {
-                        let vp_top = f32::from(self.center_scroll.bounds().top());
-                        let cur_y = f32::from(self.center_scroll.offset().y);
-                        let target =
-                            compute_scroll_target_for_anchor(cur_y, vp_top, anchor_y, max_y, 24.0);
-                        self.center_scroll.scroll_to_smooth(target);
+                let max_y = f32::from(self.center_scroll.max_offset().y).max(0.0);
+                if anchor_y.is_finite() && max_y > 0.5 {
+                    let vp_top = f32::from(self.center_scroll.bounds().top());
+                    let cur_y = f32::from(self.center_scroll.offset().y);
+                    let target =
+                        compute_scroll_target_for_anchor(cur_y, vp_top, anchor_y, max_y, 24.0);
+                    self.center_scroll.scroll_to_smooth(target);
+                    self.scroll_settings_to_updates_frames = 0;
+                    animating = true;
+                } else {
+                    self.scroll_settings_to_updates_frames =
+                        self.scroll_settings_to_updates_frames.saturating_sub(1);
+                    if self.scroll_settings_to_updates_frames > 0 {
                         animating = true;
                     }
-                    self.scroll_settings_to_updates = false;
-                } else {
-                    animating = true;
                 }
             }
         }
@@ -2335,8 +2337,10 @@ impl NoctuneApp {
         }
 
         if self.lights_visible {
-            let playing_lights =
-                self.ui.current_track.is_some() && self.ui.is_playing && !self.ui.is_buffering;
+            let playing_lights = window.is_visible()
+                && self.ui.current_track.is_some()
+                && self.ui.is_playing
+                && !self.ui.is_buffering;
             let rms = playing_lights.then(|| self.core.signal_level());
             let spec = playing_lights.then(|| self.core.spectrum());
             let beat = playing_lights.then(|| self.core.audio_beat());
@@ -2475,7 +2479,11 @@ impl Render for NoctuneApp {
         let failed_cover_paths = self.cover_cache.update(cx, |cache, cx| {
             cache.begin_frame();
             cache.sweep_stale(window, cx);
-            cache.take_failed_local_paths()
+            let paths = cache.take_failed_local_paths();
+            for p in &paths {
+                cache.clear_failed_for_path(p);
+            }
+            paths
         });
         if !failed_cover_paths.is_empty() {
             let mut retry_pairs: Vec<(Option<String>, PathBuf)> = Vec::new();

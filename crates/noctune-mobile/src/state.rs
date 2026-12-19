@@ -452,8 +452,14 @@ impl RenderSnapshot {
         if self.cover_decode_retries.len() >= 512 && !self.cover_decode_retries.contains_key(url) {
             self.cover_decode_retries
                 .retain(|_, st| st.retries_issued >= MAX_COVER_DECODE_RETRIES);
-            if self.cover_decode_retries.len() >= 512 {
-                return false;
+            if self.cover_decode_retries.len() >= 512
+                && let Some(oldest_key) = self
+                    .cover_decode_retries
+                    .iter()
+                    .min_by_key(|(_, st)| st.retry_after)
+                    .map(|(k, _)| k.clone())
+            {
+                self.cover_decode_retries.remove(&oldest_key);
             }
         }
         let state = self

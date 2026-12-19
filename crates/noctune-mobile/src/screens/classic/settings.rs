@@ -647,4 +647,6 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
     for id in SWITCH_IDS {
         crate::screens::apply_switch_palette(ui, cx, id, palette);
     }
+    ui.label(cx, ids!(uncensor_status_note))
+        .set_text_color(cx, palette.text_secondary);
 }

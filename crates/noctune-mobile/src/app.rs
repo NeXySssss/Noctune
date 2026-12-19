@@ -628,7 +628,6 @@ impl App {
             NavTransition::Auto | NavTransition::Instant => {}
         }
 
-        screens::apply_route_visibility(&self.ui, cx, &self.state);
         if let Some(core) = runtime::get_core() {
             let st = core.state.read();
             self.state.rebuild_lists(&st);
@@ -1045,8 +1044,22 @@ impl App {
     }
 
     fn is_http_url(s: &str) -> bool {
-        (s.len() >= 7 && s[..7].eq_ignore_ascii_case("http://"))
-            || (s.len() >= 8 && s[..8].eq_ignore_ascii_case("https://"))
+        s.as_bytes()
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case(b"http://"))
+            || s.as_bytes()
+                .get(..8)
+                .is_some_and(|p| p.eq_ignore_ascii_case(b"https://"))
+    }
+
+    fn is_content_uri(s: &str) -> bool {
+        s.trim()
+            .trim_matches('"')
+            .trim_matches('\'')
+            .trim()
+            .as_bytes()
+            .get(..10)
+            .is_some_and(|p| p.eq_ignore_ascii_case(b"content://"))
     }
 
     fn read_platform_clipboard() -> Option<String> {
@@ -1964,6 +1977,13 @@ impl App {
                     self.show_toast(cx, "Буфер пуст. Скопируйте путь к папке с аудиофайлами");
                     return;
                 };
+                if Self::is_content_uri(&raw) {
+                    self.show_toast(
+                        cx,
+                        "Ссылки content:// не поддерживаются. Укажите обычный путь к папке (или папку Noctune local_audio)",
+                    );
+                    return;
+                }
                 let path = noctune_core::uncensor::normalize_local_path_input(&raw);
                 if !path.is_dir() {
                     self.show_toast(
@@ -2058,10 +2078,17 @@ impl App {
                 let Some(raw) = Self::read_platform_clipboard() else {
                     self.show_toast(
                         cx,
-                        "Буфер пуст. Скопируйте путь к аудиофайлу (.flac, .mp3, .m4a)",
+                        "Буфер пуст. Скопируйте путь к аудиофайлу (.flac, .mp3, .m4a, .ogg, .wav, .mp4, .mka)",
                     );
                     return;
                 };
+                if Self::is_content_uri(&raw) {
+                    self.show_toast(
+                        cx,
+                        "Ссылки content:// не поддерживаются. Скопируйте файл в папку Noctune (local_audio) или вставьте обычный путь",
+                    );
+                    return;
+                }
                 let path = noctune_core::uncensor::normalize_local_path_input(&raw);
                 if !path.is_file() {
                     self.show_toast(
@@ -2076,7 +2103,7 @@ impl App {
                 if !noctune_core::uncensor::is_supported_audio_file(&path) {
                     self.show_toast(
                         cx,
-                        "Нужен аудиофайл (.flac, .mp3, .m4a, .ogg, .wav)",
+                        "Нужен аудиофайл (.flac, .mp3, .m4a, .ogg, .wav, .mp4, .mka)",
                     );
                     return;
                 }
@@ -4158,9 +4185,6 @@ impl AppMain for App {
             }
             self.state.playback_stamp = None;
             let dirty = std::mem::take(&mut self.bg_sync_dirty) || perms_changed;
-            if dirty {
-                screens::apply_route_visibility(&self.ui, cx, &self.state);
-            }
             if dirty && self.state.route == NavRoute::Tree {
                 screens::tree::render(&self.ui, cx, &self.state, false);
             }
@@ -6304,5 +6328,19 @@ mod tests {
 
         render_snapshot().write().current_track_id = None;
         render_snapshot().write().reduce_motion = false;
+    }
+
+    #[test]
+    fn url_and_content_uri_checks_handle_multibyte_utf8_without_panicking() {
+        for non_url in ["привет!", "Музыка/трек", "абвг", "", "ht"] {
+            assert!(!App::is_http_url(non_url));
+            assert!(!App::is_content_uri(non_url));
+        }
+        assert!(App::is_http_url("http://example.com/a.json"));
+        assert!(App::is_http_url("HTTPS://example.com/a.json"));
+        assert!(!App::is_http_url("file:///tmp/a.json"));
+        assert!(App::is_content_uri("content://media/external/audio/media/42"));
+        assert!(App::is_content_uri("  \"CONTENT://com.android.providers/doc\"  "));
+        assert!(!App::is_content_uri("file:///sdcard/Music"));
     }
 }

@@ -22,11 +22,14 @@ pub(crate) fn cat_rage_shows_recovery(rage: CatRage) -> bool {
     matches!(rage, CatRage::Shattered { elapsed, .. } if (elapsed / 0.85).clamp(0.15, 1.0) >= 0.35)
 }
 
-/// Bulbs sitting under Windows caption controls (`x >= width - right_reserved`) remain purely
-/// decorative so their glow shines behind the transparent buttons without stealing clicks or
-/// spawning unclickable cat repair targets / burnouts.
+/// Half-width of the `.w(30.0)` click hitbox placed over each interactive bulb.
+pub(crate) const BULB_HITBOX_HALF_W: f32 = 15.0;
+
+/// Bulbs whose hitbox overlaps Windows caption controls (`x + 15.0 > width - right_reserved`)
+/// remain purely decorative so their glow shines behind the transparent buttons without stealing
+/// clicks/hover or spawning unclickable cat repair targets / burnouts.
 pub(crate) fn is_bulb_interactive_at(x: f32, width: f32, right_reserved: f32) -> bool {
-    right_reserved <= 0.0 || x < width - right_reserved
+    right_reserved <= 0.0 || x + BULB_HITBOX_HALF_W <= width - right_reserved
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -2152,7 +2155,7 @@ mod tests {
             let fx_left = cat_left.fish_x(wire, WIN_CONTROLS);
             assert!((fx_left - wire.width * 2.0 / count as f32).abs() < 0.01);
 
-            // Rightmost bulbs under Min/Max/Close (`x >= width - 138.0`) are non-interactive.
+            // Rightmost bulbs whose 30px hitbox overlaps Min/Max/Close are non-interactive.
             let non_interactive: Vec<usize> = (0..count)
                 .filter(|&i| !is_bulb_interactive_at(wire.socket(i).0, width, WIN_CONTROLS))
                 .collect();
@@ -2161,7 +2164,12 @@ mod tests {
                 "expected rightmost bulbs under controls at width={width}"
             );
             for &i in &non_interactive {
-                assert!(wire.socket(i).0 >= width - WIN_CONTROLS);
+                assert!(wire.socket(i).0 + BULB_HITBOX_HALF_W > width - WIN_CONTROLS);
+            }
+            for i in 0..count {
+                if is_bulb_interactive_at(wire.socket(i).0, width, WIN_CONTROLS) {
+                    assert!(wire.socket(i).0 + BULB_HITBOX_HALF_W <= width - WIN_CONTROLS);
+                }
             }
         }
 

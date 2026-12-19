@@ -3,7 +3,7 @@ use gpui::{
     Resource, Window,
 };
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 const MAX_CACHED_IMAGES: usize = 96;
@@ -42,6 +42,7 @@ fn select_eviction_keys(
 /// alive across the whole frame while sweeping stale off-screen textures above `MAX_CACHED_IMAGES`.
 pub struct LruImageCache {
     entries: HashMap<u64, (ImageCacheItem, u64)>,
+    failed_entries: HashMap<u64, (ImageCacheError, u64)>,
     current_frame: u64,
     failed_local_paths: Vec<PathBuf>,
     reported_failed: HashSet<PathBuf>,
@@ -51,6 +52,7 @@ impl LruImageCache {
     pub fn new(cx: &mut App) -> Entity<Self> {
         let entity = cx.new(|_| Self {
             entries: HashMap::new(),
+            failed_entries: HashMap::new(),
             current_frame: 1,
             failed_local_paths: Vec::new(),
             reported_failed: HashSet::new(),
@@ -93,8 +95,28 @@ impl LruImageCache {
                 cx.drop_image(image, Some(window));
             }
         }
+        self.failed_entries.clear();
         self.failed_local_paths.clear();
         self.reported_failed.clear();
+    }
+
+    fn insert_failed_entry(&mut self, key: u64, err: ImageCacheError, frame: u64) {
+        if self.failed_entries.len() >= HARD_CAP_IMAGES
+            && !self.failed_entries.contains_key(&key)
+            && let Some(oldest_key) = self
+                .failed_entries
+                .iter()
+                .min_by_key(|&(_, &(_, ts))| ts)
+                .map(|(&k, _)| k)
+        {
+            self.failed_entries.remove(&oldest_key);
+        }
+        self.failed_entries.insert(key, (err, frame));
+    }
+
+    pub fn clear_failed_for_path(&mut self, path: &Path) {
+        let key = hash(&Resource::Path(Arc::<Path>::from(path)));
+        self.failed_entries.remove(&key);
     }
 
     fn record_failed_resource(&mut self, resource: &Resource) {
@@ -121,11 +143,17 @@ impl ImageCache for LruImageCache {
         let key = hash(resource);
         let frame = self.current_frame;
 
+        if let Some((err, last_frame)) = self.failed_entries.get_mut(&key) {
+            *last_frame = frame;
+            return Some(Err(err.clone()));
+        }
+
         if let Some((item, last_frame)) = self.entries.get_mut(&key) {
             *last_frame = frame;
             let result = item.use_image(window);
-            if matches!(result, Some(Err(_))) {
+            if let Some(Err(err)) = &result {
                 self.entries.remove(&key);
+                self.insert_failed_entry(key, err.clone(), frame);
                 self.record_failed_resource(resource);
             }
             return result;
@@ -146,7 +174,8 @@ impl ImageCache for LruImageCache {
 
         let item = ImageCacheItem::new(resource, cx);
         let result = item.use_image(window);
-        if matches!(result, Some(Err(_))) {
+        if let Some(Err(err)) = &result {
+            self.insert_failed_entry(key, err.clone(), frame);
             self.record_failed_resource(resource);
         } else {
             self.entries.insert(key, (item, frame));
@@ -157,8 +186,10 @@ impl ImageCache for LruImageCache {
 
 #[cfg(test)]
 mod tests {
-    use super::{LruImageCache, MAX_REPORTED_FAILED_PATHS, select_eviction_keys};
-    use gpui::{Resource, SharedString, SharedUri};
+    use super::{
+        HARD_CAP_IMAGES, LruImageCache, MAX_REPORTED_FAILED_PATHS, select_eviction_keys,
+    };
+    use gpui::{ImageCacheError, Resource, SharedString, SharedUri, hash};
     use std::collections::{HashMap, HashSet};
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
@@ -185,6 +216,7 @@ mod tests {
     fn record_failed_resource_dedupes_caps_and_ignores_non_paths() {
         let mut cache = LruImageCache {
             entries: HashMap::new(),
+            failed_entries: HashMap::new(),
             current_frame: 1,
             failed_local_paths: Vec::new(),
             reported_failed: HashSet::new(),
@@ -211,5 +243,37 @@ mod tests {
         }
         let drained = cache.take_failed_local_paths();
         assert_eq!(drained.len(), MAX_REPORTED_FAILED_PATHS - 1);
+    }
+
+    #[test]
+    fn negative_cache_caps_at_hard_limit_and_clears_by_path() {
+        let mut cache = LruImageCache {
+            entries: HashMap::new(),
+            failed_entries: HashMap::new(),
+            current_frame: 1,
+            failed_local_paths: Vec::new(),
+            reported_failed: HashSet::new(),
+        };
+        let make_err = || {
+            ImageCacheError::Io(Arc::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "bad image",
+            )))
+        };
+
+        let p0 = PathBuf::from("/tmp/bad_0.jpg");
+        let k0 = hash(&Resource::Path(Arc::<Path>::from(p0.as_path())));
+        cache.insert_failed_entry(k0, make_err(), 1);
+        assert!(cache.failed_entries.contains_key(&k0));
+
+        cache.clear_failed_for_path(&p0);
+        assert!(!cache.failed_entries.contains_key(&k0));
+
+        for i in 0..=(HARD_CAP_IMAGES + 10) {
+            cache.insert_failed_entry(i as u64, make_err(), (i + 1) as u64);
+        }
+        assert_eq!(cache.failed_entries.len(), HARD_CAP_IMAGES);
+        assert!(!cache.failed_entries.contains_key(&0));
+        assert!(cache.failed_entries.contains_key(&(HARD_CAP_IMAGES as u64 + 10)));
     }
 }

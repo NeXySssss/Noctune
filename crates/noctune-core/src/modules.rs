@@ -909,7 +909,6 @@ impl PlayerCore {
             let had_override = cur_id.as_ref().is_some_and(|id| {
                 st.settings.modules.local_audio_overrides.contains_key(id)
                     || st.settings.modules.uncensor_track_overrides.contains_key(id)
-                    || st.current_track_uncensor_badge.is_some()
             });
             st.settings.modules.local_audio_overrides.clear();
             st.settings.modules.uncensor_track_overrides.clear();
