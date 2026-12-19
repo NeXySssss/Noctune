@@ -1,8 +1,10 @@
 use super::types::*;
 use super::NoctuneApp;
+use crate::garland::{CatRage, cat_rage_shows_recovery};
 use crate::theme;
-use gpui::{Context, KeyDownEvent, Pixels, Window};
-use std::collections::HashSet;
+use gpui::{Context, Hsla, KeyDownEvent, Pixels, Window};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use noctune_api::{
     parse_token_input, Album, Playlist, Track,
@@ -11,8 +13,197 @@ use noctune_core::{updater, CoreNotification};
 
 const LANDING_TTL: Duration = Duration::from_secs(10 * 60);
 const ARTIST_TTL: Duration = Duration::from_secs(5 * 60);
+const COVER_PATH_CAP: usize = 512;
+const COVER_PATH_EVICT_BATCH: usize = 128;
+
+pub(super) fn evict_oldest_cover_paths(
+    cover_paths: &mut HashMap<String, PathBuf>,
+    cover_ambients: &mut HashMap<String, Hsla>,
+    order: &mut VecDeque<String>,
+    requested_covers: &mut HashSet<String>,
+    is_protected: impl Fn(&str) -> bool,
+) {
+    if cover_paths.len() < COVER_PATH_CAP {
+        return;
+    }
+    let mut evicted = 0usize;
+    let max_scan = order.len();
+    for _ in 0..max_scan {
+        if evicted >= COVER_PATH_EVICT_BATCH {
+            break;
+        }
+        let Some(key) = order.pop_front() else {
+            break;
+        };
+        if !cover_paths.contains_key(&key) {
+            continue;
+        }
+        if is_protected(&key) {
+            order.push_back(key);
+            continue;
+        }
+        cover_paths.remove(&key);
+        cover_ambients.remove(&key);
+        requested_covers.remove(&key);
+        evicted += 1;
+    }
+    if evicted == 0 && cover_paths.len() >= COVER_PATH_CAP {
+        let to_drop: Vec<String> = cover_paths
+            .keys()
+            .filter(|k| !is_protected(k))
+            .take(COVER_PATH_EVICT_BATCH)
+            .cloned()
+            .collect();
+        for key in to_drop {
+            cover_paths.remove(&key);
+            cover_ambients.remove(&key);
+            requested_covers.remove(&key);
+        }
+    }
+}
+
+pub(super) fn should_notify_update_toast(
+    version: &str,
+    last_notified: Option<&str>,
+    dismissed: Option<&str>,
+) -> bool {
+    last_notified != Some(version) && dismissed != Some(version)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RageKeyAction {
+    PassThrough,
+    Quit,
+    Appease,
+    Block,
+}
+
+pub(super) fn classify_cat_rage_key(
+    rage: CatRage,
+    key: &str,
+    ctrl: bool,
+    platform: bool,
+    alt: bool,
+) -> RageKeyAction {
+    if matches!(rage, CatRage::Calm) {
+        return RageKeyAction::PassThrough;
+    }
+    if platform && !ctrl && !alt && matches!(key, "q" | "й") {
+        return RageKeyAction::Quit;
+    }
+    if alt && !ctrl && !platform && key == "f4" {
+        return RageKeyAction::Quit;
+    }
+    if cat_rage_shows_recovery(rage)
+        && !ctrl
+        && !platform
+        && !alt
+        && matches!(key, "enter" | "escape")
+    {
+        return RageKeyAction::Appease;
+    }
+    RageKeyAction::Block
+}
 
 impl NoctuneApp {
+    pub(super) fn ensure_ambient_for_url(&mut self, url: &str, cx: &mut Context<Self>) {
+        if !self.is_ambient_cover_url(url)
+            || self.cover_ambients.contains_key(url)
+            || self.sampling_ambients.contains(url)
+        {
+            return;
+        }
+        let Some(path) = self.cover_paths.get(url).cloned() else {
+            return;
+        };
+        let url_owned = url.to_string();
+        self.sampling_ambients.insert(url_owned.clone());
+        let sample = cx
+            .background_executor()
+            .spawn(async move { (theme::sample_ambient_color(&path), path) });
+        cx.spawn(async move |this, cx| {
+            let (color_opt, path) = sample.await;
+            let _ = this.update(cx, |this, cx| {
+                this.sampling_ambients.remove(&url_owned);
+                if let Some(color) = color_opt
+                    && this.cover_paths.get(&url_owned) == Some(&path)
+                {
+                    this.cover_ambients.insert(url_owned, color);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn ensure_ambient_for_current_track(&mut self, cx: &mut Context<Self>) {
+        let Some(ref cur) = self.ui.current_track else {
+            return;
+        };
+        let urls: Vec<String> = [600, 400, 300, 200, 100]
+            .iter()
+            .filter_map(|&sz| cur.cover_url(sz))
+            .collect();
+        for u in &urls {
+            if self.cover_ambients.contains_key(u) {
+                return;
+            }
+            if self.cover_paths.contains_key(u) {
+                self.ensure_ambient_for_url(u, cx);
+                return;
+            }
+        }
+    }
+
+    fn active_ambient_cover_urls(&self) -> HashSet<String> {
+        let mut urls = HashSet::new();
+        if let Some(ref tr) = self.ui.current_track {
+            for sz in [600, 400, 300, 200, 100] {
+                if let Some(u) = tr.cover_url(sz) {
+                    urls.insert(u);
+                }
+            }
+        }
+        if let Some(u) = self.album_detail.as_ref().and_then(|a| a.cover_url(300)) {
+            urls.insert(u);
+        }
+        if let Some(u) = self.playlist_detail.as_ref().and_then(|p| p.cover_url(300)) {
+            urls.insert(u);
+        }
+        if let Some(u) = self
+            .artist_detail
+            .as_ref()
+            .and_then(|a| a.artist.cover_url(300))
+        {
+            urls.insert(u);
+        }
+        if let Some(u) = self.ui.account.as_ref().and_then(|a| a.avatar_url()) {
+            urls.insert(u);
+        }
+        urls
+    }
+
+    fn insert_cover_path(&mut self, url: String, path: PathBuf) {
+        if self.cover_paths.contains_key(&url) {
+            self.cover_paths.insert(url.clone(), path);
+            self.cover_ambients.remove(&url);
+            return;
+        }
+        if self.cover_paths.len() >= COVER_PATH_CAP {
+            let protected = self.active_ambient_cover_urls();
+            let mut req = self.requested_covers.borrow_mut();
+            evict_oldest_cover_paths(
+                &mut self.cover_paths,
+                &mut self.cover_ambients,
+                &mut self.cover_path_order,
+                &mut req,
+                |k| protected.contains(k),
+            );
+        }
+        self.cover_paths.insert(url.clone(), path);
+        self.cover_path_order.push_back(url);
+    }
+
     pub(super) fn track_at_source(&self, source: TrackSource, idx: usize) -> Option<Track> {
         match source {
             TrackSource::LikedAll => self.ui.liked_tracks.get(idx).cloned(),
@@ -179,11 +370,19 @@ impl NoctuneApp {
                 self.profile_refreshing = false;
                 self.active_field = ActiveField::None;
                 self.holiday_tree_synced_after_auth = false;
-                self.request_cover(acc.avatar_url());
+                let avatar = acc.avatar_url();
+                self.request_cover(avatar.clone());
+                if let Some(ref u) = avatar {
+                    self.ensure_ambient_for_url(u, cx);
+                }
             }
             CoreNotification::AccountUpdated(acc) => {
                 self.profile_refreshing = false;
-                self.request_cover(acc.avatar_url());
+                let avatar = acc.avatar_url();
+                self.request_cover(avatar.clone());
+                if let Some(ref u) = avatar {
+                    self.ensure_ambient_for_url(u, cx);
+                }
                 self.show_toast("Данные аккаунта и Плюса обновлены");
             }
             CoreNotification::AccountUpdateFailed(err) => {
@@ -602,18 +801,44 @@ impl NoctuneApp {
                     self.artist_popular_loading = false;
                     self.detail_error = None;
                     self.artist_fetched_at = Some(Instant::now());
-                    self.request_cover(a.artist.cover_url(300));
-                    self.prefetch_tracks(&a.popular_tracks, 15);
-                    for alb in a.last_releases.iter().take(4) {
-                        self.request_cover(alb.cover_url(300));
-                    }
-                    for alb in a.albums.iter().take(24) {
-                        self.request_cover(alb.cover_url(200));
-                    }
+                    let cover_300 = a.artist.cover_url(300);
+                    let track_covers: Vec<Option<String>> = a
+                        .popular_tracks
+                        .iter()
+                        .take(15)
+                        .map(|t| t.cover_url(100))
+                        .collect();
+                    let last_release_covers: Vec<Option<String>> = a
+                        .last_releases
+                        .iter()
+                        .take(4)
+                        .map(|alb| alb.cover_url(300))
+                        .collect();
+                    let album_covers: Vec<Option<String>> = a
+                        .albums
+                        .iter()
+                        .take(24)
+                        .map(|alb| alb.cover_url(200))
+                        .collect();
                     let need_rating_refresh = self.artist_album_sort == ArtistAlbumSort::Popular
                         && a.albums_pager.as_ref().is_some_and(|p| p.has_more());
                     let artist_id = a.artist.id.clone();
+                    // Commit detail BEFORE requesting covers so synchronous/cached CoverReady
+                    // sees `artist_detail` in `is_ambient_cover_url`.
                     self.artist_detail = Some(a);
+                    self.request_cover(cover_300.clone());
+                    if let Some(ref u) = cover_300 {
+                        self.ensure_ambient_for_url(u, cx);
+                    }
+                    for u in track_covers {
+                        self.request_cover(u);
+                    }
+                    for u in last_release_covers {
+                        self.request_cover(u);
+                    }
+                    for u in album_covers {
+                        self.request_cover(u);
+                    }
                     if need_rating_refresh {
                         self.artist_popular_loading = true;
                         let c = self.core.clone();
@@ -720,10 +945,21 @@ impl NoctuneApp {
                 if matches!(&self.page, Page::Album(id) if id == &alb.id) {
                     self.detail_loading = false;
                     self.detail_error = None;
-                    self.request_cover(alb.cover_url(300));
-                    let trs = alb.all_tracks();
-                    self.prefetch_tracks(&trs, 24);
+                    let cover_300 = alb.cover_url(300);
+                    let track_covers: Vec<Option<String>> = alb
+                        .all_tracks()
+                        .into_iter()
+                        .take(24)
+                        .map(|t| t.cover_url(100))
+                        .collect();
                     self.album_detail = Some(alb);
+                    self.request_cover(cover_300.clone());
+                    if let Some(ref u) = cover_300 {
+                        self.ensure_ambient_for_url(u, cx);
+                    }
+                    for u in track_covers {
+                        self.request_cover(u);
+                    }
                 }
             }
             CoreNotification::AlbumLoadFailed { album_id, error } => {
@@ -736,11 +972,23 @@ impl NoctuneApp {
                 if matches!(&self.page, Page::Playlist { owner_uid, kind } if *owner_uid == pl.owner_uid() && *kind == pl.kind) {
                     self.detail_loading = false;
                     self.detail_error = None;
-                    self.request_cover(pl.cover_url(300));
-                    let trs: Vec<Track> = pl.tracks.iter().filter_map(|e| e.track.clone()).collect();
-                    self.prefetch_tracks(&trs, 24);
+                    let cover_300 = pl.cover_url(300);
+                    let track_covers: Vec<Option<String>> = pl
+                        .tracks
+                        .iter()
+                        .filter_map(|e| e.track.as_ref())
+                        .take(24)
+                        .map(|t| t.cover_url(100))
+                        .collect();
                     self.playlist_rename_input = pl.title.clone();
                     self.playlist_detail = Some(pl);
+                    self.request_cover(cover_300.clone());
+                    if let Some(ref u) = cover_300 {
+                        self.ensure_ambient_for_url(u, cx);
+                    }
+                    for u in track_covers {
+                        self.request_cover(u);
+                    }
                 }
             }
             CoreNotification::PlaylistLoadFailed {
@@ -862,34 +1110,13 @@ impl NoctuneApp {
             }
             CoreNotification::CoverReady { url, path } => {
                 if self.cover_paths.get(&url) == Some(&path) {
+                    if self.is_ambient_cover_url(&url) && !self.cover_ambients.contains_key(&url) {
+                        self.ensure_ambient_for_url(&url, cx);
+                    }
                     return;
                 }
-                if self.cover_paths.len() >= 512 {
-                    let keep: Vec<String> = self
-                        .cover_paths
-                        .keys()
-                        .filter(|k| self.is_ambient_cover_url(k))
-                        .cloned()
-                        .collect();
-                    self.cover_paths.retain(|k, _| keep.iter().any(|x| x == k));
-                    self.cover_ambients.retain(|k, _| keep.iter().any(|x| x == k));
-                    self.requested_covers.borrow_mut().clear();
-                }
-                self.cover_paths.insert(url.clone(), path.clone());
-                if self.is_ambient_cover_url(&url) && !self.cover_ambients.contains_key(&url) {
-                    let sample = cx.background_executor().spawn(async move {
-                        (theme::sample_ambient_color(&path), path)
-                    });
-                    cx.spawn(async move |this, cx| {
-                        let (Some(color), path) = sample.await else { return };
-                        let _ = this.update(cx, |this, cx| {
-                            if this.cover_paths.get(&url) == Some(&path) {
-                                this.cover_ambients.insert(url, color);
-                                cx.notify();
-                            }
-                        });
-                    }).detach();
-                }
+                self.insert_cover_path(url.clone(), path);
+                self.ensure_ambient_for_url(&url, cx);
             }
             CoreNotification::DownloadProgress { .. } => {}
             CoreNotification::YnisonUpdated(snap) => {
@@ -903,8 +1130,15 @@ impl NoctuneApp {
                 if self.update_banner_dismissed_ver.as_deref() != Some(info.version.as_str()) {
                     self.update_banner_dismissed_ver = None;
                 }
-                self.show_toast(format!("Вышла новая версия Noctune v{}", info.version));
-                self.toast_ttl_secs = 6.5;
+                if should_notify_update_toast(
+                    &info.version,
+                    self.last_notified_update_ver.as_deref(),
+                    self.update_banner_dismissed_ver.as_deref(),
+                ) {
+                    self.last_notified_update_ver = Some(info.version.clone());
+                    self.show_toast(format!("Вышла новая версия Noctune v{}", info.version));
+                    self.toast_ttl_secs = 6.5;
+                }
                 self.available_update = Some(info);
             }
             CoreNotification::UpdatePendingBuild(ver) => {
@@ -995,9 +1229,23 @@ impl NoctuneApp {
                     self.detail_loading = false;
                     self.artist_refreshing = false;
                     self.detail_error = None;
+                    if let Some(u) = self
+                        .artist_detail
+                        .as_ref()
+                        .and_then(|a| a.artist.cover_url(300))
+                    {
+                        self.ensure_ambient_for_url(&u, cx);
+                    }
                 } else if same {
                     self.detail_loading = false;
                     self.detail_error = None;
+                    if let Some(u) = self
+                        .artist_detail
+                        .as_ref()
+                        .and_then(|a| a.artist.cover_url(300))
+                    {
+                        self.ensure_ambient_for_url(&u, cx);
+                    }
                     if !self.artist_refreshing {
                         self.artist_refreshing = true;
                         self.rt.spawn(async move { c.load_artist(id).await });
@@ -1024,6 +1272,9 @@ impl NoctuneApp {
                 if already {
                     self.detail_loading = false;
                     self.detail_error = None;
+                    if let Some(u) = self.album_detail.as_ref().and_then(|a| a.cover_url(300)) {
+                        self.ensure_ambient_for_url(&u, cx);
+                    }
                 } else {
                     self.detail_loading = true;
                     self.detail_error = None;
@@ -1040,6 +1291,13 @@ impl NoctuneApp {
                 if already {
                     self.detail_loading = false;
                     self.detail_error = None;
+                    if let Some(u) = self
+                        .playlist_detail
+                        .as_ref()
+                        .and_then(|p| p.cover_url(300))
+                    {
+                        self.ensure_ambient_for_url(&u, cx);
+                    }
                 } else {
                     self.detail_loading = true;
                     self.detail_error = None;
@@ -1120,6 +1378,11 @@ impl NoctuneApp {
                 }
                 if self.module_jam_url_input.is_empty() && !m.jam_last_url.is_empty() {
                     self.module_jam_url_input = m.jam_last_url.clone();
+                }
+            }
+            Page::Profile => {
+                if let Some(u) = self.ui.account.as_ref().and_then(|a| a.avatar_url()) {
+                    self.ensure_ambient_for_url(&u, cx);
                 }
             }
             _ => {}
@@ -2045,6 +2308,28 @@ impl NoctuneApp {
         let key = key_lower.as_str();
         let cmd = ks.modifiers.control || ks.modifiers.platform;
 
+        match classify_cat_rage_key(
+            self.garland.cat_rage(),
+            key,
+            ks.modifiers.control,
+            ks.modifiers.platform,
+            ks.modifiers.alt,
+        ) {
+            RageKeyAction::PassThrough => {}
+            RageKeyAction::Quit => {
+                self.core.save_session_now();
+                cx.quit();
+                return;
+            }
+            RageKeyAction::Appease => {
+                self.garland.appease_cat();
+                self.show_toast("Кот принял рыбку и починил интерфейс");
+                cx.notify();
+                return;
+            }
+            RageKeyAction::Block => return,
+        }
+
         // macOS standard Cmd+Q / Cmd+H / Cmd+W (including Russian layout equivalents)
         if ks.modifiers.platform && !ks.modifiers.control && !ks.modifiers.alt {
             match key {
@@ -2564,5 +2849,135 @@ impl NoctuneApp {
             last_sync_summary: prev.last_sync_summary,
         }
     }
+}
 
+#[cfg(test)]
+mod tests {
+    use super::{
+        COVER_PATH_CAP, COVER_PATH_EVICT_BATCH, RageKeyAction, classify_cat_rage_key,
+        evict_oldest_cover_paths, should_notify_update_toast,
+    };
+    use crate::garland::CatRage;
+    use gpui::rgb;
+    use std::collections::{HashMap, HashSet, VecDeque};
+    use std::path::PathBuf;
+
+    #[test]
+    fn cover_path_eviction_is_soft_fifo_and_preserves_ambient_urls() {
+        let mut paths = HashMap::new();
+        let mut ambients = HashMap::new();
+        let mut order = VecDeque::new();
+        let mut requested = HashSet::new();
+        for i in 0..COVER_PATH_CAP {
+            let url = format!("https://avatars.yandex.net/cover/{i}/100x100");
+            paths.insert(url.clone(), PathBuf::from(format!("/tmp/c_{i}.jpg")));
+            order.push_back(url.clone());
+            requested.insert(url);
+        }
+        let protected = "https://avatars.yandex.net/cover/0/100x100";
+        ambients.insert(protected.to_string(), rgb(0x336699).into());
+
+        evict_oldest_cover_paths(
+            &mut paths,
+            &mut ambients,
+            &mut order,
+            &mut requested,
+            |k| k == protected,
+        );
+
+        assert_eq!(paths.len(), COVER_PATH_CAP - COVER_PATH_EVICT_BATCH);
+        assert!(paths.contains_key(protected));
+        assert!(ambients.contains_key(protected));
+        assert!(requested.contains(protected));
+        // Oldest non-protected keys 1..=128 should have been evicted while newer keys remain.
+        assert!(!paths.contains_key("https://avatars.yandex.net/cover/1/100x100"));
+        assert!(!requested.contains("https://avatars.yandex.net/cover/1/100x100"));
+        assert!(paths.contains_key("https://avatars.yandex.net/cover/511/100x100"));
+        assert!(requested.contains("https://avatars.yandex.net/cover/511/100x100"));
+    }
+
+    #[test]
+    fn update_toast_does_not_repeat_for_notified_or_dismissed_version() {
+        assert!(should_notify_update_toast("1.5.0", None, None));
+        assert!(!should_notify_update_toast("1.5.0", Some("1.5.0"), None));
+        assert!(!should_notify_update_toast("1.5.0", None, Some("1.5.0")));
+        assert!(should_notify_update_toast("1.6.0", Some("1.5.0"), Some("1.5.0")));
+    }
+
+    #[test]
+    fn cat_rage_blocks_navigation_and_media_hotkeys_but_allows_exit_and_recovery() {
+        assert_eq!(
+            classify_cat_rage_key(CatRage::Calm, "space", false, false, false),
+            RageKeyAction::PassThrough
+        );
+
+        let slashing = CatRage::Slashing {
+            elapsed: 0.4,
+            seed: 42,
+        };
+        assert_eq!(
+            classify_cat_rage_key(slashing, "q", false, true, false),
+            RageKeyAction::Quit
+        );
+        assert_eq!(
+            classify_cat_rage_key(slashing, "f4", false, false, true),
+            RageKeyAction::Quit
+        );
+        for (key, ctrl, platform, alt) in [
+            ("space", false, false, false),
+            ("k", true, false, false),
+            ("f", true, false, false),
+            ("f11", false, false, false),
+            ("left", false, false, true),
+            ("right", false, false, false),
+            ("m", false, false, false),
+            ("l", false, false, false),
+            ("enter", false, false, false),
+            ("escape", false, false, false),
+        ] {
+            assert_eq!(
+                classify_cat_rage_key(slashing, key, ctrl, platform, alt),
+                RageKeyAction::Block,
+                "key {key} should be blocked during Slashing"
+            );
+        }
+
+        let shattered_early = CatRage::Shattered {
+            elapsed: 0.05,
+            seed: 42,
+        };
+        assert_eq!(
+            classify_cat_rage_key(shattered_early, "enter", false, false, false),
+            RageKeyAction::Block
+        );
+
+        let shattered_ready = CatRage::Shattered {
+            elapsed: 0.5,
+            seed: 42,
+        };
+        assert_eq!(
+            classify_cat_rage_key(shattered_ready, "enter", false, false, false),
+            RageKeyAction::Appease
+        );
+        assert_eq!(
+            classify_cat_rage_key(shattered_ready, "escape", false, false, false),
+            RageKeyAction::Appease
+        );
+        assert_eq!(
+            classify_cat_rage_key(shattered_ready, "q", false, true, false),
+            RageKeyAction::Quit
+        );
+        assert_eq!(
+            classify_cat_rage_key(shattered_ready, "f4", false, false, true),
+            RageKeyAction::Quit
+        );
+        assert_eq!(
+            classify_cat_rage_key(shattered_ready, "space", false, false, false),
+            RageKeyAction::Block
+        );
+        assert_eq!(
+            classify_cat_rage_key(shattered_ready, "k", true, false, false),
+            RageKeyAction::Block
+        );
+    }
 }
