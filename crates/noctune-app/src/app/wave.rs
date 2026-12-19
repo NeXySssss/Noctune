@@ -26,6 +26,78 @@ fn station_category_label(item_type: &str) -> &'static str {
     }
 }
 
+/// Choose a responsive column count for "Моя волна на двоих" cards so every card has enough
+/// horizontal room for all primary + utility buttons without overflowing its border.
+fn multivibe_grid_cols(center_w: f32, ui_scale: f32, room_count: usize) -> usize {
+    if room_count <= 1 {
+        return 1;
+    }
+    let scale = ui_scale.clamp(0.75, 1.50);
+    let avail_w = (center_w - 96.0 * scale).max(220.0);
+    let gap = 10.0 * scale;
+    // Fixed icon buttons (🔗, ✎, 🗑) + scaled primary CTA buttons ("Слушать", "Вместе (Jam)").
+    let min_card_w = (116.0 + 232.0 * scale).max(310.0);
+    let max_fit = (((avail_w + gap) / (min_card_w + gap)).floor() as usize).clamp(1, 4);
+    let cols = max_fit.min(room_count);
+    // For 4 rooms on standard desktop widths where only 3 fit per row, prefer a balanced 2×2 grid
+    // over a 3+1 layout with two empty trailing slots.
+    if room_count == 4 && cols == 3 {
+        2
+    } else {
+        cols
+    }
+}
+
+/// Strip redundant transport prefixes from `jam.status` when the Jam banner already displays
+/// the corresponding transport badge and participant count.
+fn jam_banner_status_detail(jam: &noctune_core::JamSnapshot) -> Option<String> {
+    let raw = jam.status.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    match jam.transport {
+        noctune_core::JamTransport::HybridP2p => {
+            if let Some(rest) = raw.strip_prefix("Прямое соединение") {
+                let rest = rest.trim();
+                if rest.is_empty() {
+                    return None;
+                }
+                // Host format: "Прямое соединение (N)" — redundant with the "Прямая связь" badge
+                // and "участников: N". Only surface a split when some peers aren't direct P2P.
+                if rest.starts_with('(') && rest.ends_with(')') {
+                    return if jam.p2p_peers > 0 && jam.p2p_peers < jam.peer_count {
+                        Some(format!("напрямую: {}/{}", jam.p2p_peers, jam.peer_count))
+                    } else {
+                        None
+                    };
+                }
+                // Guest format: "Прямое соединение · 18 мс" -> keep only the useful latency suffix.
+                let detail = rest.trim_start_matches(['·', '-', '—', ':']).trim();
+                return if detail.is_empty() {
+                    None
+                } else {
+                    Some(detail.to_string())
+                };
+            }
+            Some(raw.to_string())
+        }
+        noctune_core::JamTransport::LanWs => {
+            if let Some(rest) = raw.strip_prefix("Локальная сеть") {
+                let detail = rest.trim().trim_start_matches(['·', '-', '—', ':']).trim();
+                return if detail.is_empty() {
+                    None
+                } else {
+                    Some(detail.to_string())
+                };
+            }
+            Some(raw.to_string())
+        }
+        noctune_core::JamTransport::HybridNostr | noctune_core::JamTransport::Off => {
+            Some(raw.to_string())
+        }
+    }
+}
+
 impl NoctuneApp {
     /// Assemble the final multi-seed vector from base anchor + selected chips.
     fn collect_constructor_seeds(&self) -> Vec<String> {
@@ -544,7 +616,8 @@ impl NoctuneApp {
         };
 
         // ── 02b. Official "My Wave for Two" (Multivibe /wave/rooms) ──
-        let multivibe_block = self.render_wave_multivibe_block(accent, surface, surface_2, cx);
+        let multivibe_block =
+            self.render_wave_multivibe_block(center_w, accent, surface, surface_2, cx);
 
         // ── 03. Unified Presets & Recents Strip (2px Underline Tabs) ──
         let presets_block = self.render_wave_presets_block(accent, surface, surface_2, cx);
@@ -2567,6 +2640,7 @@ impl NoctuneApp {
     /// Official Yandex Music "Моя волна на двоих" (`GET/POST/PUT /wave/rooms`).
     fn render_wave_multivibe_block(
         &self,
+        center_w: f32,
         accent: Hsla,
         surface: Hsla,
         surface_2: Hsla,
@@ -2585,6 +2659,7 @@ impl NoctuneApp {
             .gap_3()
             .child(
                 div()
+                    .min_w_0()
                     .flex()
                     .flex_col()
                     .gap_0p5()
@@ -2687,7 +2762,8 @@ impl NoctuneApp {
                 div()
                     .id("mv_join_input")
                     .flex_1()
-                    .min_w(px(220.))
+                    .min_w(px(180.))
+                    .max_w_full()
                     .h(px(32.))
                     .px_3()
                     .rounded(px(7.))
@@ -2795,10 +2871,11 @@ impl NoctuneApp {
             };
             let share_code = jam.room_url.clone();
             let copy_code = share_code.clone();
-            let status_s = jam.status.clone();
+            let status_detail = jam_banner_status_detail(jam);
             Some(
                 div()
                     .w_full()
+                    .overflow_hidden()
                     .px_3()
                     .py_2()
                     .rounded(px(9.))
@@ -2812,6 +2889,8 @@ impl NoctuneApp {
                     .gap_2()
                     .child(
                         div()
+                            .min_w_0()
+                            .max_w_full()
                             .flex()
                             .flex_wrap()
                             .items_center()
@@ -2824,6 +2903,7 @@ impl NoctuneApp {
                                     .bg(theme::with_alpha(badge_col, 0.18))
                                     .flex()
                                     .items_center()
+                                    .flex_shrink_0()
                                     .text_size(px(10.5))
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(badge_col)
@@ -2838,18 +2918,22 @@ impl NoctuneApp {
                                     .whitespace_nowrap()
                                     .child(role_lbl),
                             )
-                            .when(!status_s.is_empty(), |d| {
+                            .when_some(status_detail, |d, detail| {
                                 d.child(
                                     div()
+                                        .min_w_0()
                                         .text_xs()
                                         .text_color(theme::text_secondary())
-                                        .child(status_s),
+                                        .child(detail),
                                 )
                             }),
                     )
                     .child(
                         div()
+                            .min_w_0()
+                            .max_w_full()
                             .flex()
+                            .flex_wrap()
                             .items_center()
                             .gap_1p5()
                             .when(!share_code.is_empty(), |d| {
@@ -2857,6 +2941,8 @@ impl NoctuneApp {
                                     div()
                                         .id("mv_jam_copy_code")
                                         .h(px(26.))
+                                        .min_w_0()
+                                        .max_w_full()
                                         .px_2p5()
                                         .rounded(px(6.))
                                         .bg(theme::bg_input())
@@ -2874,13 +2960,14 @@ impl NoctuneApp {
                                             this.show_toast("Код Jam-комнаты скопирован");
                                             cx.notify();
                                         }))
-                                        .child(icon(Icon::Link, 11.5, accent))
+                                        .child(icon(Icon::Link, 11.5, accent).flex_shrink_0())
                                         .child(
                                             div()
+                                                .min_w_0()
+                                                .truncate()
                                                 .text_xs()
                                                 .font_weight(FontWeight::BOLD)
                                                 .text_color(accent)
-                                                .whitespace_nowrap()
                                                 .child(share_code),
                                         ),
                                 )
@@ -2888,6 +2975,7 @@ impl NoctuneApp {
                                     div()
                                         .id("mv_jam_qr_btn")
                                         .h(px(26.))
+                                        .flex_shrink_0()
                                         .px_2p5()
                                         .rounded(px(6.))
                                         .bg(if self.jam_show_qr {
@@ -2923,6 +3011,7 @@ impl NoctuneApp {
                                 div()
                                     .id("mv_jam_stop_btn")
                                     .h(px(26.))
+                                    .flex_shrink_0()
                                     .px_2p5()
                                     .rounded(px(6.))
                                     .bg(theme::with_alpha(theme::danger_red(), 0.16))
@@ -2936,7 +3025,7 @@ impl NoctuneApp {
                                         this.core.stop_jam();
                                         cx.notify();
                                     }))
-                                    .child(icon(Icon::Close, 11.0, theme::white()))
+                                    .child(icon(Icon::Close, 11.0, theme::white()).flex_shrink_0())
                                     .child(
                                         div()
                                             .text_xs()
@@ -2957,6 +3046,7 @@ impl NoctuneApp {
                                     .w_full()
                                     .pt_2()
                                     .flex()
+                                    .flex_wrap()
                                     .items_center()
                                     .gap_3()
                                     .child(
@@ -2975,6 +3065,7 @@ impl NoctuneApp {
                                     .child(
                                         div()
                                             .flex_1()
+                                            .min_w(px(140.))
                                             .text_xs()
                                             .text_color(theme::text_secondary())
                                             .child("Отсканируй в Noctune на телефоне (Jam → Сканировать QR), чтобы мгновенно войти в комнату."),
@@ -3000,352 +3091,405 @@ impl NoctuneApp {
                     "Пока нет совместных волн — создай волну и отправь ссылку другу (шаг 1), а затем нажми «Вместе (Jam)» для живого синхрона (шаг 2)."
                 })
         } else {
-            let mut grid = div().flex().flex_wrap().gap_2p5();
-            for (ri, room) in rooms.iter().enumerate() {
-                let title = room.display_name();
-                let ready = room.is_ready();
-                let seeds = room.seeds().to_vec();
-                let is_this_room_active = self.ui.wave_active
-                    && !self.ui.wave_generative_active
-                    && !seeds.is_empty()
-                    && self.active_wave_seeds.len() == seeds.len()
-                    && seeds.iter().all(|s| self.active_wave_seeds.contains(s));
-                let is_playing_this = is_this_room_active && self.ui.is_playing;
-                let avatars = room.avatar_urls(100);
-                let first_av = avatars.first().cloned();
-                let second_av = avatars.get(1).cloned();
-                let status_txt = if is_playing_this {
-                    "Сейчас играет".to_string()
-                } else if ready {
-                    "Волна на двоих · готова".to_string()
-                } else {
-                    "Ожидает друга — отправь ссылку".to_string()
-                };
+            let cols = multivibe_grid_cols(center_w, self.ui_scale, rooms.len());
+            let mut rows_col = div().w_full().flex().flex_col().gap_2p5();
+            for (row_i, chunk) in rooms.chunks(cols).enumerate() {
+                let mut row = div().w_full().flex().items_stretch().gap_2p5();
+                for (ci, room) in chunk.iter().enumerate() {
+                    let ri = row_i * cols + ci;
+                    let title = room.display_name();
+                    let ready = room.is_ready();
+                    let seeds = room.seeds().to_vec();
+                    let is_this_room_active = self.ui.wave_active
+                        && !self.ui.wave_generative_active
+                        && !seeds.is_empty()
+                        && self.active_wave_seeds.len() == seeds.len()
+                        && seeds.iter().all(|s| self.active_wave_seeds.contains(s));
+                    let is_playing_this = is_this_room_active && self.ui.is_playing;
+                    let avatars = room.avatar_urls(100);
+                    let first_av = avatars.first().cloned();
+                    let second_av = avatars.get(1).cloned();
+                    let status_txt = if is_playing_this {
+                        "Сейчас играет".to_string()
+                    } else if ready {
+                        "Волна на двоих · готова".to_string()
+                    } else {
+                        "Ожидает друга — отправь ссылку".to_string()
+                    };
 
-                let av_stack = div()
-                    .flex()
-                    .items_center()
-                    .flex_shrink_0()
-                    .child(
-                        div()
-                            .size(self.spx(36.))
-                            .rounded_full()
-                            .overflow_hidden()
-                            .border_2()
-                            .border_color(surface)
-                            .bg(theme::with_alpha(accent, 0.16))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(if first_av.is_some() {
-                                self.cover_img(first_av.clone(), 34.0, 17.0).into_any_element()
-                            } else {
-                                icon(Icon::Artist, self.s(15.0), accent).into_any_element()
-                            }),
-                    )
-                    .child(
-                        div()
-                            .ml(self.spx(-10.))
-                            .size(self.spx(36.))
-                            .rounded_full()
-                            .overflow_hidden()
-                            .border_2()
-                            .border_color(surface)
-                            .bg(theme::bg_chip())
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(if second_av.is_some() {
-                                self.cover_img(second_av, 34.0, 17.0).into_any_element()
-                            } else {
-                                icon(Icon::Plus, self.s(13.0), theme::text_muted())
-                                    .into_any_element()
-                            }),
-                    );
-
-                let invite_url = room.invite_url();
-                let room_id_rename = room.id.clone();
-                let room_title_rename = title.clone();
-                let room_id_exit = room.id.clone();
-                let room_title_exit = title.clone();
-                let confirming_exit =
-                    self.confirm_exit_multivibe.as_deref() == Some(room.id.as_str());
-                let play_title = title.clone();
-                let play_seeds = seeds.clone();
-                let play_cov = first_av.clone();
-                let jam_title = title.clone();
-                let jam_seeds = seeds.clone();
-                let jam_cov = first_av;
-
-                let mut card_actions = div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_1p5()
-                    .flex_shrink_0();
-                if ready {
-                    card_actions = card_actions
+                    let av_stack = div()
+                        .flex()
+                        .items_center()
+                        .flex_shrink_0()
                         .child(
                             div()
-                                .id(SharedString::from(format!("mv_play_{ri}")))
-                                .h(px(28.))
-                                .px_2p5()
-                                .rounded(px(7.))
-                                .bg(accent)
-                                .hover(move |s| s.bg(accent_hover))
-                                .active(|s| s.opacity(0.78))
-                                .cursor_pointer()
+                                .size(self.spx(36.))
+                                .rounded_full()
+                                .overflow_hidden()
+                                .border_2()
+                                .border_color(surface)
+                                .bg(theme::with_alpha(accent, 0.16))
                                 .flex()
                                 .items_center()
-                                .gap_1()
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    if is_this_room_active {
-                                        this.core.toggle_play_pause();
-                                        cx.notify();
-                                    } else {
-                                        this.start_wave_full(
-                                            play_seeds.clone(),
-                                            play_title.clone(),
-                                            Some("Моя волна на двоих".into()),
-                                            play_cov.clone(),
-                                            cx,
-                                        );
-                                    }
-                                }))
-                                .child(icon(
-                                    if is_playing_this { Icon::Pause } else { Icon::Play },
-                                    11.0,
-                                    ink,
-                                ))
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(ink)
-                                        .whitespace_nowrap()
-                                        .child(if is_playing_this { "Пауза" } else { "Слушать" }),
-                                ),
+                                .justify_center()
+                                .child(if first_av.is_some() {
+                                    self.cover_img(first_av.clone(), 34.0, 17.0).into_any_element()
+                                } else {
+                                    icon(Icon::Artist, self.s(15.0), accent).into_any_element()
+                                }),
                         )
                         .child(
                             div()
-                                .id(SharedString::from(format!("mv_jam_{ri}")))
-                                .h(px(28.))
-                                .px_2p5()
+                                .ml(self.spx(-10.))
+                                .size(self.spx(36.))
+                                .rounded_full()
+                                .overflow_hidden()
+                                .border_2()
+                                .border_color(surface)
+                                .bg(theme::bg_chip())
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(if second_av.is_some() {
+                                    self.cover_img(second_av, 34.0, 17.0).into_any_element()
+                                } else {
+                                    icon(Icon::Plus, self.s(13.0), theme::text_muted())
+                                        .into_any_element()
+                                }),
+                        );
+
+                    let invite_url = room.invite_url();
+                    let room_id_rename = room.id.clone();
+                    let room_title_rename = title.clone();
+                    let room_id_exit = room.id.clone();
+                    let room_title_exit = title.clone();
+                    let confirming_exit =
+                        self.confirm_exit_multivibe.as_deref() == Some(room.id.as_str());
+                    let play_title = title.clone();
+                    let play_seeds = seeds.clone();
+                    let play_cov = first_av.clone();
+                    let jam_title = title.clone();
+                    let jam_seeds = seeds.clone();
+                    let jam_cov = first_av;
+
+                    let primary_actions = if ready {
+                        Some(
+                            div()
+                                .min_w_0()
+                                .max_w_full()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_1p5()
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!("mv_play_{ri}")))
+                                        .h(px(28.))
+                                        .flex_shrink_0()
+                                        .px_2p5()
+                                        .rounded(px(7.))
+                                        .bg(accent)
+                                        .hover(move |s| s.bg(accent_hover))
+                                        .active(|s| s.opacity(0.78))
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if is_this_room_active {
+                                                this.core.toggle_play_pause();
+                                                cx.notify();
+                                            } else {
+                                                this.start_wave_full(
+                                                    play_seeds.clone(),
+                                                    play_title.clone(),
+                                                    Some("Моя волна на двоих".into()),
+                                                    play_cov.clone(),
+                                                    cx,
+                                                );
+                                            }
+                                        }))
+                                        .child(
+                                            icon(
+                                                if is_playing_this {
+                                                    Icon::Pause
+                                                } else {
+                                                    Icon::Play
+                                                },
+                                                11.0,
+                                                ink,
+                                            )
+                                            .flex_shrink_0(),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(ink)
+                                                .whitespace_nowrap()
+                                                .child(if is_playing_this {
+                                                    "Пауза"
+                                                } else {
+                                                    "Слушать"
+                                                }),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!("mv_jam_{ri}")))
+                                        .h(px(28.))
+                                        .flex_shrink_0()
+                                        .px_2p5()
+                                        .rounded(px(7.))
+                                        .bg(theme::with_alpha(accent, 0.16))
+                                        .border_1()
+                                        .border_color(theme::with_alpha(accent, 0.36))
+                                        .hover(|s| s.bg(theme::with_alpha(accent, 0.26)))
+                                        .active(|s| s.opacity(0.78))
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            // Auto-enable Noctune Jam if disabled so 1-click "Вместе" just works.
+                                            if !this.ui.settings.modules.jam_enabled {
+                                                this.ui.settings.modules.jam_enabled = true;
+                                                this.core.mutate_modules(|m| m.jam_enabled = true);
+                                            }
+                                            if is_this_room_active {
+                                                if !is_playing_this {
+                                                    this.core.play();
+                                                }
+                                            } else {
+                                                this.start_wave_full(
+                                                    jam_seeds.clone(),
+                                                    jam_title.clone(),
+                                                    Some("Моя волна на двоих".into()),
+                                                    jam_cov.clone(),
+                                                    cx,
+                                                );
+                                            }
+                                            let code = if this.ui.jam.role
+                                                == noctune_core::JamRole::Host
+                                                && !this.ui.jam.room_url.is_empty()
+                                            {
+                                                Some(this.ui.jam.room_url.clone())
+                                            } else {
+                                                this.core.start_jam_host()
+                                            };
+                                            if let Some(code) = code {
+                                                cx.write_to_clipboard(
+                                                    gpui::ClipboardItem::new_string(code.clone()),
+                                                );
+                                                this.show_toast(format!(
+                                                    "Волна + Jam! Код {code} скопирован — отправь другу"
+                                                ));
+                                            }
+                                            cx.notify();
+                                        }))
+                                        .child(icon(Icon::Wave, 11.5, accent).flex_shrink_0())
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(accent)
+                                                .whitespace_nowrap()
+                                                .child("Вместе (Jam)"),
+                                        ),
+                                ),
+                        )
+                    } else {
+                        None
+                    };
+
+                    let util_actions = div()
+                        .max_w_full()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_1()
+                        .flex_shrink_0()
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("mv_copy_{ri}")))
+                                .size(px(28.))
+                                .flex_shrink_0()
                                 .rounded(px(7.))
-                                .bg(theme::with_alpha(accent, 0.16))
-                                .border_1()
-                                .border_color(theme::with_alpha(accent, 0.36))
-                                .hover(|s| s.bg(theme::with_alpha(accent, 0.26)))
-                                .active(|s| s.opacity(0.78))
+                                .bg(surface_2)
+                                .hover(|s| s.bg(theme::bg_chip_hover()))
                                 .cursor_pointer()
                                 .flex()
                                 .items_center()
-                                .gap_1()
+                                .justify_center()
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    // Auto-enable Noctune Jam if disabled so 1-click "Вместе" just works.
-                                    if !this.ui.settings.modules.jam_enabled {
-                                        this.ui.settings.modules.jam_enabled = true;
-                                        this.core.mutate_modules(|m| m.jam_enabled = true);
-                                    }
-                                    if is_this_room_active {
-                                        if !is_playing_this {
-                                            this.core.play();
-                                        }
+                                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                        invite_url.clone(),
+                                    ));
+                                    this.show_toast("Ссылка на волну скопирована");
+                                    cx.notify();
+                                }))
+                                .child(icon(Icon::Link, 12.5, theme::text_secondary())),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("mv_ren_{ri}")))
+                                .size(px(28.))
+                                .flex_shrink_0()
+                                .rounded(px(7.))
+                                .bg(surface_2)
+                                .hover(|s| s.bg(theme::bg_chip_hover()))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.open_input_modal(
+                                        InputModal::RenameMultivibeRoom {
+                                            room_id: room_id_rename.clone(),
+                                        },
+                                        room_title_rename.clone(),
+                                        window,
+                                        cx,
+                                    );
+                                }))
+                                .child(icon(Icon::Edit, 12.5, theme::text_secondary())),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("mv_exit_{ri}")))
+                                .h(px(28.))
+                                .flex_shrink_0()
+                                .when(confirming_exit, |d| d.px_2p5().bg(theme::danger_red()))
+                                .when(!confirming_exit, |d| {
+                                    d.w(px(28.))
+                                        .bg(theme::with_alpha(theme::danger_red(), 0.14))
+                                })
+                                .rounded(px(7.))
+                                .hover(move |s| {
+                                    s.bg(if confirming_exit {
+                                        theme::danger_red()
                                     } else {
-                                        this.start_wave_full(
-                                            jam_seeds.clone(),
-                                            jam_title.clone(),
-                                            Some("Моя волна на двоих".into()),
-                                            jam_cov.clone(),
-                                            cx,
-                                        );
-                                    }
-                                    let code = if this.ui.jam.role == noctune_core::JamRole::Host
-                                        && !this.ui.jam.room_url.is_empty()
+                                        theme::with_alpha(theme::danger_red(), 0.28)
+                                    })
+                                })
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if this.confirm_exit_multivibe.as_deref()
+                                        == Some(room_id_exit.as_str())
                                     {
-                                        Some(this.ui.jam.room_url.clone())
+                                        this.confirm_exit_multivibe = None;
+                                        let c = this.core.clone();
+                                        let rid = room_id_exit.clone();
+                                        this.rt
+                                            .spawn(async move { c.exit_multivibe_room(rid).await });
                                     } else {
-                                        this.core.start_jam_host()
-                                    };
-                                    if let Some(code) = code {
-                                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(
-                                            code.clone(),
-                                        ));
+                                        this.confirm_exit_multivibe = Some(room_id_exit.clone());
                                         this.show_toast(format!(
-                                            "Волна + Jam! Код {code} скопирован — отправь другу"
+                                            "Нажми «Точно?» ещё раз, чтобы выйти из «{room_title_exit}»"
                                         ));
                                     }
                                     cx.notify();
                                 }))
-                                .child(icon(Icon::Wave, 11.5, accent))
-                                .child(
+                                .child(if confirming_exit {
                                     div()
                                         .text_xs()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(accent)
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(theme::white())
                                         .whitespace_nowrap()
-                                        .child("Вместе (Jam)"),
-                                ),
+                                        .child("Точно?")
+                                        .into_any_element()
+                                } else {
+                                    icon(Icon::Trash, 12.0, theme::white()).into_any_element()
+                                }),
                         );
-                }
 
-                card_actions = card_actions
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("mv_copy_{ri}")))
-                            .size(px(28.))
-                            .rounded(px(7.))
-                            .bg(surface_2)
-                            .hover(|s| s.bg(theme::bg_chip_hover()))
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                cx.write_to_clipboard(gpui::ClipboardItem::new_string(
-                                    invite_url.clone(),
-                                ));
-                                this.show_toast("Ссылка на волну скопирована");
-                                cx.notify();
-                            }))
-                            .child(icon(Icon::Link, 12.5, theme::text_secondary())),
-                    )
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("mv_ren_{ri}")))
-                            .size(px(28.))
-                            .rounded(px(7.))
-                            .bg(surface_2)
-                            .hover(|s| s.bg(theme::bg_chip_hover()))
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.open_input_modal(
-                                    InputModal::RenameMultivibeRoom {
-                                        room_id: room_id_rename.clone(),
-                                    },
-                                    room_title_rename.clone(),
-                                    window,
-                                    cx,
-                                );
-                            }))
-                            .child(icon(Icon::Edit, 12.5, theme::text_secondary())),
-                    )
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("mv_exit_{ri}")))
-                            .h(px(28.))
-                            .when(confirming_exit, |d| d.px_2p5().bg(theme::danger_red()))
-                            .when(!confirming_exit, |d| {
-                                d.w(px(28.))
-                                    .bg(theme::with_alpha(theme::danger_red(), 0.14))
-                            })
-                            .rounded(px(7.))
-                            .hover(move |s| {
-                                s.bg(if confirming_exit {
-                                    theme::danger_red()
-                                } else {
-                                    theme::with_alpha(theme::danger_red(), 0.28)
-                                })
-                            })
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if this.confirm_exit_multivibe.as_deref()
-                                    == Some(room_id_exit.as_str())
-                                {
-                                    this.confirm_exit_multivibe = None;
-                                    let c = this.core.clone();
-                                    let rid = room_id_exit.clone();
-                                    this.rt.spawn(async move { c.exit_multivibe_room(rid).await });
-                                } else {
-                                    this.confirm_exit_multivibe = Some(room_id_exit.clone());
-                                    this.show_toast(format!(
-                                        "Нажми «Точно?» ещё раз, чтобы выйти из «{room_title_exit}»"
-                                    ));
-                                }
-                                cx.notify();
-                            }))
-                            .child(if confirming_exit {
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(theme::white())
-                                    .whitespace_nowrap()
-                                    .child("Точно?")
-                                    .into_any_element()
-                            } else {
-                                icon(Icon::Trash, 12.0, theme::white()).into_any_element()
-                            }),
-                    );
-
-                grid = grid.child(
-                    div()
-                        .id(SharedString::from(format!("mv_card_{ri}")))
-                        .flex_1()
-                        .min_w(px(260.))
-                        .p_3()
-                        .rounded(px(10.))
-                        .bg(theme::bg_recessed())
-                        .border_1()
-                        .border_color(if is_playing_this {
-                            theme::with_alpha(accent, 0.45)
-                        } else {
-                            theme::hairline()
-                        })
+                    let card_actions = div()
+                        .w_full()
+                        .min_w_0()
                         .flex()
                         .flex_wrap()
                         .items_center()
                         .justify_between()
-                        .gap_3()
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(self.spx(180.))
-                                .max_w_full()
-                                .flex()
-                                .items_center()
-                                .gap_2p5()
-                                .child(av_stack)
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .flex()
-                                        .flex_col()
-                                        .gap_0p5()
-                                        .child(
-                                            div()
-                                                .truncate()
-                                                .text_sm()
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(theme::white())
-                                                .child(title),
-                                        )
-                                        .child(
-                                            div()
-                                                .truncate()
-                                                .text_xs()
-                                                .text_color(if is_playing_this {
-                                                    accent
-                                                } else {
-                                                    theme::text_muted()
-                                                })
-                                                .child(status_txt),
-                                        ),
-                                ),
-                        )
-                        .child(card_actions),
-                );
+                        .gap_1p5()
+                        .when_some(primary_actions, |d, primary| d.child(primary))
+                        .child(util_actions);
+
+                    row = row.child(
+                        div()
+                            .id(SharedString::from(format!("mv_card_{ri}")))
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .p_3()
+                            .rounded(px(10.))
+                            .bg(theme::bg_recessed())
+                            .border_1()
+                            .border_color(if is_playing_this {
+                                theme::with_alpha(accent, 0.45)
+                            } else {
+                                theme::hairline()
+                            })
+                            .flex()
+                            .flex_col()
+                            .justify_between()
+                            .gap_2p5()
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2p5()
+                                    .child(av_stack)
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_0p5()
+                                            .child(
+                                                div()
+                                                    .w_full()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .text_sm()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(theme::white())
+                                                    .child(title),
+                                            )
+                                            .child(
+                                                div()
+                                                    .w_full()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .text_xs()
+                                                    .text_color(if is_playing_this {
+                                                        accent
+                                                    } else {
+                                                        theme::text_muted()
+                                                    })
+                                                    .child(status_txt),
+                                            ),
+                                    ),
+                            )
+                            .child(card_actions),
+                    );
+                }
+                for _ in chunk.len()..cols {
+                    row = row.child(div().flex_1().min_w_0());
+                }
+                rows_col = rows_col.child(row);
             }
-            grid
+            rows_col
         };
 
         div()
+            .w_full()
+            .overflow_hidden()
             .p_5()
             .rounded(px(12.))
             .bg(surface)
@@ -3388,5 +3532,124 @@ impl NoctuneApp {
         self.rt
             .spawn(async move { c.enter_multivibe_room(raw).await });
         cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use noctune_core::{JamRole, JamSnapshot, JamTransport};
+
+    #[test]
+    fn multivibe_grid_cols_prevents_cramped_four_column_cards_on_desktop() {
+        // Screenshot-like 1024-1300px center pane with 4 rooms must NOT pack 4 narrow cards per row
+        assert_eq!(multivibe_grid_cols(1024.0, 1.0, 4), 2);
+        assert_eq!(multivibe_grid_cols(1200.0, 1.0, 4), 2);
+        assert_eq!(multivibe_grid_cols(1300.0, 1.0, 4), 2);
+        // Ultrawide pane with ample room per card (>= 348px each) allows 4 columns
+        assert_eq!(multivibe_grid_cols(1600.0, 1.0, 4), 4);
+        // Narrow pane collapses cleanly to 1 column
+        assert_eq!(multivibe_grid_cols(560.0, 1.0, 4), 1);
+        assert_eq!(multivibe_grid_cols(360.0, 1.0, 4), 1);
+        // 3 rooms on 1200px uses 3 columns; 1 room always uses 1 column
+        assert_eq!(multivibe_grid_cols(1200.0, 1.0, 3), 3);
+        assert_eq!(multivibe_grid_cols(1600.0, 1.0, 1), 1);
+        assert_eq!(multivibe_grid_cols(1600.0, 1.0, 0), 1);
+        // Higher UI scale reduces column count proportionally
+        assert_eq!(multivibe_grid_cols(1600.0, 1.25, 4), 2);
+        assert_eq!(multivibe_grid_cols(900.0, 1.50, 4), 1);
+    }
+
+    #[test]
+    fn jam_banner_status_detail_removes_tautology_but_keeps_useful_diagnostics() {
+        // Exact screenshot case: badge "Прямая связь" + "Jam Хост · участников: 1" + "Прямое соединение (1)"
+        let host_all_p2p = JamSnapshot {
+            role: JamRole::Host,
+            transport: JamTransport::HybridP2p,
+            peer_count: 1,
+            p2p_peers: 1,
+            status: "Прямое соединение (1)".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(jam_banner_status_detail(&host_all_p2p), None);
+
+        // Partial P2P host keeps a concise non-redundant ratio
+        let host_partial_p2p = JamSnapshot {
+            role: JamRole::Host,
+            transport: JamTransport::HybridP2p,
+            peer_count: 3,
+            p2p_peers: 1,
+            status: "Прямое соединение (1)".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(
+            jam_banner_status_detail(&host_partial_p2p),
+            Some("напрямую: 1/3".to_string())
+        );
+
+        // Guest P2P with RTT keeps only latency, drops redundant "Прямое соединение"
+        let guest_p2p_rtt = JamSnapshot {
+            role: JamRole::Guest,
+            transport: JamTransport::HybridP2p,
+            peer_count: 1,
+            p2p_peers: 1,
+            status: "Прямое соединение · 18 мс".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(
+            jam_banner_status_detail(&guest_p2p_rtt),
+            Some("18 мс".to_string())
+        );
+
+        // Guest P2P without RTT drops redundant phrase completely
+        let guest_p2p_plain = JamSnapshot {
+            role: JamRole::Guest,
+            transport: JamTransport::HybridP2p,
+            peer_count: 1,
+            p2p_peers: 1,
+            status: "Прямое соединение".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(jam_banner_status_detail(&guest_p2p_plain), None);
+
+        // Guest via relay keeps useful path info
+        let guest_relay = JamSnapshot {
+            role: JamRole::Guest,
+            transport: JamTransport::HybridP2p,
+            peer_count: 1,
+            p2p_peers: 1,
+            status: "Через сервер · 42 мс".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(
+            jam_banner_status_detail(&guest_relay),
+            Some("Через сервер · 42 мс".to_string())
+        );
+
+        // LAN strips redundant "Локальная сеть · " prefix while preserving host:port
+        let lan_host = JamSnapshot {
+            role: JamRole::Host,
+            transport: JamTransport::LanWs,
+            peer_count: 2,
+            status: "Локальная сеть · 192.168.1.10:9876".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(
+            jam_banner_status_detail(&lan_host),
+            Some("192.168.1.10:9876".to_string())
+        );
+
+        // Nostr keeps status intact
+        let nostr_host = JamSnapshot {
+            role: JamRole::Host,
+            transport: JamTransport::HybridNostr,
+            peer_count: 0,
+            status: "Комната готова".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(
+            jam_banner_status_detail(&nostr_host),
+            Some("Комната готова".to_string())
+        );
     }
 }
