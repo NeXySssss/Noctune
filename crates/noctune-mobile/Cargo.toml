@@ -19,6 +19,12 @@ version_code = 43
 version_name = "0.8.1-m"
 min_sdk_version = 28
 
+[package.metadata.makepad.ios]
+info_plist = "packaging/ios/Info.plist"
+
+[build-dependencies]
+cc = "1"
+
 [dependencies]
 anyhow.workspace = true
 chrono.workspace = true

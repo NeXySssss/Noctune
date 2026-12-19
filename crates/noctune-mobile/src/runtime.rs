@@ -78,13 +78,13 @@ pub fn tokio_rt() -> &'static Runtime {
     TOKIO_RT.get_or_init(|| {
         let mut builder = tokio::runtime::Builder::new_multi_thread();
         builder.worker_threads(2);
-        #[cfg(target_os = "android")]
+        #[cfg(any(target_os = "android", target_os = "ios"))]
         {
             builder
                 .max_blocking_threads(2)
                 .thread_stack_size(1024 * 1024);
         }
-        #[cfg(not(target_os = "android"))]
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
         {
             builder.max_blocking_threads(4);
         }
@@ -184,6 +184,9 @@ pub fn ensure_core_started(storage_root: Option<PathBuf>) {
             crate::android_auto::notify_service_if_alive();
         });
     }
+
+    #[cfg(target_os = "ios")]
+    crate::ios_bridge::init_memory_warning_hook();
 
     let rt = tokio_rt();
     rt.spawn(async move {

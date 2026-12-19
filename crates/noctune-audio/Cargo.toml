@@ -34,5 +34,8 @@ ndarray = "0.15"
 pipewire = { version = "0.9", features = ["v0_3_49"] }
 libspa = "0.9"
 
+[build-dependencies]
+cc = "1"
+
 [lints]
 workspace = true

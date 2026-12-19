@@ -835,7 +835,7 @@ impl PlayerCore {
             self.play_current_index(start_playing).await;
             self.sync_mobile_browse_tree();
         } else {
-            #[cfg(target_os = "android")]
+            #[cfg(any(target_os = "android", target_os = "ios"))]
             if start_playing && self.rotor.read().is_none() {
                 let station = {
                     let st = self.state.read();

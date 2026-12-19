@@ -2034,7 +2034,7 @@ mod tests {
         assert_eq!(format_np_source(&st, false), "МОЯ ВОЛНА");
     }
 
-    #[cfg(not(target_os = "android"))]
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     #[test]
     fn now_playing_overlay_clears_cached_insets_on_rebake() {
         use super::NowPlayingOverlay;

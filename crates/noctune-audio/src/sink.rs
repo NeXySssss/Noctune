@@ -12,6 +12,8 @@ use std::sync::Arc;
 #[cfg(any(target_os = "android", test))]
 mod android_output;
 mod cpal_output;
+#[cfg(target_os = "ios")]
+pub mod ios_output;
 
 pub const SPECTRUM_BANDS: usize = 32;
 pub static OUTPUT_SHORT_BLOCKS: AtomicU64 = AtomicU64::new(0);
@@ -584,7 +586,7 @@ pub struct OutputShared {
     pub(crate) speed_bits: AtomicU32,
     pub eq_dirty: Mutex<Option<EqSettings>>,
     pub spectrum: [AtomicU32; SPECTRUM_BANDS],
-    #[cfg(not(target_os = "android"))]
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     spectrum_analyzer: Mutex<Box<SpectrumAnalyzer>>,
     beat_atomics: BeatAtomics,
     beat_tracker: Mutex<BeatTracker>,
@@ -610,7 +612,7 @@ impl OutputShared {
             speed_bits: AtomicU32::new(1.0f32.to_bits()),
             eq_dirty: Mutex::new(None),
             spectrum: std::array::from_fn(|_| AtomicU32::new(0)),
-            #[cfg(not(target_os = "android"))]
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
             spectrum_analyzer: Mutex::new(Box::new(SpectrumAnalyzer::new(OUTPUT_SAMPLE_RATE))),
             beat_atomics: BeatAtomics::new(),
             beat_tracker: Mutex::new(BeatTracker::new(OUTPUT_SAMPLE_RATE)),
@@ -624,12 +626,12 @@ impl OutputShared {
         self.sink_wake.1.notify_all();
     }
 
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", target_os = "ios"))]
     pub(crate) fn prepare_sink_wait(&self) {
         *self.sink_wake.0.lock() = false;
     }
 
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", target_os = "ios"))]
     pub(crate) fn wait_sink_if_not_signaled(&self, timeout: Option<std::time::Duration>) {
         let mut signaled = self.sink_wake.0.lock();
         if !*signaled {
@@ -665,7 +667,7 @@ impl OutputShared {
     /// On Android mobile (where no FFT spectrum visualizer exists), skips the 2048-pt FFT
     /// while keeping the lightweight 3-band BeatTracker active for garland visuals.
     pub fn update_spectrum(&self, interleaved: &[f32]) {
-        #[cfg(not(target_os = "android"))]
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
         if let Some(mut analyzer) = self.spectrum_analyzer.try_lock() {
             analyzer.process_interleaved(interleaved, &self.spectrum);
         }
@@ -676,7 +678,7 @@ impl OutputShared {
 
     /// Non-blocking smooth decay toward 0.0 when paused/silent (never blocks RT callback).
     pub fn decay_spectrum(&self) {
-        #[cfg(not(target_os = "android"))]
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
         if let Some(mut analyzer) = self.spectrum_analyzer.try_lock() {
             analyzer.decay_silence(&self.spectrum);
         }
@@ -916,7 +918,12 @@ pub fn start_audio_sink(
         android_output::start_android_sink(cons, shared)
     }
 
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    #[cfg(target_os = "ios")]
+    {
+        ios_output::start_ios_sink(cons, shared)
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "ios")))]
     {
         start_cpal_sink(cons, shared)
     }
@@ -1141,7 +1148,7 @@ fn start_pipewire_sink(
     }
 }
 
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn start_cpal_sink(
     mut cons: HeapCons<f32>,
     shared: Arc<OutputShared>,

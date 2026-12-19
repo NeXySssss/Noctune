@@ -251,7 +251,7 @@ script_mod! {
                 service_info := ClassicNote{text: "Запустите музыку, чтобы проверить работу службы."}
 
                 settings_heading_auto := ClassicSettingsHeading{text: "Android Auto"}
-                ClassicNote{text: "Подключите телефон к автомобилю и выберите Noctune в списке медиаприложений."}
+                auto_note := ClassicNote{text: "Подключите телефон к автомобилю и выберите Noctune в списке медиаприложений."}
                 ClassicNote{text: "Noctune  ·  0.8.1"}
             }
         }
@@ -446,7 +446,10 @@ pub(crate) fn sync(
                     notif_val.set_text_color(cx, state.palette.accent_primary);
                 }
                 None => {
-                    notif_val.set_text(cx, "Android");
+                    notif_val.set_text(
+                        cx,
+                        if cfg!(target_os = "ios") { "iOS" } else { "Android" },
+                    );
                     notif_val.set_text_color(cx, state.palette.text_secondary);
                 }
             }
@@ -461,7 +464,10 @@ pub(crate) fn sync(
                     cam_val.set_text_color(cx, state.palette.accent_primary);
                 }
                 None => {
-                    cam_val.set_text(cx, "Android");
+                    cam_val.set_text(
+                        cx,
+                        if cfg!(target_os = "ios") { "iOS" } else { "Android" },
+                    );
                     cam_val.set_text_color(cx, state.palette.text_secondary);
                 }
             }
@@ -499,6 +505,19 @@ pub(crate) fn sync(
                     } else {
                         "Нет сигнала от службы. Запустите музыку и проверьте настройки уведомлений."
                     },
+                );
+            }
+            #[cfg(target_os = "ios")]
+            {
+                ui.label(cx, ids!(service_info)).set_text(
+                    cx,
+                    "Фоновое воспроизведение и Now Playing активны.",
+                );
+                ui.label(cx, ids!(settings_heading_auto))
+                    .set_text(cx, "Экран блокировки и AirPods");
+                ui.label(cx, ids!(auto_note)).set_text(
+                    cx,
+                    "Управление музыкой работает на экране блокировки, в Пункте управления и с гарнитур.",
                 );
             }
         }

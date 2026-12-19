@@ -13,7 +13,7 @@ pub(super) fn insert_dj_analysis_bounded(
     track_id: String,
     analysis: TrackDjAnalysis,
 ) {
-    let cap = if cfg!(target_os = "android") { 32 } else { 64 };
+    let cap = if cfg!(any(target_os = "android", target_os = "ios")) { 32 } else { 64 };
     if st.dj_analyses.len() >= cap && !st.dj_analyses.contains_key(&track_id) {
         let cur_id = st.current_track.as_ref().map(|c| c.id.clone());
         let keep_ids: std::collections::HashSet<String> = st

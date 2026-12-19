@@ -474,7 +474,7 @@ impl PlayerCore {
             if snap.is_playing && snap.track_id.is_some() {
                 let should_save = {
                     let (ref prev_id, prev_pos) = *self.last_saved_session_pos.read();
-                    prev_id != &snap.track_id || (snap.position_secs - prev_pos).abs() >= if cfg!(target_os = "android") { 8.0 } else { 30.0 }
+                    prev_id != &snap.track_id || (snap.position_secs - prev_pos).abs() >= if cfg!(any(target_os = "android", target_os = "ios")) { 8.0 } else { 30.0 }
                 };
                 if should_save {
                     self.save_session_now();
@@ -817,9 +817,9 @@ impl PlayerCore {
             }
             MobileCommand::PlayMediaId(id) => {
                 if id == "play:wave:default" {
-                    #[cfg(target_os = "android")]
+                    #[cfg(any(target_os = "android", target_os = "ios"))]
                     self.resume_mobile_wave().await;
-                    #[cfg(not(target_os = "android"))]
+                    #[cfg(not(any(target_os = "android", target_os = "ios")))]
                     self.start_wave(vec!["user:onyourwave".into()], "Моя волна".into()).await;
                 } else if let Some(rest) = id.strip_prefix("play:wave:preset:") {
                     if let Ok(idx) = rest.parse::<usize>() {
@@ -889,9 +889,9 @@ impl PlayerCore {
             MobileCommand::SearchAndPlay(query) => {
                 let q = query.trim().to_string();
                 if q.is_empty() {
-                    #[cfg(target_os = "android")]
+                    #[cfg(any(target_os = "android", target_os = "ios"))]
                     self.resume_mobile_wave().await;
-                    #[cfg(not(target_os = "android"))]
+                    #[cfg(not(any(target_os = "android", target_os = "ios")))]
                     self.start_wave(vec!["user:onyourwave".into()], "Моя волна".into()).await;
                 } else if let Some(client) = self.client()
                     && let Ok(res) = client.search(&q, "track", 0).await

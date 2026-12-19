@@ -25,5 +25,7 @@ pub use neural_dj::{
     system_memory_mib, trim_process_heap, write_transition_file, NeuralTransitionInput,
     NeuralWorkerJob,
 };
+#[cfg(target_os = "ios")]
+pub use sink::ios_output::{set_ios_audio_interrupt_hook, IosAudioEvent};
 pub use sink::{AudioBeatSnapshot, BeatTracker, SpectrumAnalyzer, SPECTRUM_BANDS};
 pub use source::TrackMediaInput;

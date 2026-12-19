@@ -17,7 +17,7 @@ noctune-cache = { path = "../noctune-cache" }
 zbus = { version = "5", default-features = false, features = ["tokio"] }
 ksni = "0.2"
 
-[target.'cfg(target_os = "macos")'.build-dependencies]
+[build-dependencies]
 cc = "1"
 
 [lints]

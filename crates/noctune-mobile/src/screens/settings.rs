@@ -664,7 +664,10 @@ pub(crate) fn sync(
                     notif_val.set_text_color(cx, state.palette.accent_primary);
                 }
                 None => {
-                    notif_val.set_text(cx, "Android");
+                    notif_val.set_text(
+                        cx,
+                        if cfg!(target_os = "ios") { "iOS" } else { "Android" },
+                    );
                     notif_val.set_text_color(cx, state.palette.text_secondary);
                 }
             }
@@ -679,7 +682,10 @@ pub(crate) fn sync(
                     cam_val.set_text_color(cx, state.palette.accent_primary);
                 }
                 None => {
-                    cam_val.set_text(cx, "Android");
+                    cam_val.set_text(
+                        cx,
+                        if cfg!(target_os = "ios") { "iOS" } else { "Android" },
+                    );
                     cam_val.set_text_color(cx, state.palette.text_secondary);
                 }
             }
@@ -733,7 +739,19 @@ pub(crate) fn sync(
                     svc_sub.set_visible(cx, false);
                 }
             }
-            #[cfg(not(target_os = "android"))]
+            #[cfg(target_os = "ios")]
+            {
+                ui.label(cx, ids!(settings_heading_winter))
+                    .set_text(cx, "ЗИМНИЕ ЭФФЕКТЫ И ФОН");
+                svc_row
+                    .label(cx, ids!(pref_col.row.title_col.name))
+                    .set_text(cx, "Экран блокировки · Фон");
+                svc_val.set_text(cx, "АКТИВЕН");
+                svc_val.set_text_color(cx, state.palette.mint);
+                svc_sub.set_visible(cx, true);
+                svc_sub.set_text(cx, "Now Playing · AirPods · фон");
+            }
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
             {
                 svc_val.set_text(cx, "АВТО");
                 svc_val.set_text_color(cx, state.palette.text_muted);
@@ -880,7 +898,12 @@ pub(crate) fn handle_actions(
 
     if tap!(service_info) {
         return vec![UiAction::ShowToast(
-            "Подключите телефон к автомобилю и выберите Noctune в Android Auto".into(),
+            if cfg!(target_os = "ios") {
+                "Управление на экране блокировки, в Пункте управления и с AirPods активно"
+            } else {
+                "Подключите телефон к автомобилю и выберите Noctune в Android Auto"
+            }
+            .into(),
         )];
     }
 

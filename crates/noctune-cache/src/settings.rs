@@ -430,12 +430,12 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             quality: AudioQuality::Lossless,
-            volume: if cfg!(target_os = "android") { 1.0 } else { 0.15 },
+            volume: if cfg!(any(target_os = "android", target_os = "ios")) { 1.0 } else { 0.15 },
             muted: false,
             shuffle: false,
             smart_shuffle: false,
             repeat: RepeatMode::None,
-            normalization: !cfg!(target_os = "android"),
+            normalization: !cfg!(any(target_os = "android", target_os = "ios")),
             crossfade_secs: 0.0,
             dj_enabled: false,
             dj_style: "auto".to_string(),
@@ -471,7 +471,7 @@ impl Default for AppSettings {
             mobile_alternate_theme: None,
             mobile_follow_lyrics: true,
             mobile_lyrics_offset_ms: 0,
-            mobile_audio_profile: if cfg!(target_os = "android") { 1 } else { 0 },
+            mobile_audio_profile: if cfg!(any(target_os = "android", target_os = "ios")) { 1 } else { 0 },
             last_fireworks_year: None,
             sidebar_width: 274.0,
             right_panel_width: 302.0,

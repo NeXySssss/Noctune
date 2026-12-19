@@ -56,7 +56,7 @@ enum TickCadence {
 }
 
 fn image_cache_limit() -> usize {
-    if cfg!(target_os = "android") {
+    if cfg!(any(target_os = "android", target_os = "ios")) {
         32
     } else {
         MAX_IMAGE_CACHE_COVERS
@@ -320,7 +320,7 @@ impl App {
             self.maybe_refresh_landing(false);
         }
         if route == NavRoute::Settings {
-            self.refresh_android_permissions();
+            self.refresh_platform_permissions();
             self.refresh_storage(false);
             if let Some(core) = runtime::get_core()
                 && core.state.read().settings.ynison_enabled
@@ -1627,8 +1627,10 @@ impl App {
                             );
                         }
                     }
-                    #[cfg(not(target_os = "android"))]
-                    self.show_toast(cx, "Доступно на Android");
+                    #[cfg(target_os = "ios")]
+                    crate::ios_bridge::open_app_settings(true);
+                    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                    self.show_toast(cx, "Доступно на Android и iOS");
                 }
                 UiAction::CopyToClipboard(text) => {
                     cx.copy_to_clipboard(&text);
@@ -1698,7 +1700,13 @@ impl App {
                             self.show_toast(cx, "Не удалось открыть ссылку в браузере");
                         }
                     }
-                    #[cfg(not(target_os = "android"))]
+                    #[cfg(target_os = "ios")]
+                    {
+                        if !crate::ios_bridge::open_url(&url) {
+                            self.show_toast(cx, "Не удалось открыть ссылку");
+                        }
+                    }
+                    #[cfg(not(any(target_os = "android", target_os = "ios")))]
                     cx.open_url(&url, OpenUrlInPlace::No);
                 }
                 UiAction::OpenLibraryTab { tab, artists_mode } => {
@@ -1717,8 +1725,14 @@ impl App {
                             self.show_toast(cx, "Не удалось открыть камеру для сканирования QR");
                         }
                     }
-                    #[cfg(not(target_os = "android"))]
-                    self.show_toast(cx, "Сканер QR доступен на Android");
+                    #[cfg(target_os = "ios")]
+                    {
+                        if !crate::ios_bridge::open_qr_scanner() {
+                            self.show_toast(cx, "Не удалось открыть сканер QR");
+                        }
+                    }
+                    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                    self.show_toast(cx, "Сканер QR доступен на Android и iOS");
                 }
                 UiAction::SyncCloudNow => {
                     if let Some(core) = runtime::get_core() {
@@ -1739,7 +1753,9 @@ impl App {
                 UiAction::PasteCloudSyncCode => {
                     #[cfg(target_os = "android")]
                     let clip = crate::android_auto::read_clipboard_text();
-                    #[cfg(not(target_os = "android"))]
+                    #[cfg(target_os = "ios")]
+                    let clip = crate::ios_bridge::read_clipboard_text();
+                    #[cfg(not(any(target_os = "android", target_os = "ios")))]
                     let clip: Option<String> = None;
 
                     let Some(raw) = clip else {
@@ -1789,8 +1805,16 @@ impl App {
                         }
                         self.sync_ui(cx);
                     }
-                    #[cfg(not(target_os = "android"))]
-                    self.show_toast(cx, "Доступно на Android");
+                    #[cfg(target_os = "ios")]
+                    {
+                        if self.state.notif_granted == Some(true) {
+                            crate::ios_bridge::open_app_settings(true);
+                        } else {
+                            crate::ios_bridge::request_notification_permission(true);
+                        }
+                    }
+                    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                    self.show_toast(cx, "Доступно на Android и iOS");
                 }
                 UiAction::RequestCameraPermission => {
                     #[cfg(target_os = "android")]
@@ -1812,15 +1836,26 @@ impl App {
                         }
                         self.sync_ui(cx);
                     }
-                    #[cfg(not(target_os = "android"))]
-                    self.show_toast(cx, "Доступно на Android");
+                    #[cfg(target_os = "ios")]
+                    {
+                        let granted = crate::ios_bridge::camera_permission_granted();
+                        self.state.camera_granted = Some(granted);
+                        if granted {
+                            self.show_toast(cx, "Доступ к камере уже разрешён");
+                        } else {
+                            crate::ios_bridge::request_camera_permission(true);
+                        }
+                        self.sync_ui(cx);
+                    }
+                    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                    self.show_toast(cx, "Доступно на Android и iOS");
                 }
             }
         }
         self.update_tick_timer(cx);
     }
 
-    fn refresh_android_permissions(&mut self) {
+    fn refresh_platform_permissions(&mut self) {
         #[cfg(target_os = "android")]
         {
             self.state.notif_granted = Some(crate::android_auto::check_permission_granted(
@@ -1830,10 +1865,15 @@ impl App {
                 "android.permission.CAMERA",
             ));
         }
+        #[cfg(target_os = "ios")]
+        {
+            self.state.notif_granted = crate::ios_bridge::refresh_notification_permission();
+            self.state.camera_granted = Some(crate::ios_bridge::camera_permission_granted());
+        }
     }
 
     fn maybe_prompt_notifications_once(&mut self) {
-        #[cfg(target_os = "android")]
+        #[cfg(any(target_os = "android", target_os = "ios"))]
         {
             if self.state.suspended
                 || self.state.auth_visible
@@ -1851,14 +1891,25 @@ impl App {
             if !has_acc || already_prompted {
                 return;
             }
-            self.refresh_android_permissions();
-            self.state.notif_prompted_session = true;
-            if self.state.notif_granted == Some(false) {
-                core.mutate_settings(|s| s.mobile_notif_prompted = true);
-                let _ = crate::android_auto::request_runtime_permission(
-                    "android.permission.POST_NOTIFICATIONS",
-                    false,
-                );
+            self.refresh_platform_permissions();
+            #[cfg(target_os = "android")]
+            {
+                self.state.notif_prompted_session = true;
+                if self.state.notif_granted == Some(false) {
+                    core.mutate_settings(|s| s.mobile_notif_prompted = true);
+                    let _ = crate::android_auto::request_runtime_permission(
+                        "android.permission.POST_NOTIFICATIONS",
+                        false,
+                    );
+                }
+            }
+            #[cfg(target_os = "ios")]
+            if let Some(granted) = self.state.notif_granted {
+                self.state.notif_prompted_session = true;
+                if !granted {
+                    core.mutate_settings(|s| s.mobile_notif_prompted = true);
+                    crate::ios_bridge::request_notification_permission(false);
+                }
             }
         }
     }
@@ -1907,7 +1958,7 @@ impl App {
                     permission,
                     granted,
                 } => {
-                    if permission.ends_with("POST_NOTIFICATIONS") {
+                    if permission.ends_with("POST_NOTIFICATIONS") || permission == "notifications" {
                         self.state.notif_granted = Some(granted);
                         self.show_toast(
                             cx,
@@ -1917,7 +1968,7 @@ impl App {
                                 "Уведомления отключены — можно включить в настройках"
                             },
                         );
-                    } else if permission.ends_with("CAMERA") {
+                    } else if permission.ends_with("CAMERA") || permission == "camera" {
                         self.state.camera_granted = Some(granted);
                         self.show_toast(
                             cx,
@@ -1956,7 +2007,15 @@ impl App {
                 self.ui.redraw(cx);
             }
         }
-        #[cfg(not(target_os = "android"))]
+        #[cfg(target_os = "ios")]
+        {
+            if !crate::ios_bridge::open_url(url) {
+                self.state.auth_error = "Не удалось открыть Safari для входа в Яндекс ID.".into();
+                screens::overlays::sync_auth_overlay(&self.ui, cx, &self.state);
+                self.ui.redraw(cx);
+            }
+        }
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
         cx.open_url(url, OpenUrlInPlace::No);
     }
 
@@ -2877,6 +2936,7 @@ impl MatchEvent for App {
             self.state.auth_dismissible = false;
         }
         screens::apply_palette_all(&self.ui, cx, &self.state.palette);
+        self.refresh_platform_permissions();
         self.navigate(cx, NavRoute::Home);
     }
 
@@ -2889,6 +2949,22 @@ impl MatchEvent for App {
             return;
         }
         self.process_platform_events(cx);
+        #[cfg(target_os = "ios")]
+        {
+            let cached = crate::ios_bridge::cached_notification_permission();
+            if cached.is_some() && self.state.notif_granted != cached {
+                self.state.notif_granted = cached;
+                if self.state.route == NavRoute::Settings {
+                    screens::settings::sync(
+                        &self.ui,
+                        cx,
+                        &self.state,
+                        runtime::get_core().as_deref(),
+                    );
+                }
+                self.maybe_prompt_notifications_once();
+            }
+        }
         self.process_notifications(cx);
         self.poll_login(cx);
         self.update_storage(cx);
@@ -3084,7 +3160,7 @@ impl AppMain for App {
             self.state.suspended = false;
             render_snapshot().write().foreground = true;
             let prev_perms = (self.state.notif_granted, self.state.camera_granted);
-            self.refresh_android_permissions();
+            self.refresh_platform_permissions();
             let perms_changed =
                 prev_perms != (self.state.notif_granted, self.state.camera_granted);
             self.process_platform_events(cx);
@@ -3181,6 +3257,22 @@ impl AppMain for App {
             }
             screens::overlays::tick_toast(&self.ui, cx, &mut self.state);
             self.process_platform_events(cx);
+        #[cfg(target_os = "ios")]
+        {
+            let cached = crate::ios_bridge::cached_notification_permission();
+            if cached.is_some() && self.state.notif_granted != cached {
+                self.state.notif_granted = cached;
+                if self.state.route == NavRoute::Settings {
+                    screens::settings::sync(
+                        &self.ui,
+                        cx,
+                        &self.state,
+                        runtime::get_core().as_deref(),
+                    );
+                }
+                self.maybe_prompt_notifications_once();
+            }
+        }
         self.process_notifications(cx);
             if !self.state.suspended {
                 if self
@@ -3253,7 +3345,7 @@ pub mod queue_screen {
     }
 }
 
-#[cfg(all(test, not(target_os = "android")))]
+#[cfg(all(test, not(any(target_os = "android", target_os = "ios"))))]
 mod tests {
     use super::*;
 

@@ -420,7 +420,7 @@ impl PlayerCore {
 
     pub fn logout(&self) {
         self.load_generation.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-        #[cfg(target_os = "android")]
+        #[cfg(any(target_os = "android", target_os = "ios"))]
         self.play_generation.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         // Only revoke on Yandex's server if Noctune itself issued this device-bound token
         // (never revoke tokens auto-imported from the official Yandex Music desktop app).
@@ -1287,9 +1287,9 @@ impl PlayerCore {
                         .map(|t| t.id == track.id)
                         .unwrap_or(false);
                     if is_cur {
-                        #[cfg(target_os = "android")]
+                        #[cfg(any(target_os = "android", target_os = "ios"))]
                         self.mobile_skip(true, true).await;
-                        #[cfg(not(target_os = "android"))]
+                        #[cfg(not(any(target_os = "android", target_os = "ios")))]
                         self.next_track().await;
                     } else if next_changed {
                         self.clear_preload_sync();
@@ -1441,7 +1441,7 @@ impl PlayerCore {
                 let devices = snap.device_count;
                 {
                     let mut st = self.state.write();
-                    if (cfg!(target_os = "android") && !st.settings.ynison_enabled)
+                    if (cfg!(any(target_os = "android", target_os = "ios")) && !st.settings.ynison_enabled)
                         || self.client().is_none_or(|current| current.token() != cli.token())
                     {
                         return;
@@ -1499,7 +1499,7 @@ impl PlayerCore {
     }
 
     fn insert_cover_map(&self, url: &str, path: PathBuf) {
-        let cap = if cfg!(target_os = "android") { 256 } else { 512 };
+        let cap = if cfg!(any(target_os = "android", target_os = "ios")) { 256 } else { 512 };
         let mut map = self.cover_map.write();
         if map.len() >= cap && !map.contains_key(url) {
             let st = self.state.read();

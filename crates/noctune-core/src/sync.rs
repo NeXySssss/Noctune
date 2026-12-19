@@ -276,17 +276,17 @@ impl SyncedProfile {
     }
 
     fn apply_to_settings(&self, s: &mut AppSettings) {
-        self.apply_to_settings_for_platform(s, cfg!(target_os = "android"));
+        self.apply_to_settings_for_platform(s, cfg!(any(target_os = "android", target_os = "ios")));
     }
 
-    fn apply_to_settings_for_platform(&self, s: &mut AppSettings, is_android: bool) {
+    fn apply_to_settings_for_platform(&self, s: &mut AppSettings, is_mobile: bool) {
         s.theme_accent = self.theme_accent.clone();
         s.theme_bg = self.theme_bg.clone();
         s.layout_mode = self.layout_mode;
         s.quality = self.quality;
-        // Loudness normalization is device-local on Android (where desktop's -14 LUFS
+        // Loudness normalization is device-local on mobile (where desktop's -14 LUFS
         // default would attenuate mobile playback 6-9 dB below official Yandex Music).
-        if !is_android {
+        if !is_mobile {
             s.normalization = self.normalization;
         }
         s.crossfade_secs = self.crossfade_secs;

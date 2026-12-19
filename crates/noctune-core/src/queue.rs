@@ -775,7 +775,7 @@ impl PlayerCore {
             return;
         }
         if !keep_rotor {
-            if cfg!(target_os = "android") && self.state.read().wave_active {
+            if cfg!(any(target_os = "android", target_os = "ios")) && self.state.read().wave_active {
                 self.save_session_now();
             }
             *self.rotor.write() = None;

@@ -1208,7 +1208,7 @@ impl PlayerCore {
         let mut backup: NoctuneBackup =
             serde_json::from_str(&raw).context("Invalid Noctune backup JSON")?;
 
-        let vol = if cfg!(target_os = "android") {
+        let vol = if cfg!(any(target_os = "android", target_os = "ios")) {
             backup.settings.mobile_audio_profile = backup.settings.mobile_audio_profile.max(1);
             1.0
         } else {

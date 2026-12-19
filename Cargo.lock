@@ -6215,6 +6215,7 @@ name = "noctune-audio"
 version = "0.8.1"
 dependencies = [
  "anyhow",
+ "cc",
  "cpal",
  "jni 0.21.1",
  "libspa",
@@ -6294,6 +6295,7 @@ name = "noctune-mobile"
 version = "0.8.1"
 dependencies = [
  "anyhow",
+ "cc",
  "chrono",
  "jni 0.21.1",
  "makepad-android-state",

@@ -89,7 +89,7 @@ pub struct PlayerCore {
     active_track_req: Arc<RwLock<Option<PlayTrackRequest>>>,
     next_track_req: Arc<RwLock<Option<PlayTrackRequest>>>,
     neural_worker: neural_worker::NeuralWorker,
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", target_os = "ios"))]
     session_writer: mpsc::UnboundedSender<(u64, PlaybackSession)>,
     last_saved_session_pos: Arc<RwLock<(Option<String>, f64)>>,
     http: reqwest::Client,
@@ -115,7 +115,8 @@ impl PlayerCore {
         enable_tray: bool,
     ) -> Result<(Arc<Self>, mpsc::UnboundedReceiver<CoreNotification>)> {
         let mut settings = AppSettings::load();
-        if settings.migrate_mobile_audio_defaults(cfg!(target_os = "android")) {
+        let is_mobile = cfg!(any(target_os = "android", target_os = "ios"));
+        if settings.migrate_mobile_audio_defaults(is_mobile) {
             let _ = settings.save();
         }
         let sync_cfg = CloudSyncConfig::load();
@@ -129,7 +130,7 @@ impl PlayerCore {
             last_error: None,
         };
         let cache = Arc::new(CacheStore::open()?);
-        let volume = settings.playback_volume(cfg!(target_os = "android"));
+        let volume = settings.playback_volume(is_mobile);
         let audio = Arc::new(AudioEngine::new(volume)?);
         audio.send(AudioCommand::SetMuted(settings.muted));
         audio.send(AudioCommand::SetEq(settings.eq.clone()));
@@ -171,7 +172,7 @@ impl PlayerCore {
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
 
-        #[cfg(target_os = "android")]
+        #[cfg(any(target_os = "android", target_os = "ios"))]
         let session_writer = {
             let (send, mut writes) = mpsc::unbounded_channel::<(u64, PlaybackSession)>();
             // A single worker owns the temporary files, preserving seek order.
@@ -191,7 +192,7 @@ impl PlayerCore {
             });
             send
         };
-        #[cfg(target_os = "android")]
+        #[cfg(any(target_os = "android", target_os = "ios"))]
         let restored_session = noctune_api::load_saved_auth().and_then(|saved| {
             let path = saved_queue_path(saved.uid, false);
             if !path.exists() {
@@ -200,7 +201,7 @@ impl PlayerCore {
             }
             PlaybackSession::load_path(path)
         });
-        #[cfg(not(target_os = "android"))]
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
         let restored_session = PlaybackSession::load();
         let has_restored_track = restored_session
             .as_ref()
@@ -317,7 +318,7 @@ impl PlayerCore {
             active_track_req: Arc::new(RwLock::new(None)),
             next_track_req: Arc::new(RwLock::new(None)),
             neural_worker: neural_worker::NeuralWorker::default(),
-            #[cfg(target_os = "android")]
+            #[cfg(any(target_os = "android", target_os = "ios"))]
             session_writer,
             last_saved_session_pos: Arc::new(RwLock::new((None, -100.0))),
             http,
@@ -386,6 +387,47 @@ impl PlayerCore {
                 core_ev.handle_media_event(ev).await;
             }
         });
+
+        // iOS AVAudioSession interruption & headphone-unplug bridge: keep PlayerCore + Lock Screen
+        // in sync with phone calls, Siri, alarms, and AirPods disconnects.
+        #[cfg(target_os = "ios")]
+        {
+            use noctune_audio::IosAudioEvent;
+            use std::sync::atomic::{AtomicBool, Ordering};
+
+            let core_ios = core.clone();
+            let rt_ios = core.rt_handle.clone();
+            let resume_after_interrupt = Arc::new(AtomicBool::new(false));
+            noctune_audio::set_ios_audio_interrupt_hook(move |ev| {
+                let core_c = core_ios.clone();
+                let flag = resume_after_interrupt.clone();
+                rt_ios.spawn(async move {
+                    match ev {
+                        IosAudioEvent::InterruptPause => {
+                            let was_playing = core_c.state.read().is_playing;
+                            flag.store(was_playing, Ordering::Release);
+                            if was_playing {
+                                core_c.pause();
+                                core_c.push_mpris_now().await;
+                            }
+                        }
+                        IosAudioEvent::InterruptResume => {
+                            if flag.swap(false, Ordering::AcqRel) {
+                                core_c.play();
+                                core_c.push_mpris_now().await;
+                            }
+                        }
+                        IosAudioEvent::RouteUnpluggedPause => {
+                            flag.store(false, Ordering::Release);
+                            if core_c.state.read().is_playing {
+                                core_c.pause();
+                                core_c.push_mpris_now().await;
+                            }
+                        }
+                    }
+                });
+            });
+        }
 
         // Background task 1b: Handle incoming Android Auto / iOS MediaSession commands
         core.sync_mobile_browse_tree();
@@ -462,18 +504,18 @@ impl PlayerCore {
                 wave_seeds: st.wave_seeds.clone(),
                 ai_injected_ids: st.ai_injected_ids.iter().cloned().collect(),
             };
-            let owner = if cfg!(target_os = "android") {
+            let owner = if cfg!(any(target_os = "android", target_os = "ios")) {
                 let Some(account) = st.account.as_ref() else { return };
                 Some(account.account.uid)
             } else { None };
             (s, tid, owner)
         };
         *self.last_saved_session_pos.write() = (track_id, live_pos);
-        #[cfg(target_os = "android")]
+        #[cfg(any(target_os = "android", target_os = "ios"))]
         if let Some(uid) = _owner {
             let _ = self.session_writer.send((uid, session));
         }
-        #[cfg(not(target_os = "android"))]
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
         self.rt_handle.spawn_blocking(move || { let _ = session.save(); });
     }
 
