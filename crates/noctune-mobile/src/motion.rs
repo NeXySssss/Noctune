@@ -7,6 +7,23 @@ pub const PLAYER_SCRIM_MAX_ALPHA: f32 = 0.55;
 pub const SHEET_OPEN_DURATION_SECS: f64 = 0.21;
 pub const SHEET_CLOSE_DURATION_SECS: f64 = 0.14;
 pub const SHEET_SCRIM_MAX_ALPHA: f32 = 0.65;
+pub const ROUTE_PUSH_DURATION_SECS: f64 = 0.28;
+pub const ROUTE_POP_DURATION_SECS: f64 = 0.24;
+pub const ROUTE_INTRA_REVEAL_DURATION_SECS: f64 = 0.18;
+pub const ROUTE_PARALLAX_FACTOR: f64 = 0.28;
+pub const ROUTE_INTRA_REVEAL_FACTOR: f64 = 0.22;
+pub const ROUTE_SCRIM_MAX_ALPHA: f32 = 0.34;
+pub const ROUTE_EDGE_SHADOW_WIDTH: f64 = 18.0;
+pub const ROUTE_EDGE_SHADOW_MAX_ALPHA: f32 = 0.30;
+/// Critically damped iOS UINavigationController / react-navigation spring rate: sqrt(1000 / 3).
+pub const ROUTE_SPRING_RATE: f64 = 18.257_418_583_505_537;
+pub const ROUTE_RELEASE_PROJECTION_SECS: f64 = 0.24;
+pub const ROUTE_COMMIT_THRESHOLD: f64 = 0.45;
+pub const ROUTE_LEAVING_OVERSHOOT: f64 = 0.04;
+pub const ROUTE_LANDING_PX: f64 = 0.5;
+pub const ROUTE_MAX_RELEASE_VELOCITY_PX_S: f64 = 8000.0;
+pub const ROUTE_STALE_RELEASE_SECS: f64 = 0.045;
+pub const BACK_EDGE_ZONE_DP: f64 = 36.0;
 pub const CAROUSEL_WAIT_TIMEOUT_SECS: f64 = 1.5;
 pub const KARAOKE_MANUAL_TIMEOUT_SECS: f64 = 5.0;
 
@@ -414,6 +431,320 @@ impl SheetMotion {
     }
 }
 
+/// Critically damped spring displacement at time `t` from initial offset `x0` and velocity `v0`.
+pub fn critically_damped_spring(x0: f64, v0: f64, omega: f64, t: f64) -> f64 {
+    let t = t.max(0.0);
+    (x0 + (v0 + omega * x0) * t) * (-omega * t).exp()
+}
+
+/// Visual transition flavor for horizontal screen navigation (`RouteStage`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RouteSlideKind {
+    /// Forward push: top page enters from right (`width -> 0`), under page parallax-shifts `0 -> -28%`.
+    Push,
+    /// Back pop (programmatic or interactive): top page exits to right (`0 -> width`), under page shifts `-28% -> 0`.
+    Pop,
+    /// Post-pop settle when popping an intra-page view (e.g. Library detail -> Library root): glides `-22% -> 0`.
+    IntraPopReveal,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum RouteSlidePhase {
+    Timed {
+        from_p: f64,
+        to_p: f64,
+        elapsed_secs: f64,
+        duration_secs: f64,
+    },
+    Dragging,
+    SpringRelease {
+        commit: bool,
+        start_p: f64,
+        /// Velocity in widths per second (`> 0` toward right edge / commit).
+        start_vel: f64,
+        elapsed_secs: f64,
+    },
+}
+
+/// Pure-Rust horizontal screen transition & interactive swipe-back state machine.
+///
+/// Progress convention (`progress` in `0.0..=1.0`):
+/// - For `Push` / `Pop`: `0.0` = top page fully covering the stage, `1.0` = top page completely off the right edge.
+/// - For `IntraPopReveal`: `0.0` = newly revealed page offset `-22%` and dimmed, `1.0` = settled cleanly at `0`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RouteSlideMotion {
+    pub kind: RouteSlideKind,
+    pub phase: RouteSlidePhase,
+    pub progress: f64,
+    pub reduce_motion: bool,
+}
+
+impl RouteSlideMotion {
+    pub fn push(reduce_motion: bool) -> Self {
+        let initial = if reduce_motion { 0.0 } else { 1.0 };
+        Self {
+            kind: RouteSlideKind::Push,
+            phase: RouteSlidePhase::Timed {
+                from_p: 1.0,
+                to_p: 0.0,
+                elapsed_secs: if reduce_motion {
+                    ROUTE_PUSH_DURATION_SECS
+                } else {
+                    0.0
+                },
+                duration_secs: ROUTE_PUSH_DURATION_SECS,
+            },
+            progress: initial,
+            reduce_motion,
+        }
+    }
+
+    pub fn pop(reduce_motion: bool) -> Self {
+        let initial = if reduce_motion { 1.0 } else { 0.0 };
+        Self {
+            kind: RouteSlideKind::Pop,
+            phase: RouteSlidePhase::Timed {
+                from_p: 0.0,
+                to_p: 1.0,
+                elapsed_secs: if reduce_motion {
+                    ROUTE_POP_DURATION_SECS
+                } else {
+                    0.0
+                },
+                duration_secs: ROUTE_POP_DURATION_SECS,
+            },
+            progress: initial,
+            reduce_motion,
+        }
+    }
+
+    pub fn intra_pop_reveal(reduce_motion: bool) -> Self {
+        let initial = if reduce_motion { 1.0 } else { 0.0 };
+        Self {
+            kind: RouteSlideKind::IntraPopReveal,
+            phase: RouteSlidePhase::Timed {
+                from_p: 0.0,
+                to_p: 1.0,
+                elapsed_secs: if reduce_motion {
+                    ROUTE_INTRA_REVEAL_DURATION_SECS
+                } else {
+                    0.0
+                },
+                duration_secs: ROUTE_INTRA_REVEAL_DURATION_SECS,
+            },
+            progress: initial,
+            reduce_motion,
+        }
+    }
+
+    pub fn start_drag(reduce_motion: bool) -> Self {
+        Self {
+            kind: RouteSlideKind::Pop,
+            phase: RouteSlidePhase::Dragging,
+            progress: 0.0,
+            reduce_motion,
+        }
+    }
+
+    pub fn is_dragging(&self) -> bool {
+        matches!(self.phase, RouteSlidePhase::Dragging)
+    }
+
+    pub fn is_committed_pop(&self) -> bool {
+        match (self.kind, self.phase) {
+            (RouteSlideKind::Pop, RouteSlidePhase::Timed { to_p, .. }) => to_p >= 0.5,
+            (RouteSlideKind::Pop, RouteSlidePhase::SpringRelease { commit, .. }) => commit,
+            _ => false,
+        }
+    }
+
+    /// Update direct 1:1 finger tracking for an interactive back drag (`dx` in logical px).
+    pub fn drag(&mut self, dx: f64, width: f64) {
+        if !matches!(self.phase, RouteSlidePhase::Dragging) {
+            return;
+        }
+        if width <= 1.0 {
+            self.progress = 0.0;
+            return;
+        }
+        self.progress = (dx / width).clamp(0.0, 1.0);
+    }
+
+    /// Release an interactive drag with velocity `vx_px_s` (positive = rightward toward pop).
+    /// Returns `true` if the pop commits, `false` if it springs back to rest.
+    pub fn release(&mut self, vx_px_s: f64, width: f64, reduce_motion: bool) -> bool {
+        self.reduce_motion = reduce_motion;
+        let w = width.max(1.0);
+        let vel_norm = vx_px_s.clamp(-ROUTE_MAX_RELEASE_VELOCITY_PX_S, ROUTE_MAX_RELEASE_VELOCITY_PX_S) / w;
+        let projected = self.progress + ROUTE_RELEASE_PROJECTION_SECS * vel_norm;
+        let commit = projected >= ROUTE_COMMIT_THRESHOLD;
+        self.release_with_decision(commit, vel_norm, reduce_motion);
+        commit
+    }
+
+    /// Release an interactive drag with an explicit commit/cancel decision and velocity in widths/sec.
+    pub fn release_with_decision(&mut self, commit: bool, vel_norm: f64, reduce_motion: bool) {
+        self.reduce_motion = reduce_motion;
+        if reduce_motion {
+            self.progress = if commit { 1.0 } else { 0.0 };
+            self.phase = RouteSlidePhase::SpringRelease {
+                commit,
+                start_p: self.progress,
+                start_vel: 0.0,
+                elapsed_secs: 1.0,
+            };
+            return;
+        }
+        let start_vel = if commit {
+            vel_norm.max(0.0)
+        } else {
+            vel_norm.min(0.0)
+        };
+        self.phase = RouteSlidePhase::SpringRelease {
+            commit,
+            start_p: self.progress.clamp(0.0, 1.0),
+            start_vel,
+            elapsed_secs: 0.0,
+        };
+    }
+
+    /// Advance animation by `dt_secs`. Returns `true` while still animating, `false` once landed.
+    pub fn advance(&mut self, dt_secs: f64, width: f64) -> bool {
+        let dt = dt_secs.max(0.0);
+        let w = width.max(1.0);
+        match &mut self.phase {
+            RouteSlidePhase::Dragging => true,
+            RouteSlidePhase::Timed {
+                from_p,
+                to_p,
+                elapsed_secs,
+                duration_secs,
+            } => {
+                if self.reduce_motion || w <= 1.0 || *duration_secs <= 0.0 {
+                    *elapsed_secs = *duration_secs;
+                    self.progress = *to_p;
+                    return false;
+                }
+                *elapsed_secs += dt;
+                let t = (*elapsed_secs / *duration_secs).clamp(0.0, 1.0);
+                self.progress = *from_p + (*to_p - *from_p) * cubic_ease_out(t);
+                if t >= 1.0 {
+                    self.progress = *to_p;
+                    false
+                } else {
+                    true
+                }
+            }
+            RouteSlidePhase::SpringRelease {
+                commit,
+                start_p,
+                start_vel,
+                elapsed_secs,
+            } => {
+                if self.reduce_motion || w <= 1.0 {
+                    self.progress = if *commit { 1.0 } else { 0.0 };
+                    return false;
+                }
+                *elapsed_secs += dt;
+                let target = if *commit {
+                    1.0 + ROUTE_LEAVING_OVERSHOOT
+                } else {
+                    0.0
+                };
+                let p = target
+                    + critically_damped_spring(
+                        *start_p - target,
+                        *start_vel,
+                        ROUTE_SPRING_RATE,
+                        *elapsed_secs,
+                    );
+                let landed = if *commit {
+                    p >= 1.0 || *elapsed_secs >= 0.75
+                } else {
+                    p * w <= ROUTE_LANDING_PX || *elapsed_secs >= 0.75
+                };
+                if landed {
+                    self.progress = if *commit { 1.0 } else { 0.0 };
+                    false
+                } else {
+                    self.progress = p.clamp(0.0, 1.0);
+                    true
+                }
+            }
+        }
+    }
+
+    pub fn is_finished(&self) -> bool {
+        match self.phase {
+            RouteSlidePhase::Dragging => false,
+            RouteSlidePhase::Timed {
+                to_p,
+                elapsed_secs,
+                duration_secs,
+                ..
+            } => self.reduce_motion || elapsed_secs >= duration_secs || (self.progress - to_p).abs() <= 1e-6,
+            RouteSlidePhase::SpringRelease {
+                commit,
+                elapsed_secs,
+                ..
+            } => {
+                let target = if commit { 1.0 } else { 0.0 };
+                self.reduce_motion || elapsed_secs >= 0.75 || (self.progress - target).abs() <= 1e-6
+            }
+        }
+    }
+
+    /// Horizontal offset (logical px) for the top (active/popping) page.
+    pub fn top_offset_x(&self, width: f64) -> f64 {
+        let w = width.max(0.0);
+        match self.kind {
+            RouteSlideKind::Push | RouteSlideKind::Pop => self.progress.clamp(0.0, 1.0) * w,
+            RouteSlideKind::IntraPopReveal => {
+                -ROUTE_INTRA_REVEAL_FACTOR * (1.0 - self.progress.clamp(0.0, 1.0)) * w
+            }
+        }
+    }
+
+    /// Horizontal parallax offset (logical px) for the underlying (previous) page.
+    pub fn under_offset_x(&self, width: f64) -> f64 {
+        let w = width.max(0.0);
+        match self.kind {
+            RouteSlideKind::Push | RouteSlideKind::Pop => {
+                -ROUTE_PARALLAX_FACTOR * (1.0 - self.progress.clamp(0.0, 1.0)) * w
+            }
+            RouteSlideKind::IntraPopReveal => 0.0,
+        }
+    }
+
+    /// Dimming scrim alpha over the underlying page (`0.0..=ROUTE_SCRIM_MAX_ALPHA`).
+    pub fn under_scrim_alpha(&self) -> f32 {
+        match self.kind {
+            RouteSlideKind::Push | RouteSlideKind::Pop => {
+                ((1.0 - self.progress.clamp(0.0, 1.0)) as f32) * ROUTE_SCRIM_MAX_ALPHA
+            }
+            RouteSlideKind::IntraPopReveal => {
+                ((1.0 - self.progress.clamp(0.0, 1.0)) as f32) * 0.24
+            }
+        }
+    }
+
+    /// Leading-edge drop shadow opacity immediately left of the top sliding page.
+    pub fn edge_shadow_alpha(&self) -> f32 {
+        match self.kind {
+            RouteSlideKind::Push | RouteSlideKind::Pop => {
+                let p = self.progress.clamp(0.0, 1.0);
+                // Smooth fade out as top page leaves the right edge, zero when fully at rest (p == 0).
+                if p <= 0.001 || p >= 0.999 {
+                    0.0
+                } else {
+                    ((1.0 - p) as f32) * ROUTE_EDGE_SHADOW_MAX_ALPHA
+                }
+            }
+            RouteSlideKind::IntraPopReveal => 0.0,
+        }
+    }
+}
+
 /// Tracks lyrics auto-scroll state while anchoring `baseline_travel` to `PortalList::user_scroll_travel()`.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct KaraokeFollower {
@@ -707,5 +1038,70 @@ mod tests {
         kf.reset(250.0);
         assert!(!kf.observe_scroll_travel(250.0));
         assert_eq!(KaraokeFollower::active_line_at(&[], 5.0, 0.0), None);
+    }
+
+    #[test]
+    fn route_slide_push_pop_parallax_and_interactive_spring_commit_or_cancel() {
+        let w = 412.0;
+
+        // Programmatic push: top enters right -> 0, under shifts 0 -> -28%.
+        let mut push = RouteSlideMotion::push(false);
+        assert!((push.top_offset_x(w) - w).abs() < 1e-6);
+        assert!(push.under_offset_x(w).abs() < 1e-6);
+        assert_eq!(push.under_scrim_alpha(), 0.0);
+        assert!(push.advance(ROUTE_PUSH_DURATION_SECS * 0.5, w));
+        assert!(push.top_offset_x(w) > 0.0 && push.top_offset_x(w) < w);
+        assert!(push.under_offset_x(w) < 0.0 && push.under_offset_x(w) > -w * ROUTE_PARALLAX_FACTOR);
+        assert!(push.edge_shadow_alpha() > 0.0);
+        while push.advance(0.016, w) {}
+        assert!(push.is_finished());
+        assert_eq!(push.top_offset_x(w), 0.0);
+        assert!((push.under_offset_x(w) + w * ROUTE_PARALLAX_FACTOR).abs() < 1e-6);
+        assert_eq!(push.edge_shadow_alpha(), 0.0);
+
+        // Programmatic pop: top exits 0 -> width, under glides -28% -> 0.
+        let mut pop = RouteSlideMotion::pop(false);
+        assert_eq!(pop.top_offset_x(w), 0.0);
+        assert!((pop.under_offset_x(w) + w * ROUTE_PARALLAX_FACTOR).abs() < 1e-6);
+        while pop.advance(0.016, w) {}
+        assert!(pop.is_finished());
+        assert!(pop.is_committed_pop());
+        assert_eq!(pop.top_offset_x(w), w);
+        assert_eq!(pop.under_offset_x(w), 0.0);
+        assert_eq!(pop.under_scrim_alpha(), 0.0);
+
+        // Interactive drag: slow short pull (< 45%) springs back to 0 (cancel).
+        let mut cancel = RouteSlideMotion::start_drag(false);
+        cancel.drag(110.0, w); // ~26.7%
+        assert!(cancel.is_dragging());
+        assert!((cancel.top_offset_x(w) - 110.0).abs() < 1e-6);
+        assert!(!cancel.release(60.0, w, false));
+        assert!(!cancel.is_committed_pop());
+        while cancel.advance(0.016, w) {}
+        assert!(cancel.is_finished());
+        assert_eq!(cancel.top_offset_x(w), 0.0);
+
+        // Interactive drag: fast flick from 22% commits and exits cleanly to width.
+        let mut flick = RouteSlideMotion::start_drag(false);
+        flick.drag(90.0, w); // ~21.8%
+        assert!(flick.release(620.0, w, false)); // 0.218 + 0.24 * (620/412) = 0.58 >= 0.45
+        assert!(flick.is_committed_pop());
+        while flick.advance(0.016, w) {}
+        assert!(flick.is_finished());
+        assert_eq!(flick.top_offset_x(w), w);
+
+        // Intra-pop reveal glides gently from -22% -> 0 and lifts scrim.
+        let mut reveal = RouteSlideMotion::intra_pop_reveal(false);
+        assert!((reveal.top_offset_x(w) + w * ROUTE_INTRA_REVEAL_FACTOR).abs() < 1e-6);
+        assert!(reveal.under_scrim_alpha() > 0.0);
+        while reveal.advance(0.016, w) {}
+        assert_eq!(reveal.top_offset_x(w), 0.0);
+        assert_eq!(reveal.under_scrim_alpha(), 0.0);
+
+        // Reduce motion snaps immediately without frames.
+        let mut rm = RouteSlideMotion::push(true);
+        assert!(rm.is_finished());
+        assert!(!rm.advance(0.016, w));
+        assert_eq!(rm.top_offset_x(w), 0.0);
     }
 }

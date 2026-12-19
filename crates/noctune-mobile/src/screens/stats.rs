@@ -4,7 +4,7 @@
 pub(crate) mod classic;
 
 use crate::runtime;
-use crate::state::{render_snapshot, MobileState, NavRoute, UiAction};
+use crate::state::{render_snapshot, MobileState, UiAction};
 use crate::theme::ThemePalette;
 use crate::widgets::{set_seg_active, set_switch_visual, tapped, tint, tint_with_border};
 use makepad_widgets::*;
@@ -587,7 +587,7 @@ pub(crate) fn handle_actions(
     let mut out = Vec::new();
 
     if tapped(ui.widget(cx, ids!(btn_stats_back)), actions, cx) {
-        out.push(UiAction::Navigate(NavRoute::Home));
+        out.push(UiAction::GoBack);
         return out;
     }
 

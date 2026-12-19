@@ -949,6 +949,7 @@ pub(crate) fn show_auth_overlay(
     state.auth_visible = visible;
     state.auth_dismissible = dismissible;
     sync_auth_overlay(ui, cx, state);
+    crate::screens::sync_route_stage_config(ui, cx, state);
     ui.redraw(cx);
 }
 
@@ -1137,6 +1138,7 @@ pub(crate) fn open_track_actions(
 
     state.pending_track = Some((track, slot));
     ui.view(cx, ids!(track_actions)).set_visible(cx, true);
+    crate::screens::sync_route_stage_config(ui, cx, state);
     ui.redraw(cx);
 }
 
@@ -1144,6 +1146,7 @@ pub(crate) fn close_track_actions(ui: &WidgetRef, cx: &mut Cx, state: &mut Mobil
     state.pending_track = None;
     state.confirm_download_removal = false;
     ui.view(cx, ids!(track_actions)).set_visible(cx, false);
+    crate::screens::sync_route_stage_config(ui, cx, state);
     ui.redraw(cx);
 }
 
@@ -1269,6 +1272,7 @@ pub(crate) fn open_choices(
         state.sheet_motion = Some(motion);
         driver.frame = Some(cx.new_next_frame());
     }
+    crate::screens::sync_route_stage_config(ui, cx, state);
 }
 
 pub(crate) fn close_choices(
@@ -1283,6 +1287,7 @@ pub(crate) fn close_choices(
     place_sheet(ui, cx, 0.0, 0.0);
     ui.view(cx, ids!(choice_sheet)).set_visible(cx, false);
     render_snapshot().write().choice_entries = Arc::new(Vec::new());
+    crate::screens::sync_route_stage_config(ui, cx, state);
     ui.redraw(cx);
 }
 

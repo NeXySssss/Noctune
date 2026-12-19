@@ -20,10 +20,10 @@ script_mod! {
                 left: mod.widgets.SAFE_INSET_PAD_LEFT
             }
 
-            content_area := View{
-                new_batch: true
+            content_area := mod.widgets.RouteStage{
                 width: Fill height: Fill
                 flow: Overlay
+                clip_x: true clip_y: true
 
                 page_studio := mod.widgets.ClassicStudioPage{}
                 page_stats := mod.widgets.ClassicStatsPage{}

@@ -21,7 +21,7 @@ pub mod studio;
 pub mod tree;
 
 use crate::runtime;
-use crate::state::{render_snapshot, MobileState, NavRoute};
+use crate::state::{render_snapshot, MobileInterface, MobileState, NavRoute};
 use crate::theme::ThemePalette;
 #[allow(unused_imports)]
 pub use crate::widgets::primitives::{
@@ -29,6 +29,7 @@ pub use crate::widgets::primitives::{
     set_tab_visual, PlayerRailTarget,
 };
 use crate::widgets::primitives::{tint, tint_with_border};
+use crate::widgets::route_stage::RouteStageWidgetRefExt;
 use crate::widgets::touch_pad::tapped;
 use makepad_widgets::*;
 use noctune_core::PlayerCore;
@@ -69,10 +70,10 @@ mod dsl {
                 left: mod.widgets.SAFE_INSET_PAD_LEFT
             }
 
-            content_area := View{
-                new_batch: true
+            content_area := mod.widgets.RouteStage{
                 width: Fill height: Fill
                 flow: Overlay
+                clip_x: true clip_y: true
 
                 page_studio := mod.widgets.StudioPage{}
                 page_stats := mod.widgets.StatsPage{}
@@ -635,31 +636,195 @@ pub(crate) fn apply_palette_all(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePale
     }
 }
 
+pub(crate) fn page_id_for_route(route: NavRoute) -> LiveId {
+    match route {
+        NavRoute::Studio => live_id!(page_studio),
+        NavRoute::Tree => live_id!(page_tree),
+        NavRoute::Stats => live_id!(page_stats),
+        NavRoute::Jam => live_id!(page_jam),
+        NavRoute::Home => live_id!(page_home),
+        NavRoute::Search => live_id!(page_search),
+        NavRoute::Library => live_id!(page_library),
+        NavRoute::Queue => live_id!(page_queue),
+        NavRoute::DjMix => live_id!(page_dj),
+        NavRoute::Settings => live_id!(page_settings),
+        NavRoute::Profile => live_id!(page_profile),
+        NavRoute::Equalizer => live_id!(page_eq),
+    }
+}
+
+pub(crate) fn route_for_page_id(id: LiveId) -> Option<NavRoute> {
+    if id == live_id!(page_studio) {
+        Some(NavRoute::Studio)
+    } else if id == live_id!(page_tree) {
+        Some(NavRoute::Tree)
+    } else if id == live_id!(page_stats) {
+        Some(NavRoute::Stats)
+    } else if id == live_id!(page_jam) {
+        Some(NavRoute::Jam)
+    } else if id == live_id!(page_home) {
+        Some(NavRoute::Home)
+    } else if id == live_id!(page_search) {
+        Some(NavRoute::Search)
+    } else if id == live_id!(page_library) {
+        Some(NavRoute::Library)
+    } else if id == live_id!(page_queue) {
+        Some(NavRoute::Queue)
+    } else if id == live_id!(page_dj) {
+        Some(NavRoute::DjMix)
+    } else if id == live_id!(page_settings) {
+        Some(NavRoute::Settings)
+    } else if id == live_id!(page_profile) {
+        Some(NavRoute::Profile)
+    } else if id == live_id!(page_eq) {
+        Some(NavRoute::Equalizer)
+    } else {
+        None
+    }
+}
+
+/// Returns `(can_swipe_back, live_preview_under_page)` for the current shell state.
+/// `live_preview_under_page = Some(id)` reveals that real sibling page underneath with iOS parallax;
+/// `None` means intra-page pop (slides the current page right cleanly, then reveals restored state).
+pub(crate) fn route_back_preview(state: &MobileState) -> (bool, Option<LiveId>) {
+    match state.route {
+        NavRoute::Home | NavRoute::Jam | NavRoute::Settings => (false, None),
+        NavRoute::Search => {
+            if state.interface == MobileInterface::Classic {
+                (true, Some(live_id!(page_home)))
+            } else {
+                (false, None)
+            }
+        }
+        NavRoute::Studio | NavRoute::Stats | NavRoute::Tree => (true, Some(live_id!(page_home))),
+        NavRoute::Profile => {
+            let back = state.return_route.unwrap_or(NavRoute::Settings);
+            (true, Some(page_id_for_route(back)))
+        }
+        NavRoute::Equalizer => {
+            let origin = state
+                .rail_origin
+                .or(state.eq_origin)
+                .unwrap_or(NavRoute::Settings);
+            (true, Some(page_id_for_route(origin)))
+        }
+        NavRoute::Queue => {
+            if state.queue_form_open || state.queue_show_played {
+                (true, None)
+            } else {
+                let origin = state
+                    .rail_origin
+                    .or(state.queue_origin)
+                    .unwrap_or(NavRoute::Home);
+                (true, Some(page_id_for_route(origin)))
+            }
+        }
+        NavRoute::DjMix => {
+            let from_player = state.rail_from_player || state.queue_from_player;
+            if from_player {
+                let origin = state
+                    .rail_origin
+                    .or(state.queue_origin)
+                    .unwrap_or(NavRoute::Home);
+                (true, Some(page_id_for_route(origin)))
+            } else {
+                (true, Some(live_id!(page_queue)))
+            }
+        }
+        NavRoute::Library => {
+            if state.moving_playlist.is_some() {
+                (true, None)
+            } else if state.opened_playlist.is_some() {
+                if state.opened_artist.is_some() {
+                    (true, None)
+                } else if let Some(origin) = state.return_route {
+                    (true, Some(page_id_for_route(origin)))
+                } else {
+                    (true, None)
+                }
+            } else if state.opened_artist.is_some() {
+                if let Some(origin) = state.return_route {
+                    (true, Some(page_id_for_route(origin)))
+                } else {
+                    (true, None)
+                }
+            } else if state.folder.is_some() {
+                (true, None)
+            } else {
+                (false, None)
+            }
+        }
+    }
+}
+
+pub(crate) fn sync_route_stage_config(ui: &WidgetRef, cx: &mut Cx, state: &MobileState) {
+    let stage = ui.route_stage(cx, ids!(content_area));
+    let active_id = page_id_for_route(state.route);
+    stage.set_active_page(active_id);
+    let (can_back, preview_under) = route_back_preview(state);
+    stage.set_back_config(can_back, preview_under);
+    let blocked = state.choice_open
+        || state.pending_track.is_some()
+        || state.auth_visible
+        || state.now_playing_open
+        || state.pull_height.is_some()
+        || state.player_slide.is_some();
+    stage.set_input_blocked(blocked);
+
+    let np_stage = ui.route_stage(cx, ids!(np_stage_wrap));
+    np_stage.set_active_page(if state.lyrics_open {
+        live_id!(np_lyrics_stage)
+    } else {
+        live_id!(np_cover_stage)
+    });
+    let lyrics_can_back = state.now_playing_open && state.lyrics_open;
+    np_stage.set_back_config(
+        lyrics_can_back,
+        lyrics_can_back.then_some(live_id!(np_cover_stage)),
+    );
+    let np_blocked = state.choice_open
+        || state.pending_track.is_some()
+        || state.auth_visible
+        || !state.now_playing_open
+        || state.pull_height.is_some()
+        || state.player_slide.is_some();
+    np_stage.set_input_blocked(np_blocked);
+}
+
 pub(crate) fn apply_route_visibility(ui: &WidgetRef, cx: &mut Cx, state: &MobileState) {
     let route = state.route;
+    let stage = ui.route_stage(cx, ids!(content_area));
+    let (tr_top, tr_under) = stage.transition_pages();
+    let keep_visible = |page_id: LiveId, target_route: NavRoute| {
+        route == target_route || tr_top == Some(page_id) || tr_under == Some(page_id)
+    };
+
     ui.view(cx, ids!(page_studio))
-        .set_visible(cx, route == NavRoute::Studio);
-    ui.view(cx, ids!(page_tree)).set_visible(cx, route == NavRoute::Tree);
+        .set_visible(cx, keep_visible(live_id!(page_studio), NavRoute::Studio));
+    ui.view(cx, ids!(page_tree))
+        .set_visible(cx, keep_visible(live_id!(page_tree), NavRoute::Tree));
     ui.view(cx, ids!(page_stats))
-        .set_visible(cx, route == NavRoute::Stats);
+        .set_visible(cx, keep_visible(live_id!(page_stats), NavRoute::Stats));
     ui.view(cx, ids!(page_jam))
-        .set_visible(cx, route == NavRoute::Jam);
+        .set_visible(cx, keep_visible(live_id!(page_jam), NavRoute::Jam));
     ui.view(cx, ids!(page_home))
-        .set_visible(cx, route == NavRoute::Home);
+        .set_visible(cx, keep_visible(live_id!(page_home), NavRoute::Home));
     ui.view(cx, ids!(page_search))
-        .set_visible(cx, route == NavRoute::Search);
+        .set_visible(cx, keep_visible(live_id!(page_search), NavRoute::Search));
     ui.view(cx, ids!(page_library))
-        .set_visible(cx, route == NavRoute::Library);
+        .set_visible(cx, keep_visible(live_id!(page_library), NavRoute::Library));
     ui.view(cx, ids!(page_queue))
-        .set_visible(cx, route == NavRoute::Queue);
+        .set_visible(cx, keep_visible(live_id!(page_queue), NavRoute::Queue));
     ui.view(cx, ids!(page_dj))
-        .set_visible(cx, route == NavRoute::DjMix);
+        .set_visible(cx, keep_visible(live_id!(page_dj), NavRoute::DjMix));
     ui.view(cx, ids!(page_settings))
-        .set_visible(cx, route == NavRoute::Settings);
+        .set_visible(cx, keep_visible(live_id!(page_settings), NavRoute::Settings));
     ui.view(cx, ids!(page_profile))
-        .set_visible(cx, route == NavRoute::Profile);
+        .set_visible(cx, keep_visible(live_id!(page_profile), NavRoute::Profile));
     ui.view(cx, ids!(page_eq))
-        .set_visible(cx, route == NavRoute::Equalizer);
+        .set_visible(cx, keep_visible(live_id!(page_eq), NavRoute::Equalizer));
+
+    sync_route_stage_config(ui, cx, state);
 
     let selected = if matches!(route, NavRoute::Queue | NavRoute::DjMix | NavRoute::Equalizer) {
         state
@@ -674,7 +839,7 @@ pub(crate) fn apply_route_visibility(ui: &WidgetRef, cx: &mut Cx, state: &Mobile
         selected,
         NavRoute::Home | NavRoute::Studio | NavRoute::Stats | NavRoute::Tree
     );
-    let classic = state.interface == crate::state::MobileInterface::Classic;
+    let classic = state.interface == MobileInterface::Classic;
     set_tab_active(ui, cx, ids!(nav_home), home || (classic && selected == NavRoute::Search));
     set_tab_active(ui, cx, ids!(nav_search), selected == NavRoute::Search);
     set_tab_active(ui, cx, ids!(nav_library), selected == NavRoute::Library);
@@ -693,8 +858,9 @@ pub(crate) fn apply_route_visibility(ui: &WidgetRef, cx: &mut Cx, state: &Mobile
         apply_monolith_deck_visibility(ui, cx, route, has_track);
     }
 
+    let home_showing = keep_visible(live_id!(page_home), NavRoute::Home);
     render_snapshot().write().wave_visible =
-        !state.suspended && route == NavRoute::Home && !state.now_playing_open && !state.auth_visible;
+        !state.suspended && home_showing && !state.now_playing_open && !state.auth_visible;
 }
 
 pub(crate) fn apply_toast_placement(ui: &WidgetRef, cx: &mut Cx, now_playing_open: bool) {

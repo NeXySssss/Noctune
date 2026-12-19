@@ -1454,7 +1454,7 @@ pub(crate) fn handle_actions(
     }
 
     if hit!(studio_back) {
-        out.push(UiAction::Navigate(NavRoute::Home));
+        out.push(UiAction::GoBack);
         return out;
     }
     if hit!(tab_studio_wave) {

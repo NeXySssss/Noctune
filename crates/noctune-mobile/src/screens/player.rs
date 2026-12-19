@@ -15,6 +15,7 @@ use crate::state::{
 use crate::theme::{srgba, ThemePalette};
 use crate::widgets::lists::visible_cover;
 use crate::widgets::primitives::{tint, tint_with_border, PlayerRailTarget};
+use crate::widgets::route_stage::RouteStageWidgetRefExt;
 use crate::widgets::seek_bar::SeekBarAction;
 use crate::widgets::touch_pad::{contact, tapped, touch_action, TouchAction};
 use makepad_widgets::*;
@@ -288,10 +289,12 @@ script_mod! {
             width: Fill height: Fill
             flow: Down spacing: 8
 
-            np_stage_wrap := View{
+            np_stage_wrap := mod.widgets.RouteStage{
                 width: Fill height: Fill
                 flow: Overlay
-                align: Center
+                clip_x: true clip_y: true
+                edge_zone_dp: 40.0
+                allow_full_width_swipe: true
 
                 np_cover_stage := RoundedView{
                     flow: Overlay
@@ -1102,6 +1105,7 @@ pub(crate) fn finish_slide(
         .set_visible(cx, !state.now_playing_open);
     ui.view(cx, ids!(now_playing_overlay))
         .set_visible(cx, state.now_playing_open);
+    crate::screens::sync_route_stage_config(ui, cx, state);
     ui.redraw(cx);
 }
 
@@ -1158,6 +1162,7 @@ fn settle_player(
     let motion = PlayerSlideMotion::start(opening, from, height, reduce_motion);
     move_player(ui, cx, motion.offset(), motion.scrim_alpha());
     state.player_slide = Some(motion);
+    crate::screens::sync_route_stage_config(ui, cx, state);
     driver.slide_frame = Some(cx.new_next_frame());
 }
 
@@ -1197,6 +1202,7 @@ pub(crate) fn pull_player(
             ui.view(cx, ids!(shell_view)).set_visible(cx, true);
             ui.view(cx, ids!(player_shade)).set_visible(cx, true);
             ui.view(cx, ids!(now_playing_overlay)).set_visible(cx, true);
+            crate::screens::sync_route_stage_config(ui, cx, state);
             h
         }
     };
@@ -1524,13 +1530,18 @@ pub(crate) fn sync(
         return;
     }
     let lyrics_open = state.lyrics_open;
+    let np_stage = ui.route_stage(cx, ids!(np_stage_wrap));
+    let np_transitioning = np_stage.is_transitioning();
     ui.view(cx, ids!(drag_handle)).set_visible(cx, !lyrics_open);
     ui.view(cx, ids!(np_top_bar)).set_visible(cx, !lyrics_open);
     ui.view(cx, ids!(lyrics_header)).set_visible(cx, lyrics_open);
-    ui.view(cx, ids!(np_cover_stage))
-        .set_visible(cx, !lyrics_open);
-    ui.view(cx, ids!(np_lyrics_stage))
-        .set_visible(cx, lyrics_open);
+    if !np_transitioning {
+        ui.view(cx, ids!(np_cover_stage))
+            .set_visible(cx, !lyrics_open);
+        ui.view(cx, ids!(np_lyrics_stage))
+            .set_visible(cx, lyrics_open);
+    }
+    crate::screens::sync_route_stage_config(ui, cx, state);
     ui.view(cx, ids!(np_track_header))
         .set_visible(cx, !lyrics_open);
     ui.view(cx, ids!(np_time_row)).set_visible(cx, !lyrics_open);

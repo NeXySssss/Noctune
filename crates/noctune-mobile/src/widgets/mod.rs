@@ -3,6 +3,7 @@
 pub mod charts;
 pub mod lists;
 pub mod primitives;
+pub mod route_stage;
 pub mod seek_bar;
 pub mod touch_pad;
 pub mod wave_orb;
@@ -18,6 +19,9 @@ pub use primitives::{
     set_switch_visual, set_tab_visual, tint, tint_with_border, ArtCard, DjCurveCanvas,
     DrawDjCurve, DrawEnergyBar, DrawMiniProgressBar, EnergyArcViz, MiniProgressBar,
     PlayerRailTarget, PLAYER_RAIL_ITEMS,
+};
+pub use route_stage::{
+    DrawEdgeShadow, DrawRouteTint, RouteStage, RouteStageAction, RouteStageRef, RouteStageWidgetRefExt,
 };
 pub use seek_bar::{DrawSeekBar, EqSlider, SeekBar, SeekBarAction, TRACK_PAD};
 pub use touch_pad::{contact, tapped, touch_action, DrawPress, TouchAction, TouchPad};
@@ -39,6 +43,7 @@ fn outside_vertical_clip(y: f64, height: f64, top: f64, bottom: f64) -> bool {
 pub fn script_mod(vm: &mut makepad_widgets::ScriptVm) {
     crate::theme::script_mod(vm);
     touch_pad::script_mod(vm);
+    route_stage::script_mod(vm);
     seek_bar::script_mod(vm);
     charts::script_mod(vm);
     wave_orb::script_mod(vm);
@@ -73,6 +78,7 @@ mod tests {
             HourChart{ equalizer: true }
             SeekBar{}
             SeekBar{ waveform: true }
+            RouteStage{}
             MiniProgressBar{}
             IvoryBtn{ content.label.text: "Ivory" }
             MatteBtn{ content.label.text: "Matte" }

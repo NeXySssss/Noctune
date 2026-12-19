@@ -7,7 +7,7 @@ use crate::gestures::Contact;
 use crate::runtime;
 use crate::state::{
     fmt_time, plural_ru, render_snapshot, ChoiceEntry, ChoiceValue, EntryAction, LibraryMode,
-    LibrarySubTab, MobileState, UiAction,
+    LibrarySubTab, MobileState, NavRoute, UiAction,
 };
 use crate::theme::ThemePalette;
 use crate::widgets::lists::visible_cover;
@@ -395,35 +395,41 @@ pub(crate) fn reset_detail_scroll(ui: &WidgetRef, cx: &mut Cx, reset_artist_caro
     }
 }
 
-pub(crate) fn go_back(ui: &WidgetRef, cx: &mut Cx, state: &mut MobileState) -> Vec<UiAction> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LibraryBackOutcome {
+    IntraPage,
+    NavigateTo(NavRoute),
+}
+
+pub(crate) fn go_back(ui: &WidgetRef, cx: &mut Cx, state: &mut MobileState) -> LibraryBackOutcome {
     discard_folder_input(ui, cx);
     if state.moving_playlist.take().is_some() {
-        return vec![UiAction::RebuildLists, UiAction::SyncUi];
+        return LibraryBackOutcome::IntraPage;
     }
     if state.opened_playlist.take().is_some() {
         reset_detail_scroll(ui, cx, false);
         if state.opened_artist.is_some() {
-            return vec![UiAction::RebuildLists, UiAction::SyncUi];
+            return LibraryBackOutcome::IntraPage;
         }
         if let Some(origin) = state.return_route.take() {
-            return vec![UiAction::Navigate(origin)];
+            return LibraryBackOutcome::NavigateTo(origin);
         }
-        return vec![UiAction::RebuildLists, UiAction::SyncUi];
+        return LibraryBackOutcome::IntraPage;
     }
     if state.opened_artist.take().is_some() {
         state.artist_show_all_releases = false;
         state.artist_albums_loading = false;
         reset_detail_scroll(ui, cx, true);
         if let Some(origin) = state.return_route.take() {
-            return vec![UiAction::Navigate(origin)];
+            return LibraryBackOutcome::NavigateTo(origin);
         }
-        return vec![UiAction::RebuildLists, UiAction::SyncUi];
+        return LibraryBackOutcome::IntraPage;
     }
     if state.folder.take().is_some() {
         reset_detail_scroll(ui, cx, false);
-        return vec![UiAction::RebuildLists, UiAction::SyncUi];
+        return LibraryBackOutcome::IntraPage;
     }
-    vec![UiAction::RebuildLists, UiAction::SyncUi]
+    LibraryBackOutcome::IntraPage
 }
 
 fn show_library_section(
@@ -1045,7 +1051,7 @@ pub(crate) fn handle_actions(
     let core = runtime::get_core();
 
     if tapped(ui.widget(cx, ids!(btn_lib_back)), actions, cx) {
-        return go_back(ui, cx, state);
+        return vec![UiAction::GoBack];
     }
 
     for (id, section) in [

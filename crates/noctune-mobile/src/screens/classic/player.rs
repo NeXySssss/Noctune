@@ -136,10 +136,12 @@ script_mod! {
             width: Fill height: Fill
             flow: Down spacing: 8
 
-            np_stage_wrap := View{
+            np_stage_wrap := mod.widgets.RouteStage{
                 width: Fill height: Fill
                 flow: Overlay
-                align: Center
+                clip_x: true clip_y: true
+                edge_zone_dp: 40.0
+                allow_full_width_swipe: true
 
                 np_cover_stage := RoundedView{
                     flow: Overlay
@@ -332,6 +334,14 @@ pub(crate) fn sync(
     state: &MobileState,
     core: Option<&PlayerCore>,
 ) {
+    let np_transitioning = ui.route_stage(cx, ids!(np_stage_wrap)).is_transitioning();
+    if !np_transitioning {
+        ui.view(cx, ids!(np_cover_stage))
+            .set_visible(cx, !state.lyrics_open);
+        ui.view(cx, ids!(np_lyrics_stage))
+            .set_visible(cx, state.lyrics_open);
+    }
+    crate::screens::sync_route_stage_config(ui, cx, state);
     let Some(core) = core else {
         return;
     };

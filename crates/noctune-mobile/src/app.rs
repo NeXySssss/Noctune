@@ -8,6 +8,7 @@ use crate::state::{
     PlaybackStamp, PlayerRailTarget, StorageReport, UiAction, MAX_IMAGE_CACHE_COVERS,
 };
 use crate::widgets::lists::visible_cover;
+use crate::widgets::route_stage::{RouteStageAction, RouteStageWidgetRefExt};
 use makepad_widgets::makepad_draw::image_cache::{evict_image_from_cache, ImageCache};
 use makepad_widgets::*;
 use noctune_api::{
@@ -65,6 +66,77 @@ fn image_cache_limit() -> usize {
 
 fn is_rail_route(route: NavRoute) -> bool {
     matches!(route, NavRoute::Queue | NavRoute::DjMix | NavRoute::Equalizer)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NavTransition {
+    Auto,
+    Instant,
+    Push,
+    Pop,
+    IntraPush,
+}
+
+fn classify_nav_transition(
+    from: NavRoute,
+    to: NavRoute,
+    state: &MobileState,
+) -> NavTransition {
+    if from == to {
+        if to == NavRoute::Library
+            && (state.opened_playlist.is_some()
+                || state.opened_artist.is_some()
+                || state.folder.is_some())
+        {
+            return NavTransition::IntraPush;
+        }
+        return NavTransition::Instant;
+    }
+
+    if is_rail_route(from) && is_rail_route(to) {
+        return match (from, to) {
+            (NavRoute::Queue, NavRoute::DjMix) => NavTransition::Push,
+            (NavRoute::DjMix, NavRoute::Queue) => NavTransition::Pop,
+            _ => NavTransition::Instant,
+        };
+    }
+
+    let entering_child = matches!(
+        to,
+        NavRoute::Studio
+            | NavRoute::Stats
+            | NavRoute::Tree
+            | NavRoute::Profile
+            | NavRoute::Equalizer
+            | NavRoute::Queue
+            | NavRoute::DjMix
+    ) || (to == NavRoute::Search
+        && state.interface == crate::state::MobileInterface::Classic)
+        || (to == NavRoute::Library
+            && (state.opened_playlist.is_some()
+                || state.opened_artist.is_some()
+                || state.folder.is_some()));
+    if entering_child {
+        return NavTransition::Push;
+    }
+
+    let leaving_child = matches!(
+        from,
+        NavRoute::Studio
+            | NavRoute::Stats
+            | NavRoute::Tree
+            | NavRoute::Profile
+            | NavRoute::Equalizer
+            | NavRoute::Queue
+            | NavRoute::DjMix
+    ) || (from == NavRoute::Search
+        && state.interface == crate::state::MobileInterface::Classic
+        && to == NavRoute::Home);
+    if leaving_child {
+        return NavTransition::Pop;
+    }
+
+    NavTransition::Instant
 }
 
 #[derive(Script, ScriptHook)]
@@ -270,7 +342,46 @@ impl App {
         }
     }
 
+    fn sync_route_page(&self, cx: &mut Cx, route: NavRoute) {
+        let core = runtime::get_core();
+        match route {
+            NavRoute::Home => screens::home::sync(&self.ui, cx, &self.state, core.as_deref()),
+            NavRoute::Tree => {
+                if let Some(core) = core.as_deref() {
+                    screens::tree::sync(&self.ui, cx, &self.state, core);
+                }
+            }
+            NavRoute::Search => screens::search::sync(&self.ui, cx, &self.state, core.as_deref()),
+            NavRoute::Library => screens::library::sync(&self.ui, cx, &self.state, core.as_deref()),
+            NavRoute::Studio => screens::studio::sync(&self.ui, cx, &self.state, core.as_deref()),
+            NavRoute::Stats => screens::stats::sync(&self.ui, cx, &self.state, core.as_deref()),
+            NavRoute::Jam => screens::jam::sync(&self.ui, cx, &self.state, core.as_deref()),
+            NavRoute::Settings => {
+                screens::settings::sync(&self.ui, cx, &self.state, core.as_deref())
+            }
+            NavRoute::Profile => screens::profile::sync(&self.ui, cx, &self.state, core.as_deref()),
+            NavRoute::Equalizer => {
+                screens::equalizer::sync(&self.ui, cx, &self.state, core.as_deref())
+            }
+            NavRoute::Queue => screens::queue::sync(&self.ui, cx, &self.state, core.as_deref()),
+            NavRoute::DjMix => screens::dj::sync(&self.ui, cx, &self.state, core.as_deref()),
+        }
+    }
+
     fn navigate(&mut self, cx: &mut Cx, route: NavRoute) {
+        self.navigate_with(cx, route, NavTransition::Auto);
+    }
+
+    fn navigate_with(&mut self, cx: &mut Cx, route: NavRoute, transition: NavTransition) {
+        let prev_route = self.state.route;
+        let effective = match transition {
+            NavTransition::Auto => classify_nav_transition(prev_route, route, &self.state),
+            other => other,
+        };
+        self.ui
+            .route_stage(cx, ids!(content_area))
+            .finish_immediately(cx);
+
         if self.state.route == NavRoute::Search && route != NavRoute::Search {
             cx.stop_timer(self.search_timer);
             self.search_timer = Timer::empty();
@@ -368,29 +479,96 @@ impl App {
             screens::sync_all(&self.ui, cx, &self.state, None);
             self.ui.redraw(cx);
         }
+
+        let reduce_motion = render_snapshot().read().reduce_motion || self.state.suspended;
+        let from_id = screens::page_id_for_route(prev_route);
+        let to_id = screens::page_id_for_route(route);
+        let stage = self.ui.route_stage(cx, ids!(content_area));
+        match effective {
+            NavTransition::Push => {
+                stage.start_push(cx, to_id, (from_id != to_id).then_some(from_id), reduce_motion);
+            }
+            NavTransition::Pop => {
+                if from_id != to_id {
+                    stage.start_pop(cx, from_id, Some(to_id), reduce_motion);
+                } else {
+                    stage.start_intra_pop_reveal(cx, to_id, reduce_motion);
+                }
+            }
+            NavTransition::IntraPush => {
+                stage.start_push(cx, to_id, None, reduce_motion);
+            }
+            NavTransition::Auto | NavTransition::Instant => {}
+        }
+        if prev_route == NavRoute::Home || route == NavRoute::Home {
+            let (tr_top, tr_under) = stage.transition_pages();
+            let home_showing = route == NavRoute::Home
+                || tr_top == Some(live_id!(page_home))
+                || tr_under == Some(live_id!(page_home));
+            render_snapshot().write().wave_visible =
+                !self.state.suspended && home_showing && !self.state.now_playing_open && !self.state.auth_visible;
+        }
         self.update_tick_timer(cx);
+    }
+
+    fn set_lyrics_open(&mut self, cx: &mut Cx, open: bool, animate: bool) {
+        if self.state.lyrics_open == open {
+            if !animate {
+                self.ui
+                    .route_stage(cx, ids!(np_stage_wrap))
+                    .finish_immediately(cx);
+            }
+            return;
+        }
+        self.state.lyrics_open = open;
+        if open {
+            screens::player::follow_lyrics_now(
+                &self.ui,
+                cx,
+                &mut self.state,
+                &mut self.player_driver,
+            );
+        }
+        let np_stage = self.ui.route_stage(cx, ids!(np_stage_wrap));
+        if !animate || !self.state.now_playing_open {
+            np_stage.finish_immediately(cx);
+            self.ui
+                .view(cx, ids!(np_cover_stage))
+                .set_visible(cx, !open);
+            self.ui
+                .view(cx, ids!(np_lyrics_stage))
+                .set_visible(cx, open);
+            self.sync_ui(cx);
+            return;
+        }
+        np_stage.finish_immediately(cx);
+        self.sync_ui(cx);
+        let reduce_motion = render_snapshot().read().reduce_motion || self.state.suspended;
+        if open {
+            np_stage.start_push(
+                cx,
+                live_id!(np_lyrics_stage),
+                Some(live_id!(np_cover_stage)),
+                reduce_motion,
+            );
+        } else {
+            np_stage.start_pop(
+                cx,
+                live_id!(np_lyrics_stage),
+                Some(live_id!(np_cover_stage)),
+                reduce_motion,
+            );
+        }
     }
 
     fn switch_player_rail(&mut self, cx: &mut Cx, target: PlayerRailTarget) {
         if self.state.now_playing_open {
             match target {
                 PlayerRailTarget::Player => {
-                    self.state.lyrics_open = false;
-                    self.ui.view(cx, ids!(np_cover_stage)).set_visible(cx, true);
-                    self.ui.view(cx, ids!(np_lyrics_stage)).set_visible(cx, false);
-                    self.sync_ui(cx);
+                    self.set_lyrics_open(cx, false, true);
                 }
                 PlayerRailTarget::Lyrics => {
-                    self.state.lyrics_open = true;
-                    screens::player::follow_lyrics_now(
-                        &self.ui,
-                        cx,
-                        &mut self.state,
-                        &mut self.player_driver,
-                    );
-                    self.ui.view(cx, ids!(np_cover_stage)).set_visible(cx, false);
-                    self.ui.view(cx, ids!(np_lyrics_stage)).set_visible(cx, true);
-                    self.sync_ui(cx);
+                    self.set_lyrics_open(cx, true, true);
                 }
                 PlayerRailTarget::Queue | PlayerRailTarget::Dj | PlayerRailTarget::Equalizer => {
                     let route = match target {
@@ -415,6 +593,9 @@ impl App {
                     self.state.eq_origin = Some(origin);
                     self.state.eq_from_player = true;
                     self.state.now_playing_open = false;
+                    self.ui
+                        .route_stage(cx, ids!(np_stage_wrap))
+                        .finish_immediately(cx);
                     screens::player::clear_carousel(
                         &self.ui,
                         cx,
@@ -427,7 +608,7 @@ impl App {
                         &mut self.state,
                         &mut self.player_driver,
                     );
-                    self.navigate(cx, route);
+                    self.navigate_with(cx, route, NavTransition::Instant);
                 }
             }
             return;
@@ -437,6 +618,9 @@ impl App {
             PlayerRailTarget::Player | PlayerRailTarget::Lyrics => {
                 let wants_lyrics = target == PlayerRailTarget::Lyrics;
                 self.state.lyrics_open = wants_lyrics;
+                self.ui
+                    .route_stage(cx, ids!(np_stage_wrap))
+                    .finish_immediately(cx);
                 self.ui
                     .view(cx, ids!(np_cover_stage))
                     .set_visible(cx, !wants_lyrics);
@@ -475,6 +659,18 @@ impl App {
     }
 
     fn go_back(&mut self, cx: &mut Cx) -> bool {
+        self.go_back_inner(cx, None)
+    }
+
+    fn go_back_inner(&mut self, cx: &mut Cx, from_gesture: Option<bool>) -> bool {
+        let inter_gesture_done = from_gesture == Some(false);
+        let pop_transition = if inter_gesture_done {
+            NavTransition::Instant
+        } else {
+            NavTransition::Pop
+        };
+        let reduce_motion = render_snapshot().read().reduce_motion || self.state.suspended;
+
         if self.state.choice_open {
             screens::overlays::close_choices(&self.ui, cx, &mut self.state, &mut self.sheet_driver);
             return true;
@@ -517,10 +713,7 @@ impl App {
             return true;
         }
         if self.state.now_playing_open && self.state.lyrics_open {
-            self.state.lyrics_open = false;
-            self.ui.view(cx, ids!(np_cover_stage)).set_visible(cx, true);
-            self.ui.view(cx, ids!(np_lyrics_stage)).set_visible(cx, false);
-            self.sync_ui(cx);
+            self.set_lyrics_open(cx, false, from_gesture.is_none());
             return true;
         }
         if self.state.now_playing_open {
@@ -541,7 +734,7 @@ impl App {
                     .rail_origin
                     .or(self.state.eq_origin)
                     .unwrap_or(NavRoute::Settings);
-                self.navigate(cx, origin);
+                self.navigate_with(cx, origin, pop_transition);
                 if from_player {
                     screens::player::slide_player(
                         &self.ui,
@@ -561,7 +754,7 @@ impl App {
                         .rail_origin
                         .or(self.state.queue_origin)
                         .unwrap_or(NavRoute::Home);
-                    self.navigate(cx, origin);
+                    self.navigate_with(cx, origin, pop_transition);
                     screens::player::slide_player(
                         &self.ui,
                         cx,
@@ -571,15 +764,24 @@ impl App {
                     );
                     self.sync_ui(cx);
                 } else {
-                    self.navigate(cx, NavRoute::Queue);
+                    self.navigate_with(cx, NavRoute::Queue, pop_transition);
                 }
             }
             NavRoute::Queue if self.state.queue_form_open => {
                 screens::queue::close_queue_form(&self.ui, cx, &mut self.state);
+                screens::sync_route_stage_config(&self.ui, cx, &self.state);
+                if from_gesture == Some(true) {
+                    self.ui
+                        .route_stage(cx, ids!(content_area))
+                        .start_intra_pop_reveal(cx, live_id!(page_queue), reduce_motion);
+                }
             }
             NavRoute::Queue if self.state.queue_show_played => {
                 screens::queue::show_played_queue(&self.ui, cx, &mut self.state, false);
                 self.sync_ui(cx);
+                self.ui
+                    .route_stage(cx, ids!(content_area))
+                    .start_intra_pop_reveal(cx, live_id!(page_queue), reduce_motion);
             }
             NavRoute::Queue => {
                 let from_player = self.state.rail_from_player || self.state.queue_from_player;
@@ -588,7 +790,7 @@ impl App {
                     .rail_origin
                     .or(self.state.queue_origin)
                     .unwrap_or(NavRoute::Home);
-                self.navigate(cx, origin);
+                self.navigate_with(cx, origin, pop_transition);
                 if from_player {
                     screens::player::slide_player(
                         &self.ui,
@@ -600,25 +802,44 @@ impl App {
                     self.sync_ui(cx);
                 }
             }
-            NavRoute::Library if screens::library::has_back_button(&self.ui, cx) => {
-                let acts = screens::library::go_back(&self.ui, cx, &mut self.state);
-                self.dispatch_actions(cx, acts);
+            NavRoute::Library
+                if self.state.moving_playlist.is_some()
+                    || self.state.opened_playlist.is_some()
+                    || self.state.opened_artist.is_some()
+                    || self.state.folder.is_some()
+                    || screens::library::has_back_button(&self.ui, cx) =>
+            {
+                match screens::library::go_back(&self.ui, cx, &mut self.state) {
+                    screens::library::LibraryBackOutcome::NavigateTo(origin) => {
+                        self.navigate_with(cx, origin, pop_transition);
+                    }
+                    screens::library::LibraryBackOutcome::IntraPage => {
+                        if let Some(core) = runtime::get_core() {
+                            let st = core.state.read();
+                            self.state.rebuild_lists(&st);
+                        }
+                        self.sync_ui(cx);
+                        self.ui
+                            .route_stage(cx, ids!(content_area))
+                            .start_intra_pop_reveal(cx, live_id!(page_library), reduce_motion);
+                    }
+                }
             }
             NavRoute::Search => {
                 cx.hide_text_ime();
                 cx.set_key_focus(Area::Empty);
-                if screens::search::has_clear_button(&self.ui, cx) {
+                if !inter_gesture_done && screens::search::has_clear_button(&self.ui, cx) {
                     self.clear_search(cx);
                 } else {
-                    self.navigate(cx, NavRoute::Home);
+                    self.navigate_with(cx, NavRoute::Home, pop_transition);
                 }
             }
             NavRoute::Profile => {
                 let back = self.state.return_route.take().unwrap_or(NavRoute::Settings);
-                self.navigate(cx, back);
+                self.navigate_with(cx, back, pop_transition);
             }
             NavRoute::Home => return false,
-            _ => self.navigate(cx, NavRoute::Home),
+            _ => self.navigate_with(cx, NavRoute::Home, pop_transition),
         }
         true
     }
@@ -1384,22 +1605,8 @@ impl App {
                     );
                 }
                 UiAction::ToggleLyrics => {
-                    self.state.lyrics_open = !self.state.lyrics_open;
-                    if self.state.lyrics_open {
-                        screens::player::follow_lyrics_now(
-                            &self.ui,
-                            cx,
-                            &mut self.state,
-                            &mut self.player_driver,
-                        );
-                    }
-                    self.ui
-                        .view(cx, ids!(np_cover_stage))
-                        .set_visible(cx, !self.state.lyrics_open);
-                    self.ui
-                        .view(cx, ids!(np_lyrics_stage))
-                        .set_visible(cx, self.state.lyrics_open);
-                    self.sync_ui(cx);
+                    let next = !self.state.lyrics_open;
+                    self.set_lyrics_open(cx, next, true);
                 }
                 UiAction::OpenStudio { ai } => {
                     screens::studio::open(&mut self.state, ai);
@@ -2705,6 +2912,12 @@ impl App {
         if self.state.interface == interface && screens::is_classic(&self.ui, cx) == want_classic {
             return true;
         }
+        self.ui
+            .route_stage(cx, ids!(content_area))
+            .finish_immediately(cx);
+        self.ui
+            .route_stage(cx, ids!(np_stage_wrap))
+            .finish_immediately(cx);
         let query = screens::search::query_text(&self.ui, cx);
         if !screens::replace_layout(&self.ui, cx, interface) {
             self.show_toast(cx, "Не удалось открыть интерфейс");
@@ -2937,7 +3150,7 @@ impl MatchEvent for App {
         }
         screens::apply_palette_all(&self.ui, cx, &self.state.palette);
         self.refresh_platform_permissions();
-        self.navigate(cx, NavRoute::Home);
+        self.navigate_with(cx, NavRoute::Home, NavTransition::Instant);
     }
 
     fn handle_signal(&mut self, cx: &mut Cx) {
@@ -2982,6 +3195,48 @@ impl MatchEvent for App {
 
     fn handle_actions(&mut self, cx: &mut Cx, actions: &Actions) {
         let _rt_guard = runtime::tokio_rt().enter();
+
+        match self.ui.route_stage(cx, ids!(np_stage_wrap)).action(actions) {
+            RouteStageAction::None => {}
+            RouteStageAction::InteractiveBackStarted { .. } => {
+                self.ui.view(cx, ids!(np_cover_stage)).set_visible(cx, true);
+                return;
+            }
+            RouteStageAction::InteractiveBackCancelled => {
+                self.sync_ui(cx);
+                return;
+            }
+            RouteStageAction::InteractiveBackCommitted { .. } => {
+                self.set_lyrics_open(cx, false, false);
+                return;
+            }
+        }
+
+        match self.ui.route_stage(cx, ids!(content_area)).action(actions) {
+            RouteStageAction::None => {}
+            RouteStageAction::InteractiveBackStarted { under_page } => {
+                if let Some(id) = under_page
+                    && let Some(route) = screens::route_for_page_id(id)
+                {
+                    if route == NavRoute::Home {
+                        render_snapshot().write().wave_visible = !self.state.suspended
+                            && !self.state.now_playing_open
+                            && !self.state.auth_visible;
+                    }
+                    self.sync_route_page(cx, route);
+                }
+                return;
+            }
+            RouteStageAction::InteractiveBackCancelled => {
+                screens::apply_route_visibility(&self.ui, cx, &self.state);
+                self.ui.redraw(cx);
+                return;
+            }
+            RouteStageAction::InteractiveBackCommitted { intra_page } => {
+                let _ = self.go_back_inner(cx, Some(intra_page));
+                return;
+            }
+        }
 
         if self.state.choice_open {
             let acts = screens::overlays::handle_choice_actions(
@@ -3036,7 +3291,7 @@ impl MatchEvent for App {
                 self.state.artist_albums_loading = false;
                 screens::library::reset_detail_scroll(&self.ui, cx, true);
             }
-            self.navigate(cx, route);
+            self.navigate_with(cx, route, NavTransition::Instant);
             return;
         }
 
@@ -3124,6 +3379,12 @@ impl AppMain for App {
         }
 
         if matches!(event, Event::LiveEdit | Event::ScriptReapply) {
+            self.ui
+                .route_stage(cx, ids!(content_area))
+                .finish_immediately(cx);
+            self.ui
+                .route_stage(cx, ids!(np_stage_wrap))
+                .finish_immediately(cx);
             if self.state.player_slide.is_some() || self.state.pull_height.is_some() {
                 screens::player::finish_slide(
                     &self.ui,
@@ -3144,7 +3405,15 @@ impl AppMain for App {
         }
 
         if let Event::BackPressed { handled } = event {
-            if !handled.get() && self.go_back(cx) {
+            let predictive_active = self
+                .ui
+                .route_stage(cx, ids!(np_stage_wrap))
+                .is_back_gesture_active()
+                || self
+                    .ui
+                    .route_stage(cx, ids!(content_area))
+                    .is_back_gesture_active();
+            if !handled.get() && !predictive_active && self.go_back(cx) {
                 handled.set(true);
                 return;
             }
@@ -3201,6 +3470,12 @@ impl AppMain for App {
         }
 
         if matches!(event, Event::Background | Event::Pause) {
+            self.ui
+                .route_stage(cx, ids!(content_area))
+                .finish_immediately(cx);
+            self.ui
+                .route_stage(cx, ids!(np_stage_wrap))
+                .finish_immediately(cx);
             screens::player::clear_carousel(
                 &self.ui,
                 cx,
@@ -3288,9 +3563,16 @@ impl AppMain for App {
         }
 
         {
+            let (tr_top, tr_under) = self
+                .ui
+                .route_stage(cx, ids!(content_area))
+                .transition_pages();
+            let home_showing = self.state.route == NavRoute::Home
+                || tr_top == Some(live_id!(page_home))
+                || tr_under == Some(live_id!(page_home));
             let wave_vis = !self.state.suspended
                 && !self.state.now_playing_open
-                && self.state.route == NavRoute::Home
+                && home_showing
                 && !self.state.auth_visible;
             let changed = render_snapshot().read().wave_visible != wave_vis;
             if changed {
@@ -4166,5 +4448,201 @@ mod tests {
         screens::player::sync(&app.ui, &mut cx, &app.state, None);
         assert!(app.ui.view(&mut cx, ids!(shell_view)).visible());
         assert!(!app.ui.view(&mut cx, ids!(now_playing_overlay)).visible());
+    }
+
+    #[test]
+    fn route_back_preview_and_transition_classification_cover_all_flows() {
+        let mut st = MobileState {
+            interface: crate::state::MobileInterface::Monolith,
+            ..Default::default()
+        };
+
+        // Root bottom-nav tabs cannot swipe back and switch instantaneously.
+        for root in [
+            NavRoute::Home,
+            NavRoute::Search,
+            NavRoute::Library,
+            NavRoute::Jam,
+            NavRoute::Settings,
+        ] {
+            st.route = root;
+            assert_eq!(screens::route_back_preview(&st), (false, None));
+        }
+        assert_eq!(
+            classify_nav_transition(NavRoute::Home, NavRoute::Search, &st),
+            NavTransition::Instant
+        );
+        assert_eq!(
+            classify_nav_transition(NavRoute::Home, NavRoute::Library, &st),
+            NavTransition::Instant
+        );
+
+        // Classic Search is pushed from Home and swipes back to Home.
+        st.interface = crate::state::MobileInterface::Classic;
+        st.route = NavRoute::Search;
+        assert_eq!(
+            screens::route_back_preview(&st),
+            (true, Some(live_id!(page_home)))
+        );
+        assert_eq!(
+            classify_nav_transition(NavRoute::Home, NavRoute::Search, &st),
+            NavTransition::Push
+        );
+        assert_eq!(
+            classify_nav_transition(NavRoute::Search, NavRoute::Home, &st),
+            NavTransition::Pop
+        );
+
+        // Monolith pushed routes reveal live parent pages underneath.
+        st.interface = crate::state::MobileInterface::Monolith;
+        for (child, expected_under) in [
+            (NavRoute::Studio, live_id!(page_home)),
+            (NavRoute::Stats, live_id!(page_home)),
+            (NavRoute::Tree, live_id!(page_home)),
+            (NavRoute::Profile, live_id!(page_settings)),
+            (NavRoute::Equalizer, live_id!(page_settings)),
+            (NavRoute::Queue, live_id!(page_home)),
+            (NavRoute::DjMix, live_id!(page_queue)),
+        ] {
+            st.route = child;
+            assert_eq!(
+                screens::route_back_preview(&st),
+                (true, Some(expected_under)),
+                "unexpected back preview for {child:?}"
+            );
+            assert_eq!(
+                classify_nav_transition(NavRoute::Home, child, &st),
+                NavTransition::Push
+            );
+            assert_eq!(
+                classify_nav_transition(child, NavRoute::Home, &st),
+                NavTransition::Pop
+            );
+        }
+
+        // PlayerRail transitions: Queue -> DjMix pushes, DjMix -> Queue pops, Queue <-> Equalizer is instant.
+        assert_eq!(
+            classify_nav_transition(NavRoute::Queue, NavRoute::DjMix, &st),
+            NavTransition::Push
+        );
+        assert_eq!(
+            classify_nav_transition(NavRoute::DjMix, NavRoute::Queue, &st),
+            NavTransition::Pop
+        );
+        assert_eq!(
+            classify_nav_transition(NavRoute::Queue, NavRoute::Equalizer, &st),
+            NavTransition::Instant
+        );
+
+        // Library detail pushed from Search reveals Search underneath; intra-Library pops with None preview.
+        st.route = NavRoute::Library;
+        st.opened_playlist = Some(OpenedCollection {
+            title: "Album".into(),
+            kind_label: "АЛЬБОМ".into(),
+            subtitle: None,
+            cover_url: None,
+            tracks: Vec::new(),
+        });
+        st.return_route = Some(NavRoute::Search);
+        assert_eq!(
+            classify_nav_transition(NavRoute::Search, NavRoute::Library, &st),
+            NavTransition::Push
+        );
+        assert_eq!(
+            screens::route_back_preview(&st),
+            (true, Some(live_id!(page_search)))
+        );
+        st.return_route = None;
+        assert_eq!(
+            classify_nav_transition(NavRoute::Library, NavRoute::Library, &st),
+            NavTransition::IntraPush
+        );
+        assert_eq!(screens::route_back_preview(&st), (true, None));
+    }
+
+    #[test]
+    fn route_stage_interactive_back_commits_inter_page_intra_page_and_lyrics() {
+        let _guard = crate::state::snapshot_test_guard();
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.init_cx_os();
+        cx.freeze_font_set();
+        let mut app = cx.with_vm(|vm| {
+            let value = <App as AppMain>::script_mod(vm);
+            App::script_from_value(vm, value)
+        });
+        assert!(app.show_interface(&mut cx, crate::state::MobileInterface::Monolith));
+        let stage_uid = app.ui.widget(&cx, ids!(content_area)).widget_uid();
+        let np_stage_uid = app.ui.widget(&cx, ids!(np_stage_wrap)).widget_uid();
+        assert_ne!(stage_uid, WidgetUid(0));
+        assert_ne!(np_stage_uid, WidgetUid(0));
+
+        // 1. Inter-page interactive swipe commit: Home -> Studio -> swipe back -> Home.
+        app.navigate_with(&mut cx, NavRoute::Home, NavTransition::Instant);
+        app.navigate(&mut cx, NavRoute::Studio);
+        assert_eq!(app.state.route, NavRoute::Studio);
+        let actions = cx.capture_actions(|cx| {
+            cx.widget_action(
+                stage_uid,
+                RouteStageAction::InteractiveBackCommitted { intra_page: false },
+            );
+        });
+        app.handle_actions(&mut cx, &actions);
+        assert_eq!(app.state.route, NavRoute::Home);
+
+        // 2. Inter-page Library detail from Search -> swipe back returns directly to Search.
+        app.navigate_with(&mut cx, NavRoute::Search, NavTransition::Instant);
+        app.state.return_route = Some(NavRoute::Search);
+        app.state.opened_playlist = Some(OpenedCollection {
+            title: "Search Album".into(),
+            kind_label: "АЛЬБОМ".into(),
+            subtitle: None,
+            cover_url: None,
+            tracks: Vec::new(),
+        });
+        app.navigate(&mut cx, NavRoute::Library);
+        assert_eq!(app.state.route, NavRoute::Library);
+        let actions = cx.capture_actions(|cx| {
+            cx.widget_action(
+                stage_uid,
+                RouteStageAction::InteractiveBackCommitted { intra_page: false },
+            );
+        });
+        app.handle_actions(&mut cx, &actions);
+        assert_eq!(app.state.route, NavRoute::Search);
+        assert!(app.state.opened_playlist.is_none());
+
+        // 3. Intra-page Library detail -> swipe back closes detail and stays on Library root.
+        app.navigate_with(&mut cx, NavRoute::Library, NavTransition::Instant);
+        app.state.opened_playlist = Some(OpenedCollection {
+            title: "My Playlist".into(),
+            kind_label: "ПЛЕЙЛИСТ".into(),
+            subtitle: None,
+            cover_url: None,
+            tracks: Vec::new(),
+        });
+        app.navigate(&mut cx, NavRoute::Library);
+        let actions = cx.capture_actions(|cx| {
+            cx.widget_action(
+                stage_uid,
+                RouteStageAction::InteractiveBackCommitted { intra_page: true },
+            );
+        });
+        app.handle_actions(&mut cx, &actions);
+        assert_eq!(app.state.route, NavRoute::Library);
+        assert!(app.state.opened_playlist.is_none());
+
+        // 4. NowPlaying Lyrics -> np_stage_wrap interactive swipe back closes lyrics cleanly.
+        app.state.now_playing_open = true;
+        app.set_lyrics_open(&mut cx, true, true);
+        assert!(app.state.lyrics_open);
+        let actions = cx.capture_actions(|cx| {
+            cx.widget_action(
+                np_stage_uid,
+                RouteStageAction::InteractiveBackCommitted { intra_page: false },
+            );
+        });
+        app.handle_actions(&mut cx, &actions);
+        assert!(!app.state.lyrics_open);
+        assert!(app.state.now_playing_open);
     }
 }
