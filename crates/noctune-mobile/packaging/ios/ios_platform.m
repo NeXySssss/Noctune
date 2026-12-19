@@ -55,9 +55,15 @@ void noctune_ios_open_app_settings(bool notifications_only) {
     dispatch_async(dispatch_get_main_queue(), ^{
         NSString *target = UIApplicationOpenSettingsURLString;
         if (notifications_only) {
-            if (@available(iOS 16.0, *)) {
+            // Avoid `@available(iOS 16.0, *)` which pulls `___isPlatformVersionAtLeast` from
+            // libclang_rt (omitted under rustc's `-nodefaultlibs` iOS link invocation).
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wunguarded-availability-new"
+            if (&UIApplicationOpenNotificationSettingsURLString != NULL
+                && UIApplicationOpenNotificationSettingsURLString != nil) {
                 target = UIApplicationOpenNotificationSettingsURLString;
             }
+#pragma clang diagnostic pop
         }
         NSURL *url = [NSURL URLWithString:target];
         if (url) {
