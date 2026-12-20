@@ -645,7 +645,10 @@ impl PlayerCore {
     pub(super) fn maybe_refill_rotor_bg(self: &Arc<Self>) {
         let should_refill = {
             let st = self.state.read();
-            let remaining = st.queue.len().saturating_sub(st.queue_index + 1);
+            let remaining = st.queue[(st.queue_index + 1).min(st.queue.len())..]
+                .iter()
+                .filter(|t| !Self::is_track_blocked_in_state(&st, t))
+                .count();
             st.wave_active && !st.wave_generative_active && remaining <= 3
         };
         if !should_refill {
@@ -695,7 +698,10 @@ impl PlayerCore {
             if !st.wave_active || st.wave_generative_active {
                 return false;
             }
-            let remaining = st.queue.len().saturating_sub(st.queue_index + 1);
+            let remaining = st.queue[(st.queue_index + 1).min(st.queue.len())..]
+                .iter()
+                .filter(|t| !Self::is_track_blocked_in_state(&st, t))
+                .count();
             if force {
                 if remaining > 0 {
                     return true;
@@ -721,6 +727,7 @@ impl PlayerCore {
                 .take(30)
                 .map(|t| t.id.clone())
                 .collect();
+            let trashbin_enabled = st.settings.modules.trashbin;
             let blocked_tracks = st.settings.modules.blocked_tracks.clone();
             let blocked_artists: HashSet<String> = st
                 .settings
@@ -739,7 +746,7 @@ impl PlayerCore {
                 chrono_ids,
                 existing_ids,
                 history_ids,
-                (blocked_tracks, blocked_artists, unavail),
+                (trashbin_enabled, blocked_tracks, blocked_artists, unavail),
             )
         };
 
@@ -748,14 +755,15 @@ impl PlayerCore {
         };
 
         let is_blocked = |tr: &Track| -> bool {
-            let (ref b_ids, ref b_artists, ref unavail) = blocked_snapshot;
+            let (trashbin_enabled, ref b_ids, ref b_artists, ref unavail) = blocked_snapshot;
             !tr.available
                 || unavail.contains(&tr.id)
-                || b_ids.iter().any(|id| id == &tr.id)
-                || tr
-                    .artists
-                    .iter()
-                    .any(|a| b_artists.contains(&a.name.trim().to_lowercase()))
+                || (trashbin_enabled
+                    && (b_ids.iter().any(|id| id == &tr.id)
+                        || tr
+                            .artists
+                            .iter()
+                            .any(|a| b_artists.contains(&a.name.trim().to_lowercase()))))
         };
 
         let rotor_snap = {
@@ -777,8 +785,11 @@ impl PlayerCore {
             {
                 Ok(resp) => {
                     // Abort if user switched away from Wave or started a new session mid-request.
-                    let still_same_session = self.state.read().wave_active
-                        && !self.state.read().wave_generative_active
+                    let wave_ok = {
+                        let st = self.state.read();
+                        st.wave_active && !st.wave_generative_active
+                    };
+                    let still_same_session = wave_ok
                         && self
                             .rotor
                             .read()

@@ -645,7 +645,11 @@ impl PlayerCore {
                             }
                         }
                     }
-                    if found.is_none() && st.repeat == RepeatMode::Playlist && !st.queue.is_empty()
+                    let is_rotor_wave = st.wave_active && !st.wave_generative_active;
+                    if found.is_none()
+                        && !is_rotor_wave
+                        && st.repeat == RepeatMode::Playlist
+                        && !st.queue.is_empty()
                     {
                         for tr in st.queue.iter().take(st.queue_index + 1) {
                             if !Self::is_track_blocked_in_state(&st, tr)
@@ -968,27 +972,41 @@ impl PlayerCore {
                 self.send_rotor_feedback("skip", &tid, Some(pos));
             }
         }
-        let mut next_idx = {
+        let (mut next_idx, is_rotor_wave) = {
             let st = self.state.read();
-            if st.queue.is_empty() {
+            let is_rotor_wave = st.wave_active && !st.wave_generative_active;
+            let found = if st.queue.is_empty() {
                 None
-            } else if st.queue_index + 1 < st.queue.len() {
-                Some(st.queue_index + 1)
-            } else if st.repeat == RepeatMode::Playlist {
-                Some(0)
             } else {
-                None
-            }
-        };
-        let is_rotor_wave = {
-            let st = self.state.read();
-            st.wave_active && !st.wave_generative_active
+                let mut f = None;
+                let start = (st.queue_index + 1).min(st.queue.len());
+                for idx in start..st.queue.len() {
+                    if !Self::is_track_blocked_in_state(&st, &st.queue[idx]) {
+                        f = Some(idx);
+                        break;
+                    }
+                }
+                if f.is_none() && !is_rotor_wave && st.repeat == RepeatMode::Playlist {
+                    for idx in 0..st.queue_index.min(st.queue.len()) {
+                        if !Self::is_track_blocked_in_state(&st, &st.queue[idx]) {
+                            f = Some(idx);
+                            break;
+                        }
+                    }
+                }
+                f
+            };
+            (found, is_rotor_wave)
         };
         if next_idx.is_none() && is_rotor_wave {
             let _ = self.ensure_rotor_refilled_for_advance().await;
             let st = self.state.read();
-            if st.queue_index + 1 < st.queue.len() {
-                next_idx = Some(st.queue_index + 1);
+            let start = (st.queue_index + 1).min(st.queue.len());
+            for idx in start..st.queue.len() {
+                if !Self::is_track_blocked_in_state(&st, &st.queue[idx]) {
+                    next_idx = Some(idx);
+                    break;
+                }
             }
         }
         if let Some(idx) = next_idx {
@@ -1195,5 +1213,41 @@ mod tests {
         assert_eq!(clock.position_secs, 0.0);
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn wave_never_wraps_preload_to_queue_start_on_repeat_playlist() {
+        let (_guard, _root) = crate::test_core_lock().await;
+        let (core, _rx) = PlayerCore::start(Some("noctune_wave_wrap_test"), false)
+            .await
+            .unwrap();
+        let t0 = Track {
+            id: "w-0".into(),
+            title: "Wave 0".into(),
+            available: true,
+            ..Default::default()
+        };
+        let t1 = Track {
+            id: "w-1".into(),
+            title: "Wave 1".into(),
+            available: true,
+            ..Default::default()
+        };
+        {
+            let mut st = core.state.write();
+            st.queue = vec![t0, t1.clone()];
+            st.queue_index = 1;
+            st.current_track = Some(t1);
+            st.repeat = RepeatMode::Playlist;
+            st.wave_active = true;
+            st.wave_generative_active = false;
+        }
+        core.maybe_preload_next().await;
+        assert_eq!(core.preloaded_track_id.read().as_deref(), None);
+
+        // Regular playlist (non-wave) still wraps normally.
+        core.state.write().wave_active = false;
+        core.maybe_preload_next().await;
+        assert_eq!(core.preloaded_track_id.read().as_deref(), Some("w-0"));
     }
 }

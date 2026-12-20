@@ -6156,7 +6156,7 @@ dependencies = [
 
 [[package]]
 name = "noctune-api"
-version = "0.8.3"
+version = "0.8.4"
 dependencies = [
  "aes 0.8.4",
  "anyhow",
@@ -6182,7 +6182,7 @@ dependencies = [
 
 [[package]]
 name = "noctune-app"
-version = "0.8.3"
+version = "0.8.4"
 dependencies = [
  "anyhow",
  "chrono",
@@ -6212,7 +6212,7 @@ dependencies = [
 
 [[package]]
 name = "noctune-audio"
-version = "0.8.3"
+version = "0.8.4"
 dependencies = [
  "anyhow",
  "cc",
@@ -6240,7 +6240,7 @@ dependencies = [
 
 [[package]]
 name = "noctune-cache"
-version = "0.8.3"
+version = "0.8.4"
 dependencies = [
  "anyhow",
  "chrono",
@@ -6261,7 +6261,7 @@ dependencies = [
 
 [[package]]
 name = "noctune-core"
-version = "0.8.3"
+version = "0.8.4"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -6293,7 +6293,7 @@ dependencies = [
 
 [[package]]
 name = "noctune-mobile"
-version = "0.8.3"
+version = "0.8.4"
 dependencies = [
  "anyhow",
  "cc",
@@ -6317,7 +6317,7 @@ dependencies = [
 
 [[package]]
 name = "noctune-os-media"
-version = "0.8.3"
+version = "0.8.4"
 dependencies = [
  "anyhow",
  "cc",
