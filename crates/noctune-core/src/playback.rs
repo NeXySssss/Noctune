@@ -488,6 +488,8 @@ impl PlayerCore {
         if effective_start_playing {
             noctune_os_media::mobile_bridge::request_playback_service_start();
         }
+        // Trigger background Wave refill early so rapid skips never exhaust the queue.
+        self.maybe_refill_rotor_bg();
 
         // Record local history
         let _ = self.cache.record_history(&track);
@@ -564,7 +566,7 @@ impl PlayerCore {
                 self.broadcast_jam_state_if_host();
                 self.send_rotor_feedback("trackStarted", &track.id, None);
                 self.push_mpris_now().await;
-                self.maybe_refill_rotor().await;
+                self.maybe_refill_rotor_bg();
                 self.maybe_preload_next().await;
             }
             Err(e) => {
@@ -600,6 +602,10 @@ impl PlayerCore {
                     }
                 };
                 tracing::error!("Track load failed ({}): {raw}", track.id);
+                crate::diagnostics::record_diag_event(
+                    "track_load_err",
+                    format!("id={} err={raw}", track.id),
+                );
                 {
                     let mut st = self.state.write();
                     if is_no_rights && has_plus {
@@ -754,7 +760,7 @@ impl PlayerCore {
         let Some(cli) = self.client() else { return };
         let pid = self.play_session_id.read().clone();
         let from = if wave { "desktop_win-radio" } else { "desktop_win-own_playlists" };
-        if wave && (finished || pos >= 0.4) {
+        if wave {
             self.send_rotor_feedback(
                 if finished { "trackFinished" } else { "skip" },
                 &track.id,
@@ -945,6 +951,23 @@ impl PlayerCore {
         if self.guard_jam_guest_transport() {
             return;
         }
+        // If user skips a Wave track while its URL is still resolving (before current_track_gen
+        // bumped for it), still send a skip feedback to Yandex Rotor.
+        if self.loading_inflight.load(std::sync::atomic::Ordering::Acquire) > 0 {
+            let skip_ctx = {
+                let st = self.state.read();
+                if st.wave_active && !st.wave_generative_active {
+                    st.current_track
+                        .as_ref()
+                        .map(|t| (t.id.clone(), st.position_secs))
+                } else {
+                    None
+                }
+            };
+            if let Some((tid, pos)) = skip_ctx {
+                self.send_rotor_feedback("skip", &tid, Some(pos));
+            }
+        }
         let mut next_idx = {
             let st = self.state.read();
             if st.queue.is_empty() {
@@ -957,8 +980,12 @@ impl PlayerCore {
                 None
             }
         };
-        if next_idx.is_none() && self.state.read().wave_active {
-            self.maybe_refill_rotor().await;
+        let is_rotor_wave = {
+            let st = self.state.read();
+            st.wave_active && !st.wave_generative_active
+        };
+        if next_idx.is_none() && is_rotor_wave {
+            let _ = self.ensure_rotor_refilled_for_advance().await;
             let st = self.state.read();
             if st.queue_index + 1 < st.queue.len() {
                 next_idx = Some(st.queue_index + 1);
@@ -969,16 +996,18 @@ impl PlayerCore {
             self.play_current_index(start_playing).await;
             self.sync_mobile_browse_tree();
         } else {
-            #[cfg(any(target_os = "android", target_os = "ios"))]
-            if start_playing && self.rotor.read().is_none() {
-                let station = {
+            if is_rotor_wave {
+                let (q_len, q_idx) = {
                     let st = self.state.read();
-                    st.wave_active.then(|| (st.wave_seeds.clone(), st.wave_title.clone()))
+                    (st.queue.len(), st.queue_index)
                 };
-                if let Some((seeds, title)) = station {
-                    self.start_wave(seeds, title).await;
-                    return;
-                }
+                crate::diagnostics::record_diag_event(
+                    "wave_advance_empty",
+                    format!("queue_len={q_len} queue_index={q_idx} start_playing={start_playing}"),
+                );
+                self.emit(CoreNotification::Toast(
+                    "Волна не смогла подгрузить следующие треки — проверь сеть".into(),
+                ));
             }
             self.pause_internal();
         }

@@ -224,7 +224,7 @@ impl PlayerCore {
             self.clear_preload_sync();
             let me = self.clone();
             self.rt_handle.spawn(async move {
-                me.maybe_refill_rotor().await;
+                me.maybe_refill_rotor_bg();
                 me.maybe_preload_next().await;
             });
         }

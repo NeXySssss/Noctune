@@ -181,6 +181,8 @@ pub fn ensure_core_started(storage_root: Option<PathBuf>) {
     *started = true;
     drop(started);
 
+    noctune_core::diagnostics::init_logging(false);
+
     #[cfg(target_os = "android")]
     {
         noctune_os_media::mobile_bridge::set_service_start_hook(|| {

@@ -715,6 +715,7 @@ pub enum UiAction {
     ToggleCloudSyncProfile,
     RequestNotificationPermission,
     RequestCameraPermission,
+    CollectDebugReport,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -63,12 +63,7 @@ fn main() -> anyhow::Result<()> {
 
     noctune_core::updater::cleanup_old_binary();
 
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .init();
+    noctune_core::diagnostics::init_logging(true);
 
     let mut bus_suffix: Option<String> = None;
     let mut enable_tray = true;

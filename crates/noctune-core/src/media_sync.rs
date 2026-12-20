@@ -533,7 +533,7 @@ impl PlayerCore {
                 return true;
             }
             self.save_session_now();
-            self.maybe_refill_rotor().await;
+            self.maybe_refill_rotor_bg();
             self.maybe_preload_next().await;
             self.push_mpris_now().await;
         } else if finished_now && !load_busy {

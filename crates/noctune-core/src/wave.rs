@@ -1,6 +1,8 @@
 use crate::{CoreNotification, PlayerCore, RotorState};
 use chrono::Utc;
+use std::collections::HashSet;
 use std::sync::Arc;
+use std::time::Duration;
 use noctune_api::{
     Artist, RotorFeedbackEvent, RotorFeedbackPayload, RotorPriorSession, RotorSequenceItem,
     RotorSessionNewOptions, RotorSessionResponse, Track,
@@ -60,6 +62,120 @@ pub fn mood_energy_label(mood: u8, energy: u8) -> &'static str {
         (1, _) => "Грустное",
         _ => "Баланс · Любое",
     }
+}
+
+/// Build a chronological (oldest -> newest) unique list of non-generative track IDs
+/// to send as Rotor's `queue` context. `history` is sorted newest-first (`DESC`),
+/// while `queue` is oldest-first (`ASC`); deduplication keeps the latest occurrence.
+pub(crate) fn collect_recent_wave_queue_ids(
+    queue: &[Track],
+    history: &[Track],
+    limit: usize,
+) -> Vec<String> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut rev_out: Vec<String> = Vec::with_capacity(limit);
+
+    // Walk newest-to-oldest: queue tail first, then history head (already DESC).
+    for tr in queue.iter().rev() {
+        if rev_out.len() >= limit {
+            break;
+        }
+        if !tr.id.is_empty() && !tr.id.starts_with("generative:") && seen.insert(tr.id.clone()) {
+            rev_out.push(tr.id.clone());
+        }
+    }
+    for tr in history.iter().take(limit) {
+        if rev_out.len() >= limit {
+            break;
+        }
+        if !tr.id.is_empty() && !tr.id.starts_with("generative:") && seen.insert(tr.id.clone()) {
+            rev_out.push(tr.id.clone());
+        }
+    }
+    rev_out.reverse();
+    rev_out
+}
+
+/// Filter incoming Rotor batch tracks against existing queue, recent history, and blocked items.
+/// Pass 1 excludes both `existing_queue_ids` and `recent_history_ids`; if empty, Pass 2 relaxes
+/// `recent_history_ids` while still excluding `existing_queue_ids`.
+pub(crate) fn filter_fresh_wave_tracks<F>(
+    incoming: Vec<Track>,
+    existing_queue_ids: &HashSet<String>,
+    recent_history_ids: &HashSet<String>,
+    is_blocked: F,
+) -> Vec<Track>
+where
+    F: Fn(&Track) -> bool,
+{
+    let mut seen = HashSet::new();
+    let mut strict = Vec::with_capacity(incoming.len());
+    for tr in &incoming {
+        if is_blocked(tr)
+            || existing_queue_ids.contains(&tr.id)
+            || recent_history_ids.contains(&tr.id)
+            || !seen.insert(tr.id.clone())
+        {
+            continue;
+        }
+        strict.push(tr.clone());
+    }
+    if !strict.is_empty() {
+        return strict;
+    }
+
+    let mut seen_relaxed = HashSet::new();
+    incoming
+        .into_iter()
+        .filter(|tr| {
+            !is_blocked(tr)
+                && !existing_queue_ids.contains(&tr.id)
+                && seen_relaxed.insert(tr.id.clone())
+        })
+        .collect()
+}
+
+/// Filter tracks returned during Rotor session recovery: tries strict -> no queue dupes ->
+/// last-resort excluding only blocked items and `current_track_id`.
+pub(crate) fn filter_recovered_wave_tracks<F>(
+    incoming: Vec<Track>,
+    existing_queue_ids: &HashSet<String>,
+    recent_history_ids: &HashSet<String>,
+    current_track_id: Option<&str>,
+    is_blocked: F,
+) -> Vec<Track>
+where
+    F: Fn(&Track) -> bool,
+{
+    let fresh = filter_fresh_wave_tracks(
+        incoming.clone(),
+        existing_queue_ids,
+        recent_history_ids,
+        &is_blocked,
+    );
+    if !fresh.is_empty() {
+        return fresh;
+    }
+    let mut seen = HashSet::new();
+    incoming
+        .into_iter()
+        .filter(|tr| {
+            !is_blocked(tr)
+                && current_track_id != Some(tr.id.as_str())
+                && seen.insert(tr.id.clone())
+        })
+        .collect()
+}
+
+fn dedupe_tracks_preserve_order(tracks: Vec<Track>) -> Vec<Track> {
+    let mut seen = HashSet::with_capacity(tracks.len());
+    tracks
+        .into_iter()
+        .filter(|t| seen.insert(t.id.clone()))
+        .collect()
 }
 
 impl PlayerCore {
@@ -150,7 +266,9 @@ impl PlayerCore {
         prior_feedbacks: Vec<RotorFeedbackPayload>,
     ) {
         self.ingest_rotor_track_params(&resp.sequence);
-        let tracks: Vec<Track> = resp.sequence.into_iter().map(|s| s.track).collect();
+        let tracks = dedupe_tracks_preserve_order(
+            resp.sequence.into_iter().map(|s| s.track).collect(),
+        );
         if tracks.is_empty() {
             self.emit(CoreNotification::Toast("Волна не вернула треки".into()));
             return;
@@ -185,10 +303,18 @@ impl PlayerCore {
             session_id: sid.clone(),
             batch_id: bid.clone(),
             seeds: seeds.clone(),
-            refilling: false,
             pending_feedbacks: Vec::new(),
             history_feedbacks: hist,
         });
+        crate::diagnostics::record_diag_event(
+            "wave_start",
+            format!(
+                "sid={} tracks={} seeds={:?}",
+                sid.chars().take(8).collect::<String>(),
+                tracks.len(),
+                self.rotor.read().as_ref().map(|r| &r.seeds)
+            ),
+        );
         {
             let mut st = self.state.write();
             st.wave_active = true;
@@ -222,7 +348,11 @@ impl PlayerCore {
             self.emit(CoreNotification::Toast("Сначала войди в аккаунт".into()));
             return;
         };
-        let opts = self.build_wave_options(seeds.clone(), None, Vec::new(), Vec::new(), None, None);
+        let recent_ids = {
+            let st = self.state.read();
+            collect_recent_wave_queue_ids(&st.queue, &st.history_tracks, 20)
+        };
+        let opts = self.build_wave_options(seeds.clone(), None, recent_ids, Vec::new(), None, None);
         let incog = opts.incognito;
         let ai_red = opts.ai_content_reduced;
         match cli.rotor_session_new_full(&opts).await {
@@ -322,14 +452,7 @@ impl PlayerCore {
         let (cur_track, recent_ids) = {
             let st = self.state.read();
             let cur = st.current_track.clone();
-            let ids: Vec<String> = st
-                .queue
-                .iter()
-                .rev()
-                .take(12)
-                .filter(|t| !t.id.starts_with("generative:"))
-                .map(|t| t.id.clone())
-                .collect();
+            let ids = collect_recent_wave_queue_ids(&st.queue, &st.history_tracks, 15);
             (cur, ids)
         };
         let Some(cur) = cur_track else {
@@ -385,7 +508,6 @@ impl PlayerCore {
                     session_id: sid.clone(),
                     batch_id: bid.clone(),
                     seeds: seeds.clone(),
-                    refilling: false,
                     pending_feedbacks: Vec::new(),
                     history_feedbacks: vec![started_ev.clone()],
                 });
@@ -445,7 +567,7 @@ impl PlayerCore {
         };
         let (queue_ids, incog, allow_exp, ai_red, title) = {
             let st = self.state.read();
-            let ids: Vec<String> = st.queue.iter().rev().take(15).map(|t| t.id.clone()).collect();
+            let ids = collect_recent_wave_queue_ids(&st.queue, &st.history_tracks, 15);
             (
                 ids,
                 st.settings.wave_incognito,
@@ -472,7 +594,6 @@ impl PlayerCore {
                     session_id: new_sid.clone(),
                     batch_id: new_bid,
                     seeds: seeds.clone(),
-                    refilling: false,
                     pending_feedbacks: Vec::new(),
                     history_feedbacks: hist,
                 });
@@ -520,72 +641,345 @@ impl PlayerCore {
         }
     }
 
-    pub(super) async fn maybe_refill_rotor(self: &Arc<Self>) {
+    /// Non-blocking background refill trigger when `<= 3` tracks remain in the active Wave queue.
+    pub(super) fn maybe_refill_rotor_bg(self: &Arc<Self>) {
         let should_refill = {
             let st = self.state.read();
             let remaining = st.queue.len().saturating_sub(st.queue_index + 1);
-            st.wave_active && !st.wave_generative_active && remaining <= 2
+            st.wave_active && !st.wave_generative_active && remaining <= 3
         };
         if !should_refill {
             return;
         }
-        let (sid, queue_ids, pending_fbs, ai_red) = {
-            let mut rg = self.rotor.write();
-            let Some(ref mut r) = *rg else { return };
-            if r.refilling {
-                return;
-            }
-            r.refilling = true;
-            let st = self.state.read();
-            let ids: Vec<String> = st
-                .queue
-                .iter()
-                .rev()
-                .take(12)
-                .filter(|t| !t.id.starts_with("generative:"))
-                .map(|t| t.id.clone())
-                .collect();
-            let pending = std::mem::take(&mut r.pending_feedbacks);
-            (r.session_id.clone(), ids, pending, st.settings.wave_ai_reduced)
+        let Ok(guard) = self.rotor_refill_lock.clone().try_lock_owned() else {
+            return;
         };
-        let Some(cli) = self.client() else { return };
         let me = self.clone();
         self.rt_handle.spawn(async move {
+            let _guard = guard;
+            let _ = me.refill_rotor_locked(false).await;
+        });
+    }
+
+    /// Awaited refill/recovery path used by `advance_track` when the user reaches the end of Wave queue.
+    pub(super) async fn ensure_rotor_refilled_for_advance(self: &Arc<Self>) -> bool {
+        let lock = self.rotor_refill_lock.clone();
+        match tokio::time::timeout(Duration::from_secs(12), async move {
+            let _guard = lock.lock().await;
+            self.refill_rotor_locked(true).await
+        })
+        .await
+        {
+            Ok(ok) => ok,
+            Err(_) => {
+                tracing::warn!("Rotor refill/recovery timed out after 12s");
+                crate::diagnostics::record_diag_event("wave_refill_timeout", "12s");
+                false
+            }
+        }
+    }
+
+    async fn refill_rotor_locked(self: &Arc<Self>, force: bool) -> bool {
+        let (
+            seeds,
+            cur_track_id,
+            ai_red,
+            incog,
+            allow_explicit,
+            chrono_queue_ids,
+            existing_queue_ids,
+            recent_history_ids,
+            blocked_snapshot,
+        ) = {
+            let st = self.state.read();
+            if !st.wave_active || st.wave_generative_active {
+                return false;
+            }
+            let remaining = st.queue.len().saturating_sub(st.queue_index + 1);
+            if force {
+                if remaining > 0 {
+                    return true;
+                }
+            } else if remaining > 3 {
+                return false;
+            }
+            let seeds = if st.wave_seeds.is_empty() {
+                vec!["user:onyourwave".to_string()]
+            } else {
+                st.wave_seeds.clone()
+            };
+            let cur_id = st
+                .current_track
+                .as_ref()
+                .filter(|t| !t.id.starts_with("generative:"))
+                .map(|t| t.id.clone());
+            let chrono_ids = collect_recent_wave_queue_ids(&st.queue, &st.history_tracks, 20);
+            let existing_ids: HashSet<String> = st.queue.iter().map(|t| t.id.clone()).collect();
+            let history_ids: HashSet<String> = st
+                .history_tracks
+                .iter()
+                .take(30)
+                .map(|t| t.id.clone())
+                .collect();
+            let blocked_tracks = st.settings.modules.blocked_tracks.clone();
+            let blocked_artists: HashSet<String> = st
+                .settings
+                .modules
+                .blocked_artists
+                .iter()
+                .map(|a| a.trim().to_lowercase())
+                .collect();
+            let unavail = st.unavailable_track_ids.clone();
+            (
+                seeds,
+                cur_id,
+                st.settings.wave_ai_reduced,
+                st.settings.wave_incognito,
+                st.settings.wave_allow_explicit,
+                chrono_ids,
+                existing_ids,
+                history_ids,
+                (blocked_tracks, blocked_artists, unavail),
+            )
+        };
+
+        let Some(cli) = self.client() else {
+            return false;
+        };
+
+        let is_blocked = |tr: &Track| -> bool {
+            let (ref b_ids, ref b_artists, ref unavail) = blocked_snapshot;
+            !tr.available
+                || unavail.contains(&tr.id)
+                || b_ids.iter().any(|id| id == &tr.id)
+                || tr
+                    .artists
+                    .iter()
+                    .any(|a| b_artists.contains(&a.name.trim().to_lowercase()))
+        };
+
+        let rotor_snap = {
+            let mut rg = self.rotor.write();
+            rg.as_mut().map(|r| {
+                let pending = std::mem::take(&mut r.pending_feedbacks);
+                (r.session_id.clone(), pending, r.history_feedbacks.clone())
+            })
+        };
+
+        let mut pending_to_restore: Vec<RotorFeedbackPayload> = Vec::new();
+        let mut prior_session: Option<RotorPriorSession> = None;
+
+        // 1. Primary path: refill existing Rotor session with chronological `queue` IDs.
+        if let Some((sid, pending_fbs, history_fbs)) = rotor_snap {
             match cli
-                .rotor_session_tracks_full(&sid, &queue_ids, &pending_fbs, ai_red)
+                .rotor_session_tracks_full(&sid, &chrono_queue_ids, &pending_fbs, ai_red)
                 .await
             {
                 Ok(resp) => {
-                    me.ingest_rotor_track_params(&resp.sequence);
-                    {
-                        let mut st = me.state.write();
-                        for item in resp.sequence {
-                            st.queue.push(item.track);
-                        }
-                        st.queue_revision = st.queue_revision.wrapping_add(1);
+                    // Abort if user switched away from Wave or started a new session mid-request.
+                    let still_same_session = self.state.read().wave_active
+                        && !self.state.read().wave_generative_active
+                        && self
+                            .rotor
+                            .read()
+                            .as_ref()
+                            .is_some_and(|r| r.session_id == sid);
+                    if !still_same_session {
+                        return false;
                     }
-                    if let Some(ref mut r) = *me.rotor.write() {
-                        if let Some(bid) = resp.batch_id {
+                    let incoming_len = resp.sequence.len();
+                    let params_seq = resp.sequence.clone();
+                    let fresh = filter_fresh_wave_tracks(
+                        resp.sequence.into_iter().map(|s| s.track).collect(),
+                        &existing_queue_ids,
+                        &recent_history_ids,
+                        is_blocked,
+                    );
+                    if !fresh.is_empty() {
+                        self.ingest_rotor_track_params(&params_seq);
+                        let added_count = fresh.len();
+                        {
+                            let mut st = self.state.write();
+                            if !st.wave_active || st.wave_generative_active {
+                                return false;
+                            }
+                            st.queue.extend(fresh);
+                            st.queue_revision = st.queue_revision.wrapping_add(1);
+                        }
+                        if let Some(ref mut r) = *self.rotor.write()
+                            && r.session_id == sid
+                            && let Some(bid) = resp.batch_id
+                        {
                             r.batch_id = Some(bid);
                         }
-                        r.refilling = false;
+                        crate::diagnostics::record_diag_event(
+                            "wave_refill_ok",
+                            format!(
+                                "sid={} in={} added={} queue_sent={}",
+                                sid.chars().take(8).collect::<String>(),
+                                incoming_len,
+                                added_count,
+                                chrono_queue_ids.len()
+                            ),
+                        );
+                        self.broadcast_jam_state_if_host();
+                        self.maybe_preload_next().await;
+                        return true;
                     }
-                    me.broadcast_jam_state_if_host();
+                    tracing::warn!(
+                        "Rotor refill returned {incoming_len} tracks but 0 fresh non-duplicate tracks — recovering session"
+                    );
+                    crate::diagnostics::record_diag_event(
+                        "wave_refill_empty",
+                        format!(
+                            "sid={} in={incoming_len} added=0",
+                            sid.chars().take(8).collect::<String>()
+                        ),
+                    );
                 }
                 Err(e) => {
-                    tracing::warn!("Rotor refill error: {e:#}");
-                    if let Some(ref mut r) = *me.rotor.write() {
-                        // Put unsent feedbacks back so next refill retries them
-                        if !pending_fbs.is_empty() {
-                            let mut combined = pending_fbs;
-                            combined.append(&mut r.pending_feedbacks);
-                            r.pending_feedbacks = combined;
-                        }
-                        r.refilling = false;
-                    }
+                    tracing::warn!("Rotor refill error ({sid}): {e:#} — recovering session");
+                    crate::diagnostics::record_diag_event(
+                        "wave_refill_err",
+                        format!(
+                            "sid={} err={e}",
+                            sid.chars().take(8).collect::<String>()
+                        ),
+                    );
+                    pending_to_restore = pending_fbs;
                 }
             }
-        });
+            prior_session = Some(RotorPriorSession {
+                session_id: sid,
+                seeds: seeds.clone(),
+                feedbacks: history_fbs,
+            });
+        }
+
+        // 2. Recovery path: start a fresh Rotor session anchored on `current_track` + chronological `queue`.
+        let expected_old_sid = prior_session.as_ref().map(|p| p.session_id.clone());
+        let prior_feedbacks = prior_session
+            .as_ref()
+            .map(|p| p.feedbacks.clone())
+            .unwrap_or_default();
+        let opts = RotorSessionNewOptions {
+            seeds: seeds.clone(),
+            incognito: incog,
+            allow_explicit,
+            child: self.state.read().settings.wave_child_safe,
+            ai_content_reduced: ai_red,
+            track_to_start_from: cur_track_id.clone(),
+            queue: chrono_queue_ids.clone(),
+            sessions: prior_session.into_iter().collect(),
+        };
+        match cli.rotor_session_new_full(&opts).await {
+            Ok(resp) => {
+                let still_compatible = {
+                    let st = self.state.read();
+                    let cur_sid = self.rotor.read().as_ref().map(|r| r.session_id.clone());
+                    st.wave_active
+                        && !st.wave_generative_active
+                        && cur_sid == expected_old_sid
+                };
+                if !still_compatible {
+                    return false;
+                }
+                let params_seq = resp.sequence.clone();
+                let incoming_len = resp.sequence.len();
+                let fresh = filter_recovered_wave_tracks(
+                    resp.sequence.into_iter().map(|s| s.track).collect(),
+                    &existing_queue_ids,
+                    &recent_history_ids,
+                    cur_track_id.as_deref(),
+                    is_blocked,
+                );
+                if fresh.is_empty() {
+                    crate::diagnostics::record_diag_event(
+                        "wave_recover_empty",
+                        format!("in={incoming_len} added=0"),
+                    );
+                    if !pending_to_restore.is_empty()
+                        && let Some(ref mut r) = *self.rotor.write()
+                        && Some(&r.session_id) == expected_old_sid.as_ref()
+                    {
+                        let mut combined = pending_to_restore;
+                        combined.append(&mut r.pending_feedbacks);
+                        r.pending_feedbacks = combined;
+                    }
+                    return false;
+                }
+
+                self.ingest_rotor_track_params(&params_seq);
+                let new_sid = resp.radio_session_id.clone();
+                let new_bid = resp.batch_id.clone();
+                let added_count = fresh.len();
+                let mut hist = prior_feedbacks;
+                if hist.len() > 38 {
+                    let drain = hist.len() - 38;
+                    hist.drain(0..drain);
+                }
+                let started_ev = RotorFeedbackPayload {
+                    event: RotorFeedbackEvent {
+                        event_type: "radioStarted".into(),
+                        timestamp: Utc::now().to_rfc3339(),
+                        track_id: cur_track_id,
+                        total_played_seconds: None,
+                    },
+                    batch_id: new_bid.clone(),
+                };
+                hist.push(started_ev.clone());
+                let hist_len = hist.len();
+                *self.rotor.write() = Some(RotorState {
+                    session_id: new_sid.clone(),
+                    batch_id: new_bid,
+                    seeds,
+                    pending_feedbacks: Vec::new(),
+                    history_feedbacks: hist,
+                });
+                {
+                    let mut st = self.state.write();
+                    st.queue.extend(fresh);
+                    st.queue_revision = st.queue_revision.wrapping_add(1);
+                    st.wave_session_id = Some(new_sid.clone());
+                    st.wave_feedback_count = hist_len;
+                }
+                if !incog {
+                    let cli_fb = cli.clone();
+                    let sid_fb = new_sid.clone();
+                    self.rt_handle.spawn(async move {
+                        let _ = cli_fb
+                            .rotor_session_feedbacks_batch(&sid_fb, std::slice::from_ref(&started_ev))
+                            .await;
+                    });
+                }
+                crate::diagnostics::record_diag_event(
+                    "wave_recover_ok",
+                    format!(
+                        "new_sid={} in={} added={} queue_sent={}",
+                        new_sid.chars().take(8).collect::<String>(),
+                        incoming_len,
+                        added_count,
+                        chrono_queue_ids.len()
+                    ),
+                );
+                self.broadcast_jam_state_if_host();
+                self.maybe_preload_next().await;
+                true
+            }
+            Err(e) => {
+                tracing::warn!("Rotor session recovery failed: {e:#}");
+                crate::diagnostics::record_diag_event("wave_recover_err", format!("err={e}"));
+                if !pending_to_restore.is_empty()
+                    && let Some(ref mut r) = *self.rotor.write()
+                    && Some(&r.session_id) == expected_old_sid.as_ref()
+                {
+                    let mut combined = pending_to_restore;
+                    combined.append(&mut r.pending_feedbacks);
+                    r.pending_feedbacks = combined;
+                }
+                false
+            }
+        }
     }
 
     pub(super) fn send_rotor_feedback(
@@ -616,11 +1010,6 @@ impl PlayerCore {
                 },
                 batch_id: r.batch_id.clone(),
             };
-            r.pending_feedbacks.push(payload.clone());
-            if r.pending_feedbacks.len() > 25 {
-                let drop_n = r.pending_feedbacks.len() - 25;
-                r.pending_feedbacks.drain(0..drop_n);
-            }
             r.history_feedbacks.push(payload.clone());
             if r.history_feedbacks.len() > 40 {
                 let drop_n = r.history_feedbacks.len() - 40;
@@ -629,10 +1018,23 @@ impl PlayerCore {
             (r.session_id.clone(), payload, r.history_feedbacks.len())
         };
         self.state.write().wave_feedback_count = hist_len;
+        let rotor_ref = self.rotor.clone();
         self.rt_handle.spawn(async move {
-            let _ = cli
+            if let Err(e) = cli
                 .rotor_session_feedbacks_batch(&sid, std::slice::from_ref(&payload))
-                .await;
+                .await
+            {
+                tracing::debug!("Rotor feedback failed (queued for retry): {e:#}");
+                if let Some(ref mut r) = *rotor_ref.write()
+                    && r.session_id == sid
+                {
+                    r.pending_feedbacks.push(payload);
+                    if r.pending_feedbacks.len() > 25 {
+                        let drop_n = r.pending_feedbacks.len() - 25;
+                        r.pending_feedbacks.drain(0..drop_n);
+                    }
+                }
+            }
         });
     }
 
@@ -740,15 +1142,11 @@ impl PlayerCore {
                     .as_ref()
                     .filter(|t| !t.id.starts_with("generative:"))
                     .map(|t| t.id.clone());
-                let recent_ids: Vec<String> = st
-                    .queue
-                    .iter()
-                    .take(st.queue_index + 1)
-                    .rev()
-                    .take(12)
-                    .filter(|t| !t.id.starts_with("generative:"))
-                    .map(|t| t.id.clone())
-                    .collect();
+                let recent_ids = collect_recent_wave_queue_ids(
+                    &st.queue[..=(st.queue_index.min(st.queue.len().saturating_sub(1)))],
+                    &st.history_tracks,
+                    12,
+                );
                 Some((next_seeds, cur_id, recent_ids))
             } else {
                 None
@@ -811,7 +1209,6 @@ impl PlayerCore {
                         session_id: sid.clone(),
                         batch_id: bid,
                         seeds: next_seeds.clone(),
-                        refilling: false,
                         pending_feedbacks: Vec::new(),
                         history_feedbacks: vec![started_ev.clone()],
                     });
@@ -1164,10 +1561,93 @@ impl PlayerCore {
 
 #[cfg(test)]
 mod tests {
-    use super::{mood_energy_grid_to_seeds, mood_energy_label, mood_energy_to_grid};
-    use noctune_api::{auto_discover_token, RotorSessionNewOptions, NoctuneApiClient};
+    use super::{
+        collect_recent_wave_queue_ids, filter_fresh_wave_tracks, filter_recovered_wave_tracks,
+        mood_energy_grid_to_seeds, mood_energy_label, mood_energy_to_grid,
+    };
+    use std::collections::HashSet;
+    use noctune_api::{auto_discover_token, RotorSessionNewOptions, NoctuneApiClient, Track};
     use noctune_audio::source::open_media_source;
     use noctune_audio::TrackMediaInput;
+
+    fn mk_track(id: &str) -> Track {
+        Track {
+            id: id.into(),
+            title: id.into(),
+            available: true,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn collect_recent_wave_queue_ids_is_chronological_and_deduplicates_latest() {
+        let queue = vec![
+            mk_track("q1"),
+            mk_track("generative:focus"),
+            mk_track("q2"),
+            mk_track("q3"),
+            mk_track("q2"), // played again later
+        ];
+        // history is DESC (newest first)
+        let history = vec![mk_track("h_new"), mk_track("q1"), mk_track("h_old")];
+        let ids = collect_recent_wave_queue_ids(&queue, &history, 10);
+        // Queue items are newest, so h_old -> h_new -> q1 -> q3 -> q2
+        assert_eq!(ids, vec!["h_old", "h_new", "q1", "q3", "q2"]);
+
+        let capped = collect_recent_wave_queue_ids(&queue, &history, 3);
+        assert_eq!(capped, vec!["q1", "q3", "q2"]);
+    }
+
+    #[test]
+    fn filter_wave_tracks_dedupes_relaxes_history_and_recovers() {
+        let existing: HashSet<String> = ["t1".into(), "t2".into()].into_iter().collect();
+        let history: HashSet<String> = ["h1".into(), "h2".into()].into_iter().collect();
+
+        // Pass 1: strict removes existing, history, blocked, and intra-batch dupes.
+        let mut unavail = mk_track("u1");
+        unavail.available = false;
+        let batch = vec![
+            mk_track("t1"),
+            mk_track("h1"),
+            unavail,
+            mk_track("fresh1"),
+            mk_track("fresh1"),
+            mk_track("fresh2"),
+        ];
+        let res = filter_fresh_wave_tracks(batch, &existing, &history, |t| !t.available);
+        assert_eq!(
+            res.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+            vec!["fresh1", "fresh2"]
+        );
+
+        // Pass 2: if all incoming are in history, relax history while keeping existing excluded.
+        let only_hist = vec![mk_track("t1"), mk_track("h1"), mk_track("h1"), mk_track("h2")];
+        let relaxed = filter_fresh_wave_tracks(only_hist, &existing, &history, |t| !t.available);
+        assert_eq!(
+            relaxed.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+            vec!["h1", "h2"]
+        );
+
+        // If all incoming are already in queue, filter_fresh_wave_tracks returns empty (triggers recovery).
+        let only_existing = vec![mk_track("t1"), mk_track("t2")];
+        assert!(
+            filter_fresh_wave_tracks(only_existing.clone(), &existing, &history, |t| !t.available)
+                .is_empty()
+        );
+
+        // Recovery fallback excludes current_track_id and blocked tracks.
+        let rec = filter_recovered_wave_tracks(
+            only_existing,
+            &existing,
+            &history,
+            Some("t1"),
+            |t| !t.available,
+        );
+        assert_eq!(
+            rec.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+            vec!["t2"]
+        );
+    }
 
     #[test]
     fn mood_energy_grid_maps_corners_edges_and_center() {

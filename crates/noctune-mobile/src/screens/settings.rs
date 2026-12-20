@@ -58,7 +58,7 @@ const HEADING_IDS: [&[LiveId]; 6] = [
     ids!(settings_heading_winter),
 ];
 
-const PREF_IDS: [&[LiveId]; 33] = [
+const PREF_IDS: [&[LiveId]; 34] = [
     ids!(pref_sync_mode),
     ids!(pref_sync_paste),
     ids!(pref_sync_auto),
@@ -91,6 +91,7 @@ const PREF_IDS: [&[LiveId]; 33] = [
     ids!(pref_coat),
     ids!(pref_notifications),
     ids!(pref_camera),
+    ids!(pref_debug_report),
     ids!(service_info),
 ];
 
@@ -433,6 +434,11 @@ script_mod! {
                 pref_col.row.title_col.name.text: "Камера (QR-сканер)"
                 pref_col.row.value.text: "Проверить"
                 press_pad.a11y_name: "Разрешение на камеру"
+            }
+            pref_debug_report := Preference{
+                pref_col.row.title_col.name.text: "Собрать дебаг-отчёт"
+                pref_col.row.value.text: "Скопировать"
+                press_pad.a11y_name: "Собрать и скопировать отладочный отчёт"
             }
             service_info := Preference{
                 pref_col.row.title_col.name.text: "Android Auto · Фон"
@@ -1156,6 +1162,9 @@ pub(crate) fn handle_actions(
     }
     if tap!(pref_camera) {
         return vec![UiAction::RequestCameraPermission];
+    }
+    if tap!(pref_debug_report) {
+        return vec![UiAction::CollectDebugReport];
     }
     if tap!(pref_snow) {
         core.mutate_settings(|s| s.snow_effect = !s.snow_effect);

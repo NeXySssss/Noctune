@@ -35,6 +35,7 @@ pub struct PlaybackSession {
     pub wave_active: bool,
     pub wave_title: String,
     pub wave_seeds: Vec<String>,
+    pub wave_session_id: Option<String>,
     pub ai_injected_ids: Vec<String>,
 }
 
@@ -82,6 +83,7 @@ impl PlaybackSession {
             wave_active: self.wave_active,
             wave_title: self.wave_title.clone(),
             wave_seeds: self.wave_seeds.clone(),
+            wave_session_id: self.wave_session_id.clone(),
             ai_injected_ids: self.ai_injected_ids.clone(),
         };
         if let Some(parent) = p.parent() {
@@ -1658,5 +1660,31 @@ mod tests {
         );
         assert_eq!(parse_jam_pairing_input("noct-ab12-cd34").as_deref(), Some("NOCT-AB12-CD34"));
         assert!(CloudSyncConfig::from_pairing_input("NOCT-AB12-CD34").is_none());
+    }
+
+    #[test]
+    fn playback_session_backward_compatible_wave_session_id() {
+        use super::PlaybackSession;
+        let old_json = r#"{
+            "queue": [],
+            "queue_index": 0,
+            "position_secs": 12.5,
+            "wave_active": true,
+            "wave_title": "Моя волна",
+            "wave_seeds": ["user:onyourwave"],
+            "ai_injected_ids": []
+        }"#;
+        let parsed: PlaybackSession = serde_json::from_str(old_json).expect("old session json");
+        assert!(parsed.wave_session_id.is_none());
+        assert!(parsed.wave_active);
+
+        let updated = PlaybackSession {
+            wave_session_id: Some("sid-abc-123".into()),
+            ..parsed
+        };
+        let roundtrip: PlaybackSession =
+            serde_json::from_str(&serde_json::to_string(&updated).expect("serialize"))
+                .expect("deserialize");
+        assert_eq!(roundtrip.wave_session_id.as_deref(), Some("sid-abc-123"));
     }
 }

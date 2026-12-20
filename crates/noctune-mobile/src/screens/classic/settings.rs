@@ -42,7 +42,7 @@ const HEADING_IDS: [&[LiveId]; 10] = [
     ids!(settings_heading_auto),
 ];
 
-const DIVIDER_IDS: [&[LiveId]; 21] = [
+const DIVIDER_IDS: [&[LiveId]; 22] = [
     ids!(settings_div_sync_0),
     ids!(settings_div_sync_1),
     ids!(settings_div_sync_2),
@@ -64,6 +64,7 @@ const DIVIDER_IDS: [&[LiveId]; 21] = [
     ids!(settings_div_12),
     ids!(settings_div_13),
     ids!(settings_div_14),
+    ids!(settings_div_15),
 ];
 
 script_mod! {
@@ -270,6 +271,8 @@ script_mod! {
                     pref_notifications := ClassicPreference{ row.name.text: "Уведомления" row.value.width: Fit row.value.text: "Проверить" press_pad.a11y_name: "Разрешение на уведомления" }
                     settings_div_14 := SolidView{width: Fill height: 1 draw_bg.color: #x342f39}
                     pref_camera := ClassicPreference{ row.name.text: "Камера (QR)" row.value.width: Fit row.value.text: "Проверить" press_pad.a11y_name: "Разрешение на камеру" }
+                    settings_div_15 := SolidView{width: Fill height: 1 draw_bg.color: #x342f39}
+                    pref_debug_report := ClassicPreference{ row.name.text: "Собрать дебаг-отчёт" row.value.width: Fit row.value.text: "Скопировать" press_pad.a11y_name: "Собрать и скопировать отладочный отчёт" }
                 }
                 service_info := ClassicNote{text: "Запустите музыку, чтобы проверить работу службы."}
 

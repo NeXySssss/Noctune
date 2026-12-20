@@ -704,7 +704,11 @@ impl PlayerCore {
                 if novel_count >= desired_novel_pool {
                     break;
                 }
-                let tail: Vec<String> = queue_ids.iter().rev().take(15).cloned().collect();
+                let tail: Vec<String> = queue_ids
+                    .iter()
+                    .skip(queue_ids.len().saturating_sub(15))
+                    .cloned()
+                    .collect();
                 match cli
                     .rotor_session_tracks_full(&sid, &tail, &[], req.ai_content_reduced)
                     .await

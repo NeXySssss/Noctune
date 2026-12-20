@@ -2511,6 +2511,26 @@ impl App {
                 UiAction::CopyToClipboard(text) => {
                     cx.copy_to_clipboard(&text);
                 }
+                UiAction::CollectDebugReport => {
+                    if let Some(core) = runtime::get_core() {
+                        match core.save_debug_report() {
+                            Ok(report) => {
+                                cx.copy_to_clipboard(&report.text);
+                                self.show_toast(
+                                    cx,
+                                    "Дебаг-отчёт скопирован в буфер и сохранён",
+                                );
+                            }
+                            Err(_) => {
+                                let text = core.collect_debug_report();
+                                cx.copy_to_clipboard(&text);
+                                self.show_toast(cx, "Дебаг-отчёт скопирован в буфер");
+                            }
+                        }
+                    } else {
+                        self.show_toast(cx, "Ядро плеера ещё запускается");
+                    }
+                }
                 UiAction::PickAuthInterface(interface) => {
                     if let Some(core) = runtime::get_core() {
                         core.mutate_settings(|settings| settings.switch_mobile_interface(interface));
@@ -4661,6 +4681,7 @@ mod tests {
                 ids!(btn_jam_scan_qr.press_pad),
                 ids!(pref_notifications.press_pad),
                 ids!(pref_camera.press_pad),
+                ids!(pref_debug_report.press_pad),
             ] {
                 assert_ne!(app.ui.widget(&mut cx, id).widget_uid(), WidgetUid(0));
             }

@@ -1873,6 +1873,107 @@ impl NoctuneApp {
                             ),
                     ),
             )
+            .child(self.render_diagnostics_card(cx))
+    }
+
+    fn render_diagnostics_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .p_5()
+            .rounded(px(10.))
+            .bg(theme::bg_card())
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_base()
+                            .font_weight(FontWeight::BOLD)
+                            .child("Диагностика и отладка"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme::text_secondary())
+                            .child("Собирает состояние плеера, Моей волны, аудио и последние логи. Токены, пароли и ключи автоматически вырезаются."),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(self.action_chip(
+                        "diag_copy_report",
+                        "Скопировать дебаг-отчёт",
+                        cx.listener(|this, _, _, cx| {
+                            match this.core.save_debug_report() {
+                                Ok(report) => {
+                                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                        report.text,
+                                    ));
+                                    let fname = report
+                                        .path
+                                        .file_name()
+                                        .and_then(|n| n.to_str())
+                                        .unwrap_or("report.txt");
+                                    this.show_toast(format!(
+                                        "Дебаг-отчёт скопирован ({} строк) · {fname}",
+                                        report.line_count
+                                    ));
+                                }
+                                Err(e) => {
+                                    let text = this.core.collect_debug_report();
+                                    let lines = text.lines().count();
+                                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+                                    this.show_toast(format!(
+                                        "Отчёт скопирован ({lines} строк), но файл не сохранился: {e}"
+                                    ));
+                                }
+                            }
+                            cx.notify();
+                        }),
+                    ))
+                    .child(self.action_chip(
+                        "diag_open_folder",
+                        "Сохранить и открыть папку",
+                        cx.listener(|this, _, _, cx| {
+                            match this.core.save_debug_report() {
+                                Ok(report) => {
+                                    if let Some(dir) = report.path.parent() {
+                                        #[cfg(target_os = "macos")]
+                                        let _ = std::process::Command::new("open").arg(dir).spawn();
+                                        #[cfg(target_os = "windows")]
+                                        let _ = std::process::Command::new("explorer").arg(dir).spawn();
+                                        #[cfg(target_os = "linux")]
+                                        let _ = std::process::Command::new("xdg-open").arg(dir).spawn();
+                                    }
+                                    let fname = report
+                                        .path
+                                        .file_name()
+                                        .and_then(|n| n.to_str())
+                                        .unwrap_or("report.txt");
+                                    this.show_toast(format!("Дебаг-отчёт сохранён: {fname}"));
+                                }
+                                Err(e) => {
+                                    this.show_toast(format!(
+                                        "Не удалось сохранить дебаг-отчёт: {e}"
+                                    ));
+                                }
+                            }
+                            cx.notify();
+                        }),
+                    )),
+            )
     }
 
     fn render_cloud_sync_card(&self, cx: &mut Context<Self>) -> impl IntoElement {

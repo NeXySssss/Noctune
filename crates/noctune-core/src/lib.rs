@@ -1,4 +1,5 @@
 mod ai_playlist;
+pub mod diagnostics;
 mod dj;
 pub mod jam;
 mod library;
@@ -19,6 +20,7 @@ mod wave;
 pub use ai_playlist::{
     AiPlaylistRequest, AiPlaylistTrack, BpmBand, EnergyArc, GeneratedAiPlaylist,
 };
+pub use diagnostics::SavedDebugReport;
 pub use jam::{JamIncomingEvent, JamRole, JamSnapshot, JamTransport, JamWireMessage};
 pub use library::{DeviceLoginPoll, MagicQrLoginPoll};
 pub use stats::{ListeningStatsReport, TopArtistStat, TopTrackStat};
@@ -54,7 +56,6 @@ struct RotorState {
     session_id: String,
     batch_id: Option<String>,
     seeds: Vec<String>,
-    refilling: bool,
     pending_feedbacks: Vec<RotorFeedbackPayload>,
     history_feedbacks: Vec<RotorFeedbackPayload>,
 }
@@ -79,6 +80,7 @@ pub struct PlayerCore {
     os_media: Arc<OsMediaController>,
     discord: DiscordRpcClient,
     rotor: Arc<RwLock<Option<RotorState>>>,
+    rotor_refill_lock: Arc<tokio::sync::Mutex<()>>,
     notify_tx: mpsc::UnboundedSender<CoreNotification>,
     cover_inflight: Arc<RwLock<HashSet<String>>>,
     play_session_id: Arc<RwLock<String>>,
@@ -236,6 +238,7 @@ impl PlayerCore {
             init_wave_active,
             init_wave_title,
             init_wave_seeds,
+            init_wave_session_id,
             init_ai_ids,
         ) = if let Some(s) = restored_session {
             let idx = s.queue_index.min(s.queue.len().saturating_sub(1));
@@ -256,6 +259,7 @@ impl PlayerCore {
                 s.wave_active,
                 s.wave_title,
                 s.wave_seeds,
+                s.wave_session_id.filter(|id| !id.trim().is_empty()),
                 ai_set,
             )
         } else {
@@ -268,8 +272,21 @@ impl PlayerCore {
                 false,
                 String::new(),
                 Vec::new(),
+                None,
                 HashSet::new(),
             )
+        };
+
+        let init_rotor = if init_wave_active {
+            init_wave_session_id.as_ref().map(|sid| RotorState {
+                session_id: sid.clone(),
+                batch_id: None,
+                seeds: init_wave_seeds.clone(),
+                pending_feedbacks: Vec::new(),
+                history_feedbacks: Vec::new(),
+            })
+        } else {
+            None
         };
 
         let ui_state = PlayerUiState {
@@ -281,6 +298,7 @@ impl PlayerCore {
             wave_active: init_wave_active,
             wave_title: init_wave_title,
             wave_seeds: init_wave_seeds,
+            wave_session_id: init_wave_session_id,
             wave_incognito: settings.wave_incognito,
             wave_ai_reduced: settings.wave_ai_reduced,
             ai_injected_ids: init_ai_ids,
@@ -317,7 +335,8 @@ impl PlayerCore {
             cache,
             os_media,
             discord,
-            rotor: Arc::new(RwLock::new(None)),
+            rotor: Arc::new(RwLock::new(init_rotor)),
+            rotor_refill_lock: Arc::new(tokio::sync::Mutex::new(())),
             notify_tx,
             cover_inflight: Arc::new(RwLock::new(HashSet::new())),
             play_session_id: Arc::new(RwLock::new(Uuid::new_v4().to_string())),
@@ -609,6 +628,7 @@ impl PlayerCore {
                 wave_active: st.wave_active,
                 wave_title: st.wave_title.clone(),
                 wave_seeds: st.wave_seeds.clone(),
+                wave_session_id: st.wave_session_id.clone(),
                 ai_injected_ids: st.ai_injected_ids.iter().cloned().collect(),
             };
             let owner = if cfg!(any(target_os = "android", target_os = "ios")) {
@@ -667,7 +687,14 @@ impl PlayerCore {
             return;
         };
         self.save_session_now();
-        *self.rotor.write() = None;
+        let restored_sid = saved.wave_session_id.filter(|id| !id.trim().is_empty());
+        *self.rotor.write() = restored_sid.as_ref().map(|sid| RotorState {
+            session_id: sid.clone(),
+            batch_id: None,
+            seeds: saved.wave_seeds.clone(),
+            pending_feedbacks: Vec::new(),
+            history_feedbacks: Vec::new(),
+        });
         {
             let mut st = self.state.write();
             st.queue = saved.queue;
@@ -676,6 +703,8 @@ impl PlayerCore {
             st.wave_active = true;
             st.wave_title = saved.wave_title;
             st.wave_seeds = saved.wave_seeds;
+            st.wave_session_id = restored_sid;
+            st.wave_feedback_count = 0;
             st.ai_injected_ids = saved.ai_injected_ids.into_iter().collect();
         }
         self.play_current_index_at(true, saved.position_secs).await;
