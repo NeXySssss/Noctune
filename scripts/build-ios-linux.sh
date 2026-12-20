@@ -337,12 +337,12 @@ if [[ -n "$LA_STAGE_DIR" && -d "$LA_STAGE_DIR/NoctuneLiveActivityHost.framework"
     cp -R "$LA_STAGE_DIR/NoctuneLiveActivity.appex" "$APP_DIR/PlugIns/"
     rm -rf "$APP_DIR/Frameworks/NoctuneLiveActivityHost.framework/_CodeSignature"
     rm -rf "$APP_DIR/PlugIns/NoctuneLiveActivity.appex/_CodeSignature"
-    python3 - "$APP_DIR/Info.plist" "$APP_DIR/PlugIns/NoctuneLiveActivity.appex/Info.plist" "$BUNDLE_ID" <<'PY'
+    python3 - "$APP_DIR/Info.plist" "$APP_DIR/PlugIns/NoctuneLiveActivity.appex/Info.plist" "$APP_DIR/Frameworks/NoctuneLiveActivityHost.framework/Info.plist" "$BUNDLE_ID" <<'PY'
 import os, plistlib, sys
-app_plist, ext_plist, bundle_id = sys.argv[1:]
+app_plist, ext_plist, host_plist, bundle_id = sys.argv[1:]
+with open(app_plist, "rb") as f:
+    app_d = plistlib.load(f)
 if os.path.isfile(ext_plist):
-    with open(app_plist, "rb") as f:
-        app_d = plistlib.load(f)
     with open(ext_plist, "rb") as f:
         ext_d = plistlib.load(f)
     ext_d["CFBundleIdentifier"] = f"{bundle_id}.LiveActivity"
@@ -352,6 +352,15 @@ if os.path.isfile(ext_plist):
         ext_d["CFBundleVersion"] = app_d["CFBundleVersion"]
     with open(ext_plist, "wb") as f:
         plistlib.dump(ext_d, f, fmt=plistlib.FMT_XML)
+if os.path.isfile(host_plist):
+    with open(host_plist, "rb") as f:
+        host_d = plistlib.load(f)
+    if "CFBundleShortVersionString" in app_d:
+        host_d["CFBundleShortVersionString"] = app_d["CFBundleShortVersionString"]
+    if "CFBundleVersion" in app_d:
+        host_d["CFBundleVersion"] = app_d["CFBundleVersion"]
+    with open(host_plist, "wb") as f:
+        plistlib.dump(host_d, f, fmt=plistlib.FMT_XML)
 PY
     [[ -f "$APP_DIR/Frameworks/NoctuneLiveActivityHost.framework/NoctuneLiveActivityHost" ]] && \
         chmod 755 "$APP_DIR/Frameworks/NoctuneLiveActivityHost.framework/NoctuneLiveActivityHost"

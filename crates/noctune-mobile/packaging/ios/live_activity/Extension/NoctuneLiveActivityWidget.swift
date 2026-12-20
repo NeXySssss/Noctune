@@ -20,33 +20,31 @@ struct NoctuneLiveActivityWidget: Widget {
         } dynamicIsland: { context in
             DynamicIsland {
                 DynamicIslandExpandedRegion(.leading) {
-                    NoctuneArtworkView(state: context.state, size: 46, cornerRadius: 11)
-                        .padding(.leading, 4)
+                    if !context.state.qualityBadge.isEmpty {
+                        NoctuneQualityPill(text: context.state.qualityBadge)
+                            .padding(.leading, 4)
+                    }
                 }
                 DynamicIslandExpandedRegion(.trailing) {
-                    VStack(alignment: .trailing, spacing: 3) {
-                        HStack(spacing: 6) {
-                            if !context.state.qualityBadge.isEmpty {
-                                NoctuneQualityPill(text: context.state.qualityBadge)
-                            }
-                            NoctuneWaveformGlyph(
-                                isPlaying: context.state.isPlaying,
-                                accent: Color(rgbHex: context.state.accentHex),
-                                size: 13
-                            )
-                        }
+                    HStack(spacing: 6) {
                         if let modeLine = noctuneModeLine(for: context.state) {
                             Text(modeLine)
                                 .font(.system(size: 10, weight: .medium, design: .monospaced))
                                 .foregroundColor(Color(rgbHex: context.state.accentHex))
                                 .lineLimit(1)
                         }
+                        NoctuneWaveformGlyph(
+                            isPlaying: context.state.isPlaying,
+                            accent: Color(rgbHex: context.state.accentHex),
+                            size: 13
+                        )
                     }
                     .padding(.trailing, 4)
                 }
                 DynamicIslandExpandedRegion(.bottom) {
                     VStack(alignment: .leading, spacing: 8) {
                         HStack(alignment: .center, spacing: 10) {
+                            NoctuneArtworkView(state: context.state, size: 44, cornerRadius: 10)
                             VStack(alignment: .leading, spacing: 1) {
                                 Text(context.state.title)
                                     .font(.system(size: 15, weight: .semibold))
@@ -54,7 +52,7 @@ struct NoctuneLiveActivityWidget: Widget {
                                     .lineLimit(1)
                                 Text(context.state.artist)
                                     .font(.system(size: 12.5))
-                                    .foregroundColor(.white.opacity(0.62))
+                                    .foregroundColor(.white.opacity(0.64))
                                     .lineLimit(1)
                             }
                             Spacer(minLength: 6)
@@ -75,10 +73,10 @@ struct NoctuneLiveActivityWidget: Widget {
                                 HStack(spacing: 6) {
                                     RoundedRectangle(cornerRadius: 1)
                                         .fill(Color(rgbHex: context.state.accentHex))
-                                        .frame(width: 2, height: 13)
+                                        .frame(width: 2, height: 14)
                                     Text(context.state.lyricCurrent)
-                                        .font(.system(size: 12.5, weight: .medium))
-                                        .foregroundColor(.white.opacity(0.92))
+                                        .font(.system(size: 13, weight: .medium))
+                                        .foregroundColor(.white.opacity(0.94))
                                         .lineLimit(1)
                                     Spacer(minLength: 0)
                                 }
@@ -131,7 +129,11 @@ private struct NoctuneLockScreenView: View {
         if hasLyrics {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 8) {
-                    NoctuneArtworkView(state: state, size: 22, cornerRadius: 5)
+                    NoctuneArtworkView(state: state, size: 26, cornerRadius: 6)
+                    Text(state.title)
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundColor(.white.opacity(0.86))
+                        .lineLimit(1)
                     if !state.qualityBadge.isEmpty {
                         NoctuneQualityPill(text: state.qualityBadge)
                     }
@@ -144,9 +146,9 @@ private struct NoctuneLockScreenView: View {
                     Spacer(minLength: 4)
                     NoctuneActionButton(action: .toggleLike) {
                         Image(systemName: state.isLiked ? "heart.fill" : "heart")
-                            .font(.system(size: 15, weight: .medium))
+                            .font(.system(size: 16, weight: .medium))
                             .foregroundColor(state.isLiked ? accent : .white.opacity(0.68))
-                            .frame(width: 26, height: 26)
+                            .frame(width: 28, height: 28)
                     }
                 }
 
@@ -154,20 +156,20 @@ private struct NoctuneLockScreenView: View {
                     HStack(alignment: .top, spacing: 9) {
                         RoundedRectangle(cornerRadius: 1.5)
                             .fill(accent)
-                            .frame(width: 2.5)
+                            .frame(width: 3)
                             .padding(.vertical, 2)
                         VStack(alignment: .leading, spacing: 3) {
                             if !state.lyricCurrent.isEmpty {
                                 Text(state.lyricCurrent)
-                                    .font(.system(size: 16, weight: .semibold))
+                                    .font(.system(size: 17, weight: .semibold))
                                     .foregroundColor(.white)
                                     .lineLimit(2)
                                     .multilineTextAlignment(.leading)
                             }
                             if !state.lyricNext.isEmpty {
                                 Text(state.lyricNext)
-                                    .font(.system(size: 13))
-                                    .foregroundColor(.white.opacity(0.50))
+                                    .font(.system(size: 14))
+                                    .foregroundColor(.white.opacity(0.55))
                                     .lineLimit(1)
                             }
                         }
@@ -178,16 +180,16 @@ private struct NoctuneLockScreenView: View {
 
                 if !state.nextTrack.isEmpty {
                     Text("Далее · \(state.nextTrack)")
-                        .font(.system(size: 11))
-                        .foregroundColor(.white.opacity(0.46))
+                        .font(.system(size: 11.5))
+                        .foregroundColor(.white.opacity(0.50))
                         .lineLimit(1)
                 }
             }
             .padding(.horizontal, 16)
-            .padding(.vertical, 12)
+            .padding(.vertical, 14)
         } else {
             HStack(alignment: .center, spacing: 12) {
-                NoctuneArtworkView(state: state, size: 42, cornerRadius: 10)
+                NoctuneArtworkView(state: state, size: 46, cornerRadius: 10)
 
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 6) {
@@ -206,8 +208,8 @@ private struct NoctuneLockScreenView: View {
                             ? "\(state.title) — \(state.artist)"
                             : "Далее: \(state.nextTrack)"
                     )
-                    .font(.system(size: 12.5, weight: .medium))
-                    .foregroundColor(.white.opacity(0.84))
+                    .font(.system(size: 13.5, weight: .medium))
+                    .foregroundColor(.white.opacity(0.86))
                     .lineLimit(1)
                 }
 
@@ -216,19 +218,19 @@ private struct NoctuneLockScreenView: View {
                 HStack(spacing: 12) {
                     NoctuneActionButton(action: .toggleLike) {
                         Image(systemName: state.isLiked ? "heart.fill" : "heart")
-                            .font(.system(size: 17, weight: .medium))
+                            .font(.system(size: 18, weight: .medium))
                             .foregroundColor(state.isLiked ? accent : .white.opacity(0.70))
-                            .frame(width: 28, height: 28)
+                            .frame(width: 30, height: 30)
                     }
                     NoctuneWaveformGlyph(
                         isPlaying: state.isPlaying,
                         accent: accent,
-                        size: 14
+                        size: 15
                     )
                 }
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 10)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
         }
     }
 }
@@ -355,22 +357,22 @@ private struct NoctuneNativeTransportRow: View {
     let state: NoctunePlaybackAttributes.ContentState
 
     var body: some View {
-        HStack(spacing: 42) {
+        HStack(spacing: 44) {
             NoctuneActionButton(action: .previous) {
                 Image(systemName: "backward.fill")
-                    .font(.system(size: 20, weight: .semibold))
+                    .font(.system(size: 19, weight: .semibold))
                     .foregroundColor(.white)
                     .frame(width: 32, height: 32)
             }
             NoctuneActionButton(action: .playPause) {
                 Image(systemName: state.isPlaying ? "pause.fill" : "play.fill")
-                    .font(.system(size: 26, weight: .bold))
+                    .font(.system(size: 25, weight: .bold))
                     .foregroundColor(.white)
                     .frame(width: 36, height: 36)
             }
             NoctuneActionButton(action: .next) {
                 Image(systemName: "forward.fill")
-                    .font(.system(size: 20, weight: .semibold))
+                    .font(.system(size: 19, weight: .semibold))
                     .foregroundColor(.white)
                     .frame(width: 32, height: 32)
             }
