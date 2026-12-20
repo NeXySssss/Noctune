@@ -3,7 +3,6 @@
 
 use crate::state::render_snapshot;
 use makepad_widgets::*;
-use noctune_cache::settings::MobileInterface;
 
 script_mod! {
     use mod.prelude.widgets.*
@@ -210,8 +209,9 @@ pub struct WaveOrb {
 }
 
 impl WaveOrb {
-    fn uses_classic_cloud(android: bool, classic: bool, accent_id: &str, bg_id: &str) -> bool {
-        android && classic && (accent_id, bg_id) == MobileInterface::Classic.default_colors()
+    fn uses_classic_cloud(android: bool, classic: bool) -> bool {
+        // Classic's cloud has its own moving colors, independent of the UI palette.
+        android && classic
     }
 
     pub fn should_animate(
@@ -324,12 +324,7 @@ impl Widget for WaveOrb {
             self.draw_bg.phase = self.time;
             self.draw_bg.energy = self.active;
             self.draw_bg.classic_mode = if self.classic { 1.0 } else { 0.0 };
-            let cloud = Self::uses_classic_cloud(
-                cfg!(target_os = "android"),
-                self.classic,
-                palette.accent_id,
-                palette.bg_id,
-            );
+            let cloud = Self::uses_classic_cloud(cfg!(target_os = "android"), self.classic);
             self.draw_bg.cloud_mode = if cloud { 1.0 } else { 0.0 };
             if cloud {
                 let t = self.cloud_time;
@@ -353,19 +348,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cloud_is_limited_to_android_classic_default_colors() {
-        let (accent, background) = MobileInterface::Classic.default_colors();
-        assert!(WaveOrb::uses_classic_cloud(true, true, accent, background));
-        assert!(!WaveOrb::uses_classic_cloud(
-            false, true, accent, background
-        ));
-        assert!(!WaveOrb::uses_classic_cloud(
-            true, false, accent, background
-        ));
-        assert!(!WaveOrb::uses_classic_cloud(
-            true, true, "amethyst", background
-        ));
-        assert!(!WaveOrb::uses_classic_cloud(true, true, accent, "graphite"));
+    fn cloud_is_limited_to_android_classic_regardless_of_palette() {
+        assert!(WaveOrb::uses_classic_cloud(true, true));
+        assert!(!WaveOrb::uses_classic_cloud(true, false));
+        assert!(!WaveOrb::uses_classic_cloud(false, true));
+        assert!(!WaveOrb::uses_classic_cloud(false, false));
     }
 
     #[test]
