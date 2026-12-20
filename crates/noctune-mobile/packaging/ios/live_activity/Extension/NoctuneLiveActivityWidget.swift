@@ -14,32 +14,29 @@ struct NoctuneLiveActivityWidget: Widget {
     var body: some WidgetConfiguration {
         ActivityConfiguration(for: NoctunePlaybackAttributes.self) { context in
             NoctuneLockScreenView(state: context.state)
-                .activityBackgroundTint(NoctuneMonolith.bg)
-                .activitySystemActionForegroundColor(NoctuneMonolith.ivory)
+                .activityBackgroundTint(Color.black.opacity(0.24))
+                .activitySystemActionForegroundColor(.white)
                 .widgetURL(URL(string: "noctune://player"))
         } dynamicIsland: { context in
             DynamicIsland {
                 DynamicIslandExpandedRegion(.leading) {
-                    NoctuneArtworkView(state: context.state, size: 50)
+                    NoctuneArtworkView(state: context.state, size: 46, cornerRadius: 11)
                         .padding(.leading, 4)
                 }
                 DynamicIslandExpandedRegion(.trailing) {
-                    VStack(alignment: .trailing, spacing: 4) {
-                        if !context.state.qualityBadge.isEmpty {
-                            Text(context.state.qualityBadge)
-                                .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                                .foregroundColor(NoctuneMonolith.mint)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(NoctuneMonolith.mint.opacity(0.14))
-                                .clipShape(Capsule())
+                    VStack(alignment: .trailing, spacing: 3) {
+                        HStack(spacing: 6) {
+                            if !context.state.qualityBadge.isEmpty {
+                                NoctuneQualityPill(text: context.state.qualityBadge)
+                            }
+                            NoctuneWaveformGlyph(
+                                isPlaying: context.state.isPlaying,
+                                accent: Color(rgbHex: context.state.accentHex),
+                                size: 13
+                            )
                         }
-                        if !context.state.modeTag.isEmpty || context.state.bpm > 0 {
-                            let label = [
-                                context.state.modeTag.isEmpty ? nil : context.state.modeTag,
-                                context.state.bpm > 0 ? "\(context.state.bpm) BPM" : nil
-                            ].compactMap { $0 }.joined(separator: " · ")
-                            Text(label)
+                        if let modeLine = noctuneModeLine(for: context.state) {
+                            Text(modeLine)
                                 .font(.system(size: 10, weight: .medium, design: .monospaced))
                                 .foregroundColor(Color(rgbHex: context.state.accentHex))
                                 .lineLimit(1)
@@ -47,49 +44,63 @@ struct NoctuneLiveActivityWidget: Widget {
                     }
                     .padding(.trailing, 4)
                 }
-                DynamicIslandExpandedRegion(.center) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(context.state.title)
-                            .font(.system(size: 14, weight: .semibold))
-                            .foregroundColor(NoctuneMonolith.ivory)
-                            .lineLimit(1)
-                        Text(context.state.artist)
-                            .font(.system(size: 12))
-                            .foregroundColor(NoctuneMonolith.secondary)
-                            .lineLimit(1)
+                DynamicIslandExpandedRegion(.bottom) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(alignment: .center, spacing: 10) {
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(context.state.title)
+                                    .font(.system(size: 15, weight: .semibold))
+                                    .foregroundColor(.white)
+                                    .lineLimit(1)
+                                Text(context.state.artist)
+                                    .font(.system(size: 12.5))
+                                    .foregroundColor(.white.opacity(0.62))
+                                    .lineLimit(1)
+                            }
+                            Spacer(minLength: 6)
+                            NoctuneActionButton(action: .toggleLike) {
+                                Image(systemName: context.state.isLiked ? "heart.fill" : "heart")
+                                    .font(.system(size: 17, weight: .medium))
+                                    .foregroundColor(
+                                        context.state.isLiked
+                                            ? Color(rgbHex: context.state.accentHex)
+                                            : .white.opacity(0.70)
+                                    )
+                                    .frame(width: 30, height: 30)
+                            }
+                        }
+
                         if !context.state.lyricCurrent.isEmpty {
                             Link(destination: URL(string: "noctune://lyrics")!) {
                                 HStack(spacing: 6) {
                                     RoundedRectangle(cornerRadius: 1)
                                         .fill(Color(rgbHex: context.state.accentHex))
-                                        .frame(width: 2, height: 12)
+                                        .frame(width: 2, height: 13)
                                     Text(context.state.lyricCurrent)
-                                        .font(.system(size: 11, weight: .medium))
-                                        .foregroundColor(NoctuneMonolith.ivory.opacity(0.92))
+                                        .font(.system(size: 12.5, weight: .medium))
+                                        .foregroundColor(.white.opacity(0.92))
                                         .lineLimit(1)
+                                    Spacer(minLength: 0)
                                 }
                             }
-                            .padding(.top, 2)
                         }
+
+                        NoctuneInlineProgressRow(state: context.state)
+                        NoctuneNativeTransportRow(state: context.state)
                     }
-                }
-                DynamicIslandExpandedRegion(.bottom) {
-                    VStack(spacing: 8) {
-                        NoctuneProgressRow(state: context.state, compact: true)
-                        NoctuneTransportRow(state: context.state, compact: true)
-                    }
-                    .padding(.horizontal, 4)
-                    .padding(.top, 4)
+                    .padding(.horizontal, 6)
+                    .padding(.top, 2)
                 }
             } compactLeading: {
-                NoctuneArtworkView(state: context.state, size: 22)
+                NoctuneArtworkView(state: context.state, size: 22, cornerRadius: 6)
             } compactTrailing: {
-                NoctuneCompactWaveform(
+                NoctuneWaveformGlyph(
                     isPlaying: context.state.isPlaying,
-                    accent: Color(rgbHex: context.state.accentHex)
+                    accent: Color(rgbHex: context.state.accentHex),
+                    size: 12
                 )
             } minimal: {
-                NoctuneArtworkView(state: context.state, size: 20)
+                NoctuneArtworkView(state: context.state, size: 20, cornerRadius: 5)
             }
             .keylineTint(Color(rgbHex: context.state.accentHex))
             .widgetURL(URL(string: "noctune://player"))
@@ -97,6 +108,14 @@ struct NoctuneLiveActivityWidget: Widget {
     }
 }
 
+private func noctuneModeLine(for state: NoctunePlaybackAttributes.ContentState) -> String? {
+    var parts: [String] = []
+    if !state.modeTag.isEmpty { parts.append(state.modeTag) }
+    if state.bpm > 0 { parts.append("\(state.bpm) BPM") }
+    return parts.isEmpty ? nil : parts.joined(separator: " · ")
+}
+
+/// Liquid Glass Lock Screen companion: never duplicates the system player's transport/scrubber.
 private struct NoctuneLockScreenView: View {
     let state: NoctunePlaybackAttributes.ContentState
 
@@ -104,65 +123,51 @@ private struct NoctuneLockScreenView: View {
         Color(rgbHex: state.accentHex)
     }
 
+    private var hasLyrics: Bool {
+        !state.lyricCurrent.isEmpty || !state.lyricNext.isEmpty
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .center, spacing: 12) {
-                NoctuneArtworkView(state: state, size: 48)
-
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(state.title)
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundColor(NoctuneMonolith.ivory)
-                        .lineLimit(1)
-                    Text(state.artist)
-                        .font(.system(size: 12))
-                        .foregroundColor(NoctuneMonolith.secondary)
-                        .lineLimit(1)
-                }
-
-                Spacer(minLength: 6)
-
-                VStack(alignment: .trailing, spacing: 4) {
+        if hasLyrics {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 8) {
+                    NoctuneArtworkView(state: state, size: 22, cornerRadius: 5)
                     if !state.qualityBadge.isEmpty {
-                        Text(state.qualityBadge)
-                            .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                            .foregroundColor(NoctuneMonolith.mint)
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 2)
-                            .background(NoctuneMonolith.mint.opacity(0.14))
-                            .clipShape(Capsule())
+                        NoctuneQualityPill(text: state.qualityBadge)
                     }
-                    if !state.modeTag.isEmpty || state.bpm > 0 {
-                        let meta = [
-                            state.modeTag.isEmpty ? nil : state.modeTag,
-                            state.bpm > 0 ? "\(state.bpm) BPM" : nil
-                        ].compactMap { $0 }.joined(separator: " · ")
-                        Text(meta)
+                    if let modeLine = noctuneModeLine(for: state) {
+                        Text(modeLine)
                             .font(.system(size: 10, weight: .medium, design: .monospaced))
                             .foregroundColor(accent)
                             .lineLimit(1)
                     }
+                    Spacer(minLength: 4)
+                    NoctuneActionButton(action: .toggleLike) {
+                        Image(systemName: state.isLiked ? "heart.fill" : "heart")
+                            .font(.system(size: 15, weight: .medium))
+                            .foregroundColor(state.isLiked ? accent : .white.opacity(0.68))
+                            .frame(width: 26, height: 26)
+                    }
                 }
-            }
 
-            if !state.lyricCurrent.isEmpty || !state.lyricNext.isEmpty {
                 Link(destination: URL(string: "noctune://lyrics")!) {
-                    HStack(alignment: .top, spacing: 8) {
-                        RoundedRectangle(cornerRadius: 1)
+                    HStack(alignment: .top, spacing: 9) {
+                        RoundedRectangle(cornerRadius: 1.5)
                             .fill(accent)
-                            .frame(width: 2)
+                            .frame(width: 2.5)
                             .padding(.vertical, 2)
-                        VStack(alignment: .leading, spacing: 2) {
+                        VStack(alignment: .leading, spacing: 3) {
                             if !state.lyricCurrent.isEmpty {
                                 Text(state.lyricCurrent)
-                                    .font(.system(size: 13, weight: .semibold))
-                                    .foregroundColor(NoctuneMonolith.ivory)
-                                    .lineLimit(1)
+                                    .font(.system(size: 16, weight: .semibold))
+                                    .foregroundColor(.white)
+                                    .lineLimit(2)
+                                    .multilineTextAlignment(.leading)
                             }
                             if !state.lyricNext.isEmpty {
                                 Text(state.lyricNext)
-                                    .font(.system(size: 11))
-                                    .foregroundColor(NoctuneMonolith.muted)
+                                    .font(.system(size: 13))
+                                    .foregroundColor(.white.opacity(0.50))
                                     .lineLimit(1)
                             }
                         }
@@ -170,150 +175,172 @@ private struct NoctuneLockScreenView: View {
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
-            }
 
-            NoctuneProgressRow(state: state, compact: false)
-            NoctuneTransportRow(state: state, compact: false)
+                if !state.nextTrack.isEmpty {
+                    Text("Далее · \(state.nextTrack)")
+                        .font(.system(size: 11))
+                        .foregroundColor(.white.opacity(0.46))
+                        .lineLimit(1)
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+        } else {
+            HStack(alignment: .center, spacing: 12) {
+                NoctuneArtworkView(state: state, size: 42, cornerRadius: 10)
+
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        if !state.qualityBadge.isEmpty {
+                            NoctuneQualityPill(text: state.qualityBadge)
+                        }
+                        if let modeLine = noctuneModeLine(for: state) {
+                            Text(modeLine)
+                                .font(.system(size: 10, weight: .medium, design: .monospaced))
+                                .foregroundColor(accent)
+                                .lineLimit(1)
+                        }
+                    }
+                    Text(
+                        state.nextTrack.isEmpty
+                            ? "\(state.title) — \(state.artist)"
+                            : "Далее: \(state.nextTrack)"
+                    )
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundColor(.white.opacity(0.84))
+                    .lineLimit(1)
+                }
+
+                Spacer(minLength: 6)
+
+                HStack(spacing: 12) {
+                    NoctuneActionButton(action: .toggleLike) {
+                        Image(systemName: state.isLiked ? "heart.fill" : "heart")
+                            .font(.system(size: 17, weight: .medium))
+                            .foregroundColor(state.isLiked ? accent : .white.opacity(0.70))
+                            .frame(width: 28, height: 28)
+                    }
+                    NoctuneWaveformGlyph(
+                        isPlaying: state.isPlaying,
+                        accent: accent,
+                        size: 14
+                    )
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 14)
-        .background(
-            LinearGradient(
-                colors: [
-                    Color(rgbHex: state.secondaryHex, opacity: 0.55),
-                    NoctuneMonolith.bg
-                ],
-                startPoint: .topLeading,
-                endPoint: .bottomTrailing
-            )
-        )
+    }
+}
+
+private struct NoctuneQualityPill: View {
+    let text: String
+
+    var body: some View {
+        Text(text)
+            .font(.system(size: 10, weight: .semibold, design: .monospaced))
+            .foregroundColor(NoctuneMonolith.mint)
+            .padding(.horizontal, 6.5)
+            .padding(.vertical, 2)
+            .background(NoctuneMonolith.mint.opacity(0.16))
+            .clipShape(Capsule())
+            .lineLimit(1)
     }
 }
 
 private struct NoctuneArtworkView: View {
     let state: NoctunePlaybackAttributes.ContentState
     let size: CGFloat
+    let cornerRadius: CGFloat
 
     var body: some View {
-        if let cover = NoctuneLiveActivityAppGroup.loadCover(fileName: state.coverFileName) {
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        if let cover = NoctuneLiveActivityAppGroup.loadCover(
+            fileName: state.coverFileName,
+            thumbBase64: state.coverThumbBase64
+        ) {
             Image(uiImage: cover)
                 .resizable()
                 .aspectRatio(contentMode: .fill)
                 .frame(width: size, height: size)
-                .clipShape(RoundedRectangle(cornerRadius: size * 0.22, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: size * 0.22, style: .continuous)
-                        .stroke(Color.white.opacity(0.12), lineWidth: 0.5)
-                )
+                .clipShape(shape)
+                .overlay(shape.stroke(Color.white.opacity(0.16), lineWidth: 0.5))
         } else {
-            // Free Apple ID fallback: bespoke glowing Monolith vinyl disc.
-            let accent = Color(rgbHex: state.accentHex)
             ZStack {
-                Circle()
-                    .fill(
-                        RadialGradient(
-                            colors: [
-                                accent.opacity(0.42),
-                                Color(rgbHex: state.secondaryHex, opacity: 0.9),
-                                NoctuneMonolith.surface
-                            ],
-                            center: .center,
-                            startRadius: size * 0.08,
-                            endRadius: size * 0.56
-                        )
-                    )
-                Circle()
-                    .stroke(Color.white.opacity(0.10), lineWidth: max(0.5, size * 0.02))
-                    .frame(width: size * 0.78, height: size * 0.78)
-                Circle()
-                    .stroke(accent.opacity(0.55), lineWidth: max(0.75, size * 0.03))
-                    .frame(width: size * 0.52, height: size * 0.52)
-                Circle()
-                    .fill(NoctuneMonolith.ivory)
-                    .frame(width: size * 0.18, height: size * 0.18)
+                shape.fill(Color.white.opacity(0.09))
+                Image(systemName: "music.note")
+                    .font(.system(size: size * 0.44, weight: .medium))
+                    .foregroundColor(.white.opacity(0.62))
             }
             .frame(width: size, height: size)
+            .overlay(shape.stroke(Color.white.opacity(0.14), lineWidth: 0.5))
         }
     }
 }
 
-private struct NoctuneCompactWaveform: View {
+private struct NoctuneWaveformGlyph: View {
     let isPlaying: Bool
     let accent: Color
+    let size: CGFloat
 
     var body: some View {
         if isPlaying {
             if #available(iOS 17.0, *) {
                 Image(systemName: "waveform")
-                    .font(.system(size: 13, weight: .semibold))
+                    .font(.system(size: size, weight: .semibold))
                     .foregroundColor(accent)
                     .symbolEffect(.variableColor.iterative, options: .repeating)
             } else {
                 Image(systemName: "waveform")
-                    .font(.system(size: 13, weight: .semibold))
+                    .font(.system(size: size, weight: .semibold))
                     .foregroundColor(accent)
             }
         } else {
             Image(systemName: "pause.fill")
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundColor(NoctuneMonolith.secondary)
+                .font(.system(size: max(10, size - 1), weight: .semibold))
+                .foregroundColor(.white.opacity(0.55))
         }
     }
 }
 
-private struct NoctuneProgressRow: View {
+private struct NoctuneInlineProgressRow: View {
     let state: NoctunePlaybackAttributes.ContentState
-    let compact: Bool
-
-    private var accent: Color {
-        Color(rgbHex: state.accentHex)
-    }
 
     var body: some View {
-        VStack(spacing: compact ? 2 : 4) {
+        HStack(spacing: 8) {
             if let range = state.timerInterval {
+                Text(timerInterval: range, countsDown: false)
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundColor(.white.opacity(0.62))
+                    .monospacedDigit()
+                    .frame(width: 34, alignment: .leading)
+
                 ProgressView(timerInterval: range, countsDown: false) {
                     EmptyView()
                 } currentValueLabel: {
                     EmptyView()
                 }
                 .progressViewStyle(.linear)
-                .tint(accent)
-
-                if !compact {
-                    HStack {
-                        Text(timerInterval: range, countsDown: false)
-                            .font(.system(size: 10, design: .monospaced))
-                            .foregroundColor(NoctuneMonolith.secondary)
-                            .monospacedDigit()
-                        Spacer()
-                        Text(formatTime(state.durationSecs))
-                            .font(.system(size: 10, design: .monospaced))
-                            .foregroundColor(NoctuneMonolith.muted)
-                            .monospacedDigit()
-                    }
-                }
+                .tint(.white)
             } else {
                 let total = max(1.0, state.durationSecs)
                 let value = min(max(0.0, state.elapsedSecs), total)
+                Text(formatTime(state.elapsedSecs))
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundColor(.white.opacity(0.62))
+                    .monospacedDigit()
+                    .frame(width: 34, alignment: .leading)
+
                 ProgressView(value: value, total: total)
                     .progressViewStyle(.linear)
-                    .tint(accent)
-
-                if !compact {
-                    HStack {
-                        Text(formatTime(state.elapsedSecs))
-                            .font(.system(size: 10, design: .monospaced))
-                            .foregroundColor(NoctuneMonolith.secondary)
-                            .monospacedDigit()
-                        Spacer()
-                        Text(formatTime(state.durationSecs))
-                            .font(.system(size: 10, design: .monospaced))
-                            .foregroundColor(NoctuneMonolith.muted)
-                            .monospacedDigit()
-                    }
-                }
+                    .tint(.white)
             }
+
+            Text(formatTime(state.durationSecs))
+                .font(.system(size: 10, design: .monospaced))
+                .foregroundColor(.white.opacity(0.50))
+                .monospacedDigit()
+                .frame(width: 34, alignment: .trailing)
         }
     }
 
@@ -324,85 +351,48 @@ private struct NoctuneProgressRow: View {
     }
 }
 
-private struct NoctuneTransportRow: View {
+private struct NoctuneNativeTransportRow: View {
     let state: NoctunePlaybackAttributes.ContentState
-    let compact: Bool
 
     var body: some View {
-        let iconSize: CGFloat = compact ? 14 : 16
-        let playSize: CGFloat = compact ? 30 : 36
-        HStack(spacing: compact ? 18 : 26) {
-            NoctuneTransportButton(
-                action: .toggleLike,
-                systemImage: state.isLiked ? "heart.fill" : "heart",
-                tint: state.isLiked ? Color(rgbHex: state.accentHex) : NoctuneMonolith.secondary,
-                size: iconSize,
-                isPrimaryPill: false,
-                pillSize: playSize
-            )
-            NoctuneTransportButton(
-                action: .previous,
-                systemImage: "backward.fill",
-                tint: NoctuneMonolith.ivory,
-                size: iconSize,
-                isPrimaryPill: false,
-                pillSize: playSize
-            )
-            NoctuneTransportButton(
-                action: .playPause,
-                systemImage: state.isPlaying ? "pause.fill" : "play.fill",
-                tint: NoctuneMonolith.bg,
-                size: compact ? 13 : 15,
-                isPrimaryPill: true,
-                pillSize: playSize
-            )
-            NoctuneTransportButton(
-                action: .next,
-                systemImage: "forward.fill",
-                tint: NoctuneMonolith.ivory,
-                size: iconSize,
-                isPrimaryPill: false,
-                pillSize: playSize
-            )
+        HStack(spacing: 42) {
+            NoctuneActionButton(action: .previous) {
+                Image(systemName: "backward.fill")
+                    .font(.system(size: 20, weight: .semibold))
+                    .foregroundColor(.white)
+                    .frame(width: 32, height: 32)
+            }
+            NoctuneActionButton(action: .playPause) {
+                Image(systemName: state.isPlaying ? "pause.fill" : "play.fill")
+                    .font(.system(size: 26, weight: .bold))
+                    .foregroundColor(.white)
+                    .frame(width: 36, height: 36)
+            }
+            NoctuneActionButton(action: .next) {
+                Image(systemName: "forward.fill")
+                    .font(.system(size: 20, weight: .semibold))
+                    .foregroundColor(.white)
+                    .frame(width: 32, height: 32)
+            }
         }
         .frame(maxWidth: .infinity, alignment: .center)
+        .padding(.bottom, 2)
     }
 }
 
-private struct NoctuneTransportButton: View {
+private struct NoctuneActionButton<Label: View>: View {
     let action: NoctuneLiveActivityAction
-    let systemImage: String
-    let tint: Color
-    let size: CGFloat
-    let isPrimaryPill: Bool
-    let pillSize: CGFloat
-
-    @ViewBuilder
-    private var iconLabel: some View {
-        if isPrimaryPill {
-            Image(systemName: systemImage)
-                .font(.system(size: size, weight: .bold))
-                .foregroundColor(tint)
-                .frame(width: pillSize, height: pillSize)
-                .background(NoctuneMonolith.ivory)
-                .clipShape(Circle())
-        } else {
-            Image(systemName: systemImage)
-                .font(.system(size: size, weight: .semibold))
-                .foregroundColor(tint)
-                .frame(width: 28, height: 28)
-        }
-    }
+    @ViewBuilder let label: () -> Label
 
     var body: some View {
         if #available(iOS 17.0, *) {
             Button(intent: NoctunePlaybackActionIntent(action: action)) {
-                iconLabel
+                label()
             }
             .buttonStyle(.plain)
         } else {
             Link(destination: URL(string: "noctune://la/\(action.rawValue)")!) {
-                iconLabel
+                label()
             }
         }
     }

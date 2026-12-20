@@ -47,6 +47,7 @@ unsafe extern "C" {
         src_path: *const c_char,
         track_id: *const c_char,
     ) -> *mut c_char;
+    fn noctune_ios_live_activity_encode_cover_thumb(src_path: *const c_char) -> *mut c_char;
 }
 
 extern "C" fn on_ios_permission_result(perm: *const c_char, granted: bool) {
@@ -148,7 +149,26 @@ fn on_live_activity_update(snap: &LiveActivitySnapshot) {
         None
     };
 
-    let json = encode_live_activity_json(snap, cover_file_name);
+    let cover_thumb_base64 = if cover_file_name.is_none() && !snap.cover_path.is_empty() {
+        CString::new(snap.cover_path.replace('\0', "")).ok().and_then(|s| {
+            let ptr = unsafe { noctune_ios_live_activity_encode_cover_thumb(s.as_ptr()) };
+            if ptr.is_null() {
+                None
+            } else {
+                let b64 = unsafe { CStr::from_ptr(ptr) }
+                    .to_string_lossy()
+                    .into_owned();
+                unsafe {
+                    noctune_ios_free_string(ptr);
+                }
+                (!b64.is_empty()).then_some(b64)
+            }
+        })
+    } else {
+        None
+    };
+
+    let json = encode_live_activity_json(snap, cover_file_name, cover_thumb_base64);
     if let Ok(json_c) = CString::new(json.replace('\0', "")) {
         unsafe {
             noctune_ios_live_activity_update(json_c.as_ptr());

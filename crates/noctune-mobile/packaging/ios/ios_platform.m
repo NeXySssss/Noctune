@@ -1,6 +1,8 @@
 #import <AVFoundation/AVFoundation.h>
 #import <CoreFoundation/CoreFoundation.h>
+#import <CoreGraphics/CoreGraphics.h>
 #import <Foundation/Foundation.h>
+#import <ImageIO/ImageIO.h>
 #import <QuartzCore/QuartzCore.h>
 #import <UIKit/UIKit.h>
 #import <UserNotifications/UserNotifications.h>
@@ -1107,4 +1109,92 @@ char *noctune_ios_live_activity_prepare_cover(const char *src_path_c, const char
     }
 
     return strdup([fileName UTF8String]);
+}
+
+static NSString *g_la_thumb_lock = @"noctune_la_thumb_lock";
+static NSString *g_la_thumb_path = nil;
+static NSString *g_la_thumb_b64 = nil;
+
+static NSData *noctune_encode_cgimage(CGImageRef cgImg, CFStringRef uti, CGFloat quality) {
+    if (!cgImg || !uti) return nil;
+    NSMutableData *out = [NSMutableData data];
+    CGImageDestinationRef dest =
+        CGImageDestinationCreateWithData((__bridge CFMutableDataRef)out, uti, 1, NULL);
+    if (!dest) return nil;
+    NSDictionary *opts = @{(__bridge NSString *)kCGImageDestinationLossyCompressionQuality: @(quality)};
+    CGImageDestinationAddImage(dest, cgImg, (__bridge CFDictionaryRef)opts);
+    bool ok = CGImageDestinationFinalize(dest);
+    CFRelease(dest);
+    return (ok && out.length > 0) ? out : nil;
+}
+
+static UIImage *noctune_render_square_thumb(UIImage *srcImg, CGFloat side) {
+    CGFloat w = srcImg.size.width;
+    CGFloat h = srcImg.size.height;
+    CGFloat crop = fmin(w, h);
+    if (crop <= 0.0) return nil;
+    CGFloat drawScale = side / crop;
+    CGSize drawSize = CGSizeMake(w * drawScale, h * drawScale);
+    CGPoint origin = CGPointMake((side - drawSize.width) * 0.5, (side - drawSize.height) * 0.5);
+
+    UIGraphicsImageRendererFormat *fmt = [[UIGraphicsImageRendererFormat alloc] init];
+    fmt.scale = 1.0;
+    fmt.opaque = YES;
+    UIGraphicsImageRenderer *renderer =
+        [[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake(side, side) format:fmt];
+    return [renderer imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
+        (void)ctx;
+        [srcImg drawInRect:CGRectMake(origin.x, origin.y, drawSize.width, drawSize.height)];
+    }];
+}
+
+char *noctune_ios_live_activity_encode_cover_thumb(const char *src_path_c) {
+    if (!src_path_c || src_path_c[0] == '\0') return NULL;
+    NSString *srcPath = [NSString stringWithUTF8String:src_path_c];
+    if (!srcPath || srcPath.length == 0) return NULL;
+
+    @synchronized (g_la_thumb_lock) {
+        if (g_la_thumb_path != nil && [g_la_thumb_path isEqualToString:srcPath]) {
+            return g_la_thumb_b64 ? strdup([g_la_thumb_b64 UTF8String]) : NULL;
+        }
+    }
+
+    UIImage *srcImg = [UIImage imageWithContentsOfFile:srcPath];
+    if (!srcImg || srcImg.size.width <= 0.0 || srcImg.size.height <= 0.0) {
+        return NULL;
+    }
+
+    // Stay <= 1950 raw bytes (<= 2600 base64 chars) so total ActivityKit ContentState < 4096 bytes.
+    const NSUInteger maxRawBytes = 1950;
+    const struct {
+        CGFloat side;
+        CGFloat quality;
+        bool heic;
+    } ladder[] = {
+        {96.0, 0.55, true},
+        {80.0, 0.48, true},
+        {68.0, 0.42, true},
+        {56.0, 0.38, true},
+        {64.0, 0.45, false},
+        {52.0, 0.38, false},
+        {44.0, 0.32, false},
+    };
+    const size_t ladderCount = sizeof(ladder) / sizeof(ladder[0]);
+    NSString *bestB64 = nil;
+    for (size_t i = 0; i < ladderCount; i++) {
+        UIImage *sq = noctune_render_square_thumb(srcImg, ladder[i].side);
+        if (!sq || !sq.CGImage) continue;
+        CFStringRef uti = ladder[i].heic ? CFSTR("public.heic") : CFSTR("public.jpeg");
+        NSData *encoded = noctune_encode_cgimage(sq.CGImage, uti, ladder[i].quality);
+        if (encoded != nil && encoded.length > 0 && encoded.length <= maxRawBytes) {
+            bestB64 = [encoded base64EncodedStringWithOptions:0];
+            break;
+        }
+    }
+
+    @synchronized (g_la_thumb_lock) {
+        g_la_thumb_path = [srcPath copy];
+        g_la_thumb_b64 = [bestB64 copy];
+    }
+    return bestB64 ? strdup([bestB64 UTF8String]) : NULL;
 }

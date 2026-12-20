@@ -1,16 +1,18 @@
 //! Cross-platform camelCase JSON serializer for iOS `ActivityKit` Live Activities.
 //!
-//! Enforces strict UTF-8 character bounds so the encoded `ContentState` payload always stays
-//! comfortably under Apple's 4096-byte `ActivityKit` IPC limit.
+//! Enforces strict UTF-8 character bounds and inline thumbnail budget so the encoded
+//! `ContentState` payload always stays comfortably under Apple's 4096-byte `ActivityKit` limit.
 
 use noctune_os_media::LiveActivitySnapshot;
 use serde::Serialize;
 
-const MAX_TITLE_CHARS: usize = 96;
-const MAX_ARTIST_CHARS: usize = 96;
-const MAX_LYRIC_CURRENT_CHARS: usize = 120;
-const MAX_LYRIC_NEXT_CHARS: usize = 100;
+const MAX_TITLE_CHARS: usize = 72;
+const MAX_ARTIST_CHARS: usize = 64;
+const MAX_NEXT_TRACK_CHARS: usize = 72;
+const MAX_LYRIC_CURRENT_CHARS: usize = 96;
+const MAX_LYRIC_NEXT_CHARS: usize = 80;
 const MAX_BADGE_CHARS: usize = 24;
+const MAX_THUMB_B64_BYTES: usize = 2700;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -19,6 +21,7 @@ pub struct LiveActivityWirePayload {
     pub track_id: String,
     pub title: String,
     pub artist: String,
+    pub next_track: String,
     pub is_playing: bool,
     pub is_liked: bool,
     pub duration_secs: f64,
@@ -33,6 +36,7 @@ pub struct LiveActivityWirePayload {
     pub accent_hex: u32,
     pub secondary_hex: u32,
     pub cover_file_name: Option<String>,
+    pub cover_thumb_base64: Option<String>,
 }
 
 fn clamp_chars(raw: &str, max_chars: usize) -> String {
@@ -51,6 +55,7 @@ fn clamp_chars(raw: &str, max_chars: usize) -> String {
 pub fn build_wire_payload(
     snap: &LiveActivitySnapshot,
     cover_file_name: Option<String>,
+    cover_thumb_base64: Option<String>,
 ) -> LiveActivityWirePayload {
     let duration_secs = if snap.duration_secs.is_finite() && snap.duration_secs > 0.0 {
         snap.duration_secs
@@ -77,11 +82,14 @@ pub fn build_wire_payload(
         0.0
     };
 
+    let thumb = cover_thumb_base64.filter(|s| !s.is_empty() && s.len() <= MAX_THUMB_B64_BYTES);
+
     LiveActivityWirePayload {
         active: snap.active,
         track_id: clamp_chars(&snap.track_id, 64),
         title: clamp_chars(&snap.title, MAX_TITLE_CHARS),
         artist: clamp_chars(&snap.artist, MAX_ARTIST_CHARS),
+        next_track: clamp_chars(&snap.next_track, MAX_NEXT_TRACK_CHARS),
         is_playing: snap.is_playing,
         is_liked: snap.is_liked,
         duration_secs,
@@ -96,15 +104,22 @@ pub fn build_wire_payload(
         accent_hex: snap.accent_hex & 0x00FF_FFFF,
         secondary_hex: snap.secondary_hex & 0x00FF_FFFF,
         cover_file_name: cover_file_name.filter(|s| !s.is_empty()),
+        cover_thumb_base64: thumb,
     }
 }
 
 pub fn encode_live_activity_json(
     snap: &LiveActivitySnapshot,
     cover_file_name: Option<String>,
+    cover_thumb_base64: Option<String>,
 ) -> String {
-    let payload = build_wire_payload(snap, cover_file_name);
-    serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_owned())
+    let mut payload = build_wire_payload(snap, cover_file_name, cover_thumb_base64);
+    let mut json = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_owned());
+    if json.len() > 3700 && payload.cover_thumb_base64.is_some() {
+        payload.cover_thumb_base64 = None;
+        json = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_owned());
+    }
+    json
 }
 
 #[cfg(test)]
@@ -120,12 +135,13 @@ mod tests {
             track_id: "123456".into(),
             title: long_cyrillic.clone(),
             artist: long_cyrillic.clone(),
+            next_track: long_cyrillic.clone(),
             is_playing: true,
             is_liked: true,
             duration_secs: 210.0,
-            elapsed_secs: 999.0, // must clamp to duration
+            elapsed_secs: 999.0,
             anchor_epoch_secs: f64::NAN,
-            playback_speed: 9.0, // must clamp to 4.0
+            playback_speed: 9.0,
             lyric_current: long_cyrillic.clone(),
             lyric_next: long_cyrillic,
             quality_badge: "FLAC 24/96k ultra lossless".into(),
@@ -135,16 +151,22 @@ mod tests {
             secondary_hex: 0x2A140B,
             cover_path: "/tmp/c.jpg".into(),
         };
-        let json = encode_live_activity_json(&snap, Some("123456.jpg".into()));
-        assert!(json.len() < 2048, "wire payload too large: {} bytes", json.len());
+        let max_thumb = "A".repeat(2600);
+        let json = encode_live_activity_json(&snap, None, Some(max_thumb.clone()));
+        assert!(json.len() < 3700, "wire payload too large: {} bytes", json.len());
         let val: serde_json::Value = serde_json::from_str(&json).expect("valid json");
         assert_eq!(val["trackId"], "123456");
         assert_eq!(val["elapsedSecs"], 210.0);
         assert_eq!(val["anchorEpochSecs"], 0.0);
         assert_eq!(val["playbackSpeed"], 4.0);
         assert_eq!(val["accentHex"], 0xFF6B2C);
-        assert_eq!(val["coverFileName"], "123456.jpg");
         assert_eq!(val["modeTag"], "DJ · MIX");
+        assert!(val["nextTrack"].as_str().unwrap().ends_with('…'));
         assert!(val["lyricCurrent"].as_str().unwrap().ends_with('…'));
+
+        // Oversized thumb must be rejected
+        let json_over = encode_live_activity_json(&snap, None, Some("A".repeat(3000)));
+        let val_over: serde_json::Value = serde_json::from_str(&json_over).expect("valid json");
+        assert!(val_over["coverThumbBase64"].is_null());
     }
 }

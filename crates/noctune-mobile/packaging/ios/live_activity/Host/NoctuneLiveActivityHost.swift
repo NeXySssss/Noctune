@@ -19,7 +19,6 @@ private actor NoctuneLiveActivityManager {
             return nil
         }
         currentActivity = first
-        // Clean up any stale duplicates from previous launches.
         if activities.count > 1 {
             for extra in activities.dropFirst() {
                 Task {
@@ -28,6 +27,14 @@ private actor NoctuneLiveActivityManager {
             }
         }
         return first
+    }
+
+    private func clampStateForActivityKit(_ raw: NoctunePlaybackAttributes.ContentState) -> NoctunePlaybackAttributes.ContentState {
+        var state = raw
+        if let count = try? JSONEncoder().encode(state).count, count > 3800 {
+            state.coverThumbBase64 = nil
+        }
+        return state
     }
 
     func update(payload: NoctuneLiveActivityPayload) async {
@@ -39,7 +46,7 @@ private actor NoctuneLiveActivityManager {
             return
         }
 
-        let state = payload.toContentState()
+        let state = clampStateForActivityKit(payload.toContentState())
         if let existing = adoptExistingIfNeeded() {
             if #available(iOS 16.2, *) {
                 let content = ActivityContent(state: state, staleDate: staleDate(for: state))
@@ -69,7 +76,6 @@ private actor NoctuneLiveActivityManager {
                 )
             }
         } catch {
-            // Silently ignore if user disabled Live Activities or system denied budget.
             currentActivity = nil
         }
     }

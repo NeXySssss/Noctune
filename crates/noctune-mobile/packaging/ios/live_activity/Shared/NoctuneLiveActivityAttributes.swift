@@ -9,6 +9,7 @@ public struct NoctunePlaybackAttributes: ActivityAttributes {
         public var trackId: String
         public var title: String
         public var artist: String
+        public var nextTrack: String
         public var isPlaying: Bool
         public var isLiked: Bool
         public var durationSecs: Double
@@ -23,11 +24,13 @@ public struct NoctunePlaybackAttributes: ActivityAttributes {
         public var accentHex: UInt32
         public var secondaryHex: UInt32
         public var coverFileName: String?
+        public var coverThumbBase64: String?
 
         public init(
             trackId: String = "",
             title: String = "",
             artist: String = "",
+            nextTrack: String = "",
             isPlaying: Bool = false,
             isLiked: Bool = false,
             durationSecs: Double = 0,
@@ -41,11 +44,13 @@ public struct NoctunePlaybackAttributes: ActivityAttributes {
             bpm: Int = 0,
             accentHex: UInt32 = 0xFF6B2C,
             secondaryHex: UInt32 = 0x2A140B,
-            coverFileName: String? = nil
+            coverFileName: String? = nil,
+            coverThumbBase64: String? = nil
         ) {
             self.trackId = trackId
             self.title = title
             self.artist = artist
+            self.nextTrack = nextTrack
             self.isPlaying = isPlaying
             self.isLiked = isLiked
             self.durationSecs = durationSecs
@@ -60,6 +65,7 @@ public struct NoctunePlaybackAttributes: ActivityAttributes {
             self.accentHex = accentHex
             self.secondaryHex = secondaryHex
             self.coverFileName = coverFileName
+            self.coverThumbBase64 = coverThumbBase64
         }
 
         public var timerInterval: ClosedRange<Date>? {
@@ -88,6 +94,7 @@ public struct NoctuneLiveActivityPayload: Decodable {
     public let trackId: String
     public let title: String
     public let artist: String
+    public let nextTrack: String?
     public let isPlaying: Bool
     public let isLiked: Bool
     public let durationSecs: Double
@@ -102,6 +109,7 @@ public struct NoctuneLiveActivityPayload: Decodable {
     public let accentHex: UInt32
     public let secondaryHex: UInt32
     public let coverFileName: String?
+    public let coverThumbBase64: String?
 
     @available(iOS 16.1, *)
     public func toContentState() -> NoctunePlaybackAttributes.ContentState {
@@ -109,6 +117,7 @@ public struct NoctuneLiveActivityPayload: Decodable {
             trackId: trackId,
             title: title,
             artist: artist,
+            nextTrack: nextTrack ?? "",
             isPlaying: isPlaying,
             isLiked: isLiked,
             durationSecs: durationSecs,
@@ -122,7 +131,8 @@ public struct NoctuneLiveActivityPayload: Decodable {
             bpm: bpm,
             accentHex: accentHex,
             secondaryHex: secondaryHex,
-            coverFileName: coverFileName
+            coverFileName: coverFileName,
+            coverThumbBase64: coverThumbBase64
         )
     }
 }
@@ -144,33 +154,29 @@ public enum NoctuneLiveActivityAppGroup {
         return "group.\(hostBundleIdentifier())"
     }
 
-    public static func loadCover(fileName: String?) -> UIImage? {
-        guard let name = fileName, !name.isEmpty,
-              !name.contains("/"), !name.contains("..") else {
-            return nil
+    public static func loadCover(fileName: String?, thumbBase64: String?) -> UIImage? {
+        if let name = fileName, !name.isEmpty,
+           !name.contains("/"), !name.contains(".."),
+           let container = FileManager.default
+               .containerURL(forSecurityApplicationGroupIdentifier: identifier()) {
+            let url = container
+                .appendingPathComponent("live_covers", isDirectory: true)
+                .appendingPathComponent(name, isDirectory: false)
+            if FileManager.default.fileExists(atPath: url.path),
+               let img = UIImage(contentsOfFile: url.path) {
+                return img
+            }
         }
-        let groupId = identifier()
-        guard let container = FileManager.default
-            .containerURL(forSecurityApplicationGroupIdentifier: groupId) else {
-            return nil
+        if let b64 = thumbBase64, !b64.isEmpty,
+           let data = Data(base64Encoded: b64),
+           let img = UIImage(data: data) {
+            return img
         }
-        let url = container
-            .appendingPathComponent("live_covers", isDirectory: true)
-            .appendingPathComponent(name, isDirectory: false)
-        guard FileManager.default.fileExists(atPath: url.path) else {
-            return nil
-        }
-        return UIImage(contentsOfFile: url.path)
+        return nil
     }
 }
 
 public enum NoctuneMonolith {
-    public static let bg = Color(rgbHex: 0x08080A)
-    public static let surface = Color(rgbHex: 0x111114)
-    public static let surfaceElevated = Color(rgbHex: 0x18181C)
-    public static let ivory = Color(rgbHex: 0xF3EFE8)
-    public static let secondary = Color(rgbHex: 0x9C9891)
-    public static let muted = Color(rgbHex: 0x8A8680)
     public static let mint = Color(rgbHex: 0x38D9A9)
     public static let amber = Color(rgbHex: 0xFF6B2C)
 }

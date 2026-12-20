@@ -113,6 +113,7 @@ pub(crate) fn should_push_live_activity(
         || p.track_id != next.track_id
         || p.title != next.title
         || p.artist != next.artist
+        || p.next_track != next.next_track
         || p.is_playing != next.is_playing
         || p.is_liked != next.is_liked
         || p.lyric_current != next.lyric_current
@@ -840,16 +841,36 @@ impl PlayerCore {
         self.sync_live_activity();
     }
 
+    pub fn cache_live_lyrics(&self, lyr: noctune_api::TrackLyrics) {
+        let matches = self
+            .state
+            .read()
+            .current_track
+            .as_ref()
+            .is_some_and(|t| t.id == lyr.track_id);
+        if matches {
+            let tid = lyr.track_id.clone();
+            *self.live_lyrics.write() = Some(lyr);
+            *self.live_lyrics_requested.write() = Some(tid);
+            self.tick_wake.notify_one();
+        }
+    }
+
     pub(crate) fn sync_live_activity(&self) {
         if !la_bridge::has_live_activity_hooks() {
             return;
         }
-        let (enabled, track_info, is_playing, is_liked, elapsed_raw, duration_raw, speed_raw, lyrics_offset_ms, quality_badge, mode_tag, bpm, cover_path) = {
+        let (enabled, track_info, next_track, is_playing, is_liked, elapsed_raw, duration_raw, speed_raw, lyrics_offset_ms, quality_badge, mode_tag, bpm, cover_path) = {
             let st = self.state.read();
             let enabled = st.settings.ios_live_activity;
             let track_info = st.current_track.as_ref().map(|t| {
                 (t.id.clone(), t.display_title(), t.artist_names())
             });
+            let next_track = st
+                .queue
+                .get(st.queue_index + 1)
+                .map(|t| format!("{} — {}", t.display_title(), t.artist_names()))
+                .unwrap_or_default();
             let is_liked = st
                 .current_track
                 .as_ref()
@@ -880,6 +901,7 @@ impl PlayerCore {
             (
                 enabled,
                 track_info,
+                next_track,
                 st.is_playing,
                 is_liked,
                 st.position_secs,
@@ -907,16 +929,8 @@ impl PlayerCore {
         };
 
         if !track_id.is_empty() && !track_id.starts_with("generative:") {
-            let should_fetch = {
-                let mut req = self.live_lyrics_requested.write();
-                if req.as_deref() != Some(track_id.as_str()) {
-                    *req = Some(track_id.clone());
-                    true
-                } else {
-                    false
-                }
-            };
-            if should_fetch {
+            let needs_fetch = self.live_lyrics_requested.read().as_deref() != Some(track_id.as_str());
+            if needs_fetch {
                 {
                     let mut cur = self.live_lyrics.write();
                     if cur.as_ref().is_some_and(|l| l.track_id != track_id) {
@@ -924,23 +938,28 @@ impl PlayerCore {
                     }
                 }
                 if let Some(cli) = self.client() {
-                    let tid = track_id.clone();
-                    let lyrics_slot = Arc::clone(&self.live_lyrics);
-                    let state_slot = Arc::clone(&self.state);
-                    let wake = Arc::clone(&self.tick_wake);
-                    self.rt_handle.spawn(async move {
-                        if let Ok(lyr) = cli.get_lyrics(&tid).await {
-                            let still_cur = state_slot
-                                .read()
-                                .current_track
-                                .as_ref()
-                                .is_some_and(|t| t.id == tid);
-                            if still_cur {
-                                *lyrics_slot.write() = Some(lyr);
-                                wake.notify_one();
+                    let mut req = self.live_lyrics_requested.write();
+                    if req.as_deref() != Some(track_id.as_str()) {
+                        *req = Some(track_id.clone());
+                        drop(req);
+                        let tid = track_id.clone();
+                        let lyrics_slot = Arc::clone(&self.live_lyrics);
+                        let state_slot = Arc::clone(&self.state);
+                        let wake = Arc::clone(&self.tick_wake);
+                        self.rt_handle.spawn(async move {
+                            if let Ok(lyr) = cli.get_lyrics(&tid).await {
+                                let still_cur = state_slot
+                                    .read()
+                                    .current_track
+                                    .as_ref()
+                                    .is_some_and(|t| t.id == tid);
+                                if still_cur {
+                                    *lyrics_slot.write() = Some(lyr);
+                                    wake.notify_one();
+                                }
                             }
-                        }
-                    });
+                        });
+                    }
                 }
             }
         }
@@ -988,6 +1007,7 @@ impl PlayerCore {
             track_id,
             title: truncate_utf8_chars(&title, 96),
             artist: truncate_utf8_chars(&artist, 96),
+            next_track: truncate_utf8_chars(&next_track, 72),
             is_playing,
             is_liked,
             duration_secs: safe_duration,

@@ -1244,11 +1244,15 @@ pub(crate) fn request_lyrics(
     ui.view(cx, ids!(lyrics_retry)).set_visible(cx, false);
 
     let client = core.client();
+    let core_for_la = Arc::clone(core);
     runtime::spawn(async move {
         let lyrics = match client {
             Some(client) => client.get_lyrics(&track_id).await.ok(),
             None => None,
         };
+        if let Some(ref lyr) = lyrics {
+            core_for_la.cache_live_lyrics(lyr.clone());
+        }
         let _ = send.send(lyrics);
         runtime::notify_ui();
     });
