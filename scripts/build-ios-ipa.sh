@@ -1062,8 +1062,8 @@ PY
                 -target "$tgt" \
                 -configuration "$CFG_NAME" \
                 -sdk "$XCODE_SDK" \
-                -derivedDataPath "$DERIVED" \
                 SYMROOT="$DERIVED/Build/Products" \
+                OBJROOT="$DERIVED/Build/Intermediates" \
                 CODE_SIGNING_ALLOWED=NO \
                 build
         done
