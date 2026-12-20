@@ -3,6 +3,7 @@
 
 use crate::state::render_snapshot;
 use makepad_widgets::*;
+use noctune_cache::settings::MobileInterface;
 
 script_mod! {
     use mod.prelude.widgets.*
@@ -13,6 +14,9 @@ script_mod! {
         phase: 0.0
         energy: 0.0
         classic_mode: 0.0
+        cloud_mode: 0.0
+        cloud_drift: #x00000000
+        cloud_spin: #x00000000
         accent_col: #xff6b2c
         secondary_col: #x38d9a9
         pixel: fn() {
@@ -22,6 +26,36 @@ script_mod! {
             let secondary = self.secondary_col.rgb
             let t = self.phase
             let e = clamp(self.energy, 0.0, 1.0)
+
+            if self.cloud_mode > 0.5 {
+                // Restore the original Classic field, not a circular halo or a bitmap.
+                let uv = self.pos * 2.0 - vec2(1.0, 1.0)
+                let min_dim = min(size.x, size.y)
+                let q = vec2(uv.x, uv.y + 0.08) * (size / min_dim) * 1.06
+                let radius = length(q)
+                let n = q / max(radius, 0.025)
+                let x2 = n.x * n.x - n.y * n.y
+                let y2 = 2.0 * n.x * n.y
+                let s4 = 2.0 * x2 * y2 * self.cloud_drift.x
+                    + (x2 * x2 - y2 * y2) * self.cloud_drift.y
+                let c3 = (x2 * n.x - y2 * n.y) * self.cloud_drift.z
+                    + (x2 * n.y + y2 * n.x) * self.cloud_drift.w
+                let r = radius + 0.055 * s4 + 0.037 * c3
+                let heat = 1.0 - smoothstep(0.17, 0.73, r + 0.075 * (y2 * self.cloud_drift.x + x2 * self.cloud_drift.y))
+                let rim = mix(
+                    vec3(0.62, 0.02, 0.52),
+                    vec3(1.0, 0.16, 0.18),
+                    0.5 + 0.45 * (n.y * self.cloud_spin.x + n.x * self.cloud_spin.y)
+                )
+                let core = mix(
+                    vec3(1.0, 0.52, 0.08),
+                    vec3(1.0, 0.79, 0.15),
+                    0.5 + 0.5 * (n.x * self.cloud_drift.x + n.y * self.cloud_drift.y)
+                )
+                let mask = (1.0 - smoothstep(0.42, 0.94, r))
+                    * (1.0 - smoothstep(0.62, 1.0, abs(uv.y)))
+                return vec4(mix(rim, core, heat) * mask, mask)
+            }
 
             if self.classic_mode > 0.5 {
                 let center = vec2(size.x * 0.5, size.y * 0.44)
@@ -135,6 +169,12 @@ pub struct DrawWaveOrb {
     #[live]
     classic_mode: f32,
     #[live]
+    cloud_mode: f32,
+    #[live]
+    cloud_drift: Vec4f,
+    #[live]
+    cloud_spin: Vec4f,
+    #[live]
     accent_col: Vec4f,
     #[live]
     secondary_col: Vec4f,
@@ -156,6 +196,8 @@ pub struct WaveOrb {
     #[rust]
     time: f32,
     #[rust]
+    cloud_time: f32,
+    #[rust]
     active: f32,
     #[rust]
     last_time: f64,
@@ -168,6 +210,10 @@ pub struct WaveOrb {
 }
 
 impl WaveOrb {
+    fn uses_classic_cloud(android: bool, classic: bool, accent_id: &str, bg_id: &str) -> bool {
+        android && classic && (accent_id, bg_id) == MobileInterface::Classic.default_colors()
+    }
+
     pub fn should_animate(
         visible: bool,
         foreground: bool,
@@ -225,7 +271,12 @@ impl Widget for WaveOrb {
             let dt = Self::step_dt(&mut self.last_time, ne.time);
             let target = if is_playing { 1.0 } else { 0.0 };
             self.active += (target - self.active) * (1.0 - (-6.0 * dt).exp());
-            self.time = (self.time + dt * (0.42 + self.active * 0.58)) % std::f32::consts::TAU;
+            let phase_step = dt * (0.42 + self.active * 0.58);
+            self.time = (self.time + phase_step) % std::f32::consts::TAU;
+            if self.draw_bg.cloud_mode > 0.5 {
+                // The 1.3x and 0.37x harmonics only repeat together after 100 turns.
+                self.cloud_time = (self.cloud_time + phase_step) % (100.0 * std::f32::consts::TAU);
+            }
 
             if !is_playing && self.active < 0.005 {
                 self.active = 0.0;
@@ -273,6 +324,21 @@ impl Widget for WaveOrb {
             self.draw_bg.phase = self.time;
             self.draw_bg.energy = self.active;
             self.draw_bg.classic_mode = if self.classic { 1.0 } else { 0.0 };
+            let cloud = Self::uses_classic_cloud(
+                cfg!(target_os = "android"),
+                self.classic,
+                palette.accent_id,
+                palette.bg_id,
+            );
+            self.draw_bg.cloud_mode = if cloud { 1.0 } else { 0.0 };
+            if cloud {
+                let t = self.cloud_time;
+                let (sin, cos) = t.sin_cos();
+                let (sin3, cos3) = (t * 1.3).sin_cos();
+                let (sin1, cos1) = (t * 0.37).sin_cos();
+                self.draw_bg.cloud_drift = vec4f(cos, sin, cos3, sin3);
+                self.draw_bg.cloud_spin = vec4f(cos1, sin1, 0.0, 0.0);
+            }
             self.draw_bg.accent_col = palette.accent_primary;
             self.draw_bg.secondary_col = palette.accent_secondary;
             self.draw_bg.draw_abs(cx, rect);
@@ -285,6 +351,22 @@ impl Widget for WaveOrb {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cloud_is_limited_to_android_classic_default_colors() {
+        let (accent, background) = MobileInterface::Classic.default_colors();
+        assert!(WaveOrb::uses_classic_cloud(true, true, accent, background));
+        assert!(!WaveOrb::uses_classic_cloud(
+            false, true, accent, background
+        ));
+        assert!(!WaveOrb::uses_classic_cloud(
+            true, false, accent, background
+        ));
+        assert!(!WaveOrb::uses_classic_cloud(
+            true, true, "amethyst", background
+        ));
+        assert!(!WaveOrb::uses_classic_cloud(true, true, accent, "graphite"));
+    }
 
     #[test]
     fn paused_orb_stops_scheduling_frames_once_settled() {

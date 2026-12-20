@@ -1210,7 +1210,7 @@ impl Garland {
             .left_0()
             .w(px(width))
             .h(px(HEIGHT))
-            .overflow_hidden()
+            // Let the bulb shadows fade naturally below the fixed-height header.
             .child(
                 canvas(
                     |_, _, _| (),
