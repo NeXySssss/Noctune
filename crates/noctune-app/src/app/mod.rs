@@ -1562,6 +1562,10 @@ impl NoctuneApp {
                     .child(
                         div()
                             .when(!focused, |d| d.w_full().truncate())
+                            .when(focused && field == ActiveField::Search, |d| {
+                                // Short queries stay left; overflowing ones still show the caret.
+                                d.flex_shrink_0().mr_auto()
+                            })
                             .whitespace_nowrap()
                             .text_sm()
                             .when(selected_all, |d| {
