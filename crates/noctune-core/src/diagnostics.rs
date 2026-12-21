@@ -547,7 +547,20 @@ impl PlayerCore {
                 "position_secs: {:.2} / {:.2}",
                 st.position_secs, st.duration_secs
             );
-            let _ = writeln!(out, "quality_setting: {:?}", st.settings.quality);
+            let _ = writeln!(
+                out,
+                "quality_setting: {:?} (adaptive={})",
+                st.settings.quality, st.settings.adaptive_quality
+            );
+            let _ = writeln!(
+                out,
+                "net_health: bw_kbps={} recent_issue_120s={} stream_cache_mb={:.1}",
+                noctune_audio::estimated_bandwidth_bps()
+                    .map(|b| (b / 1024).to_string())
+                    .unwrap_or_else(|| "unknown".into()),
+                noctune_audio::had_recent_network_issue(120),
+                self.stream_cache.total_bytes() as f64 / 1_048_576.0
+            );
             let _ = writeln!(out, "quality_badge: {}", st.quality_badge);
             let _ = writeln!(
                 out,

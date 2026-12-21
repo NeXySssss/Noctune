@@ -1637,9 +1637,27 @@ impl PlayerCore {
         }
     }
 
+    pub fn storage_usage_bytes(&self) -> (u64, u64) {
+        let (covers, offline) = self.cache.cache_usage_bytes();
+        (covers.saturating_add(self.stream_cache.total_bytes()), offline)
+    }
+
+    pub fn stream_cache_bytes(&self) -> u64 {
+        self.stream_cache.total_bytes()
+    }
+
     pub fn trim_mobile_artwork(&self, budget: u64) -> Result<bool> {
+        let stream_cleared = if budget == 0 {
+            let had_stream = self.stream_cache.total_bytes() > 0;
+            let _ = self.stream_cache.clear();
+            had_stream
+        } else {
+            false
+        };
         let removed = self.cache.trim_cover_cache(budget)?;
-        if removed.is_empty() { return Ok(false); }
+        if removed.is_empty() {
+            return Ok(stream_cleared);
+        }
         self.cover_map.write().retain(|_, path| !removed.contains(path));
         let mut st = self.state.write();
         if st.current_cover_path.as_ref().is_some_and(|p| removed.contains(p)) {
@@ -1652,6 +1670,7 @@ impl PlayerCore {
         self.cover_map.write().clear();
         self.cover_inflight.write().clear();
         self.state.write().current_cover_path = None;
+        let _ = self.stream_cache.clear();
         self.cache.clear_cover_cache()
     }
 

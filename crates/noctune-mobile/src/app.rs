@@ -1013,7 +1013,7 @@ impl App {
                 .max_cache_mb
                 .saturating_mul(1 << 20);
             let result = core.trim_mobile_artwork(if clear { 0 } else { budget });
-            let sizes = core.cache().cache_usage_bytes();
+            let sizes = core.storage_usage_bytes();
             let _ = send.send(StorageReport {
                 sizes,
                 cleared: clear,
@@ -1036,9 +1036,9 @@ impl App {
             self.trim_image_cache_and_covers(cx, false);
         }
         if report.failed {
-            self.show_toast(cx, "Не все обложки удалось очистить");
+            self.show_toast(cx, "Не весь кэш удалось очистить");
         } else if report.cleared {
-            self.show_toast(cx, "Обложки удалены");
+            self.show_toast(cx, "Кэш очищен");
         }
         screens::settings::sync(&self.ui, cx, &self.state, runtime::get_core().as_deref());
     }
@@ -3785,12 +3785,21 @@ impl App {
             }
             drop(st);
             st = core.state.read();
+            let (prev_playing, prev_wave_vis) = {
+                let snap = render_snapshot().read();
+                (snap.is_playing, snap.wave_visible)
+            };
             self.state.sync_render_flags(&st, date);
             let mut snap = render_snapshot().write();
             snap.eq_settings = st.settings.eq.clone();
             let lights = st.settings.show_holiday_lights(date);
             let snow = snap.snow_enabled;
+            let now_playing = snap.is_playing;
+            let now_wave_vis = snap.wave_visible;
             drop(snap);
+            if now_wave_vis && (prev_playing != now_playing || !prev_wave_vis) {
+                self.ui.widget(cx, ids!(wave_orb)).redraw(cx);
+            }
 
             let owner = st.account.as_ref().map(|a| a.account.uid);
             let cover_url = st.current_track.as_ref().and_then(|tr| {
@@ -4414,6 +4423,11 @@ impl AppMain for App {
                 if self.ui.view(cx, ids!(light_strip)).visible() {
                     self.ui.view(cx, ids!(light_strip)).redraw(cx);
                 }
+                if wave_vis {
+                    self.ui.widget(cx, ids!(wave_orb)).redraw(cx);
+                }
+            } else if !was_wave && wave_vis {
+                self.ui.widget(cx, ids!(wave_orb)).redraw(cx);
             }
         }
 

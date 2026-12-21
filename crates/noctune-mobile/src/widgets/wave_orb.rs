@@ -82,7 +82,12 @@ script_mod! {
 
                 let col = accent * (warm_glow + ring1) + secondary * (cool_glow + ring2 * 0.7)
                 let alpha = clamp(warm_glow * 0.85 + cool_glow * 0.65 + ring1 + ring2, 0.0, 0.92)
-                return vec4(col, alpha)
+                let clamped = min(col, vec3(alpha, alpha, alpha))
+                let edge_fade = smoothstep(0.0, 36.0, p.y)
+                    * smoothstep(0.0, 44.0, size.y - p.y)
+                    * smoothstep(0.0, 20.0, p.x)
+                    * smoothstep(0.0, 20.0, size.x - p.x)
+                return vec4(clamped * edge_fade, alpha * edge_fade)
             }
 
             // Monolith editorial wave: crisp vinyl-inspired orbital rings centered on the right Play disc
@@ -128,6 +133,7 @@ script_mod! {
             let col = accent * (core_glow + wide_glow + ring1 + ring2 * 0.85)
                 + warm_ivory * (ring3 + ring4 + stroke1 * arc1 * 0.16)
             let alpha = clamp(core_glow + wide_glow + ring1 + ring2 + ring3 + ring4, 0.0, 0.95)
+            let clamped = min(col, vec3(alpha, alpha, alpha))
 
             // Match WaveHero's 18dp rounded top corners (inset 1dp inside 1dp hairline border)
             // and softly dissolve the bottom edge into #111114 so there is no horizontal seam.
@@ -145,7 +151,7 @@ script_mod! {
                 * smoothstep(0.5, 2.0, p.y)
             let bottom_fade = smoothstep(0.0, 34.0, size.y - p.y)
             let mask = corner_mask * edge_mask * bottom_fade
-            return vec4(col * mask, alpha * mask)
+            return vec4(clamped * mask, alpha * mask)
         }
     }
 
@@ -208,6 +214,11 @@ pub struct WaveOrb {
     area: Area,
 }
 
+/// Exact common period for every shader frequency in `DrawWaveOrb`
+/// (`20 * {0.85, -0.55, 2.1, 0.8, 2.2, 1.7} = {17, -11, 42, 16, 44, 34}`),
+/// eliminating the visible 6.28s teleport snap on wrap.
+pub const WAVE_ORB_PHASE_PERIOD: f32 = 20.0 * std::f32::consts::TAU;
+
 impl WaveOrb {
     fn uses_classic_cloud(android: bool, classic: bool) -> bool {
         // Classic's cloud has its own moving colors, independent of the UI palette.
@@ -246,13 +257,13 @@ impl Widget for WaveOrb {
             if !self.animating || !ne.set.contains(&self.next_frame) {
                 return;
             }
-            let area = self.area.rect(cx);
-            if area.pos.y + area.size.y <= 0.0 {
+            let clipped = self.area.clipped_rect(cx);
+            if clipped.size.x <= 0.0 || clipped.size.y <= 0.0 {
                 self.animating = false;
                 self.last_time = 0.0;
                 return;
             }
-            let (visible, foreground, reduce_motion, is_playing, route_transitioning) = {
+            let (visible, foreground, reduce_motion, snap_playing, route_transitioning) = {
                 let snap = render_snapshot().read();
                 (
                     snap.wave_visible,
@@ -262,6 +273,9 @@ impl Widget for WaveOrb {
                     snap.route_transitioning,
                 )
             };
+            let is_playing = crate::runtime::get_core()
+                .map(|c| c.state.read().is_playing)
+                .unwrap_or(snap_playing);
             if !visible || !foreground || reduce_motion || route_transitioning {
                 self.animating = false;
                 self.last_time = 0.0;
@@ -272,7 +286,7 @@ impl Widget for WaveOrb {
             let target = if is_playing { 1.0 } else { 0.0 };
             self.active += (target - self.active) * (1.0 - (-6.0 * dt).exp());
             let phase_step = dt * (0.42 + self.active * 0.58);
-            self.time = (self.time + phase_step) % std::f32::consts::TAU;
+            self.time = (self.time + phase_step) % WAVE_ORB_PHASE_PERIOD;
             if self.draw_bg.cloud_mode > 0.5 {
                 // The 1.3x and 0.37x harmonics only repeat together after 100 turns.
                 self.cloud_time = (self.cloud_time + phase_step) % (100.0 * std::f32::consts::TAU);
@@ -298,7 +312,7 @@ impl Widget for WaveOrb {
             cx.walk_turtle_with_area(&mut self.area, walk);
             return DrawStep::done();
         }
-        let (visible, foreground, reduce_motion, is_playing, route_transitioning, palette) = {
+        let (visible, foreground, reduce_motion, snap_playing, route_transitioning, palette) = {
             let snap = render_snapshot().read();
             (
                 snap.wave_visible,
@@ -309,6 +323,12 @@ impl Widget for WaveOrb {
                 snap.palette,
             )
         };
+        let is_playing = crate::runtime::get_core()
+            .map(|c| c.state.read().is_playing)
+            .unwrap_or(snap_playing);
+        if reduce_motion {
+            self.active = if is_playing { 1.0 } else { 0.0 };
+        }
         if !self.animating
             && !route_transitioning
             && Self::should_animate(visible, foreground, reduce_motion, is_playing, self.active)
@@ -390,5 +410,20 @@ mod tests {
         }
         assert!(frames < 65);
         assert!(!WaveOrb::should_animate(true, true, false, false, active));
+    }
+
+    #[test]
+    fn phase_wrap_is_continuous_across_all_shader_frequencies() {
+        for freq in [0.85_f32, -0.55, 2.1, 0.8, 2.2, 1.7] {
+            let wrapped = WAVE_ORB_PHASE_PERIOD * freq;
+            assert!(
+                (wrapped.sin() - 0.0_f32.sin()).abs() < 1e-4,
+                "sin discontinuity at freq={freq}"
+            );
+            assert!(
+                (wrapped.cos() - 0.0_f32.cos()).abs() < 1e-4,
+                "cos discontinuity at freq={freq}"
+            );
+        }
     }
 }

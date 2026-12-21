@@ -11,6 +11,7 @@ mod playback;
 mod queue;
 mod settings;
 pub mod stats;
+pub mod stream_cache;
 pub mod sync;
 mod types;
 pub mod uncensor;
@@ -105,6 +106,11 @@ pub struct PlayerCore {
     session_writer: mpsc::UnboundedSender<(u64, PlaybackSession)>,
     last_saved_session_pos: Arc<RwLock<(Option<String>, f64)>>,
     http: reqwest::Client,
+    stream_http: reqwest::Client,
+    stream_cache: Arc<stream_cache::StreamCache>,
+    prefetch_gen: Arc<std::sync::atomic::AtomicU64>,
+    prefetch_lock: Arc<tokio::sync::Mutex<()>>,
+    mid_track_recovery: Arc<RwLock<(Option<String>, u8)>>,
     jam: Arc<jam::JamController>,
     jam_event_tx: mpsc::UnboundedSender<jam::JamIncomingEvent>,
     uncensor_cache: Arc<RwLock<HashMap<String, Option<Track>>>>,
@@ -194,6 +200,15 @@ impl PlayerCore {
             .timeout(std::time::Duration::from_secs(5))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
+        let stream_http = reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(12))
+            .read_timeout(std::time::Duration::from_secs(15))
+            .tcp_keepalive(std::time::Duration::from_secs(20))
+            .pool_max_idle_per_host(4)
+            .user_agent("YandexMusicDesktop/5.128.0")
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        let stream_cache = Arc::new(stream_cache::StreamCache::open_default());
 
         #[cfg(any(target_os = "android", target_os = "ios"))]
         let session_writer = {
@@ -363,6 +378,11 @@ impl PlayerCore {
             session_writer,
             last_saved_session_pos: Arc::new(RwLock::new((None, -100.0))),
             http,
+            stream_http,
+            stream_cache,
+            prefetch_gen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            prefetch_lock: Arc::new(tokio::sync::Mutex::new(())),
+            mid_track_recovery: Arc::new(RwLock::new((None, 0))),
             jam: Arc::new(jam::JamController::new()),
             jam_event_tx,
             uncensor_cache: Arc::new(RwLock::new(HashMap::new())),

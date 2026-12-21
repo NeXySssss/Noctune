@@ -224,53 +224,71 @@ impl SyncedProfile {
     /// Merge remote profile into local profile.
     /// Collections use lossless set/ID union; scalar preferences adopt remote when `remote.updated_at > local.updated_at`.
     /// Returns `(merged, local_changed, remote_needs_push)`.
+    #[cfg(test)]
     fn merge_with(local: &Self, remote: &Self) -> (Self, bool, bool) {
-        let adopt_remote_scalars = remote.updated_at > local.updated_at;
+        Self::merge_for_platform(local, remote, false)
+    }
+
+    /// Platform-aware profile merge.
+    /// On mobile, `quality` and `normalization` are strictly device-local:
+    /// mobile neither adopts desktop's cloud values nor overwrites them in the cloud.
+    fn merge_for_platform(local: &Self, remote: &Self, is_mobile: bool) -> (Self, bool, bool) {
+        let local_owned;
+        let effective_local = if is_mobile {
+            let mut copy = local.clone();
+            copy.quality = remote.quality;
+            copy.normalization = remote.normalization;
+            local_owned = copy;
+            &local_owned
+        } else {
+            local
+        };
+        let adopt_remote_scalars = remote.updated_at > effective_local.updated_at;
         let mut merged = if adopt_remote_scalars {
             remote.clone()
         } else {
-            local.clone()
+            effective_local.clone()
         };
         merged.version = SYNC_SCHEMA_VERSION;
-        merged.updated_at = local.updated_at.max(remote.updated_at);
+        merged.updated_at = effective_local.updated_at.max(remote.updated_at);
 
         // Union pinned items (preserving order)
-        merged.pinned_items = merge_string_vec(&local.pinned_items, &remote.pinned_items);
+        merged.pinned_items = merge_string_vec(&effective_local.pinned_items, &remote.pinned_items);
         // Merge custom names (newer wins on conflict, preserve disjoint entries)
         merged.custom_names = if adopt_remote_scalars {
-            let mut m = local.custom_names.clone();
+            let mut m = effective_local.custom_names.clone();
             m.extend(remote.custom_names.clone());
             m
         } else {
             let mut m = remote.custom_names.clone();
-            m.extend(local.custom_names.clone());
+            m.extend(effective_local.custom_names.clone());
             m
         };
         // Union folders by id (and union their item lists)
-        merged.folders = merge_folders(&local.folders, &remote.folders);
+        merged.folders = merge_folders(&effective_local.folders, &remote.folders);
         // Union wave presets by id
-        merged.wave_presets = merge_wave_presets(&local.wave_presets, &remote.wave_presets);
+        merged.wave_presets = merge_wave_presets(&effective_local.wave_presets, &remote.wave_presets);
         // Union tags per track (sorted & deduped)
-        merged.track_tags = merge_tags(&local.track_tags, &remote.track_tags);
+        merged.track_tags = merge_tags(&effective_local.track_tags, &remote.track_tags);
         // Merge ratings (preserve both devices' ratings; newer wins on same track_id)
         merged.track_ratings = if adopt_remote_scalars {
-            let mut r = local.track_ratings.clone();
+            let mut r = effective_local.track_ratings.clone();
             r.extend(remote.track_ratings.clone());
             r
         } else {
             let mut r = remote.track_ratings.clone();
-            r.extend(local.track_ratings.clone());
+            r.extend(effective_local.track_ratings.clone());
             r
         };
         // Union bookmarks by id
-        merged.bookmarks = merge_bookmarks(&local.bookmarks, &remote.bookmarks);
+        merged.bookmarks = merge_bookmarks(&effective_local.bookmarks, &remote.bookmarks);
         // Union trashbin lists & uncensor lists
-        merged.blocked_tracks = merge_string_vec(&local.blocked_tracks, &remote.blocked_tracks);
-        merged.blocked_artists = merge_string_vec(&local.blocked_artists, &remote.blocked_artists);
+        merged.blocked_tracks = merge_string_vec(&effective_local.blocked_tracks, &remote.blocked_tracks);
+        merged.blocked_artists = merge_string_vec(&effective_local.blocked_artists, &remote.blocked_artists);
         merged.uncensor_manifest_urls =
-            merge_string_vec(&local.uncensor_manifest_urls, &remote.uncensor_manifest_urls);
+            merge_string_vec(&effective_local.uncensor_manifest_urls, &remote.uncensor_manifest_urls);
 
-        let local_changed = !profiles_content_eq(local, &merged);
+        let local_changed = !profiles_content_eq(effective_local, &merged);
         let remote_needs_push = !profiles_content_eq(remote, &merged);
         (merged, local_changed, remote_needs_push)
     }
@@ -283,10 +301,10 @@ impl SyncedProfile {
         s.theme_accent = self.theme_accent.clone();
         s.theme_bg = self.theme_bg.clone();
         s.layout_mode = self.layout_mode;
-        s.quality = self.quality;
-        // Loudness normalization is device-local on mobile (where desktop's -14 LUFS
-        // default would attenuate mobile playback 6-9 dB below official Yandex Music).
+        // Audio quality & loudness normalization are device-local on mobile so desktop's
+        // FLAC / -14 LUFS defaults never overwrite mobile settings via Cloud Sync.
         if !is_mobile {
+            s.quality = self.quality;
             s.normalization = self.normalization;
         }
         s.crossfade_secs = self.crossfade_secs;
@@ -1424,8 +1442,11 @@ impl PlayerCore {
             return Ok((local_profile, false, true));
         };
 
-        let (merged, changed_local, remote_needs_push) =
-            SyncedProfile::merge_with(&local_profile, &remote_profile);
+        let (merged, changed_local, remote_needs_push) = SyncedProfile::merge_for_platform(
+            &local_profile,
+            &remote_profile,
+            cfg!(any(target_os = "android", target_os = "ios")),
+        );
 
         if changed_local {
             self.cache
@@ -1687,6 +1708,95 @@ mod tests {
         };
         remote.apply_to_settings_for_platform(&mut desktop_settings, false);
         assert!(desktop_settings.normalization);
+    }
+
+    #[test]
+    fn mobile_sync_does_not_overwrite_local_quality_from_desktop() {
+        let mobile_local = SyncedProfile {
+            updated_at: 100,
+            quality: noctune_api::AudioQuality::Standard,
+            ..Default::default()
+        };
+        let desktop_remote = SyncedProfile {
+            updated_at: 200,
+            quality: noctune_api::AudioQuality::Lossless,
+            ..Default::default()
+        };
+
+        let (_merged, changed_local, remote_needs_push) =
+            SyncedProfile::merge_for_platform(&mobile_local, &desktop_remote, true);
+        assert!(!changed_local);
+        assert!(!remote_needs_push);
+
+        let mut mobile_settings = AppSettings {
+            quality: noctune_api::AudioQuality::Standard,
+            ..Default::default()
+        };
+        let mut desktop_with_folder = desktop_remote.clone();
+        desktop_with_folder.folders.push(noctune_cache::LibraryFolder {
+            id: "f1".into(),
+            name: "Road".into(),
+            items: vec![],
+        });
+        let (merged2, changed2, _) =
+            SyncedProfile::merge_for_platform(&mobile_local, &desktop_with_folder, true);
+        assert!(changed2);
+        merged2.apply_to_settings_for_platform(&mut mobile_settings, true);
+        assert_eq!(mobile_settings.quality, noctune_api::AudioQuality::Standard);
+        assert_eq!(mobile_settings.folders.len(), 1);
+    }
+
+    #[test]
+    fn mobile_sync_does_not_push_mobile_quality_to_desktop_cloud() {
+        let mut mobile_local = SyncedProfile {
+            updated_at: 500,
+            quality: noctune_api::AudioQuality::Standard,
+            normalization: false,
+            ..Default::default()
+        };
+        mobile_local.folders.push(noctune_cache::LibraryFolder {
+            id: "f_mob".into(),
+            name: "Commute".into(),
+            items: vec![],
+        });
+        let desktop_remote = SyncedProfile {
+            updated_at: 100,
+            quality: noctune_api::AudioQuality::Lossless,
+            normalization: true,
+            ..Default::default()
+        };
+
+        let (merged, _changed_local, remote_needs_push) =
+            SyncedProfile::merge_for_platform(&mobile_local, &desktop_remote, true);
+        assert!(remote_needs_push);
+        assert_eq!(merged.quality, noctune_api::AudioQuality::Lossless);
+        assert!(merged.normalization);
+        assert_eq!(merged.folders.len(), 1);
+    }
+
+    #[test]
+    fn desktop_sync_still_syncs_quality() {
+        let desktop_local = SyncedProfile {
+            updated_at: 100,
+            quality: noctune_api::AudioQuality::Standard,
+            ..Default::default()
+        };
+        let cloud_remote = SyncedProfile {
+            updated_at: 200,
+            quality: noctune_api::AudioQuality::Lossless,
+            ..Default::default()
+        };
+
+        let (merged, changed_local, _) =
+            SyncedProfile::merge_for_platform(&desktop_local, &cloud_remote, false);
+        assert!(changed_local);
+        assert_eq!(merged.quality, noctune_api::AudioQuality::Lossless);
+        let mut s = AppSettings {
+            quality: noctune_api::AudioQuality::Standard,
+            ..Default::default()
+        };
+        merged.apply_to_settings_for_platform(&mut s, false);
+        assert_eq!(s.quality, noctune_api::AudioQuality::Lossless);
     }
 
     #[tokio::test]

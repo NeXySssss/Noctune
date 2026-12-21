@@ -5,7 +5,7 @@ use crate::dj::{
 use crate::dsp::{r128_gain, EqSettings, OUTPUT_SAMPLE_RATE};
 use crate::neural_dj::find_sample_accurate_splice_lag;
 use crate::sink::{start_audio_sink, AudioSinkHandle, OutputShared};
-use crate::source::{open_media_source, TrackMediaInput};
+use crate::source::{open_media_source_with_stall, TrackMediaInput};
 use anyhow::{Context, Result};
 use parking_lot::Mutex;
 use ringbuf::traits::{Observer, Producer, Split};
@@ -24,8 +24,8 @@ use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
 use symphonia::core::units::{Time, TimeBase};
 
-/// Ring buffer holds 1.5 seconds of 48kHz stereo f32 (144000 samples = ~576 KiB) — absorbs CPU/game spikes with zero underruns.
-const RINGBUF_SAMPLES: usize = 48_000 * 2 * 3 / 2;
+/// Ring buffer holds 2.0 seconds of 48kHz stereo f32 (192000 samples = ~768 KiB) — absorbs CPU/cellular spikes with zero underruns.
+const RINGBUF_SAMPLES: usize = 48_000 * 2 * 2;
 
 #[derive(Debug, Clone)]
 pub struct PlayTrackRequest {
@@ -285,6 +285,7 @@ pub struct AudioEngine {
     pending_seek_seq: Arc<AtomicU64>,
     has_active_track: Arc<AtomicBool>,
     latest_load_gen: Arc<AtomicU64>,
+    active_stream_stalled: Arc<AtomicBool>,
     _sink: AudioSinkHandle,
 }
 
@@ -295,6 +296,7 @@ struct DecoderClock {
     pending_seek_seq: Arc<AtomicU64>,
     has_active_track: Arc<AtomicBool>,
     latest_load_gen: Arc<AtomicU64>,
+    active_stream_stalled: Arc<AtomicBool>,
 }
 
 fn clear_track_switch_state(
@@ -339,6 +341,7 @@ fn build_telemetry_snapshot(
     pos_seq: &AtomicU64,
     base_pos_frames: &AtomicU64,
     shared: &OutputShared,
+    active_stream_stalled: &AtomicBool,
 ) -> AudioTelemetry {
     let mut snap = telemetry.lock().clone();
     let has_active = has_active_track.load(Ordering::Acquire);
@@ -358,6 +361,9 @@ fn build_telemetry_snapshot(
         snap.position_secs = snap.duration_secs;
     }
     snap.is_playing = shared.playing.load(Ordering::Acquire);
+    if has_active && snap.is_playing && active_stream_stalled.load(Ordering::Acquire) {
+        snap.is_buffering = true;
+    }
     snap
 }
 
@@ -388,6 +394,7 @@ impl AudioEngine {
         let pending_seek_seq = Arc::new(AtomicU64::new(0));
         let has_active_track = Arc::new(AtomicBool::new(false));
         let latest_load_gen = Arc::new(AtomicU64::new(0));
+        let active_stream_stalled = Arc::new(AtomicBool::new(false));
 
         let dec_shared = shared.clone();
         let dec_telemetry = telemetry.clone();
@@ -398,6 +405,7 @@ impl AudioEngine {
             pending_seek_seq: pending_seek_seq.clone(),
             has_active_track: has_active_track.clone(),
             latest_load_gen: latest_load_gen.clone(),
+            active_stream_stalled: active_stream_stalled.clone(),
         };
 
         std::thread::Builder::new()
@@ -417,6 +425,7 @@ impl AudioEngine {
             pending_seek_seq,
             has_active_track,
             latest_load_gen,
+            active_stream_stalled,
             _sink: sink,
         })
     }
@@ -466,6 +475,7 @@ impl AudioEngine {
                     let mut tel = self.telemetry.lock();
                     self.latest_load_gen.fetch_add(1, Ordering::AcqRel);
                     self.has_active_track.store(false, Ordering::Release);
+                    self.active_stream_stalled.store(false, Ordering::Release);
                     self.pending_seek_frames
                         .store(NO_PENDING_SEEK, Ordering::Release);
                     self.shared.stopped.store(true, Ordering::Release);
@@ -507,6 +517,7 @@ impl AudioEngine {
     /// so seekbars & lyrics never read the old track's position against the incoming track's duration.
     /// Returns the newly assigned load generation for pairing with [`Self::load_track_for_switch`].
     pub fn prepare_track_switch(&self) -> u64 {
+        self.active_stream_stalled.store(false, Ordering::Release);
         clear_track_switch_state(
             &self.latest_load_gen,
             &self.has_active_track,
@@ -597,6 +608,7 @@ impl AudioEngine {
             &self.pos_seq,
             &self.base_pos_frames,
             &self.shared,
+            &self.active_stream_stalled,
         )
     }
 
@@ -761,7 +773,11 @@ struct ActiveDecoder {
 
 impl ActiveDecoder {
     fn open(req: PlayTrackRequest) -> Result<Self> {
-        let media_src = open_media_source(&req.media)?;
+        Self::open_with_stall(req, None)
+    }
+
+    fn open_with_stall(req: PlayTrackRequest, stalled: Option<Arc<AtomicBool>>) -> Result<Self> {
+        let media_src = open_media_source_with_stall(&req.media, stalled)?;
         let byte_len = media_src.byte_len();
         let mss = MediaSourceStream::new(media_src, Default::default());
         let mut hint = Hint::new();
@@ -1325,6 +1341,7 @@ fn decoder_loop(
         pending_seek_seq,
         has_active_track,
         latest_load_gen,
+        active_stream_stalled,
     } = clock;
 
     let mut active: Option<ActiveDecoder> = None;
@@ -1469,7 +1486,11 @@ fn decoder_loop(
                         Ok(d)
                     } else {
                         preloaded = None;
-                        ActiveDecoder::open(req.clone())
+                        active_stream_stalled.store(false, Ordering::Release);
+                        ActiveDecoder::open_with_stall(
+                            req.clone(),
+                            Some(active_stream_stalled.clone()),
+                        )
                     };
 
                     commit_opened_load_track(
@@ -2401,6 +2422,7 @@ fn decoder_loop(
                     dj_proc = None;
                     preload_inflight_id = None;
                     has_active_track.store(false, Ordering::Release);
+                    active_stream_stalled.store(false, Ordering::Release);
                     shared.stopped.store(true, Ordering::Release);
                     shared.playing.store(false, Ordering::Release);
                     shared.wake_sink();
@@ -2421,6 +2443,7 @@ fn decoder_loop(
                 dj_proc = None;
                 preload_inflight_id = None;
                 has_active_track.store(false, Ordering::Release);
+                active_stream_stalled.store(false, Ordering::Release);
                 shared.stopped.store(true, Ordering::Release);
                 shared.playing.store(false, Ordering::Release);
                 shared.wake_sink();
@@ -2729,6 +2752,7 @@ mod tests {
                 pending_seek_seq: pending_seek_seq.clone(),
                 has_active_track: has_active_track.clone(),
                 latest_load_gen: latest_load_gen.clone(),
+                active_stream_stalled: Arc::new(AtomicBool::new(false)),
             };
             std::thread::spawn(move || {
                 super::decoder_loop(cmd_rx, prod, s, t, dec_clock);
@@ -3098,6 +3122,7 @@ mod tests {
                 pending_seek_seq: pending_seek_seq.clone(),
                 has_active_track: has_active_track.clone(),
                 latest_load_gen: latest_load_gen.clone(),
+                active_stream_stalled: Arc::new(AtomicBool::new(false)),
             };
             std::thread::spawn(move || {
                 super::decoder_loop(cmd_rx, prod, s, t, dec_clock);
@@ -3198,6 +3223,7 @@ mod tests {
         let pending_seek_frames = AtomicU64::new(super::NO_PENDING_SEEK);
         let has_active_track = AtomicBool::new(true);
         let latest_load_gen = AtomicU64::new(0);
+        let active_stream_stalled = AtomicBool::new(false);
 
         let before_pos = super::read_live_position_secs(
             &has_active_track,
@@ -3214,6 +3240,7 @@ mod tests {
             &pos_seq,
             &base_pos_frames,
             &shared,
+            &active_stream_stalled,
         );
         assert!(before_snap.position_secs >= 184.9);
 
@@ -3243,6 +3270,7 @@ mod tests {
             &pos_seq,
             &base_pos_frames,
             &shared,
+            &active_stream_stalled,
         );
         assert_eq!(snap.track_id, None);
         assert_eq!(snap.position_secs, 0.0);
@@ -3269,6 +3297,7 @@ mod tests {
             &pos_seq,
             &base_pos_frames,
             &shared,
+            &active_stream_stalled,
         );
         assert_eq!(snap2.track_id, None);
         assert_eq!(snap2.position_secs, 0.0);
@@ -3351,6 +3380,7 @@ mod tests {
                 pending_seek_seq: pending_seek_seq.clone(),
                 has_active_track: has_active_track.clone(),
                 latest_load_gen: latest_load_gen.clone(),
+                active_stream_stalled: Arc::new(AtomicBool::new(false)),
             };
             std::thread::spawn(move || {
                 super::decoder_loop(cmd_rx, prod, s, t, dec_clock);

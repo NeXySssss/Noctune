@@ -533,18 +533,62 @@ impl PlayerCore {
                 return true;
             }
             self.save_session_now();
+            *self.mid_track_recovery.write() = (None, 0);
             self.maybe_refill_rotor_bg();
             self.maybe_preload_next().await;
+            self.spawn_lookahead_prefetch(false);
             self.push_mpris_now().await;
         } else if finished_now && !load_busy {
-            // Track finished without gapless preload — advance automatically!
+            // Track finished without gapless preload — recover same track on transient mid-track error
+            // before ever skipping ahead to the next track!
             if snap.last_finished_was_error {
+                let (cur_id, pos, dur) = {
+                    let st = self.state.read();
+                    (
+                        st.current_track.as_ref().map(|t| t.id.clone()),
+                        st.position_secs,
+                        st.duration_secs,
+                    )
+                };
+                if let Some(tid) = cur_id
+                    && (dur <= 0.0 || pos < (dur - 4.0).max(1.0))
+                {
+                    let attempt_opt = {
+                        let mut rec = self.mid_track_recovery.write();
+                        if rec.0.as_deref() == Some(tid.as_str()) {
+                            if rec.1 < 2 {
+                                rec.1 += 1;
+                                Some(rec.1)
+                            } else {
+                                None
+                            }
+                        } else {
+                            *rec = (Some(tid.clone()), 1);
+                            Some(1)
+                        }
+                    };
+                    if let Some(attempt) = attempt_opt {
+                        noctune_audio::record_network_issue();
+                        crate::diagnostics::record_diag_event(
+                            "mid_track_recover",
+                            format!("id={tid} pos={pos:.2} attempt={attempt}"),
+                        );
+                        if attempt == 1 {
+                            self.emit(CoreNotification::Toast(
+                                "Связь прервалась — переподключаю трек…".into(),
+                            ));
+                        }
+                        self.play_current_index_at(true, pos).await;
+                        return true;
+                    }
+                }
                 let cur_gen = self
                     .current_track_gen
                     .load(std::sync::atomic::Ordering::Acquire);
                 self.last_reported_track_gen
                     .store(cur_gen, std::sync::atomic::Ordering::Release);
             } else {
+                *self.mid_track_recovery.write() = (None, 0);
                 self.report_previous_play(true).await;
             }
             let sleep_after = {

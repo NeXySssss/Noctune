@@ -1,6 +1,7 @@
 use super::*;
 
-const SWITCH_IDS: [&[LiveId]; 14] = [
+const SWITCH_IDS: [&[LiveId]; 15] = [
+    ids!(pref_adaptive_quality),
     ids!(btn_norm_toggle),
     ids!(pref_uncensor),
     ids!(pref_motion),
@@ -42,11 +43,12 @@ const HEADING_IDS: [&[LiveId]; 10] = [
     ids!(settings_heading_auto),
 ];
 
-const DIVIDER_IDS: [&[LiveId]; 22] = [
+const DIVIDER_IDS: [&[LiveId]; 23] = [
     ids!(settings_div_sync_0),
     ids!(settings_div_sync_1),
     ids!(settings_div_sync_2),
     ids!(settings_div_0),
+    ids!(settings_div_audio_adapt),
     ids!(settings_div_1),
     ids!(settings_div_2),
     ids!(settings_div_unc_0),
@@ -187,6 +189,8 @@ script_mod! {
                 settings_heading_audio := ClassicSettingsHeading{text: "Звук"}
                 settings_group_audio := ClassicSettingsGroup{
                     pref_quality := ClassicPreference{ row.name.text: "Качество" row.value.text: "FLAC" press_pad.a11y_name: "Качество" }
+                    settings_div_audio_adapt := SolidView{width: Fill height: 1 draw_bg.color: #x342f39}
+                    pref_adaptive_quality := ClassicTogglePreference{ row.name.text: "Адаптивное качество" press_pad.a11y_name: "Адаптивное качество при слабой сети" }
                     settings_div_0 := SolidView{width: Fill height: 1 draw_bg.color: #x342f39}
                     btn_norm_toggle := ClassicTogglePreference{ row.name.text: "Выровнять громкость" press_pad.a11y_name: "Выровнять громкость" }
                     settings_div_1 := SolidView{width: Fill height: 1 draw_bg.color: #x342f39}
@@ -322,6 +326,7 @@ pub(crate) fn sync_preferences(
         (ids!(pref_stats), s.modules.listening_stats),
         (ids!(pref_ynison), s.ynison_enabled),
         (ids!(btn_norm_toggle), s.normalization),
+        (ids!(pref_adaptive_quality), s.adaptive_quality),
         (ids!(pref_uncensor), s.modules.prefer_original_tracks),
         (ids!(pref_measure), metrics_enabled),
     ] {

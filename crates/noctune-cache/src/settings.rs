@@ -370,10 +370,16 @@ impl MobileInterface {
     }
 }
 
+fn default_adaptive_quality() -> bool {
+    cfg!(any(target_os = "android", target_os = "ios"))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
     pub quality: AudioQuality,
+    #[serde(default = "default_adaptive_quality")]
+    pub adaptive_quality: bool,
     pub volume: f32,
     pub muted: bool,
     pub shuffle: bool,
@@ -488,6 +494,7 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             quality: AudioQuality::Lossless,
+            adaptive_quality: default_adaptive_quality(),
             volume: if cfg!(any(target_os = "android", target_os = "ios")) { 1.0 } else { 0.15 },
             muted: false,
             shuffle: false,
@@ -1371,6 +1378,23 @@ mod tests {
         legacy.normalization = true;
         assert!(!legacy.migrate_mobile_audio_defaults(true));
         assert!(legacy.normalization);
+    }
+
+    #[test]
+    fn adaptive_quality_deserializes_with_platform_default_and_roundtrips() {
+        let parsed: AppSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(
+            parsed.adaptive_quality,
+            cfg!(any(target_os = "android", target_os = "ios"))
+        );
+
+        let enabled: AppSettings = serde_json::from_str(r#"{"adaptive_quality": true}"#).unwrap();
+        assert!(enabled.adaptive_quality);
+        let json = serde_json::to_string(&enabled).unwrap();
+        assert!(json.contains(r#""adaptive_quality":true"#));
+
+        let disabled: AppSettings = serde_json::from_str(r#"{"adaptive_quality": false}"#).unwrap();
+        assert!(!disabled.adaptive_quality);
     }
 
     #[test]

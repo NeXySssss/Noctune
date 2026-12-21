@@ -33,7 +33,8 @@ pub const QUALITIES: [(AudioQuality, &str); 3] = [
     (AudioQuality::Standard, "192 кбит/с"),
 ];
 
-const SWITCH_IDS: [&[LiveId]; 13] = [
+const SWITCH_IDS: [&[LiveId]; 14] = [
+    ids!(pref_adaptive_quality),
     ids!(btn_norm_toggle),
     ids!(pref_uncensor),
     ids!(pref_motion),
@@ -58,13 +59,14 @@ const HEADING_IDS: [&[LiveId]; 6] = [
     ids!(settings_heading_winter),
 ];
 
-const PREF_IDS: [&[LiveId]; 34] = [
+const PREF_IDS: [&[LiveId]; 35] = [
     ids!(pref_sync_mode),
     ids!(pref_sync_paste),
     ids!(pref_sync_auto),
     ids!(pref_sync_profile),
     ids!(pref_interface),
     ids!(pref_quality),
+    ids!(pref_adaptive_quality),
     ids!(btn_norm_toggle),
     ids!(pref_fade),
     ids!(open_eq),
@@ -278,6 +280,12 @@ script_mod! {
                 pref_col.row.value.text: "FLAC"
                 press_pad.a11y_name: "Качество звука"
             }
+            pref_adaptive_quality := TogglePreference{
+                pref_col.row.title_col.name.text: "Адаптивное качество"
+                pref_col.row.title_col.sub.visible: true
+                pref_col.row.title_col.sub.text: "Снижать до 192 кбит/с при слабой сети"
+                press_pad.a11y_name: "Адаптивное качество при слабой сети"
+            }
             btn_norm_toggle := TogglePreference{
                 pref_col.row.title_col.name.text: "Выровнять громкость"
                 press_pad.a11y_name: "Выровнять громкость"
@@ -449,7 +457,7 @@ script_mod! {
             }
             winter_note := Note{
                 padding: Inset{top: 8}
-                text: "Гирлянда работает с 15 декабря по 15 января. Рыбка возвращает кота. Кэш обложек не удаляет скачанную музыку."
+                text: "Гирлянда работает с 15 декабря по 15 января. Рыбка возвращает кота. Очистка кэша не удаляет скачанную музыку."
             }
         }
     }
@@ -469,7 +477,7 @@ pub(crate) fn color_picker_action(current: &str) -> UiAction {
 pub(crate) fn quality_picker_action(current: AudioQuality) -> UiAction {
     UiAction::OpenChoices {
         title: "Качество звука".into(),
-        hint: "Применится при следующей загрузке трека.".into(),
+        hint: "Хранится только на этом устройстве и не перезаписывается синхронизацией. Применится со следующего трека.".into(),
         options: QUALITIES
             .into_iter()
             .map(|(q, label)| {
@@ -528,6 +536,7 @@ pub(crate) fn sync_preferences(
         (ids!(pref_stats), s.modules.listening_stats),
         (ids!(pref_ynison), s.ynison_enabled),
         (ids!(btn_norm_toggle), s.normalization),
+        (ids!(pref_adaptive_quality), s.adaptive_quality),
         (ids!(pref_uncensor), s.modules.prefer_original_tracks),
         (ids!(pref_measure), metrics_enabled),
     ] {
@@ -1027,6 +1036,11 @@ pub(crate) fn handle_actions(
         return Vec::new();
     };
 
+    if tap!(pref_adaptive_quality) {
+        let next = !core.state.read().settings.adaptive_quality;
+        core.set_adaptive_quality(next);
+        return vec![UiAction::SyncUi];
+    }
     if tap!(btn_norm_toggle) {
         let next = !core.state.read().settings.normalization;
         core.set_normalization(next);
@@ -1272,11 +1286,11 @@ pub(crate) fn handle_actions(
     }
     if tap!(pref_clear) {
         return vec![UiAction::OpenChoices {
-            title: "Очистить обложки?".into(),
-            hint: "Скачанные треки останутся на устройстве.".into(),
+            title: "Очистить кэш?".into(),
+            hint: "Удалит обложки и буфер треков. Скачанная музыка останется.".into(),
             options: vec![ChoiceEntry::new(
                 ChoiceValue::ClearCovers,
-                "Очистить обложки",
+                "Очистить кэш",
                 false,
             )],
         }];

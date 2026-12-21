@@ -57,11 +57,21 @@ pub struct NoctuneApiClient {
     uid: u64,
 }
 
+fn is_retryable_http_status(code: u16) -> bool {
+    matches!(code, 408 | 425 | 429 | 500 | 502 | 503 | 504)
+}
+
+fn is_retryable_reqwest_err(e: &reqwest::Error) -> bool {
+    e.is_timeout() || e.is_connect() || e.is_request() || e.is_body()
+}
+
 impl NoctuneApiClient {
     pub fn new(token: impl Into<String>, uid: u64) -> Result<Self> {
         let http = Client::builder()
-            .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(20))
+            .connect_timeout(Duration::from_secs(12))
+            .read_timeout(Duration::from_secs(15))
+            .timeout(Duration::from_secs(30))
+            .tcp_keepalive(Duration::from_secs(20))
             .pool_max_idle_per_host(8)
             .user_agent("YandexMusicDesktop/5.128.0")
             .build()?;
@@ -104,14 +114,77 @@ impl NoctuneApiClient {
     }
 
     async fn send_json<T: DeserializeOwned>(&self, rb: RequestBuilder) -> Result<T> {
-        let resp = rb.send().await?;
-        let status = resp.status();
-        let text = resp.text().await?;
-        if !status.is_success() {
-            let preview: String = text.chars().take(300).collect();
-            anyhow::bail!("Yandex API HTTP {}: {preview}", status.as_u16());
+        const BACKOFF_MS: [u64; 2] = [250, 700];
+        let mut pending = Some(rb);
+        for (attempt, delay_ms) in BACKOFF_MS.iter().copied().map(Some).chain([None]).enumerate() {
+            let can_retry = delay_ms.is_some();
+            let req = if can_retry {
+                match pending.as_ref().and_then(|r| r.try_clone()) {
+                    Some(cloned) => cloned,
+                    None => match pending.take() {
+                        Some(last) => last,
+                        None => anyhow::bail!("Request builder exhausted"),
+                    },
+                }
+            } else {
+                match pending.take() {
+                    Some(last) => last,
+                    None => anyhow::bail!("Request builder exhausted"),
+                }
+            };
+            let retry_delay = delay_ms.filter(|_| pending.is_some());
+
+            let resp = match req.send().await {
+                Ok(r) => r,
+                Err(e) if is_retryable_reqwest_err(&e) => {
+                    if let Some(ms) = retry_delay {
+                        tracing::debug!(
+                            "Yandex API transient error (attempt {}): {e}",
+                            attempt + 1
+                        );
+                        tokio::time::sleep(Duration::from_millis(ms)).await;
+                        continue;
+                    }
+                    return Err(e.into());
+                }
+                Err(e) => return Err(e.into()),
+            };
+
+            let status = resp.status();
+            let text = match resp.text().await {
+                Ok(t) => t,
+                Err(e) if is_retryable_reqwest_err(&e) => {
+                    if let Some(ms) = retry_delay {
+                        tracing::debug!(
+                            "Yandex API transient body read error (attempt {}): {e}",
+                            attempt + 1
+                        );
+                        tokio::time::sleep(Duration::from_millis(ms)).await;
+                        continue;
+                    }
+                    return Err(e.into());
+                }
+                Err(e) => return Err(e.into()),
+            };
+
+            if !status.is_success() {
+                if is_retryable_http_status(status.as_u16())
+                    && let Some(ms) = retry_delay
+                {
+                    tracing::debug!(
+                        "Yandex API HTTP {} (attempt {}), retrying",
+                        status.as_u16(),
+                        attempt + 1
+                    );
+                    tokio::time::sleep(Duration::from_millis(ms)).await;
+                    continue;
+                }
+                let preview: String = text.chars().take(300).collect();
+                anyhow::bail!("Yandex API HTTP {}: {preview}", status.as_u16());
+            }
+            return parse_maybe_wrapped_json(&text);
         }
-        parse_maybe_wrapped_json(&text)
+        anyhow::bail!("Yandex API request failed after retries")
     }
 
     pub async fn account_status(&self) -> Result<AccountStatus> {
@@ -1295,5 +1368,15 @@ mod tests {
         let err = parse_maybe_wrapped_json::<ArtistBriefInfo>(error_envelope).unwrap_err();
         assert!(err.to_string().contains("not-found"));
         assert!(err.to_string().contains("Artist not found"));
+    }
+
+    #[test]
+    fn retryable_http_status_excludes_auth_and_rights_errors() {
+        for code in [408, 425, 429, 500, 502, 503, 504] {
+            assert!(is_retryable_http_status(code), "expected {code} retryable");
+        }
+        for code in [400, 401, 403, 404, 410, 451] {
+            assert!(!is_retryable_http_status(code), "expected {code} fatal");
+        }
     }
 }

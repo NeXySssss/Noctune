@@ -2,14 +2,85 @@ use crate::{CoreNotification, PlayerCore};
 use anyhow::Result;
 use std::sync::Arc;
 use uuid::Uuid;
-use noctune_api::Track;
+use noctune_api::{AudioQuality, DownloadFileInfo, NoctuneApiClient, Track};
 use noctune_audio::{
     AudioCommand, PlayTrackRequest,
     TrackMediaInput,
 };
 use noctune_cache::RepeatMode;
 
+pub(crate) fn select_effective_quality(
+    configured: AudioQuality,
+    adaptive_enabled: bool,
+    bandwidth_bps: Option<u64>,
+    recent_net_issue: bool,
+) -> (AudioQuality, bool) {
+    if !adaptive_enabled || configured == AudioQuality::Standard {
+        return (configured, false);
+    }
+    if recent_net_issue {
+        return (AudioQuality::Standard, true);
+    }
+    if let Some(bps) = bandwidth_bps {
+        match configured {
+            AudioQuality::Lossless => {
+                if bps < 180_000 {
+                    return (AudioQuality::Standard, true);
+                }
+                if bps < 300_000 {
+                    return (AudioQuality::High, true);
+                }
+            }
+            AudioQuality::High => {
+                if bps < 75_000 {
+                    return (AudioQuality::Standard, true);
+                }
+            }
+            AudioQuality::Standard => {}
+        }
+    }
+    (configured, false)
+}
+
+pub(crate) fn is_transient_load_error(raw: &str) -> bool {
+    !(raw.contains("no-rights")
+        || raw.contains("track-download-info-error")
+        || raw.contains("Не авторизован")
+        || raw.contains("HTTP 401")
+        || raw.contains("HTTP 403")
+        || raw.contains("HTTP 404")
+        || raw.contains("HTTP 451"))
+}
+
 impl PlayerCore {
+    async fn fetch_file_info_resilient(
+        &self,
+        cli: &NoctuneApiClient,
+        track_id: &str,
+        quality: AudioQuality,
+    ) -> Result<DownloadFileInfo> {
+        match cli.get_file_info(track_id, quality).await {
+            Ok(info) => Ok(info),
+            Err(err) => {
+                let raw = err.to_string();
+                if is_transient_load_error(&raw) {
+                    noctune_audio::record_network_issue();
+                    if quality != AudioQuality::Standard {
+                        tracing::warn!(
+                            "get_file_info({track_id}, {quality:?}) failed transiently ({raw}); falling back to Standard"
+                        );
+                        crate::diagnostics::record_diag_event(
+                            "quality_fallback",
+                            format!("id={track_id} from={quality:?} to=Standard"),
+                        );
+                        return cli.get_file_info(track_id, AudioQuality::Standard).await;
+                    }
+                }
+                Err(err)
+            }
+        }
+    }
+
     pub(super) async fn resolve_track_request(
         &self,
         track: &Track,
@@ -22,6 +93,7 @@ impl PlayerCore {
             manual_track_label,
             prefer_original,
             quality,
+            adaptive_quality,
         ) = {
             let st = self.state.read();
             (
@@ -39,8 +111,21 @@ impl PlayerCore {
                     .cloned(),
                 st.settings.modules.prefer_original_tracks,
                 st.settings.quality,
+                st.settings.adaptive_quality,
             )
         };
+        let (effective_quality, stepped_down) = select_effective_quality(
+            quality,
+            adaptive_quality,
+            noctune_audio::estimated_bandwidth_bps(),
+            noctune_audio::had_recent_network_issue(120),
+        );
+        if stepped_down {
+            crate::diagnostics::record_diag_event(
+                "adaptive_quality",
+                format!("id={} configured={quality:?} effective={effective_quality:?}", track.id),
+            );
+        }
         let pinned_original = manual_track_override.as_deref() == Some(track.id.as_str());
         let manual_catalog_id =
             manual_track_override.filter(|id| !id.is_empty() && id != &track.id);
@@ -107,7 +192,10 @@ impl PlayerCore {
                 ));
             }
             if let Some(cli) = self.client() {
-                match cli.get_file_info(alt_id, quality).await {
+                match self
+                    .fetch_file_info_resilient(&cli, alt_id, effective_quality)
+                    .await
+                {
                     Ok(info) => {
                         if let Some(url) = info.best_url().map(|s| s.to_string()) {
                             let badge = info.badge();
@@ -181,6 +269,31 @@ impl PlayerCore {
             ));
         }
 
+        // 2b. Rolling disk stream cache — instant playback & seek in tunnels / dead zones!
+        if !auto_uncensor
+            && manual_catalog_id.is_none()
+            && let Some(cached) = self.stream_cache.get_exact(&track.id, effective_quality)
+        {
+            let badge = format!("CACHE {}", cached.codec.to_uppercase());
+            return Ok((
+                PlayTrackRequest {
+                    track_id: track.id.clone(),
+                    media: TrackMediaInput::LocalFile {
+                        path: cached.path,
+                        codec_hint: Some(cached.codec),
+                    },
+                    duration_ms: track.duration_ms,
+                    r128_lufs: track.r128.as_ref().map(|r| r.i),
+                    r128_peak: track.r128.as_ref().map(|r| r.tp),
+                    start_playing,
+                    start_position_secs: 0.0,
+                    dj_analysis: cached_dj,
+                },
+                badge,
+                None,
+            ));
+        }
+
         // 3. Optional user-configured `list_v2.json` replacement manifest
         if auto_uncensor {
             let manifest_urls = self
@@ -193,7 +306,7 @@ impl PlayerCore {
                 let probe = match self
                     .http
                     .head(&url)
-                    .timeout(std::time::Duration::from_secs(4))
+                    .timeout(std::time::Duration::from_secs(2))
                     .send()
                     .await
                 {
@@ -201,7 +314,7 @@ impl PlayerCore {
                         self.http
                             .get(&url)
                             .header("Range", "bytes=0-0")
-                            .timeout(std::time::Duration::from_secs(4))
+                            .timeout(std::time::Duration::from_secs(2))
                             .send()
                             .await
                     }
@@ -249,9 +362,29 @@ impl PlayerCore {
         }
 
         // 4. Network stream (manifest audioSourceId / catalog Uncensor twin + 403 fallback)
-        let cli = self
-            .client()
-            .ok_or_else(|| anyhow::anyhow!("Не авторизован"))?;
+        let Some(cli) = self.client() else {
+            if let Some(cached) = self.stream_cache.get_any_fallback(&track.id) {
+                let badge = format!("CACHE {}", cached.codec.to_uppercase());
+                return Ok((
+                    PlayTrackRequest {
+                        track_id: track.id.clone(),
+                        media: TrackMediaInput::LocalFile {
+                            path: cached.path,
+                            codec_hint: Some(cached.codec),
+                        },
+                        duration_ms: track.duration_ms,
+                        r128_lufs: track.r128.as_ref().map(|r| r.i),
+                        r128_peak: track.r128.as_ref().map(|r| r.tp),
+                        start_playing,
+                        start_position_secs: 0.0,
+                        dj_analysis: cached_dj,
+                    },
+                    badge,
+                    None,
+                ));
+            }
+            anyhow::bail!("Не авторизован");
+        };
 
         if auto_uncensor {
             let alt_source_id = self
@@ -261,7 +394,9 @@ impl PlayerCore {
                 .and_then(|m| m.audio_source_ids.get(&track.id).cloned())
                 .filter(|id| !id.is_empty() && id != &track.id);
             if let Some(alt_id) = alt_source_id
-                && let Ok(info) = cli.get_file_info(&alt_id, quality).await
+                && let Ok(info) = self
+                    .fetch_file_info_resilient(&cli, &alt_id, effective_quality)
+                    .await
                     && let Some(url) = info.best_url().map(|s| s.to_string()) {
                         let badge = info.badge();
                         let key_hex = if info.transport == "encraw" {
@@ -298,9 +433,36 @@ impl PlayerCore {
             (track.id.clone(), None)
         };
 
-        let info = if stream_track_id != track.id {
-            match cli.get_file_info(&stream_track_id, quality).await {
-                Ok(info) => info,
+        if let Some(cached) = self
+            .stream_cache
+            .get_exact(&stream_track_id, effective_quality)
+        {
+            let badge = format!("CACHE {}", cached.codec.to_uppercase());
+            return Ok((
+                PlayTrackRequest {
+                    track_id: track.id.clone(),
+                    media: TrackMediaInput::LocalFile {
+                        path: cached.path,
+                        codec_hint: Some(cached.codec),
+                    },
+                    duration_ms: track.duration_ms,
+                    r128_lufs: track.r128.as_ref().map(|r| r.i),
+                    r128_peak: track.r128.as_ref().map(|r| r.tp),
+                    start_playing,
+                    start_position_secs: 0.0,
+                    dj_analysis: cached_dj,
+                },
+                badge,
+                uncensor_badge,
+            ));
+        }
+
+        let info_res = if stream_track_id != track.id {
+            match self
+                .fetch_file_info_resilient(&cli, &stream_track_id, effective_quality)
+                .await
+            {
+                Ok(info) => Ok(info),
                 Err(err) => {
                     tracing::warn!(
                         "Uncensor twin {} failed for track {} ({err}); falling back to catalog track",
@@ -309,29 +471,67 @@ impl PlayerCore {
                     );
                     self.uncensor_cache.write().insert(track.id.clone(), None);
                     uncensor_badge = None;
-                    cli.get_file_info(&track.id, quality).await?
+                    self.fetch_file_info_resilient(&cli, &track.id, effective_quality)
+                        .await
                 }
             }
         } else {
-            match cli.get_file_info(&track.id, quality).await {
-                Ok(info) => info,
+            match self
+                .fetch_file_info_resilient(&cli, &track.id, effective_quality)
+                .await
+            {
+                Ok(info) => Ok(info),
                 Err(primary_err) => {
                     if let Some(sub) = track
                         .substituted
                         .as_deref()
                         .filter(|s| !s.id.is_empty() && s.id != track.id)
                     {
-                        match cli.get_file_info(&sub.id, quality).await {
+                        match self
+                            .fetch_file_info_resilient(&cli, &sub.id, effective_quality)
+                            .await
+                        {
                             Ok(info) => {
                                 uncensor_badge = Some("ORIGINAL".to_string());
-                                info
+                                Ok(info)
                             }
-                            Err(_) => return Err(primary_err),
+                            Err(_) => Err(primary_err),
                         }
                     } else {
-                        return Err(primary_err);
+                        Err(primary_err)
                     }
                 }
+            }
+        };
+        let info = match info_res {
+            Ok(i) => i,
+            Err(err) => {
+                if is_transient_load_error(&err.to_string())
+                    && let Some(cached) = self
+                        .stream_cache
+                        .get_any_fallback(&stream_track_id)
+                        .or_else(|| self.stream_cache.get_any_fallback(&track.id))
+                {
+                    let badge = format!("CACHE {}", cached.codec.to_uppercase());
+                    return Ok((
+                        PlayTrackRequest {
+                            track_id: track.id.clone(),
+                            media: TrackMediaInput::LocalFile {
+                                path: cached.path,
+                                codec_hint: Some(cached.codec),
+                            },
+                            duration_ms: track.duration_ms,
+                            r128_lufs: track.r128.as_ref().map(|r| r.i),
+                            r128_peak: track.r128.as_ref().map(|r| r.tp),
+                            start_playing,
+                            start_position_secs: 0.0,
+                            dj_analysis: cached_dj,
+                        },
+                        badge,
+                        uncensor_badge,
+                    ));
+                }
+                return Err(err);
             }
         };
         let url = info
@@ -453,6 +653,12 @@ impl PlayerCore {
         }
 
         *self.play_session_id.write() = Uuid::new_v4().to_string();
+        {
+            let mut rec = self.mid_track_recovery.write();
+            if rec.0.as_deref() != Some(track.id.as_str()) {
+                *rec = (None, 0);
+            }
+        }
         self.clear_preload_sync();
         // Immediately invalidate the outgoing track's live audio clock BEFORE async URL resolution
         // so seekbars & lyrics never render the previous track's position against the new duration.
@@ -548,6 +754,7 @@ impl PlayerCore {
                     st.dj_neural_status.clear();
                 }
                 let req_copy = req.clone();
+                let is_network_media = matches!(req_copy.media, TrackMediaInput::EncrawUrl { .. });
                 if !self.audio.load_track_for_switch(req, audio_load_gen) {
                     return;
                 }
@@ -568,6 +775,7 @@ impl PlayerCore {
                 self.push_mpris_now().await;
                 self.maybe_refill_rotor_bg();
                 self.maybe_preload_next().await;
+                self.spawn_lookahead_prefetch(is_network_media);
             }
             Err(e) => {
                 if self.load_generation.load(std::sync::atomic::Ordering::Acquire) != my_load_gen {
@@ -579,6 +787,7 @@ impl PlayerCore {
                 let raw = e.to_string();
                 let is_no_rights =
                     raw.contains("no-rights") || raw.contains("track-download-info-error");
+                let transient_err = is_transient_load_error(&raw);
                 let has_plus = self
                     .state
                     .read()
@@ -593,6 +802,8 @@ impl PlayerCore {
                         "«{}» заблокирован или недоступен в Яндекс Музыке (нет прав)",
                         track.title
                     )
+                } else if effective_start_playing && transient_err {
+                    "Нет сети — продолжу автоматически при подключении".to_string()
                 } else {
                     let clean: String = raw.chars().take(120).collect();
                     if raw.chars().count() > 120 {
@@ -617,8 +828,190 @@ impl PlayerCore {
                 }
                 self.tick_wake.notify_one();
                 self.emit(CoreNotification::Toast(msg));
+                if effective_start_playing && transient_err {
+                    noctune_audio::record_network_issue();
+                    self.spawn_auto_reconnect(
+                        my_load_gen,
+                        my_gen,
+                        track.clone(),
+                        start_position_secs,
+                    );
+                }
             }
         }
+    }
+
+    /// Background single-worker prefetcher caching the current track + next 2 tracks to disk
+    /// (`stream_cache`) so driving through tunnels / dead zones plays seamlessly.
+    pub(super) fn spawn_lookahead_prefetch(self: &Arc<Self>, current_is_network: bool) {
+        let my_gen = self
+            .prefetch_gen
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+            + 1;
+        let (targets, cur_track_id, configured_q, adaptive_q) = {
+            let st = self.state.read();
+            let mut list: Vec<Track> = Vec::with_capacity(3);
+            if !st.queue.is_empty() {
+                let start = st.queue_index.min(st.queue.len() - 1);
+                for tr in &st.queue[start..] {
+                    if tr.id.starts_with("generative:")
+                        || Self::is_track_blocked_in_state(&st, tr)
+                        || st.settings.modules.local_audio_overrides.contains_key(&tr.id)
+                    {
+                        continue;
+                    }
+                    if !list.iter().any(|x| x.id == tr.id) {
+                        list.push(tr.clone());
+                        if list.len() >= 3 {
+                            break;
+                        }
+                    }
+                }
+            }
+            (
+                list,
+                st.current_track.as_ref().map(|t| t.id.clone()),
+                st.settings.quality,
+                st.settings.adaptive_quality,
+            )
+        };
+        if targets.is_empty() {
+            return;
+        }
+        let me = self.clone();
+        self.rt_handle.spawn(async move {
+            let _lock = me.prefetch_lock.lock().await;
+            if me.prefetch_gen.load(std::sync::atomic::Ordering::Acquire) != my_gen {
+                return;
+            }
+            if current_is_network {
+                // Give the active stream a brief head start so it opens instantaneously.
+                for _ in 0..15 {
+                    if me.prefetch_gen.load(std::sync::atomic::Ordering::Acquire) != my_gen {
+                        return;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
+            }
+            let Some(cli) = me.client() else {
+                return;
+            };
+            for target in targets {
+                if me.prefetch_gen.load(std::sync::atomic::Ordering::Acquire) != my_gen {
+                    return;
+                }
+                if me.cache.get_offline_track(&target.id).is_some() {
+                    continue;
+                }
+                let (effective_q, _) = select_effective_quality(
+                    configured_q,
+                    adaptive_q,
+                    noctune_audio::estimated_bandwidth_bps(),
+                    noctune_audio::had_recent_network_issue(120),
+                );
+                if me.stream_cache.get_exact(&target.id, effective_q).is_some() {
+                    continue;
+                }
+                let Ok(info) = me
+                    .fetch_file_info_resilient(&cli, &target.id, effective_q)
+                    .await
+                else {
+                    continue;
+                };
+                if me.prefetch_gen.load(std::sync::atomic::Ordering::Acquire) != my_gen {
+                    return;
+                }
+                let Some(url) = info.best_url().map(str::to_string) else {
+                    continue;
+                };
+                let key_hex = if info.transport == "encraw" {
+                    info.key.as_deref()
+                } else {
+                    None
+                };
+                let cancel = || me.prefetch_gen.load(std::sync::atomic::Ordering::Acquire) != my_gen;
+                match me
+                    .stream_cache
+                    .download_to_cache(
+                        &me.stream_http,
+                        &target.id,
+                        effective_q,
+                        &url,
+                        key_hex,
+                        &info.codec,
+                        &cancel,
+                        cur_track_id.as_deref(),
+                    )
+                    .await
+                {
+                    Ok(entry) => {
+                        tracing::debug!(
+                            "Lookahead cached track {} ({:?}, {} bytes)",
+                            target.id,
+                            entry.tier,
+                            entry.size_bytes
+                        );
+                    }
+                    Err(e) => {
+                        tracing::debug!("Lookahead cache skipped for {}: {e:#}", target.id);
+                    }
+                }
+            }
+        });
+    }
+
+    fn spawn_auto_reconnect(
+        self: &Arc<Self>,
+        expected_load_gen: u64,
+        expected_play_gen: u64,
+        track: Track,
+        resume_pos: f64,
+    ) {
+        let me = self.clone();
+        self.rt_handle.spawn(async move {
+            const DELAYS_SECS: [u64; 8] = [3, 5, 8, 12, 15, 20, 25, 30];
+            for attempt in 0..20usize {
+                let wait_secs = DELAYS_SECS[attempt.min(DELAYS_SECS.len() - 1)];
+                for _ in 0..(wait_secs * 2) {
+                    if me.load_generation.load(std::sync::atomic::Ordering::Acquire)
+                        != expected_load_gen
+                        || me.play_generation.load(std::sync::atomic::Ordering::Acquire)
+                            != expected_play_gen
+                    {
+                        return;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                }
+                if me.load_generation.load(std::sync::atomic::Ordering::Acquire)
+                    != expected_load_gen
+                    || me.play_generation.load(std::sync::atomic::Ordering::Acquire)
+                        != expected_play_gen
+                {
+                    return;
+                }
+                match me.resolve_track_request(&track, true).await {
+                    Ok(_) => {
+                        if me.load_generation.load(std::sync::atomic::Ordering::Acquire)
+                            == expected_load_gen
+                            && me.play_generation.load(std::sync::atomic::Ordering::Acquire)
+                                == expected_play_gen
+                        {
+                            crate::diagnostics::record_diag_event(
+                                "auto_reconnect_ok",
+                                format!("id={} attempt={}", track.id, attempt + 1),
+                            );
+                            me.play_current_index_at(true, resume_pos).await;
+                        }
+                        return;
+                    }
+                    Err(err) => {
+                        if !is_transient_load_error(&err.to_string()) {
+                            return;
+                        }
+                    }
+                }
+            }
+        });
     }
 
     pub(super) async fn maybe_preload_next(self: &Arc<Self>) {
@@ -1249,5 +1642,58 @@ mod tests {
         core.state.write().wave_active = false;
         core.maybe_preload_next().await;
         assert_eq!(core.preloaded_track_id.read().as_deref(), Some("w-0"));
+    }
+
+    #[test]
+    fn adaptive_quality_steps_down_on_low_bandwidth_and_recent_issues() {
+        // Disabled -> never changes quality
+        assert_eq!(
+            select_effective_quality(AudioQuality::Lossless, false, Some(20_000), true),
+            (AudioQuality::Lossless, false)
+        );
+        // Recent network issue -> drops straight to Standard
+        assert_eq!(
+            select_effective_quality(AudioQuality::Lossless, true, Some(900_000), true),
+            (AudioQuality::Standard, true)
+        );
+        assert_eq!(
+            select_effective_quality(AudioQuality::High, true, Some(900_000), true),
+            (AudioQuality::Standard, true)
+        );
+        // Low / medium bandwidth step-down for Lossless
+        assert_eq!(
+            select_effective_quality(AudioQuality::Lossless, true, Some(120_000), false),
+            (AudioQuality::Standard, true)
+        );
+        assert_eq!(
+            select_effective_quality(AudioQuality::Lossless, true, Some(240_000), false),
+            (AudioQuality::High, true)
+        );
+        assert_eq!(
+            select_effective_quality(AudioQuality::Lossless, true, Some(450_000), false),
+            (AudioQuality::Lossless, false)
+        );
+        // Bandwidth step-down for High
+        assert_eq!(
+            select_effective_quality(AudioQuality::High, true, Some(50_000), false),
+            (AudioQuality::Standard, true)
+        );
+        assert_eq!(
+            select_effective_quality(AudioQuality::High, true, Some(150_000), false),
+            (AudioQuality::High, false)
+        );
+    }
+
+    #[test]
+    fn is_transient_load_error_distinguishes_network_from_rights_and_auth() {
+        assert!(is_transient_load_error("error sending request for url: connection timed out"));
+        assert!(is_transient_load_error("Yandex API HTTP 503: upstream error"));
+        assert!(!is_transient_load_error("no-rights"));
+        assert!(!is_transient_load_error("track-download-info-error"));
+        assert!(!is_transient_load_error("Не авторизован"));
+        assert!(!is_transient_load_error("Yandex API HTTP 401: Unauthorized"));
+        assert!(!is_transient_load_error("Yandex API HTTP 403: Forbidden"));
+        assert!(!is_transient_load_error("Yandex API HTTP 404: Not Found"));
+        assert!(!is_transient_load_error("Yandex API HTTP 451: Unavailable"));
     }
 }

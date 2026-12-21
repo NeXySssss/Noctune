@@ -28,4 +28,7 @@ pub use neural_dj::{
 #[cfg(target_os = "ios")]
 pub use sink::ios_output::{set_ios_audio_interrupt_hook, IosAudioEvent};
 pub use sink::{AudioBeatSnapshot, BeatTracker, SpectrumAnalyzer, SPECTRUM_BANDS};
-pub use source::TrackMediaInput;
+pub use source::{
+    estimated_bandwidth_bps, had_recent_network_issue, record_network_issue,
+    record_network_sample, TrackMediaInput,
+};

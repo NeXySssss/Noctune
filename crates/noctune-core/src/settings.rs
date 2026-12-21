@@ -30,11 +30,32 @@ impl PlayerCore {
             st.settings.quality = q;
             let _ = st.settings.save();
         }
-        // Drop any preloaded next track so the next track immediately uses the new quality.
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        self.mark_sync_dirty();
+        // Drop any preloaded next track and supersede lookahead prefetch so the new tier applies immediately.
+        self.prefetch_gen
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         self.clear_preload_sync();
         let me = self.clone();
         self.rt_handle.spawn(async move {
             me.maybe_preload_next().await;
+            me.spawn_lookahead_prefetch(false);
+        });
+    }
+
+    pub fn set_adaptive_quality(self: &Arc<Self>, enabled: bool) {
+        {
+            let mut st = self.state.write();
+            st.settings.adaptive_quality = enabled;
+            let _ = st.settings.save();
+        }
+        self.prefetch_gen
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        self.clear_preload_sync();
+        let me = self.clone();
+        self.rt_handle.spawn(async move {
+            me.maybe_preload_next().await;
+            me.spawn_lookahead_prefetch(false);
         });
     }
 
