@@ -30,11 +30,16 @@ jobs:
           if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
             echo "Release $TAG already exists — keeping existing release notes."
           else
+            EXTRA_ARGS=()
+            if [[ "$TAG" == *-* ]]; then
+              EXTRA_ARGS+=(--prerelease)
+            fi
             gh release create "$TAG" \
               --repo "${{ github.repository }}" \
               --title "Noctune $TAG" \
               --generate-notes \
-              --latest=false
+              --latest=false \
+              "${EXTRA_ARGS[@]}"
           fi
 
   linux-x64:
@@ -55,19 +60,27 @@ jobs:
         run: |
           TAG="${{ inputs.tag || github.ref_name }}"
           NOCTUNE_RELEASE_VERSION="${TAG#v}" cargo build --release -p noctune-app
+          NOCTUNE_RELEASE_VERSION="${TAG#v}" cargo build --release -p noctune-relay --bin noctune-relay
       - name: Package tar.gz
         run: |
-          mkdir -p dist stage/.legacy-updater
+          mkdir -p dist stage/.legacy-updater relay-stage/deploy
           cp target/release/noctune stage/noctune
           cp target/release/noctune stage/.legacy-updater/ym-native
           chmod +x stage/noctune stage/.legacy-updater/ym-native
           tar -C stage -czf dist/noctune-linux-x86_64.tar.gz noctune .legacy-updater/ym-native
-          ls -lh dist/noctune-linux-x86_64.tar.gz
+          cp target/release/noctune-relay relay-stage/noctune-relay
+          chmod +x relay-stage/noctune-relay
+          cp crates/noctune-relay/Dockerfile relay-stage/Dockerfile
+          cp crates/noctune-relay/deploy/* relay-stage/deploy/
+          tar -C relay-stage -czf dist/noctune-relay-linux-x86_64.tar.gz noctune-relay Dockerfile deploy
+          ls -lh dist/noctune-linux-x86_64.tar.gz dist/noctune-relay-linux-x86_64.tar.gz
       - name: Publish Linux asset to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ inputs.tag || github.ref_name }}
-          files: dist/noctune-linux-x86_64.tar.gz
+          files: |
+            dist/noctune-linux-x86_64.tar.gz
+            dist/noctune-relay-linux-x86_64.tar.gz
 
   windows-x64:
     needs: create-release
@@ -139,6 +152,7 @@ jobs:
           set -euo pipefail
           TAG="${{ inputs.tag || github.ref_name }}"
           VER="${TAG#v}"
+          VER="${VER%%-*}"
           APP="dist/Noctune.app"
           mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
           cp target/aarch64-apple-darwin/release/noctune "$APP/Contents/MacOS/noctune"
@@ -193,7 +207,7 @@ jobs:
 
   publish-latest:
     needs: [create-release, linux-x64, windows-x64, macos-arm64]
-    if: ${{ !failure() && !cancelled() && (github.event_name != 'workflow_dispatch' || inputs.platform == 'all' || inputs.platform == 'macos' || inputs.platform == 'windows' || inputs.platform == 'linux') }}
+    if: ${{ !failure() && !cancelled() && !contains(inputs.tag || github.ref_name, '-') && (github.event_name != 'workflow_dispatch' || inputs.platform == 'all' || inputs.platform == 'macos' || inputs.platform == 'windows' || inputs.platform == 'linux') }}
     runs-on: ubuntu-24.04
     steps:
       - name: Mark GitHub Release as latest once desktop assets are published

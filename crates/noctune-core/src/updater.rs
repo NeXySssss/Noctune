@@ -89,9 +89,15 @@ pub fn parse_semver(tag: &str) -> Option<(u64, u64, u64)> {
     Some((major, minor, patch))
 }
 
+fn is_prerelease_tag(tag: &str) -> bool {
+    tag.trim().trim_start_matches(['v', 'V']).contains('-')
+}
+
 pub fn is_newer_version(remote_tag: &str, current: &str) -> bool {
     match (parse_semver(remote_tag), parse_semver(current)) {
-        (Some(r), Some(c)) => r > c,
+        (Some(r), Some(c)) => {
+            (r, !is_prerelease_tag(remote_tag)) > (c, !is_prerelease_tag(current))
+        }
         _ => false,
     }
 }
@@ -217,7 +223,11 @@ fn parse_atom_release_tags(xml: &str) -> Vec<String> {
             .find(['"', '\'', '<', ' ', '\n', '\r', '&', '?'])
             .unwrap_or(rest.len());
         let tag = rest[..end].trim();
-        if !tag.is_empty() && parse_semver(tag).is_some() && !tags.iter().any(|t| t == tag) {
+        if !tag.is_empty()
+            && !is_prerelease_tag(tag)
+            && parse_semver(tag).is_some()
+            && !tags.iter().any(|t| t == tag)
+        {
             tags.push(tag.to_string());
         }
         rest = &rest[end..];
@@ -625,6 +635,9 @@ mod tests {
         assert!(is_newer_version("v0.2.0", "0.1.0"));
         assert!(is_newer_version("0.2.1", "0.2.0"));
         assert!(is_newer_version("v1.0.0", "0.9.9"));
+        assert!(is_newer_version("v0.8.7", "0.8.7-beta"));
+        assert!(!is_newer_version("v0.8.7-beta", "0.8.7"));
+        assert!(!is_newer_version("v0.8.7-beta", "0.8.7-beta"));
         assert!(!is_newer_version("v0.2.0", "0.2.0"));
         assert!(!is_newer_version("v0.1.9", "0.2.0"));
         assert!(!is_newer_version("windows-portable", "0.1.0"));
@@ -697,6 +710,7 @@ mod tests {
               <entry><link href="https://github.com/NeXySssss/Noctune/releases/tag/v0.7.4"/></entry>
               <entry><link href="https://github.com/NeXySssss/Noctune/releases/tag/v0.8.0"/></entry>
               <entry><link href="https://github.com/NeXySssss/Noctune/releases/tag/v0.8.0"/></entry>
+              <entry><link href="https://github.com/NeXySssss/Noctune/releases/tag/v0.8.7-beta"/></entry>
               <entry><link href="https://github.com/NeXySssss/Noctune/releases/tag/nightly"/></entry>
               <entry><link href="https://github.com/NeXySssss/Noctune/releases/tag/v0.5.0"/></entry>
             </feed>
