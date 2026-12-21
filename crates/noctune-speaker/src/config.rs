@@ -5,6 +5,8 @@ use noctune_cache::{
     ConnectRelayMode, cache_dir as default_cache_dir, connect_config_path, connect_secrets_path,
     normalize_relay_http_base, settings::sync_config_path,
 };
+use noctune_connect_proto::is_valid_remote_uncensor_url;
+use noctune_core::UncensorInheritanceMode;
 use serde::{Deserialize, Deserializer, Serialize};
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -139,6 +141,84 @@ impl<'de> Deserialize<'de> for SpeakerRelayMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SpeakerUncensorMode {
+    /// Inherit controller's Uncensor toggle, remote manifests, and catalog overrides (default)
+    #[default]
+    Inherit,
+    /// Force Uncensor always enabled locally using speaker's configured manifests
+    On,
+    /// Force Uncensor always disabled locally; ignore remote Uncensor policies
+    Off,
+}
+
+impl SpeakerUncensorMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Inherit => "inherit",
+            Self::On => "on",
+            Self::Off => "off",
+        }
+    }
+
+    pub fn to_core_mode(self) -> UncensorInheritanceMode {
+        match self {
+            Self::Inherit => UncensorInheritanceMode::Inherit,
+            Self::On => UncensorInheritanceMode::ForceOn,
+            Self::Off => UncensorInheritanceMode::ForceOff,
+        }
+    }
+}
+
+impl fmt::Display for SpeakerUncensorMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for SpeakerUncensorMode {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "inherit" | "auto" => Ok(Self::Inherit),
+            "on" | "true" | "force_on" => Ok(Self::On),
+            "off" | "false" | "force_off" => Ok(Self::Off),
+            other => bail!("unsupported uncensor mode '{other}' (expected inherit|on|off)"),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for SpeakerUncensorMode {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        <Self as FromStr>::from_str(&raw).map_err(serde::de::Error::custom)
+    }
+}
+
+fn validate_uncensor_manifests(urls: &[String]) -> Result<Vec<String>> {
+    let mut out = Vec::new();
+    for raw in urls {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !is_valid_remote_uncensor_url(trimmed) {
+            bail!(
+                "invalid uncensor manifest URL '{trimmed}' (expected valid http:// or https:// URL)"
+            );
+        }
+        if !out.iter().any(|u| u == trimmed) {
+            out.push(trimmed.to_string());
+        }
+    }
+    Ok(out)
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct SpeakerTomlConfig {
@@ -153,6 +233,9 @@ pub struct SpeakerTomlConfig {
     pub data_dir: Option<PathBuf>,
     pub relay_mode: Option<SpeakerRelayMode>,
     pub relay_url: Option<String>,
+    pub uncensor: Option<SpeakerUncensorMode>,
+    pub uncensor_manifests: Vec<String>,
+    pub local_audio_dir: Option<PathBuf>,
 }
 
 impl SpeakerTomlConfig {
@@ -194,6 +277,7 @@ impl SpeakerTomlConfig {
                 bail!("relay_mode = \"private\" requires a valid non-empty HTTP/WS relay_url");
             }
         }
+        validate_uncensor_manifests(&self.uncensor_manifests)?;
         Ok(())
     }
 }
@@ -211,6 +295,9 @@ pub struct RunCliOverrides {
     pub data_dir: Option<PathBuf>,
     pub relay_mode: Option<SpeakerRelayMode>,
     pub relay_url: Option<String>,
+    pub uncensor: Option<SpeakerUncensorMode>,
+    pub uncensor_manifests: Vec<String>,
+    pub local_audio_dir: Option<PathBuf>,
     pub headless_audio: bool,
 }
 
@@ -227,6 +314,9 @@ pub struct ResolvedRunConfig {
     pub data_dir: Option<PathBuf>,
     pub relay_mode: Option<SpeakerRelayMode>,
     pub relay_url: Option<String>,
+    pub uncensor: SpeakerUncensorMode,
+    pub uncensor_manifests: Vec<String>,
+    pub local_audio_dir: Option<PathBuf>,
     pub headless_audio: bool,
 }
 
@@ -244,6 +334,9 @@ impl Default for ResolvedRunConfig {
             data_dir: None,
             relay_mode: None,
             relay_url: None,
+            uncensor: SpeakerUncensorMode::Inherit,
+            uncensor_manifests: Vec::new(),
+            local_audio_dir: None,
             headless_audio: false,
         }
     }
@@ -314,6 +407,18 @@ impl ResolvedRunConfig {
             bail!("relay_mode = \"private\" requires a valid non-empty HTTP/WS relay_url");
         }
 
+        let uncensor = cli.uncensor.or(toml_cfg.uncensor).unwrap_or_default();
+        let raw_manifests = if !cli.uncensor_manifests.is_empty() {
+            &cli.uncensor_manifests
+        } else {
+            &toml_cfg.uncensor_manifests
+        };
+        let uncensor_manifests = validate_uncensor_manifests(raw_manifests)?;
+        let local_audio_dir = cli
+            .local_audio_dir
+            .clone()
+            .or_else(|| toml_cfg.local_audio_dir.clone());
+
         Ok(Self {
             name,
             audio_device,
@@ -326,6 +431,9 @@ impl ResolvedRunConfig {
             data_dir,
             relay_mode,
             relay_url,
+            uncensor,
+            uncensor_manifests,
+            local_audio_dir,
             headless_audio: cli.headless_audio,
         })
     }
@@ -546,5 +654,55 @@ relay_url = "https://relay.example.com"
             toml::from_str("relay_mode = \"private\"\nrelay_url = \"ws://127.0.0.1:8787/v1/ws\"")
                 .unwrap();
         assert!(priv_ok.validate().is_ok());
+
+        let bad_manifest: SpeakerTomlConfig =
+            toml::from_str(r#"uncensor_manifests = ["file:///etc/passwd"]"#).unwrap();
+        assert!(bad_manifest.validate().is_err());
+
+        let bad_mode = toml::from_str::<SpeakerTomlConfig>(r#"uncensor = "maybe""#);
+        assert!(bad_mode.is_err());
+
+        let unc_toml: SpeakerTomlConfig = toml::from_str(
+            r#"
+uncensor = "on"
+uncensor_manifests = ["https://example.com/list_v2.json", "http://127.0.0.1:8080/m.json"]
+local_audio_dir = "/srv/music/uncensor"
+"#,
+        )
+        .unwrap();
+        unc_toml.validate().unwrap();
+        let resolved = ResolvedRunConfig::resolve(&unc_toml, &RunCliOverrides::default()).unwrap();
+        assert_eq!(resolved.uncensor, SpeakerUncensorMode::On);
+        assert_eq!(
+            resolved.uncensor_manifests,
+            vec![
+                "https://example.com/list_v2.json",
+                "http://127.0.0.1:8080/m.json"
+            ]
+        );
+        assert_eq!(
+            resolved.local_audio_dir,
+            Some(PathBuf::from("/srv/music/uncensor"))
+        );
+
+        let cli_override = ResolvedRunConfig::resolve(
+            &unc_toml,
+            &RunCliOverrides {
+                uncensor: Some(SpeakerUncensorMode::Off),
+                uncensor_manifests: vec!["https://override.example/list.json".into()],
+                local_audio_dir: Some(PathBuf::from("/tmp/local-audio")),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(cli_override.uncensor, SpeakerUncensorMode::Off);
+        assert_eq!(
+            cli_override.uncensor_manifests,
+            vec!["https://override.example/list.json"]
+        );
+        assert_eq!(
+            cli_override.local_audio_dir,
+            Some(PathBuf::from("/tmp/local-audio"))
+        );
     }
 }

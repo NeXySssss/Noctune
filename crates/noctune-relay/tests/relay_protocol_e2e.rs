@@ -281,6 +281,7 @@ fn make_state_envelope(
         volume: 0.8,
         muted: false,
         speed_pitch: 1.0,
+        uncensor: None,
     };
     E2eEnvelope::seal(
         room.room_id(),

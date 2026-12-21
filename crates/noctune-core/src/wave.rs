@@ -356,6 +356,7 @@ impl PlayerCore {
                 title,
                 session_id: None,
                 continue_from_current: false,
+                uncensor: Some(self.build_connect_uncensor_policy()),
             });
             return;
         }
@@ -431,6 +432,7 @@ impl PlayerCore {
                 title: preset.name,
                 session_id: preset.session_id,
                 continue_from_current: false,
+                uncensor: Some(self.build_connect_uncensor_policy()),
             });
             return;
         }
@@ -521,6 +523,7 @@ impl PlayerCore {
                 title: String::new(),
                 session_id: None,
                 continue_from_current: true,
+                uncensor: Some(self.build_connect_uncensor_policy()),
             });
             return;
         }

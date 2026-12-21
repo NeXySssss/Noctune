@@ -1501,6 +1501,10 @@ impl PlayerCore {
 
     pub fn connect_transfer_to(&self, target_device_id: String) {
         self.record_user_action();
+        if self.playback_target().is_local() {
+            let local_state = self.build_connect_local_state();
+            self.connect.update_local_state(local_state);
+        }
         self.connect.transfer_playback(target_device_id);
     }
 
@@ -1588,29 +1592,43 @@ impl PlayerCore {
             None
         };
         let context = build_playback_context(&st, &self.active_playback_context.read());
+        let is_playing = st.is_playing;
+        let is_buffering = st.is_buffering;
+        let speed_pitch = if st.playback_speed.is_finite() && st.playback_speed > 0.0 {
+            st.playback_speed
+        } else {
+            1.0
+        };
+        let dj_enabled = st.dj_enabled;
+        let volume = st.volume;
+        let muted = st.muted;
+        let shuffle = st.shuffle;
+        let smart_shuffle = st.smart_shuffle;
+        let repeat = repeat_to_wire(st.repeat);
+        let queue_rev = st.queue_revision;
+        let current_track = st.current_track.as_ref().map(track_to_compact);
+        drop(st);
+        let uncensor = Some(self.build_connect_uncensor_policy());
         ConnectLocalState {
-            is_playing: st.is_playing,
-            is_buffering: st.is_buffering,
+            is_playing,
+            is_buffering,
             position_ms: pos_ms,
-            speed_pitch: if st.playback_speed.is_finite() && st.playback_speed > 0.0 {
-                st.playback_speed
-            } else {
-                1.0
-            },
-            dj_enabled: st.dj_enabled,
+            speed_pitch,
+            dj_enabled,
             dj_mixing: snap.dj_mixing,
             dj_next_item_id,
             dj_mix_progress: snap.dj_mix_progress,
-            volume: st.volume,
-            muted: st.muted,
-            shuffle: st.shuffle,
-            smart_shuffle: st.smart_shuffle,
-            repeat: repeat_to_wire(st.repeat),
-            queue_rev: st.queue_revision,
+            volume,
+            muted,
+            shuffle,
+            smart_shuffle,
+            repeat,
+            queue_rev,
             active_item_id,
-            current_track: st.current_track.as_ref().map(track_to_compact),
+            current_track,
             context,
             last_user_action_ms,
+            uncensor,
         }
     }
 
@@ -1619,16 +1637,9 @@ impl PlayerCore {
             return;
         }
         let local_state = self.build_connect_local_state();
-        let should_auto_claim = local_state.is_playing && {
-            let snap = self.connect.snapshot();
-            snap.connected && snap.active_device_id.is_none() && self.connect.playback_epoch() == 0
-        };
         *self.last_connect_state_pub.lock() = Some(Instant::now());
         *self.last_connect_clock_pub.lock() = Some(Instant::now());
         self.connect.update_local_state(local_state);
-        if should_auto_claim {
-            self.connect.listen_here();
-        }
     }
 
     pub(crate) fn publish_connect_clock(&self) {
@@ -1922,9 +1933,16 @@ impl PlayerCore {
             }
             ConnectEngineEvent::PrepareTransferPlayback {
                 transfer_id,
-                expected_playback_epoch: _,
+                expected_playback_epoch,
                 state,
             } => {
+                tracing::debug!(
+                    transfer_id,
+                    expected_playback_epoch,
+                    has_state = state.is_some(),
+                    has_uncensor = state.as_ref().and_then(|s| s.uncensor.as_ref()).is_some(),
+                    "Connect PrepareTransferPlayback"
+                );
                 let me = self.clone();
                 self.rt_handle.spawn(async move {
                     me.prepare_transfer_playback(transfer_id, state).await;
@@ -1961,8 +1979,9 @@ impl PlayerCore {
             }
             ConnectEngineEvent::TransferAborted {
                 transfer_id,
-                reason: _,
+                reason,
             } => {
+                tracing::warn!(transfer_id, reason = %reason, "Connect 2PC transfer aborted");
                 let mut prep = self.prepared_transfer.write();
                 if prep.as_ref().is_some_and(|p| p.transfer_id == transfer_id) {
                     *prep = None;
@@ -2150,6 +2169,10 @@ impl PlayerCore {
             self.connect
                 .abort_transfer_prepare(transfer_id, format!("audio_device_unavailable: {err}"));
             return;
+        }
+
+        if let Some(policy) = state.as_ref().and_then(|s| s.uncensor.clone()) {
+            let _ = self.apply_inherited_uncensor_policy(policy, true).await;
         }
 
         let target_track = state
@@ -2953,7 +2976,11 @@ impl PlayerCore {
                 smart_shuffle,
                 dj_mix,
                 context,
+                uncensor,
             } => {
+                if let Some(policy) = uncensor {
+                    let _ = self.apply_inherited_uncensor_policy(policy, true).await;
+                }
                 let keep_rotor = matches!(context, PlaybackContext::MyWave { .. });
                 let (converted, eff_start) = if !track_ids.is_empty() {
                     let len = track_ids.len();
@@ -3120,7 +3147,11 @@ impl PlayerCore {
                 title,
                 session_id,
                 continue_from_current,
+                uncensor,
             } => {
+                if let Some(policy) = uncensor {
+                    let _ = self.apply_inherited_uncensor_policy(policy, true).await;
+                }
                 if continue_from_current {
                     self.continue_wave_from_current_track_local().await;
                 } else {
@@ -3137,6 +3168,16 @@ impl PlayerCore {
                     return;
                 }
                 self.toggle_like_track_local(tr).await;
+            }
+            RemotePlaybackCmd::SetUncensor { policy } => {
+                let changed = self.apply_inherited_uncensor_policy(policy, true).await;
+                if changed {
+                    let cur_id = self.state.read().current_track.as_ref().map(|t| t.id.clone());
+                    if let Some(tid) = cur_id {
+                        self.reload_current_track_if_matching(&tid);
+                    }
+                    self.publish_connect_state();
+                }
             }
         }
         self.push_mpris_now().await;
@@ -3597,6 +3638,7 @@ mod tests {
             volume: 0.72,
             muted: false,
             speed_pitch: 1.0,
+            uncensor: None,
         });
         let snap = core.playback_clock_snapshot();
         assert!(snap.is_playing);
@@ -3721,8 +3763,16 @@ mod tests {
 
         // 20 tracks: inline full metadata, zero track_ids needed
         let t20 = make_tracks(20);
-        let (cmd20, bulk20) =
-            build_remote_play_track_list(&t20, 7, false, false, false, PlaybackContext::None, 1);
+        let (cmd20, bulk20) = build_remote_play_track_list(
+            &t20,
+            7,
+            false,
+            false,
+            false,
+            PlaybackContext::None,
+            1,
+            None,
+        );
         assert!(bulk20.is_none());
         assert!(serde_json::to_vec(&cmd20).unwrap().len() <= 44 * 1024);
         match cmd20 {
@@ -3743,8 +3793,16 @@ mod tests {
 
         // 200 tracks at index 120: windowed [-10..+30] (41 tracks) + 200 track_ids, <= 44 KiB
         let t200 = make_tracks(200);
-        let (cmd200, bulk200) =
-            build_remote_play_track_list(&t200, 120, false, false, false, PlaybackContext::None, 2);
+        let (cmd200, bulk200) = build_remote_play_track_list(
+            &t200,
+            120,
+            false,
+            false,
+            false,
+            PlaybackContext::None,
+            2,
+            None,
+        );
         assert!(bulk200.is_none());
         assert!(serde_json::to_vec(&cmd200).unwrap().len() <= 44 * 1024);
         match cmd200 {
@@ -3774,6 +3832,7 @@ mod tests {
             true,
             PlaybackContext::None,
             9,
+            None,
         );
         assert!(serde_json::to_vec(&cmd1500).unwrap().len() <= 44 * 1024);
         match cmd1500 {

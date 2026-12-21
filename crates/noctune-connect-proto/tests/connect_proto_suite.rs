@@ -1326,3 +1326,128 @@ fn t11_spake2_nc_prefix_normalization_and_handshake() {
     assert_eq!(*host_keys.kcb, *joiner_keys.kcb);
     assert_eq!(host_keys.transcript, joiner_keys.transcript);
 }
+
+#[test]
+fn t12_connect_uncensor_policy_sanitization_and_backward_compat() {
+    use std::collections::BTreeMap;
+
+    // 1. Sanitization strips file://, bare paths, ftp://, empty host, whitespace, and enforces caps
+    let mut raw_urls = vec![
+        "https://example.com/list_v2.json".to_string(),
+        "  https://example.com/list_v2.json  ".to_string(), // duplicate after trim
+        "http://127.0.0.1:8080/local.json".to_string(),
+        "file:///etc/passwd".to_string(),
+        "/home/user/list_v2.json".to_string(),
+        r"C:\Users\alice\list_v2.json".to_string(),
+        "ftp://example.com/list.json".to_string(),
+        "https:///etc/passwd".to_string(),
+        "https://bad host.com/list.json".to_string(),
+        format!("https://example.com/{}", "a".repeat(MAX_CONNECT_UNCENSOR_URL_BYTES)),
+    ];
+    for i in 0..30 {
+        raw_urls.push(format!("https://cdn.example.com/m{i}.json"));
+    }
+
+    let mut raw_overrides = BTreeMap::new();
+    raw_overrides.insert("100".to_string(), "200".to_string());
+    raw_overrides.insert("bad/path".to_string(), "300".to_string());
+    raw_overrides.insert("400".to_string(), r"C:\evil.flac".to_string());
+    raw_overrides.insert("".to_string(), "500".to_string());
+    for i in 0..80 {
+        raw_overrides.insert(format!("tr_{i:03}"), format!("exp_{i:03}"));
+    }
+
+    let policy = ConnectUncensorPolicy {
+        enabled: true,
+        manifest_urls: raw_urls,
+        track_overrides: raw_overrides,
+    };
+    let clean = policy.sanitized();
+    assert!(clean.enabled);
+    assert_eq!(clean.manifest_urls.len(), MAX_CONNECT_UNCENSOR_MANIFEST_URLS);
+    assert_eq!(clean.manifest_urls[0], "https://example.com/list_v2.json");
+    assert_eq!(clean.manifest_urls[1], "http://127.0.0.1:8080/local.json");
+    assert!(clean.manifest_urls.iter().all(|u| {
+        (u.starts_with("http://") || u.starts_with("https://"))
+            && !u.contains("passwd")
+            && !u.contains("alice")
+    }));
+    assert_eq!(clean.track_overrides.len(), MAX_CONNECT_UNCENSOR_OVERRIDES);
+    assert_eq!(clean.track_overrides.get("100").map(String::as_str), Some("200"));
+    assert!(!clean.track_overrides.contains_key("bad/path"));
+    assert!(!clean.track_overrides.contains_key("400"));
+
+    // 2. Roundtrip SetUncensor, PlayTrackList, StartWave, and StateSnapshot with uncensor policy
+    let small_policy = ConnectUncensorPolicy {
+        enabled: true,
+        manifest_urls: vec!["https://example.com/list_v2.json".to_string()],
+        track_overrides: BTreeMap::from([("12345".to_string(), "99999".to_string())]),
+    };
+    let set_cmd = RemotePlaybackCmd::SetUncensor {
+        policy: small_policy.clone(),
+    };
+    let set_json = serde_json::to_string(&set_cmd).expect("serialize SetUncensor");
+    assert_eq!(
+        serde_json::from_str::<RemotePlaybackCmd>(&set_json).expect("deserialize SetUncensor"),
+        set_cmd
+    );
+
+    // 3. Backward-compatible deserialization of legacy v0.8.7-beta/beta2 JSON lacking `uncensor`
+    let legacy_play_json = r#"{
+        "cmd": "play_track_list",
+        "tracks": [],
+        "start_index": 0,
+        "shuffle": false,
+        "smart_shuffle": false,
+        "dj_mix": false,
+        "context": { "context_kind": "none" }
+    }"#;
+    let legacy_play: RemotePlaybackCmd =
+        serde_json::from_str(legacy_play_json).expect("legacy PlayTrackList deserializes");
+    assert!(matches!(
+        legacy_play,
+        RemotePlaybackCmd::PlayTrackList { uncensor: None, .. }
+    ));
+
+    let legacy_wave_json = r#"{
+        "cmd": "start_wave",
+        "seeds": ["user:onyourwave"],
+        "title": "Моя волна",
+        "session_id": null,
+        "continue_from_current": false
+    }"#;
+    let legacy_wave: RemotePlaybackCmd =
+        serde_json::from_str(legacy_wave_json).expect("legacy StartWave deserializes");
+    assert!(matches!(
+        legacy_wave,
+        RemotePlaybackCmd::StartWave { uncensor: None, .. }
+    ));
+
+    let legacy_snap_json = r#"{
+        "type": "state_snapshot",
+        "cmd_id": "0102030405060708090a0b0c0d0e0f10",
+        "clock": {
+            "anchor_pos_ms": 12000,
+            "anchor_server_ms": 1700000000000,
+            "rate": 1.0,
+            "state": { "kind": "playing" }
+        },
+        "queue_rev": 3,
+        "active_item_id": null,
+        "current_track": null,
+        "context": { "context_kind": "none" },
+        "shuffle": false,
+        "smart_shuffle": false,
+        "repeat": "none",
+        "dj_enabled": false,
+        "volume": 0.75,
+        "muted": false,
+        "speed_pitch": 1.0
+    }"#;
+    let legacy_snap: E2ePayload =
+        serde_json::from_str(legacy_snap_json).expect("legacy StateSnapshot deserializes");
+    assert!(matches!(
+        legacy_snap,
+        E2ePayload::StateSnapshot { uncensor: None, .. }
+    ));
+}

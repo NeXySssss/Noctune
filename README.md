@@ -283,6 +283,9 @@ noctune-speaker unpair
 - `--idle-release-secs` / `idle_release_secs` — пауза/простой в секундах до автоматического освобождения ALSA/PipeWire-потока (по умолчанию `30`, `0` — держать устройство открытым всегда). При новом `Play` или 2PC-переносе аудиовыход мгновенно открывается заново.
 - `--cache-mb` / `cache_mb` (по умолчанию `300`) и `--cache-dir` / `cache_dir` — размер и путь кольцевого потокового кэша.
 - `--relay-mode` / `relay_mode` (`official`, `community`, `private`) и `--relay-url` / `relay_url` — выбор координатора/релея (для `private` URL обязателен).
+- `--uncensor` / `uncensor` — политика модуля **«Оригинальные и Explicit версии»** (`inherit` по умолчанию — наследует включение модуля, удалённые HTTP(S)-базы подмен и ручные подмены по каталогу с управляющего клиента без изменения локального `settings.json`; `on` — всегда включён локально; `off` — всегда выключен, игнорирует удалённые политики).
+- `--uncensor-manifest` / `uncensor_manifests` — дополнительные удалённые HTTP(S)-ссылки на манифесты `list_v2.json` (флаг CLI можно указывать несколько раз).
+- `--local-audio-dir` / `local_audio_dir` — локальная папка с файлами `<track_id>.{flac,wav,mp3,m4a,ogg,opus}` для локальных подмен на самой колонке (пути с файловой системы никогда не передаются по сети Connect).
 - `--headless-audio` — программный null-аудиовыход (удобно для CI и проверки без звуковой карты).
 
 В `noctune-speaker.example.toml` поля `name` и `relay_mode` по умолчанию закомментированы, чтобы `run --config` не перезаписывал настройки, сохранённые командой `pair --qr` или `pair --name` (раскомментируйте их только если хотите принудительно переопределить значения из `connect_config.json`):
@@ -295,6 +298,9 @@ volume = 70
 max_volume = 100
 idle_release_secs = 30
 cache_mb = 300
+uncensor = "inherit"
+# uncensor_manifests = ["https://example.com/list_v2.json"]
+# local_audio_dir = "/var/lib/noctune-speaker/local_audio"
 # relay_mode = "official"
 # relay_url = "https://noctune.advansednx.ru"
 ```

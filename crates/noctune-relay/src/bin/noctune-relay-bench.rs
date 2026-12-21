@@ -1094,6 +1094,7 @@ async fn run_virtual_device(dev: VirtualDevice, ctx: Arc<BenchContext>) {
                         volume: 0.85,
                         muted: false,
                         speed_pitch: 1.0,
+                        uncensor: None,
                     };
                     if let Ok(env) = E2eEnvelope::seal(
                         dev.room.room_id,

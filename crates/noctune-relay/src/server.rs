@@ -1477,6 +1477,7 @@ mod tests {
             volume: 0.9,
             muted: false,
             speed_pitch: 1.0,
+            uncensor: None,
         };
         let snap_env = noctune_connect_proto::E2eEnvelope::seal(
             room.room_id(),
@@ -1612,6 +1613,7 @@ mod tests {
             volume: 1.0,
             muted: false,
             speed_pitch: 1.0,
+            uncensor: None,
         };
         let snap_env = noctune_connect_proto::E2eEnvelope::seal(
             room.room_id(),

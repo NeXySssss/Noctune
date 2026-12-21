@@ -4,7 +4,7 @@ use noctune_audio::list_output_devices;
 use noctune_speaker::{
     LoginMethod, PairOptions, PairSource, ResolvedRunConfig, RunCliOverrides, ShutdownListener,
     SpeakerDaemon, SpeakerDaemonOptions, SpeakerQuality, SpeakerRelayMode, SpeakerTomlConfig,
-    login, pair_speaker, speaker_status, unpair_speaker,
+    SpeakerUncensorMode, login, pair_speaker, speaker_status, unpair_speaker,
 };
 use serde::Serialize;
 use std::path::PathBuf;
@@ -150,6 +150,18 @@ struct RunArgs {
     /// Custom relay HTTP/WS URL
     #[arg(long, value_name = "URL")]
     relay_url: Option<String>,
+
+    /// Uncensor (Original & Explicit versions) policy: inherit from controller (default), force on, or force off
+    #[arg(long, value_enum)]
+    uncensor: Option<SpeakerUncensorMode>,
+
+    /// Remote HTTP(S) Uncensor replacement manifest URL (repeatable)
+    #[arg(long = "uncensor-manifest", value_name = "URL")]
+    uncensor_manifests: Vec<String>,
+
+    /// Local directory with `<track_id>.{flac,wav,mp3,m4a,ogg,opus}` uncensored audio overrides
+    #[arg(long, value_name = "PATH")]
+    local_audio_dir: Option<PathBuf>,
 
     /// Use deterministic null audio sink instead of ALSA/PipeWire hardware
     #[arg(long)]
@@ -314,6 +326,9 @@ async fn main() -> Result<()> {
                     data_dir: cli.data_dir,
                     relay_mode: args.relay_mode,
                     relay_url: args.relay_url,
+                    uncensor: args.uncensor,
+                    uncensor_manifests: args.uncensor_manifests,
+                    local_audio_dir: args.local_audio_dir,
                     headless_audio: args.headless_audio,
                 },
             )?;
@@ -324,6 +339,8 @@ async fn main() -> Result<()> {
                 max_volume = resolved.max_volume,
                 idle_release_secs = resolved.idle_release_secs,
                 cache_mb = resolved.cache_mb,
+                uncensor = %resolved.uncensor,
+                uncensor_manifests = resolved.uncensor_manifests.len(),
                 headless_audio = resolved.headless_audio,
                 "Starting noctune-speaker daemon"
             );
@@ -373,6 +390,14 @@ mod tests {
             "15",
             "--cache-mb",
             "256",
+            "--uncensor",
+            "on",
+            "--uncensor-manifest",
+            "https://example.com/list_v2.json",
+            "--uncensor-manifest",
+            "https://example.com/extra.json",
+            "--local-audio-dir",
+            "/srv/music/uncensor",
             "--headless-audio",
         ])
         .unwrap();
@@ -392,6 +417,18 @@ mod tests {
                 assert_eq!(r.max_volume, Some(80));
                 assert_eq!(r.idle_release_secs, Some(15));
                 assert_eq!(r.cache_mb, Some(256));
+                assert_eq!(r.uncensor, Some(SpeakerUncensorMode::On));
+                assert_eq!(
+                    r.uncensor_manifests,
+                    vec![
+                        "https://example.com/list_v2.json",
+                        "https://example.com/extra.json"
+                    ]
+                );
+                assert_eq!(
+                    r.local_audio_dir,
+                    Some(PathBuf::from("/srv/music/uncensor"))
+                );
                 assert!(r.headless_audio);
             }
             other => panic!("unexpected command: {other:?}"),

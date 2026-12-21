@@ -31,7 +31,7 @@ pub use diagnostics::SavedDebugReport;
 pub use jam::{JamIncomingEvent, JamRole, JamSnapshot, JamTransport, JamWireMessage};
 pub use library::{DeviceLoginPoll, MagicQrLoginPoll};
 pub use noctune_cache::{ConnectConfig, ConnectRelayMode, ConnectSecretsBlob};
-pub use noctune_connect_proto::{DeviceKind, PubKey32};
+pub use noctune_connect_proto::{ConnectUncensorPolicy, DeviceKind, PubKey32};
 pub use stats::{ListeningStatsReport, TopArtistStat, TopTrackStat};
 pub use sync::{generate_nostr_sync_key, CloudSyncStatus, SyncOutcome};
 pub use types::{
@@ -111,6 +111,21 @@ pub struct PlayerCoreConnectOverride {
     pub persist_to_disk: bool,
 }
 
+/// Controls how a device resolves its effective Uncensor ("Original & Explicit versions")
+/// policy when receiving Noctune Connect playback transfers or remote playback commands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UncensorInheritanceMode {
+    /// Default: inherit controller Uncensor toggle, remote HTTP(S) manifest URLs,
+    /// and catalog track overrides in memory (never mutating local `settings.json`).
+    #[default]
+    Inherit,
+    /// Always keep Uncensor enabled locally using this device's own configuration;
+    /// ignore remote controller disable or manifest overrides.
+    ForceOn,
+    /// Always keep Uncensor disabled locally; ignore remote Uncensor policies completely.
+    ForceOff,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct PlayerCoreOptions {
     pub bus_suffix: Option<String>,
@@ -125,6 +140,9 @@ pub struct PlayerCoreOptions {
     pub stream_cache_max_bytes: Option<u64>,
     pub connect_override: Option<PlayerCoreConnectOverride>,
     pub isolated_dir: Option<PathBuf>,
+    pub uncensor_mode: UncensorInheritanceMode,
+    pub uncensor_manifest_urls: Vec<String>,
+    pub local_audio_dir: Option<PathBuf>,
 }
 
 pub struct PlayerCore {
@@ -171,6 +189,10 @@ pub struct PlayerCore {
     uncensor_cache: Arc<RwLock<HashMap<String, Option<Track>>>>,
     uncensor_manifest: Arc<RwLock<Option<uncensor::ReplacementManifest>>>,
     uncensor_manifest_gen: Arc<std::sync::atomic::AtomicU64>,
+    uncensor_mode: UncensorInheritanceMode,
+    configured_uncensor_manifests: Vec<String>,
+    inherited_uncensor_policy: Arc<RwLock<Option<ConnectUncensorPolicy>>>,
+    loaded_uncensor_manifest_urls: Arc<RwLock<Vec<String>>>,
     sleep_fade_orig_vol: Arc<RwLock<Option<f32>>>,
     unshuffled_queue: Arc<RwLock<Option<Vec<Track>>>>,
     sync_config: Arc<RwLock<CloudSyncConfig>>,
@@ -310,6 +332,22 @@ impl PlayerCore {
         let locked_quality = opts.locked_quality;
         if let Some(q) = locked_quality {
             settings.quality = q;
+        }
+        let uncensor_mode = opts.uncensor_mode;
+        let mut configured_uncensor_manifests = Vec::new();
+        for raw_url in &opts.uncensor_manifest_urls {
+            let trimmed = raw_url.trim();
+            if !trimmed.is_empty()
+                && !configured_uncensor_manifests.iter().any(|u| u == trimmed)
+            {
+                configured_uncensor_manifests.push(trimmed.to_string());
+            }
+        }
+        if let Some(ref local_dir) = opts.local_audio_dir {
+            let dir_str = local_dir.to_string_lossy().trim().to_string();
+            if !dir_str.is_empty() {
+                settings.modules.local_audio_dir = dir_str;
+            }
         }
         let max_volume = opts
             .max_volume
@@ -624,6 +662,10 @@ impl PlayerCore {
             uncensor_cache: Arc::new(RwLock::new(HashMap::new())),
             uncensor_manifest: Arc::new(RwLock::new(None)),
             uncensor_manifest_gen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            uncensor_mode,
+            configured_uncensor_manifests,
+            inherited_uncensor_policy: Arc::new(RwLock::new(None)),
+            loaded_uncensor_manifest_urls: Arc::new(RwLock::new(Vec::new())),
             sleep_fade_orig_vol: Arc::new(RwLock::new(None)),
             unshuffled_queue: Arc::new(RwLock::new(None)),
             sync_config: Arc::new(RwLock::new(sync_cfg)),
@@ -666,15 +708,8 @@ impl PlayerCore {
             pending_remote_play_manifest: Arc::new(RwLock::new(None)),
         });
 
-        // Background task 0b: Preload user-configured replacement manifests if enabled
-        if core.state.read().settings.modules.prefer_original_tracks
-            && !core
-                .state
-                .read()
-                .settings
-                .modules
-                .effective_uncensor_manifest_urls()
-                .is_empty()
+        // Background task 0b: Preload configured replacement manifests if uncensor is enabled
+        if core.effective_uncensor_enabled() && !core.effective_uncensor_manifest_urls().is_empty()
         {
             let core_man = core.clone();
             tokio::spawn(async move {

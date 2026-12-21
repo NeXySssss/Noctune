@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
@@ -128,6 +128,95 @@ impl TransferProof {
     }
 }
 
+pub const MAX_CONNECT_UNCENSOR_MANIFEST_URLS: usize = 16;
+pub const MAX_CONNECT_UNCENSOR_URL_BYTES: usize = 2048;
+pub const MAX_CONNECT_UNCENSOR_OVERRIDES: usize = 64;
+pub const MAX_CONNECT_UNCENSOR_ID_BYTES: usize = 128;
+
+/// Returns `true` if `raw` is a syntactically safe remote `http://` or `https://` URL
+/// suitable for syncing over Noctune Connect (strictly rejects `file://` and local paths).
+pub fn is_valid_remote_uncensor_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_CONNECT_UNCENSOR_URL_BYTES {
+        return false;
+    }
+    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return false;
+    }
+    let Some(scheme_end) = trimmed.find("://") else {
+        return false;
+    };
+    let scheme = &trimmed[..scheme_end];
+    if !(scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")) {
+        return false;
+    }
+    let rest = &trimmed[scheme_end + 3..];
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('\\') || authority.starts_with(':') {
+        return false;
+    }
+    let host_port = authority.rsplit('@').next().unwrap_or("");
+    !(host_port.is_empty() || host_port.starts_with(':'))
+}
+
+/// Returns `true` if `raw` is a bounded catalog track identifier (never a filesystem path).
+pub fn is_valid_catalog_track_id(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    !trimmed.is_empty()
+        && trimmed.len() <= MAX_CONNECT_UNCENSOR_ID_BYTES
+        && !trimmed
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || c == '/' || c == '\\')
+}
+
+/// Sanitized controller Uncensor ("Original & Explicit versions") policy exchanged inside
+/// E2E Connect payloads so target players (e.g. `noctune-speaker`) inherit the controller's
+/// uncensor toggle, remote HTTP(S) replacement manifests, and Yandex catalog overrides
+/// without ever sending or accepting local filesystem paths.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConnectUncensorPolicy {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub manifest_urls: Vec<String>,
+    #[serde(default)]
+    pub track_overrides: BTreeMap<String, String>,
+}
+
+impl ConnectUncensorPolicy {
+    /// Produce a strictly validated copy: only `http(s)://` manifest URLs (deduplicated,
+    /// max 16, max 2048 bytes each) and valid catalog track IDs (max 64, max 128 bytes each).
+    pub fn sanitized(&self) -> Self {
+        let mut manifest_urls = Vec::new();
+        let mut seen_urls = HashSet::new();
+        for raw in &self.manifest_urls {
+            let trimmed = raw.trim();
+            if is_valid_remote_uncensor_url(trimmed) && seen_urls.insert(trimmed.to_string()) {
+                manifest_urls.push(trimmed.to_string());
+                if manifest_urls.len() >= MAX_CONNECT_UNCENSOR_MANIFEST_URLS {
+                    break;
+                }
+            }
+        }
+        let mut track_overrides = BTreeMap::new();
+        for (src, dst) in &self.track_overrides {
+            let k = src.trim();
+            let v = dst.trim();
+            if is_valid_catalog_track_id(k) && is_valid_catalog_track_id(v) {
+                track_overrides.insert(k.to_string(), v.to_string());
+                if track_overrides.len() >= MAX_CONNECT_UNCENSOR_OVERRIDES {
+                    break;
+                }
+            }
+        }
+        Self {
+            enabled: self.enabled,
+            manifest_urls,
+            track_overrides,
+        }
+    }
+}
+
 /// Remote playback facade commands forwarded encrypted over `CommandCritical`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
@@ -171,6 +260,8 @@ pub enum RemotePlaybackCmd {
         smart_shuffle: bool,
         dj_mix: bool,
         context: PlaybackContext,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        uncensor: Option<ConnectUncensorPolicy>,
     },
     JumpToQueueItem {
         queue_item_id: u64,
@@ -204,10 +295,15 @@ pub enum RemotePlaybackCmd {
         title: String,
         session_id: Option<String>,
         continue_from_current: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        uncensor: Option<ConnectUncensorPolicy>,
     },
     LikeTrack {
         track: CompactTrackMeta,
         liked: Option<bool>,
+    },
+    SetUncensor {
+        policy: ConnectUncensorPolicy,
     },
 }
 
@@ -230,6 +326,8 @@ pub enum E2ePayload {
         volume: f32,
         muted: bool,
         speed_pitch: f32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        uncensor: Option<ConnectUncensorPolicy>,
     },
     ClockSync {
         #[serde(with = "serde_util::hex16")]
@@ -581,6 +679,7 @@ mod tests {
                     kind: 3,
                     title: "Large Playlist".to_string(),
                 },
+                uncensor: None,
             },
         };
         let env = E2eEnvelope::seal(room.room_id(), &key, dev.device_pk, 1, 1, &payload).unwrap();

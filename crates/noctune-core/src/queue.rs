@@ -6,9 +6,11 @@ use std::sync::Arc;
 use noctune_api::Track;
 use noctune_audio::AudioCommand;
 use noctune_connect_proto::{
-    PlaybackContext, QueueDelta, QueueDeltaOp, QueueItemRef, RemotePlaybackCmd,
+    ConnectUncensorPolicy, PlaybackContext, QueueDelta, QueueDeltaOp, QueueItemRef,
+    RemotePlaybackCmd,
 };
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn build_remote_play_track_list(
     tracks: &[Track],
     start_index: usize,
@@ -17,6 +19,7 @@ pub(crate) fn build_remote_play_track_list(
     dj_mix: bool,
     context: PlaybackContext,
     manifest_rev: u64,
+    uncensor: Option<ConnectUncensorPolicy>,
 ) -> (
     RemotePlaybackCmd,
     Option<(noctune_connect_proto::QueueManifest, noctune_connect_proto::QueueWindow)>,
@@ -38,6 +41,7 @@ pub(crate) fn build_remote_play_track_list(
             smart_shuffle,
             dj_mix,
             context: context.clone(),
+            uncensor: uncensor.clone(),
         };
         if serde_json::to_vec(&cmd).is_ok_and(|b| b.len() <= MAX_PLAY_TRACK_LIST_BYTES) {
             return (cmd, None);
@@ -60,6 +64,7 @@ pub(crate) fn build_remote_play_track_list(
             smart_shuffle,
             dj_mix,
             context: context.clone(),
+            uncensor: uncensor.clone(),
         };
         if serde_json::to_vec(&cmd).is_ok_and(|b| b.len() <= MAX_PLAY_TRACK_LIST_BYTES) {
             return (cmd, None);
@@ -76,6 +81,7 @@ pub(crate) fn build_remote_play_track_list(
         smart_shuffle,
         dj_mix,
         context: context.clone(),
+        uncensor: uncensor.clone(),
     };
     if !serde_json::to_vec(&cmd).is_ok_and(|b| b.len() <= MAX_PLAY_TRACK_LIST_BYTES)
         && let Some(cur) = tracks.get(clamped_start)
@@ -89,6 +95,7 @@ pub(crate) fn build_remote_play_track_list(
             smart_shuffle,
             dj_mix,
             context: context.clone(),
+            uncensor,
         };
     }
 
@@ -196,6 +203,7 @@ impl PlayerCore {
         context: PlaybackContext,
     ) {
         let next_rev = self.state.read().queue_revision.saturating_add(1).max(1);
+        let uncensor = Some(self.build_connect_uncensor_policy());
         let (cmd, bulk_opt) = build_remote_play_track_list(
             tracks,
             start_index,
@@ -204,6 +212,7 @@ impl PlayerCore {
             dj_mix,
             context,
             next_rev,
+            uncensor,
         );
         self.send_remote_cmd(cmd);
         if let Some((manifest, window)) = bulk_opt {

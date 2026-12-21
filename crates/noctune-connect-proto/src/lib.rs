@@ -81,7 +81,12 @@ pub use crypto::{
     unwrap_group_key, verify_auth_challenge, verify_recovery_claim, verify_sync_wrapped_keys,
     wrap_group_key_for_device, wrap_group_key_for_devices,
 };
-pub use envelope::{E2eEnvelope, E2eMsgKind, E2ePayload, Lane, RemotePlaybackCmd, TransferProof};
+pub use envelope::{
+    ConnectUncensorPolicy, E2eEnvelope, E2eMsgKind, E2ePayload, Lane,
+    MAX_CONNECT_UNCENSOR_ID_BYTES, MAX_CONNECT_UNCENSOR_MANIFEST_URLS,
+    MAX_CONNECT_UNCENSOR_OVERRIDES, MAX_CONNECT_UNCENSOR_URL_BYTES, RemotePlaybackCmd,
+    TransferProof, is_valid_catalog_track_id, is_valid_remote_uncensor_url,
+};
 pub use pairing::{
     ConnectPairingUri, PairingBundle, encode_connect_pairing_uri, parse_connect_pairing_uri,
 };

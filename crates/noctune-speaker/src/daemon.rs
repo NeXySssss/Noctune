@@ -179,6 +179,9 @@ impl SpeakerDaemon {
             stream_cache_max_bytes: Some(opts.config.stream_cache_max_bytes()),
             connect_override,
             isolated_dir: opts.isolated_dir.clone(),
+            uncensor_mode: opts.config.uncensor.to_core_mode(),
+            uncensor_manifest_urls: opts.config.uncensor_manifests.clone(),
+            local_audio_dir: opts.config.local_audio_dir.clone(),
         };
 
         let (core, notify_rx) = PlayerCore::start_with_options(player_opts)

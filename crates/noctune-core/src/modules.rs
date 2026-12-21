@@ -11,7 +11,7 @@ use uuid::Uuid;
 use noctune_api::Track;
 use noctune_audio::{AudioCommand, DjConfig, DjSetMode, DjTransitionStyle};
 use noctune_cache::{ModulesConfig, NoctuneBackup, TrackBookmark};
-use noctune_connect_proto::RemotePlaybackCmd;
+use noctune_connect_proto::{ConnectUncensorPolicy, RemotePlaybackCmd};
 
 pub(crate) fn clear_uncensor_ui_state(st: &mut PlayerUiState) {
     st.uncensor_manifest_count = 0;
@@ -35,13 +35,19 @@ impl PlayerCore {
     /// Mutate and persist `settings.modules` atomically, notifying listeners and
     /// lazily loading/releasing module memory caches when modules are toggled.
     pub fn mutate_modules(&self, f: impl FnOnce(&mut ModulesConfig)) {
-        let (tagify_before, tagify_after, uncensor_before, uncensor_after) = {
+        let (tagify_before, tagify_after, uncensor_before, uncensor_after, uncensor_changed) = {
             let mut st = self.state.write();
             let before_tagify = st.settings.modules.tagify;
             let before_uncensor = st.settings.modules.prefer_original_tracks;
+            let before_urls = st.settings.modules.effective_uncensor_manifest_urls();
+            let before_overrides = st.settings.modules.uncensor_track_overrides.clone();
             f(&mut st.settings.modules);
             let after_tagify = st.settings.modules.tagify;
             let after_uncensor = st.settings.modules.prefer_original_tracks;
+            let after_urls = st.settings.modules.effective_uncensor_manifest_urls();
+            let changed_uncensor = before_uncensor != after_uncensor
+                || before_urls != after_urls
+                || before_overrides != st.settings.modules.uncensor_track_overrides;
             if before_tagify && !after_tagify {
                 st.track_tags.clear();
                 st.track_tags.shrink_to_fit();
@@ -64,7 +70,13 @@ impl PlayerCore {
                 }
             }
             let _ = st.settings.save();
-            (before_tagify, after_tagify, before_uncensor, after_uncensor)
+            (
+                before_tagify,
+                after_tagify,
+                before_uncensor,
+                after_uncensor,
+                changed_uncensor,
+            )
         };
         if !tagify_before && tagify_after {
             let tags = self.cache.load_all_tags();
@@ -80,9 +92,13 @@ impl PlayerCore {
             c.clear();
             c.shrink_to_fit();
             *self.uncensor_manifest.write() = None;
+            self.loaded_uncensor_manifest_urls.write().clear();
         }
         if uncensor_before != uncensor_after {
             self.clear_preload_sync();
+        }
+        if uncensor_changed {
+            self.sync_local_uncensor_change_to_connect();
         }
         self.sync_audio_spectrum_needed();
         self.mark_sync_dirty();
@@ -675,7 +691,10 @@ impl PlayerCore {
         });
     }
 
-    fn reload_current_track_if_matching(self: &Arc<Self>, track_id: &str) {
+    pub(crate) fn reload_current_track_if_matching(self: &Arc<Self>, track_id: &str) {
+        if self.playback_target().is_remote() {
+            return;
+        }
         let reload_info = {
             let st = self.state.read();
             let is_cur = st
@@ -708,6 +727,271 @@ impl PlayerCore {
                 }
             });
         }
+    }
+
+    /// Effective Uncensor toggle taking `uncensor_mode` (`Inherit` / `ForceOn` / `ForceOff`)
+    /// and any in-memory Connect-inherited policy into account.
+    pub fn effective_uncensor_enabled(&self) -> bool {
+        match self.uncensor_mode {
+            crate::UncensorInheritanceMode::ForceOff => false,
+            crate::UncensorInheritanceMode::ForceOn => true,
+            crate::UncensorInheritanceMode::Inherit => {
+                if let Some(ref inherited) = *self.inherited_uncensor_policy.read() {
+                    inherited.enabled
+                } else {
+                    self.state.read().settings.modules.prefer_original_tracks
+                }
+            }
+        }
+    }
+
+    /// Effective Uncensor manifest URLs (remote HTTP(S) or configured local manifests),
+    /// respecting `uncensor_mode` and any in-memory Connect-inherited policy.
+    pub fn effective_uncensor_manifest_urls(&self) -> Vec<String> {
+        let append_unique = |out: &mut Vec<String>, iter: &[String]| {
+            for raw in iter {
+                let t = raw.trim();
+                if !t.is_empty() && !out.iter().any(|existing| existing == t) {
+                    out.push(t.to_string());
+                }
+            }
+        };
+        match self.uncensor_mode {
+            crate::UncensorInheritanceMode::ForceOff => Vec::new(),
+            crate::UncensorInheritanceMode::ForceOn => {
+                let mut out = Vec::new();
+                append_unique(&mut out, &self.configured_uncensor_manifests);
+                let local = self
+                    .state
+                    .read()
+                    .settings
+                    .modules
+                    .effective_uncensor_manifest_urls();
+                append_unique(&mut out, &local);
+                out
+            }
+            crate::UncensorInheritanceMode::Inherit => {
+                if let Some(ref inherited) = *self.inherited_uncensor_policy.read() {
+                    if !inherited.enabled {
+                        return Vec::new();
+                    }
+                    let mut out = Vec::new();
+                    append_unique(&mut out, &inherited.manifest_urls);
+                    append_unique(&mut out, &self.configured_uncensor_manifests);
+                    out
+                } else {
+                    let mut out = Vec::new();
+                    append_unique(&mut out, &self.configured_uncensor_manifests);
+                    let local = self
+                        .state
+                        .read()
+                        .settings
+                        .modules
+                        .effective_uncensor_manifest_urls();
+                    append_unique(&mut out, &local);
+                    out
+                }
+            }
+        }
+    }
+
+    /// Effective per-track Yandex catalog override (`replacement_id`, optional label),
+    /// respecting `uncensor_mode` and any in-memory Connect-inherited policy.
+    pub(crate) fn effective_uncensor_track_override(
+        &self,
+        track_id: &str,
+    ) -> (Option<String>, Option<String>) {
+        match self.uncensor_mode {
+            crate::UncensorInheritanceMode::ForceOff => (None, None),
+            crate::UncensorInheritanceMode::ForceOn => {
+                let st = self.state.read();
+                (
+                    st.settings
+                        .modules
+                        .uncensor_track_overrides
+                        .get(track_id)
+                        .cloned(),
+                    st.settings
+                        .modules
+                        .uncensor_track_override_labels
+                        .get(track_id)
+                        .cloned(),
+                )
+            }
+            crate::UncensorInheritanceMode::Inherit => {
+                if let Some(ref inherited) = *self.inherited_uncensor_policy.read() {
+                    (inherited.track_overrides.get(track_id).cloned(), None)
+                } else {
+                    let st = self.state.read();
+                    (
+                        st.settings
+                            .modules
+                            .uncensor_track_overrides
+                            .get(track_id)
+                            .cloned(),
+                        st.settings
+                            .modules
+                            .uncensor_track_override_labels
+                            .get(track_id)
+                            .cloned(),
+                    )
+                }
+            }
+        }
+    }
+
+    /// Build a sanitized [`ConnectUncensorPolicy`] describing this device's active uncensor
+    /// configuration for Noctune Connect (`StateSnapshot`, `PlayTrackList`, `StartWave`,
+    /// `SetUncensor`). Strictly strips local filesystem paths and caps sizes.
+    pub fn build_connect_uncensor_policy(&self) -> ConnectUncensorPolicy {
+        if self.uncensor_mode == crate::UncensorInheritanceMode::Inherit
+            && self.playback_target().is_local()
+            && let Some(ref inherited) = *self.inherited_uncensor_policy.read()
+        {
+            return ConnectUncensorPolicy {
+                enabled: inherited.enabled,
+                manifest_urls: self.effective_uncensor_manifest_urls(),
+                track_overrides: inherited.track_overrides.clone(),
+            }
+            .sanitized();
+        }
+
+        let enabled = match self.uncensor_mode {
+            crate::UncensorInheritanceMode::ForceOff => false,
+            crate::UncensorInheritanceMode::ForceOn => true,
+            crate::UncensorInheritanceMode::Inherit => {
+                self.state.read().settings.modules.prefer_original_tracks
+            }
+        };
+        let manifest_urls = if enabled {
+            self.effective_uncensor_manifest_urls()
+        } else {
+            Vec::new()
+        };
+        let track_overrides = if self.uncensor_mode == crate::UncensorInheritanceMode::ForceOff {
+            std::collections::BTreeMap::new()
+        } else {
+            let st = self.state.read();
+            let mut out = std::collections::BTreeMap::new();
+            // Prioritize current track and active queue tracks first so they are never evicted by cap.
+            if let Some(cur) = st.current_track.as_ref()
+                && let Some(rep) = st.settings.modules.uncensor_track_overrides.get(&cur.id)
+            {
+                out.insert(cur.id.clone(), rep.clone());
+            }
+            for tr in &st.queue {
+                if out.len() >= noctune_connect_proto::MAX_CONNECT_UNCENSOR_OVERRIDES {
+                    break;
+                }
+                if let Some(rep) = st.settings.modules.uncensor_track_overrides.get(&tr.id) {
+                    out.entry(tr.id.clone()).or_insert_with(|| rep.clone());
+                }
+            }
+            for (k, v) in &st.settings.modules.uncensor_track_overrides {
+                if out.len() >= noctune_connect_proto::MAX_CONNECT_UNCENSOR_OVERRIDES {
+                    break;
+                }
+                out.entry(k.clone()).or_insert_with(|| v.clone());
+            }
+            out
+        };
+
+        ConnectUncensorPolicy {
+            enabled,
+            manifest_urls,
+            track_overrides,
+        }
+        .sanitized()
+    }
+
+    /// Snapshot of any active Connect-inherited Uncensor policy (for diagnostics/tests).
+    pub fn inherited_uncensor_policy(&self) -> Option<ConnectUncensorPolicy> {
+        self.inherited_uncensor_policy.read().clone()
+    }
+
+    pub(crate) fn sync_local_uncensor_change_to_connect(&self) {
+        *self.inherited_uncensor_policy.write() = None;
+        if self.playback_target().is_remote() {
+            self.send_remote_cmd(RemotePlaybackCmd::SetUncensor {
+                policy: self.build_connect_uncensor_policy(),
+            });
+        } else {
+            self.publish_connect_state();
+        }
+    }
+
+    /// Apply a remote controller's [`ConnectUncensorPolicy`] in memory without modifying local
+    /// `settings.json` or local audio file overrides. Returns `true` if effective uncensor
+    /// resolution changed.
+    pub(crate) async fn apply_inherited_uncensor_policy(
+        &self,
+        policy: ConnectUncensorPolicy,
+        await_manifests: bool,
+    ) -> bool {
+        if self.uncensor_mode != crate::UncensorInheritanceMode::Inherit {
+            return false;
+        }
+        let clean = policy.sanitized();
+        let prev_enabled = self.effective_uncensor_enabled();
+        let prev_urls = self.effective_uncensor_manifest_urls();
+        let prev_overrides = self
+            .inherited_uncensor_policy
+            .read()
+            .as_ref()
+            .map(|p| p.track_overrides.clone())
+            .unwrap_or_else(|| {
+                self.state
+                    .read()
+                    .settings
+                    .modules
+                    .uncensor_track_overrides
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect()
+            });
+
+        *self.inherited_uncensor_policy.write() = Some(clean.clone());
+
+        let new_enabled = self.effective_uncensor_enabled();
+        let new_urls = self.effective_uncensor_manifest_urls();
+        let overrides_changed = prev_overrides != clean.track_overrides;
+        let changed = prev_enabled != new_enabled || prev_urls != new_urls || overrides_changed;
+
+        if changed {
+            let mut c = self.uncensor_cache.write();
+            c.clear();
+            c.shrink_to_fit();
+            drop(c);
+            self.clear_preload_sync();
+        }
+
+        if !new_enabled || new_urls.is_empty() {
+            self.uncensor_manifest_gen
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            *self.uncensor_manifest.write() = None;
+            self.loaded_uncensor_manifest_urls.write().clear();
+            {
+                let mut st = self.state.write();
+                clear_uncensor_ui_state(&mut st);
+            }
+            self.emit(CoreNotification::LibraryUpdated);
+        } else {
+            let already_loaded = *self.loaded_uncensor_manifest_urls.read() == new_urls
+                && self.uncensor_manifest.read().is_some();
+            if !already_loaded {
+                if await_manifests {
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_millis(2500),
+                        self.reload_uncensor_manifests(false),
+                    )
+                    .await;
+                } else {
+                    self.reload_uncensor_manifests(false).await;
+                }
+            }
+        }
+
+        changed
     }
 
     /// Enable or disable automatic Uncensor replacement (`prefer_original_tracks`),
@@ -846,6 +1130,7 @@ impl PlayerCore {
         }
         self.uncensor_cache.write().remove(&tid);
         self.clear_preload_sync();
+        self.sync_local_uncensor_change_to_connect();
         self.emit(CoreNotification::LibraryUpdated);
         let msg = if rep == tid {
             "Закреплена исходная версия трека".to_string()
@@ -889,6 +1174,7 @@ impl PlayerCore {
         };
         self.uncensor_cache.write().remove(&tid);
         self.clear_preload_sync();
+        self.sync_local_uncensor_change_to_connect();
         self.emit(CoreNotification::LibraryUpdated);
         self.emit(CoreNotification::Toast(
             if unpinned {
@@ -951,6 +1237,7 @@ impl PlayerCore {
             c.shrink_to_fit();
         }
         self.clear_preload_sync();
+        self.sync_local_uncensor_change_to_connect();
         self.emit(CoreNotification::LibraryUpdated);
         self.emit(CoreNotification::Toast(
             "Все ручные подмены треков сброшены".into(),
@@ -986,7 +1273,9 @@ impl PlayerCore {
             })
         };
         *self.uncensor_manifest.write() = None;
+        self.loaded_uncensor_manifest_urls.write().clear();
         self.clear_preload_sync();
+        self.sync_local_uncensor_change_to_connect();
         self.mark_sync_dirty();
         self.emit(CoreNotification::LibraryUpdated);
         self.emit(CoreNotification::Toast("Все базы подмен отключены".into()));
@@ -1023,6 +1312,7 @@ impl PlayerCore {
             let _ = st.settings.save();
         }
         self.clear_preload_sync();
+        self.sync_local_uncensor_change_to_connect();
         self.mark_sync_dirty();
         self.emit(CoreNotification::LibraryUpdated);
         let me = self.clone();
@@ -1064,11 +1354,13 @@ impl PlayerCore {
                 cur_from_manifest,
             )
         };
+        self.sync_local_uncensor_change_to_connect();
         self.mark_sync_dirty();
         if is_empty || !enabled {
             self.uncensor_manifest_gen
                 .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
             *self.uncensor_manifest.write() = None;
+            self.loaded_uncensor_manifest_urls.write().clear();
             self.clear_preload_sync();
             self.emit(CoreNotification::LibraryUpdated);
             self.emit(CoreNotification::Toast("Листы подмен отключены".into()));
@@ -1105,15 +1397,11 @@ impl PlayerCore {
             .uncensor_manifest_gen
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
             + 1;
-        let (enabled, urls) = {
-            let st = self.state.read();
-            (
-                st.settings.modules.prefer_original_tracks,
-                st.settings.modules.effective_uncensor_manifest_urls(),
-            )
-        };
+        let enabled = self.effective_uncensor_enabled();
+        let urls = self.effective_uncensor_manifest_urls();
         if !enabled || urls.is_empty() {
             *self.uncensor_manifest.write() = None;
+            self.loaded_uncensor_manifest_urls.write().clear();
             {
                 let mut st = self.state.write();
                 clear_uncensor_ui_state(&mut st);
@@ -1126,14 +1414,12 @@ impl PlayerCore {
         }
         let (merged, statuses) = crate::uncensor::load_manifests(&self.http, &urls).await;
         // Guard against a newer reload/clear/toggle superseding this in-flight download.
-        let still_current = {
-            let st = self.state.read();
-            self.uncensor_manifest_gen
-                .load(std::sync::atomic::Ordering::Acquire)
-                == my_gen
-                && st.settings.modules.prefer_original_tracks
-                && st.settings.modules.effective_uncensor_manifest_urls() == urls
-        };
+        let still_current = self
+            .uncensor_manifest_gen
+            .load(std::sync::atomic::Ordering::Acquire)
+            == my_gen
+            && self.effective_uncensor_enabled()
+            && self.effective_uncensor_manifest_urls() == urls;
         if !still_current {
             return;
         }
@@ -1151,6 +1437,7 @@ impl PlayerCore {
             .cloned()
             .collect();
         *self.uncensor_manifest.write() = (total > 0).then_some(merged);
+        *self.loaded_uncensor_manifest_urls.write() = urls;
         {
             let mut st = self.state.write();
             st.uncensor_manifest_count = total;

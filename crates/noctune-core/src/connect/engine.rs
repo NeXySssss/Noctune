@@ -57,6 +57,7 @@ pub struct ConnectLocalState {
     pub current_track: Option<CompactTrackMeta>,
     pub context: PlaybackContext,
     pub last_user_action_ms: i64,
+    pub uncensor: Option<noctune_connect_proto::ConnectUncensorPolicy>,
 }
 
 impl Default for ConnectLocalState {
@@ -80,6 +81,7 @@ impl Default for ConnectLocalState {
             current_track: None,
             context: PlaybackContext::None,
             last_user_action_ms: 0,
+            uncensor: None,
         }
     }
 }
@@ -126,6 +128,7 @@ pub struct RemoteStateView {
     pub volume: f32,
     pub muted: bool,
     pub speed_pitch: f32,
+    pub uncensor: Option<noctune_connect_proto::ConnectUncensorPolicy>,
 }
 
 /// Outbound events emitted by [`ConnectEngine`] for consumption by `PlayerCore`.
@@ -739,6 +742,7 @@ struct ConnectActor {
     local_state: ConnectLocalState,
     last_sent_status: Option<(bool, f32, bool, String)>,
     pending_outbound_transfer: Option<PendingOutboundTransfer>,
+    queued_transfer_target: Option<String>,
     pending_prepare_transfer: Option<u64>,
     pending_freeze_transfer: Option<(u64, u64)>,
     recovery_in_progress: bool,
@@ -809,6 +813,7 @@ impl ConnectActor {
             local_state: ConnectLocalState::default(),
             last_sent_status: None,
             pending_outbound_transfer: None,
+            queued_transfer_target: None,
             pending_prepare_transfer: None,
             pending_freeze_transfer: None,
             recovery_in_progress: false,
@@ -1452,6 +1457,7 @@ impl ConnectActor {
     }
 
     fn abort_all_pending_transfers(&mut self, reason: &str) {
+        self.queued_transfer_target = None;
         if self.pending_outbound_transfer.take().is_some() {
             let _ = self.event_tx.send(ConnectEngineEvent::TransferAborted {
                 transfer_id: 0,
@@ -1629,6 +1635,9 @@ impl ConnectActor {
                             .send(ConnectEngineEvent::RequestLocalQueueManifest {
                                 expected_rev: self.local_state.queue_rev,
                             });
+                        if let Some(next_target) = self.queued_transfer_target.take() {
+                            self.handle_transfer_begin_command(&next_target, false);
+                        }
                     } else {
                         let _ = self.event_tx.send(ConnectEngineEvent::TransferCommitted {
                             transfer_id,
@@ -1656,7 +1665,11 @@ impl ConnectActor {
                     .pending_outbound_transfer
                     .take()
                     .is_some_and(|pt| pt.is_auto_claim);
-                if !was_auto {
+                if was_auto {
+                    if let Some(next_target) = self.queued_transfer_target.take() {
+                        self.handle_transfer_begin_command(&next_target, false);
+                    }
+                } else {
                     let _ = self.event_tx.send(ConnectEngineEvent::TransferAborted {
                         transfer_id,
                         reason,
@@ -1857,6 +1870,7 @@ impl ConnectActor {
                 volume,
                 muted,
                 speed_pitch,
+                uncensor,
             } => {
                 *self.shared.remote_clock.write() = Some(clock.clone());
                 let view = RemoteStateView {
@@ -1874,6 +1888,7 @@ impl ConnectActor {
                     volume,
                     muted,
                     speed_pitch,
+                    uncensor,
                 };
                 let _ = self.event_tx.send(ConnectEngineEvent::RemoteStateUpdated(view));
             }
@@ -1978,6 +1993,7 @@ impl ConnectActor {
                 volume,
                 muted,
                 speed_pitch,
+                uncensor,
             } => Some(RemoteStateView {
                 sender_device_id: env.sender_device_pk.to_hex(),
                 session_epoch: env.session_epoch,
@@ -1993,6 +2009,7 @@ impl ConnectActor {
                 volume,
                 muted,
                 speed_pitch,
+                uncensor,
             }),
             _ => None,
         }
@@ -2010,6 +2027,36 @@ impl ConnectActor {
                 self.emit_error("Целевое устройство отозвано");
             }
             return;
+        }
+        let expected_playback_epoch = self.playback_epoch().saturating_add(1);
+        if !is_auto_claim
+            && self
+                .pending_outbound_transfer
+                .as_ref()
+                .is_some_and(|p| p.is_auto_claim)
+        {
+            // An automatic room-claim TransferBegin is still in flight at the same expected epoch;
+            // queue this user transfer so it executes immediately after TransferCommit updates
+            // playback_epoch instead of racing with an epoch_mismatch.
+            self.queued_transfer_target = Some(target_device_id.to_string());
+            return;
+        }
+        if target_pk == self.device_identity.device_pk
+            && (self.active_device_pk == Some(self.device_identity.device_pk)
+                || self.pending_outbound_transfer.as_ref().is_some_and(|p| {
+                    p.target_pk == target_pk && p.expected_epoch == expected_playback_epoch
+                }))
+        {
+            return;
+        }
+        if !is_auto_claim
+            && target_pk != self.device_identity.device_pk
+            && self.is_local_active_for_publish()
+        {
+            // Flush the freshest local StateSnapshot (track, position, uncensor policy) on the
+            // same FIFO WebSocket right before TransferBegin so the relay always hands the target
+            // an up-to-date snapshot inside TransferPrepare.
+            self.publish_state_snapshot();
         }
         let Some(ref room) = self.room else {
             if !is_auto_claim {
@@ -2030,7 +2077,6 @@ impl ConnectActor {
             return;
         };
 
-        let expected_playback_epoch = self.playback_epoch().saturating_add(1);
         let cmd_id = *Uuid::new_v4().as_bytes();
         let proof = match self.device_identity.sign_transfer_proof(
             room.room_id(),
@@ -2054,6 +2100,12 @@ impl ConnectActor {
             expected_epoch: expected_playback_epoch,
             is_auto_claim,
         });
+        tracing::debug!(
+            target = %target_pk,
+            expected_playback_epoch,
+            is_auto_claim,
+            "Connect sending TransferBegin"
+        );
         let _ = sess.try_send(WireMessage::TransferBegin {
             target_device_pk: target_pk,
             expected_playback_epoch,
@@ -2518,6 +2570,7 @@ impl ConnectActor {
             volume: self.local_state.volume.clamp(0.0, 1.0),
             muted: self.local_state.muted,
             speed_pitch: self.local_state.speed_pitch,
+            uncensor: self.local_state.uncensor.clone(),
         };
         self.send_e2e_realtime(&payload);
     }
@@ -3735,6 +3788,7 @@ mod tests {
                 volume: 1.0,
                 muted: false,
                 speed_pitch: 1.0,
+                uncensor: None,
             },
         )
         .expect("seal state");

@@ -11,7 +11,7 @@ use noctune_core::{
 use noctune_relay::{RelayConfig, RelayHandle, spawn_relay};
 use noctune_speaker::{
     PairOptions, PairSource, ResolvedRunConfig, SpeakerDaemon, SpeakerDaemonOptions,
-    SpeakerQuality, SpeakerRelayMode, pair_speaker,
+    SpeakerQuality, SpeakerRelayMode, SpeakerUncensorMode, pair_speaker,
 };
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -786,5 +786,440 @@ async fn subprocess_sigterm_exits_zero_and_sends_device_sleep() {
     assert!(saw_sleep_or_offline);
 
     peer.shutdown();
+    relay.shutdown().await;
+}
+
+async fn spawn_uncensor_test_http_server(
+    wav_bytes: Arc<Vec<u8>>,
+    track_id: String,
+) -> (String, tokio::task::JoinHandle<()>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind local HTTP server");
+    let addr = listener.local_addr().expect("local addr");
+    let base_url = format!("http://{addr}");
+    let manifest_json = format!(
+        r#"{{"sources":[{{"tracksStorages":[{{"urlTemplate":"{base_url}/audio/%%.wav","trackIds":["{track_id}"]}}]}}]}}"#
+    );
+    let manifest_bytes = Arc::new(manifest_json.into_bytes());
+    let expected_audio_path = format!("/audio/{track_id}.wav");
+
+    let task = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let manifest_bytes = Arc::clone(&manifest_bytes);
+            let wav_bytes = Arc::clone(&wav_bytes);
+            let expected_audio_path = expected_audio_path.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let Ok(n) = sock.read(&mut buf).await else {
+                    return;
+                };
+                if n == 0 {
+                    return;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let mut parts = first_line.split_whitespace();
+                let method = parts.next().unwrap_or("");
+                let path = parts.next().unwrap_or("");
+
+                if path == "/list_v2.json" {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        manifest_bytes.len()
+                    );
+                    let _ = sock.write_all(hdr.as_bytes()).await;
+                    if method != "HEAD" {
+                        let _ = sock.write_all(&manifest_bytes).await;
+                    }
+                } else if path == expected_audio_path {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nAccept-Ranges: bytes\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        wav_bytes.len()
+                    );
+                    let _ = sock.write_all(hdr.as_bytes()).await;
+                    if method != "HEAD" {
+                        let _ = sock.write_all(&wav_bytes).await;
+                    }
+                } else {
+                    let _ = sock
+                        .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await;
+                }
+            });
+        }
+    });
+
+    (format!("{base_url}/list_v2.json"), task)
+}
+
+#[tokio::test]
+async fn controller_uncensor_policy_inherited_over_connect_and_respects_force_off() {
+    let dir = TempDirGuard::new("noctune-e2e-uncensor");
+    let wav_path = dir.path().join("uncensored.wav");
+    write_test_wav(&wav_path, 4.0);
+    let wav_bytes = Arc::new(std::fs::read(&wav_path).expect("read test wav"));
+
+    let (manifest_url, http_task) =
+        spawn_uncensor_test_http_server(Arc::clone(&wav_bytes), "track-unc-1".into()).await;
+
+    let relay = spawn_test_relay().await;
+    let room = RoomIdentity::generate().expect("room identity");
+    let peer_id_obj = DeviceIdentity::generate().expect("peer identity");
+    let spk_inherit_id_obj = DeviceIdentity::generate().expect("speaker inherit identity");
+    let spk_off_id_obj = DeviceIdentity::generate().expect("speaker off identity");
+
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let peer_cert = room.sign_device_cert(peer_id_obj.device_pk, now_ms).expect("peer cert");
+    let spk_inherit_cert = room
+        .sign_device_cert(spk_inherit_id_obj.device_pk, now_ms)
+        .expect("spk inherit cert");
+    let spk_off_cert = room
+        .sign_device_cert(spk_off_id_obj.device_pk, now_ms)
+        .expect("spk off cert");
+    let gk = room.initial_group_key().expect("group key");
+
+    let trusted = vec![
+        TrustedDeviceEntry {
+            device_pk: peer_id_obj.device_pk,
+            device_name: "Controller Desktop".into(),
+            device_kind: DeviceKind::Desktop,
+            cert: peer_cert.clone(),
+            added_at_ms: now_ms,
+        },
+        TrustedDeviceEntry {
+            device_pk: spk_inherit_id_obj.device_pk,
+            device_name: "Inherit Speaker".into(),
+            device_kind: DeviceKind::Speaker,
+            cert: spk_inherit_cert.clone(),
+            added_at_ms: now_ms,
+        },
+        TrustedDeviceEntry {
+            device_pk: spk_off_id_obj.device_pk,
+            device_name: "ForceOff Speaker".into(),
+            device_kind: DeviceKind::Speaker,
+            cert: spk_off_cert.clone(),
+            added_at_ms: now_ms,
+        },
+    ];
+    let manifest = RoomManifest::new_signed(&room, trusted, now_ms).expect("sign room manifest");
+
+    // 1. Controller Peer Core
+    let mut peer_secrets = ConnectSecretsBlob::default();
+    peer_secrets.device_identity = StoredDeviceIdentity::from_device_identity(&peer_id_obj);
+    peer_secrets.set_room_secret(room.room_secret());
+    peer_secrets.device_cert = Some(peer_cert);
+    peer_secrets.upsert_group_key(gk.key_epoch, &gk.key);
+    peer_secrets.room_manifest = Some(manifest.clone());
+
+    let peer_dir = dir.path().join("peer");
+    std::fs::create_dir_all(&peer_dir).expect("peer dir");
+    let (peer_core, _peer_rx) = PlayerCore::start_with_options(PlayerCoreOptions {
+        bus_suffix: Some(format!("peer_unc_{}", Uuid::new_v4().simple())),
+        enable_tray: false,
+        device_kind: Some(DeviceKind::Desktop),
+        headless_audio: true,
+        connect_override: Some(PlayerCoreConnectOverride {
+            config: ConnectConfig {
+                enabled: true,
+                relay_mode: ConnectRelayMode::Private,
+                private_relay_url: relay.http_url().to_string(),
+                device_name: "Controller Desktop".into(),
+                device_id: peer_id_obj.device_id.clone(),
+                ..Default::default()
+            },
+            secrets: peer_secrets,
+            coordinator_pk_override: Some(relay.relay_pk()),
+            persist_to_disk: false,
+        }),
+        isolated_dir: Some(peer_dir),
+        ..Default::default()
+    })
+    .await
+    .expect("start controller peer");
+
+    // Configure controller with Uncensor ON, HTTP manifest + intentionally injected local file paths
+    // (which MUST be stripped over Connect) + catalog track override.
+    {
+        let mut st = peer_core.state.write();
+        st.settings.modules.prefer_original_tracks = true;
+        st.settings.modules.uncensor_manifest_urls = vec![
+            manifest_url.clone(),
+            "file:///etc/passwd".to_string(),
+            "/tmp/local_only_manifest.json".to_string(),
+        ];
+        st.settings
+            .modules
+            .uncensor_track_overrides
+            .insert("cat-src-1".into(), "cat-explicit-999".into());
+    }
+    peer_core.reload_uncensor_manifests(false).await;
+    assert_eq!(peer_core.state.read().uncensor_manifest_count, 1);
+
+    let setup_speaker_dir = |name: &str, dev: &DeviceIdentity, cert: noctune_connect_proto::DeviceCert| {
+        let sdir = dir.path().join(name);
+        let cfg_dir = sdir.join("config");
+        std::fs::create_dir_all(&cfg_dir).expect("speaker config dir");
+        let mut sec = ConnectSecretsBlob::default();
+        sec.device_identity = StoredDeviceIdentity::from_device_identity(dev);
+        sec.set_room_secret(room.room_secret());
+        sec.device_cert = Some(cert);
+        sec.upsert_group_key(gk.key_epoch, &gk.key);
+        sec.room_manifest = Some(manifest.clone());
+        noctune_cache::save_connect_secrets_to_path(&cfg_dir.join("connect_secrets.json"), &sec)
+            .expect("save spk secrets");
+        ConnectConfig {
+            enabled: true,
+            relay_mode: ConnectRelayMode::Private,
+            private_relay_url: relay.http_url().to_string(),
+            device_name: name.to_string(),
+            device_id: dev.device_id.clone(),
+            ..Default::default()
+        }
+        .save_to_path(&cfg_dir.join("connect_config.json"))
+        .expect("save spk config");
+        sdir
+    };
+
+    // 2. Clean Inherit Speaker (default uncensor = inherit, NO local manifests, NO local overrides)
+    let spk_inherit_dir = setup_speaker_dir("Inherit Speaker", &spk_inherit_id_obj, spk_inherit_cert);
+    let spk_inherit_daemon = SpeakerDaemon::start(SpeakerDaemonOptions {
+        config: ResolvedRunConfig {
+            name: Some("Inherit Speaker".into()),
+            uncensor: SpeakerUncensorMode::Inherit,
+            headless_audio: true,
+            relay_mode: Some(SpeakerRelayMode::Private),
+            relay_url: Some(relay.http_url().to_string()),
+            ..Default::default()
+        },
+        isolated_dir: Some(spk_inherit_dir),
+        coordinator_pk_override: Some(relay.relay_pk()),
+        allow_unauthenticated: true,
+        bus_suffix: Some(format!("spk_inh_{}", Uuid::new_v4().simple())),
+    })
+    .await
+    .expect("start inherit speaker");
+    let spk_inherit_core = Arc::clone(spk_inherit_daemon.core());
+    let spk_inherit_id = spk_inherit_core.connect_engine().self_device_id().to_string();
+
+    // 3. ForceOff Speaker (uncensor = off)
+    let spk_off_dir = setup_speaker_dir("ForceOff Speaker", &spk_off_id_obj, spk_off_cert);
+    let spk_off_daemon = SpeakerDaemon::start(SpeakerDaemonOptions {
+        config: ResolvedRunConfig {
+            name: Some("ForceOff Speaker".into()),
+            uncensor: SpeakerUncensorMode::Off,
+            headless_audio: true,
+            relay_mode: Some(SpeakerRelayMode::Private),
+            relay_url: Some(relay.http_url().to_string()),
+            ..Default::default()
+        },
+        isolated_dir: Some(spk_off_dir),
+        coordinator_pk_override: Some(relay.relay_pk()),
+        allow_unauthenticated: true,
+        bus_suffix: Some(format!("spk_off_{}", Uuid::new_v4().simple())),
+    })
+    .await
+    .expect("start force-off speaker");
+    let spk_off_core = Arc::clone(spk_off_daemon.core());
+    let spk_off_id = spk_off_core.connect_engine().self_device_id().to_string();
+
+    wait_for_condition(
+        Duration::from_secs(6),
+        "controller sees both speakers online",
+        || {
+            let snap = peer_core.connect_snapshot();
+            snap.connected
+                && snap.devices.iter().any(|d| d.device_id == spk_inherit_id && d.online)
+                && snap.devices.iter().any(|d| d.device_id == spk_off_id && d.online)
+        },
+    )
+    .await;
+
+    // Play track-unc-1 on Controller via its HTTP replacement manifest
+    let track = noctune_api::Track {
+        id: "track-unc-1".into(),
+        title: "Censored Song".into(),
+        duration_ms: 4000,
+        available: true,
+        ..Default::default()
+    };
+    peer_core.play_queue(vec![track.clone()], 0, false).await;
+    let peer_id = peer_core.connect_engine().self_device_id().to_string();
+    wait_for_condition(
+        Duration::from_secs(5),
+        "controller plays track via manifest with UNCENSOR badge and claims room",
+        || {
+            let st = peer_core.state.read();
+            let snap = peer_core.connect_snapshot();
+            peer_core.playback_target().is_local()
+                && st.is_playing
+                && st.current_track_uncensor_badge.as_deref() == Some("UNCENSOR")
+                && snap.active_device_id.as_deref() == Some(peer_id.as_str())
+        },
+    )
+    .await;
+
+    // 2PC Transfer Controller -> Clean Inherit Speaker
+    peer_core.connect_transfer_to(spk_inherit_id.clone());
+    let transfer_deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+    loop {
+        let ready = {
+            let st = spk_inherit_core.state.read();
+            spk_inherit_core.playback_target().is_local()
+                && st.is_playing
+                && st.current_track_uncensor_badge.as_deref() == Some("UNCENSOR")
+                && st.quality_badge.starts_with("MANIFEST")
+        };
+        if ready {
+            break;
+        }
+        if tokio::time::Instant::now() >= transfer_deadline {
+            let st = spk_inherit_core.state.read();
+            let spk_snap = spk_inherit_core.connect_snapshot();
+            let peer_snap = peer_core.connect_snapshot();
+            panic!(
+                "timed out waiting for inherit speaker transfer: spk_target={:?} is_playing={} uncensor_badge={:?} quality_badge={:?} manifest_cnt={} inherited={:?} spk_last_err={:?} spk_active={:?} peer_active={:?} peer_last_err={:?}",
+                spk_inherit_core.playback_target(),
+                st.is_playing,
+                st.current_track_uncensor_badge,
+                st.quality_badge,
+                st.uncensor_manifest_count,
+                spk_inherit_core.inherited_uncensor_policy(),
+                st.last_error,
+                spk_snap.active_device_id,
+                peer_snap.active_device_id,
+                peer_snap.last_error,
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // Verify inherited policy stripped local file:// & /tmp paths, preserved catalog override,
+    // and NEVER mutated speaker's local settings!
+    let inherited = spk_inherit_core
+        .inherited_uncensor_policy()
+        .expect("inherit speaker has inherited policy");
+    assert!(inherited.enabled);
+    assert_eq!(inherited.manifest_urls, vec![manifest_url.clone()]);
+    assert_eq!(
+        inherited.track_overrides.get("cat-src-1").map(String::as_str),
+        Some("cat-explicit-999")
+    );
+    {
+        let st = spk_inherit_core.state.read();
+        assert!(
+            !st.settings.modules.prefer_original_tracks,
+            "local settings.modules.prefer_original_tracks must stay untouched"
+        );
+        assert!(
+            st.settings.modules.uncensor_manifest_urls.is_empty(),
+            "local settings.modules.uncensor_manifest_urls must stay untouched"
+        );
+        assert!(st.settings.modules.uncensor_track_overrides.is_empty());
+    }
+
+    // Live SetUncensor from Remote Controller: turning Uncensor OFF clears inherited manifest
+    peer_core.set_uncensor_enabled(false);
+    wait_for_condition(
+        Duration::from_secs(5),
+        "inherit speaker receives live SetUncensor(enabled=false)",
+        || {
+            !spk_inherit_core.effective_uncensor_enabled()
+                && spk_inherit_core.state.read().uncensor_manifest_count == 0
+        },
+    )
+    .await;
+
+    // Re-enable Uncensor on Remote Controller and launch PlayTrackList remotely
+    peer_core.set_uncensor_enabled(true);
+    wait_for_condition(
+        Duration::from_secs(5),
+        "inherit speaker receives live SetUncensor(enabled=true) and reloads manifest",
+        || {
+            spk_inherit_core.effective_uncensor_enabled()
+                && spk_inherit_core.state.read().uncensor_manifest_count == 1
+        },
+    )
+    .await;
+
+    peer_core.play_queue(vec![track.clone()], 0, false).await;
+    wait_for_condition(
+        Duration::from_secs(5),
+        "inherit speaker plays remote PlayTrackList using inherited uncensor manifest",
+        || {
+            let st = spk_inherit_core.state.read();
+            st.is_playing && st.current_track_uncensor_badge.as_deref() == Some("UNCENSOR")
+        },
+    )
+    .await;
+
+    // Verify ForceOff speaker completely ignores remote Uncensor over real Connect relay
+    spk_off_core.set_local_audio_override("track-unc-1".into(), wav_path.display().to_string());
+    spk_off_core.connect_listen_here();
+    wait_for_condition(
+        Duration::from_secs(5),
+        "ForceOff speaker claims active playback",
+        || {
+            spk_off_core.playback_target().is_local()
+                && peer_core.connect_snapshot().active_device_id.as_deref()
+                    == Some(spk_off_id.as_str())
+        },
+    )
+    .await;
+    peer_core.set_uncensor_enabled(false);
+    peer_core.set_uncensor_enabled(true);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!spk_off_core.effective_uncensor_enabled());
+    assert!(spk_off_core.inherited_uncensor_policy().is_none());
+    assert_eq!(spk_off_core.state.read().uncensor_manifest_count, 0);
+
+    // Verify --local-audio-dir with --uncensor on resolves `<track_id>.wav` automatically
+    let local_dir = dir.path().join("local_audio");
+    std::fs::create_dir_all(&local_dir).expect("local audio dir");
+    std::fs::write(local_dir.join("track-local-dir-1.wav"), &*wav_bytes)
+        .expect("write local_audio track");
+    let local_spk_dir = dir.path().join("spk_local_dir");
+    std::fs::create_dir_all(&local_spk_dir).expect("spk_local_dir");
+    let (local_core, _local_rx) = PlayerCore::start_with_options(PlayerCoreOptions {
+        bus_suffix: Some(format!("spk_ldir_{}", Uuid::new_v4().simple())),
+        enable_tray: false,
+        headless_audio: true,
+        isolated_dir: Some(local_spk_dir),
+        uncensor_mode: noctune_core::UncensorInheritanceMode::ForceOn,
+        local_audio_dir: Some(local_dir),
+        ..Default::default()
+    })
+    .await
+    .expect("start local_audio_dir core");
+    let local_track = noctune_api::Track {
+        id: "track-local-dir-1".into(),
+        title: "Local Override Song".into(),
+        duration_ms: 4000,
+        available: true,
+        ..Default::default()
+    };
+    local_core.play_queue(vec![local_track], 0, false).await;
+    wait_for_condition(
+        Duration::from_secs(5),
+        "ForceOn speaker resolves track directly from local_audio_dir",
+        || {
+            let st = local_core.state.read();
+            st.is_playing
+                && st.quality_badge.starts_with("LOCAL")
+                && st.current_track_uncensor_badge.as_deref() == Some("LOCAL")
+        },
+    )
+    .await;
+
+    local_core.shutdown_gracefully().await;
+    spk_inherit_core.shutdown_gracefully().await;
+    spk_off_core.shutdown_gracefully().await;
+    peer_core.shutdown_gracefully().await;
+    http_task.abort();
     relay.shutdown().await;
 }

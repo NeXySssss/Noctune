@@ -7,7 +7,7 @@ pub use auth::{LoginMethod, login, login_with_token, read_saved_auth, render_qr_
 pub use config::{
     DEFAULT_CACHE_MB, DEFAULT_IDLE_RELEASE_SECS, DEFAULT_MAX_VOLUME_PCT, DEFAULT_SPEAKER_NAME,
     DEFAULT_VOLUME_PCT, ResolvedRunConfig, RunCliOverrides, SpeakerPaths, SpeakerQuality,
-    SpeakerRelayMode, SpeakerTomlConfig,
+    SpeakerRelayMode, SpeakerTomlConfig, SpeakerUncensorMode,
 };
 pub use daemon::{
     IdleReleaseTracker, ShutdownListener, SpeakerDaemon, SpeakerDaemonOptions,

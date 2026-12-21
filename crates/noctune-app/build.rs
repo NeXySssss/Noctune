@@ -27,8 +27,47 @@ fn main() -> io::Result<()> {
     fs::write(&icon, ico)?;
     let rc = out.join("player.rc");
     // GPUI loads the application icon from Windows resource ID 1.
+    // Embedding VERSIONINFO ensures Windows SMTC / ModernFlyouts / Volume Mixer display "Noctune".
     let path = icon.to_string_lossy().replace('\\', "/");
-    fs::write(&rc, format!("1 ICON \"{path}\"\n"))?;
+    let pkg_ver = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.8.7".to_string());
+    let ver_nums: Vec<u16> = pkg_ver
+        .split(['.', '-'])
+        .take(3)
+        .map(|part| part.parse::<u16>().unwrap_or(0))
+        .collect();
+    let (v_maj, v_min, v_pat) = (
+        ver_nums.first().copied().unwrap_or(0),
+        ver_nums.get(1).copied().unwrap_or(8),
+        ver_nums.get(2).copied().unwrap_or(7),
+    );
+    let rc_body = format!(
+        "1 ICON \"{path}\"\n\
+1 VERSIONINFO\n\
+FILEVERSION {v_maj},{v_min},{v_pat},0\n\
+PRODUCTVERSION {v_maj},{v_min},{v_pat},0\n\
+FILEOS 0x40004\n\
+FILETYPE 0x1\n\
+BEGIN\n\
+    BLOCK \"StringFileInfo\"\n\
+    BEGIN\n\
+        BLOCK \"040904B0\"\n\
+        BEGIN\n\
+            VALUE \"CompanyName\", \"Noctune\\0\"\n\
+            VALUE \"FileDescription\", \"Noctune\\0\"\n\
+            VALUE \"FileVersion\", \"{pkg_ver}\\0\"\n\
+            VALUE \"InternalName\", \"noctune\\0\"\n\
+            VALUE \"OriginalFilename\", \"noctune.exe\\0\"\n\
+            VALUE \"ProductName\", \"Noctune\\0\"\n\
+            VALUE \"ProductVersion\", \"{pkg_ver}\\0\"\n\
+        END\n\
+    END\n\
+    BLOCK \"VarFileInfo\"\n\
+    BEGIN\n\
+        VALUE \"Translation\", 0x0409, 1200\n\
+    END\n\
+END\n"
+    );
+    fs::write(&rc, rc_body)?;
     embed_resource::compile(&rc, embed_resource::NONE)
         .manifest_required()
         .expect("failed to embed Windows application icon");

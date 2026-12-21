@@ -87,34 +87,19 @@ impl PlayerCore {
         track: &Track,
         start_playing: bool,
     ) -> Result<(PlayTrackRequest, String, Option<String>)> {
-        let (
-            cached_dj,
-            local_override,
-            manual_track_override,
-            manual_track_label,
-            prefer_original,
-            quality,
-            adaptive_quality,
-        ) = {
+        let (cached_dj, local_override, local_audio_dir, quality, adaptive_quality) = {
             let st = self.state.read();
             (
                 st.dj_analyses.get(&track.id).cloned(),
                 st.settings.modules.local_audio_overrides.get(&track.id).cloned(),
-                st.settings
-                    .modules
-                    .uncensor_track_overrides
-                    .get(&track.id)
-                    .cloned(),
-                st.settings
-                    .modules
-                    .uncensor_track_override_labels
-                    .get(&track.id)
-                    .cloned(),
-                st.settings.modules.prefer_original_tracks,
+                st.settings.modules.local_audio_dir.trim().to_string(),
                 self.locked_quality.unwrap_or(st.settings.quality),
                 st.settings.adaptive_quality && self.locked_quality.is_none(),
             )
         };
+        let prefer_original = self.effective_uncensor_enabled();
+        let (manual_track_override, manual_track_label) =
+            self.effective_uncensor_track_override(&track.id);
         let (effective_quality, stepped_down) = select_effective_quality(
             quality,
             adaptive_quality,
@@ -160,6 +145,37 @@ impl PlayerCore {
                 track.display_title(),
                 path.display()
             )));
+        } else if auto_uncensor
+            && !local_audio_dir.is_empty()
+            && !track.id.is_empty()
+            && track
+                .id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
+            let dir_path = crate::uncensor::normalize_local_path_input(&local_audio_dir);
+            for ext in ["flac", "wav", "mp3", "m4a", "ogg", "opus"] {
+                let candidate = dir_path.join(format!("{}.{ext}", track.id));
+                if candidate.is_file() {
+                    return Ok((
+                        PlayTrackRequest {
+                            track_id: track.id.clone(),
+                            media: TrackMediaInput::LocalFile {
+                                path: candidate,
+                                codec_hint: Some(ext.to_string()),
+                            },
+                            duration_ms: track.duration_ms,
+                            r128_lufs: track.r128.as_ref().map(|r| r.i),
+                            r128_peak: track.r128.as_ref().map(|r| r.tp),
+                            start_playing,
+                            start_position_secs: 0.0,
+                            dj_analysis: cached_dj,
+                        },
+                        "LOCAL".to_string(),
+                        Some("LOCAL".to_string()),
+                    ));
+                }
+            }
         }
 
         // 1b. Explicit per-track Yandex catalog version override takes priority over original offline cache

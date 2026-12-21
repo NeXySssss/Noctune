@@ -2674,23 +2674,13 @@ impl NoctuneApp {
                                         .modules
                                         .effective_uncensor_manifest_urls();
                                     if !next.iter().any(|x| x == &u) {
-                                        next.push(u);
+                                        next.push(u.clone());
                                     }
                                     self.ui.settings.modules.prefer_original_tracks = true;
                                     self.ui.settings.modules.uncensor_manifest_urls = next;
                                     self.ui.settings.modules.uncensor_manifest_url.clear();
                                     self.module_uncensor_manifest_input.clear();
-                                    let saved =
-                                        self.ui.settings.modules.uncensor_manifest_urls.clone();
-                                    self.core.mutate_modules(|m| {
-                                        m.prefer_original_tracks = true;
-                                        m.uncensor_manifest_urls = saved;
-                                        m.uncensor_manifest_url.clear();
-                                    });
-                                    let c = self.core.clone();
-                                    self.rt.spawn(async move {
-                                        c.reload_uncensor_manifests(true).await
-                                    });
+                                    self.core.add_uncensor_manifest_url(u);
                                 }
                             }
                             cx.notify();

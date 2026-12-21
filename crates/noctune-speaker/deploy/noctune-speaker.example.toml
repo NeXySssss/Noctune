@@ -38,3 +38,17 @@ cache_mb = 300
 
 # Custom relay URL (used when relay_mode = "private", or custom coordinator)
 # relay_url = "https://noctune.advansednx.ru"
+
+# Uncensor ("Original & Explicit versions") policy:
+#   "inherit" (default) — inherit the controller's Uncensor toggle, remote HTTP(S)
+#                         manifests, and per-track catalog overrides over Connect
+#   "on"                — always keep Uncensor enabled locally on this speaker
+#   "off"               — always keep Uncensor disabled (ignore remote Uncensor)
+uncensor = "inherit"
+
+# Optional extra remote HTTP(S) Uncensor manifest URLs (used when uncensor = "on"
+# or merged alongside inherited controller manifests when uncensor = "inherit")
+# uncensor_manifests = ["https://example.com/list_v2.json"]
+
+# Optional local directory with `<track_id>.{flac,wav,mp3,m4a,ogg,opus}` audio files
+# local_audio_dir = "/var/lib/noctune-speaker/local_audio"

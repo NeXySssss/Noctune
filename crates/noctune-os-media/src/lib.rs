@@ -76,7 +76,15 @@ mod macos;
 #[cfg(target_os = "ios")]
 mod ios;
 
-#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "ios")))]
+#[cfg(target_os = "windows")]
+mod windows;
+
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "windows"
+)))]
 mod fallback;
 
 #[cfg(target_os = "linux")]
@@ -88,7 +96,15 @@ pub use macos::OsMediaController;
 #[cfg(target_os = "ios")]
 pub use ios::OsMediaController;
 
-#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "ios")))]
+#[cfg(target_os = "windows")]
+pub use windows::OsMediaController;
+
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "windows"
+)))]
 pub use fallback::OsMediaController;
 
 pub type MediaEventReceiver = mpsc::UnboundedReceiver<MediaEvent>;
