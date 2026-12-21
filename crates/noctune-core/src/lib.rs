@@ -1,4 +1,5 @@
 mod ai_playlist;
+pub mod connect;
 pub mod diagnostics;
 mod dj;
 pub mod jam;
@@ -13,7 +14,7 @@ mod settings;
 pub mod stats;
 pub mod stream_cache;
 pub mod sync;
-mod types;
+pub mod types;
 pub mod uncensor;
 pub mod updater;
 mod wave;
@@ -21,12 +22,20 @@ mod wave;
 pub use ai_playlist::{
     AiPlaylistRequest, AiPlaylistTrack, BpmBand, EnergyArc, GeneratedAiPlaylist,
 };
+pub use connect::{
+    ConnectDeviceUi, ConnectEngine, ConnectEngineEvent, ConnectLocalState, ConnectTransport,
+    ConnectUiSnapshot, PlaybackTarget, RemoteStateView, TrustedDeviceUi, WsRelayTransport,
+};
 pub use diagnostics::SavedDebugReport;
 pub use jam::{JamIncomingEvent, JamRole, JamSnapshot, JamTransport, JamWireMessage};
 pub use library::{DeviceLoginPoll, MagicQrLoginPoll};
+pub use noctune_cache::{ConnectConfig, ConnectRelayMode, ConnectSecretsBlob};
+pub use noctune_connect_proto::{DeviceKind, PubKey32};
 pub use stats::{ListeningStatsReport, TopArtistStat, TopTrackStat};
 pub use sync::{generate_nostr_sync_key, CloudSyncStatus, SyncOutcome};
-pub use types::{CombineMode, CoreNotification, HolidayTreeArtist, PlayerUiState};
+pub use types::{
+    CombineMode, CoreNotification, HolidayTreeArtist, PlayerUiState, TrackPlaceholderExt,
+};
 pub use wave::{mood_energy_grid_to_seeds, mood_energy_label, mood_energy_to_grid};
 
 use anyhow::Result;
@@ -71,6 +80,29 @@ pub struct PlaybackClockSnapshot {
 }
 
 type PreloadedBadges = (String, String, Option<String>);
+
+pub(crate) struct PreparedTransfer {
+    pub transfer_id: u64,
+    pub track: Track,
+    pub req: PlayTrackRequest,
+    pub badge: String,
+    pub uncensor_badge: Option<String>,
+    pub state: Option<RemoteStateView>,
+}
+
+pub(crate) struct PendingRemotePlayManifest {
+    pub active_track_id: Option<String>,
+    pub shuffle: bool,
+    pub smart_shuffle: bool,
+    pub dj_mix: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct RemoteManifestSyncState {
+    pub expected_rev: u64,
+    pub last_requested_rev: u64,
+    pub last_requested_at: Option<std::time::Instant>,
+}
 
 pub struct PlayerCore {
     pub state: Arc<RwLock<PlayerUiState>>,
@@ -129,6 +161,27 @@ pub struct PlayerCore {
     last_live_activity: Arc<parking_lot::Mutex<Option<media_sync::LiveActivitySyncState>>>,
     jam_last_heartbeat_at: Arc<RwLock<Option<std::time::Instant>>>,
     jam_host_was_buffering: Arc<std::sync::atomic::AtomicBool>,
+    connect: ConnectEngine,
+    app_in_background: std::sync::atomic::AtomicBool,
+    isolated_storage: bool,
+    last_user_action_ms: std::sync::atomic::AtomicI64,
+    active_playback_context: Arc<RwLock<noctune_connect_proto::PlaybackContext>>,
+    prepared_transfer: Arc<RwLock<Option<PreparedTransfer>>>,
+    remote_manifest: Arc<RwLock<Option<noctune_connect_proto::QueueManifest>>>,
+    remote_manifest_sender: Arc<RwLock<Option<String>>>,
+    remote_manifest_sync: Arc<parking_lot::Mutex<RemoteManifestSyncState>>,
+    hydrated_inflight: Arc<RwLock<HashSet<String>>>,
+    last_cleared_upcoming: Arc<RwLock<Option<Vec<Track>>>>,
+    last_connect_state_pub: Arc<parking_lot::Mutex<Option<std::time::Instant>>>,
+    last_connect_clock_pub: Arc<parking_lot::Mutex<Option<std::time::Instant>>>,
+    last_connect_manifest_pub: Arc<parking_lot::Mutex<Option<(u64, std::time::Instant)>>>,
+    last_connect_window_pub: Arc<parking_lot::Mutex<Option<std::time::Instant>>>,
+    connect_window_dirty: std::sync::atomic::AtomicBool,
+    connect_remote_cmd_tx: mpsc::UnboundedSender<noctune_connect_proto::RemotePlaybackCmd>,
+    clock_sync_target: Arc<RwLock<Option<noctune_connect_proto::PlaybackClock>>>,
+    clock_sync_base_speed: Arc<RwLock<Option<f32>>>,
+    clock_sync_slew_active: std::sync::atomic::AtomicBool,
+    pending_remote_play_manifest: Arc<RwLock<Option<PendingRemotePlayManifest>>>,
 }
 
 
@@ -137,12 +190,60 @@ impl PlayerCore {
         bus_suffix: Option<&str>,
         enable_tray: bool,
     ) -> Result<(Arc<Self>, mpsc::UnboundedReceiver<CoreNotification>)> {
-        let mut settings = AppSettings::load();
+        let (connect, connect_rx) = ConnectEngine::start();
+        Self::start_with_connect_engine(bus_suffix, enable_tray, connect, connect_rx, None, false)
+            .await
+    }
+
+    pub async fn start_with_connect(
+        bus_suffix: Option<&str>,
+        enable_tray: bool,
+        connect_config: ConnectConfig,
+        connect_secrets: ConnectSecretsBlob,
+        coordinator_pk_override: Option<PubKey32>,
+        persist_connect_to_disk: bool,
+        isolated_dir: Option<PathBuf>,
+    ) -> Result<(Arc<Self>, mpsc::UnboundedReceiver<CoreNotification>)> {
+        let (connect, connect_rx) = ConnectEngine::start_with_ws_config(
+            connect_config,
+            connect_secrets,
+            coordinator_pk_override,
+            persist_connect_to_disk,
+        );
+        Self::start_with_connect_engine(
+            bus_suffix,
+            enable_tray,
+            connect,
+            connect_rx,
+            isolated_dir,
+            !persist_connect_to_disk,
+        )
+        .await
+    }
+
+    async fn start_with_connect_engine(
+        bus_suffix: Option<&str>,
+        enable_tray: bool,
+        connect: ConnectEngine,
+        mut connect_rx: mpsc::UnboundedReceiver<ConnectEngineEvent>,
+        isolated_dir: Option<PathBuf>,
+        isolated_flag: bool,
+    ) -> Result<(Arc<Self>, mpsc::UnboundedReceiver<CoreNotification>)> {
+        let isolated_storage = isolated_flag || isolated_dir.is_some();
+        let mut settings = if isolated_storage {
+            AppSettings::default()
+        } else {
+            AppSettings::load()
+        };
         let is_mobile = cfg!(any(target_os = "android", target_os = "ios"));
-        if settings.migrate_mobile_audio_defaults(is_mobile) {
+        if !isolated_storage && settings.migrate_mobile_audio_defaults(is_mobile) {
             let _ = settings.save();
         }
-        let sync_cfg = CloudSyncConfig::load();
+        let sync_cfg = if isolated_storage {
+            CloudSyncConfig::default()
+        } else {
+            CloudSyncConfig::load()
+        };
         let cloud_sync_status = CloudSyncStatus {
             backend: sync_cfg.backend,
             configured: sync_cfg.is_configured(),
@@ -152,7 +253,11 @@ impl PlayerCore {
             last_summary: sync_cfg.last_sync_summary.clone(),
             last_error: None,
         };
-        let cache = Arc::new(CacheStore::open()?);
+        let cache = if isolated_storage {
+            Arc::new(CacheStore::open_in_memory()?)
+        } else {
+            Arc::new(CacheStore::open()?)
+        };
         let volume = settings.playback_volume(is_mobile);
         let audio = Arc::new(AudioEngine::new(volume)?);
         audio.send(AudioCommand::SetMuted(settings.muted));
@@ -208,7 +313,17 @@ impl PlayerCore {
             .user_agent("YandexMusicDesktop/5.128.0")
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
-        let stream_cache = Arc::new(stream_cache::StreamCache::open_default());
+        let stream_cache = if let Some(ref iso) = isolated_dir {
+            Arc::new(stream_cache::StreamCache::new(
+                iso.join("stream_cache"),
+                64 * 1024 * 1024,
+            ))
+        } else if isolated_storage {
+            let tmp = std::env::temp_dir().join(format!("noctune-stream-iso-{}", Uuid::new_v4()));
+            Arc::new(stream_cache::StreamCache::new(tmp, 64 * 1024 * 1024))
+        } else {
+            Arc::new(stream_cache::StreamCache::open_default())
+        };
 
         #[cfg(any(target_os = "android", target_os = "ios"))]
         let session_writer = {
@@ -231,16 +346,24 @@ impl PlayerCore {
             send
         };
         #[cfg(any(target_os = "android", target_os = "ios"))]
-        let restored_session = noctune_api::load_saved_auth().and_then(|saved| {
-            let path = saved_queue_path(saved.uid, false);
-            if !path.exists() {
-                let old = noctune_cache::settings::session_path();
-                if old.is_file() { let _ = std::fs::rename(old, &path); }
-            }
-            PlaybackSession::load_path(path)
-        });
+        let restored_session = if isolated_storage {
+            None
+        } else {
+            noctune_api::load_saved_auth().and_then(|saved| {
+                let path = saved_queue_path(saved.uid, false);
+                if !path.exists() {
+                    let old = noctune_cache::settings::session_path();
+                    if old.is_file() { let _ = std::fs::rename(old, &path); }
+                }
+                PlaybackSession::load_path(path)
+            })
+        };
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
-        let restored_session = PlaybackSession::load();
+        let restored_session = if isolated_storage {
+            None
+        } else {
+            PlaybackSession::load()
+        };
         let has_restored_track = restored_session
             .as_ref()
             .is_some_and(|s| !s.queue.is_empty());
@@ -304,7 +427,7 @@ impl PlayerCore {
             None
         };
 
-        let ui_state = PlayerUiState {
+        let mut ui_state = PlayerUiState {
             current_track: init_track,
             queue: init_queue,
             queue_index: init_idx,
@@ -316,6 +439,10 @@ impl PlayerCore {
             wave_session_id: init_wave_session_id,
             wave_incognito: settings.wave_incognito,
             wave_ai_reduced: settings.wave_ai_reduced,
+            wave_allow_explicit: settings.wave_allow_explicit,
+            wave_child_safe: settings.wave_child_safe,
+            wave_mood_level: settings.wave_mood_level,
+            wave_energy_level: settings.wave_energy_level,
             ai_injected_ids: init_ai_ids,
             volume,
             muted: settings.muted,
@@ -339,8 +466,12 @@ impl PlayerCore {
             pitch_semitones: 0.0,
             settings,
             cloud_sync: cloud_sync_status,
+            connect: connect.snapshot(),
             ..Default::default()
         };
+        ui_state.ensure_queue_item_ids_sync();
+
+        let (connect_remote_cmd_tx, mut connect_remote_cmd_rx) = mpsc::unbounded_channel();
 
         let core = Arc::new(Self {
             state: Arc::new(RwLock::new(ui_state)),
@@ -401,6 +532,31 @@ impl PlayerCore {
             last_live_activity: Arc::new(parking_lot::Mutex::new(None)),
             jam_last_heartbeat_at: Arc::new(RwLock::new(None)),
             jam_host_was_buffering: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            connect,
+            app_in_background: std::sync::atomic::AtomicBool::new(false),
+            isolated_storage,
+            last_user_action_ms: std::sync::atomic::AtomicI64::new(0),
+            active_playback_context: Arc::new(RwLock::new(
+                noctune_connect_proto::PlaybackContext::None,
+            )),
+            prepared_transfer: Arc::new(RwLock::new(None)),
+            remote_manifest: Arc::new(RwLock::new(None)),
+            remote_manifest_sender: Arc::new(RwLock::new(None)),
+            remote_manifest_sync: Arc::new(parking_lot::Mutex::new(
+                RemoteManifestSyncState::default(),
+            )),
+            hydrated_inflight: Arc::new(RwLock::new(HashSet::new())),
+            last_cleared_upcoming: Arc::new(RwLock::new(None)),
+            last_connect_state_pub: Arc::new(parking_lot::Mutex::new(None)),
+            last_connect_clock_pub: Arc::new(parking_lot::Mutex::new(None)),
+            last_connect_manifest_pub: Arc::new(parking_lot::Mutex::new(None)),
+            last_connect_window_pub: Arc::new(parking_lot::Mutex::new(None)),
+            connect_window_dirty: std::sync::atomic::AtomicBool::new(false),
+            connect_remote_cmd_tx,
+            clock_sync_target: Arc::new(RwLock::new(None)),
+            clock_sync_base_speed: Arc::new(RwLock::new(None)),
+            clock_sync_slew_active: std::sync::atomic::AtomicBool::new(false),
+            pending_remote_play_manifest: Arc::new(RwLock::new(None)),
         });
 
         // Background task 0b: Preload user-configured replacement manifests if enabled
@@ -529,6 +685,20 @@ impl PlayerCore {
             }
         });
 
+        // Background task 3: Noctune Connect v2 event loop & ordered remote command runner
+        let core_connect = core.clone();
+        tokio::spawn(async move {
+            while let Some(ev) = connect_rx.recv().await {
+                core_connect.handle_connect_event(ev).await;
+            }
+        });
+        let core_remote_cmd = core.clone();
+        tokio::spawn(async move {
+            while let Some(cmd) = connect_remote_cmd_rx.recv().await {
+                core_remote_cmd.execute_remote_command(cmd).await;
+            }
+        });
+
         Ok((core, notify_rx))
     }
 
@@ -555,6 +725,18 @@ impl PlayerCore {
     /// Wait-free audio-clock position in seconds for native-VSync seekbar & karaoke rendering.
     /// Never leaks the outgoing track's clock while a track skip/load is resolving.
     pub fn live_position_secs(&self) -> f64 {
+        if self.playback_target().is_remote() {
+            if let Some(ms) = self.connect.project_remote_pos_ms() {
+                let pos = ms as f64 / 1000.0;
+                let dur = self.state.read().duration_secs;
+                return if dur.is_finite() && dur > 0.0 {
+                    pos.clamp(0.0, dur)
+                } else {
+                    pos.max(0.0)
+                };
+            }
+            return self.state.read().position_secs;
+        }
         if self.loading_inflight.load(std::sync::atomic::Ordering::Acquire) > 0 {
             return self.state.read().position_secs;
         }
@@ -568,6 +750,18 @@ impl PlayerCore {
     /// before reading the live audio clock, clamping `position_secs` to `0.0..=duration_secs`
     /// (or `0.0` when `duration_secs <= 0.0`).
     pub fn playback_clock_snapshot(&self) -> PlaybackClockSnapshot {
+        let is_remote = self.playback_target().is_remote();
+        let remote_clock = if is_remote {
+            self.connect.remote_clock()
+        } else {
+            None
+        };
+        let remote_pos_ms = if is_remote {
+            self.connect.project_remote_pos_ms()
+        } else {
+            None
+        };
+
         let st = self.state.read();
         let track_id = st.current_track.as_ref().map(|t| t.id.clone());
         let duration_secs = if st.duration_secs.is_finite() && st.duration_secs > 0.0 {
@@ -575,17 +769,36 @@ impl PlayerCore {
         } else {
             0.0
         };
-        let load_idle = self
-            .loading_inflight
-            .load(std::sync::atomic::Ordering::Acquire)
-            == 0;
-        let raw_pos = if load_idle {
-            match (track_id.as_deref(), self.audio.active_track_position()) {
-                (Some(cur_id), Some((audio_id, live_pos))) if audio_id == cur_id => live_pos,
-                _ => st.position_secs,
-            }
+        let (raw_pos, is_playing, is_buffering) = if is_remote {
+            let pos = remote_pos_ms
+                .map(|ms| ms as f64 / 1000.0)
+                .unwrap_or(st.position_secs);
+            let (playing, buffering) = match remote_clock {
+                Some(ref c) => (
+                    matches!(
+                        c.state,
+                        noctune_connect_proto::ClockState::Playing
+                            | noctune_connect_proto::ClockState::DjTransition { .. }
+                    ),
+                    matches!(c.state, noctune_connect_proto::ClockState::Buffering),
+                ),
+                None => (st.is_playing, st.is_buffering),
+            };
+            (pos, playing, buffering)
         } else {
-            st.position_secs
+            let load_idle = self
+                .loading_inflight
+                .load(std::sync::atomic::Ordering::Acquire)
+                == 0;
+            let pos = if load_idle {
+                match (track_id.as_deref(), self.audio.active_track_position()) {
+                    (Some(cur_id), Some((audio_id, live_pos))) if audio_id == cur_id => live_pos,
+                    _ => st.position_secs,
+                }
+            } else {
+                st.position_secs
+            };
+            (pos, st.is_playing, st.is_buffering)
         };
         let position_secs = if duration_secs > 0.0 && raw_pos.is_finite() {
             raw_pos.clamp(0.0, duration_secs)
@@ -596,8 +809,8 @@ impl PlayerCore {
             track_id,
             position_secs,
             duration_secs,
-            is_playing: st.is_playing,
-            is_buffering: st.is_buffering,
+            is_playing,
+            is_buffering,
         }
     }
 
@@ -631,6 +844,9 @@ impl PlayerCore {
     }
 
     fn save_session_at(&self, position: Option<f64>) {
+        if self.isolated_storage {
+            return;
+        }
         let live_pos = position.unwrap_or_else(|| self.live_position_secs());
         let (session, track_id, _owner) = {
             let st = self.state.read();
@@ -682,6 +898,11 @@ impl PlayerCore {
     /// Resume the user's station independently of a more recent playlist.
     pub async fn resume_mobile_wave(self: &Arc<Self>) {
         if self.guard_jam_guest_transport() { return; }
+        if self.playback_target().is_remote() {
+            self.start_wave(vec!["user:onyourwave".into()], "Моя волна".into())
+                .await;
+            return;
+        }
         if self.state.read().wave_active {
             self.play();
             return;
@@ -717,7 +938,7 @@ impl PlayerCore {
         });
         {
             let mut st = self.state.write();
-            st.queue = saved.queue;
+            st.set_queue_with_fresh_ids(saved.queue);
             st.queue_index = saved.queue_index;
             st.queue_revision = st.queue_revision.wrapping_add(1);
             st.wave_active = true;
@@ -727,6 +948,7 @@ impl PlayerCore {
             st.wave_feedback_count = 0;
             st.ai_injected_ids = saved.ai_injected_ids.into_iter().collect();
         }
+        self.publish_connect_queue_manifest();
         self.play_current_index_at(true, saved.position_secs).await;
     }
 
@@ -774,11 +996,25 @@ impl PlayerCore {
     pub fn emit(&self, n: CoreNotification) {
         let _ = self.notify_tx.send(n);
     }
+
+    pub(crate) fn save_settings_if_persistent(&self, settings: &AppSettings) {
+        if !self.isolated_storage {
+            let _ = settings.save();
+        }
+    }
+
+    pub(crate) fn record_user_action(&self) {
+        self.last_user_action_ms.store(
+            chrono::Utc::now().timestamp_millis(),
+            std::sync::atomic::Ordering::Release,
+        );
+    }
 }
 
 impl Drop for PlayerCore {
     fn drop(&mut self) {
         self.kill_neural_worker();
+        self.connect.shutdown();
     }
 }
 

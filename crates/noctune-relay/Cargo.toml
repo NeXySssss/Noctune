@@ -1,0 +1,28 @@
+[package]
+name = "noctune-relay"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+noctune-connect-proto = { path = "../noctune-connect-proto" }
+tokio = { workspace = true, features = ["signal", "process"] }
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio", "server", "http1", "service"] }
+http-body-util = "0.1"
+tokio-tungstenite.workspace = true
+futures-util.workspace = true
+bytes.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml = "0.8"
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+chrono.workspace = true
+parking_lot.workspace = true
+anyhow.workspace = true
+subtle = "2"
+rand = "0.8"
+
+[lints]
+workspace = true

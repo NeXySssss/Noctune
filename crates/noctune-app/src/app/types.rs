@@ -297,6 +297,12 @@ pub(super) struct FolderPopover {
     pub(super) y: f32,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(super) struct ConnectPopover {
+    pub(super) x: f32,
+    pub(super) y: f32,
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct FolderContextMenu {
     pub(super) folder_id: String,
@@ -400,6 +406,10 @@ pub(super) enum ActiveField {
     SyncWebDavPass,
     SyncWebDavDir,
     SyncNostrKey,
+    ConnectDeviceName,
+    ConnectRelayUrl,
+    ConnectSpakeCode,
+    ConnectPairUri,
 }
 
 /// Inertial monitor-VSync smooth vertical scroll wrapper around GPUI's `ScrollHandle`.

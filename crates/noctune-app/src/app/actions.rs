@@ -1108,6 +1108,10 @@ impl NoctuneApp {
             CoreNotification::JamUpdated(snap) => {
                 self.ui.jam = snap;
             }
+            CoreNotification::ConnectUpdated(snap) => {
+                self.ui.connect = snap;
+                self.sync_connect_inputs_from_snapshot();
+            }
             CoreNotification::CoverReady { url, path } => {
                 if self.cover_paths.get(&url) == Some(&path) {
                     if self.is_ambient_cover_url(&url) && !self.cover_ambients.contains_key(&url) {
@@ -1615,6 +1619,7 @@ impl NoctuneApp {
         self.artist_context_menu = None;
         self.folder_popover = None;
         self.folder_context_menu = None;
+        self.connect_popover = None;
     }
 
     pub(super) fn open_input_modal(
@@ -2450,6 +2455,8 @@ impl NoctuneApp {
                 self.folder_context_menu = None;
             } else if self.folder_popover.is_some() {
                 self.folder_popover = None;
+            } else if self.connect_popover.is_some() {
+                self.connect_popover = None;
             } else if self.creating_playlist {
                 self.creating_playlist = false;
                 self.new_playlist_name.clear();
@@ -2639,6 +2646,18 @@ impl NoctuneApp {
                             self.active_field = ActiveField::None;
                             cx.notify();
                         }
+                        ActiveField::ConnectDeviceName => {
+                            self.submit_connect_device_name(cx);
+                        }
+                        ActiveField::ConnectRelayUrl => {
+                            self.submit_connect_relay_url(cx);
+                        }
+                        ActiveField::ConnectSpakeCode => {
+                            self.submit_connect_spake_code(cx);
+                        }
+                        ActiveField::ConnectPairUri => {
+                            self.submit_connect_pair_uri(cx);
+                        }
                         ActiveField::ModuleUncensorManifest => {
                             let u = self.module_uncensor_manifest_input.trim().to_string();
                             self.active_field = ActiveField::None;
@@ -2722,7 +2741,8 @@ impl NoctuneApp {
             || self.lib_context_menu.is_some()
             || self.artist_context_menu.is_some()
             || self.folder_context_menu.is_some()
-            || self.folder_popover.is_some();
+            || self.folder_popover.is_some()
+            || self.connect_popover.is_some();
         if !self.auth_required && !cmd && !ks.modifiers.alt && !modal_blocking {
             match key {
                 "space" => {
@@ -2828,6 +2848,10 @@ impl NoctuneApp {
             ActiveField::SyncWebDavPass => &mut self.sync_webdav_pass,
             ActiveField::SyncWebDavDir => &mut self.sync_webdav_dir,
             ActiveField::SyncNostrKey => &mut self.sync_nostr_key,
+            ActiveField::ConnectDeviceName => &mut self.connect_device_name_input,
+            ActiveField::ConnectRelayUrl => &mut self.connect_relay_url_input,
+            ActiveField::ConnectSpakeCode => &mut self.connect_spake_code_input,
+            ActiveField::ConnectPairUri => &mut self.connect_pair_uri_input,
             ActiveField::None => &mut self.search_query,
         }
     }

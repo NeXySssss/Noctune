@@ -1,0 +1,47 @@
+[Unit]
+Description=Noctune Connect v2 Metadata Relay
+Documentation=https://github.com/NeXySssss/Noctune
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/noctune-relay --config /etc/noctune-relay/noctune-relay.toml
+Restart=always
+RestartSec=2s
+TimeoutStopSec=10s
+
+# Hardened dynamic user & filesystem isolation
+DynamicUser=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+RestrictAddressFamilies=AF_INET AF_INET6
+ReadOnlyPaths=/etc/noctune-relay
+
+# Resource bounds for a 200 Mbps pure-RAM relay node
+MemoryMax=512M
+LimitNOFILE=65536
+
+Environment=RUST_LOG=noctune_relay=info
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

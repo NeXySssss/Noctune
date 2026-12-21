@@ -1,0 +1,1102 @@
+//! Black-box acceptance & regression test suite for `noctune-connect-proto` (§3, §8.1.1).
+//!
+//! Covers:
+//! 1. `DeviceCert` signing, verification, and tamper rejection.
+//! 2. `GroupKey` XChaCha20-Poly1305 seal/open with 88-byte AAD (all 7 AAD fields) & `min_key_epoch`.
+//! 3. `RevokeDevice` + key rotation across 10 remaining devices (even & odd Y parity), `wrapped_keys_hash`,
+//!    `RegisterDevice` merge into signed `RoomManifest`, and forward secrecy against revoked device.
+//! 4. QR pairing URI roundtrip (256-bit `room_secret`, special chars) & malformed URI rejection.
+//! 5. SPAKE2 crypto & 8-char code: `ke`/`kca`/`kcb`, `confirm_a`/`confirm_b`, `PairingBundle` AEAD,
+//!    wrong-code rejection, invalid/identity SEC1 rejection, `M`/`N` validity & independence.
+//! 6. `ReplayGuard`: per-`(device, lane)` monotonic `sender_seq`, cross-lane reordering, duplicate seq
+//!    rejection, `seen_cmd_ids` 120s TTL & capacity eviction.
+//! 7. Byzantine `PauseAndYield` / `TransferProof`: forged/missing/replayed proofs rejected, 3rd-device
+//!    initiation accepted under >5 min wall-clock skew.
+//! 8. `QueueManifest` (2,000 tracks) deflate + `BulkChunk` / `BulkAssembler` out-of-order reassembly,
+//!    zip-bomb >4 MiB guard, `QueueDelta` by `queue_item_id` with duplicate `track_id`s, `base_rev` mismatch.
+//! 9. `PlaybackClock`: `Paused`/`Buffering` `rate == 0.0`, `Playing` `speed_pitch`, `<40ms` `Noop`,
+//!    `40..250ms` `Slew`, `>=250ms` `Snap`.
+
+use std::collections::HashSet;
+use std::io::Write;
+
+use flate2::Compression;
+use flate2::write::DeflateEncoder;
+use k256::EncodedPoint;
+use k256::elliptic_curve::sec1::FromEncodedPoint;
+use noctune_connect_proto::*;
+use sha2::{Digest, Sha256};
+
+fn make_room_and_device(seed_tag: &str, now_ms: i64) -> (RoomIdentity, DeviceIdentity, DeviceCert) {
+    let mut hasher = Sha256::new();
+    hasher.update(seed_tag.as_bytes());
+    let secret: [u8; 32] = hasher.finalize().into();
+    let room = RoomIdentity::from_secret(secret).expect("valid room secret");
+    let dev = DeviceIdentity::generate().expect("generate device identity");
+    let cert = room
+        .sign_device_cert(dev.device_pk, now_ms)
+        .expect("sign device cert");
+    (room, dev, cert)
+}
+
+fn verify_pause_and_yield_envelope(
+    proof: Option<&TransferProof>,
+    my_room_id: RoomId,
+    my_playback_epoch: u64,
+    revoked_pks: &HashSet<PubKey32>,
+    replay_guard: &mut ReplayGuard,
+    now_ms: i64,
+) -> Result<()> {
+    let proof = proof.ok_or_else(|| {
+        ProtoError::Validation("PauseAndYield missing required TransferProof".to_string())
+    })?;
+    proof.verify(my_room_id, my_playback_epoch, revoked_pks)?;
+    replay_guard.check_and_record_cmd_id(proof.cmd_id, now_ms)?;
+    Ok(())
+}
+
+#[test]
+fn t1_device_cert_sign_verify_and_tamper_rejection() {
+    let (room, dev, cert) = make_room_and_device("t1-room", 1_700_000_000_000);
+    assert_eq!(cert.room_id, room.room_id());
+    assert_eq!(cert.device_pk, dev.device_pk);
+    assert!(cert.verify().is_ok(), "valid DeviceCert must verify");
+
+    // Wrong room_pk / room_id rejected
+    let (other_room, _, _) = make_room_and_device("t1-other-room", 1_700_000_000_000);
+    let mut wrong_room_cert = cert.clone();
+    wrong_room_cert.room_id = other_room.room_id();
+    assert!(
+        wrong_room_cert.verify().is_err(),
+        "DeviceCert with wrong room_pk must be rejected"
+    );
+
+    // Tampered device_pk rejected
+    let other_dev = DeviceIdentity::generate().expect("other dev");
+    let mut tampered_dev_cert = cert.clone();
+    tampered_dev_cert.device_pk = other_dev.device_pk;
+    assert!(
+        tampered_dev_cert.verify().is_err(),
+        "DeviceCert with tampered device_pk must be rejected"
+    );
+
+    // Tampered issued_at_ms rejected
+    let mut tampered_ts_cert = cert.clone();
+    tampered_ts_cert.issued_at_ms += 1;
+    assert!(
+        tampered_ts_cert.verify().is_err(),
+        "DeviceCert with tampered issued_at_ms must be rejected"
+    );
+
+    // Tampered signature byte rejected
+    let mut tampered_sig_cert = cert;
+    tampered_sig_cert.sig.0[0] ^= 0x01;
+    assert!(
+        tampered_sig_cert.verify().is_err(),
+        "DeviceCert with tampered sig must be rejected"
+    );
+}
+
+#[test]
+fn t2_group_key_88_byte_aad_all_fields_and_min_key_epoch() {
+    let (room, dev, cert) = make_room_and_device("t2-room", 1_700_000_000_000);
+    let gk1 = room.initial_group_key().expect("initial group key");
+    assert_eq!(gk1.key_epoch, 1);
+
+    let cmd_id = [0x42u8; 16];
+    let payload = E2ePayload::RemoteCommand {
+        cmd_id,
+        command: RemotePlaybackCmd::Play,
+    };
+
+    let env = E2eEnvelope::seal(
+        room.room_id(),
+        &gk1,
+        dev.device_pk,
+        7,  // session_epoch
+        11, // sender_seq
+        &payload,
+    )
+    .expect("seal envelope");
+
+    // Verify 88-byte AAD layout explicitly
+    let aad = env.compute_aad();
+    assert_eq!(aad.len(), 88, "AAD must be exactly 88 bytes");
+    assert_eq!(&aad[0..2], &PROTO_VERSION.to_be_bytes());
+    assert_eq!(&aad[2..34], &room.room_id().0);
+    assert_eq!(&aad[34..38], &1u32.to_be_bytes());
+    assert_eq!(&aad[38..40], &E2eMsgKind::RemoteCommand.as_u16().to_be_bytes());
+    assert_eq!(&aad[40..72], &dev.device_pk.0);
+    assert_eq!(&aad[72..80], &7u64.to_be_bytes());
+    assert_eq!(&aad[80..88], &11u64.to_be_bytes());
+
+    let manifest = RoomManifest::new_signed(
+        &room,
+        vec![TrustedDeviceEntry {
+            device_pk: dev.device_pk,
+            device_name: "Dev".to_string(),
+            device_kind: DeviceKind::Desktop,
+            cert,
+            added_at_ms: 1_700_000_000_000,
+        }],
+        1_700_000_000_000,
+    )
+    .expect("signed manifest");
+
+    // Valid open succeeds
+    let opened = env
+        .open(&gk1, manifest.min_key_epoch)
+        .expect("valid envelope opens");
+    assert_eq!(opened, payload);
+
+    // Mutate each of the 7 AAD fields individually -> AEAD open MUST fail
+    {
+        let mut m = env.clone();
+        m.proto_ver = PROTO_VERSION + 1;
+        assert!(m.open(&gk1, 1).is_err(), "mutated proto_ver must fail");
+    }
+    {
+        let mut m = env.clone();
+        m.room_id.0[0] ^= 0xff;
+        assert!(m.open(&gk1, 1).is_err(), "mutated room_id must fail");
+    }
+    {
+        let mut m = env.clone();
+        m.key_epoch += 1;
+        let gk_same_bytes_diff_epoch = GroupKey::from_bytes(m.key_epoch, *gk1.key);
+        assert!(
+            m.open(&gk_same_bytes_diff_epoch, 1).is_err(),
+            "mutated key_epoch must fail AEAD auth"
+        );
+    }
+    {
+        let mut m = env.clone();
+        m.msg_kind = E2eMsgKind::StateSnapshot;
+        assert!(m.open(&gk1, 1).is_err(), "mutated msg_kind must fail");
+    }
+    {
+        let mut m = env.clone();
+        m.sender_device_pk.0[31] ^= 0x01;
+        assert!(
+            m.open(&gk1, 1).is_err(),
+            "mutated sender_device_pk must fail"
+        );
+    }
+    {
+        let mut m = env.clone();
+        m.session_epoch += 1;
+        assert!(m.open(&gk1, 1).is_err(), "mutated session_epoch must fail");
+    }
+    {
+        let mut m = env.clone();
+        m.sender_seq += 1;
+        assert!(m.open(&gk1, 1).is_err(), "mutated sender_seq must fail");
+    }
+
+    // key_epoch < manifest.min_key_epoch rejected even with matching key material
+    assert!(
+        env.open(&gk1, 2).is_err(),
+        "envelope with key_epoch < min_key_epoch must be rejected"
+    );
+}
+
+#[test]
+fn t3_revoke_device_10_devices_even_odd_parity_register_merge_and_forward_secrecy() {
+    let now_ms = 1_700_000_100_000;
+    let (room, revoker, revoker_cert) = make_room_and_device("t3-room", now_ms);
+    let gk1 = room.initial_group_key().expect("initial group key");
+
+    // Generate 10 remaining devices + 1 target to revoke, explicitly exercising random
+    // secp256k1 scalars with BOTH even (0x02) and odd (0x03) uncompressed/compressed Y-parity.
+    // Note: `SigningKey::random()` normalizes scalars to even-Y, whereas arbitrary 32-byte scalars
+    // via `DeviceIdentity::from_secret_bytes` cover both even-Y and odd-Y scalars in ECDH unwrap.
+    let mut remaining: Vec<(DeviceIdentity, DeviceCert)> = Vec::new();
+    let mut seen_even = false;
+    let mut seen_odd = false;
+    for attempt in 0..256u32 {
+        let mut seed_bytes = [0u8; 32];
+        let mut h = Sha256::new();
+        h.update(b"t3-device-scalar");
+        h.update(attempt.to_be_bytes());
+        seed_bytes.copy_from_slice(&h.finalize());
+        let Ok(sk) = k256::SecretKey::from_slice(&seed_bytes) else {
+            continue;
+        };
+        let is_odd = sk.public_key().to_sec1_bytes()[0] == 0x03;
+        let dev = DeviceIdentity::from_secret_bytes(seed_bytes).expect("from_secret_bytes");
+        if remaining.len() < 10 {
+            let cert = room.sign_device_cert(dev.device_pk, now_ms).expect("cert");
+            seen_even |= !is_odd;
+            seen_odd |= is_odd;
+            remaining.push((dev, cert));
+        } else if (!seen_even && !is_odd) || (!seen_odd && is_odd) {
+            let cert = room.sign_device_cert(dev.device_pk, now_ms).expect("cert");
+            remaining[9] = (dev, cert);
+            seen_even |= !is_odd;
+            seen_odd |= is_odd;
+        }
+        if remaining.len() == 10 && seen_even && seen_odd {
+            break;
+        }
+    }
+    assert!(seen_even && seen_odd, "must cover both even & odd Y parity");
+    assert_eq!(remaining.len(), 10);
+
+    let target_revoked = DeviceIdentity::generate().expect("target dev");
+    let target_cert = room
+        .sign_device_cert(target_revoked.device_pk, now_ms)
+        .expect("target cert");
+
+    // Start manifest with revoker + target, then fold RegisterDevice for the 10 remaining devices
+    let mut manifest = RoomManifest::new_signed(
+        &room,
+        vec![
+            TrustedDeviceEntry {
+                device_pk: revoker.device_pk,
+                device_name: "Revoker".to_string(),
+                device_kind: DeviceKind::Desktop,
+                cert: revoker_cert,
+                added_at_ms: now_ms,
+            },
+            TrustedDeviceEntry {
+                device_pk: target_revoked.device_pk,
+                device_name: "Target".to_string(),
+                device_kind: DeviceKind::Android,
+                cert: target_cert,
+                added_at_ms: now_ms,
+            },
+        ],
+        now_ms,
+    )
+    .expect("initial signed manifest");
+
+    for (idx, (dev, cert)) in remaining.iter().enumerate() {
+        let reg = room
+            .sign_register_device(dev.device_pk, cert.clone(), now_ms + idx as i64)
+            .expect("sign RegisterDevice");
+        assert!(reg.verify().is_ok(), "RegisterDevice signature valid");
+        let changed = manifest
+            .fold_register_device(
+                &room,
+                &reg,
+                format!("Remaining-{idx}"),
+                if idx % 2 == 0 {
+                    DeviceKind::Desktop
+                } else {
+                    DeviceKind::Ios
+                },
+                now_ms + idx as i64,
+            )
+            .expect("merge RegisterDevice into RoomManifest");
+        assert!(changed);
+    }
+    assert!(manifest.verify().is_ok());
+    assert_eq!(manifest.trusted_devices.len(), 12); // revoker + target + 10 remaining
+
+    // Revoke target_revoked and rotate GroupKey to epoch 2 for the 11 remaining devices (incl. revoker)
+    let (revoke_msg, gk2, wrapped_keys) = room
+        .revoke_device_and_rotate(&mut manifest, target_revoked.device_pk, 2, now_ms + 5000)
+        .expect("revoke and rotate");
+    assert_eq!(gk2.key_epoch, 2);
+    assert!(manifest.verify().is_ok());
+    assert!(manifest.is_revoked(&target_revoked.device_pk));
+    assert_eq!(manifest.min_key_epoch, 2);
+    assert_eq!(wrapped_keys.len(), 11);
+    assert!(revoke_msg.verify(&wrapped_keys).is_ok());
+
+    // Tampering wrapped_keys_hash or wrapped_keys payload must be rejected
+    let mut tampered_revoke = revoke_msg.clone();
+    tampered_revoke.wrapped_keys_hash[0] ^= 0x80;
+    assert!(
+        tampered_revoke.verify(&wrapped_keys).is_err(),
+        "tampered wrapped_keys_hash must be rejected"
+    );
+    let mut tampered_list = wrapped_keys.clone();
+    tampered_list[0].ciphertext[0] ^= 0x01;
+    assert!(
+        revoke_msg.verify(&tampered_list).is_err(),
+        "tampered wrapped_keys payload must fail wrapped_keys_hash check"
+    );
+
+    // All 10 remaining devices unwrap the exact same GroupKey(epoch=2)
+    for (idx, (dev, _)) in remaining.iter().enumerate() {
+        let wrapped = wrapped_keys
+            .iter()
+            .find(|w| w.recipient_device_pk == dev.device_pk)
+            .unwrap_or_else(|| panic!("missing wrapped key for device {idx}"));
+        let unwrapped = unwrap_group_key(room.room_id(), 2, dev, wrapped)
+            .unwrap_or_else(|e| panic!("device {idx} failed unwrap: {e}"));
+        assert_eq!(unwrapped.key_epoch, 2);
+        assert_eq!(*unwrapped.key, *gk2.key);
+    }
+
+    // Revoked device has NO wrapped key and cannot unwrap any other device's wrapped key or epoch 2 envelope
+    assert!(
+        !wrapped_keys
+            .iter()
+            .any(|w| w.recipient_device_pk == target_revoked.device_pk),
+        "revoked device must not receive wrapped key"
+    );
+    for w in &wrapped_keys {
+        assert!(
+            unwrap_group_key(room.room_id(), 2, &target_revoked, w).is_err(),
+            "revoked device must fail to unwrap another device's key"
+        );
+    }
+
+    let secret_payload = E2ePayload::RemoteCommand {
+        cmd_id: [0x99u8; 16],
+        command: RemotePlaybackCmd::Pause,
+    };
+    let env_epoch2 = E2eEnvelope::seal(
+        room.room_id(),
+        &gk2,
+        revoker.device_pk,
+        1,
+        1,
+        &secret_payload,
+    )
+    .expect("seal epoch 2");
+    assert!(
+        env_epoch2.open(&gk1, manifest.min_key_epoch).is_err(),
+        "old GroupKey(1) must fail to decrypt epoch 2 envelope"
+    );
+}
+
+#[test]
+fn t4_qr_pairing_uri_roundtrip_and_malformed_rejection() {
+    let secret = [0xA5u8; 32];
+    let relay_url = "wss://relay.example.com:8443/connect/v2?token=a&b=1";
+    let device_name = "Студия ПК #1 & Bass (🏠)?=+%";
+
+    let uri = encode_connect_pairing_uri(&secret, relay_url, device_name);
+    assert!(uri.starts_with("noctune-connect://v2/pair?"));
+
+    let parsed = parse_connect_pairing_uri(&uri).expect("valid pairing URI parses");
+    assert_eq!(*parsed.room_secret, secret);
+    assert_eq!(parsed.relay_url, relay_url);
+    assert_eq!(parsed.host_name, device_name);
+
+    let malformed_cases = [
+        "",
+        "http://v2/pair?r=AAAA&relay=wss://x.com",
+        "noctune-connect://v1/pair?r=AAAA&relay=wss://x.com",
+        "noctune-connect://v2/other?r=AAAA&relay=wss://x.com",
+        "noctune-connect://v2/pair?relay=wss://x.com",
+        "noctune-connect://v2/pair?r=short&relay=wss://x.com",
+        "noctune-connect://v2/pair?r=!!!invalid!!!&relay=wss://x.com",
+        "noctune-connect://v2/pair?r=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "noctune-connect://v2/pair?r=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&relay=ftp://bad.host",
+    ];
+    for bad in malformed_cases {
+        assert!(
+            parse_connect_pairing_uri(bad).is_none(),
+            "malformed URI must be rejected: {bad:?}"
+        );
+    }
+}
+
+#[test]
+fn t5_spake2_crypto_and_8_char_code_roundtrip_and_rejections() {
+    // 1. Validate M and N constants: compressed SEC1 (33B), try-and-increment, non-identity, distinct, != G
+    assert_eq!(SPAKE2_M_COMPRESSED.len(), 33);
+    assert_eq!(SPAKE2_N_COMPRESSED.len(), 33);
+    assert_ne!(SPAKE2_M_COMPRESSED, SPAKE2_N_COMPRESSED);
+    assert_eq!(
+        derive_spake2_generator(spake2::SPAKE2_M_SEED).expect("derive M"),
+        SPAKE2_M_COMPRESSED
+    );
+    assert_eq!(
+        derive_spake2_generator(spake2::SPAKE2_N_SEED).expect("derive N"),
+        SPAKE2_N_COMPRESSED
+    );
+    let m_pt = validate_sec1_compressed_point(&SPAKE2_M_COMPRESSED).expect("M valid");
+    let n_pt = validate_sec1_compressed_point(&SPAKE2_N_COMPRESSED).expect("N valid");
+    assert_ne!(m_pt, n_pt);
+    assert_ne!(m_pt, k256::ProjectivePoint::GENERATOR);
+    assert_ne!(n_pt, k256::ProjectivePoint::GENERATOR);
+
+    // 2. Code format & normalization
+    let code = generate_spake2_code();
+    let normalized = normalize_spake2_code(&code).expect("valid generated code");
+    assert_eq!(normalized.len(), 8);
+    for ch in normalized.bytes() {
+        assert!(
+            SPAKE2_ALPHABET.contains(&ch),
+            "unexpected char {} in SPAKE2 code",
+            ch as char
+        );
+    }
+    let formatted_lower = format!("{}-{}", normalized[..4].to_lowercase(), &normalized[4..]);
+    assert_eq!(
+        normalize_spake2_code(&formatted_lower).expect("normalized"),
+        normalized
+    );
+
+    // 3. Full SPAKE2 handshake & PairingBundle AEAD roundtrip
+    let (host, p_a) = Spake2Initiator::start(&code).expect("initiator start");
+    let (joiner, p_b) = Spake2Joiner::start(&normalized).expect("joiner start");
+
+    let host_keys = host.finish(&p_b).expect("host finish");
+    let joiner_keys = joiner.finish(&p_a).expect("joiner finish");
+    assert_eq!(*host_keys.ke, *joiner_keys.ke);
+    assert_eq!(*host_keys.kca, *joiner_keys.kca);
+    assert_eq!(*host_keys.kcb, *joiner_keys.kcb);
+    assert_eq!(host_keys.transcript, joiner_keys.transcript);
+
+    let confirm_b = compute_confirm_b(&joiner_keys.kcb, &joiner_keys.transcript);
+    assert!(verify_confirm_b(
+        &host_keys.kcb,
+        &host_keys.transcript,
+        &confirm_b
+    ));
+
+    let (room, dev, cert) = make_room_and_device("t5-room", 1_700_000_200_000);
+    let gk1 = room.initial_group_key().expect("initial gk");
+    let manifest = RoomManifest::new_signed(
+        &room,
+        vec![TrustedDeviceEntry {
+            device_pk: dev.device_pk,
+            device_name: "Joiner".to_string(),
+            device_kind: DeviceKind::Desktop,
+            cert: cert.clone(),
+            added_at_ms: 1_700_000_200_000,
+        }],
+        1_700_000_200_000,
+    )
+    .expect("manifest");
+
+    let bundle = PairingBundle {
+        room_secret: zeroize::Zeroizing::new(*room.room_secret()),
+        group_key: gk1,
+        relay_url: "wss://relay.noctune.test/v1/ws".to_string(),
+        cert,
+        manifest,
+    };
+
+    let (nonce, bundle_ct) = bundle
+        .seal(&host_keys.ke, &host_keys.transcript)
+        .expect("seal pairing bundle");
+    let confirm_a = compute_confirm_a(&host_keys.kca, &host_keys.transcript);
+
+    assert!(verify_confirm_a(
+        &joiner_keys.kca,
+        &joiner_keys.transcript,
+        &confirm_a
+    ));
+    let opened_bundle = PairingBundle::open(&joiner_keys.ke, &joiner_keys.transcript, &nonce, &bundle_ct)
+        .expect("open pairing bundle");
+    assert_eq!(*opened_bundle.room_secret, *bundle.room_secret);
+    assert_eq!(*opened_bundle.group_key.key, *bundle.group_key.key);
+    assert_eq!(opened_bundle.relay_url, bundle.relay_url);
+    assert_eq!(opened_bundle.cert, bundle.cert);
+
+    // 4. Wrong code fails confirm_b and PairingBundle decryption
+    let wrong_code = if let Some(rest) = normalized.strip_prefix('2') {
+        format!("3{rest}")
+    } else {
+        format!("2{}", &normalized[1..])
+    };
+    let (host_wrong, pw_a) = Spake2Initiator::start(&code).expect("host");
+    let (joiner_wrong, pw_b) = Spake2Joiner::start(&wrong_code).expect("joiner");
+    let host_wrong_keys = host_wrong.finish(&pw_b).expect("host finish");
+    let joiner_wrong_keys = joiner_wrong.finish(&pw_a).expect("joiner finish");
+    let bad_confirm_b = compute_confirm_b(&joiner_wrong_keys.kcb, &joiner_wrong_keys.transcript);
+    assert!(
+        !verify_confirm_b(
+            &host_wrong_keys.kcb,
+            &host_wrong_keys.transcript,
+            &bad_confirm_b
+        ),
+        "wrong code must fail confirm_b verification"
+    );
+    let (w_nonce, w_ct) = bundle
+        .seal(&host_wrong_keys.ke, &host_wrong_keys.transcript)
+        .expect("seal bundle");
+    assert!(
+        PairingBundle::open(
+            &joiner_wrong_keys.ke,
+            &joiner_wrong_keys.transcript,
+            &w_nonce,
+            &w_ct
+        )
+        .is_err(),
+        "wrong code must fail PairingBundle AEAD open"
+    );
+
+    // 5. Invalid & identity SEC1 points rejected
+    assert!(validate_sec1_compressed_point(&[0u8; 33]).is_err());
+    assert!(validate_sec1_compressed_point(&[0x04; 33]).is_err());
+    let mut off_curve = [0u8; 33];
+    off_curve[0] = 0x02;
+    for x_byte in 1u8..=255 {
+        off_curve[32] = x_byte;
+        let ep = EncodedPoint::from_bytes(off_curve).expect("33 bytes");
+        if !bool::from(k256::ProjectivePoint::from_encoded_point(&ep).is_some()) {
+            break;
+        }
+    }
+    assert!(
+        validate_sec1_compressed_point(&off_curve).is_err(),
+        "off-curve SEC1 point must be rejected"
+    );
+    let (host_pts, _) = Spake2Initiator::start(&code).expect("host");
+    let (joiner_pts, _) = Spake2Joiner::start(&normalized).expect("joiner");
+    assert!(
+        host_pts.finish(&off_curve).is_err(),
+        "initiator must reject off-curve peer SEC1 point"
+    );
+    assert!(
+        joiner_pts.finish(&[0u8; 33]).is_err(),
+        "joiner must reject identity/zero peer SEC1 point"
+    );
+}
+
+#[test]
+fn t6_replay_guard_per_lane_reordering_ttl_and_capacity() {
+    let dev_a = DeviceIdentity::generate().expect("dev_a").device_pk;
+    let dev_b = DeviceIdentity::generate().expect("dev_b").device_pk;
+    let mut guard = ReplayGuard::new();
+    let t0 = 1_700_000_000_000i64;
+
+    // Critical seq=10 arrives first
+    let cmd1 = [1u8; 16];
+    assert!(
+        guard
+            .check_and_record(dev_a, Lane::Critical, 10, cmd1, t0)
+            .is_ok()
+    );
+
+    // Cross-lane reordering: Bulk seq=3 arriving AFTER Critical seq=10 MUST succeed
+    let cmd2 = [2u8; 16];
+    assert!(
+        guard
+            .check_and_record(dev_a, Lane::Bulk, 3, cmd2, t0 + 10)
+            .is_ok(),
+        "Bulk lane with lower seq than Critical lane must succeed"
+    );
+
+    // Realtime seq=1 arriving after Critical=10 & Bulk=3 succeeds
+    let cmd3 = [3u8; 16];
+    assert!(
+        guard
+            .check_and_record(dev_a, Lane::Realtime, 1, cmd3, t0 + 20)
+            .is_ok()
+    );
+
+    // Different device starts independently
+    let cmd4 = [4u8; 16];
+    assert!(
+        guard
+            .check_and_record(dev_b, Lane::Critical, 1, cmd4, t0 + 30)
+            .is_ok()
+    );
+
+    // Replay same (device, lane, seq) rejected
+    assert!(
+        guard
+            .check_and_record(dev_a, Lane::Critical, 10, [5u8; 16], t0 + 40)
+            .is_err(),
+        "duplicate seq on same (device, lane) must be rejected"
+    );
+    // Lower seq on same (device, lane) rejected
+    assert!(
+        guard
+            .check_and_record(dev_a, Lane::Critical, 9, [6u8; 16], t0 + 50)
+            .is_err(),
+        "lower seq on same (device, lane) must be rejected"
+    );
+
+    // Duplicate cmd_id within 120s TTL rejected even with higher seq
+    assert!(
+        guard
+            .check_and_record(dev_a, Lane::Critical, 11, cmd1, t0 + SEEN_CMD_TTL_MS - 1)
+            .is_err(),
+        "duplicate cmd_id within 120s TTL must be rejected"
+    );
+
+    // After 120s TTL expires, cmd_id is evicted and accepted with fresh higher seq
+    assert!(
+        guard
+            .check_and_record(dev_a, Lane::Critical, 12, cmd1, t0 + SEEN_CMD_TTL_MS + 1)
+            .is_ok(),
+        "cmd_id past 120s TTL must be evicted"
+    );
+
+    // Capacity eviction: inserting SEEN_CMD_MAX_ENTRIES + 10 unique cmd_ids evicts oldest
+    let mut seq = 100u64;
+    let t_cap = t0 + SEEN_CMD_TTL_MS + 1000;
+    let first_evictable_cmd = [0xEEu8; 16];
+    assert!(
+        guard
+            .check_and_record(dev_a, Lane::Critical, seq, first_evictable_cmd, t_cap)
+            .is_ok()
+    );
+    for i in 0..(SEEN_CMD_MAX_ENTRIES + 10) {
+        seq += 1;
+        let mut cid = [0u8; 16];
+        cid[..8].copy_from_slice(&(i as u64 + 1).to_be_bytes());
+        cid[8] = 0x77;
+        assert!(
+            guard
+                .check_and_record(dev_a, Lane::Critical, seq, cid, t_cap + 1)
+                .is_ok()
+        );
+    }
+    seq += 1;
+    assert!(
+        guard
+            .check_and_record(dev_a, Lane::Critical, seq, first_evictable_cmd, t_cap + 2)
+            .is_ok(),
+        "oldest cmd_id beyond SEEN_CMD_MAX_ENTRIES capacity should have been evicted"
+    );
+}
+
+#[test]
+fn t7_byzantine_pause_and_yield_proof_verification() {
+    let now_ms = 1_700_000_300_000i64;
+    let (room, dev_a, _cert_a) = make_room_and_device("t7-room", now_ms);
+    let dev_b = DeviceIdentity::generate().expect("dev_b");
+    let cert_b = room.sign_device_cert(dev_b.device_pk, now_ms).expect("cert B");
+    let dev_c = DeviceIdentity::generate().expect("dev_c");
+    let cert_c = room.sign_device_cert(dev_c.device_pk, now_ms).expect("cert C");
+    let dev_revoked_signer = DeviceIdentity::generate().expect("dev_rev_signer");
+    let cert_rev_signer = room
+        .sign_device_cert(dev_revoked_signer.device_pk, now_ms)
+        .expect("cert revoked signer");
+    let dev_revoked_target = DeviceIdentity::generate().expect("dev_rev_target");
+
+    let mut revoked = HashSet::new();
+    revoked.insert(dev_revoked_signer.device_pk);
+    revoked.insert(dev_revoked_target.device_pk);
+
+    let my_playback_epoch = 5u64;
+    let mut guard = ReplayGuard::new();
+
+    // 1. Valid 3rd-device initiation: C signs transfer A -> B, even with >5 min clock skew (+2 hours)
+    let proof_c_to_b = dev_c
+        .sign_transfer_proof_with_ts(
+            cert_c.clone(),
+            dev_b.device_pk,
+            [0x11u8; 16],
+            6,
+            now_ms + 7_200_000,
+            false,
+        )
+        .expect("sign 3rd-device proof");
+    assert!(
+        verify_pause_and_yield_envelope(
+            Some(&proof_c_to_b),
+            room.room_id(),
+            my_playback_epoch,
+            &revoked,
+            &mut guard,
+            now_ms,
+        )
+        .is_ok(),
+        "valid 3rd-device TransferProof under clock skew must be accepted"
+    );
+
+    // Replaying the exact same TransferProof cmd_id must fail
+    assert!(
+        verify_pause_and_yield_envelope(
+            Some(&proof_c_to_b),
+            room.room_id(),
+            my_playback_epoch,
+            &revoked,
+            &mut guard,
+            now_ms + 1000,
+        )
+        .is_err(),
+        "replayed TransferProof cmd_id must be rejected"
+    );
+
+    // 2. Missing proof rejected
+    assert!(
+        verify_pause_and_yield_envelope(
+            None,
+            room.room_id(),
+            my_playback_epoch,
+            &revoked,
+            &mut guard,
+            now_ms,
+        )
+        .is_err(),
+        "PauseAndYield without TransferProof must be rejected"
+    );
+
+    // 3. Wrong room_pk rejected
+    let (other_room, _, _) = make_room_and_device("t7-other", now_ms);
+    let cert_b_other = other_room
+        .sign_device_cert(dev_b.device_pk, now_ms)
+        .expect("cert b other");
+    let wrong_room_proof = dev_b
+        .sign_transfer_proof(
+            other_room.room_id(),
+            cert_b_other,
+            dev_b.device_pk,
+            [0x12u8; 16],
+            6,
+            false,
+        )
+        .expect("sign");
+    assert!(
+        verify_pause_and_yield_envelope(
+            Some(&wrong_room_proof),
+            room.room_id(),
+            my_playback_epoch,
+            &revoked,
+            &mut guard,
+            now_ms,
+        )
+        .is_err(),
+        "wrong room_pk proof must be rejected"
+    );
+
+    // 4. Revoked signer_device_pk rejected
+    let revoked_signer_proof = dev_revoked_signer
+        .sign_transfer_proof(
+            room.room_id(),
+            cert_rev_signer,
+            dev_b.device_pk,
+            [0x13u8; 16],
+            6,
+            false,
+        )
+        .expect("sign");
+    assert!(
+        verify_pause_and_yield_envelope(
+            Some(&revoked_signer_proof),
+            room.room_id(),
+            my_playback_epoch,
+            &revoked,
+            &mut guard,
+            now_ms,
+        )
+        .is_err(),
+        "revoked signer_device_pk must be rejected"
+    );
+
+    // 5. Revoked target_device_pk rejected
+    let revoked_target_proof = dev_c
+        .sign_transfer_proof(
+            room.room_id(),
+            cert_c,
+            dev_revoked_target.device_pk,
+            [0x14u8; 16],
+            6,
+            false,
+        )
+        .expect("sign");
+    assert!(
+        verify_pause_and_yield_envelope(
+            Some(&revoked_target_proof),
+            room.room_id(),
+            my_playback_epoch,
+            &revoked,
+            &mut guard,
+            now_ms,
+        )
+        .is_err(),
+        "revoked target_device_pk must be rejected"
+    );
+
+    // 6. Stale expected_playback_epoch rejected
+    let stale_epoch_proof = dev_b
+        .sign_transfer_proof(
+            room.room_id(),
+            cert_b.clone(),
+            dev_b.device_pk,
+            [0x15u8; 16],
+            my_playback_epoch,
+            false,
+        )
+        .expect("sign");
+    assert!(
+        verify_pause_and_yield_envelope(
+            Some(&stale_epoch_proof),
+            room.room_id(),
+            my_playback_epoch,
+            &revoked,
+            &mut guard,
+            now_ms,
+        )
+        .is_err(),
+        "stale expected_playback_epoch must be rejected"
+    );
+
+    // 7. Invalid signer_sig rejected (and mutated target rejected)
+    let mut bad_sig_proof = dev_b
+        .sign_transfer_proof(
+            room.room_id(),
+            cert_b,
+            dev_b.device_pk,
+            [0x16u8; 16],
+            6,
+            false,
+        )
+        .expect("sign");
+    bad_sig_proof.signer_sig.0[0] ^= 0xff;
+    assert!(
+        verify_pause_and_yield_envelope(
+            Some(&bad_sig_proof),
+            room.room_id(),
+            my_playback_epoch,
+            &revoked,
+            &mut guard,
+            now_ms,
+        )
+        .is_err(),
+        "invalid signer_sig must be rejected"
+    );
+    let _ = dev_a;
+}
+
+#[test]
+fn t8_queue_manifest_2000_tracks_chunking_zip_bomb_and_deltas() {
+    // 1. 2,000-track manifest deflate + chunking + out-of-order reassembly
+    let items: Vec<QueueItemRef> = (1..=2000u64)
+        .map(|i| QueueItemRef {
+            queue_item_id: 10_000 + i,
+            track_id: format!("track_long_identifier_for_compression_test_{i:05}"),
+        })
+        .collect();
+    let shuffle_order: Vec<u64> = items.iter().rev().map(|x| x.queue_item_id).collect();
+    let manifest = QueueManifest {
+        queue_rev: 42,
+        items,
+        active_item_id: Some(10_500),
+        shuffle_order: Some(shuffle_order),
+        repeat: RepeatModeWire::Playlist,
+        context: PlaybackContext::MyWave {
+            wave_session_id: Some("wave-sess-123".to_string()),
+            seeds: vec!["user:onyourwave".to_string(), "mood:calm".to_string()],
+            mood_level: 3,
+            energy_level: 4,
+            filters: WaveFiltersSnapshot {
+                incognito: false,
+                ai_reduced: false,
+                allow_explicit: true,
+                child_safe: false,
+                title: "Моя волна".to_string(),
+            },
+        },
+        ai_injected_ids: vec!["track_ai_1".to_string()],
+    };
+
+    let compressed = encode_manifest_compressed(&manifest).expect("compress 2000-track manifest");
+    let decoded = decode_manifest_compressed(&compressed).expect("decode 2000-track manifest");
+    assert_eq!(decoded, manifest);
+
+    // Split into BulkChunks (>40 KiB payload exercises multi-chunk splitting) and feed out-of-order
+    let large_payload: Vec<u8> = if compressed.len() > BULK_COMPRESS_THRESHOLD_BYTES {
+        compressed
+    } else {
+        vec![0xABu8; 90 * 1024]
+    };
+    let chunks =
+        split_into_bulk_chunks(777, manifest.queue_rev, &large_payload).expect("split chunks");
+    assert!(chunks.len() >= 2, "must split into multiple <=32 KiB chunks");
+    for ch in &chunks {
+        assert!(ch.data.len() <= CHUNK_DATA_MAX);
+    }
+
+    let mut assembler = BulkAssembler::new();
+    let mut assembled = None;
+    for (step, ch) in chunks.into_iter().rev().enumerate() {
+        if let Some(done) = assembler
+            .push(ch, 1_700_000_000_000 + step as i64)
+            .expect("push chunk")
+        {
+            assembled = Some(done);
+        }
+    }
+    let (reassembled_rev, assembled_bytes) =
+        assembled.expect("BulkAssembler must finish after all out-of-order chunks arrive");
+    assert_eq!(reassembled_rev, manifest.queue_rev);
+    assert_eq!(assembled_bytes, large_payload);
+
+    // 2. Zip-bomb guard (> 4 MiB decompressed)
+    let mut enc = DeflateEncoder::new(Vec::new(), Compression::best());
+    let zeros = vec![0u8; MAX_DECOMPRESSED_BYTES + 4096];
+    enc.write_all(&zeros).expect("write zeros");
+    let bomb = enc.finish().expect("finish bomb");
+    assert!(
+        bomb.len() < 64 * 1024,
+        "zip bomb compresses small on wire ({} bytes)",
+        bomb.len()
+    );
+    assert!(
+        matches!(
+            decode_manifest_compressed(&bomb),
+            Err(ProtoError::PayloadTooLarge { .. })
+        ),
+        "zip-bomb exceeding MAX_DECOMPRESSED_BYTES (4 MiB) must be rejected"
+    );
+
+    // 3. QueueDelta by queue_item_id preserving duplicate track_ids + Shuffle/Repeat + base_rev mismatch
+    let mut q = QueueManifest {
+        queue_rev: 1,
+        items: vec![
+            QueueItemRef {
+                queue_item_id: 101,
+                track_id: "dup-track".to_string(),
+            },
+            QueueItemRef {
+                queue_item_id: 102,
+                track_id: "dup-track".to_string(),
+            },
+            QueueItemRef {
+                queue_item_id: 103,
+                track_id: "other-track".to_string(),
+            },
+        ],
+        active_item_id: Some(101),
+        shuffle_order: Some(vec![102, 101, 103]),
+        repeat: RepeatModeWire::None,
+        context: PlaybackContext::Liked,
+        ai_injected_ids: Vec::new(),
+    };
+
+    // InsertAfter
+    q.apply_delta(&QueueDelta {
+        base_rev: 1,
+        new_rev: 2,
+        active_item_id: Some(101),
+        op: QueueDeltaOp::InsertAfter {
+            after_item_id: Some(101),
+            items: vec![QueueItemRef {
+                queue_item_id: 104,
+                track_id: "dup-track".to_string(),
+            }],
+        },
+    })
+    .expect("InsertAfter succeeds");
+    assert_eq!(
+        q.items.iter().map(|i| i.queue_item_id).collect::<Vec<_>>(),
+        vec![101, 104, 102, 103]
+    );
+
+    // MoveAfter (move 103 after 101)
+    q.apply_delta(&QueueDelta {
+        base_rev: 2,
+        new_rev: 3,
+        active_item_id: Some(101),
+        op: QueueDeltaOp::MoveAfter {
+            item_id: 103,
+            after_item_id: Some(101),
+        },
+    })
+    .expect("MoveAfter succeeds");
+    assert_eq!(
+        q.items.iter().map(|i| i.queue_item_id).collect::<Vec<_>>(),
+        vec![101, 103, 104, 102]
+    );
+
+    // Remove only 102 (one of the duplicate "dup-track" entries); 101 & 104 stay
+    q.apply_delta(&QueueDelta {
+        base_rev: 3,
+        new_rev: 4,
+        active_item_id: Some(101),
+        op: QueueDeltaOp::Remove {
+            item_ids: vec![102],
+        },
+    })
+    .expect("Remove succeeds");
+    assert_eq!(
+        q.items.iter().map(|i| i.queue_item_id).collect::<Vec<_>>(),
+        vec![101, 103, 104]
+    );
+
+    // SetRepeat & SetShuffleOrder
+    q.apply_delta(&QueueDelta {
+        base_rev: 4,
+        new_rev: 5,
+        active_item_id: Some(101),
+        op: QueueDeltaOp::SetRepeat {
+            repeat: RepeatModeWire::Track,
+        },
+    })
+    .expect("SetRepeat");
+    assert_eq!(q.repeat, RepeatModeWire::Track);
+
+    q.apply_delta(&QueueDelta {
+        base_rev: 5,
+        new_rev: 6,
+        active_item_id: Some(101),
+        op: QueueDeltaOp::SetShuffleOrder {
+            shuffle_order: Some(vec![104, 103, 101]),
+        },
+    })
+    .expect("SetShuffleOrder");
+    assert_eq!(q.shuffle_order, Some(vec![104, 103, 101]));
+
+    // base_rev mismatch must fail cleanly with QueueRevisionMismatch
+    let err = q
+        .apply_delta(&QueueDelta {
+            base_rev: 99,
+            new_rev: 100,
+            active_item_id: Some(101),
+            op: QueueDeltaOp::SetActive {
+                active_item_id: Some(104),
+            },
+        })
+        .expect_err("base_rev mismatch must fail");
+    assert!(matches!(err, ProtoError::QueueRevisionMismatch { .. }));
+}
+
+#[test]
+fn t9_playback_clock_rates_slew_snap_and_noop() {
+    // Paused & Buffering enforce rate == 0.0
+    let paused = PlaybackClock::new(12_000, 1_000_000, 1.5, ClockState::Paused);
+    assert_eq!(paused.rate, 0.0, "Paused clock must force rate == 0.0");
+    assert_eq!(paused.project_pos_ms(1_010_000), 12_000);
+
+    let buffering = PlaybackClock::new(15_000, 1_000_000, 1.25, ClockState::Buffering);
+    assert_eq!(buffering.rate, 0.0, "Buffering clock must force rate == 0.0");
+    assert_eq!(buffering.project_pos_ms(1_020_000), 15_000);
+
+    // Playing uses speed_pitch
+    let playing = PlaybackClock::new(10_000, 1_000_000, 1.25, ClockState::Playing);
+    assert!((playing.rate - 1.25).abs() < f32::EPSILON);
+    assert_eq!(playing.project_pos_ms(1_004_000), 15_000);
+
+    // Drift thresholds: <40ms -> Noop, 40..250ms -> Slew, >=250ms -> Snap
+    let base = PlaybackClock::new(10_000, 1_000_000, 1.0, ClockState::Playing);
+    let target_at_1001 = base.project_pos_ms(1_001_000); // 11_000
+
+    assert_eq!(
+        base.sync_action(target_at_1001 + 39, 1_001_000),
+        ClockSyncAction::Noop
+    );
+    assert_eq!(
+        base.sync_action(target_at_1001 - 39, 1_001_000),
+        ClockSyncAction::Noop
+    );
+
+    match base.sync_action(target_at_1001 - 100, 1_001_000) {
+        ClockSyncAction::Slew { rate_factor } => {
+            assert!(rate_factor > 1.0, "behind target must speed up slightly");
+        }
+        other => panic!("expected Slew for 100ms drift, got {other:?}"),
+    }
+    match base.sync_action(target_at_1001 + 249, 1_001_000) {
+        ClockSyncAction::Slew { rate_factor } => {
+            assert!(rate_factor < 1.0, "ahead of target must slow down slightly");
+        }
+        other => panic!("expected Slew for -249ms drift, got {other:?}"),
+    }
+
+    assert_eq!(
+        base.sync_action(target_at_1001 - 250, 1_001_000),
+        ClockSyncAction::Snap {
+            target_pos_ms: target_at_1001
+        }
+    );
+    assert_eq!(
+        base.sync_action(target_at_1001 + 500, 1_001_000),
+        ClockSyncAction::Snap {
+            target_pos_ms: target_at_1001
+        }
+    );
+}

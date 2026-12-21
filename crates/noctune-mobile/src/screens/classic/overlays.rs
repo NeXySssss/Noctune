@@ -1,5 +1,24 @@
 use super::*;
 
+const CONNECT_DEV_IDS: [&[LiveId]; 16] = [
+    ids!(connect_dev_0),
+    ids!(connect_dev_1),
+    ids!(connect_dev_2),
+    ids!(connect_dev_3),
+    ids!(connect_dev_4),
+    ids!(connect_dev_5),
+    ids!(connect_dev_6),
+    ids!(connect_dev_7),
+    ids!(connect_dev_8),
+    ids!(connect_dev_9),
+    ids!(connect_dev_10),
+    ids!(connect_dev_11),
+    ids!(connect_dev_12),
+    ids!(connect_dev_13),
+    ids!(connect_dev_14),
+    ids!(connect_dev_15),
+];
+
 script_mod! {
     use mod.prelude.widgets.*
     use mod.widgets.*
@@ -144,6 +163,348 @@ script_mod! {
             }
         }
     }
+
+    mod.widgets.ClassicConnectDeviceRow = RoundedView{
+        width: Fill height: 52
+        flow: Overlay
+        cursor: MouseCursor.Hand
+        draw_bg.color: #x1d1922
+        draw_bg.border_radius: 8.0
+        draw_bg.border_size: 1.0
+        draw_bg.border_color: #x2d2834
+        row_shell := View{
+            width: Fill height: Fill
+            padding: Inset{left: 12 right: 12}
+            flow: Right spacing: 10 align: Align{y: 0.5}
+            label := Label{
+                width: Fill padding: 0
+                max_lines: 1 text_overflow: Ellipsis
+                text: ""
+                draw_text.color: #xfff8ff
+                draw_text.text_style: theme.font_bold{font_size: 10.5}
+            }
+            meta := Label{
+                width: Fit padding: 0
+                max_lines: 1 text_overflow: Ellipsis
+                align: Align{x: 1.0}
+                text: ""
+                draw_text.color: #xffcc00
+                draw_text.text_style: theme.font_bold{font_size: 9.0}
+            }
+        }
+        press_pad := mod.widgets.TouchPad{ width: Fill height: Fill radius: 8.0 }
+    }
+
+    mod.widgets.ClassicConnectSheet = View{
+        visible: false
+        width: Fill height: Fill
+        flow: Down
+
+        connect_scrim := SolidView{
+            width: Fill height: Fill flow: Overlay
+            draw_bg.color: #x00000000
+            press_pad := mod.widgets.TouchPad{ press_feedback: false a11y_name: "Закрыть устройства" }
+        }
+
+        connect_panel := RoundedView{
+            width: Fill height: 540
+            flow: Overlay
+            draw_bg.color: #x211e26
+            draw_bg.border_radius: 12.0
+            draw_bg.border_size: 1.0
+            draw_bg.border_color: #x342f3c
+            padding: Inset{
+                top: 0
+                bottom: mod.widgets.SAFE_INSET_PAD_BOTTOM + 12.0
+                left: mod.widgets.SAFE_INSET_PAD_LEFT + 16.0
+                right: mod.widgets.SAFE_INSET_PAD_RIGHT + 16.0
+            }
+
+            View{
+                width: Fill height: Fill
+                padding: Inset{top: 34}
+                flow: Down spacing: 8
+
+                View{
+                    width: Fill height: 48
+                    flow: Right spacing: 6 align: Align{y: 0.5}
+                    btn_connect_back := ClassicHeaderIcon{
+                        visible: false
+                        width: 48 height: 48
+                        ClassicIconBack{}
+                        press_pad.a11y_name: "Назад к устройствам"
+                    }
+                    connect_title := Label{
+                        width: Fill padding: 0
+                        max_lines: 1 text_overflow: Ellipsis
+                        text: "Устройства"
+                        draw_text.color: #xfff8ff
+                        draw_text.text_style: theme.font_bold{font_size: 13.5}
+                    }
+                    connect_status_pill := RoundedView{
+                        width: Fit height: 26
+                        padding: Inset{left: 10 right: 10}
+                        align: Center
+                        draw_bg.color: #x2a2630
+                        draw_bg.border_radius: 6.0
+                        draw_bg.border_size: 1.0
+                        draw_bg.border_color: #x383442
+                        label := Label{
+                            width: Fit padding: 0
+                            text: "Выкл"
+                            draw_text.color: #xc3bfca
+                            draw_text.text_style: theme.font_bold{font_size: 8.25}
+                        }
+                    }
+                    btn_connect_close := ClassicHeaderIcon{
+                        width: 48 height: 48
+                        ClassicIconClose{}
+                        press_pad.a11y_name: "Закрыть устройства"
+                    }
+                }
+
+                connect_header_div := SolidView{ width: Fill height: 1 draw_bg.color: #x342f39 }
+
+                connect_scroll := ScrollYView{
+                    width: Fill height: Fill
+                    flow: Down
+
+                    View{
+                        width: Fill height: Fit
+                        flow: Down spacing: 10
+                        padding: Inset{bottom: 8}
+
+                        connect_devices_view := View{
+                            width: Fill height: Fit
+                            flow: Down spacing: 10
+
+                            connect_remote_banner := RoundedView{
+                                visible: false
+                                width: Fill height: Fit
+                                padding: Inset{left: 12 right: 6 top: 6 bottom: 6}
+                                flow: Right spacing: 8 align: Align{y: 0.5}
+                                draw_bg.color: #x302918
+                                draw_bg.border_radius: 8.0
+                                draw_bg.border_size: 1.0
+                                draw_bg.border_color: #x544522
+                                connect_remote_label := Label{
+                                    width: Fill padding: 0
+                                    max_lines: 2 text_overflow: Ellipsis
+                                    text: ""
+                                    draw_text.color: #xffedc2
+                                    draw_text.text_style: theme.font_bold{font_size: 9.5}
+                                }
+                                btn_connect_listen_here := ClassicAccentBtn{
+                                    width: Fit height: 48
+                                    content.padding: Inset{left: 12 right: 12}
+                                    content.label.text: "Слушать здесь"
+                                    press_pad.a11y_name: "Слушать на этом устройстве"
+                                }
+                            }
+
+                            connect_active_card := RoundedView{
+                                width: Fill height: Fit
+                                padding: Inset{left: 12 right: 12 top: 10 bottom: 10}
+                                flow: Down spacing: 6
+                                draw_bg.color: #x1d1922
+                                draw_bg.border_radius: 8.0
+                                draw_bg.border_size: 1.0
+                                draw_bg.border_color: #x342f3c
+
+                                connect_active_kicker := Label{
+                                    width: Fill padding: 0
+                                    text: "АКТИВНЫЙ ПЛЕЕР"
+                                    draw_text.color: #x8e8e9a
+                                    draw_text.text_style: theme.font_code{font_size: 8.25}
+                                }
+                                connect_active_name := Label{
+                                    width: Fill padding: 0
+                                    max_lines: 1 text_overflow: Ellipsis
+                                    text: "Это устройство"
+                                    draw_text.color: #xfff8ff
+                                    draw_text.text_style: theme.font_bold{font_size: 11.25}
+                                }
+                                connect_active_sub := Label{
+                                    width: Fill padding: 0
+                                    max_lines: 2 text_overflow: Ellipsis
+                                    text: ""
+                                    draw_text.color: #xc3bfca
+                                    draw_text.text_style: theme.font_regular{font_size: 9.0}
+                                }
+                                View{
+                                    width: Fill height: 48
+                                    flow: Right spacing: 8 align: Align{y: 0.5}
+                                    connect_vol_slider := mod.widgets.ConnectVolumeBar{
+                                        width: Fill height: 48
+                                    }
+                                    btn_connect_mute := ClassicSubtleBtn{
+                                        width: Fit height: 48
+                                        content.label.text: "Звук"
+                                        press_pad.a11y_name: "Отключить или включить звук"
+                                    }
+                                }
+                            }
+
+                            connect_devices_kicker := Label{
+                                width: Fill padding: Inset{top: 2}
+                                text: "УСТРОЙСТВА В КОМНАТЕ"
+                                draw_text.color: #x8e8e9a
+                                draw_text.text_style: theme.font_code{font_size: 8.25}
+                            }
+
+                            connect_dev_0 := mod.widgets.ClassicConnectDeviceRow{ visible: false }
+                            connect_dev_1 := mod.widgets.ClassicConnectDeviceRow{ visible: false }
+                            connect_dev_2 := mod.widgets.ClassicConnectDeviceRow{ visible: false }
+                            connect_dev_3 := mod.widgets.ClassicConnectDeviceRow{ visible: false }
+                            connect_dev_4 := mod.widgets.ClassicConnectDeviceRow{ visible: false }
+                            connect_dev_5 := mod.widgets.ClassicConnectDeviceRow{ visible: false }
+                            connect_dev_6 := mod.widgets.ClassicConnectDeviceRow{ visible: false }
+                            connect_dev_7 := mod.widgets.ClassicConnectDeviceRow{ visible: false }
+                            connect_dev_8 := mod.widgets.ClassicConnectDeviceRow{ visible: false }
+                            connect_dev_9 := mod.widgets.ClassicConnectDeviceRow{ visible: false }
+                            connect_dev_10 := mod.widgets.ClassicConnectDeviceRow{ visible: false }
+                            connect_dev_11 := mod.widgets.ClassicConnectDeviceRow{ visible: false }
+                            connect_dev_12 := mod.widgets.ClassicConnectDeviceRow{ visible: false }
+                            connect_dev_13 := mod.widgets.ClassicConnectDeviceRow{ visible: false }
+                            connect_dev_14 := mod.widgets.ClassicConnectDeviceRow{ visible: false }
+                            connect_dev_15 := mod.widgets.ClassicConnectDeviceRow{ visible: false }
+
+                            connect_empty_note := ClassicNote{
+                                visible: false
+                                max_lines: 3 text_overflow: Ellipsis
+                                text: "Других устройств в сети пока нет."
+                            }
+
+                            View{
+                                width: Fill height: Fit
+                                flow: Down spacing: 8
+                                btn_connect_open_pair := ClassicAccentBtn{
+                                    width: Fill height: 48
+                                    content.label.text: "Подключить устройство"
+                                    press_pad.a11y_name: "Подключить устройство"
+                                }
+                                btn_connect_open_settings := ClassicSubtleBtn{
+                                    width: Fill height: 48
+                                    content.label.text: "Настройки Connect"
+                                    press_pad.a11y_name: "Открыть настройки Connect"
+                                }
+                            }
+                        }
+
+                        connect_pair_view := View{
+                            visible: false
+                            width: Fill height: Fit
+                            flow: Down spacing: 10
+
+                            connect_pair_desc := ClassicNote{
+                                max_lines: 3 text_overflow: Ellipsis
+                                text: ""
+                            }
+
+                            connect_qr_box := RoundedView{
+                                visible: false
+                                width: Fill height: Fit
+                                padding: Inset{left: 14 right: 14 top: 14 bottom: 14}
+                                flow: Down spacing: 10 align: Align{x: 0.5}
+                                draw_bg.color: #x1d1922
+                                draw_bg.border_radius: 8.0
+                                draw_bg.border_size: 1.0
+                                draw_bg.border_color: #x342f3c
+
+                                connect_qr_view := mod.widgets.QrCodeView{
+                                    width: 220 height: 220
+                                }
+                                btn_connect_copy_qr := ClassicSubtleBtn{
+                                    width: Fill height: 48
+                                    content.label.text: "Скопировать ссылку"
+                                    press_pad.a11y_name: "Скопировать ссылку подключения"
+                                }
+                            }
+
+                            connect_code_box := RoundedView{
+                                visible: false
+                                width: Fill height: Fit
+                                padding: Inset{left: 14 right: 14 top: 14 bottom: 14}
+                                flow: Down spacing: 8 align: Align{x: 0.5}
+                                draw_bg.color: #x1d1922
+                                draw_bg.border_radius: 8.0
+                                draw_bg.border_size: 1.0
+                                draw_bg.border_color: #x342f3c
+
+                                connect_spake2_code := Label{
+                                    width: Fill padding: 0
+                                    align: Align{x: 0.5}
+                                    text: ""
+                                    draw_text.color: #xffcc00
+                                    draw_text.text_style: theme.font_code{font_size: 18.0}
+                                }
+                                connect_spake2_timer := Label{
+                                    width: Fill padding: 0
+                                    align: Align{x: 0.5}
+                                    text: ""
+                                    draw_text.color: #xc3bfca
+                                    draw_text.text_style: theme.font_regular{font_size: 9.0}
+                                }
+                                btn_connect_copy_code := ClassicSubtleBtn{
+                                    width: Fill height: 48
+                                    content.label.text: "Скопировать код"
+                                    press_pad.a11y_name: "Скопировать код подключения"
+                                }
+                            }
+
+                            connect_input_box := RoundedView{
+                                visible: false
+                                width: Fill height: Fit
+                                padding: Inset{left: 12 right: 12 top: 12 bottom: 12}
+                                flow: Down spacing: 8
+                                draw_bg.color: #x1d1922
+                                draw_bg.border_radius: 8.0
+                                draw_bg.border_size: 1.0
+                                draw_bg.border_color: #x342f3c
+
+                                connect_input_field := ClassicTextField{
+                                    height: 52
+                                    input.empty_text: "Код XXXX-XXXX или ссылка"
+                                }
+                                View{
+                                    width: Fill height: Fit
+                                    flow: Right spacing: 8
+                                    btn_connect_paste := ClassicSubtleBtn{
+                                        width: Fill height: 48
+                                        content.label.text: "Вставить"
+                                        press_pad.a11y_name: "Вставить из буфера обмена"
+                                    }
+                                    btn_connect_submit := ClassicAccentBtn{
+                                        width: Fill height: 48
+                                        content.label.text: "Подключить"
+                                        press_pad.a11y_name: "Применить"
+                                    }
+                                }
+                            }
+
+                            btn_connect_scan_qr := ClassicSubtleBtn{
+                                width: Fill height: 48
+                                content.label.text: "Сканировать QR"
+                                press_pad.a11y_name: "Сканировать QR-код"
+                            }
+                            btn_connect_sync_derive := ClassicSubtleBtn{
+                                width: Fill height: 48
+                                content.label.text: "Подключить по ключу синхронизации"
+                                press_pad.a11y_name: "Подключить по ключу облачной синхронизации"
+                            }
+                        }
+                    }
+                }
+            }
+
+            connect_grip := View{
+                width: Fill height: 48 flow: Overlay
+                align: Align{x: 0.5 y: 0.30}
+                RoundedView{width: 36 height: 4 draw_bg.color: #x9d94a6 draw_bg.border_radius: 1.0}
+                press_pad := mod.widgets.TouchPad{pull_player: true a11y_name: "Потяните вниз, чтобы закрыть"}
+            }
+        }
+    }
 }
 
 pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette) {
@@ -225,5 +586,299 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
     ui.label(cx, ids!(btn_actions_back.label))
         .set_text_color(cx, palette.text_primary);
 
+    tint_with_border(
+        cx,
+        ui.widget(cx, ids!(connect_panel)),
+        palette.bg_elevated,
+        palette.border_subtle,
+    );
+    ui.label(cx, ids!(connect_title))
+        .set_text_color(cx, palette.text_primary);
+    tint(cx, ui.widget(cx, ids!(connect_header_div)), palette.border_subtle);
+    tint_with_border(
+        cx,
+        ui.widget(cx, ids!(connect_status_pill)),
+        palette.bg_hover,
+        palette.border_subtle,
+    );
+    ui.label(cx, ids!(connect_status_pill.label))
+        .set_text_color(cx, palette.text_secondary);
+    tint_with_border(
+        cx,
+        ui.widget(cx, ids!(connect_remote_banner)),
+        palette.accent_surface,
+        palette.accent_primary,
+    );
+    ui.label(cx, ids!(connect_remote_label))
+        .set_text_color(cx, palette.text_primary);
+    tint_with_border(
+        cx,
+        ui.widget(cx, ids!(btn_connect_listen_here)),
+        palette.accent_primary,
+        palette.accent_hover,
+    );
+    ui.label(cx, ids!(btn_connect_listen_here.label))
+        .set_text_color(cx, palette.on_accent);
+    for card_id in [
+        ids!(connect_active_card),
+        ids!(connect_qr_box),
+        ids!(connect_code_box),
+        ids!(connect_input_box),
+    ] {
+        tint_with_border(
+            cx,
+            ui.widget(cx, card_id),
+            palette.bg_card,
+            palette.border_subtle,
+        );
+    }
+    ui.label(cx, ids!(connect_active_kicker))
+        .set_text_color(cx, palette.text_muted);
+    ui.label(cx, ids!(connect_devices_kicker))
+        .set_text_color(cx, palette.text_muted);
+    ui.label(cx, ids!(connect_active_name))
+        .set_text_color(cx, palette.text_primary);
+    ui.label(cx, ids!(connect_active_sub))
+        .set_text_color(cx, palette.text_secondary);
+    ui.label(cx, ids!(connect_empty_note))
+        .set_text_color(cx, palette.text_secondary);
+    ui.label(cx, ids!(connect_pair_desc))
+        .set_text_color(cx, palette.text_secondary);
+    ui.label(cx, ids!(connect_spake2_code))
+        .set_text_color(cx, palette.accent_primary);
+    ui.label(cx, ids!(connect_spake2_timer))
+        .set_text_color(cx, palette.text_secondary);
+    tint_with_border(
+        cx,
+        ui.widget(cx, ids!(connect_input_field)),
+        palette.bg_input,
+        palette.border_subtle,
+    );
+    for id in [ids!(btn_connect_open_pair), ids!(btn_connect_submit)] {
+        tint_with_border(
+            cx,
+            ui.widget(cx, id),
+            palette.accent_primary,
+            palette.accent_hover,
+        );
+        ui.label(cx, &[id[0], id!(label)])
+            .set_text_color(cx, palette.on_accent);
+    }
+    for id in [
+        ids!(btn_connect_mute),
+        ids!(btn_connect_open_settings),
+        ids!(btn_connect_copy_qr),
+        ids!(btn_connect_copy_code),
+        ids!(btn_connect_paste),
+        ids!(btn_connect_scan_qr),
+        ids!(btn_connect_sync_derive),
+    ] {
+        tint_with_border(
+            cx,
+            ui.widget(cx, id),
+            palette.bg_hover,
+            palette.border_subtle,
+        );
+        ui.label(cx, &[id[0], id!(label)])
+            .set_text_color(cx, palette.text_primary);
+    }
+    for id in CONNECT_DEV_IDS {
+        let row = ui.widget(cx, id);
+        tint_with_border(cx, row.clone(), palette.bg_card, palette.border_subtle);
+        row.label(cx, ids!(label))
+            .set_text_color(cx, palette.text_primary);
+        row.label(cx, ids!(meta))
+            .set_text_color(cx, palette.accent_primary);
+    }
+    ui.widget(cx, ids!(connect_vol_slider)).redraw(cx);
+
     super::apply_auth_overlay_palette(ui, cx, palette, true);
+}
+
+#[cfg(all(test, not(target_os = "android")))]
+mod tests {
+    use super::*;
+    use crate::state::{ConnectDeviceUiItem, ConnectSheetMode, NavRoute, TrustedDeviceUiItem};
+    use noctune_cache::ConnectRelayMode;
+
+    #[test]
+    fn classic_connect_ui_syncs_shell_player_sheet_and_settings() {
+        let _guard = crate::state::snapshot_test_guard();
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.init_cx_os();
+        cx.freeze_font_set();
+        let ui = cx.with_vm(|vm| {
+            crate::makepad_widgets::script_mod(vm);
+            crate::widgets::script_mod(vm);
+            crate::screens::script_mod(vm);
+            let value = script_eval!(vm, {
+                mod.widgets.View{
+                    classic_layout := mod.widgets.ClassicAppShellRoot{}
+                }
+            });
+            WidgetRef::script_from_value(vm, value)
+        });
+
+        // Verify ClassicAppShellRoot z-order of direct overlay children:
+        // now_playing_overlay < connect_sheet < toast_layer & choice_sheet
+        let shell = ui.widget(&cx, ids!(classic_layout));
+        let mut child_ids = Vec::new();
+        shell.children(&mut |id, _| child_ids.push(id));
+        let pos_of = |target: LiveId| {
+            child_ids
+                .iter()
+                .position(|id| *id == target)
+                .expect("missing overlay child in ClassicAppShellRoot")
+        };
+        let np_idx = pos_of(live_id!(now_playing_overlay));
+        let conn_idx = pos_of(live_id!(connect_sheet));
+        let toast_idx = pos_of(live_id!(toast_layer));
+        let choice_idx = pos_of(live_id!(choice_sheet));
+        assert!(np_idx < conn_idx);
+        assert!(conn_idx < toast_idx);
+        assert!(conn_idx < choice_idx);
+
+        // Verify ClassicMiniPlayerView + ClassicNowPlayingResponsive Remote banner & indicators
+        let mut state = MobileState {
+            interface: MobileInterface::Classic,
+            ..Default::default()
+        };
+        state.apply_palette("gold", "midnight");
+        state.connect.enabled = true;
+        state.connect.connected = true;
+        state.connect.is_remote = true;
+        state.connect.active_device_name = "Studio PC".into();
+        state.connect.status_text = "В сети".into();
+        state.connect.devices = vec![
+            ConnectDeviceUiItem {
+                device_id: "dev-pc".into(),
+                device_name: "Studio PC".into(),
+                device_kind_label: "ПК",
+                is_self: false,
+                is_active: true,
+                is_sleeping: false,
+                volume: 0.72,
+                muted: false,
+            },
+            ConnectDeviceUiItem {
+                device_id: "dev-self".into(),
+                device_name: "Телефон".into(),
+                device_kind_label: "Телефон",
+                is_self: true,
+                is_active: false,
+                is_sleeping: false,
+                volume: 1.0,
+                muted: false,
+            },
+        ];
+        state.connect.trusted_devices = vec![
+            TrustedDeviceUiItem {
+                device_id: "dev-pc".into(),
+                device_name: "Studio PC".into(),
+                device_kind_label: "ПК",
+                is_self: false,
+                fingerprint: "ABCD…1234".into(),
+            },
+        ];
+
+        crate::screens::player::classic::apply_palette(&ui, &mut cx, &state.palette);
+        crate::screens::player::classic::sync(&ui, &mut cx, &state, None);
+        assert!(ui.view(&cx, ids!(mini_devices_dot)).visible());
+        assert!(ui.view(&cx, ids!(np_devices_dot)).visible());
+        assert!(ui.view(&cx, ids!(np_remote_banner)).visible());
+        assert_eq!(
+            ui.label(&cx, ids!(np_remote_label)).text(),
+            "Играет на Studio PC"
+        );
+        assert_ne!(
+            ui.widget(&cx, ids!(btn_mini_devices)).widget_uid(),
+            WidgetUid(0)
+        );
+        assert_ne!(
+            ui.widget(&cx, ids!(btn_np_devices)).widget_uid(),
+            WidgetUid(0)
+        );
+
+        // Verify ClassicConnectSheet sync + palette across Devices, ShowQr, CreateCode, JoinInput
+        render_snapshot().write().reduce_motion = true;
+        let mut driver = super::super::SheetDriver::default();
+        super::super::open_connect_sheet(
+            &ui,
+            &mut cx,
+            &mut state,
+            &mut driver,
+            ConnectSheetMode::Devices,
+            None,
+        );
+        apply_palette(&ui, &mut cx, &state.palette);
+        super::super::sync(&ui, &mut cx, &state, None);
+        assert!(ui.view(&cx, ids!(connect_sheet)).visible());
+        assert!(ui.view(&cx, ids!(connect_remote_banner)).visible());
+        assert!(ui.widget(&cx, ids!(connect_dev_0)).visible());
+        assert!(ui.widget(&cx, ids!(connect_dev_1)).visible());
+        assert!(!ui.widget(&cx, ids!(connect_dev_2)).visible());
+        assert_eq!(
+            ui.label(&cx, ids!(connect_dev_0.label)).text(),
+            "Studio PC"
+        );
+
+        state.connect.pairing_qr_uri = Some(
+            "noctune-connect://v2/pair?r=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&relay=wss%3A%2F%2Fconnect.example.com%2Fv1%2Fws&n=Phone".into(),
+        );
+        super::super::open_connect_sheet(
+            &ui,
+            &mut cx,
+            &mut state,
+            &mut driver,
+            ConnectSheetMode::ShowQr,
+            None,
+        );
+        super::super::sync(&ui, &mut cx, &state, None);
+        assert!(ui.view(&cx, ids!(connect_qr_box)).visible());
+
+        state.connect.spake2_code = Some("ABCD-2345".into());
+        super::super::open_connect_sheet(
+            &ui,
+            &mut cx,
+            &mut state,
+            &mut driver,
+            ConnectSheetMode::CreateCode,
+            None,
+        );
+        super::super::sync(&ui, &mut cx, &state, None);
+        assert!(ui.view(&cx, ids!(connect_code_box)).visible());
+        assert_eq!(ui.label(&cx, ids!(connect_spake2_code)).text(), "ABCD-2345");
+
+        super::super::open_connect_sheet(
+            &ui,
+            &mut cx,
+            &mut state,
+            &mut driver,
+            ConnectSheetMode::JoinInput,
+            None,
+        );
+        super::super::sync(&ui, &mut cx, &state, None);
+        assert!(ui.view(&cx, ids!(connect_input_box)).visible());
+
+        // Verify ClassicSettingsPage Connect section sync & Private URL toggle visibility
+        state.route = NavRoute::Settings;
+        state.connect.config.device_name = "Мой телефон".into();
+        state.connect.config.relay_mode = ConnectRelayMode::Private;
+        state.connect.config.private_relay_url = "https://relay.example.com".into();
+        crate::screens::settings::classic::apply_palette(&ui, &mut cx, &state.palette);
+        crate::screens::settings::classic::sync(&ui, &mut cx, &state, None);
+        assert_eq!(
+            ui.label(&cx, ids!(pref_connect_name.value)).text(),
+            "Мой телефон"
+        );
+        assert_eq!(
+            ui.label(&cx, ids!(pref_connect_mode.value)).text(),
+            "Свой сервер"
+        );
+        assert!(ui.view(&cx, ids!(pref_connect_url)).visible());
+        assert_eq!(
+            ui.label(&cx, ids!(pref_connect_devices.value)).text(),
+            "1 устройство"
+        );
+    }
 }

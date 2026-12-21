@@ -8,6 +8,7 @@ use noctune_audio::{
     TrackMediaInput,
 };
 use noctune_cache::RepeatMode;
+use noctune_connect_proto::RemotePlaybackCmd;
 
 pub(crate) fn select_effective_quality(
     configured: AudioQuality,
@@ -574,6 +575,7 @@ impl PlayerCore {
         start_playing: bool,
         start_position_secs: f64,
     ) {
+        self.cancel_clock_sync();
         let my_load_gen = self
             .load_generation
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
@@ -771,6 +773,8 @@ impl PlayerCore {
                 self.save_session_at(Some(start_pos));
                 self.trigger_dynamic_lights_for_track(&track);
                 self.broadcast_jam_state_if_host();
+                self.publish_connect_state();
+                self.publish_connect_queue_window();
                 self.send_rotor_feedback("trackStarted", &track.id, None);
                 self.push_mpris_now().await;
                 self.maybe_refill_rotor_bg();
@@ -1187,6 +1191,11 @@ impl PlayerCore {
         if self.guard_jam_guest_transport() {
             return;
         }
+        self.record_user_action();
+        if self.playback_target().is_remote() {
+            self.send_remote_cmd(RemotePlaybackCmd::Play);
+            return;
+        }
         self.play_internal();
     }
 
@@ -1203,6 +1212,7 @@ impl PlayerCore {
             }
             noctune_os_media::mobile_bridge::request_playback_service_start();
             self.tick_wake.notify_one();
+            self.publish_connect_state();
             return;
         }
         if self.audio.snapshot().track_id.is_none() && self.state.read().current_track.is_some() {
@@ -1241,6 +1251,7 @@ impl PlayerCore {
                         me.tick_wake.notify_one();
                         me.trigger_dynamic_lights_for_track(&tr);
                         me.broadcast_jam_state_if_host();
+                        me.publish_connect_state();
                         me.maybe_preload_next().await;
                     }
             });
@@ -1253,6 +1264,7 @@ impl PlayerCore {
         noctune_os_media::mobile_bridge::request_playback_service_start();
         self.tick_wake.notify_one();
         self.broadcast_jam_state_if_host();
+        self.publish_connect_state();
         self.maybe_spawn_neural_dj_render(None);
     }
 
@@ -1260,10 +1272,16 @@ impl PlayerCore {
         if self.guard_jam_guest_transport() {
             return;
         }
+        self.record_user_action();
+        if self.playback_target().is_remote() {
+            self.send_remote_cmd(RemotePlaybackCmd::Pause);
+            return;
+        }
         self.pause_internal();
     }
 
     pub(super) fn pause_internal(&self) {
+        self.cancel_clock_sync();
         self.play_generation
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         self.audio.send(AudioCommand::SetPlaying(false));
@@ -1272,12 +1290,27 @@ impl PlayerCore {
         noctune_os_media::mobile_bridge::notify_playback_service_if_alive();
         self.save_session_now();
         self.broadcast_jam_state_if_host();
+        self.publish_connect_state();
+        self.notify_connect_background_pause_check();
     }
 
     pub fn toggle_play_pause(self: &Arc<Self>) {
         if self.guard_jam_guest_transport() {
             return;
         }
+        self.record_user_action();
+        if self.playback_target().is_remote() {
+            let mut st = self.state.write();
+            st.is_playing = !st.is_playing;
+            drop(st);
+            self.send_remote_cmd(RemotePlaybackCmd::TogglePause);
+            self.tick_wake.notify_one();
+            return;
+        }
+        self.toggle_play_pause_local();
+    }
+
+    pub(crate) fn toggle_play_pause_local(self: &Arc<Self>) {
         let playing = self.state.read().is_playing;
         if playing {
             self.pause_internal();
@@ -1287,6 +1320,16 @@ impl PlayerCore {
     }
 
     pub fn stop(&self) {
+        self.record_user_action();
+        if self.playback_target().is_remote() {
+            self.send_remote_cmd(RemotePlaybackCmd::Stop);
+            return;
+        }
+        self.stop_local();
+    }
+
+    pub(crate) fn stop_local(&self) {
+        self.cancel_clock_sync();
         self.load_generation
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         self.play_generation
@@ -1302,12 +1345,30 @@ impl PlayerCore {
         self.sync_live_activity();
         self.tick_wake.notify_one();
         noctune_os_media::mobile_bridge::notify_playback_service_if_alive();
+        self.publish_connect_state();
+        self.notify_connect_background_pause_check();
     }
 
     pub async fn seek_secs(&self, secs: f64) {
         if self.guard_jam_guest_transport() {
             return;
         }
+        self.record_user_action();
+        if self.playback_target().is_remote() {
+            let dur = self.state.read().duration_secs;
+            let clamped = if dur > 0.0 {
+                secs.clamp(0.0, dur)
+            } else {
+                secs.max(0.0)
+            };
+            self.state.write().position_secs = clamped;
+            self.send_remote_cmd(RemotePlaybackCmd::Seek {
+                position_ms: (clamped * 1000.0).round() as u64,
+            });
+            self.tick_wake.notify_one();
+            return;
+        }
+        self.cancel_clock_sync();
         self.seek_secs_internal(secs).await;
     }
 
@@ -1324,6 +1385,7 @@ impl PlayerCore {
         noctune_os_media::mobile_bridge::notify_playback_service_if_alive();
         self.save_session_at(Some(clamped));
         self.broadcast_jam_state_if_host();
+        self.publish_connect_state();
         self.os_media
             .emit_seeked((clamped * 1_000_000.0) as i64)
             .await;
@@ -1332,19 +1394,35 @@ impl PlayerCore {
     /// User transport keeps the pause state. Automatic advances and explicit play
     /// requests still use next_track, even if the decoder has just stopped.
     pub async fn mobile_skip(self: &Arc<Self>, next: bool, restart_previous: bool) {
+        self.record_user_action();
+        if self.playback_target().is_remote() {
+            if next {
+                self.send_remote_cmd(RemotePlaybackCmd::NextTrack);
+            } else if restart_previous && self.live_position_secs() > 4.0 {
+                self.send_remote_cmd(RemotePlaybackCmd::Seek { position_ms: 0 });
+            } else {
+                self.send_remote_cmd(RemotePlaybackCmd::PrevTrack);
+            }
+            return;
+        }
         let playing = self.state.read().is_playing;
         if next {
-            self.advance_track(playing).await;
+            self.advance_track_local(playing).await;
         } else {
-            self.previous_track(playing, restart_previous).await;
+            self.previous_track_local(playing, restart_previous).await;
         }
     }
 
     pub async fn next_track(self: &Arc<Self>) {
-        self.advance_track(true).await;
+        self.record_user_action();
+        if self.playback_target().is_remote() {
+            self.send_remote_cmd(RemotePlaybackCmd::NextTrack);
+            return;
+        }
+        self.advance_track_local(true).await;
     }
 
-    async fn advance_track(self: &Arc<Self>, start_playing: bool) {
+    pub(crate) async fn advance_track_local(self: &Arc<Self>, start_playing: bool) {
         if self.guard_jam_guest_transport() {
             return;
         }
@@ -1425,16 +1503,25 @@ impl PlayerCore {
     }
 
     pub async fn prev_track(self: &Arc<Self>) {
-        self.previous_track(true, true).await;
+        self.record_user_action();
+        if self.playback_target().is_remote() {
+            self.send_remote_cmd(RemotePlaybackCmd::PrevTrack);
+            return;
+        }
+        self.previous_track_local(true, true).await;
     }
 
-    async fn previous_track(self: &Arc<Self>, start_playing: bool, restart: bool) {
+    pub(crate) async fn previous_track_local(
+        self: &Arc<Self>,
+        start_playing: bool,
+        restart: bool,
+    ) {
         if self.guard_jam_guest_transport() {
             return;
         }
         let pos = self.state.read().position_secs;
         if restart && pos > 4.0 {
-            self.seek_secs(0.0).await;
+            self.seek_secs_internal(0.0).await;
             return;
         }
         let prev_idx = {
@@ -1469,11 +1556,20 @@ impl PlayerCore {
             self.play_current_index(start_playing).await;
             self.sync_mobile_browse_tree();
         } else {
-            self.seek_secs(0.0).await;
+            self.seek_secs_internal(0.0).await;
         }
     }
 
     pub fn set_volume(&self, v: f32) {
+        let v = v.clamp(0.0, 1.0);
+        if self.playback_target().is_remote() {
+            self.connect_set_active_volume(v);
+            return;
+        }
+        self.set_volume_local(v);
+    }
+
+    pub(crate) fn set_volume_local(&self, v: f32) {
         let v = v.clamp(0.0, 1.0);
         self.audio.send(AudioCommand::SetVolume(v));
         let mut st = self.state.write();
@@ -1484,15 +1580,33 @@ impl PlayerCore {
         }
         st.settings.volume = v;
         st.settings.muted = st.muted;
-        let _ = st.settings.save();
+        self.save_settings_if_persistent(&st.settings);
+        drop(st);
+        self.publish_connect_state();
     }
 
     pub fn toggle_mute(&self) {
+        if self.playback_target().is_remote() {
+            let next = !self.state.read().connect.active_device_muted;
+            self.connect_set_active_muted(next);
+            return;
+        }
+        let next = !self.state.read().muted;
+        self.set_muted_local(next);
+    }
+
+    pub fn set_muted(&self, muted: bool) {
+        self.connect_set_active_muted(muted);
+    }
+
+    pub(crate) fn set_muted_local(&self, muted: bool) {
         let mut st = self.state.write();
-        st.muted = !st.muted;
-        self.audio.send(AudioCommand::SetMuted(st.muted));
-        st.settings.muted = st.muted;
-        let _ = st.settings.save();
+        st.muted = muted;
+        self.audio.send(AudioCommand::SetMuted(muted));
+        st.settings.muted = muted;
+        self.save_settings_if_persistent(&st.settings);
+        drop(st);
+        self.publish_connect_state();
     }
 }
 

@@ -1,6 +1,7 @@
 //! Pure-Rust QR decoder (`rqrr`) and event inbox for Android camera scanning and runtime permissions.
 
 use noctune_cache::{parse_jam_pairing_input, CloudSyncConfig};
+pub use noctune_connect_proto::{parse_connect_pairing_uri, ConnectPairingUri};
 use parking_lot::Mutex;
 use std::collections::VecDeque;
 use std::sync::LazyLock;
@@ -9,6 +10,7 @@ use std::sync::LazyLock;
 pub enum QrPayload {
     Sync(CloudSyncConfig),
     Jam(String),
+    Connect(ConnectPairingUri),
 }
 
 #[derive(Debug, Clone)]
@@ -35,9 +37,18 @@ pub fn drain_platform_events() -> Vec<PlatformEvent> {
     PLATFORM_EVENTS.lock().drain(..).collect()
 }
 
-/// Classify a decoded QR string into a supported Noctune action (Cloud Sync or Noctune Jam).
+/// Classify a decoded QR string into a supported Noctune action (Connect, Cloud Sync, or Noctune Jam).
 pub fn classify_qr_payload(raw: &str) -> Option<QrPayload> {
     let trimmed = raw.trim();
+    // Check Connect URI before CloudSyncConfig::from_pairing_input so invalid
+    // `noctune-connect://...` strings are never misclassified as legacy Nostr sync keys.
+    if trimmed.len() >= "noctune-connect://".len()
+        && trimmed
+            .get(..18)
+            .is_some_and(|p| p.eq_ignore_ascii_case("noctune-connect://"))
+    {
+        return parse_connect_pairing_uri(trimmed).map(QrPayload::Connect);
+    }
     if let Some(jam) = parse_jam_pairing_input(trimmed) {
         return Some(QrPayload::Jam(jam));
     }
@@ -132,5 +143,50 @@ mod tests {
             classify_qr_payload(&jdecoded),
             Some(QrPayload::Jam("NOCT-77AB-99CD".into()))
         );
+    }
+
+    #[test]
+    fn decode_qr_grayscale_roundtrips_connect_v2_payload() {
+        let expected: [u8; 32] = core::array::from_fn(|i| i as u8);
+        let uri = noctune_connect_proto::encode_connect_pairing_uri(
+            &expected,
+            "wss://connect.noctune.app/v1/ws",
+            "Desktop Linux",
+        );
+        let (buf, w, h) = render_qr_to_luma(&uri, 4, 4);
+        let decoded = decode_qr_grayscale(&buf, w, h, w).expect("decode connect QR");
+        assert_eq!(decoded, uri);
+        match classify_qr_payload(&decoded) {
+            Some(QrPayload::Connect(parsed)) => {
+                assert_eq!(*parsed.room_secret, expected);
+                assert_eq!(parsed.relay_url, "wss://connect.noctune.app/v1/ws");
+                assert_eq!(parsed.host_name, "Desktop Linux");
+            }
+            other => panic!("expected Connect payload, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn invalid_connect_uri_is_rejected_and_not_classified_as_sync() {
+        // Short secret (not 32 bytes)
+        assert!(classify_qr_payload(
+            "noctune-connect://v2/pair?r=AAAA&relay=wss%3A%2F%2Fconnect.noctune.app%2Fv1%2Fws"
+        )
+        .is_none());
+        // Unsupported relay scheme
+        assert!(classify_qr_payload(
+            "noctune-connect://v2/pair?r=AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8&relay=ftp%3A%2F%2Fevil.local"
+        )
+        .is_none());
+        // Missing relay
+        assert!(classify_qr_payload(
+            "noctune-connect://v2/pair?r=AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8"
+        )
+        .is_none());
+        // Wrong version/path
+        assert!(classify_qr_payload(
+            "noctune-connect://v1/pair?r=AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8&relay=wss%3A%2F%2Fconnect.noctune.app"
+        )
+        .is_none());
     }
 }

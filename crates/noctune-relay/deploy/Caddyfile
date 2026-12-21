@@ -1,0 +1,71 @@
+# Caddy v2 TLS reverse proxy for Noctune Connect v2 Relay
+#
+# Replace `connect.example.com` with your actual domain name.
+# Caddy automatically provisions and renews Let's Encrypt TLS certificates.
+
+connect.example.com {
+    encode zstd gzip
+
+    header {
+        Strict-Transport-Security "max-age=31536000; includeSubDomains"
+        X-Content-Type-Options "nosniff"
+        -Server
+    }
+
+    # WebSocket metadata & control plane
+    handle /v1/ws {
+        reverse_proxy 127.0.0.1:8787 {
+            flush_interval -1
+            header_up X-Real-IP {remote_host}
+            transport http {
+                dial_timeout 5s
+                read_timeout 90s
+                write_timeout 30s
+            }
+        }
+    }
+
+    # NRN-ready room assignment resolver
+    handle /v1/resolve {
+        reverse_proxy 127.0.0.1:8787 {
+            header_up X-Real-IP {remote_host}
+            transport http {
+                dial_timeout 5s
+                response_header_timeout 5s
+                read_timeout 10s
+                write_timeout 10s
+            }
+        }
+    }
+
+    # SPAKE2 8-character pairing slot endpoint (includes up to 10s long-poll)
+    handle /v1/pair {
+        request_body {
+            max_size 32KB
+        }
+        reverse_proxy 127.0.0.1:8787 {
+            header_up X-Real-IP {remote_host}
+            transport http {
+                dial_timeout 5s
+                response_header_timeout 15s
+                read_timeout 20s
+                write_timeout 10s
+            }
+        }
+    }
+
+    # Relay health & capacity probe
+    handle /healthz {
+        reverse_proxy 127.0.0.1:8787 {
+            transport http {
+                dial_timeout 2s
+                response_header_timeout 5s
+            }
+        }
+    }
+
+    # Reject all unmapped paths
+    handle {
+        respond "Not Found" 404
+    }
+}

@@ -1,3 +1,4 @@
+use crate::media_sync::track_to_compact;
 use crate::{CoreNotification, PlayerCore};
 use anyhow::Result;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -12,6 +13,7 @@ use noctune_api::{
     NoctuneApiClient, OAuthTokenResponse, StoredAuth, Track, YnisonClient,
 };
 use noctune_audio::AudioCommand;
+use noctune_connect_proto::{PlaybackContext, RemotePlaybackCmd};
 
 /// Bounded FIFO map of cover URL -> cached disk path.
 /// Intentionally decoupled from `PlayerCore::state` so `cached_cover_path` / `insert_cover_map`
@@ -506,7 +508,7 @@ impl PlayerCore {
             st.is_buffering = false;
             st.position_secs = 0.0;
             st.duration_secs = 0.0;
-            st.queue.clear();
+            st.set_queue_with_fresh_ids(Vec::new());
             st.queue_index = 0;
             st.queue_revision = st.queue_revision.wrapping_add(1);
             st.liked_tracks.clear();
@@ -772,10 +774,15 @@ impl PlayerCore {
         let Some(cli) = self.client() else { return };
         match cli.get_album_with_tracks(&album_id).await {
             Ok(alb) => {
+                let alb_title = alb.title.clone();
                 let tracks = alb.all_tracks();
                 if tracks.is_empty() {
                     self.emit(CoreNotification::Toast("В альбоме нет доступных треков".into()));
                 } else {
+                    *self.active_playback_context.write() = PlaybackContext::Album {
+                        album_id,
+                        title: alb_title,
+                    };
                     self.play_queue(tracks, 0, false).await;
                 }
             }
@@ -787,10 +794,16 @@ impl PlayerCore {
         let Some(cli) = self.client() else { return };
         match cli.get_playlist(owner_uid, kind).await {
             Ok(pl) => {
+                let pl_title = pl.title.clone();
                 let tracks: Vec<Track> = pl.tracks.into_iter().filter_map(|e| e.track).collect();
                 if tracks.is_empty() {
                     self.emit(CoreNotification::Toast("В плейлисте нет треков".into()));
                 } else {
+                    *self.active_playback_context.write() = PlaybackContext::Playlist {
+                        owner_uid,
+                        kind,
+                        title: pl_title,
+                    };
                     self.play_queue(tracks, 0, false).await;
                 }
             }
@@ -1067,6 +1080,27 @@ impl PlayerCore {
 
 
     pub async fn toggle_like_track(self: &Arc<Self>, track: Track) {
+        self.record_user_action();
+        if self.playback_target().is_remote() {
+            let already = self.state.read().liked_ids.contains(&track.id);
+            if self.client().is_some() {
+                self.toggle_like_track_local(track.clone()).await;
+                self.send_remote_cmd(RemotePlaybackCmd::LikeTrack {
+                    track: track_to_compact(&track),
+                    liked: Some(!already),
+                });
+            } else {
+                self.send_remote_cmd(RemotePlaybackCmd::LikeTrack {
+                    track: track_to_compact(&track),
+                    liked: None,
+                });
+            }
+            return;
+        }
+        self.toggle_like_track_local(track).await;
+    }
+
+    pub(crate) async fn toggle_like_track_local(self: &Arc<Self>, track: Track) {
         let Some(cli) = self.client() else { return };
         let already = self.state.read().liked_ids.contains(&track.id);
         let res = if already {
@@ -1314,12 +1348,7 @@ impl PlayerCore {
                         let start = (st.queue_index + 1).min(st.queue.len());
                         if start < st.queue.len() {
                             let old_next = st.queue.get(start).map(|t| t.id.clone());
-                            let tail: Vec<Track> = st
-                                .queue
-                                .drain(start..)
-                                .filter(|t| t.id != track.id)
-                                .collect();
-                            st.queue.extend(tail);
+                            st.drain_filter_queue_tail(start, |t| t.id != track.id);
                             let new_next = st.queue.get(start).map(|t| t.id.clone());
                             next_changed = old_next != new_next;
                             st.queue_revision = st.queue_revision.wrapping_add(1);

@@ -11,7 +11,7 @@ use noctune_api::{
 use noctune_audio::{DjSetMode, DjTransitionStyle, EqSettings};
 pub use noctune_cache::settings::MobileInterface;
 use noctune_cache::settings::CatCoat;
-use noctune_cache::RepeatMode;
+use noctune_cache::{ConnectConfig, ConnectRelayMode, RepeatMode};
 use noctune_core::{AiPlaylistRequest, PlayerUiState};
 use parking_lot::RwLock;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -267,6 +267,12 @@ pub enum ChoiceValue {
     },
     UncensorClearCache,
     UncensorClearAllOverrides,
+    ConnectRelayMode(ConnectRelayMode),
+    ConnectTrustedDeviceSelect {
+        device_id: String,
+        device_name: String,
+    },
+    ConnectRevokeDevice(String),
 }
 
 #[derive(Clone)]
@@ -385,6 +391,13 @@ pub struct RenderSnapshot {
     pub recent_cover_paths: VecDeque<PathBuf>,
     pub evicted_cover_paths: Vec<PathBuf>,
     pub current_cover_path: Option<PathBuf>,
+
+    pub connect_volume: f32,
+    pub connect_muted: bool,
+    pub connect_volume_dragging: bool,
+    pub connect_volume_preview: f32,
+    pub connect_is_remote: bool,
+    pub connect_connected: bool,
 }
 
 impl RenderSnapshot {
@@ -647,6 +660,12 @@ impl Default for RenderSnapshot {
             recent_cover_paths: VecDeque::new(),
             evicted_cover_paths: Vec::new(),
             current_cover_path: None,
+            connect_volume: 1.0,
+            connect_muted: false,
+            connect_volume_dragging: false,
+            connect_volume_preview: 1.0,
+            connect_is_remote: false,
+            connect_connected: false,
         }
     }
 }
@@ -716,6 +735,193 @@ pub enum UiAction {
     RequestNotificationPermission,
     RequestCameraPermission,
     CollectDebugReport,
+    OpenConnectSheet(ConnectSheetMode),
+    CloseConnectSheet,
+    ConnectTransferTo(String),
+    ConnectTakeoverLocal,
+    ConnectSetActiveVolume(f32),
+    ConnectToggleActiveMute,
+    ConnectToggleEnabled,
+    ConnectGenerateQr,
+    ConnectCreateCode,
+    ConnectJoinInput(String),
+    ConnectSaveDeviceName(String),
+    ConnectSavePrivateUrl(String),
+    ConnectPasteInput,
+    ConnectDeriveFromCloudSync,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ConnectSheetMode {
+    #[default]
+    Devices,
+    ShowQr,
+    CreateCode,
+    JoinInput,
+    EditDeviceName,
+    EditPrivateUrl,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ConnectDeviceUiItem {
+    pub device_id: String,
+    pub device_name: String,
+    pub device_kind_label: &'static str,
+    pub is_self: bool,
+    pub is_active: bool,
+    pub is_sleeping: bool,
+    pub volume: f32,
+    pub muted: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrustedDeviceUiItem {
+    pub device_id: String,
+    pub device_name: String,
+    pub device_kind_label: &'static str,
+    pub is_self: bool,
+    pub fingerprint: String,
+}
+
+pub struct MobileConnectState {
+    pub config: ConnectConfig,
+    pub enabled: bool,
+    pub connected: bool,
+    pub is_remote: bool,
+    pub active_device_id: Option<String>,
+    pub active_device_name: String,
+    pub status_text: String,
+    pub room_id: Option<String>,
+    pub active_volume: f32,
+    pub active_muted: bool,
+    pub devices: Vec<ConnectDeviceUiItem>,
+    pub trusted_devices: Vec<TrustedDeviceUiItem>,
+    pub pairing_qr_uri: Option<String>,
+    pub spake2_code: Option<String>,
+    pub spake2_expires_at_ms: Option<i64>,
+    pub last_error: Option<String>,
+
+    pub sheet_open: bool,
+    pub sheet_height: f64,
+    pub sheet_motion: Option<SheetMotion>,
+    pub sheet_mode: ConnectSheetMode,
+    pub busy: bool,
+    pub active_input: String,
+}
+
+impl Default for MobileConnectState {
+    fn default() -> Self {
+        let config = ConnectConfig::load();
+        let device_name = config.device_name.clone();
+        Self {
+            enabled: config.enabled,
+            config,
+            connected: false,
+            is_remote: false,
+            active_device_id: None,
+            active_device_name: device_name,
+            status_text: "Выключено".to_owned(),
+            room_id: None,
+            active_volume: 1.0,
+            active_muted: false,
+            devices: Vec::new(),
+            trusted_devices: Vec::new(),
+            pairing_qr_uri: None,
+            spake2_code: None,
+            spake2_expires_at_ms: None,
+            last_error: None,
+            sheet_open: false,
+            sheet_height: 0.0,
+            sheet_motion: None,
+            sheet_mode: ConnectSheetMode::Devices,
+            busy: false,
+            active_input: String::new(),
+        }
+    }
+}
+
+impl MobileConnectState {
+    pub fn sync_from_config(&mut self, cfg: ConnectConfig) {
+        self.enabled = cfg.enabled;
+        if self.active_device_name.trim().is_empty() || !self.is_remote {
+            self.active_device_name = cfg.device_name.clone();
+        }
+        if !cfg.enabled && !self.connected {
+            self.status_text = "Выключено".to_owned();
+        }
+        self.config = cfg;
+    }
+
+    pub fn spake2_remaining_secs(&self, now_ms: i64) -> Option<u64> {
+        let exp = self.spake2_expires_at_ms?;
+        if exp <= now_ms {
+            Some(0)
+        } else {
+            Some(((exp - now_ms) as u64).div_ceil(1000))
+        }
+    }
+
+    pub fn format_device_fingerprint(device_id: &str) -> String {
+        let trimmed = device_id.trim();
+        if trimmed.len() <= 12 {
+            trimmed.to_owned()
+        } else {
+            format!("{}…{}", &trimmed[..6], &trimmed[trimmed.len() - 4..])
+        }
+    }
+
+    pub fn apply_core_snapshot(&mut self, snap: noctune_core::types::ConnectUiSnapshot) {
+        self.enabled = snap.enabled;
+        self.config.enabled = snap.enabled;
+        self.config.device_name = snap.self_device_name.clone();
+        self.config.device_id = snap.self_device_id.clone();
+        self.config.relay_mode = snap.relay_mode;
+        self.config.coordinator_url = snap.coordinator_url;
+        self.config.private_relay_url = snap.private_relay_url;
+        self.connected = snap.connected;
+        self.is_remote = snap.target.is_remote();
+        self.active_device_id = snap.active_device_id;
+        self.active_device_name = snap
+            .active_device_name
+            .or_else(|| snap.target.remote_device_name().map(str::to_owned))
+            .unwrap_or(snap.self_device_name);
+        self.status_text = snap.status_text;
+        self.room_id = snap.room_id;
+        self.active_volume = snap.active_device_volume;
+        self.active_muted = snap.active_device_muted;
+        self.devices = snap
+            .devices
+            .into_iter()
+            .map(|d| ConnectDeviceUiItem {
+                device_id: d.device_id,
+                device_name: d.device_name,
+                device_kind_label: d.device_kind.label_ru(),
+                is_self: d.is_self,
+                is_active: d.is_active,
+                is_sleeping: d.is_sleeping,
+                volume: d.volume,
+                muted: d.muted,
+            })
+            .collect();
+        self.trusted_devices = snap
+            .trusted_devices
+            .into_iter()
+            .map(|d| TrustedDeviceUiItem {
+                device_id: d.device_id,
+                device_name: d.device_name,
+                device_kind_label: d.device_kind.label_ru(),
+                is_self: d.is_self,
+                fingerprint: d.key_fingerprint,
+            })
+            .collect();
+        self.pairing_qr_uri = snap.pairing_qr_uri;
+        self.spake2_code = snap.spake2_code;
+        self.spake2_expires_at_ms = snap.spake2_expires_at_ms;
+        self.last_error = snap.last_error;
+        if self.spake2_code.is_some() || self.last_error.is_some() {
+            self.busy = false;
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -870,6 +1076,7 @@ pub struct MobileState {
     pub notif_prompted_session: bool,
     pub metrics: Metrics,
     pub perf_summary: Option<String>,
+    pub connect: MobileConnectState,
 }
 
 impl Default for MobileState {
@@ -957,6 +1164,7 @@ impl Default for MobileState {
             notif_prompted_session: false,
             metrics: Metrics::default(),
             perf_summary: None,
+            connect: MobileConnectState::default(),
         }
     }
 }
@@ -1043,6 +1251,23 @@ impl MobileState {
         snap.queue_has_current = Self::current_in_queue(st);
         snap.current_track_id = st.current_track.as_ref().map(|t| t.id.clone());
         snap.current_cover_path = st.current_cover_path.clone();
+        snap.connect_is_remote = self.connect.is_remote;
+        snap.connect_connected = self.connect.connected;
+        snap.connect_muted = if self.connect.is_remote {
+            self.connect.active_muted
+        } else {
+            st.muted
+        };
+        if !snap.connect_volume_dragging {
+            let vol = if self.connect.is_remote {
+                self.connect.active_volume
+            } else {
+                st.volume
+            }
+            .clamp(0.0, 1.0);
+            snap.connect_volume = vol;
+            snap.connect_volume_preview = vol;
+        }
     }
 
     pub fn rebuild_lists(&self, st: &PlayerUiState) {
@@ -1977,5 +2202,100 @@ mod tests {
         assert!(!snap.allow_cover_request(url, t0 + std::time::Duration::from_secs(120)));
         assert!(!snap.record_cover_decode_failure(url, t0 + std::time::Duration::from_secs(121)));
         assert!(!snap.allow_cover_request(url, t0 + std::time::Duration::from_secs(7200)));
+    }
+
+    #[test]
+    fn mobile_connect_state_tracks_countdown_fingerprint_and_render_volume() {
+        let _guard = snapshot_test_guard();
+        let mut state = MobileState::new();
+        state.connect.spake2_expires_at_ms = Some(100_000);
+        assert_eq!(state.connect.spake2_remaining_secs(90_000), Some(10));
+        assert_eq!(state.connect.spake2_remaining_secs(100_000), Some(0));
+        assert_eq!(
+            MobileConnectState::format_device_fingerprint(
+                "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+            ),
+            "012345…cdef"
+        );
+
+        let ui = PlayerUiState {
+            volume: 0.65,
+            muted: false,
+            ..Default::default()
+        };
+        let date = chrono::NaiveDate::from_ymd_opt(2026, 12, 21).unwrap();
+        state.connect.is_remote = false;
+        state.sync_render_flags(&ui, date);
+        {
+            let snap = render_snapshot().read();
+            assert!((snap.connect_volume - 0.65).abs() < 1e-6);
+            assert!(!snap.connect_muted);
+            assert!(!snap.connect_is_remote);
+        }
+
+        state.connect.is_remote = true;
+        state.connect.active_volume = 0.35;
+        state.connect.active_muted = true;
+        state.sync_render_flags(&ui, date);
+        {
+            let snap = render_snapshot().read();
+            assert!((snap.connect_volume - 0.35).abs() < 1e-6);
+            assert!(snap.connect_muted);
+            assert!(snap.connect_is_remote);
+        }
+
+        let core_snap = noctune_core::types::ConnectUiSnapshot {
+            enabled: true,
+            connected: true,
+            relay_mode: ConnectRelayMode::Official,
+            coordinator_url: "https://connect.noctune.app".into(),
+            private_relay_url: String::new(),
+            status_text: "В сети · 2 устройства".into(),
+            room_id: Some("room-123".into()),
+            self_device_id: "self-id".into(),
+            self_device_name: "Pixel".into(),
+            target: noctune_core::types::PlaybackTarget::Remote {
+                device_id: "desk-id".into(),
+                device_name: "MacBook Pro".into(),
+            },
+            active_device_id: Some("desk-id".into()),
+            active_device_name: Some("MacBook Pro".into()),
+            active_device_volume: 0.42,
+            active_device_muted: true,
+            devices: vec![noctune_core::types::ConnectDeviceUi {
+                device_id: "desk-id".into(),
+                device_name: "MacBook Pro".into(),
+                device_kind: noctune_core::types::DeviceKind::Desktop,
+                is_active: true,
+                is_self: false,
+                is_sleeping: false,
+                volume: 0.42,
+                muted: true,
+                online: true,
+            }],
+            trusted_devices: vec![noctune_core::types::TrustedDeviceUi {
+                device_id: "desk-id".into(),
+                device_name: "MacBook Pro".into(),
+                device_kind: noctune_core::types::DeviceKind::Desktop,
+                key_fingerprint: "abcdef…1234".into(),
+                issued_at_ms: 1_700_000_000_000,
+                is_self: false,
+            }],
+            pairing_qr_uri: Some("noctune-connect://join?v=2".into()),
+            spake2_code: Some("ABCD-EFGH".into()),
+            spake2_expires_at_ms: Some(123_456),
+            last_error: None,
+        };
+        state.connect.busy = true;
+        state.connect.apply_core_snapshot(core_snap);
+        assert!(state.connect.connected);
+        assert!(state.connect.is_remote);
+        assert_eq!(state.connect.active_device_name, "MacBook Pro");
+        assert!((state.connect.active_volume - 0.42).abs() < 1e-6);
+        assert!(state.connect.active_muted);
+        assert_eq!(state.connect.devices.len(), 1);
+        assert_eq!(state.connect.trusted_devices.len(), 1);
+        assert_eq!(state.connect.spake2_code.as_deref(), Some("ABCD-EFGH"));
+        assert!(!state.connect.busy);
     }
 }

@@ -11,6 +11,7 @@ use uuid::Uuid;
 use noctune_api::Track;
 use noctune_audio::{AudioCommand, DjConfig, DjSetMode, DjTransitionStyle};
 use noctune_cache::{ModulesConfig, NoctuneBackup, TrackBookmark};
+use noctune_connect_proto::RemotePlaybackCmd;
 
 pub(crate) fn clear_uncensor_ui_state(st: &mut PlayerUiState) {
     st.uncensor_manifest_count = 0;
@@ -95,6 +96,21 @@ impl PlayerCore {
         } else {
             1.0
         };
+        if self.playback_target().is_remote() {
+            self.record_user_action();
+            self.send_remote_cmd(RemotePlaybackCmd::SetSpeedPitch { speed_pitch: speed });
+            return;
+        }
+        self.set_speed_pitch_local(speed, pitch_semitones);
+    }
+
+    pub(crate) fn set_speed_pitch_local(&self, speed: f32, pitch_semitones: f32) {
+        self.clear_clock_sync_state_only();
+        let speed = if speed.is_finite() {
+            speed.clamp(0.5, 2.0)
+        } else {
+            1.0
+        };
         let pitch_semitones = if pitch_semitones.is_finite() {
             pitch_semitones.clamp(-6.0, 6.0)
         } else {
@@ -109,6 +125,7 @@ impl PlayerCore {
             st.playback_speed = speed;
             st.pitch_semitones = pitch_semitones;
         }
+        self.publish_connect_state();
     }
 
     /// Cycle A–B loop points: Off -> set A -> set B (if live_pos > A + 0.5s, else clear A) -> Off.
@@ -441,7 +458,12 @@ impl PlayerCore {
                 .unwrap_or(false);
             let audio_matches = self.audio.snapshot().track_id.as_deref() == Some(bm.track.id.as_str());
             let q_idx = st.queue.iter().position(|t| t.id == bm.track.id);
-            (blocked, cur_matches && audio_matches, q_idx)
+            let loaded = if self.playback_target().is_remote() {
+                cur_matches
+            } else {
+                cur_matches && audio_matches
+            };
+            (blocked, loaded, q_idx)
         };
         if blocked {
             self.emit(CoreNotification::Toast(
@@ -459,6 +481,13 @@ impl PlayerCore {
         }
 
         if let Some(idx) = queue_match {
+            if self.playback_target().is_remote() {
+                self.jump_to_queue_index(idx).await;
+                if bm.position_secs > 0.0 {
+                    self.seek_secs(bm.position_secs).await;
+                }
+                return;
+            }
             self.state.write().queue_index = idx;
             self.play_current_index_at(true, bm.position_secs).await;
             self.sync_mobile_browse_tree();
@@ -1334,7 +1363,7 @@ impl PlayerCore {
                 let title = track.display_title();
                 let is_next = {
                     let mut st = self.state.write();
-                    st.queue.push(track);
+                    st.push_queue_track(track);
                     st.queue_revision = st.queue_revision.wrapping_add(1);
                     st.queue.len() == st.queue_index + 2
                 };
@@ -1389,7 +1418,7 @@ impl PlayerCore {
                             let mut st = self.state.write();
                             st.wave_active = false;
                             st.wave_generative_active = false;
-                            st.queue = new_queue;
+                            st.set_queue_with_fresh_ids(new_queue);
                             st.queue_index = new_idx;
                             st.queue_revision = st.queue_revision.wrapping_add(1);
                         }
@@ -1423,7 +1452,7 @@ impl PlayerCore {
                                 .zip(queue.iter())
                                 .any(|(a, b)| a.id != b.id);
                         if queue_changed {
-                            st.queue = queue;
+                            st.set_queue_with_fresh_ids(queue);
                             st.queue_index = clamped_idx;
                             st.queue_revision = st.queue_revision.wrapping_add(1);
                             next_changed = old_next_id != new_next_id;

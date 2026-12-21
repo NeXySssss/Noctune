@@ -4,8 +4,9 @@ use crate::runtime;
 use crate::screens;
 use crate::state::{
     active_cover_paths, active_cover_urls, eq_preset, render_snapshot, ChoiceEntry, ChoiceValue,
-    EntryAction, LibrarySubTab, MobileState, NavRoute, OpenedCollection, PendingDetailLoad,
-    PlaybackStamp, PlayerRailTarget, StorageReport, UiAction, MAX_IMAGE_CACHE_COVERS,
+    ConnectSheetMode, EntryAction, LibrarySubTab, MobileState, NavRoute, OpenedCollection,
+    PendingDetailLoad, PlaybackStamp, PlayerRailTarget, StorageReport, UiAction,
+    MAX_IMAGE_CACHE_COVERS,
 };
 use crate::widgets::lists::visible_cover;
 use crate::widgets::route_stage::{RouteStageAction, RouteStageWidgetRefExt};
@@ -207,6 +208,9 @@ impl App {
             || self.player_driver.lyrics_rx.is_some()
             || self.state.toast_ticks > 0
             || self.state.metrics.enabled
+            || (self.state.connect.sheet_open
+                && self.state.connect.sheet_mode == ConnectSheetMode::CreateCode
+                && self.state.connect.spake2_expires_at_ms.is_some())
         {
             return true;
         }
@@ -819,6 +823,15 @@ impl App {
 
         if self.state.choice_open {
             screens::overlays::close_choices(&self.ui, cx, &mut self.state, &mut self.sheet_driver);
+            return true;
+        }
+        if !self.state.auth_visible && self.state.connect.sheet_open {
+            screens::overlays::dismiss_connect_sheet(
+                &self.ui,
+                cx,
+                &mut self.state,
+                &mut self.sheet_driver,
+            );
             return true;
         }
         if self.state.pull_height.is_some() {
@@ -2121,6 +2134,52 @@ impl App {
             ChoiceValue::UncensorClearAllOverrides => {
                 core.clear_all_uncensor_overrides();
             }
+            ChoiceValue::ConnectRelayMode(mode) => {
+                runtime::connect_set_relay_mode(&core, &mut self.state.connect, mode);
+                if mode == noctune_cache::ConnectRelayMode::Private
+                    && self
+                        .state
+                        .connect
+                        .config
+                        .private_relay_url
+                        .trim()
+                        .is_empty()
+                {
+                    screens::overlays::open_connect_sheet(
+                        &self.ui,
+                        cx,
+                        &mut self.state,
+                        &mut self.sheet_driver,
+                        ConnectSheetMode::EditPrivateUrl,
+                        Some(&core),
+                    );
+                } else {
+                    self.show_toast(cx, "Режим сети Connect обновлён");
+                }
+            }
+            ChoiceValue::ConnectTrustedDeviceSelect {
+                device_id,
+                device_name,
+            } => {
+                screens::overlays::open_choices(
+                    &self.ui,
+                    cx,
+                    &mut self.state,
+                    &mut self.sheet_driver,
+                    &device_name,
+                    "Отозвать доступ этого устройства к комнате Noctune Connect?",
+                    vec![ChoiceEntry::new(
+                        ChoiceValue::ConnectRevokeDevice(device_id),
+                        "Отозвать доступ",
+                        false,
+                    )],
+                );
+                return;
+            }
+            ChoiceValue::ConnectRevokeDevice(device_id) => {
+                runtime::connect_revoke_device(&core, device_id);
+                self.show_toast(cx, "Доступ устройства отозван");
+            }
         }
         self.sync_ui(cx);
     }
@@ -2747,6 +2806,183 @@ impl App {
                     #[cfg(not(any(target_os = "android", target_os = "ios")))]
                     self.show_toast(cx, "Доступно на Android и iOS");
                 }
+                UiAction::OpenConnectSheet(mode) => {
+                    if mode == ConnectSheetMode::ShowQr
+                        && let Some(core) = runtime::get_core()
+                        && let Err(err) =
+                            runtime::connect_generate_qr(&core, &mut self.state.connect)
+                    {
+                        self.state.connect.last_error = Some(err.clone());
+                        self.show_toast(cx, &err);
+                    } else if mode == ConnectSheetMode::CreateCode
+                        && let Some(core) = runtime::get_core()
+                    {
+                        runtime::connect_create_code(&core, &mut self.state.connect);
+                    }
+                    screens::overlays::open_connect_sheet(
+                        &self.ui,
+                        cx,
+                        &mut self.state,
+                        &mut self.sheet_driver,
+                        mode,
+                        runtime::get_core().as_deref(),
+                    );
+                }
+                UiAction::CloseConnectSheet => {
+                    screens::overlays::dismiss_connect_sheet(
+                        &self.ui,
+                        cx,
+                        &mut self.state,
+                        &mut self.sheet_driver,
+                    );
+                }
+                UiAction::ConnectTransferTo(target_device_id) => {
+                    if let Some(core) = runtime::get_core() {
+                        runtime::connect_transfer_to(&core, target_device_id);
+                        self.sync_ui(cx);
+                    }
+                }
+                UiAction::ConnectTakeoverLocal => {
+                    if let Some(core) = runtime::get_core() {
+                        runtime::connect_listen_here(&core);
+                        self.sync_ui(cx);
+                    }
+                }
+                UiAction::ConnectSetActiveVolume(vol) => {
+                    if let Some(core) = runtime::get_core() {
+                        runtime::connect_set_active_volume(&core, &mut self.state.connect, vol);
+                        self.sync_ui(cx);
+                    }
+                }
+                UiAction::ConnectToggleActiveMute => {
+                    if let Some(core) = runtime::get_core() {
+                        runtime::connect_toggle_active_mute(&core, &mut self.state.connect);
+                        self.sync_ui(cx);
+                    }
+                }
+                UiAction::ConnectToggleEnabled => {
+                    if let Some(core) = runtime::get_core() {
+                        runtime::connect_toggle_enabled(&core, &mut self.state.connect);
+                        self.sync_ui(cx);
+                    }
+                }
+                UiAction::ConnectGenerateQr => {
+                    if let Some(core) = runtime::get_core() {
+                        match runtime::connect_generate_qr(&core, &mut self.state.connect) {
+                            Ok(()) => {
+                                screens::overlays::open_connect_sheet(
+                                    &self.ui,
+                                    cx,
+                                    &mut self.state,
+                                    &mut self.sheet_driver,
+                                    ConnectSheetMode::ShowQr,
+                                    Some(&core),
+                                );
+                            }
+                            Err(err) => self.show_toast(cx, &err),
+                        }
+                    }
+                }
+                UiAction::ConnectCreateCode => {
+                    if let Some(core) = runtime::get_core() {
+                        runtime::connect_create_code(&core, &mut self.state.connect);
+                        screens::overlays::open_connect_sheet(
+                            &self.ui,
+                            cx,
+                            &mut self.state,
+                            &mut self.sheet_driver,
+                            ConnectSheetMode::CreateCode,
+                            Some(&core),
+                        );
+                    }
+                }
+                UiAction::ConnectJoinInput(raw) => {
+                    if let Some(core) = runtime::get_core() {
+                        match runtime::connect_join_input(&core, &mut self.state.connect, &raw) {
+                            Ok(msg) => {
+                                self.show_toast(cx, &msg);
+                                self.state.connect.sheet_mode = ConnectSheetMode::Devices;
+                                self.sync_ui(cx);
+                            }
+                            Err(err) => {
+                                self.state.connect.last_error = Some(err.clone());
+                                self.show_toast(cx, &err);
+                                self.sync_ui(cx);
+                            }
+                        }
+                    }
+                }
+                UiAction::ConnectSaveDeviceName(name) => {
+                    if let Some(core) = runtime::get_core() {
+                        match runtime::connect_set_device_name(
+                            &core,
+                            &mut self.state.connect,
+                            name,
+                        ) {
+                            Ok(()) => {
+                                self.show_toast(cx, "Имя устройства сохранено");
+                                screens::overlays::dismiss_connect_sheet(
+                                    &self.ui,
+                                    cx,
+                                    &mut self.state,
+                                    &mut self.sheet_driver,
+                                );
+                                self.sync_ui(cx);
+                            }
+                            Err(err) => self.show_toast(cx, &err),
+                        }
+                    }
+                }
+                UiAction::ConnectSavePrivateUrl(url) => {
+                    if let Some(core) = runtime::get_core() {
+                        match runtime::connect_set_private_url(
+                            &core,
+                            &mut self.state.connect,
+                            url,
+                        ) {
+                            Ok(()) => {
+                                self.show_toast(cx, "Адрес relay-сервера сохранён");
+                                screens::overlays::dismiss_connect_sheet(
+                                    &self.ui,
+                                    cx,
+                                    &mut self.state,
+                                    &mut self.sheet_driver,
+                                );
+                                self.sync_ui(cx);
+                            }
+                            Err(err) => self.show_toast(cx, &err),
+                        }
+                    }
+                }
+                UiAction::ConnectPasteInput => {
+                    if let Some(clip) = Self::read_platform_clipboard() {
+                        let trimmed = clip.trim().to_owned();
+                        self.state.connect.active_input = trimmed.clone();
+                        screens::overlays::set_connect_input_text(&self.ui, cx, &trimmed);
+                        self.ui.redraw(cx);
+                    } else {
+                        self.show_toast(cx, "Буфер обмена пуст");
+                    }
+                }
+                UiAction::ConnectDeriveFromCloudSync => {
+                    if let Some(core) = runtime::get_core() {
+                        match runtime::connect_derive_from_cloud_sync(
+                            &core,
+                            &mut self.state.connect,
+                        ) {
+                            Ok(msg) => {
+                                self.show_toast(cx, &msg);
+                                self.state.connect.sheet_mode = ConnectSheetMode::Devices;
+                                self.sync_ui(cx);
+                            }
+                            Err(err) => {
+                                self.state.connect.last_error = Some(err.clone());
+                                self.show_toast(cx, &err);
+                                self.sync_ui(cx);
+                            }
+                        }
+                    }
+                }
             }
         }
         self.update_tick_timer(cx);
@@ -2832,10 +3068,29 @@ impl App {
                 self.navigate(cx, NavRoute::Jam);
                 self.show_toast(cx, "Подключаемся к комнате Jam…");
             }
+            Some(crate::qr_scan::QrPayload::Connect(uri)) => {
+                match runtime::connect_join_qr_uri(&core, &mut self.state.connect, uri) {
+                    Ok(msg) => {
+                        self.show_toast(cx, &msg);
+                        screens::overlays::open_connect_sheet(
+                            &self.ui,
+                            cx,
+                            &mut self.state,
+                            &mut self.sheet_driver,
+                            ConnectSheetMode::Devices,
+                            Some(&core),
+                        );
+                        self.sync_ui(cx);
+                    }
+                    Err(err) => {
+                        self.show_toast(cx, &err);
+                    }
+                }
+            }
             None => {
                 self.show_toast(
                     cx,
-                    "Код не распознан. Откройте QR синхронизации или Jam на компьютере.",
+                    "Код не распознан. Откройте QR синхронизации, Connect или Jam.",
                 );
             }
         }
@@ -3248,6 +3503,9 @@ impl App {
                     snap.cover_requests.remove(&url);
                     let _ = snap.insert_cover_path(url, path);
                 }
+                CoreNotification::ConnectUpdated(connect_snap) => {
+                    self.state.connect.apply_core_snapshot(connect_snap);
+                }
                 _ => {}
             }
         }
@@ -3579,6 +3837,9 @@ impl App {
                         need_rebuild = true;
                     }
                 }
+                CoreNotification::ConnectUpdated(connect_snap) => {
+                    self.state.connect.apply_core_snapshot(connect_snap);
+                }
                 _ => {}
             }
         }
@@ -3740,6 +4001,9 @@ impl App {
         self.state.sheet_motion = None;
         self.state.choice_open = false;
         self.state.choice_height = 0.0;
+        self.state.connect.sheet_open = false;
+        self.state.connect.sheet_motion = None;
+        self.state.connect.sheet_height = 0.0;
         render_snapshot().write().choice_entries = Arc::new(Vec::new());
         self.state.pending_track = None;
         self.state.confirm_download_removal = false;
@@ -3771,6 +4035,7 @@ impl App {
         if !self.show_interface(cx, interface) {
             return;
         }
+        runtime::sync_connect_state_from_core(&mut self.state.connect, &core);
         let live_pos = core.playback_clock_snapshot().position_secs;
         let date = chrono::Local::now().date_naive();
         self.state.local_date = Some(date);
@@ -4075,6 +4340,25 @@ impl MatchEvent for App {
             return;
         }
 
+        if self.state.auth_visible {
+            let acts =
+                screens::overlays::handle_actions(&self.ui, cx, actions, &mut self.state);
+            self.dispatch_actions(cx, acts);
+            return;
+        }
+
+        if self.state.connect.sheet_open {
+            let acts = screens::overlays::handle_connect_actions(
+                &self.ui,
+                cx,
+                actions,
+                &mut self.state,
+                &mut self.sheet_driver,
+            );
+            self.dispatch_actions(cx, acts);
+            return;
+        }
+
         if screens::player::track_gesture(
             &self.ui,
             cx,
@@ -4091,7 +4375,7 @@ impl MatchEvent for App {
             return;
         }
 
-        if self.state.pending_track.is_some() || self.state.auth_visible {
+        if self.state.pending_track.is_some() {
             let acts =
                 screens::overlays::handle_actions(&self.ui, cx, actions, &mut self.state);
             self.dispatch_actions(cx, acts);
@@ -4227,6 +4511,9 @@ impl AppMain for App {
             if self.state.choice_open {
                 screens::overlays::resync_open_choice(&self.ui, cx, &mut self.state);
             }
+            if self.state.connect.sheet_open {
+                screens::overlays::resync_open_connect(&self.ui, cx, &mut self.state);
+            }
         }
 
         if let Event::BackPressed { handled } = event {
@@ -4274,6 +4561,7 @@ impl AppMain for App {
                 }
             }
             if let Some(core) = runtime::get_core() {
+                runtime::connect_on_foreground(&core);
                 let st = core.state.read();
                 if dirty {
                     self.state.rebuild_lists(&st);
@@ -4327,6 +4615,7 @@ impl AppMain for App {
             }
             self.trim_image_cache_and_covers(cx, false);
             if let Some(core) = runtime::get_core() {
+                runtime::connect_on_background(&core);
                 core.save_session_now();
                 runtime::tokio_rt().spawn_blocking(move || core.trim_on_background());
             }
@@ -4378,6 +4667,16 @@ impl AppMain for App {
             }
         }
         self.process_notifications(cx);
+            if self.state.connect.sheet_open
+                && self.state.connect.sheet_mode == ConnectSheetMode::CreateCode
+            {
+                screens::overlays::sync(
+                    &self.ui,
+                    cx,
+                    &self.state,
+                    runtime::get_core().as_deref(),
+                );
+            }
             if !self.state.suspended {
                 if self
                     .state
@@ -4433,10 +4732,12 @@ impl AppMain for App {
 
         let modal = if self.state.choice_open {
             Some(ids!(choice_sheet))
-        } else if self.state.pending_track.is_some() {
-            Some(ids!(track_actions))
         } else if self.state.auth_visible {
             Some(ids!(auth_overlay))
+        } else if self.state.connect.sheet_open {
+            Some(ids!(connect_sheet))
+        } else if self.state.pending_track.is_some() {
+            Some(ids!(track_actions))
         } else {
             None
         };
@@ -5781,6 +6082,7 @@ mod tests {
                     if p.contains("player_shade")
                         || p.contains("actions_scrim")
                         || p.contains("choice_scrim")
+                        || p.contains("connect_scrim")
                     {
                         assert!(!*fb, "scrim {p} must have press_feedback=false");
                     }
@@ -5868,8 +6170,22 @@ mod tests {
             app.ui.view(&mut cx, ids!(now_playing_overlay)).set_visible(&mut cx, true);
             app.ui.view(&mut cx, ids!(track_actions)).set_visible(&mut cx, true);
             app.ui.view(&mut cx, ids!(choice_sheet)).set_visible(&mut cx, true);
+            screens::overlays::open_connect_sheet(
+                &app.ui,
+                &mut cx,
+                &mut app.state,
+                &mut app.sheet_driver,
+                ConnectSheetMode::Devices,
+                None,
+            );
             draw_frame(&mut cx, &app, &pass, &mut draw_list);
             assert_bounded(&cx, &app, "Overlays");
+            screens::overlays::close_connect_sheet(
+                &app.ui,
+                &mut cx,
+                &mut app.state,
+                &mut app.sheet_driver,
+            );
             app.ui.view(&mut cx, ids!(player_shade)).set_visible(&mut cx, false);
             app.ui.view(&mut cx, ids!(now_playing_overlay)).set_visible(&mut cx, false);
             app.ui.view(&mut cx, ids!(track_actions)).set_visible(&mut cx, false);
@@ -6427,5 +6743,199 @@ mod tests {
         assert!(App::is_content_uri("content://media/external/audio/media/42"));
         assert!(App::is_content_uri("  \"CONTENT://com.android.providers/doc\"  "));
         assert!(!App::is_content_uri("file:///sdcard/Music"));
+    }
+
+    #[test]
+    fn connect_ui_widgets_and_sheets_render_in_both_monolith_and_classic() {
+        let _guard = crate::state::snapshot_test_guard();
+        render_snapshot().write().reduce_motion = true;
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.init_cx_os();
+        cx.freeze_font_set();
+        let size = dvec2(390.0, 844.0);
+        cx.display_context.screen_size = size;
+        let mut app = cx.with_vm(|vm| {
+            let value = <App as AppMain>::script_mod(vm);
+            App::script_from_value(vm, value)
+        });
+
+        app.state.connect.enabled = true;
+        app.state.connect.connected = true;
+        app.state.connect.is_remote = true;
+        app.state.connect.active_device_id = Some("desk-1".into());
+        app.state.connect.active_device_name = "Рабочий ПК".into();
+        app.state.connect.status_text = "В сети · 2 устройства".into();
+        app.state.connect.active_volume = 0.58;
+        app.state.connect.active_muted = false;
+        app.state.connect.pairing_qr_uri = Some("noctune-connect://join?v=2&room=demo".into());
+        app.state.connect.spake2_code = Some("ABCD-EFGH".into());
+        app.state.connect.spake2_expires_at_ms = Some(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as i64
+                + 180_000,
+        );
+        app.state.connect.devices = vec![
+            crate::state::ConnectDeviceUiItem {
+                device_id: "desk-1".into(),
+                device_name: "Рабочий ПК".into(),
+                device_kind_label: "ПК",
+                is_self: false,
+                is_active: true,
+                is_sleeping: false,
+                volume: 0.58,
+                muted: false,
+            },
+            crate::state::ConnectDeviceUiItem {
+                device_id: "phone-1".into(),
+                device_name: "Этот телефон".into(),
+                device_kind_label: "Телефон",
+                is_self: true,
+                is_active: false,
+                is_sleeping: false,
+                volume: 0.80,
+                muted: false,
+            },
+        ];
+        app.state.connect.trusted_devices = vec![crate::state::TrustedDeviceUiItem {
+            device_id: "desk-1".into(),
+            device_name: "Рабочий ПК".into(),
+            device_kind_label: "ПК",
+            is_self: false,
+            fingerprint: "deadbe…beef".into(),
+        }];
+
+        let pass = DrawPass::new(&mut cx);
+        let mut draw_list = DrawList2d::new(&mut cx);
+        let draw_frame = |cx: &mut Cx, app: &App, pass: &DrawPass, list: &mut DrawList2d| {
+            pass.set_size(cx, size);
+            let event = DrawEvent::default();
+            let mut draw = CxDraw::new(cx, &event);
+            let mut cx2d = Cx2d::new(&mut draw);
+            cx2d.begin_pass(pass, None);
+            list.begin_always(&mut cx2d);
+            cx2d.begin_root_turtle(size, Layout::flow_down());
+            let host = app.ui.widget(&cx2d, ids!(interface_host));
+            let _ = host.draw_walk(&mut cx2d, &mut Scope::empty(), Walk::fixed(size.x, size.y));
+            cx2d.end_pass_sized_turtle();
+            list.end(&mut cx2d);
+            cx2d.end_pass(pass);
+        };
+
+        for iface in [
+            crate::state::MobileInterface::Monolith,
+            crate::state::MobileInterface::Classic,
+        ] {
+            assert!(app.show_interface(&mut cx, iface));
+            app.navigate_with(&mut cx, NavRoute::Settings, NavTransition::Instant);
+            screens::settings::sync(&app.ui, &mut cx, &app.state, None);
+            app.state.now_playing_open = true;
+            screens::player::sync(&app.ui, &mut cx, &app.state, None);
+            draw_frame(&mut cx, &app, &pass, &mut draw_list);
+
+            for id in [
+                ids!(btn_mini_devices) as &[LiveId],
+                ids!(btn_np_devices),
+                ids!(np_remote_banner),
+                ids!(btn_np_listen_here),
+                ids!(pref_connect_enabled),
+                ids!(pref_connect_name),
+                ids!(pref_connect_mode),
+                ids!(pref_connect_url),
+                ids!(btn_connect_qr),
+                ids!(btn_connect_code),
+                ids!(btn_connect_show_qr),
+                ids!(btn_connect_create_code),
+                ids!(pref_connect_devices),
+                ids!(connect_status_note),
+            ] {
+                assert_ne!(
+                    app.ui.widget(&cx, id).widget_uid(),
+                    WidgetUid(0),
+                    "Missing Connect widget {id:?} in {iface:?}"
+                );
+            }
+            app.state.connect.active_device_name = "   ".into();
+            screens::player::sync(&app.ui, &mut cx, &app.state, None);
+            assert!(app.ui.view(&cx, ids!(np_remote_banner)).visible());
+            assert_eq!(
+                app.ui.label(&cx, ids!(np_remote_label)).text(),
+                "Играет на другом устройстве"
+            );
+
+            app.state.connect.active_device_name = "Рабочий ПК".into();
+            screens::player::sync(&app.ui, &mut cx, &app.state, None);
+            assert!(app.ui.view(&cx, ids!(np_remote_banner)).visible());
+            assert!(app
+                .ui
+                .label(&cx, ids!(np_remote_label))
+                .text()
+                .contains("Рабочий ПК"));
+
+            // Single-dispatch invariant: tapping Show QR / Create Code in Settings must NOT
+            // additionally emit OpenConnectSheet (which would double-call generate/create).
+            let show_qr_pad = app.ui.widget(&cx, ids!(btn_connect_show_qr.press_pad)).widget_uid();
+            let qr_actions = cx.capture_actions(|cx| {
+                cx.widget_action(show_qr_pad, crate::widgets::touch_pad::TouchAction::Tap);
+            });
+            let dispatched_qr =
+                screens::settings::handle_actions(&app.ui, &mut cx, &qr_actions, &mut app.state);
+            assert_eq!(dispatched_qr.len(), 1);
+            assert!(matches!(dispatched_qr[0], UiAction::ConnectGenerateQr));
+
+            let create_code_pad = app
+                .ui
+                .widget(&cx, ids!(btn_connect_create_code.press_pad))
+                .widget_uid();
+            let code_actions = cx.capture_actions(|cx| {
+                cx.widget_action(
+                    create_code_pad,
+                    crate::widgets::touch_pad::TouchAction::Tap,
+                );
+            });
+            let dispatched_code =
+                screens::settings::handle_actions(&app.ui, &mut cx, &code_actions, &mut app.state);
+            assert_eq!(dispatched_code.len(), 1);
+            assert!(matches!(dispatched_code[0], UiAction::ConnectCreateCode));
+
+            for mode in [
+                ConnectSheetMode::Devices,
+                ConnectSheetMode::ShowQr,
+                ConnectSheetMode::CreateCode,
+                ConnectSheetMode::JoinInput,
+                ConnectSheetMode::EditDeviceName,
+                ConnectSheetMode::EditPrivateUrl,
+            ] {
+                screens::overlays::open_connect_sheet(
+                    &app.ui,
+                    &mut cx,
+                    &mut app.state,
+                    &mut app.sheet_driver,
+                    mode,
+                    None,
+                );
+                draw_frame(&mut cx, &app, &pass, &mut draw_list);
+                assert!(app.ui.view(&cx, ids!(connect_sheet)).visible());
+                let panel_rect = app.ui.widget(&cx, ids!(connect_panel)).area().rect(&cx);
+                assert!(
+                    panel_rect.size.x >= 280.0 && panel_rect.size.y >= 240.0,
+                    "connect_panel rect too small for {iface:?} {mode:?}: {panel_rect:?}"
+                );
+                if mode == ConnectSheetMode::Devices {
+                    assert!(app.ui.view(&cx, ids!(connect_dev_0)).visible());
+                    assert!(app.ui.view(&cx, ids!(connect_dev_1)).visible());
+                    assert!(!app.ui.view(&cx, ids!(connect_dev_2)).visible());
+                }
+            }
+            screens::overlays::close_connect_sheet(
+                &app.ui,
+                &mut cx,
+                &mut app.state,
+                &mut app.sheet_driver,
+            );
+            app.state.now_playing_open = false;
+        }
+        render_snapshot().write().reduce_motion = false;
     }
 }

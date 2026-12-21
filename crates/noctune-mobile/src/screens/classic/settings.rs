@@ -1,6 +1,7 @@
 use super::*;
 
-const SWITCH_IDS: [&[LiveId]; 15] = [
+const SWITCH_IDS: [&[LiveId]; 16] = [
+    ids!(pref_connect_enabled),
     ids!(pref_adaptive_quality),
     ids!(btn_norm_toggle),
     ids!(pref_uncensor),
@@ -18,8 +19,9 @@ const SWITCH_IDS: [&[LiveId]; 15] = [
     ids!(pref_cat),
 ];
 
-const GROUP_IDS: [&[LiveId]; 9] = [
+const GROUP_IDS: [&[LiveId]; 10] = [
     ids!(settings_group_sync),
+    ids!(settings_group_connect),
     ids!(settings_group_audio),
     ids!(settings_group_uncensor),
     ids!(settings_group_theme),
@@ -30,8 +32,9 @@ const GROUP_IDS: [&[LiveId]; 9] = [
     ids!(settings_group_bg),
 ];
 
-const HEADING_IDS: [&[LiveId]; 10] = [
+const HEADING_IDS: [&[LiveId]; 11] = [
     ids!(settings_heading_sync),
+    ids!(settings_heading_connect),
     ids!(settings_heading_audio),
     ids!(settings_heading_uncensor),
     ids!(settings_heading_theme),
@@ -43,10 +46,14 @@ const HEADING_IDS: [&[LiveId]; 10] = [
     ids!(settings_heading_auto),
 ];
 
-const DIVIDER_IDS: [&[LiveId]; 23] = [
+const DIVIDER_IDS: [&[LiveId]; 27] = [
     ids!(settings_div_sync_0),
     ids!(settings_div_sync_1),
     ids!(settings_div_sync_2),
+    ids!(settings_div_connect_0),
+    ids!(settings_div_connect_1),
+    ids!(settings_div_connect_2),
+    ids!(settings_div_connect_3),
     ids!(settings_div_0),
     ids!(settings_div_audio_adapt),
     ids!(settings_div_1),
@@ -184,6 +191,53 @@ script_mod! {
                 sync_status_note := ClassicNote{
                     max_lines: 3 text_overflow: Ellipsis
                     text: "Откройте на компьютере Настройки → Синхронизация → «QR для телефона»."
+                }
+
+                settings_heading_connect := ClassicSettingsHeading{text: "NOCTUNE CONNECT"}
+                View{
+                    width: Fill height: Fit
+                    padding: Inset{top: 2 bottom: 2}
+                    flow: Right spacing: 8
+                    btn_connect_qr := ClassicAccentBtn{
+                        width: Fill height: 48
+                        content.label.text: "Сканировать QR"
+                        press_pad.a11y_name: "Сканировать QR Noctune Connect"
+                    }
+                    btn_connect_code := ClassicSubtleBtn{
+                        width: Fill height: 48
+                        content.label.text: "Ввести код"
+                        press_pad.a11y_name: "Ввести 8-значный код или ссылку"
+                    }
+                }
+                View{
+                    width: Fill height: Fit
+                    padding: Inset{top: 2 bottom: 4}
+                    flow: Right spacing: 8
+                    btn_connect_show_qr := ClassicSubtleBtn{
+                        width: Fill height: 48
+                        content.label.text: "Показать QR"
+                        press_pad.a11y_name: "Показать QR для подключения"
+                    }
+                    btn_connect_create_code := ClassicSubtleBtn{
+                        width: Fill height: 48
+                        content.label.text: "Создать код"
+                        press_pad.a11y_name: "Создать 8-значный код подключения"
+                    }
+                }
+                settings_group_connect := ClassicSettingsGroup{
+                    pref_connect_enabled := ClassicTogglePreference{ row.name.text: "Noctune Connect" press_pad.a11y_name: "Включить Noctune Connect" }
+                    settings_div_connect_0 := SolidView{width: Fill height: 1 draw_bg.color: #x342f39}
+                    pref_connect_name := ClassicPreference{ row.name.text: "Имя устройства" row.value.text: "—" press_pad.a11y_name: "Изменить имя устройства Connect" }
+                    settings_div_connect_1 := SolidView{width: Fill height: 1 draw_bg.color: #x342f39}
+                    pref_connect_mode := ClassicPreference{ row.name.text: "Сервер" row.value.width: Fit row.value.text: "Официальный сервер" press_pad.a11y_name: "Режим сервера Connect" }
+                    settings_div_connect_2 := SolidView{width: Fill height: 1 draw_bg.color: #x342f39}
+                    pref_connect_url := ClassicPreference{ row.name.text: "Свой сервер" row.value.text: "Не задан" press_pad.a11y_name: "Адрес своего сервера Connect" }
+                    settings_div_connect_3 := SolidView{width: Fill height: 1 draw_bg.color: #x342f39}
+                    pref_connect_devices := ClassicPreference{ row.name.text: "Доверенные устройства" row.value.width: Fit row.value.text: "0" press_pad.a11y_name: "Доверенные устройства и отзыв доступа" }
+                }
+                connect_status_note := ClassicNote{
+                    max_lines: 3 text_overflow: Ellipsis
+                    text: "Подключите компьютер и телефон в одну комнату для общего управления."
                 }
 
                 settings_heading_audio := ClassicSettingsHeading{text: "Звук"}
@@ -388,6 +442,75 @@ pub(crate) fn sync(
             ui.label(cx, id)
                 .set_text(cx, &format!("{:.1} МБ", bytes as f64 / 1_048_576.0));
         }
+    }
+
+    if state.route == NavRoute::Settings {
+        let connect = &state.connect;
+        set_switch_visual(ui, cx, ids!(pref_connect_enabled), connect.enabled);
+        let dev_name = if connect.config.device_name.trim().is_empty() {
+            "—"
+        } else {
+            connect.config.device_name.as_str()
+        };
+        ui.label(cx, ids!(pref_connect_name.value))
+            .set_text(cx, dev_name);
+        ui.label(cx, ids!(pref_connect_mode.value))
+            .set_text(cx, connect.config.relay_mode.label());
+        let show_url = connect.config.relay_mode.is_private();
+        ui.view(cx, ids!(settings_div_connect_2))
+            .set_visible(cx, show_url);
+        ui.view(cx, ids!(pref_connect_url))
+            .set_visible(cx, show_url);
+        let url_txt = if connect.config.private_relay_url.trim().is_empty() {
+            "Указать".to_owned()
+        } else {
+            crate::uncensor_ui::truncate_chars(&connect.config.private_relay_url, 22)
+        };
+        ui.label(cx, ids!(pref_connect_url.value))
+            .set_text(cx, &url_txt);
+        ui.label(cx, ids!(pref_connect_devices.value)).set_text(
+            cx,
+            &crate::state::plural_ru(
+                connect.trusted_devices.len(),
+                "устройство",
+                "устройства",
+                "устройств",
+            ),
+        );
+        let connect_note = if let Some(ref err) = connect.last_error {
+            format!("Ошибка: {err}")
+        } else if connect.is_remote {
+            format!("Играет на {}", connect.active_device_name)
+        } else if connect.connected {
+            format!(
+                "{} · {}",
+                connect.status_text,
+                crate::state::plural_ru(
+                    connect.devices.len(),
+                    "устройство",
+                    "устройства",
+                    "устройств",
+                )
+            )
+        } else if connect.enabled {
+            connect.status_text.clone()
+        } else {
+            "Выключено. Отсканируйте QR или введите 8-значный код с ПК.".into()
+        };
+        let connect_note_lbl = ui.label(cx, ids!(connect_status_note));
+        connect_note_lbl.set_text(cx, &connect_note);
+        connect_note_lbl.set_text_color(
+            cx,
+            if connect.last_error.is_some() {
+                state.palette.danger_fg
+            } else if connect.is_remote {
+                state.palette.accent_primary
+            } else if connect.connected {
+                state.palette.mint
+            } else {
+                state.palette.text_secondary
+            },
+        );
     }
 
     if let Some(core) = core {
@@ -642,6 +765,31 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
     );
     ui.label(cx, ids!(btn_sync_now.label))
         .set_text_color(cx, palette.text_primary);
+
+    tint_with_border(
+        cx,
+        ui.widget(cx, ids!(btn_connect_qr)),
+        palette.accent_primary,
+        palette.accent_hover,
+    );
+    ui.label(cx, ids!(btn_connect_qr.label))
+        .set_text_color(cx, palette.on_accent);
+    for id in [
+        ids!(btn_connect_code),
+        ids!(btn_connect_show_qr),
+        ids!(btn_connect_create_code),
+    ] {
+        tint_with_border(
+            cx,
+            ui.widget(cx, id),
+            palette.bg_hover,
+            palette.border_subtle,
+        );
+        ui.label(cx, &[id[0], id!(label)])
+            .set_text_color(cx, palette.text_primary);
+    }
+    ui.label(cx, ids!(connect_status_note))
+        .set_text_color(cx, palette.text_secondary);
 
     for id in GROUP_IDS {
         tint_with_border(

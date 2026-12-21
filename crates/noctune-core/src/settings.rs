@@ -1,3 +1,4 @@
+use crate::media_sync::repeat_to_wire;
 use crate::{updater, CoreNotification, PlayerCore};
 use std::sync::Arc;
 use noctune_api::AudioQuality;
@@ -5,15 +6,44 @@ use noctune_audio::{
     AudioCommand, EqSettings,
 };
 use noctune_cache::{AppSettings, RepeatMode};
+use noctune_connect_proto::{QueueDelta, QueueDeltaOp, RemotePlaybackCmd};
 
 impl PlayerCore {
     pub fn set_repeat(self: &Arc<Self>, mode: RepeatMode) {
-        {
+        self.record_user_action();
+        if self.playback_target().is_remote() {
+            self.send_remote_cmd(RemotePlaybackCmd::SetRepeat {
+                repeat: repeat_to_wire(mode),
+            });
+            return;
+        }
+        self.set_repeat_local(mode);
+    }
+
+    pub(crate) fn set_repeat_local(self: &Arc<Self>, mode: RepeatMode) {
+        let delta_opt = {
             let mut st = self.state.write();
+            st.ensure_queue_item_ids_sync();
+            let base_rev = st.queue_revision;
             st.repeat = mode;
             st.settings.repeat = mode;
-            let _ = st.settings.save();
+            st.queue_revision = st.queue_revision.wrapping_add(1);
+            let new_rev = st.queue_revision;
+            self.save_settings_if_persistent(&st.settings);
+            let active_item_id = st.active_queue_item_id();
+            (new_rev > base_rev).then_some(QueueDelta {
+                base_rev,
+                new_rev,
+                active_item_id,
+                op: QueueDeltaOp::SetRepeat {
+                    repeat: repeat_to_wire(mode),
+                },
+            })
+        };
+        if let Some(delta) = delta_opt {
+            self.publish_connect_queue_delta(delta);
         }
+        self.publish_connect_state();
         // Immediately drop any stale preloaded track (e.g. Track-repeat self-preload!)
         // and asynchronously preload the real next track + update MPRIS LoopStatus.
         self.clear_preload_sync();
@@ -215,23 +245,20 @@ impl PlayerCore {
             st.settings.wave_child_safe = child_safe;
             st.wave_ai_reduced = ai_reduced;
             st.wave_incognito = incognito;
+            st.wave_allow_explicit = allow_explicit;
+            st.wave_child_safe = child_safe;
             let _ = st.settings.save();
             if st.wave_active && tightened {
                 let start = (st.queue_index + 1).min(st.queue.len());
                 let before = st.queue.len();
                 if start < st.queue.len() {
-                    let tail: Vec<_> = st
-                        .queue
-                        .drain(start..)
-                        .filter(|t| {
-                            if !allow_explicit || child_safe {
-                                !t.is_explicit()
-                            } else {
-                                true
-                            }
-                        })
-                        .collect();
-                    st.queue.extend(tail);
+                    st.drain_filter_queue_tail(start, |t| {
+                        if !allow_explicit || child_safe {
+                            !t.is_explicit()
+                        } else {
+                            true
+                        }
+                    });
                 }
                 if st.queue.len() != before {
                     st.queue_revision = st.queue_revision.wrapping_add(1);

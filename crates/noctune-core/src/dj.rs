@@ -7,6 +7,7 @@ use noctune_audio::{
     DjSetMode, DjTransitionStyle, NeuralWorkerJob, PlayTrackRequest, TrackDjAnalysis,
 };
 use noctune_cache::RepeatMode;
+use noctune_connect_proto::RemotePlaybackCmd;
 
 pub(super) fn insert_dj_analysis_bounded(
     st: &mut crate::PlayerUiState,
@@ -220,6 +221,29 @@ impl PlayerCore {
         transition_secs: f32,
         beatmatch: bool,
     ) {
+        self.record_user_action();
+        if self.playback_target().is_remote() {
+            self.send_remote_cmd(RemotePlaybackCmd::SetDj {
+                enabled,
+                style: style.as_str_id().to_string(),
+                set_mode: set_mode.as_str_id().to_string(),
+                transition_secs: transition_secs.clamp(4.0, 16.0),
+                beatmatch,
+            });
+            return;
+        }
+        self.set_dj_config_local(enabled, style, set_mode, transition_secs, beatmatch)
+            .await;
+    }
+
+    pub(crate) async fn set_dj_config_local(
+        self: &Arc<Self>,
+        enabled: bool,
+        style: DjTransitionStyle,
+        set_mode: DjSetMode,
+        transition_secs: f32,
+        beatmatch: bool,
+    ) {
         let secs = transition_secs.clamp(4.0, 16.0);
         let cfg = DjConfig {
             enabled,
@@ -241,9 +265,10 @@ impl PlayerCore {
             st.settings.dj_set_mode = set_mode.as_str_id().to_string();
             st.settings.dj_transition_secs = secs;
             st.settings.dj_beatmatch = beatmatch;
-            let _ = st.settings.save();
+            self.save_settings_if_persistent(&st.settings);
         }
         self.audio.send(AudioCommand::SetDjConfig(cfg));
+        self.publish_connect_state();
 
         if enabled {
             // Immediately ensure active & next tracks are resolved, analyzed, and neural-rendered!
@@ -271,12 +296,21 @@ impl PlayerCore {
 
     /// Fire a Club DJ transition IMMEDIATELY into the next track (Pioneer CDJ "Drop Now" button!).
     pub async fn trigger_dj_mix_now(self: &Arc<Self>) {
+        self.record_user_action();
+        if self.playback_target().is_remote() {
+            self.send_remote_cmd(RemotePlaybackCmd::TriggerDjMix);
+            return;
+        }
+        self.trigger_dj_mix_now_local().await;
+    }
+
+    pub(crate) async fn trigger_dj_mix_now_local(self: &Arc<Self>) {
         let was_repeat_track = {
             let mut st = self.state.write();
             if st.repeat == RepeatMode::Track {
                 st.repeat = RepeatMode::None;
                 st.settings.repeat = RepeatMode::None;
-                let _ = st.settings.save();
+                self.save_settings_if_persistent(&st.settings);
                 true
             } else {
                 false
@@ -414,6 +448,7 @@ impl PlayerCore {
 
         let ordered_count = {
             let mut st = self.state.write();
+            st.ensure_queue_item_ids_sync();
             st.dj_sorting = false;
             let start = st.queue_index + 1;
             let batch_len = st.queue.len().saturating_sub(start).min(12);
@@ -429,8 +464,10 @@ impl PlayerCore {
                     .collect();
                 let order = plan_dj_mix_order(&slice_analyses, anchor.as_ref());
                 let old_slice: Vec<Track> = st.queue[start..start + batch_len].to_vec();
+                let old_ids: Vec<u64> = st.queue_item_ids[start..start + batch_len].to_vec();
                 for (dst, src_idx) in order.into_iter().enumerate() {
                     st.queue[start + dst] = old_slice[src_idx].clone();
+                    st.queue_item_ids[start + dst] = old_ids[src_idx];
                 }
                 st.queue_revision = st.queue_revision.wrapping_add(1);
                 batch_len
@@ -439,6 +476,7 @@ impl PlayerCore {
             }
         };
 
+        self.publish_connect_queue_manifest();
         self.clear_preload_sync();
         self.broadcast_jam_state_if_host();
         self.maybe_preload_next().await;
@@ -455,14 +493,32 @@ impl PlayerCore {
         if tracks.is_empty() {
             return;
         }
+        self.record_user_action();
+        if self.playback_target().is_remote() {
+            let ctx = self.active_playback_context.read().clone();
+            self.send_remote_play_track_list(&tracks, start_index, false, false, true, ctx);
+            return;
+        }
+        self.play_queue_dj_mix_local(tracks, start_index).await;
+    }
+
+    pub(crate) async fn play_queue_dj_mix_local(
+        self: &Arc<Self>,
+        tracks: Vec<Track>,
+        start_index: usize,
+    ) {
+        if tracks.is_empty() {
+            return;
+        }
         let (style, set_mode, secs, beatmatch) = {
             let st = self.state.read();
             (st.dj_style, st.dj_set_mode, st.dj_transition_secs, st.dj_beatmatch)
         };
         // Preserve the user's saved DJ set_mode, style, duration, and beatmatch settings!
-        self.set_dj_config(true, style, set_mode, secs, beatmatch)
+        self.set_dj_config_local(true, style, set_mode, secs, beatmatch)
             .await;
-        self.play_queue_no_smart_shuffle(tracks, start_index).await;
+        self.play_queue_opts_local(tracks, start_index, false, false)
+            .await;
         let me = self.clone();
         self.rt_handle.spawn(async move {
             me.sort_queue_for_dj_mix().await;

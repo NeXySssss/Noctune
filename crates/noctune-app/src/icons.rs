@@ -51,6 +51,7 @@ const COPY_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0
 const DISC_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="2.8"/></svg>"#;
 const SPARKLES_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3z"/><path d="M19 16l.8 2.2L22 19l-2.2.8L19 22l-.8-2.2L16 19l2.2-.8L19 16z"/></svg>"#;
 const REFRESH_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>"#;
+const DEVICES_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M13 15H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v2"/><line x1="7" y1="19" x2="12" y2="19"/><line x1="9.5" y1="15" x2="9.5" y2="19"/><rect x="15" y="9" width="7" height="12" rx="1.6"/><line x1="18.5" y1="18" x2="18.51" y2="18"/></svg>"#;
 
 #[derive(Debug, Clone, Copy)]
 pub enum Icon {
@@ -105,6 +106,7 @@ pub enum Icon {
     Disc,
     Sparkles,
     Refresh,
+    Devices,
 }
 
 impl Icon {
@@ -161,6 +163,7 @@ impl Icon {
             Self::Disc => DISC_SVG,
             Self::Sparkles => SPARKLES_SVG,
             Self::Refresh => REFRESH_SVG,
+            Self::Devices => DEVICES_SVG,
         }
     }
 }

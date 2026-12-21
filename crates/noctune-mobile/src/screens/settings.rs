@@ -4,8 +4,8 @@
 pub(crate) mod classic;
 
 use crate::state::{
-    eq_preset_ru, render_snapshot, ChoiceEntry, ChoiceValue, LibrarySubTab, MobileState, NavRoute,
-    UiAction,
+    eq_preset_ru, plural_ru, render_snapshot, ChoiceEntry, ChoiceValue, ConnectSheetMode,
+    LibrarySubTab, MobileState, NavRoute, UiAction,
 };
 use crate::theme::{srgb, srgba, ThemePalette};
 use crate::widgets::lists::visible_cover;
@@ -16,7 +16,7 @@ use makepad_widgets::*;
 use noctune_api::AudioQuality;
 use noctune_cache::palette::{ACCENT_PRESETS, BG_PRESETS};
 use noctune_cache::settings::CatCoat;
-use noctune_cache::{AppSettings, CloudSyncBackend};
+use noctune_cache::{AppSettings, CloudSyncBackend, ConnectRelayMode};
 use noctune_core::PlayerCore;
 
 pub const COATS: [(CatCoat, &str); 5] = [
@@ -33,7 +33,8 @@ pub const QUALITIES: [(AudioQuality, &str); 3] = [
     (AudioQuality::Standard, "192 кбит/с"),
 ];
 
-const SWITCH_IDS: [&[LiveId]; 14] = [
+const SWITCH_IDS: [&[LiveId]; 15] = [
+    ids!(pref_connect_enabled),
     ids!(pref_adaptive_quality),
     ids!(btn_norm_toggle),
     ids!(pref_uncensor),
@@ -50,7 +51,8 @@ const SWITCH_IDS: [&[LiveId]; 14] = [
     ids!(pref_cat),
 ];
 
-const HEADING_IDS: [&[LiveId]; 6] = [
+const HEADING_IDS: [&[LiveId]; 7] = [
+    ids!(settings_heading_connect),
     ids!(settings_heading_sync),
     ids!(settings_heading_audio),
     ids!(settings_heading_uncensor),
@@ -59,7 +61,12 @@ const HEADING_IDS: [&[LiveId]; 6] = [
     ids!(settings_heading_winter),
 ];
 
-const PREF_IDS: [&[LiveId]; 35] = [
+const PREF_IDS: [&[LiveId]; 40] = [
+    ids!(pref_connect_enabled),
+    ids!(pref_connect_name),
+    ids!(pref_connect_mode),
+    ids!(pref_connect_url),
+    ids!(pref_connect_devices),
     ids!(pref_sync_mode),
     ids!(pref_sync_paste),
     ids!(pref_sync_auto),
@@ -227,6 +234,77 @@ script_mod! {
                     }
                     press_pad := TouchPad{ width: Fill height: Fill a11y_name: "Выйти или войти в Яндекс ID" }
                 }
+            }
+
+            settings_heading_connect := SettingsHeading{ text: "NOCTUNE CONNECT" }
+            pref_connect_enabled := TogglePreference{
+                pref_col.row.title_col.name.text: "Включить Noctune Connect"
+                press_pad.a11y_name: "Включить Noctune Connect"
+            }
+            pref_connect_name := Preference{
+                pref_col.row.title_col.name.text: "Имя устройства"
+                pref_col.row.value.text: "Телефон"
+                press_pad.a11y_name: "Изменить имя устройства Noctune Connect"
+            }
+            pref_connect_mode := Preference{
+                pref_col.row.title_col.name.text: "Сервер"
+                pref_col.row.value.text: "Официальный сервер"
+                press_pad.a11y_name: "Режим сервера Noctune Connect"
+            }
+            pref_connect_url := Preference{
+                visible: false
+                pref_col.row.title_col.name.text: "Адрес своего сервера"
+                pref_col.row.value.text: "Не указан"
+                press_pad.a11y_name: "Адрес своего сервера relay"
+            }
+            View{
+                width: Fill height: Fit
+                padding: Inset{top: 6 bottom: 2}
+                flow: Right spacing: 8
+                btn_connect_qr := IvoryBtn{
+                    width: Fill height: 48
+                    content.padding: Inset{left: 8 right: 8}
+                    content.label.draw_text.text_style: theme.font_bold{font_size: 9.25}
+                    content.label.text: "Сканировать QR"
+                    press_pad.a11y_name: "Сканировать QR Noctune Connect"
+                }
+                btn_connect_code := MatteBtn{
+                    width: Fill height: 48
+                    content.padding: Inset{left: 8 right: 8}
+                    content.label.draw_text.text_style: theme.font_bold{font_size: 9.25}
+                    content.label.text: "Ввести код"
+                    press_pad.a11y_name: "Ввести 8-значный код подключения"
+                }
+            }
+            View{
+                width: Fill height: Fit
+                padding: Inset{top: 4 bottom: 6}
+                flow: Right spacing: 8
+                btn_connect_show_qr := MatteBtn{
+                    width: Fill height: 48
+                    content.padding: Inset{left: 8 right: 8}
+                    content.label.draw_text.text_style: theme.font_bold{font_size: 9.25}
+                    content.label.text: "Показать QR"
+                    press_pad.a11y_name: "Показать QR для подключения"
+                }
+                btn_connect_create_code := MatteBtn{
+                    width: Fill height: 48
+                    content.padding: Inset{left: 8 right: 8}
+                    content.label.draw_text.text_style: theme.font_bold{font_size: 9.25}
+                    content.label.text: "Создать код"
+                    press_pad.a11y_name: "Создать 8-значный код подключения"
+                }
+            }
+            pref_connect_devices := Preference{
+                pref_col.row.title_col.name.text: "Доверенные устройства"
+                pref_col.row.value.text: "0 устройств"
+                pref_col.pref_div.visible: false
+                press_pad.a11y_name: "Список доверенных устройств Noctune Connect"
+            }
+            connect_status_note := Note{
+                padding: Inset{top: 2 bottom: 6}
+                max_lines: 3 text_overflow: Ellipsis
+                text: "Управление воспроизведением и перенос треков между вашими устройствами."
             }
 
             settings_heading_sync := SettingsHeading{ text: "СИНХРОНИЗАЦИЯ" }
@@ -665,6 +743,60 @@ pub(crate) fn sync(
                 },
             );
 
+            // Noctune Connect status
+            let conn = &state.connect;
+            set_switch_visual(ui, cx, ids!(pref_connect_enabled), conn.enabled);
+            ui.label(cx, ids!(pref_connect_name.value))
+                .set_text(cx, &conn.config.device_name);
+            ui.label(cx, ids!(pref_connect_mode.value))
+                .set_text(cx, conn.config.relay_mode.label());
+            let show_priv_url = conn.config.relay_mode == ConnectRelayMode::Private;
+            ui.view(cx, ids!(pref_connect_url))
+                .set_visible(cx, show_priv_url);
+            if show_priv_url {
+                let url_val = if conn.config.private_relay_url.trim().is_empty() {
+                    "Указать".to_owned()
+                } else {
+                    crate::uncensor_ui::truncate_chars(&conn.config.private_relay_url, 22)
+                };
+                ui.label(cx, ids!(pref_connect_url.value))
+                    .set_text(cx, &url_val);
+            }
+            ui.label(cx, ids!(pref_connect_devices.value)).set_text(
+                cx,
+                &plural_ru(
+                    conn.trusted_devices.len(),
+                    "устройство",
+                    "устройства",
+                    "устройств",
+                ),
+            );
+            let conn_note = if let Some(ref err) = conn.last_error {
+                format!("Ошибка: {err}")
+            } else if !conn.enabled {
+                "Выключено. Включите Noctune Connect или отсканируйте QR-код на ПК.".to_owned()
+            } else if conn.connected {
+                let online_count = conn.devices.len();
+                format!(
+                    "Подключено · {}",
+                    plural_ru(online_count, "устройство в сети", "устройства в сети", "устройств в сети")
+                )
+            } else {
+                conn.status_text.clone()
+            };
+            ui.label(cx, ids!(connect_status_note))
+                .set_text(cx, &conn_note);
+            ui.label(cx, ids!(connect_status_note)).set_text_color(
+                cx,
+                if conn.last_error.is_some() {
+                    state.palette.danger_fg
+                } else if conn.connected {
+                    state.palette.mint
+                } else {
+                    state.palette.text_secondary
+                },
+            );
+
             // Cloud Sync status
             let sync_cfg = core.cloud_sync_config();
             let sync_st = &st.cloud_sync;
@@ -902,6 +1034,31 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
 
     tint_with_border(
         cx,
+        ui.widget(cx, ids!(btn_connect_qr)),
+        palette.cta_bg,
+        Vec4f::default(),
+    );
+    ui.label(cx, ids!(btn_connect_qr.label))
+        .set_text_color(cx, palette.cta_fg);
+    for id in [
+        ids!(btn_connect_code) as &[LiveId],
+        ids!(btn_connect_show_qr),
+        ids!(btn_connect_create_code),
+    ] {
+        tint_with_border(
+            cx,
+            ui.widget(cx, id),
+            palette.bg_card,
+            palette.hairline_hi,
+        );
+        ui.label(cx, &[id[0], id!(label)])
+            .set_text_color(cx, palette.ivory);
+    }
+    ui.label(cx, ids!(connect_status_note))
+        .set_text_color(cx, palette.text_secondary);
+
+    tint_with_border(
+        cx,
         ui.widget(cx, ids!(btn_sync_qr)),
         palette.cta_bg,
         Vec4f::default(),
@@ -1030,6 +1187,72 @@ pub(crate) fn handle_actions(
             }];
         }
         return Vec::new();
+    }
+
+    if tap!(pref_connect_enabled) {
+        return vec![UiAction::ConnectToggleEnabled];
+    }
+    if tap!(pref_connect_name) {
+        return vec![UiAction::OpenConnectSheet(ConnectSheetMode::EditDeviceName)];
+    }
+    if tap!(pref_connect_mode) {
+        let current = state.connect.config.relay_mode;
+        return vec![UiAction::OpenChoices {
+            title: "Сервер Noctune Connect".into(),
+            hint: "Выберите официальный relay, общую сеть сообщества или свой сервер.".into(),
+            options: [
+                ConnectRelayMode::Official,
+                ConnectRelayMode::OfficialAndCommunity,
+                ConnectRelayMode::Private,
+            ]
+            .into_iter()
+            .map(|mode| ChoiceEntry::new(ChoiceValue::ConnectRelayMode(mode), mode.label(), mode == current))
+            .collect(),
+        }];
+    }
+    if tap!(pref_connect_url) {
+        return vec![UiAction::OpenConnectSheet(ConnectSheetMode::EditPrivateUrl)];
+    }
+    if tap!(btn_connect_qr) {
+        return vec![UiAction::OpenQrScanner];
+    }
+    if tap!(btn_connect_code) {
+        return vec![UiAction::OpenConnectSheet(ConnectSheetMode::JoinInput)];
+    }
+    if tap!(btn_connect_show_qr) {
+        return vec![UiAction::ConnectGenerateQr];
+    }
+    if tap!(btn_connect_create_code) {
+        return vec![UiAction::ConnectCreateCode];
+    }
+    if tap!(pref_connect_devices) {
+        let non_self: Vec<ChoiceEntry> = state
+            .connect
+            .trusted_devices
+            .iter()
+            .filter(|d| !d.is_self)
+            .map(|d| {
+                ChoiceEntry::new(
+                    ChoiceValue::ConnectTrustedDeviceSelect {
+                        device_id: d.device_id.clone(),
+                        device_name: d.device_name.clone(),
+                    },
+                    format!(
+                        "{} · {} ({})",
+                        d.device_name, d.device_kind_label, d.fingerprint
+                    ),
+                    false,
+                )
+            })
+            .collect();
+        if non_self.is_empty() {
+            return vec![UiAction::OpenConnectSheet(ConnectSheetMode::Devices)];
+        }
+        return vec![UiAction::OpenChoices {
+            title: "Доверенные устройства".into(),
+            hint: "Нажмите на устройство, чтобы отозвать доступ.".into(),
+            options: non_self,
+        }];
     }
 
     let Some(core) = runtime::get_core() else {

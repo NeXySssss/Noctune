@@ -1510,6 +1510,7 @@ impl NoctuneApp {
                         )
                     }),
             )
+            .child(self.render_connect_settings_card(cx))
             .child(self.render_cloud_sync_card(cx))
             .child({
                 let updates_y = self.settings_updates_y.clone();

@@ -1,6 +1,8 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/noctune-connect-proto",
+    "crates/noctune-relay",
     "crates/noctune-api",
     "crates/noctune-audio",
     "crates/noctune-cache",
@@ -48,8 +50,13 @@ cpal = "0.15"
 rusqlite = { version = "0.32", features = ["bundled"] }
 tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
 iroh = { version = "1.7", default-features = false, features = ["tls-ring", "portmapper"] }
-k256 = { version = "0.13", default-features = false, features = ["schnorr", "std"] }
+k256 = { version = "0.13", default-features = false, features = ["schnorr", "ecdh", "arithmetic", "std"] }
 chacha20poly1305 = "0.10"
+flate2 = "1"
+zeroize = "1"
+subtle = "2"
+rand = "0.8"
+lru = "0.18"
 open = "5"
 
 [profile.release]

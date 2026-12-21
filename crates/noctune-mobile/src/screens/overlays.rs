@@ -9,12 +9,16 @@ use crate::motion::{
 };
 use crate::runtime;
 use crate::state::{
-    render_snapshot, ChoiceEntry, ChoiceValue, MobileInterface, MobileState, UiAction,
+    render_snapshot, ChoiceEntry, ChoiceValue, ConnectSheetMode, MobileInterface, MobileState,
+    UiAction,
 };
-use crate::theme::{srgb, ThemePalette};
+use crate::theme::{srgb, srgba, ThemePalette};
 use crate::widgets::lists::visible_cover;
 use crate::widgets::primitives::{tint, tint_with_border};
+use crate::widgets::qr_code::QrCodeViewWidgetRefExt;
+use crate::widgets::seek_bar::{seek_fraction_at, DrawSeekBar};
 use crate::widgets::touch_pad::{contact, tapped};
+use makepad_widgets::makepad_platform::event::DigitId;
 use makepad_widgets::*;
 use noctune_api::{AudioQuality, Track};
 use noctune_core::{JamRole, PlayerCore};
@@ -23,6 +27,183 @@ use std::sync::Arc;
 #[derive(Default)]
 pub(crate) struct SheetDriver {
     pub frame: Option<NextFrame>,
+    pub connect_frame: Option<NextFrame>,
+}
+
+const CONNECT_DEV_IDS: [&[LiveId]; 16] = [
+    ids!(connect_dev_0),
+    ids!(connect_dev_1),
+    ids!(connect_dev_2),
+    ids!(connect_dev_3),
+    ids!(connect_dev_4),
+    ids!(connect_dev_5),
+    ids!(connect_dev_6),
+    ids!(connect_dev_7),
+    ids!(connect_dev_8),
+    ids!(connect_dev_9),
+    ids!(connect_dev_10),
+    ids!(connect_dev_11),
+    ids!(connect_dev_12),
+    ids!(connect_dev_13),
+    ids!(connect_dev_14),
+    ids!(connect_dev_15),
+];
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum ConnectVolumeAction {
+    #[default]
+    None,
+    Changed(f32),
+}
+
+#[derive(Script, ScriptHook, Widget)]
+pub struct ConnectVolumeBar {
+    #[uid]
+    uid: WidgetUid,
+    #[walk]
+    walk: Walk,
+    #[layout]
+    layout: Layout,
+    #[redraw]
+    #[live]
+    draw_bg: DrawSeekBar,
+    #[rust]
+    area: Area,
+    #[rust]
+    dragging: bool,
+    #[rust]
+    active_digit: Option<DigitId>,
+    #[rust]
+    last_emitted: f32,
+}
+
+impl ConnectVolumeBar {
+    fn frac_from_abs(&self, cx: &Cx, abs_x: f64) -> f32 {
+        let rect = self.area.rect(cx);
+        seek_fraction_at(rect.pos.x, rect.size.x, abs_x)
+    }
+
+    fn cancel_drag(&mut self, cx: &mut Cx) {
+        if self.dragging {
+            self.dragging = false;
+            self.active_digit = None;
+            {
+                let mut snap = render_snapshot().write();
+                snap.connect_volume_dragging = false;
+                snap.connect_volume_preview = snap.connect_volume;
+            }
+            self.draw_bg.dragging = 0.0;
+            self.area.redraw(cx);
+        }
+    }
+}
+
+impl Widget for ConnectVolumeBar {
+    fn handle_event(&mut self, cx: &mut Cx, event: &Event, _scope: &mut Scope) {
+        if let Event::FingerCancel(ce) = event {
+            if self.active_digit == Some(ce.digit_id)
+                || (self.dragging && cx.fingers.press_taken_away(ce.digit_id))
+            {
+                self.cancel_drag(cx);
+            }
+            return;
+        }
+
+        match event.hits(cx, self.area) {
+            Hit::FingerDown(fe) => {
+                cx.claim_finger_drag(fe.digit_id);
+                self.dragging = true;
+                self.active_digit = Some(fe.digit_id);
+                let frac = self.frac_from_abs(cx, fe.abs.x);
+                self.last_emitted = frac;
+                {
+                    let mut snap = render_snapshot().write();
+                    snap.connect_volume_dragging = true;
+                    snap.connect_volume_preview = frac;
+                }
+                self.draw_bg.progress = frac;
+                self.draw_bg.dragging = 1.0;
+                self.area.redraw(cx);
+            }
+            Hit::FingerMove(fe) if self.dragging => {
+                if self.active_digit.is_some_and(|d| d != fe.digit_id) {
+                    return;
+                }
+                if cx.fingers.press_taken_away(fe.digit_id) {
+                    self.cancel_drag(cx);
+                    return;
+                }
+                let frac = self.frac_from_abs(cx, fe.abs.x);
+                render_snapshot().write().connect_volume_preview = frac;
+                self.draw_bg.progress = frac;
+                self.area.redraw(cx);
+                if (frac - self.last_emitted).abs() >= 0.03 {
+                    self.last_emitted = frac;
+                    cx.widget_action(self.uid, ConnectVolumeAction::Changed(frac));
+                }
+            }
+            Hit::FingerUp(fe) if self.dragging => {
+                if self.active_digit.is_some_and(|d| d != fe.digit_id) {
+                    return;
+                }
+                let cancelled =
+                    fe.cancelled || fe.is_sweep || cx.fingers.press_taken_away(fe.digit_id);
+                if cancelled {
+                    self.cancel_drag(cx);
+                    return;
+                }
+                self.dragging = false;
+                self.active_digit = None;
+                let frac = self.frac_from_abs(cx, fe.abs.x);
+                {
+                    let mut snap = render_snapshot().write();
+                    snap.connect_volume_dragging = false;
+                    snap.connect_volume = frac;
+                    snap.connect_volume_preview = frac;
+                }
+                self.draw_bg.progress = frac;
+                self.draw_bg.dragging = 0.0;
+                self.area.redraw(cx);
+                cx.widget_action(self.uid, ConnectVolumeAction::Changed(frac));
+            }
+            _ => {}
+        }
+    }
+
+    fn draw_walk(&mut self, cx: &mut Cx2d, _scope: &mut Scope, walk: Walk) -> DrawStep {
+        let (palette, progress, dragging, muted) = {
+            let snap = render_snapshot().read();
+            let p = if snap.connect_volume_dragging {
+                snap.connect_volume_preview
+            } else {
+                snap.connect_volume
+            };
+            (
+                snap.palette,
+                p.clamp(0.0, 1.0),
+                snap.connect_volume_dragging,
+                snap.connect_muted,
+            )
+        };
+        self.draw_bg.bar_mode = 0.0;
+        self.draw_bg.progress = progress;
+        self.draw_bg.dragging = if dragging { 1.0 } else { 0.0 };
+        self.draw_bg.track_bg = srgba(0xffffff, 0.14);
+        self.draw_bg.accent = if muted {
+            palette.text_muted
+        } else {
+            palette.accent_primary
+        };
+        self.draw_bg.knob_color = palette.ivory;
+
+        cx.begin_turtle(walk, self.layout);
+        let rect = cx.turtle().rect();
+        if rect.size.x > 0.0 && rect.size.y > 0.0 {
+            self.draw_bg.draw_abs(cx, rect);
+        }
+        cx.end_turtle_with_area(&mut self.area);
+        DrawStep::done()
+    }
 }
 
 const SLEEP_STRIP_BTNS: [(&[LiveId], Option<u64>); 5] = [
@@ -803,6 +984,328 @@ script_mod! {
             }
         }
     }
+
+    mod.widgets.ConnectVolumeBarBase = #(ConnectVolumeBar::register_widget(vm))
+    mod.widgets.ConnectVolumeBar = set_type_default() do mod.widgets.ConnectVolumeBarBase{
+        width: Fill
+        height: 48.0
+    }
+
+    mod.widgets.ConnectSheet = View{
+        visible: false
+        width: Fill height: Fill
+        flow: Down
+
+        connect_scrim := SolidView{
+            width: Fill height: Fill flow: Overlay
+            draw_bg.color: #x00000000
+            press_pad := mod.widgets.TouchPad{ press_feedback: false a11y_name: "Закрыть панель устройств" }
+        }
+
+        connect_panel := RoundedView{
+            width: Fill height: 540
+            flow: Overlay
+            draw_bg.color: #x111114
+            draw_bg.border_radius: 11.0
+            draw_bg.border_size: 0.0
+            draw_bg.border_color: #x00000000
+            padding: Inset{
+                top: 0
+                bottom: mod.widgets.SAFE_INSET_PAD_BOTTOM + 12.0
+                left: mod.widgets.SAFE_INSET_PAD_LEFT + 20.0
+                right: mod.widgets.SAFE_INSET_PAD_RIGHT + 20.0
+            }
+
+            View{
+                width: Fill height: Fill
+                padding: Inset{top: 28}
+                flow: Down spacing: 8
+
+                View{
+                    width: Fill height: 48
+                    flow: Right spacing: 6 align: Align{y: 0.5}
+                    btn_connect_back := mod.widgets.HeaderIcon{
+                        visible: false
+                        width: 48 height: 48
+                        mod.widgets.IconBack{ width: 18 height: 18 }
+                        press_pad.a11y_name: "Назад к устройствам"
+                    }
+                    connect_title := Label{
+                        width: Fill padding: 0 max_lines: 1 text_overflow: Ellipsis
+                        text: "Устройства"
+                        draw_text.color: #xf3efe8
+                        draw_text.text_style: theme.font_bold{font_size: 13.5}
+                    }
+                    connect_status_pill := RoundedView{
+                        width: Fit height: 26
+                        padding: Inset{left: 10 right: 10}
+                        align: Center
+                        draw_bg.color: #x18181c
+                        draw_bg.border_radius: 6.5
+                        draw_bg.border_size: 0.0
+                        draw_bg.border_color: #x00000000
+                        label := Label{
+                            padding: 0 max_lines: 1 text_overflow: Ellipsis
+                            text: "ВЫКЛ"
+                            draw_text.color: #x9c9891
+                            draw_text.text_style: theme.font_code{font_size: 8.25}
+                        }
+                    }
+                    btn_connect_close := mod.widgets.HeaderIcon{
+                        width: 48 height: 48
+                        mod.widgets.IconClose{}
+                        press_pad.a11y_name: "Закрыть панель устройств"
+                    }
+                }
+
+                connect_header_div := SolidView{ width: Fill height: 1 draw_bg.color: #xffffff1c }
+
+                connect_scroll := ScrollYView{
+                    width: Fill height: Fill
+                    flow: Down
+
+                    View{
+                        width: Fill height: Fit
+                        flow: Down spacing: 10
+                        padding: Inset{top: 8 bottom: 8}
+
+                        connect_devices_view := View{
+                            width: Fill height: Fit
+                            flow: Down spacing: 10
+
+                            connect_remote_banner := RoundedView{
+                                visible: false
+                                width: Fill height: Fit
+                                padding: Inset{left: 12 right: 6 top: 4 bottom: 4}
+                                flow: Right spacing: 8 align: Align{y: 0.5}
+                                draw_bg.color: #x18181c
+                                draw_bg.border_radius: 8.0
+                                draw_bg.border_size: 1.0
+                                draw_bg.border_color: #xff6b2c55
+                                connect_remote_label := Label{
+                                    width: Fill padding: 0
+                                    max_lines: 2 text_overflow: Ellipsis
+                                    text: ""
+                                    draw_text.color: #xf3efe8
+                                    draw_text.text_style: theme.font_regular{font_size: 9.5}
+                                }
+                                btn_connect_listen_here := IvoryBtn{
+                                    width: Fit height: 48
+                                    content.padding: Inset{left: 12 right: 12}
+                                    content.label.draw_text.text_style: theme.font_bold{font_size: 9.25}
+                                    content.label.text: "Слушать здесь"
+                                    press_pad.a11y_name: "Слушать на этом устройстве"
+                                }
+                            }
+
+                            connect_active_card := RoundedView{
+                                width: Fill height: Fit
+                                padding: Inset{left: 14 right: 14 top: 12 bottom: 10}
+                                flow: Down spacing: 4
+                                draw_bg.color: #x18181c
+                                draw_bg.border_radius: 8.0
+                                draw_bg.border_size: 0.0
+                                draw_bg.border_color: #x00000000
+
+                                connect_active_kicker := Label{
+                                    width: Fill padding: 0
+                                    text: "АКТИВНЫЙ ПЛЕЕР"
+                                    draw_text.color: #x8a8680
+                                    draw_text.text_style: theme.font_code{font_size: 8.25}
+                                }
+                                connect_active_name := Label{
+                                    width: Fill padding: 0 max_lines: 1 text_overflow: Ellipsis
+                                    text: "Это устройство"
+                                    draw_text.color: #xf3efe8
+                                    draw_text.text_style: theme.font_bold{font_size: 12.0}
+                                }
+                                connect_active_sub := Label{
+                                    width: Fill padding: 0 max_lines: 1 text_overflow: Ellipsis
+                                    text: "Локальное воспроизведение"
+                                    draw_text.color: #x9c9891
+                                    draw_text.text_style: theme.font_regular{font_size: 9.25}
+                                }
+                                View{
+                                    width: Fill height: 48
+                                    flow: Right spacing: 8 align: Align{y: 0.5}
+                                    connect_vol_slider := mod.widgets.ConnectVolumeBar{
+                                        width: Fill height: 48
+                                    }
+                                    btn_connect_mute := MatteBtn{
+                                        width: Fit height: 48
+                                        content.padding: Inset{left: 12 right: 12}
+                                        content.label.draw_text.text_style: theme.font_bold{font_size: 9.25}
+                                        content.label.text: "Звук"
+                                        press_pad.a11y_name: "Выключить или включить звук"
+                                    }
+                                }
+                            }
+
+                            connect_devices_kicker := Label{
+                                width: Fill padding: Inset{top: 2}
+                                text: "УСТРОЙСТВА В КОМНАТЕ"
+                                draw_text.color: #x8a8680
+                                draw_text.text_style: theme.font_code{font_size: 8.25}
+                            }
+
+                            connect_dev_0 := mod.widgets.SheetActionRow{ visible: false height: 52 row_shell.row_body.icon +: { mod.widgets.IconDevices{ width: 18 height: 18 } } }
+                            connect_dev_1 := mod.widgets.SheetActionRow{ visible: false height: 52 row_shell.row_body.icon +: { mod.widgets.IconDevices{ width: 18 height: 18 } } }
+                            connect_dev_2 := mod.widgets.SheetActionRow{ visible: false height: 52 row_shell.row_body.icon +: { mod.widgets.IconDevices{ width: 18 height: 18 } } }
+                            connect_dev_3 := mod.widgets.SheetActionRow{ visible: false height: 52 row_shell.row_body.icon +: { mod.widgets.IconDevices{ width: 18 height: 18 } } }
+                            connect_dev_4 := mod.widgets.SheetActionRow{ visible: false height: 52 row_shell.row_body.icon +: { mod.widgets.IconDevices{ width: 18 height: 18 } } }
+                            connect_dev_5 := mod.widgets.SheetActionRow{ visible: false height: 52 row_shell.row_body.icon +: { mod.widgets.IconDevices{ width: 18 height: 18 } } }
+                            connect_dev_6 := mod.widgets.SheetActionRow{ visible: false height: 52 row_shell.row_body.icon +: { mod.widgets.IconDevices{ width: 18 height: 18 } } }
+                            connect_dev_7 := mod.widgets.SheetActionRow{ visible: false height: 52 row_shell.row_body.icon +: { mod.widgets.IconDevices{ width: 18 height: 18 } } }
+                            connect_dev_8 := mod.widgets.SheetActionRow{ visible: false height: 52 row_shell.row_body.icon +: { mod.widgets.IconDevices{ width: 18 height: 18 } } }
+                            connect_dev_9 := mod.widgets.SheetActionRow{ visible: false height: 52 row_shell.row_body.icon +: { mod.widgets.IconDevices{ width: 18 height: 18 } } }
+                            connect_dev_10 := mod.widgets.SheetActionRow{ visible: false height: 52 row_shell.row_body.icon +: { mod.widgets.IconDevices{ width: 18 height: 18 } } }
+                            connect_dev_11 := mod.widgets.SheetActionRow{ visible: false height: 52 row_shell.row_body.icon +: { mod.widgets.IconDevices{ width: 18 height: 18 } } }
+                            connect_dev_12 := mod.widgets.SheetActionRow{ visible: false height: 52 row_shell.row_body.icon +: { mod.widgets.IconDevices{ width: 18 height: 18 } } }
+                            connect_dev_13 := mod.widgets.SheetActionRow{ visible: false height: 52 row_shell.row_body.icon +: { mod.widgets.IconDevices{ width: 18 height: 18 } } }
+                            connect_dev_14 := mod.widgets.SheetActionRow{ visible: false height: 52 row_shell.row_body.icon +: { mod.widgets.IconDevices{ width: 18 height: 18 } } }
+                            connect_dev_15 := mod.widgets.SheetActionRow{ visible: false height: 52 row_shell.row_body.icon +: { mod.widgets.IconDevices{ width: 18 height: 18 } } }
+
+                            connect_empty_note := Note{
+                                padding: Inset{top: 2 bottom: 2}
+                                max_lines: 3 text_overflow: Ellipsis
+                                text: "Подключите второе устройство по QR или 8-значному коду для мгновенного переноса музыки."
+                            }
+
+                            btn_connect_open_pair := IvoryBtn{
+                                width: Fill height: 48
+                                content.label.draw_text.text_style: theme.font_bold{font_size: 10.0}
+                                content.label.text: "Подключить устройство (QR / код)"
+                                press_pad.a11y_name: "Подключить устройство по QR или коду"
+                            }
+                            btn_connect_open_settings := MatteBtn{
+                                width: Fill height: 48
+                                content.label.draw_text.text_style: theme.font_bold{font_size: 10.0}
+                                content.label.text: "Настройки Noctune Connect"
+                                press_pad.a11y_name: "Открыть настройки Noctune Connect"
+                            }
+                        }
+
+                        connect_pair_view := View{
+                            visible: false
+                            width: Fill height: Fit
+                            flow: Down spacing: 10
+
+                            connect_pair_desc := Note{
+                                max_lines: 3 text_overflow: Ellipsis
+                                text: ""
+                            }
+
+                            connect_qr_box := RoundedView{
+                                visible: false
+                                width: Fill height: Fit
+                                padding: Inset{left: 14 right: 14 top: 14 bottom: 14}
+                                flow: Down spacing: 10 align: Align{x: 0.5}
+                                draw_bg.color: #x18181c
+                                draw_bg.border_radius: 8.0
+                                draw_bg.border_size: 0.0
+                                draw_bg.border_color: #x00000000
+
+                                connect_qr_view := mod.widgets.QrCodeView{
+                                    width: 220 height: 220
+                                }
+                                btn_connect_copy_qr := MatteBtn{
+                                    width: Fill height: 48
+                                    content.label.draw_text.text_style: theme.font_bold{font_size: 9.75}
+                                    content.label.text: "Копировать ссылку подключения"
+                                    press_pad.a11y_name: "Копировать ссылку подключения"
+                                }
+                            }
+
+                            connect_code_box := RoundedView{
+                                visible: false
+                                width: Fill height: Fit
+                                padding: Inset{left: 14 right: 14 top: 14 bottom: 14}
+                                flow: Down spacing: 6 align: Align{x: 0.5}
+                                draw_bg.color: #x18181c
+                                draw_bg.border_radius: 8.0
+                                draw_bg.border_size: 0.0
+                                draw_bg.border_color: #x00000000
+
+                                connect_spake2_code := Label{
+                                    width: Fill padding: 0
+                                    align: Align{x: 0.5}
+                                    text: "—"
+                                    draw_text.color: #xff6b2c
+                                    draw_text.text_style: theme.font_code{font_size: 18.0}
+                                }
+                                connect_spake2_timer := Label{
+                                    width: Fill padding: 0
+                                    align: Align{x: 0.5}
+                                    text: ""
+                                    draw_text.color: #x9c9891
+                                    draw_text.text_style: theme.font_regular{font_size: 9.0}
+                                }
+                                btn_connect_copy_code := MatteBtn{
+                                    width: Fill height: 48
+                                    content.label.draw_text.text_style: theme.font_bold{font_size: 9.75}
+                                    content.label.text: "Копировать код"
+                                    press_pad.a11y_name: "Копировать одноразовый код"
+                                }
+                            }
+
+                            connect_input_box := RoundedView{
+                                visible: false
+                                width: Fill height: Fit
+                                padding: Inset{left: 14 right: 14 top: 10 bottom: 12}
+                                flow: Down spacing: 10
+                                draw_bg.color: #x18181c
+                                draw_bg.border_radius: 8.0
+                                draw_bg.border_size: 0.0
+                                draw_bg.border_color: #x00000000
+
+                                connect_input_field := TextField{
+                                    height: 48
+                                    input.empty_text: "Код XXXX-XXXX или ссылка noctune-connect://..."
+                                }
+                                View{
+                                    width: Fill height: Fit
+                                    flow: Right spacing: 8
+                                    btn_connect_paste := MatteBtn{
+                                        width: Fit height: 48
+                                        content.padding: Inset{left: 14 right: 14}
+                                        content.label.draw_text.text_style: theme.font_bold{font_size: 9.5}
+                                        content.label.text: "Вставить"
+                                        press_pad.a11y_name: "Вставить из буфера обмена"
+                                    }
+                                    btn_connect_submit := IvoryBtn{
+                                        width: Fill height: 48
+                                        content.label.draw_text.text_style: theme.font_bold{font_size: 10.0}
+                                        content.label.text: "Подключить"
+                                        press_pad.a11y_name: "Подтвердить и применить"
+                                    }
+                                }
+                            }
+
+                            btn_connect_scan_qr := MatteBtn{
+                                width: Fill height: 48
+                                content.label.draw_text.text_style: theme.font_bold{font_size: 9.75}
+                                content.label.text: "Сканировать QR камерой"
+                                press_pad.a11y_name: "Сканировать QR-код Noctune Connect"
+                            }
+                            btn_connect_sync_derive := MatteBtn{
+                                width: Fill height: 48
+                                content.label.draw_text.text_style: theme.font_bold{font_size: 9.75}
+                                content.label.text: "Подключить по ключу синхронизации"
+                                press_pad.a11y_name: "Подключить комнату по ключу синхронизации"
+                            }
+                        }
+                    }
+                }
+            }
+
+            connect_grip := View{
+                width: Fill height: 48 flow: Overlay
+                align: Align{x: 0.5 y: 0.25}
+                RoundedView{width: 36 height: 3 draw_bg.color: #xffffff36 draw_bg.border_radius: 0.75}
+                press_pad := mod.widgets.TouchPad{pull_player: true a11y_name: "Потяните вниз, чтобы закрыть"}
+            }
+        }
+    }
 }
 
 pub fn toast_bottom_margin(mini_player_visible: bool, now_playing_open: bool) -> f64 {
@@ -1540,26 +2043,605 @@ pub(crate) fn on_next_frame(
     state: &mut MobileState,
     driver: &mut SheetDriver,
 ) {
-    if !driver.frame.is_some_and(|f| ne.set.contains(&f)) {
-        return;
+    if driver.frame.is_some_and(|f| ne.set.contains(&f)) {
+        driver.frame = None;
+        if let Some(motion) = state.sheet_motion.as_mut() {
+            let still_running = motion.advance(0.016);
+            let offset = motion.offset();
+            let scrim = motion.scrim_alpha();
+            let closing = motion.closing;
+            if still_running {
+                place_sheet(ui, cx, offset, scrim);
+                driver.frame = Some(cx.new_next_frame());
+            } else if closing {
+                close_choices(ui, cx, state, driver);
+            } else {
+                state.sheet_motion = None;
+                place_sheet(ui, cx, 0.0, scrim);
+            }
+        }
     }
-    driver.frame = None;
-    let Some(motion) = state.sheet_motion.as_mut() else {
-        return;
+    if driver.connect_frame.is_some_and(|f| ne.set.contains(&f)) {
+        driver.connect_frame = None;
+        if let Some(motion) = state.connect.sheet_motion.as_mut() {
+            let still_running = motion.advance(0.016);
+            let offset = motion.offset();
+            let scrim = motion.scrim_alpha();
+            let closing = motion.closing;
+            if still_running {
+                place_connect_sheet(ui, cx, offset, scrim);
+                driver.connect_frame = Some(cx.new_next_frame());
+            } else if closing {
+                close_connect_sheet(ui, cx, state, driver);
+            } else {
+                state.connect.sheet_motion = None;
+                place_connect_sheet(ui, cx, 0.0, scrim);
+            }
+        }
+    }
+}
+
+fn place_connect_sheet(ui: &WidgetRef, cx: &mut Cx, offset: f64, scrim_alpha: f32) {
+    let panel = ui.widget(cx, ids!(connect_panel));
+    let mut walk = panel.walk(cx);
+    walk.margin.top = offset;
+    walk.margin.bottom = -offset;
+    panel.as_view().set_walk(cx, walk);
+
+    tint(
+        cx,
+        ui.widget(cx, ids!(connect_scrim)),
+        vec4f(0.031, 0.031, 0.039, scrim_alpha),
+    );
+    ui.redraw(cx);
+}
+
+fn connect_sheet_height(ui: &WidgetRef, cx: &Cx, state: &MobileState) -> f64 {
+    let available = available_overlay_height(ui, cx, state);
+    let panel = ui.widget(cx, ids!(connect_panel));
+    let inset = panel
+        .as_view()
+        .borrow()
+        .map_or(0.0, |v| (v.layout.padding.bottom - 12.0).max(0.0));
+    let wanted = match state.connect.sheet_mode {
+        ConnectSheetMode::Devices => {
+            let dev_rows = state.connect.devices.len().clamp(1, 6) as f64;
+            let remote_extra = if state.connect.is_remote { 58.0 } else { 0.0 };
+            360.0 + remote_extra + dev_rows * 52.0
+        }
+        ConnectSheetMode::ShowQr | ConnectSheetMode::CreateCode => 490.0,
+        ConnectSheetMode::JoinInput
+        | ConnectSheetMode::EditDeviceName
+        | ConnectSheetMode::EditPrivateUrl => 420.0,
     };
-    let still_running = motion.advance(0.016);
-    let offset = motion.offset();
-    let scrim = motion.scrim_alpha();
-    let closing = motion.closing;
-    if still_running {
-        place_sheet(ui, cx, offset, scrim);
-        driver.frame = Some(cx.new_next_frame());
-    } else if closing {
-        close_choices(ui, cx, state, driver);
-    } else {
-        state.sheet_motion = None;
-        place_sheet(ui, cx, 0.0, scrim);
+    let cap = (available - inset - 24.0).clamp(320.0, 660.0);
+    wanted.min(cap) + inset
+}
+
+fn apply_open_connect_geometry(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, height: f64) {
+    let panel = ui.widget(cx, ids!(connect_panel));
+    let mut walk = panel.walk(cx);
+    walk.height = Size::Fixed(height);
+    panel.as_view().set_walk(cx, walk);
+
+    let (offset, scrim_alpha) = match state.connect.sheet_motion.as_ref() {
+        Some(motion) => (motion.offset(), motion.scrim_alpha()),
+        None => (0.0, SHEET_SCRIM_MAX_ALPHA),
+    };
+    place_connect_sheet(ui, cx, offset, scrim_alpha);
+}
+
+pub(crate) fn set_connect_input_text(ui: &WidgetRef, cx: &mut Cx, text: &str) {
+    ui.text_input(cx, ids!(connect_input_field.input))
+        .set_text(cx, text);
+}
+
+pub(crate) fn connect_input_text(ui: &WidgetRef, cx: &Cx) -> String {
+    ui.text_input(cx, ids!(connect_input_field.input))
+        .text()
+        .trim()
+        .to_owned()
+}
+
+pub(crate) fn open_connect_sheet(
+    ui: &WidgetRef,
+    cx: &mut Cx,
+    state: &mut MobileState,
+    driver: &mut SheetDriver,
+    mode: ConnectSheetMode,
+    core: Option<&PlayerCore>,
+) {
+    let already_open = state.connect.sheet_open;
+    state.connect.sheet_mode = mode;
+    match mode {
+        ConnectSheetMode::JoinInput => {
+            state.connect.active_input.clear();
+            set_connect_input_text(ui, cx, "");
+        }
+        ConnectSheetMode::EditDeviceName => {
+            let cur = state.connect.config.device_name.clone();
+            state.connect.active_input = cur.clone();
+            set_connect_input_text(ui, cx, &cur);
+        }
+        ConnectSheetMode::EditPrivateUrl => {
+            let cur = state.connect.config.private_relay_url.clone();
+            state.connect.active_input = cur.clone();
+            set_connect_input_text(ui, cx, &cur);
+        }
+        ConnectSheetMode::Devices
+        | ConnectSheetMode::ShowQr
+        | ConnectSheetMode::CreateCode => {}
     }
+
+    let height = connect_sheet_height(ui, cx, state);
+    state.connect.sheet_open = true;
+    state.connect.sheet_height = height;
+    ui.view(cx, ids!(connect_scroll))
+        .set_scroll_pos(cx, dvec2(0.0, 0.0));
+    sync_connect_sheet(ui, cx, state, core);
+
+    if !already_open {
+        cx.set_key_focus(Area::Empty);
+        cx.hide_text_ime();
+        let reduce_motion = render_snapshot().read().reduce_motion;
+        let motion = SheetMotion::open(height, reduce_motion);
+        place_connect_sheet(ui, cx, motion.offset(), motion.scrim_alpha());
+        if motion.is_finished() {
+            state.connect.sheet_motion = None;
+            driver.connect_frame = None;
+        } else {
+            state.connect.sheet_motion = Some(motion);
+            driver.connect_frame = Some(cx.new_next_frame());
+        }
+    } else {
+        apply_open_connect_geometry(ui, cx, state, height);
+    }
+    crate::screens::sync_route_stage_config(ui, cx, state);
+}
+
+pub(crate) fn resync_open_connect(ui: &WidgetRef, cx: &mut Cx, state: &mut MobileState) {
+    if !state.connect.sheet_open {
+        return;
+    }
+    let height = connect_sheet_height(ui, cx, state);
+    state.connect.sheet_height = height;
+    if let Some(motion) = state.connect.sheet_motion.as_mut() {
+        motion.height = height.max(0.0);
+        motion.current_offset = motion.current_offset.clamp(0.0, motion.height);
+    }
+    ui.view(cx, ids!(connect_sheet)).set_visible(cx, true);
+    apply_open_connect_geometry(ui, cx, state, height);
+}
+
+pub(crate) fn close_connect_sheet(
+    ui: &WidgetRef,
+    cx: &mut Cx,
+    state: &mut MobileState,
+    driver: &mut SheetDriver,
+) {
+    state.connect.sheet_motion = None;
+    driver.connect_frame = None;
+    state.connect.sheet_open = false;
+    cx.set_key_focus(Area::Empty);
+    cx.hide_text_ime();
+    place_connect_sheet(ui, cx, 0.0, 0.0);
+    ui.view(cx, ids!(connect_sheet)).set_visible(cx, false);
+    crate::screens::sync_route_stage_config(ui, cx, state);
+    ui.redraw(cx);
+}
+
+pub(crate) fn dismiss_connect_sheet(
+    ui: &WidgetRef,
+    cx: &mut Cx,
+    state: &mut MobileState,
+    driver: &mut SheetDriver,
+) {
+    if state
+        .connect
+        .sheet_motion
+        .as_ref()
+        .is_some_and(|m| m.closing)
+    {
+        return;
+    }
+    let from_offset = ui.widget(cx, ids!(connect_panel)).walk(cx).margin.top;
+    let reduce_motion = render_snapshot().read().reduce_motion;
+    let motion = SheetMotion::close(from_offset, state.connect.sheet_height, reduce_motion);
+    if motion.is_finished() {
+        close_connect_sheet(ui, cx, state, driver);
+    } else {
+        place_connect_sheet(ui, cx, motion.offset(), motion.scrim_alpha());
+        state.connect.sheet_motion = Some(motion);
+        driver.connect_frame = Some(cx.new_next_frame());
+    }
+}
+
+fn sync_connect_sheet(
+    ui: &WidgetRef,
+    cx: &mut Cx,
+    state: &MobileState,
+    core: Option<&PlayerCore>,
+) {
+    let c = &state.connect;
+    ui.view(cx, ids!(connect_sheet)).set_visible(cx, c.sheet_open);
+    if !c.sheet_open {
+        return;
+    }
+    let height = connect_sheet_height(ui, cx, state);
+    apply_open_connect_geometry(ui, cx, state, height);
+
+    let is_devices = c.sheet_mode == ConnectSheetMode::Devices;
+    ui.view(cx, ids!(btn_connect_back))
+        .set_visible(cx, !is_devices);
+    ui.view(cx, ids!(connect_devices_view))
+        .set_visible(cx, is_devices);
+    ui.view(cx, ids!(connect_pair_view))
+        .set_visible(cx, !is_devices);
+
+    let title = match c.sheet_mode {
+        ConnectSheetMode::Devices => "Устройства",
+        ConnectSheetMode::ShowQr => "QR-код подключения",
+        ConnectSheetMode::CreateCode => "Одноразовый код",
+        ConnectSheetMode::JoinInput => "Подключиться по коду",
+        ConnectSheetMode::EditDeviceName => "Имя устройства",
+        ConnectSheetMode::EditPrivateUrl => "Адрес своего сервера",
+    };
+    ui.label(cx, ids!(connect_title)).set_text(cx, title);
+
+    let pill_text = if !c.enabled {
+        "ВЫКЛ"
+    } else if c.connected {
+        "В СЕТИ"
+    } else if c.last_error.is_some() {
+        "ОШИБКА"
+    } else {
+        "ПОИСК"
+    };
+    ui.label(cx, ids!(connect_status_pill.label))
+        .set_text(cx, pill_text);
+    let pill_fg = if !c.enabled {
+        state.palette.text_muted
+    } else if c.connected {
+        state.palette.mint
+    } else if c.last_error.is_some() {
+        state.palette.danger_fg
+    } else {
+        state.palette.accent_primary
+    };
+    ui.label(cx, ids!(connect_status_pill.label))
+        .set_text_color(cx, pill_fg);
+
+    if is_devices {
+        ui.view(cx, ids!(connect_remote_banner))
+            .set_visible(cx, c.is_remote);
+        if c.is_remote {
+            ui.label(cx, ids!(connect_remote_label))
+                .set_text(cx, &format!("Сейчас играет на {}", c.active_device_name));
+        }
+
+        let active_name = if c.active_device_name.trim().is_empty() {
+            c.config.device_name.as_str()
+        } else {
+            c.active_device_name.as_str()
+        };
+        ui.label(cx, ids!(connect_active_name))
+            .set_text(cx, active_name);
+        let active_sub = if c.is_remote {
+            "Удалённое управление · громкость активного плеера".to_owned()
+        } else if let Some(ref err) = c.last_error {
+            err.clone()
+        } else {
+            c.status_text.clone()
+        };
+        ui.label(cx, ids!(connect_active_sub))
+            .set_text(cx, &active_sub);
+
+        let muted = if c.is_remote {
+            c.active_muted
+        } else {
+            core.is_some_and(|pc| pc.state.read().muted)
+        };
+        ui.label(cx, ids!(btn_connect_mute.label))
+            .set_text(cx, if muted { "Без звука" } else { "Звук" });
+        ui.widget(cx, ids!(connect_vol_slider)).redraw(cx);
+
+        let mut shown = 0usize;
+        for (idx, row_id) in CONNECT_DEV_IDS.iter().enumerate() {
+            let row = ui.widget(cx, row_id);
+            if let Some(dev) = c.devices.get(idx) {
+                shown += 1;
+                row.set_visible(cx, true);
+                row.label(cx, ids!(label)).set_text(cx, &dev.device_name);
+                let meta_txt = if dev.is_active {
+                    if dev.is_self {
+                        "Играет здесь".to_owned()
+                    } else {
+                        format!("{} · Играет", dev.device_kind_label)
+                    }
+                } else if dev.is_sleeping {
+                    format!("{} · Спит", dev.device_kind_label)
+                } else if dev.is_self {
+                    "Это устройство · Перенести".to_owned()
+                } else {
+                    format!("{} · Перенести", dev.device_kind_label)
+                };
+                row.label(cx, ids!(meta)).set_text(cx, &meta_txt);
+                row.label(cx, ids!(meta)).set_text_color(
+                    cx,
+                    if dev.is_active {
+                        state.palette.mint
+                    } else if dev.is_sleeping {
+                        state.palette.text_muted
+                    } else {
+                        state.palette.accent_primary
+                    },
+                );
+            } else {
+                row.set_visible(cx, false);
+            }
+        }
+        let show_empty = shown == 0 || !c.enabled || c.devices.len() <= 1;
+        ui.label(cx, ids!(connect_empty_note))
+            .set_visible(cx, show_empty);
+        let empty_msg = if let Some(ref err) = c.last_error {
+            err.clone()
+        } else if !c.enabled {
+            "Включите Noctune Connect, чтобы видеть устройства и переносить музыку в одно касание."
+                .to_owned()
+        } else if shown <= 1 {
+            "Других устройств в сети сейчас нет. Подключите ПК или второй телефон по QR или коду."
+                .to_owned()
+        } else {
+            String::new()
+        };
+        ui.label(cx, ids!(connect_empty_note))
+            .set_text(cx, &empty_msg);
+        return;
+    }
+
+    let show_qr = c.sheet_mode == ConnectSheetMode::ShowQr;
+    let show_code = c.sheet_mode == ConnectSheetMode::CreateCode;
+    let show_input = matches!(
+        c.sheet_mode,
+        ConnectSheetMode::JoinInput
+            | ConnectSheetMode::EditDeviceName
+            | ConnectSheetMode::EditPrivateUrl
+    );
+    ui.view(cx, ids!(connect_qr_box)).set_visible(cx, show_qr);
+    ui.view(cx, ids!(connect_code_box))
+        .set_visible(cx, show_code);
+    ui.view(cx, ids!(connect_input_box))
+        .set_visible(cx, show_input);
+    ui.view(cx, ids!(btn_connect_scan_qr))
+        .set_visible(cx, c.sheet_mode == ConnectSheetMode::JoinInput);
+    let has_sync = core.is_some_and(|pc| pc.cloud_sync_config().is_configured());
+    ui.view(cx, ids!(btn_connect_sync_derive)).set_visible(
+        cx,
+        has_sync
+            && matches!(
+                c.sheet_mode,
+                ConnectSheetMode::JoinInput | ConnectSheetMode::ShowQr | ConnectSheetMode::CreateCode
+            ),
+    );
+
+    let desc = match c.sheet_mode {
+        ConnectSheetMode::ShowQr => {
+            "Отсканируйте этот QR-код на другом устройстве Noctune, чтобы объединить их в одну комнату."
+        }
+        ConnectSheetMode::CreateCode => {
+            "Введите этот одноразовый 8-значный код на другом ПК или телефоне. Срок действия — 3 минуты."
+        }
+        ConnectSheetMode::JoinInput => {
+            "Введите 8-значный код вида XXXX-XXXX или вставьте ссылку подключения noctune-connect://..."
+        }
+        ConnectSheetMode::EditDeviceName => {
+            "Укажите имя этого устройства, которое увидят другие ваши устройства в списке."
+        }
+        ConnectSheetMode::EditPrivateUrl => {
+            "Укажите адрес своего сервера relay (например, https://relay.example.com или wss://host:8787/v1/ws)."
+        }
+        ConnectSheetMode::Devices => "",
+    };
+    ui.label(cx, ids!(connect_pair_desc)).set_text(cx, desc);
+
+    if show_qr {
+        if let Some(ref uri) = c.pairing_qr_uri {
+            ui.qr_code_view(cx, ids!(connect_qr_view))
+                .set_payload(cx, uri);
+        } else {
+            ui.qr_code_view(cx, ids!(connect_qr_view)).clear(cx);
+        }
+    }
+
+    if show_code {
+        let code_txt = c.spake2_code.as_deref().unwrap_or(if c.busy {
+            "Создаём…"
+        } else {
+            "—"
+        });
+        ui.label(cx, ids!(connect_spake2_code))
+            .set_text(cx, code_txt);
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as i64;
+        let timer_txt = match c.spake2_remaining_secs(now_ms) {
+            Some(0) => "Срок кода истёк — создайте новый".to_owned(),
+            Some(secs) => format!("Действует ещё {}:{:02}", secs / 60, secs % 60),
+            None => c
+                .last_error
+                .clone()
+                .unwrap_or_else(|| "Запрашиваем одноразовый код…".to_owned()),
+        };
+        ui.label(cx, ids!(connect_spake2_timer))
+            .set_text(cx, &timer_txt);
+    }
+
+    if show_input {
+        let (placeholder, submit_txt) = match c.sheet_mode {
+            ConnectSheetMode::JoinInput => (
+                "Код XXXX-XXXX или ссылка noctune-connect://...",
+                if c.busy { "Подключаем…" } else { "Подключить" },
+            ),
+            ConnectSheetMode::EditDeviceName => ("Название устройства", "Сохранить"),
+            ConnectSheetMode::EditPrivateUrl => ("https://relay.example.com", "Сохранить"),
+            _ => ("", "Готово"),
+        };
+        let mut ti_w = ui.widget(cx, ids!(connect_input_field.input));
+        script_apply_eval!(cx, ti_w, {
+            empty_text: #(placeholder)
+        });
+        ui.label(cx, ids!(btn_connect_submit.label))
+            .set_text(cx, submit_txt);
+    }
+}
+
+pub(crate) fn handle_connect_actions(
+    ui: &WidgetRef,
+    cx: &mut Cx,
+    actions: &Actions,
+    state: &mut MobileState,
+    driver: &mut SheetDriver,
+) -> Vec<UiAction> {
+    if !state.connect.sheet_open
+        || state
+            .connect
+            .sheet_motion
+            .as_ref()
+            .is_some_and(|m| m.closing)
+    {
+        return Vec::new();
+    }
+
+    let reduce_motion = render_snapshot().read().reduce_motion;
+    match contact(ui.widget(cx, ids!(connect_grip.press_pad)), actions) {
+        Contact::Down => {
+            dismiss_connect_sheet(ui, cx, state, driver);
+            return Vec::new();
+        }
+        Contact::Pull(dy) => {
+            driver.connect_frame = None;
+            let mut motion = state
+                .connect
+                .sheet_motion
+                .take()
+                .unwrap_or_else(|| SheetMotion::open(state.connect.sheet_height, reduce_motion));
+            motion.set_drag_offset(f64::from(dy));
+            place_connect_sheet(ui, cx, motion.offset(), motion.scrim_alpha());
+            state.connect.sheet_motion = Some(motion);
+            return Vec::new();
+        }
+        Contact::Release(dy) => {
+            let mut motion = state
+                .connect
+                .sheet_motion
+                .take()
+                .unwrap_or_else(|| SheetMotion::open(state.connect.sheet_height, reduce_motion));
+            motion.release_drag(f64::from(dy), reduce_motion);
+            if motion.is_finished() && motion.closing {
+                close_connect_sheet(ui, cx, state, driver);
+            } else {
+                place_connect_sheet(ui, cx, motion.offset(), motion.scrim_alpha());
+                if !motion.is_finished() {
+                    state.connect.sheet_motion = Some(motion);
+                    driver.connect_frame = Some(cx.new_next_frame());
+                }
+            }
+            return Vec::new();
+        }
+        _ => {}
+    }
+
+    if tapped(ui.widget(cx, ids!(btn_connect_close)), actions, cx)
+        || contact(ui.widget(cx, ids!(connect_scrim.press_pad)), actions) == Contact::Tap
+    {
+        dismiss_connect_sheet(ui, cx, state, driver);
+        return Vec::new();
+    }
+
+    if state.connect.sheet_mode != ConnectSheetMode::Devices
+        && tapped(ui.widget(cx, ids!(btn_connect_back)), actions, cx)
+    {
+        return vec![UiAction::OpenConnectSheet(ConnectSheetMode::Devices)];
+    }
+
+    if state.connect.sheet_mode == ConnectSheetMode::Devices {
+        let vol_uid = ui.widget(cx, ids!(connect_vol_slider)).widget_uid();
+        if let ConnectVolumeAction::Changed(v) = actions.find_widget_action(vol_uid).cast() {
+            return vec![UiAction::ConnectSetActiveVolume(v)];
+        }
+        if tapped(ui.widget(cx, ids!(btn_connect_mute)), actions, cx) {
+            return vec![UiAction::ConnectToggleActiveMute];
+        }
+        if tapped(ui.widget(cx, ids!(btn_connect_listen_here)), actions, cx) {
+            return vec![UiAction::ConnectTakeoverLocal];
+        }
+        for (idx, row_id) in CONNECT_DEV_IDS.iter().enumerate() {
+            if tapped(ui.widget(cx, row_id), actions, cx) {
+                if let Some(dev) = state.connect.devices.get(idx)
+                    && !dev.is_active
+                {
+                    return vec![UiAction::ConnectTransferTo(dev.device_id.clone())];
+                }
+                return Vec::new();
+            }
+        }
+        if tapped(ui.widget(cx, ids!(btn_connect_open_pair)), actions, cx) {
+            return vec![UiAction::OpenConnectSheet(ConnectSheetMode::JoinInput)];
+        }
+        if tapped(ui.widget(cx, ids!(btn_connect_open_settings)), actions, cx) {
+            close_connect_sheet(ui, cx, state, driver);
+            return vec![UiAction::Navigate(crate::state::NavRoute::Settings)];
+        }
+        return Vec::new();
+    }
+
+    if tapped(ui.widget(cx, ids!(btn_connect_copy_qr)), actions, cx) {
+        if let Some(uri) = state.connect.pairing_qr_uri.clone() {
+            return vec![
+                UiAction::CopyToClipboard(uri),
+                UiAction::ShowToast("Ссылка подключения скопирована".into()),
+            ];
+        }
+        return Vec::new();
+    }
+    if tapped(ui.widget(cx, ids!(btn_connect_copy_code)), actions, cx) {
+        if let Some(code) = state.connect.spake2_code.clone() {
+            return vec![
+                UiAction::CopyToClipboard(code),
+                UiAction::ShowToast("Код подключения скопирован".into()),
+            ];
+        }
+        return Vec::new();
+    }
+    if tapped(ui.widget(cx, ids!(btn_connect_paste)), actions, cx) {
+        return vec![UiAction::ConnectPasteInput];
+    }
+    if tapped(ui.widget(cx, ids!(btn_connect_scan_qr)), actions, cx) {
+        return vec![UiAction::OpenQrScanner];
+    }
+    if tapped(ui.widget(cx, ids!(btn_connect_sync_derive)), actions, cx) {
+        return vec![UiAction::ConnectDeriveFromCloudSync];
+    }
+
+    let submitted = tapped(ui.widget(cx, ids!(btn_connect_submit)), actions, cx)
+        || ui
+            .text_input(cx, ids!(connect_input_field.input))
+            .returned(actions)
+            .is_some();
+    if submitted {
+        let raw = connect_input_text(ui, cx);
+        cx.set_key_focus(Area::Empty);
+        cx.hide_text_ime();
+        return match state.connect.sheet_mode {
+            ConnectSheetMode::JoinInput => vec![UiAction::ConnectJoinInput(raw)],
+            ConnectSheetMode::EditDeviceName => vec![UiAction::ConnectSaveDeviceName(raw)],
+            ConnectSheetMode::EditPrivateUrl => vec![UiAction::ConnectSavePrivateUrl(raw)],
+            _ => Vec::new(),
+        };
+    }
+
+    Vec::new()
 }
 
 pub(crate) fn handle_choice_actions(
@@ -1676,6 +2758,8 @@ pub(crate) fn sync(
         };
         apply_track_actions_view_data(ui, cx, state, &data);
     }
+
+    sync_connect_sheet(ui, cx, state, core);
 }
 
 pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette) {
@@ -1750,6 +2834,103 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
     );
     ui.label(cx, ids!(btn_remove_entry.label))
         .set_text_color(cx, palette.danger_fg);
+
+    tint_with_border(
+        cx,
+        ui.widget(cx, ids!(connect_panel)),
+        palette.bg_card,
+        Vec4f::default(),
+    );
+    ui.label(cx, ids!(connect_title))
+        .set_text_color(cx, palette.ivory);
+    tint_with_border(
+        cx,
+        ui.widget(cx, ids!(connect_status_pill)),
+        palette.bg_hover,
+        Vec4f::default(),
+    );
+    tint(cx, ui.widget(cx, ids!(connect_header_div)), palette.hairline_hi);
+    tint_with_border(
+        cx,
+        ui.widget(cx, ids!(connect_remote_banner)),
+        palette.bg_hover,
+        palette.accent_primary,
+    );
+    ui.label(cx, ids!(connect_remote_label))
+        .set_text_color(cx, palette.ivory);
+    tint_with_border(
+        cx,
+        ui.widget(cx, ids!(btn_connect_listen_here)),
+        palette.cta_bg,
+        Vec4f::default(),
+    );
+    ui.label(cx, ids!(btn_connect_listen_here.label))
+        .set_text_color(cx, palette.cta_fg);
+    tint_with_border(
+        cx,
+        ui.widget(cx, ids!(connect_active_card)),
+        palette.bg_hover,
+        Vec4f::default(),
+    );
+    ui.label(cx, ids!(connect_active_kicker))
+        .set_text_color(cx, palette.text_muted);
+    ui.label(cx, ids!(connect_active_name))
+        .set_text_color(cx, palette.ivory);
+    ui.label(cx, ids!(connect_active_sub))
+        .set_text_color(cx, palette.text_secondary);
+    ui.label(cx, ids!(connect_devices_kicker))
+        .set_text_color(cx, palette.text_muted);
+    for row_id in CONNECT_DEV_IDS {
+        let row = ui.widget(cx, row_id);
+        row.label(cx, ids!(label)).set_text_color(cx, palette.ivory);
+        row.label(cx, ids!(meta))
+            .set_text_color(cx, palette.accent_primary);
+        tint(cx, row.widget(cx, ids!(div)), palette.hairline);
+    }
+    ui.label(cx, ids!(connect_empty_note))
+        .set_text_color(cx, palette.text_secondary);
+    ui.label(cx, ids!(connect_pair_desc))
+        .set_text_color(cx, palette.text_secondary);
+    for box_id in [
+        ids!(connect_qr_box) as &[LiveId],
+        ids!(connect_code_box),
+        ids!(connect_input_box),
+    ] {
+        tint_with_border(cx, ui.widget(cx, box_id), palette.bg_hover, Vec4f::default());
+    }
+    ui.label(cx, ids!(connect_spake2_code))
+        .set_text_color(cx, palette.accent_primary);
+    ui.label(cx, ids!(connect_spake2_timer))
+        .set_text_color(cx, palette.text_secondary);
+    tint(
+        cx,
+        ui.widget(cx, ids!(connect_input_field.underline)),
+        palette.hairline_hi,
+    );
+    for cta_id in [ids!(btn_connect_open_pair) as &[LiveId], ids!(btn_connect_submit)] {
+        tint_with_border(cx, ui.widget(cx, cta_id), palette.cta_bg, Vec4f::default());
+        ui.label(cx, &[cta_id[0], id!(label)])
+            .set_text_color(cx, palette.cta_fg);
+    }
+    for sec_id in [
+        ids!(btn_connect_mute) as &[LiveId],
+        ids!(btn_connect_open_settings),
+        ids!(btn_connect_copy_qr),
+        ids!(btn_connect_copy_code),
+        ids!(btn_connect_paste),
+        ids!(btn_connect_scan_qr),
+        ids!(btn_connect_sync_derive),
+    ] {
+        tint_with_border(
+            cx,
+            ui.widget(cx, sec_id),
+            palette.bg_card,
+            palette.hairline_hi,
+        );
+        ui.label(cx, &[sec_id[0], id!(label)])
+            .set_text_color(cx, palette.ivory);
+    }
+    ui.widget(cx, ids!(connect_vol_slider)).redraw(cx);
 
     apply_auth_overlay_palette(ui, cx, palette, false);
 }

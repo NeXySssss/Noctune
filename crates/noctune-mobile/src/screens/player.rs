@@ -10,7 +10,7 @@ use crate::motion::{
 };
 use crate::runtime;
 use crate::state::{
-    fmt_time, render_snapshot, ChoiceEntry, ChoiceValue, MobileState, UiAction,
+    fmt_time, render_snapshot, ChoiceEntry, ChoiceValue, ConnectSheetMode, MobileState, UiAction,
 };
 use crate::theme::{srgba, ThemePalette};
 use crate::widgets::lists::visible_cover;
@@ -84,6 +84,14 @@ script_mod! {
         height: Fill
     }
 
+    mod.widgets.IconDevices = Vector{
+        width: 20 height: 20 viewbox: vec4(0 0 24 24)
+        Path{
+            d: "M4 5h12a2 2 0 0 1 2 2v3M4 5v11h5M13 10h7a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1h-7a1 1 0 0 1-1-1v-9a1 1 0 0 1 1-1zM16.5 18.5h0.01"
+            fill: false stroke: #xf3efe8 stroke_width: 1.8 stroke_linecap: "round" stroke_linejoin: "round"
+        }
+    }
+
     mod.widgets.MiniPlayerView = RoundedView{
         new_batch: true
         visible: false
@@ -110,6 +118,20 @@ script_mod! {
                 mini_current := MiniCard{}
                 mini_neighbor := MiniCard{visible: false}
                 row_pad := mod.widgets.TouchPad{pull_player: true swipe_tracks: true}
+            }
+            btn_mini_devices := TabItem{
+                width: 40 height: 48
+                View{
+                    width: Fit height: Fit flow: Right spacing: 2 align: Center
+                    mod.widgets.IconDevices{ width: 18 height: 18 }
+                    mini_devices_dot := RoundedView{
+                        visible: false
+                        width: 5 height: 5
+                        draw_bg.color: #xff6b2c
+                        draw_bg.border_radius: 1.25
+                    }
+                }
+                press_pad := mod.widgets.TouchPad{ a11y_name: "Устройства Noctune Connect" }
             }
             btn_mini_like := TabItem{
                 width: 40 height: 48
@@ -217,10 +239,63 @@ script_mod! {
                 }
                 press_pad := mod.widgets.TouchPad{ a11y_name: "Эквалайзер" }
             }
+            btn_np_devices := TabItem{
+                width: 48 height: 48
+                View{
+                    width: Fit height: Fit flow: Right spacing: 3 align: Center
+                    mod.widgets.IconDevices{ width: 20 height: 20 }
+                    np_devices_dot := RoundedView{
+                        visible: false
+                        width: 5 height: 5
+                        draw_bg.color: #xff6b2c
+                        draw_bg.border_radius: 1.25
+                    }
+                }
+                press_pad := mod.widgets.TouchPad{ a11y_name: "Устройства Noctune Connect" }
+            }
             btn_np_more := HeaderIcon{
                 show_bg: true draw_bg.color: #x00000000
                 IconMoreDots{width: 20 height: 20}
                 press_pad.a11y_name: "Действия с треком"
+            }
+        }
+
+        np_remote_banner := RoundedView{
+            visible: false
+            width: Fill height: 48
+            padding: Inset{left: 12 right: 4}
+            flow: Right spacing: 8 align: Align{y: 0.5}
+            draw_bg.color: #x18181c
+            draw_bg.border_radius: 8.0
+            draw_bg.border_size: 1.0
+            draw_bg.border_color: #xff6b2c55
+            np_remote_dot := RoundedView{
+                width: 6 height: 6
+                draw_bg.color: #xff6b2c
+                draw_bg.border_radius: 1.5
+            }
+            np_remote_label := Label{
+                width: Fill padding: 0
+                max_lines: 1 text_overflow: Ellipsis
+                text: ""
+                draw_text.color: #xf3efe8
+                draw_text.text_style: theme.font_regular{font_size: 9.25}
+            }
+            btn_np_listen_here := TabItem{
+                width: Fit height: 48
+                content := View{
+                    width: Fit height: Fill
+                    padding: Inset{left: 10 right: 10}
+                    align: Center
+                    label := Label{
+                        padding: 0
+                        max_lines: 1 text_overflow: Ellipsis
+                        text: "Слушать здесь"
+                        draw_text.color: #xff6b2c
+                        draw_text.text_style: theme.font_bold{font_size: 9.25}
+                    }
+                }
+                press_pad := mod.widgets.TouchPad{ width: Fill height: Fill a11y_name: "Слушать здесь" }
             }
         }
 
@@ -1654,6 +1729,22 @@ pub(crate) fn sync(
         },
     );
 
+    let devices_active = state.connect.is_remote || state.connect.connected;
+    ui.view(cx, ids!(mini_devices_dot))
+        .set_visible(cx, devices_active);
+    ui.view(cx, ids!(np_devices_dot))
+        .set_visible(cx, devices_active);
+    ui.view(cx, ids!(np_remote_banner))
+        .set_visible(cx, !lyrics_open && state.connect.is_remote);
+    if state.connect.is_remote {
+        let label = if state.connect.active_device_name.trim().is_empty() {
+            "Играет на другом устройстве".to_owned()
+        } else {
+            format!("Играет на {}", state.connect.active_device_name)
+        };
+        ui.label(cx, ids!(np_remote_label)).set_text(cx, &label);
+    }
+
     let Some(core) = core else {
         return;
     };
@@ -1713,8 +1804,18 @@ pub(crate) fn sync(
         };
         ui.label(cx, ids!(mini_current.mini_title))
             .set_text(cx, &mini_title);
+        let mini_artist = if state.connect.is_remote {
+            let dev = if state.connect.active_device_name.trim().is_empty() {
+                "другом устройстве"
+            } else {
+                state.connect.active_device_name.as_str()
+            };
+            format!("На {dev} · {}", tr.artist_names())
+        } else {
+            tr.artist_names()
+        };
         ui.label(cx, ids!(mini_current.mini_artist))
-            .set_text(cx, &tr.artist_names());
+            .set_text(cx, &mini_artist);
         ui.view(cx, ids!(mini_ico_play))
             .set_visible(cx, !st.is_playing);
         ui.view(cx, ids!(mini_ico_pause))
@@ -1915,6 +2016,31 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
     ui.label(cx, ids!(np_eq.label))
         .set_text_color(cx, palette.ivory);
     tint(cx, ui.widget(cx, ids!(np_eq_dot)), palette.accent_primary);
+    tint(
+        cx,
+        ui.widget(cx, ids!(mini_devices_dot)),
+        palette.accent_primary,
+    );
+    tint(
+        cx,
+        ui.widget(cx, ids!(np_devices_dot)),
+        palette.accent_primary,
+    );
+    tint_with_border(
+        cx,
+        ui.widget(cx, ids!(np_remote_banner)),
+        palette.bg_hover,
+        palette.accent_primary,
+    );
+    tint(
+        cx,
+        ui.widget(cx, ids!(np_remote_dot)),
+        palette.accent_primary,
+    );
+    ui.label(cx, ids!(np_remote_label))
+        .set_text_color(cx, palette.ivory);
+    ui.label(cx, ids!(btn_np_listen_here.content.label))
+        .set_text_color(cx, palette.accent_primary);
 
     ui.label(cx, ids!(lyrics_title))
         .set_text_color(cx, palette.ivory);
@@ -2044,6 +2170,14 @@ pub(crate) fn handle_actions(
     }
     if state.now_playing_open && tapped(ui.widget(cx, ids!(np_eq)), actions, cx) {
         return vec![UiAction::SwitchPlayerRail(PlayerRailTarget::Equalizer)];
+    }
+    if tapped(ui.widget(cx, ids!(btn_mini_devices)), actions, cx)
+        || (state.now_playing_open && tapped(ui.widget(cx, ids!(btn_np_devices)), actions, cx))
+    {
+        return vec![UiAction::OpenConnectSheet(ConnectSheetMode::Devices)];
+    }
+    if state.now_playing_open && tapped(ui.widget(cx, ids!(btn_np_listen_here)), actions, cx) {
+        return vec![UiAction::ConnectTakeoverLocal];
     }
 
     let motion = if state.now_playing_open {

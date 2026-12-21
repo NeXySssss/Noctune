@@ -1,8 +1,19 @@
-use crate::{CoreNotification, PlayerCore};
+use crate::{
+    ConnectConfig, ConnectEngine, ConnectEngineEvent, ConnectLocalState, ConnectUiSnapshot,
+    CoreNotification, PlaybackTarget, PlayerCore, PreparedTransfer, RemoteStateView,
+    TrackPlaceholderExt,
+};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use noctune_api::Track;
-use noctune_audio::AudioCommand;
-use noctune_cache::RepeatMode;
+use noctune_api::{Album, Artist, R128Info, Track};
+use noctune_audio::{AudioCommand, DjSetMode, DjTransitionStyle, TrackMediaInput};
+use noctune_cache::{CloudSyncConfig, RepeatMode};
+use noctune_connect_proto::{
+    ClockState, ClockSyncAction, CompactAlbumMeta, CompactArtistMeta, CompactR128,
+    CompactTrackMeta, PlaybackClock, PlaybackContext, QueueDelta, QueueDeltaOp, QueueItemRef,
+    QueueManifest, QueueWindow, QueueWindowTrack, RemotePlaybackCmd, RepeatModeWire,
+    WaveFiltersSnapshot,
+};
 #[cfg(any(target_os = "android", target_os = "ios"))]
 use noctune_os_media::{mobile_bridge, MobileCommand, MobileMediaItem, MobilePlaybackSnapshot};
 use noctune_os_media::{
@@ -191,6 +202,51 @@ impl PlayerCore {
     }
 
     pub(super) async fn tick(self: &Arc<Self>, sync_mpris: bool) -> bool {
+        if self.playback_target().is_remote() {
+            let remote_clock = self.connect.remote_clock();
+            let remote_pos_ms = self.connect.project_remote_pos_ms();
+            let (changed, active) = {
+                let mut st = self.state.write();
+                let mut any_changed = false;
+                if let Some(ms) = remote_pos_ms {
+                    let mut pos = ms as f64 / 1000.0;
+                    if st.duration_secs.is_finite() && st.duration_secs > 0.0 {
+                        pos = pos.clamp(0.0, st.duration_secs);
+                    }
+                    if (st.position_secs - pos).abs() > 1e-3 {
+                        st.position_secs = pos;
+                        any_changed = true;
+                    }
+                }
+                if let Some(ref clock) = remote_clock {
+                    let playing = matches!(
+                        clock.state,
+                        ClockState::Playing | ClockState::DjTransition { .. }
+                    );
+                    let buffering = matches!(clock.state, ClockState::Buffering);
+                    if st.is_playing != playing {
+                        st.is_playing = playing;
+                        any_changed = true;
+                    }
+                    if st.is_buffering != buffering {
+                        st.is_buffering = buffering;
+                        any_changed = true;
+                    }
+                    if clock.rate > 0.0 && (st.playback_speed - clock.rate).abs() > 1e-3 {
+                        st.playback_speed = clock.rate;
+                        any_changed = true;
+                    }
+                }
+                (any_changed, st.is_playing || st.is_buffering)
+            };
+            if sync_mpris || changed {
+                self.push_mpris_now().await;
+            }
+            let manifest_pending = self.retry_remote_manifest_if_needed();
+            self.sync_live_activity();
+            return active || manifest_pending;
+        }
+
         let snap = self.audio.snapshot();
         let gapless_next = self.audio.take_gapless_switch();
         let gapless_switched = gapless_next.is_some();
@@ -210,8 +266,11 @@ impl PlayerCore {
             let pos_changed = snap_matches_current
                 && !load_busy
                 && (st.position_secs - snap.position_secs).abs() > 1e-6;
+            let slew_active = self
+                .clock_sync_slew_active
+                .load(std::sync::atomic::Ordering::Acquire);
             let speed_changed = snap.track_id.is_some()
-                && ((st.playback_speed - snap.speed).abs() > 1e-5
+                && ((!slew_active && (st.playback_speed - snap.speed).abs() > 1e-5)
                     || (st.pitch_semitones - snap.pitch_semitones).abs() > 1e-5);
             let dur_changed = snap_matches_current
                 && snap.duration_secs > 0.0
@@ -294,7 +353,12 @@ impl PlayerCore {
                 st.position_secs = snap.position_secs;
             }
             if snap.track_id.is_some() {
-                st.playback_speed = snap.speed;
+                if !self
+                    .clock_sync_slew_active
+                    .load(std::sync::atomic::Ordering::Acquire)
+                {
+                    st.playback_speed = snap.speed;
+                }
                 st.pitch_semitones = snap.pitch_semitones;
             }
             if snap_matches_current && snap.duration_secs > 0.0 && !load_busy {
@@ -353,6 +417,25 @@ impl PlayerCore {
                             && enriched != st.quality_badge {
                                 st.quality_badge = enriched;
                             }
+        }
+
+        let pending_clock = self.clock_sync_target.read().clone();
+        if !load_busy
+            && !snap.is_buffering
+            && snap.is_playing
+            && snap
+                .track_id
+                .as_deref()
+                .is_some_and(|sid| self.state.read().current_track.as_ref().is_some_and(|t| t.id == sid))
+            && let Some(target_clock) = pending_clock
+        {
+            let action = self.apply_clock_sync_action(&target_clock).await;
+            if matches!(action, ClockSyncAction::Noop | ClockSyncAction::Snap { .. }) {
+                let mut slot = self.clock_sync_target.write();
+                if slot.as_ref() == Some(&target_clock) {
+                    *slot = None;
+                }
+            }
         }
 
         // A–B Loop check (module-gated, lightweight seek + 300ms debounce, no disk flush)
@@ -699,6 +782,34 @@ impl PlayerCore {
                 self.push_mpris_now().await;
             }
         }
+        if transition_sync || gapless_switched || finished_now {
+            self.publish_connect_state();
+            if gapless_switched {
+                self.publish_connect_queue_window();
+            }
+        } else {
+            if self
+                .connect_window_dirty
+                .load(std::sync::atomic::Ordering::Acquire)
+            {
+                let due = self
+                    .last_connect_window_pub
+                    .lock()
+                    .is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(400));
+                if due {
+                    self.publish_connect_queue_window();
+                }
+            }
+            if snap.is_playing {
+                let clock_due = self
+                    .last_connect_clock_pub
+                    .lock()
+                    .is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(2));
+                if clock_due {
+                    self.publish_connect_clock();
+                }
+            }
+        }
         self.sync_live_activity();
         snap.is_playing
             || snap.is_buffering
@@ -707,6 +818,9 @@ impl PlayerCore {
             || gapless_switched
             || finished_now
             || (sleep_mod_on && sleep_end.is_some())
+            || self
+                .connect_window_dirty
+                .load(std::sync::atomic::Ordering::Acquire)
     }
 
     pub async fn push_mpris_now(&self) {
@@ -1320,6 +1434,1822 @@ impl PlayerCore {
         self.push_mpris_now().await;
         self.tick_wake.notify_one();
     }
+
+    // ─────────────────────────── Noctune Connect v2 Facade & Bridge ───────────────────────────
+
+    pub fn connect_engine(&self) -> &ConnectEngine {
+        &self.connect
+    }
+
+    pub fn playback_target(&self) -> PlaybackTarget {
+        self.connect.playback_target()
+    }
+
+    pub fn connect_snapshot(&self) -> ConnectUiSnapshot {
+        self.connect.snapshot()
+    }
+
+    pub fn connect_config(&self) -> ConnectConfig {
+        self.connect.config()
+    }
+
+    pub fn connect_set_config(&self, config: ConnectConfig) {
+        {
+            let mut st = self.state.write();
+            st.connect.enabled = config.enabled;
+            st.connect.relay_mode = config.relay_mode;
+            st.connect.coordinator_url = config.effective_coordinator_url();
+            st.connect.private_relay_url = config.private_relay_url.clone();
+            if !config.device_name.trim().is_empty() {
+                st.connect.self_device_name = config.device_name.clone();
+            }
+        }
+        self.connect.update_config(config);
+    }
+
+    pub fn connect_derive_from_sync(&self) {
+        let sync = {
+            let cfg = self.sync_config.read().clone();
+            if cfg.is_configured() {
+                cfg
+            } else {
+                CloudSyncConfig::load()
+            }
+        };
+        self.connect.derive_room_from_cloud_sync(sync);
+    }
+
+    pub fn connect_create_spake2_code(&self) {
+        self.connect.create_spake2_code();
+    }
+
+    pub fn connect_cancel_spake2_code(&self) {
+        self.connect.cancel_spake2_code();
+    }
+
+    pub fn connect_join_spake2_code(&self, code: String) {
+        self.connect.join_spake2_code(code);
+    }
+
+    pub fn connect_pair_qr_uri(&self, uri: String) {
+        self.connect.pair_with_uri(uri);
+    }
+
+    pub fn connect_refresh_qr(&self) {
+        self.connect.refresh_pairing_qr();
+    }
+
+    pub fn connect_transfer_to(&self, target_device_id: String) {
+        self.record_user_action();
+        self.connect.transfer_playback(target_device_id);
+    }
+
+    pub fn connect_listen_here(&self) {
+        self.record_user_action();
+        self.connect.listen_here();
+    }
+
+    pub fn connect_revoke_device(&self, target_device_id: String) {
+        self.connect.revoke_device(target_device_id);
+    }
+
+    pub fn connect_set_active_volume(&self, volume: f32) {
+        let v = volume.clamp(0.0, 1.0);
+        if self.playback_target().is_remote() {
+            {
+                let mut st = self.state.write();
+                st.connect.active_device_volume = v;
+                if v > 0.0 {
+                    st.connect.active_device_muted = false;
+                }
+            }
+            self.send_remote_cmd(RemotePlaybackCmd::SetVolume { volume: v });
+        } else {
+            self.set_volume_local(v);
+        }
+    }
+
+    pub fn connect_set_active_muted(&self, muted: bool) {
+        if self.playback_target().is_remote() {
+            self.state.write().connect.active_device_muted = muted;
+            self.send_remote_cmd(RemotePlaybackCmd::SetMuted { muted });
+        } else {
+            self.set_muted_local(muted);
+        }
+    }
+
+    pub fn on_mobile_background(&self) {
+        self.app_in_background
+            .store(true, std::sync::atomic::Ordering::Release);
+        let is_local_playing = self.playback_target().is_local() && self.state.read().is_playing;
+        self.connect.set_backgrounded(true, is_local_playing);
+    }
+
+    pub fn on_mobile_foreground(&self) {
+        self.app_in_background
+            .store(false, std::sync::atomic::Ordering::Release);
+        let is_local_playing = self.playback_target().is_local() && self.state.read().is_playing;
+        self.connect.set_backgrounded(false, is_local_playing);
+        self.tick_wake.notify_one();
+    }
+
+    pub(crate) fn notify_connect_background_pause_check(&self) {
+        if self
+            .app_in_background
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            self.connect.set_backgrounded(true, false);
+        }
+    }
+
+    pub(crate) fn send_remote_cmd(&self, cmd: RemotePlaybackCmd) {
+        self.record_user_action();
+        self.connect.send_remote_command(cmd);
+    }
+
+    pub(crate) fn build_connect_local_state(&self) -> ConnectLocalState {
+        let snap = self.audio.snapshot();
+        let pos_ms = (self.live_position_secs().max(0.0) * 1000.0).round() as u64;
+        let last_user_action_ms = self
+            .last_user_action_ms
+            .load(std::sync::atomic::Ordering::Acquire);
+        let mut st = self.state.write();
+        st.ensure_queue_item_ids_sync();
+        let active_item_id = st.active_queue_item_id();
+        let dj_next_item_id = if snap.dj_mixing {
+            snap.dj_next_track_id.as_deref().and_then(|nid| {
+                st.queue
+                    .iter()
+                    .zip(st.queue_item_ids.iter())
+                    .find(|(t, _)| t.id == nid)
+                    .map(|(_, &qid)| qid)
+            })
+        } else {
+            None
+        };
+        let context = build_playback_context(&st, &self.active_playback_context.read());
+        ConnectLocalState {
+            is_playing: st.is_playing,
+            is_buffering: st.is_buffering,
+            position_ms: pos_ms,
+            speed_pitch: if st.playback_speed.is_finite() && st.playback_speed > 0.0 {
+                st.playback_speed
+            } else {
+                1.0
+            },
+            dj_enabled: st.dj_enabled,
+            dj_mixing: snap.dj_mixing,
+            dj_next_item_id,
+            dj_mix_progress: snap.dj_mix_progress,
+            volume: st.volume,
+            muted: st.muted,
+            shuffle: st.shuffle,
+            smart_shuffle: st.smart_shuffle,
+            repeat: repeat_to_wire(st.repeat),
+            queue_rev: st.queue_revision,
+            active_item_id,
+            current_track: st.current_track.as_ref().map(track_to_compact),
+            context,
+            last_user_action_ms,
+        }
+    }
+
+    pub(crate) fn publish_connect_state(&self) {
+        if self.playback_target().is_remote() {
+            return;
+        }
+        let local_state = self.build_connect_local_state();
+        let should_auto_claim = local_state.is_playing && {
+            let snap = self.connect.snapshot();
+            snap.connected && snap.active_device_id.is_none() && self.connect.playback_epoch() == 0
+        };
+        *self.last_connect_state_pub.lock() = Some(Instant::now());
+        *self.last_connect_clock_pub.lock() = Some(Instant::now());
+        self.connect.update_local_state(local_state);
+        if should_auto_claim {
+            self.connect.listen_here();
+        }
+    }
+
+    pub(crate) fn publish_connect_clock(&self) {
+        if self.playback_target().is_remote() || !self.connect.is_connected() {
+            return;
+        }
+        let local_state = self.build_connect_local_state();
+        let clock = local_state.to_playback_clock(self.connect.now_server_ms());
+        *self.last_connect_clock_pub.lock() = Some(Instant::now());
+        self.connect.publish_clock_sync(clock);
+    }
+
+    pub(crate) fn build_connect_queue_manifest_and_window(
+        &self,
+    ) -> (QueueManifest, QueueWindow) {
+        let mut st = self.state.write();
+        st.ensure_queue_item_ids_sync();
+        let items: Vec<QueueItemRef> = st
+            .queue_item_ids
+            .iter()
+            .zip(st.queue.iter())
+            .map(|(&qid, tr)| QueueItemRef {
+                queue_item_id: qid,
+                track_id: tr.id.clone(),
+            })
+            .collect();
+        let active_item_id = st.active_queue_item_id();
+        let shuffle_order = st.shuffle.then(|| st.queue_item_ids.clone());
+        let context = build_playback_context(&st, &self.active_playback_context.read());
+        let manifest = QueueManifest {
+            queue_rev: st.queue_revision,
+            items,
+            active_item_id,
+            shuffle_order,
+            repeat: repeat_to_wire(st.repeat),
+            context,
+            ai_injected_ids: st.ai_injected_ids.iter().cloned().collect(),
+        };
+
+        let len = st.queue.len();
+        let win_tracks = if len == 0 {
+            Vec::new()
+        } else {
+            let idx = st.queue_index.min(len - 1);
+            let start = idx.saturating_sub(noctune_connect_proto::QUEUE_WINDOW_BEFORE);
+            let end = (idx + noctune_connect_proto::QUEUE_WINDOW_AFTER + 1).min(len);
+            (start..end)
+                .map(|i| QueueWindowTrack {
+                    queue_item_id: st.queue_item_ids[i],
+                    track: track_to_compact(&st.queue[i]),
+                })
+                .collect()
+        };
+        let window = QueueWindow {
+            queue_rev: st.queue_revision,
+            center_item_id: active_item_id,
+            tracks: win_tracks,
+        };
+        (manifest, window)
+    }
+
+    pub(crate) fn publish_connect_queue_manifest(&self) {
+        if self.playback_target().is_remote() || !self.connect.is_connected() {
+            return;
+        }
+        let (manifest, window) = self.build_connect_queue_manifest_and_window();
+        let now = Instant::now();
+        *self.last_connect_manifest_pub.lock() = Some((manifest.queue_rev, now));
+        *self.last_connect_window_pub.lock() = Some(now);
+        self.connect_window_dirty
+            .store(false, std::sync::atomic::Ordering::Release);
+        self.connect.publish_queue_manifest(manifest, Some(window));
+    }
+
+    pub(crate) fn publish_connect_queue_window(&self) {
+        if self.playback_target().is_remote() || !self.connect.is_connected() {
+            return;
+        }
+        const WINDOW_COOLDOWN: std::time::Duration = std::time::Duration::from_millis(400);
+        let now = Instant::now();
+        {
+            let mut last = self.last_connect_window_pub.lock();
+            if last.is_some_and(|t| now.saturating_duration_since(t) < WINDOW_COOLDOWN) {
+                self.connect_window_dirty
+                    .store(true, std::sync::atomic::Ordering::Release);
+                drop(last);
+                self.tick_wake.notify_one();
+                return;
+            }
+            *last = Some(now);
+        }
+        self.connect_window_dirty
+            .store(false, std::sync::atomic::Ordering::Release);
+        let (_, window) = self.build_connect_queue_manifest_and_window();
+        self.connect.publish_queue_window(window);
+    }
+
+    pub(crate) fn reset_remote_manifest_sync(&self) {
+        *self.remote_manifest_sync.lock() = crate::RemoteManifestSyncState::default();
+    }
+
+    pub(crate) fn maybe_request_remote_manifest(&self, target_rev: u64) {
+        if !self.playback_target().is_remote() || target_rev == 0 {
+            return;
+        }
+        let cur_rev = self
+            .remote_manifest
+            .read()
+            .as_ref()
+            .map(|m| m.queue_rev)
+            .unwrap_or(0);
+        if cur_rev >= target_rev {
+            let mut sync = self.remote_manifest_sync.lock();
+            if sync.expected_rev <= cur_rev {
+                *sync = crate::RemoteManifestSyncState::default();
+            }
+            return;
+        }
+        const MANIFEST_NEW_REV_COOLDOWN: std::time::Duration =
+            std::time::Duration::from_millis(120);
+        const MANIFEST_RETRY_COOLDOWN: std::time::Duration =
+            std::time::Duration::from_millis(600);
+        let now = Instant::now();
+        let req_rev = {
+            let mut sync = self.remote_manifest_sync.lock();
+            sync.expected_rev = sync.expected_rev.max(target_rev);
+            let should_send = match sync.last_requested_at {
+                None => true,
+                Some(at) => {
+                    let elapsed = now.saturating_duration_since(at);
+                    (sync.expected_rev > sync.last_requested_rev
+                        && elapsed >= MANIFEST_NEW_REV_COOLDOWN)
+                        || elapsed >= MANIFEST_RETRY_COOLDOWN
+                }
+            };
+            if !should_send {
+                return;
+            }
+            sync.last_requested_rev = sync.expected_rev;
+            sync.last_requested_at = Some(now);
+            sync.expected_rev
+        };
+        self.connect.request_queue_manifest(req_rev);
+        self.tick_wake.notify_one();
+    }
+
+    pub(crate) fn retry_remote_manifest_if_needed(&self) -> bool {
+        if !self.playback_target().is_remote() {
+            return false;
+        }
+        let expected_rev = self.remote_manifest_sync.lock().expected_rev;
+        if expected_rev == 0 {
+            return false;
+        }
+        let cur_rev = self
+            .remote_manifest
+            .read()
+            .as_ref()
+            .map(|m| m.queue_rev)
+            .unwrap_or(0);
+        if cur_rev >= expected_rev {
+            let mut sync = self.remote_manifest_sync.lock();
+            if sync.expected_rev <= cur_rev {
+                *sync = crate::RemoteManifestSyncState::default();
+            }
+            return false;
+        }
+        self.maybe_request_remote_manifest(expected_rev);
+        true
+    }
+
+    pub(crate) fn publish_connect_queue_delta(&self, delta: QueueDelta) {
+        if self.playback_target().is_remote() || !self.connect.is_connected() {
+            return;
+        }
+        self.connect.publish_queue_delta(delta);
+    }
+
+    /// Lazily hydrate out-of-window placeholder tracks in `st.queue[range]` via `NoctuneApiClient::get_tracks`.
+    pub fn hydrate_queue_range(self: &Arc<Self>, range: std::ops::Range<usize>) {
+        let Some(cli) = self.client() else {
+            return;
+        };
+        let ids_to_fetch: Vec<String> = {
+            let st = self.state.read();
+            let len = st.queue.len();
+            if len == 0 || range.start >= len {
+                return;
+            }
+            let start = range.start;
+            let end = range.end.min(len);
+            let mut inf = self.hydrated_inflight.write();
+            let mut unique = Vec::new();
+            let mut seen = HashSet::new();
+            for tr in &st.queue[start..end] {
+                if tr.is_placeholder()
+                    && !tr.id.is_empty()
+                    && !inf.contains(&tr.id)
+                    && seen.insert(tr.id.clone())
+                {
+                    inf.insert(tr.id.clone());
+                    unique.push(tr.id.clone());
+                }
+            }
+            unique
+        };
+        if ids_to_fetch.is_empty() {
+            return;
+        }
+        let me = self.clone();
+        self.rt_handle.spawn(async move {
+            for chunk in ids_to_fetch.chunks(100) {
+                let chunk_vec: Vec<String> = chunk.to_vec();
+                let res = cli.get_tracks(&chunk_vec).await;
+                {
+                    let mut inf = me.hydrated_inflight.write();
+                    for id in &chunk_vec {
+                        inf.remove(id);
+                    }
+                }
+                if let Ok(resolved) = res
+                    && !resolved.is_empty()
+                {
+                    let by_id: HashMap<String, Track> = resolved
+                        .into_iter()
+                        .map(|t| (t.id.clone(), t))
+                        .collect();
+                    let mut changed = false;
+                    {
+                        let mut st = me.state.write();
+                        for qtr in &mut st.queue {
+                            if qtr.is_placeholder()
+                                && let Some(full) = by_id.get(&qtr.id)
+                            {
+                                *qtr = full.clone();
+                                changed = true;
+                            }
+                        }
+                        if let Some(ref mut cur) = st.current_track
+                            && cur.is_placeholder()
+                            && let Some(full) = by_id.get(&cur.id)
+                        {
+                            *cur = full.clone();
+                            st.duration_secs = cur.duration_secs();
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        me.tick_wake.notify_one();
+                        me.emit(CoreNotification::LibraryUpdated);
+                    }
+                }
+            }
+        });
+    }
+
+    pub(crate) fn spawn_background_offwindow_hydration(self: &Arc<Self>) {
+        if self.client().is_none() {
+            return;
+        }
+        let me = self.clone();
+        self.rt_handle.spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            let len = me.state.read().queue.len();
+            let mut start = 0usize;
+            while start < len {
+                let end = (start + 100).min(len);
+                me.hydrate_queue_range(start..end);
+                start = end;
+                tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+            }
+        });
+    }
+
+    pub(crate) async fn handle_connect_event(self: &Arc<Self>, ev: ConnectEngineEvent) {
+        match ev {
+            ConnectEngineEvent::SnapshotChanged(snap) => {
+                let prev_active = {
+                    let mut st = self.state.write();
+                    let prev = st.connect.active_device_id.clone();
+                    st.connect = snap.clone();
+                    prev
+                };
+                if prev_active.is_some() && prev_active != snap.active_device_id {
+                    *self.remote_manifest.write() = None;
+                    *self.remote_manifest_sender.write() = None;
+                    self.reset_remote_manifest_sync();
+                }
+                self.emit(CoreNotification::ConnectUpdated(snap));
+                self.tick_wake.notify_one();
+            }
+            ConnectEngineEvent::PrepareTransferPlayback {
+                transfer_id,
+                expected_playback_epoch: _,
+                state,
+            } => {
+                let me = self.clone();
+                self.rt_handle.spawn(async move {
+                    me.prepare_transfer_playback(transfer_id, state).await;
+                });
+            }
+            ConnectEngineEvent::FreezeAndYield {
+                transfer_id,
+                expected_playback_epoch: _,
+                new_target_device_id: _,
+                new_target_device_name: _,
+            } => {
+                let exact_pos_ms = (self.live_position_secs().max(0.0) * 1000.0).round() as u64;
+                self.pause_for_handoff(Some(exact_pos_ms as f64 / 1000.0));
+                self.connect.send_yield_ack(transfer_id, exact_pos_ms);
+                self.tick_wake.notify_one();
+            }
+            ConnectEngineEvent::PauseAndYield { .. }
+            | ConnectEngineEvent::SelfFencePause { .. } => {
+                let pos_secs = self.live_position_secs().max(0.0);
+                self.pause_for_handoff(Some(pos_secs));
+                self.tick_wake.notify_one();
+            }
+            ConnectEngineEvent::TransferCommitted {
+                transfer_id,
+                new_playback_epoch: _,
+                start_pos_ms,
+                projected_pos_ms,
+            } => {
+                let me = self.clone();
+                self.rt_handle.spawn(async move {
+                    me.commit_transfer_start(transfer_id, start_pos_ms, projected_pos_ms)
+                        .await;
+                });
+            }
+            ConnectEngineEvent::TransferAborted {
+                transfer_id,
+                reason: _,
+            } => {
+                let mut prep = self.prepared_transfer.write();
+                if prep.as_ref().is_some_and(|p| p.transfer_id == transfer_id) {
+                    *prep = None;
+                }
+            }
+            ConnectEngineEvent::RemoteStateUpdated(view) => {
+                self.apply_remote_state_view(&view);
+            }
+            ConnectEngineEvent::RemoteClockUpdated {
+                clock,
+                projected_pos_ms,
+            } => {
+                if self.playback_target().is_remote() {
+                    let mut st = self.state.write();
+                    let mut pos = projected_pos_ms as f64 / 1000.0;
+                    if st.duration_secs.is_finite() && st.duration_secs > 0.0 {
+                        pos = pos.clamp(0.0, st.duration_secs);
+                    }
+                    st.position_secs = pos;
+                    st.is_playing = matches!(
+                        clock.state,
+                        ClockState::Playing | ClockState::DjTransition { .. }
+                    );
+                    st.is_buffering = matches!(clock.state, ClockState::Buffering);
+                    if clock.rate > 0.0 {
+                        st.playback_speed = clock.rate;
+                    }
+                }
+                self.tick_wake.notify_one();
+            }
+            ConnectEngineEvent::RemoteQueueManifestReceived(manifest) => {
+                self.apply_remote_queue_manifest(manifest);
+            }
+            ConnectEngineEvent::RemoteQueueWindowReceived(window) => {
+                self.apply_remote_queue_window(window);
+            }
+            ConnectEngineEvent::RemoteQueueDeltaReceived(delta) => {
+                self.apply_remote_queue_delta(delta);
+            }
+            ConnectEngineEvent::RequestLocalQueueManifest { expected_rev: _ } => {
+                if self.playback_target().is_local() {
+                    const MANIFEST_REPLY_COOLDOWN: std::time::Duration =
+                        std::time::Duration::from_millis(400);
+                    let cur_rev = self.state.read().queue_revision;
+                    let recently_sent = self.last_connect_manifest_pub.lock().is_some_and(
+                        |(sent_rev, at)| {
+                            sent_rev >= cur_rev && at.elapsed() < MANIFEST_REPLY_COOLDOWN
+                        },
+                    );
+                    if !recently_sent {
+                        self.publish_connect_state();
+                        self.publish_connect_queue_manifest();
+                    }
+                }
+            }
+            ConnectEngineEvent::ExecuteRemoteCommand {
+                sender_device_id: _,
+                command,
+            } => {
+                let _ = self.connect_remote_cmd_tx.send(command);
+            }
+            ConnectEngineEvent::Toast(msg) | ConnectEngineEvent::Error(msg) => {
+                self.emit(CoreNotification::Toast(msg));
+            }
+        }
+    }
+
+    pub(crate) fn clear_clock_sync_state_only(&self) {
+        *self.clock_sync_target.write() = None;
+        self.clock_sync_slew_active
+            .store(false, std::sync::atomic::Ordering::Release);
+        *self.clock_sync_base_speed.write() = None;
+    }
+
+    pub(crate) fn cancel_clock_sync(&self) {
+        *self.clock_sync_target.write() = None;
+        self.clock_sync_slew_active
+            .store(false, std::sync::atomic::Ordering::Release);
+        if let Some(base_speed) = self.clock_sync_base_speed.write().take() {
+            let pitch = {
+                let mut st = self.state.write();
+                st.playback_speed = base_speed;
+                st.pitch_semitones
+            };
+            self.audio.send(AudioCommand::SetSpeedPitch {
+                speed: base_speed,
+                pitch_semitones: pitch,
+            });
+        }
+    }
+
+    pub(crate) async fn apply_clock_sync_action(
+        &self,
+        target_clock: &PlaybackClock,
+    ) -> ClockSyncAction {
+        let local_pos_ms = (self.live_position_secs().max(0.0) * 1000.0).round() as u64;
+        let now_server_ms = self.connect.now_server_ms();
+        let action = target_clock.sync_action(local_pos_ms, now_server_ms);
+        match action {
+            ClockSyncAction::Noop => {
+                self.clock_sync_slew_active
+                    .store(false, std::sync::atomic::Ordering::Release);
+                if let Some(base_speed) = self.clock_sync_base_speed.write().take() {
+                    let pitch = {
+                        let mut st = self.state.write();
+                        st.playback_speed = base_speed;
+                        st.pitch_semitones
+                    };
+                    self.audio.send(AudioCommand::SetSpeedPitch {
+                        speed: base_speed,
+                        pitch_semitones: pitch,
+                    });
+                }
+            }
+            ClockSyncAction::Slew { rate_factor } => {
+                let (base_speed, pitch) = {
+                    let st = self.state.read();
+                    let mut slot = self.clock_sync_base_speed.write();
+                    let base = *slot.get_or_insert_with(|| {
+                        if st.playback_speed.is_finite() && st.playback_speed > 0.0 {
+                            st.playback_speed.clamp(0.5, 2.0)
+                        } else {
+                            1.0
+                        }
+                    });
+                    (base, st.pitch_semitones)
+                };
+                let slewed = (base_speed * rate_factor).clamp(0.5, 2.0);
+                self.clock_sync_slew_active
+                    .store(true, std::sync::atomic::Ordering::Release);
+                self.audio.send(AudioCommand::SetSpeedPitch {
+                    speed: slewed,
+                    pitch_semitones: pitch,
+                });
+            }
+            ClockSyncAction::Snap { target_pos_ms } => {
+                self.clock_sync_slew_active
+                    .store(false, std::sync::atomic::Ordering::Release);
+                if let Some(base_speed) = self.clock_sync_base_speed.write().take() {
+                    let pitch = {
+                        let mut st = self.state.write();
+                        st.playback_speed = base_speed;
+                        st.pitch_semitones
+                    };
+                    self.audio.send(AudioCommand::SetSpeedPitch {
+                        speed: base_speed,
+                        pitch_semitones: pitch,
+                    });
+                }
+                *self.clock_sync_target.write() = None;
+                self.seek_secs_internal(target_pos_ms as f64 / 1000.0).await;
+            }
+        }
+        action
+    }
+
+    fn pause_for_handoff(&self, exact_pos_secs: Option<f64>) {
+        self.cancel_clock_sync();
+        self.load_generation
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        self.play_generation
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        self.clear_preload_sync();
+        self.audio.send(AudioCommand::SetPlaying(false));
+        {
+            let mut st = self.state.write();
+            st.is_playing = false;
+            st.is_buffering = false;
+            if let Some(p) = exact_pos_secs {
+                st.position_secs = p;
+            }
+        }
+        noctune_os_media::mobile_bridge::notify_playback_service_if_alive();
+        self.save_session_at(exact_pos_secs);
+        self.notify_connect_background_pause_check();
+    }
+
+    async fn prepare_transfer_playback(
+        self: &Arc<Self>,
+        transfer_id: u64,
+        state: Option<RemoteStateView>,
+    ) {
+        let target_track = state
+            .as_ref()
+            .and_then(|s| s.current_track.as_ref())
+            .map(compact_to_track)
+            .or_else(|| self.state.read().current_track.clone());
+
+        let Some(track) = target_track else {
+            *self.prepared_transfer.write() = None;
+            self.connect.confirm_transfer_ready(transfer_id);
+            return;
+        };
+
+        match self.resolve_track_request(&track, false).await {
+            Ok((req, badge, uncensor_badge)) => {
+                *self.prepared_transfer.write() = Some(PreparedTransfer {
+                    transfer_id,
+                    track,
+                    req,
+                    badge,
+                    uncensor_badge,
+                    state,
+                });
+                self.connect.confirm_transfer_ready(transfer_id);
+            }
+            Err(err) => {
+                *self.prepared_transfer.write() = None;
+                self.connect
+                    .abort_transfer_prepare(transfer_id, format!("track_resolve_failed: {err}"));
+            }
+        }
+    }
+
+    async fn commit_transfer_start(
+        self: &Arc<Self>,
+        transfer_id: u64,
+        start_pos_ms: Option<u64>,
+        projected_pos_ms: Option<u64>,
+    ) {
+        *self.remote_manifest.write() = None;
+        *self.remote_manifest_sender.write() = None;
+        self.reset_remote_manifest_sync();
+        *self.pending_remote_play_manifest.write() = None;
+
+        if transfer_id == 0 {
+            let (cur_id, cur_playing, base_speed) = {
+                let st = self.state.read();
+                let spd = if st.playback_speed.is_finite() && st.playback_speed > 0.0 {
+                    st.playback_speed.clamp(0.5, 2.0)
+                } else {
+                    1.0
+                };
+                (
+                    st.current_track.as_ref().map(|t| t.id.clone()),
+                    st.is_playing,
+                    spd,
+                )
+            };
+            let audio_snap = self.audio.snapshot();
+            if cur_id
+                .as_deref()
+                .is_some_and(|cid| audio_snap.track_id.as_deref() == Some(cid))
+            {
+                if !cur_playing || !audio_snap.is_playing {
+                    self.audio.send(AudioCommand::SetPlaying(true));
+                    self.state.write().is_playing = true;
+                }
+                if let Some(target_ms) = start_pos_ms.or(projected_pos_ms) {
+                    let target_clock = PlaybackClock::new(
+                        target_ms,
+                        self.connect.now_server_ms(),
+                        base_speed,
+                        ClockState::Playing,
+                    );
+                    let action = self.apply_clock_sync_action(&target_clock).await;
+                    if matches!(action, ClockSyncAction::Slew { .. }) {
+                        *self.clock_sync_target.write() = Some(target_clock);
+                    }
+                }
+                self.publish_connect_state();
+                self.publish_connect_queue_manifest();
+                self.tick_wake.notify_one();
+                return;
+            }
+        }
+
+        let prep = {
+            let mut slot = self.prepared_transfer.write();
+            if slot.as_ref().is_some_and(|p| p.transfer_id == transfer_id) {
+                slot.take()
+            } else {
+                None
+            }
+        };
+
+        let target_pos_secs = start_pos_ms
+            .or(projected_pos_ms)
+            .map(|ms| ms as f64 / 1000.0);
+
+        if let Some(prep) = prep {
+            let mut should_play = true;
+            if let Some(ref view) = prep.state {
+                should_play = !matches!(view.clock.state, ClockState::Paused);
+                self.apply_transfer_metadata_preserve_local_settings(view);
+            }
+            let pos = target_pos_secs.unwrap_or_else(|| {
+                prep.state
+                    .as_ref()
+                    .map(|v| {
+                        v.clock.project_pos_ms(self.connect.now_server_ms()) as f64 / 1000.0
+                    })
+                    .unwrap_or(0.0)
+            });
+
+            let my_load_gen = self
+                .load_generation
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+                + 1;
+            self.play_generation
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+
+            let mut req = prep.req;
+            let dur = prep.track.duration_secs();
+            let clamped_pos = if dur > 1.0 {
+                pos.clamp(0.0, (dur - 0.5).max(0.0))
+            } else {
+                pos.max(0.0)
+            };
+            req.start_playing = should_play;
+            req.start_position_secs = clamped_pos;
+
+            let audio_load_gen = self.audio.prepare_track_switch();
+            {
+                let mut st = self.state.write();
+                if self
+                    .load_generation
+                    .load(std::sync::atomic::Ordering::Acquire)
+                    != my_load_gen
+                {
+                    return;
+                }
+                let matched_by_item = prep
+                    .state
+                    .as_ref()
+                    .and_then(|s| s.active_item_id)
+                    .and_then(|aid| st.queue_item_ids.iter().position(|&id| id == aid));
+                if let Some(found_idx) = matched_by_item
+                    .or_else(|| st.queue.iter().position(|t| t.id == prep.track.id))
+                {
+                    st.queue_index = found_idx;
+                    if st.queue[found_idx].is_placeholder() {
+                        st.queue[found_idx] = prep.track.clone();
+                    }
+                } else if st.queue.is_empty() {
+                    st.set_queue_with_fresh_ids(vec![prep.track.clone()]);
+                    st.queue_index = 0;
+                    st.queue_revision = st.queue_revision.wrapping_add(1);
+                }
+                st.current_track = Some(prep.track.clone());
+                st.duration_secs = dur;
+                st.position_secs = clamped_pos;
+                st.is_playing = should_play;
+                st.is_buffering = should_play;
+                st.quality_badge = prep.badge;
+                st.current_track_uncensor_badge = prep.uncensor_badge;
+                st.last_error = None;
+                st.current_cover_path = prep
+                    .track
+                    .cover_url(300)
+                    .and_then(|u| self.cover_map.read().get(&u).cloned());
+            }
+
+            if let Some(cover_url) = prep.track.cover_url(300) {
+                self.request_cover(cover_url);
+            }
+            let req_copy = req.clone();
+            let is_network = matches!(req_copy.media, TrackMediaInput::EncrawUrl { .. });
+            if !self.audio.load_track_for_switch(req, audio_load_gen) {
+                return;
+            }
+            self.current_track_gen
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            self.kill_neural_worker();
+            self.spawn_dj_analyze(&req_copy);
+            *self.active_track_req.write() = Some(req_copy);
+            *self.next_track_req.write() = None;
+            if should_play {
+                let target_ms = (clamped_pos * 1000.0).round().max(0.0) as u64;
+                let base_speed = {
+                    let s = self.state.read().playback_speed;
+                    if s.is_finite() && s > 0.0 {
+                        s.clamp(0.5, 2.0)
+                    } else {
+                        1.0
+                    }
+                };
+                *self.clock_sync_target.write() = Some(PlaybackClock::new(
+                    target_ms,
+                    self.connect.now_server_ms(),
+                    base_speed,
+                    ClockState::Playing,
+                ));
+                noctune_os_media::mobile_bridge::request_playback_service_start();
+            } else {
+                self.cancel_clock_sync();
+            }
+            self.save_session_at(Some(clamped_pos));
+            self.trigger_dynamic_lights_for_track(&prep.track);
+            self.broadcast_jam_state_if_host();
+            self.publish_connect_state();
+            self.publish_connect_queue_manifest();
+            self.push_mpris_now().await;
+            self.maybe_refill_rotor_bg();
+            self.maybe_preload_next().await;
+            self.spawn_lookahead_prefetch(is_network);
+            self.tick_wake.notify_one();
+            return;
+        }
+
+        let has_track = self.state.read().current_track.is_some();
+        if has_track {
+            let pos = target_pos_secs.unwrap_or_else(|| self.state.read().position_secs);
+            self.play_current_index_at(true, pos).await;
+            self.publish_connect_state();
+            self.publish_connect_queue_manifest();
+        } else {
+            self.publish_connect_state();
+        }
+    }
+
+    fn apply_transfer_metadata_preserve_local_settings(&self, view: &RemoteStateView) {
+        // Strictly NEVER overwrite local settings.quality / adaptive_quality / normalization / volume / muted!
+        *self.active_playback_context.write() = view.context.clone();
+        self.apply_playback_context_to_state(&view.context);
+        let mut st = self.state.write();
+        st.shuffle = view.shuffle;
+        st.smart_shuffle = view.smart_shuffle;
+        st.repeat = wire_to_repeat(view.repeat);
+        st.dj_enabled = view.dj_enabled;
+        if view.speed_pitch.is_finite() && view.speed_pitch > 0.0 {
+            st.playback_speed = view.speed_pitch.clamp(0.5, 2.0);
+        }
+    }
+
+    fn apply_playback_context_to_state(&self, ctx: &PlaybackContext) {
+        match ctx {
+            PlaybackContext::MyWave {
+                wave_session_id,
+                seeds,
+                mood_level,
+                energy_level,
+                filters,
+            } => {
+                if let Some(sid) = wave_session_id.as_ref().filter(|s| !s.trim().is_empty()) {
+                    *self.rotor.write() = Some(crate::RotorState {
+                        session_id: sid.clone(),
+                        batch_id: None,
+                        seeds: seeds.clone(),
+                        pending_feedbacks: Vec::new(),
+                        history_feedbacks: Vec::new(),
+                    });
+                } else {
+                    *self.rotor.write() = None;
+                }
+                let mut st = self.state.write();
+                st.wave_active = true;
+                st.wave_generative_active = false;
+                st.wave_title = filters.title.clone();
+                st.wave_seeds = seeds.clone();
+                st.wave_session_id = wave_session_id.clone();
+                st.wave_incognito = filters.incognito;
+                st.wave_ai_reduced = filters.ai_reduced;
+                st.wave_allow_explicit = filters.allow_explicit;
+                st.wave_child_safe = filters.child_safe;
+                if *mood_level > 0 {
+                    st.wave_mood_level = (*mood_level).clamp(1, 4);
+                }
+                if *energy_level > 0 {
+                    st.wave_energy_level = (*energy_level).clamp(1, 4);
+                }
+            }
+            _ => {
+                *self.rotor.write() = None;
+                let mut st = self.state.write();
+                if st.wave_active {
+                    st.wave_active = false;
+                    st.wave_generative_active = false;
+                    st.wave_title.clear();
+                    st.wave_session_id = None;
+                }
+            }
+        }
+    }
+
+    fn apply_remote_state_view(self: &Arc<Self>, view: &RemoteStateView) {
+        if view.sender_device_id == self.connect.self_device_id()
+            || self.playback_target().is_local()
+        {
+            return;
+        }
+        let sender_changed = self
+            .remote_manifest_sender
+            .read()
+            .as_deref()
+            .is_some_and(|prev| prev != view.sender_device_id.as_str());
+        if sender_changed {
+            *self.remote_manifest.write() = None;
+            *self.remote_manifest_sender.write() = None;
+            self.reset_remote_manifest_sync();
+        }
+
+        let cur_remote_rev = self
+            .remote_manifest
+            .read()
+            .as_ref()
+            .map(|m| m.queue_rev)
+            .unwrap_or(0);
+        let stale_rev = cur_remote_rev > 0 && view.queue_rev < cur_remote_rev;
+        if !stale_rev {
+            *self.active_playback_context.write() = view.context.clone();
+            self.apply_playback_context_to_state(&view.context);
+        }
+
+        let now_server_ms = self.connect.now_server_ms();
+        let projected_pos_ms = view.clock.project_pos_ms(now_server_ms);
+        let new_track = view.current_track.as_ref().map(compact_to_track);
+        let cover_to_fetch = new_track.as_ref().and_then(|t| t.cover_url(300));
+        let mut need_manifest = false;
+
+        {
+            let mut st = self.state.write();
+            st.ensure_queue_item_ids_sync();
+            st.is_playing = matches!(
+                view.clock.state,
+                ClockState::Playing | ClockState::DjTransition { .. }
+            );
+            st.is_buffering = matches!(view.clock.state, ClockState::Buffering);
+            st.playback_speed = if view.speed_pitch.is_finite() && view.speed_pitch > 0.0 {
+                view.speed_pitch.clamp(0.5, 2.0)
+            } else {
+                1.0
+            };
+            st.shuffle = view.shuffle;
+            st.smart_shuffle = view.smart_shuffle;
+            st.repeat = wire_to_repeat(view.repeat);
+            st.dj_enabled = view.dj_enabled;
+            st.connect.active_device_volume = view.volume.clamp(0.0, 1.0);
+            st.connect.active_device_muted = view.muted;
+
+            if !stale_rev {
+                if let Some(tr) = new_track {
+                    let dur = tr.duration_secs();
+                    st.duration_secs = dur;
+                    let pos = projected_pos_ms as f64 / 1000.0;
+                    st.position_secs = if dur > 0.0 { pos.clamp(0.0, dur) } else { pos };
+                    st.current_cover_path = tr
+                        .cover_url(300)
+                        .and_then(|u| self.cover_map.read().get(&u).cloned());
+                    if let Some(active_id) = view.active_item_id {
+                        if let Some(idx) = st.queue_item_ids.iter().position(|&id| id == active_id)
+                        {
+                            st.queue_index = idx;
+                            if st.queue[idx].is_placeholder() || st.queue[idx].id == tr.id {
+                                st.queue[idx] = tr.clone();
+                            }
+                        }
+                    } else if let Some(idx) = st.queue.iter().position(|q| q.id == tr.id) {
+                        st.queue_index = idx;
+                    }
+                    st.current_track = Some(tr);
+                } else {
+                    st.current_track = None;
+                    st.duration_secs = 0.0;
+                    st.position_secs = 0.0;
+                }
+            }
+
+            if view.queue_rev > cur_remote_rev {
+                need_manifest = true;
+            }
+        }
+
+        if let Some(url) = cover_to_fetch {
+            self.request_cover(url);
+        }
+        if need_manifest {
+            self.maybe_request_remote_manifest(view.queue_rev);
+        }
+        self.tick_wake.notify_one();
+    }
+
+    async fn apply_pending_remote_play_manifest(
+        self: &Arc<Self>,
+        manifest: QueueManifest,
+        pending: crate::PendingRemotePlayManifest,
+    ) {
+        let len = manifest.items.len();
+        if len == 0 {
+            return;
+        }
+        {
+            let mut st = self.state.write();
+            let mut cached_by_id: HashMap<String, Track> = HashMap::new();
+            for tr in &st.queue {
+                if !tr.is_placeholder() {
+                    cached_by_id.insert(tr.id.clone(), tr.clone());
+                }
+            }
+            if let Some(ref cur) = st.current_track
+                && !cur.is_placeholder()
+            {
+                cached_by_id.insert(cur.id.clone(), cur.clone());
+            }
+
+            let mut new_tracks = Vec::with_capacity(len);
+            let mut new_ids = Vec::with_capacity(len);
+            let mut max_id = st.next_queue_item_id;
+            for item in &manifest.items {
+                max_id = max_id.max(item.queue_item_id.saturating_add(1));
+                new_ids.push(item.queue_item_id);
+                let tr = cached_by_id
+                    .get(&item.track_id)
+                    .cloned()
+                    .unwrap_or_else(|| Track::placeholder(&item.track_id));
+                new_tracks.push(tr);
+            }
+            st.queue = new_tracks;
+            st.queue_item_ids = new_ids;
+            st.next_queue_item_id = max_id;
+            st.queue_revision = st.queue_revision.max(manifest.queue_rev).max(1);
+            if let Some(active_id) = manifest.active_item_id
+                && let Some(idx) = st.queue_item_ids.iter().position(|&id| id == active_id)
+            {
+                st.queue_index = idx;
+            } else if let Some(ref tid) = pending.active_track_id
+                && let Some(idx) = st.queue.iter().position(|t| t.id == *tid)
+            {
+                st.queue_index = idx;
+            } else if st.queue_index >= st.queue.len() {
+                st.queue_index = 0;
+            }
+            if pending.shuffle && !pending.smart_shuffle {
+                *self.unshuffled_queue.write() = Some(st.queue.clone());
+                let cur_idx = st.queue_index.min(st.queue.len().saturating_sub(1));
+                let tail_start = cur_idx + 1;
+                if tail_start + 1 < st.queue.len() {
+                    let mut x = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_nanos() as u64)
+                        .unwrap_or(7)
+                        | 1;
+                    for i in (tail_start + 1..st.queue.len()).rev() {
+                        x ^= x << 13;
+                        x ^= x >> 7;
+                        x ^= x << 17;
+                        let span = i - tail_start + 1;
+                        let j = tail_start + (x as usize) % span;
+                        st.swap_queue_tracks(i, j);
+                    }
+                }
+                st.shuffle = true;
+            }
+        }
+        if pending.smart_shuffle {
+            let hint = match &*self.active_playback_context.read() {
+                PlaybackContext::Playlist { title, .. }
+                | PlaybackContext::Album { title, .. }
+                | PlaybackContext::Artist { title, .. } => Some(title.clone()),
+                PlaybackContext::MyWave { filters, .. } if !filters.title.is_empty() => {
+                    Some(filters.title.clone())
+                }
+                PlaybackContext::Liked => Some("Мне нравится".to_string()),
+                _ => None,
+            };
+            self.inject_smart_shuffle_tracks(hint).await;
+        }
+        if pending.dj_mix {
+            let me = self.clone();
+            self.rt_handle.spawn(async move {
+                me.sort_queue_for_dj_mix().await;
+            });
+        }
+        self.publish_connect_queue_manifest();
+        self.hydrate_queue_range(0..len);
+        self.maybe_preload_next().await;
+        self.tick_wake.notify_one();
+    }
+
+    fn apply_remote_queue_manifest(self: &Arc<Self>, manifest: QueueManifest) {
+        if self.playback_target().is_local() {
+            if let Some(pending) = self.pending_remote_play_manifest.write().take() {
+                let me = self.clone();
+                self.rt_handle.spawn(async move {
+                    me.apply_pending_remote_play_manifest(manifest, pending).await;
+                });
+            }
+            return;
+        }
+        {
+            let guard = self.remote_manifest.read();
+            if let Some(cur) = guard.as_ref()
+                && cur.queue_rev > 0
+                && manifest.queue_rev <= cur.queue_rev
+            {
+                return;
+            }
+        }
+
+        *self.active_playback_context.write() = manifest.context.clone();
+        self.apply_playback_context_to_state(&manifest.context);
+        let rev = manifest.queue_rev;
+        {
+            let mut sync = self.remote_manifest_sync.lock();
+            if rev >= sync.expected_rev {
+                *sync = crate::RemoteManifestSyncState::default();
+            } else {
+                sync.last_requested_rev = sync.last_requested_rev.max(rev);
+            }
+        }
+        *self.remote_manifest.write() = Some(manifest.clone());
+        *self.remote_manifest_sender.write() = self.state.read().connect.active_device_id.clone();
+
+        {
+            let mut st = self.state.write();
+            let mut cached_by_id: HashMap<String, Track> = HashMap::new();
+            for tr in &st.queue {
+                if !tr.is_placeholder() {
+                    cached_by_id.insert(tr.id.clone(), tr.clone());
+                }
+            }
+            if let Some(ref cur) = st.current_track
+                && !cur.is_placeholder()
+            {
+                cached_by_id.insert(cur.id.clone(), cur.clone());
+            }
+
+            let mut new_tracks = Vec::with_capacity(manifest.items.len());
+            let mut new_ids = Vec::with_capacity(manifest.items.len());
+            let mut max_id = st.next_queue_item_id;
+            for item in &manifest.items {
+                max_id = max_id.max(item.queue_item_id.saturating_add(1));
+                new_ids.push(item.queue_item_id);
+                let tr = cached_by_id
+                    .get(&item.track_id)
+                    .cloned()
+                    .unwrap_or_else(|| Track::placeholder(&item.track_id));
+                new_tracks.push(tr);
+            }
+            st.queue = new_tracks;
+            st.queue_item_ids = new_ids;
+            st.next_queue_item_id = max_id;
+            st.queue_revision = manifest.queue_rev;
+            st.repeat = wire_to_repeat(manifest.repeat);
+            st.shuffle = manifest.shuffle_order.is_some();
+            st.ai_injected_ids = manifest.ai_injected_ids.into_iter().collect();
+
+            if let Some(active_id) = manifest.active_item_id
+                && let Some(idx) = st.queue_item_ids.iter().position(|&id| id == active_id)
+            {
+                st.queue_index = idx;
+                if !st.queue[idx].is_placeholder() {
+                    st.current_track = Some(st.queue[idx].clone());
+                    st.duration_secs = st.queue[idx].duration_secs();
+                }
+            } else if st.queue_index >= st.queue.len() {
+                st.queue_index = st.queue.len().saturating_sub(1);
+            }
+        }
+
+        self.spawn_background_offwindow_hydration();
+        self.tick_wake.notify_one();
+    }
+
+    fn apply_remote_queue_window(self: &Arc<Self>, window: QueueWindow) {
+        if self.playback_target().is_local() {
+            return;
+        }
+        let cur_remote_rev = self
+            .remote_manifest
+            .read()
+            .as_ref()
+            .map(|m| m.queue_rev)
+            .unwrap_or(0);
+        let stale_rev = cur_remote_rev > 0 && window.queue_rev < cur_remote_rev;
+        let mut covers = Vec::new();
+        {
+            let mut st = self.state.write();
+            st.ensure_queue_item_ids_sync();
+            let pos_by_qid: HashMap<u64, usize> = st
+                .queue_item_ids
+                .iter()
+                .enumerate()
+                .map(|(i, &qid)| (qid, i))
+                .collect();
+            for wt in window.tracks {
+                let tr = compact_to_track(&wt.track);
+                if let Some(u) = tr.cover_url(200) {
+                    covers.push(u);
+                }
+                if let Some(&idx) = pos_by_qid.get(&wt.queue_item_id)
+                    && (!stale_rev || st.queue[idx].is_placeholder())
+                {
+                    st.queue[idx] = tr.clone();
+                    if st.queue_index == idx {
+                        st.current_track = Some(tr.clone());
+                        st.duration_secs = tr.duration_secs();
+                        st.current_cover_path = tr
+                            .cover_url(300)
+                            .and_then(|u| self.cover_map.read().get(&u).cloned());
+                    }
+                }
+            }
+            if !stale_rev
+                && let Some(center_id) = window.center_item_id
+                && let Some(&idx) = pos_by_qid.get(&center_id)
+            {
+                st.queue_index = idx;
+            }
+        }
+        for url in covers {
+            self.request_cover(url);
+        }
+        self.tick_wake.notify_one();
+    }
+
+    fn apply_remote_queue_delta(self: &Arc<Self>, delta: QueueDelta) {
+        if self.playback_target().is_local() {
+            return;
+        }
+        let apply_res = {
+            let mut guard = self.remote_manifest.write();
+            match guard.as_mut() {
+                Some(manifest) => manifest.apply_delta(&delta).map(|()| manifest.clone()),
+                None => Err(noctune_connect_proto::ProtoError::QueueRevisionMismatch {
+                    expected: 0,
+                    actual: delta.base_rev,
+                }),
+            }
+        };
+        let updated_manifest = match apply_res {
+            Ok(m) => {
+                let mut sync = self.remote_manifest_sync.lock();
+                if m.queue_rev >= sync.expected_rev {
+                    *sync = crate::RemoteManifestSyncState::default();
+                }
+                m
+            }
+            Err(_) => {
+                self.maybe_request_remote_manifest(delta.new_rev);
+                return;
+            }
+        };
+
+        let mut hydrate_range_opt = None;
+        {
+            let mut st = self.state.write();
+            st.ensure_queue_item_ids_sync();
+            let mut existing_by_id: HashMap<String, Track> = HashMap::new();
+            for tr in &st.queue {
+                if !tr.is_placeholder() {
+                    existing_by_id.insert(tr.id.clone(), tr.clone());
+                }
+            }
+            match &delta.op {
+                QueueDeltaOp::InsertAfter {
+                    after_item_id,
+                    items,
+                } => {
+                    let insert_pos = match after_item_id {
+                        None => 0,
+                        Some(aid) => st
+                            .queue_item_ids
+                            .iter()
+                            .position(|&id| id == *aid)
+                            .map(|i| i + 1)
+                            .unwrap_or(st.queue.len()),
+                    };
+                    let mut inserted_placeholders = false;
+                    for (offset, item) in items.iter().enumerate() {
+                        st.next_queue_item_id =
+                            st.next_queue_item_id.max(item.queue_item_id.saturating_add(1));
+                        let tr = existing_by_id
+                            .get(&item.track_id)
+                            .cloned()
+                            .unwrap_or_else(|| {
+                                inserted_placeholders = true;
+                                Track::placeholder(&item.track_id)
+                            });
+                        let at = (insert_pos + offset).min(st.queue.len());
+                        st.queue.insert(at, tr);
+                        st.queue_item_ids.insert(at, item.queue_item_id);
+                    }
+                    if inserted_placeholders {
+                        hydrate_range_opt =
+                            Some(insert_pos..(insert_pos + items.len()).min(st.queue.len()));
+                    }
+                }
+                QueueDeltaOp::Remove { item_ids } => {
+                    let rm: HashSet<u64> = item_ids.iter().copied().collect();
+                    let old_q = std::mem::take(&mut st.queue);
+                    let old_ids = std::mem::take(&mut st.queue_item_ids);
+                    let mut new_q = Vec::with_capacity(old_q.len());
+                    let mut new_ids = Vec::with_capacity(old_ids.len());
+                    for (tr, qid) in old_q.into_iter().zip(old_ids) {
+                        if !rm.contains(&qid) {
+                            new_q.push(tr);
+                            new_ids.push(qid);
+                        }
+                    }
+                    st.queue = new_q;
+                    st.queue_item_ids = new_ids;
+                }
+                QueueDeltaOp::MoveAfter {
+                    item_id,
+                    after_item_id,
+                } => {
+                    if let Some(from_idx) = st.queue_item_ids.iter().position(|&id| id == *item_id)
+                    {
+                        let (tr, qid) = st.remove_queue_track(from_idx);
+                        let to_idx = match after_item_id {
+                            None => 0,
+                            Some(aid) => st
+                                .queue_item_ids
+                                .iter()
+                                .position(|&id| id == *aid)
+                                .map(|i| i + 1)
+                                .unwrap_or(st.queue.len()),
+                        };
+                        let qid = qid.unwrap_or(*item_id);
+                        let clamped = to_idx.min(st.queue.len());
+                        st.queue.insert(clamped, tr);
+                        st.queue_item_ids.insert(clamped, qid);
+                    }
+                }
+                QueueDeltaOp::SetActive { .. } => {}
+                QueueDeltaOp::SetShuffleOrder { shuffle_order } => {
+                    st.shuffle = shuffle_order.is_some();
+                }
+                QueueDeltaOp::SetRepeat { repeat } => {
+                    st.repeat = wire_to_repeat(*repeat);
+                }
+            }
+            st.queue_revision = updated_manifest.queue_rev;
+            if let Some(active_id) = updated_manifest.active_item_id
+                && let Some(idx) = st.queue_item_ids.iter().position(|&id| id == active_id)
+            {
+                st.queue_index = idx;
+                if !st.queue[idx].is_placeholder() {
+                    st.current_track = Some(st.queue[idx].clone());
+                    st.duration_secs = st.queue[idx].duration_secs();
+                }
+            } else if st.queue_index >= st.queue.len() {
+                st.queue_index = st.queue.len().saturating_sub(1);
+            }
+        }
+        if let Some(range) = hydrate_range_opt {
+            self.hydrate_queue_range(range);
+        }
+        self.tick_wake.notify_one();
+    }
+
+    pub(crate) async fn execute_remote_command(self: &Arc<Self>, cmd: RemotePlaybackCmd) {
+        self.record_user_action();
+        match cmd {
+            RemotePlaybackCmd::TogglePause => self.toggle_play_pause_local(),
+            RemotePlaybackCmd::Play => self.play_internal(),
+            RemotePlaybackCmd::Pause => self.pause_internal(),
+            RemotePlaybackCmd::Stop => self.stop_local(),
+            RemotePlaybackCmd::Seek { position_ms } => {
+                self.seek_secs_internal(position_ms as f64 / 1000.0).await;
+            }
+            RemotePlaybackCmd::NextTrack => {
+                self.advance_track_local(true).await;
+            }
+            RemotePlaybackCmd::PrevTrack => {
+                self.previous_track_local(true, true).await;
+            }
+            RemotePlaybackCmd::SetVolume { volume } => {
+                self.set_volume_local(volume);
+            }
+            RemotePlaybackCmd::SetMuted { muted } => {
+                self.set_muted_local(muted);
+            }
+            RemotePlaybackCmd::SetShuffle { shuffle } => {
+                self.set_shuffle_local(shuffle);
+            }
+            RemotePlaybackCmd::CycleShuffle { seed_hint } => {
+                self.cycle_shuffle_mode_local(seed_hint.map(|s| s.to_string()))
+                    .await;
+            }
+            RemotePlaybackCmd::SetRepeat { repeat } => {
+                self.set_repeat_local(wire_to_repeat(repeat));
+            }
+            RemotePlaybackCmd::PlayTrackList {
+                tracks,
+                track_ids,
+                manifest_pending,
+                start_index,
+                shuffle,
+                smart_shuffle,
+                dj_mix,
+                context,
+            } => {
+                let keep_rotor = matches!(context, PlaybackContext::MyWave { .. });
+                let (converted, eff_start) = if !track_ids.is_empty() {
+                    let len = track_ids.len();
+                    let clamped_start = start_index.min(len.saturating_sub(1));
+                    let mut full: Vec<Track> =
+                        track_ids.iter().map(|id| Track::placeholder(id)).collect();
+                    let window_tracks: Vec<Track> =
+                        tracks.iter().map(compact_to_track).collect();
+                    let win_start =
+                        clamped_start.saturating_sub(noctune_connect_proto::QUEUE_WINDOW_BEFORE);
+                    let win_end =
+                        (clamped_start + noctune_connect_proto::QUEUE_WINDOW_AFTER + 1).min(len);
+                    let mut by_id: HashMap<String, Track> =
+                        HashMap::with_capacity(window_tracks.len());
+                    let mut win_cursor = win_start;
+                    for wt in window_tracks {
+                        by_id.insert(wt.id.clone(), wt.clone());
+                        if let Some(pos) = (win_cursor..win_end).find(|&idx| full[idx].id == wt.id)
+                        {
+                            full[pos] = wt;
+                            win_cursor = pos + 1;
+                        }
+                    }
+                    for qtr in &mut full {
+                        if qtr.is_placeholder()
+                            && let Some(full_tr) = by_id.get(&qtr.id)
+                        {
+                            *qtr = full_tr.clone();
+                        }
+                    }
+                    (full, clamped_start)
+                } else {
+                    let converted: Vec<Track> = tracks.iter().map(compact_to_track).collect();
+                    let eff = start_index.min(converted.len().saturating_sub(1));
+                    (converted, eff)
+                };
+
+                let total_len = converted.len();
+                if manifest_pending {
+                    let active_tid = converted.get(eff_start).map(|t| t.id.clone());
+                    *self.pending_remote_play_manifest.write() =
+                        Some(crate::PendingRemotePlayManifest {
+                            active_track_id: active_tid,
+                            shuffle,
+                            smart_shuffle,
+                            dj_mix,
+                        });
+                } else {
+                    *self.pending_remote_play_manifest.write() = None;
+                }
+                *self.active_playback_context.write() = context.clone();
+                self.apply_playback_context_to_state(&context);
+                if dj_mix {
+                    self.play_queue_dj_mix_local(converted, eff_start).await;
+                } else if smart_shuffle {
+                    self.play_queue_smart_shuffle_local(converted, None).await;
+                } else if shuffle {
+                    self.play_queue_shuffled_local(converted).await;
+                } else {
+                    self.play_queue_opts_local(converted, eff_start, keep_rotor, false)
+                        .await;
+                }
+                if total_len > tracks.len() {
+                    self.hydrate_queue_range(0..total_len);
+                }
+            }
+            RemotePlaybackCmd::JumpToQueueItem { queue_item_id } => {
+                let idx_opt = {
+                    let mut st = self.state.write();
+                    st.ensure_queue_item_ids_sync();
+                    st.queue_item_ids
+                        .iter()
+                        .position(|&id| id == queue_item_id)
+                };
+                if let Some(idx) = idx_opt {
+                    self.jump_to_queue_index_local(idx).await;
+                }
+            }
+            RemotePlaybackCmd::AddToQueue { track, next } => {
+                let tr = compact_to_track(&track);
+                if next {
+                    self.enqueue_next_local(tr).await;
+                } else {
+                    self.enqueue_tail_local(tr);
+                }
+            }
+            RemotePlaybackCmd::RemoveFromQueue { queue_item_id } => {
+                let idx_opt = {
+                    let mut st = self.state.write();
+                    st.ensure_queue_item_ids_sync();
+                    st.queue_item_ids
+                        .iter()
+                        .position(|&id| id == queue_item_id)
+                };
+                if let Some(idx) = idx_opt {
+                    let _ = self.remove_queue_item_local(idx, None);
+                }
+            }
+            RemotePlaybackCmd::ClearUpcoming => {
+                let _ = self.clear_upcoming_queue_impl_local(None);
+            }
+            RemotePlaybackCmd::RestoreUpcoming => {
+                let saved = self.last_cleared_upcoming.write().take();
+                if let Some(upcoming) = saved {
+                    self.restore_upcoming_queue_local(upcoming);
+                }
+            }
+            RemotePlaybackCmd::MoveQueueItem {
+                item_id,
+                after_item_id,
+            } => {
+                let indices = {
+                    let mut st = self.state.write();
+                    st.ensure_queue_item_ids_sync();
+                    let min_idx = st.queue_index + 1;
+                    let from_opt = st.queue_item_ids.iter().position(|&id| id == item_id);
+                    let to_opt = match after_item_id {
+                        None => Some(min_idx),
+                        Some(aid) => st
+                            .queue_item_ids
+                            .iter()
+                            .position(|&id| id == aid)
+                            .map(|after_idx| {
+                                if let Some(from) = from_opt
+                                    && from < after_idx
+                                {
+                                    after_idx
+                                } else {
+                                    after_idx + 1
+                                }
+                            }),
+                    };
+                    from_opt.zip(to_opt)
+                };
+                if let Some((from, to)) = indices {
+                    let _ = self.move_queue_item_local(from, to);
+                }
+            }
+            RemotePlaybackCmd::SetDj {
+                enabled,
+                style,
+                set_mode,
+                transition_secs,
+                beatmatch,
+            } => {
+                self.set_dj_config_local(
+                    enabled,
+                    DjTransitionStyle::from_str_id(&style),
+                    DjSetMode::from_str_id(&set_mode),
+                    transition_secs,
+                    beatmatch,
+                )
+                .await;
+            }
+            RemotePlaybackCmd::SetSpeedPitch { speed_pitch } => {
+                let pitch = self.state.read().pitch_semitones;
+                self.set_speed_pitch_local(speed_pitch, pitch);
+            }
+            RemotePlaybackCmd::TriggerDjMix => {
+                self.trigger_dj_mix_now_local().await;
+            }
+            RemotePlaybackCmd::StartWave {
+                seeds,
+                title,
+                session_id,
+                continue_from_current,
+            } => {
+                if continue_from_current {
+                    self.continue_wave_from_current_track_local().await;
+                } else {
+                    self.start_wave_with_session_local(seeds, title, session_id)
+                        .await;
+                }
+            }
+            RemotePlaybackCmd::LikeTrack { track, liked } => {
+                let tr = compact_to_track(&track);
+                let already = self.state.read().liked_ids.contains(&tr.id);
+                if let Some(desired) = liked
+                    && already == desired
+                {
+                    return;
+                }
+                self.toggle_like_track_local(tr).await;
+            }
+        }
+        self.push_mpris_now().await;
+        self.tick_wake.notify_one();
+    }
+}
+
+pub(crate) fn track_to_compact(t: &Track) -> CompactTrackMeta {
+    CompactTrackMeta {
+        id: t.id.clone(),
+        title: t.title.clone(),
+        version: t.version.clone(),
+        artists: t
+            .artists
+            .iter()
+            .map(|a| CompactArtistMeta {
+                id: a.id.clone(),
+                name: a.name.clone(),
+            })
+            .collect(),
+        albums: t
+            .albums
+            .iter()
+            .map(|a| CompactAlbumMeta {
+                id: a.id.clone(),
+                title: a.title.clone(),
+                cover_uri: a.cover_uri.clone(),
+            })
+            .collect(),
+        duration_ms: t.duration_ms,
+        cover_uri: t.cover_uri_raw().map(str::to_string),
+        explicit: t.is_explicit(),
+        available: !t.is_unavailable(),
+        r128: t.r128.as_ref().map(|r| CompactR128 { i: r.i, tp: r.tp }),
+        canonical_track_id: t.id.clone(),
+    }
+}
+
+pub(crate) fn compact_to_track(m: &CompactTrackMeta) -> Track {
+    let canonical_id = if m.canonical_track_id.trim().is_empty() {
+        m.id.clone()
+    } else {
+        m.canonical_track_id.clone()
+    };
+    Track {
+        id: canonical_id,
+        title: m.title.clone(),
+        version: m.version.clone(),
+        duration_ms: m.duration_ms,
+        available: m.available,
+        artists: m
+            .artists
+            .iter()
+            .map(|a| Artist {
+                id: a.id.clone(),
+                name: a.name.clone(),
+                ..Default::default()
+            })
+            .collect(),
+        albums: m
+            .albums
+            .iter()
+            .map(|a| Album {
+                id: a.id.clone(),
+                title: a.title.clone(),
+                cover_uri: a.cover_uri.clone(),
+                ..Default::default()
+            })
+            .collect(),
+        cover_uri: m.cover_uri.clone(),
+        r128: m.r128.as_ref().map(|r| R128Info { i: r.i, tp: r.tp }),
+        content_warning: m.explicit.then(|| "explicit".to_string()),
+        ..Default::default()
+    }
+}
+
+pub(crate) fn repeat_to_wire(r: RepeatMode) -> RepeatModeWire {
+    match r {
+        RepeatMode::None => RepeatModeWire::None,
+        RepeatMode::Playlist => RepeatModeWire::Playlist,
+        RepeatMode::Track => RepeatModeWire::Track,
+    }
+}
+
+pub(crate) fn wire_to_repeat(r: RepeatModeWire) -> RepeatMode {
+    match r {
+        RepeatModeWire::None => RepeatMode::None,
+        RepeatModeWire::Playlist => RepeatMode::Playlist,
+        RepeatModeWire::Track => RepeatMode::Track,
+    }
+}
+
+fn build_playback_context(
+    st: &crate::PlayerUiState,
+    explicit_ctx: &PlaybackContext,
+) -> PlaybackContext {
+    if st.wave_active && !st.wave_generative_active {
+        return PlaybackContext::MyWave {
+            wave_session_id: st.wave_session_id.clone(),
+            seeds: st.wave_seeds.clone(),
+            mood_level: if st.wave_mood_level > 0 {
+                st.wave_mood_level
+            } else {
+                st.settings.wave_mood_level
+            },
+            energy_level: if st.wave_energy_level > 0 {
+                st.wave_energy_level
+            } else {
+                st.settings.wave_energy_level
+            },
+            filters: WaveFiltersSnapshot {
+                incognito: st.wave_incognito,
+                ai_reduced: st.wave_ai_reduced,
+                allow_explicit: st.wave_allow_explicit,
+                child_safe: st.wave_child_safe,
+                title: st.wave_title.clone(),
+            },
+        };
+    }
+    explicit_ctx.clone()
 }
 
 fn mobile_status_code(has_track: bool, is_playing: bool, is_buffering: bool) -> u8 {
@@ -1444,5 +3374,467 @@ mod tests {
         assert!(should_push_live_activity(Some(&prev), &big_seek, now));
         let lyric_change = LiveActivitySnapshot { lyric_current: "Новая".into(), ..small_tick };
         assert!(should_push_live_activity(Some(&prev), &lyric_change, now));
+    }
+
+    #[tokio::test]
+    async fn connect_facade_manifest_2000_tracks_placeholders_and_remote_clock_and_volume_isolation() {
+        use super::*;
+        use crate::connect::transport::{
+            AuthOkPayload, BoxFuture, ConnectTransport, TransportConnectError,
+            TransportConnectParams, TransportConnection, TransportSession,
+        };
+        use noctune_cache::{ConnectConfig, ConnectSecretsBlob};
+        use noctune_connect_proto::{
+            DeviceKind, PlaybackClock, PubKey32, QueueWindowTrack, RoomAssignment, RoomDeviceInfo,
+            RoomIdentity, SessionVersion,
+        };
+        use std::sync::atomic::Ordering;
+
+        struct MockTransport {
+            room: RoomIdentity,
+            active_pk: PubKey32,
+            tx_to_client: Arc<parking_lot::Mutex<Option<tokio::sync::mpsc::Sender<crate::connect::TransportEvent>>>>,
+        }
+
+        impl ConnectTransport for MockTransport {
+            fn kind(&self) -> &'static str {
+                "mock"
+            }
+
+            fn resolve_assignment(
+                &self,
+                room_id: noctune_connect_proto::RoomId,
+            ) -> BoxFuture<'_, std::result::Result<RoomAssignment, TransportConnectError>> {
+                Box::pin(async move {
+                    Ok(RoomAssignment {
+                        room_id,
+                        relay_url: "ws://127.0.0.1:0/v1/ws".to_string(),
+                        relay_pk: PubKey32([2u8; 32]),
+                        relay_epoch: 1,
+                        lease_until_ms: chrono::Utc::now().timestamp_millis() + 60_000,
+                        coordinator_sig: noctune_connect_proto::Sig64([0u8; 64]),
+                    })
+                })
+            }
+
+            fn connect(
+                &self,
+                _assignment: &RoomAssignment,
+                _params: TransportConnectParams,
+            ) -> BoxFuture<'_, std::result::Result<TransportConnection, TransportConnectError>> {
+                let (session, in_tx, mut out_rx, _close_rx) = TransportSession::in_memory_pair(64);
+                *self.tx_to_client.lock() = Some(in_tx);
+                tokio::spawn(async move { while out_rx.recv().await.is_some() {} });
+                let active_pk = self.active_pk;
+                let room_id = self.room.room_id();
+                let _ = room_id;
+                Box::pin(async move {
+                    Ok(TransportConnection {
+                        auth_ok: AuthOkPayload {
+                            server_generation: uuid::Uuid::new_v4(),
+                            session_version: SessionVersion {
+                                relay_epoch: 1,
+                                playback_epoch: 3,
+                                state_revision: 1,
+                            },
+                            active_device_pk: Some(active_pk),
+                            devices: vec![RoomDeviceInfo {
+                                device_pk: active_pk,
+                                device_id: active_pk.to_hex(),
+                                device_name: "Studio PC".to_string(),
+                                device_kind: DeviceKind::Desktop,
+                                capabilities: Default::default(),
+                                is_sleeping: false,
+                                volume: 0.72,
+                                muted: false,
+                                connected_at_ms: 1000,
+                            }],
+                            latest_state: None,
+                            manifest_blob: None,
+                            wrapped_key: None,
+                            server_time_ms: chrono::Utc::now().timestamp_millis(),
+                        },
+                        relay_pk: PubKey32([2u8; 32]),
+                        tofu_newly_pinned_pk: None,
+                        session,
+                    })
+                })
+            }
+        }
+
+        let (_guard, _root) = crate::test_core_lock().await;
+        let room = RoomIdentity::generate().unwrap();
+        let remote_dev = noctune_connect_proto::DeviceIdentity::generate().unwrap();
+        let mut secrets = ConnectSecretsBlob::new_fresh().unwrap();
+        secrets.set_room_secret(room.room_secret());
+        let cfg = ConnectConfig {
+            enabled: true,
+            device_name: "Phone".to_string(),
+            ..Default::default()
+        };
+
+        let transport_tx = Arc::new(parking_lot::Mutex::new(None));
+        let transport = Arc::new(MockTransport {
+            room: room.clone(),
+            active_pk: remote_dev.device_pk,
+            tx_to_client: transport_tx,
+        });
+        let (connect, connect_rx) =
+            ConnectEngine::start_with_transport(cfg, secrets, transport, false);
+        let (core, _notif_rx) = PlayerCore::start_with_connect_engine(
+            Some("noctune_facade_test"),
+            false,
+            connect,
+            connect_rx,
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+
+        // Wait until MockTransport connects and switches PlaybackTarget::Remote
+        let deadline = Instant::now() + std::time::Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if core.playback_target().is_remote() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+        assert!(core.playback_target().is_remote());
+
+        // Set local volume/muted baseline and verify Remote volume/mute NEVER overwrites local settings!
+        let orig_local_vol = core.state.read().volume;
+        let orig_local_muted = core.state.read().muted;
+        core.set_volume(0.33);
+        core.set_muted(true);
+        {
+            let st = core.state.read();
+            assert_eq!(st.volume, orig_local_vol);
+            assert_eq!(st.settings.volume, orig_local_vol);
+            assert_eq!(st.muted, orig_local_muted);
+            assert_eq!(st.settings.muted, orig_local_muted);
+            assert!((st.connect.active_device_volume - 0.33).abs() < 1e-5);
+            assert!(st.connect.active_device_muted);
+        }
+
+        // Apply 2,000-track QueueManifest + QueueWindow and verify 1-to-1 lockstep + placeholders
+        let items: Vec<QueueItemRef> = (1..=2000u64)
+            .map(|id| QueueItemRef {
+                queue_item_id: id,
+                track_id: format!("tr_{id}"),
+            })
+            .collect();
+        let manifest = QueueManifest {
+            queue_rev: 10,
+            items,
+            active_item_id: Some(500),
+            shuffle_order: None,
+            repeat: RepeatModeWire::Playlist,
+            context: PlaybackContext::None,
+            ai_injected_ids: Vec::new(),
+        };
+        core.apply_remote_queue_manifest(manifest);
+        {
+            let st = core.state.read();
+            assert_eq!(st.queue.len(), 2000);
+            assert_eq!(st.queue_item_ids.len(), 2000);
+            assert_eq!(st.queue_index, 499);
+            assert!(st.queue[0].is_placeholder());
+            assert!(st.queue[499].is_placeholder());
+        }
+
+        let window = QueueWindow {
+            queue_rev: 10,
+            center_item_id: Some(500),
+            tracks: vec![QueueWindowTrack {
+                queue_item_id: 500,
+                track: CompactTrackMeta {
+                    id: "tr_500".into(),
+                    title: "Real Song 500".into(),
+                    duration_ms: 180_000,
+                    available: true,
+                    canonical_track_id: "tr_500".into(),
+                    ..Default::default()
+                },
+            }],
+        };
+        core.apply_remote_queue_window(window);
+        {
+            let st = core.state.read();
+            assert!(!st.queue[499].is_placeholder());
+            assert_eq!(st.queue[499].title, "Real Song 500");
+            assert_eq!(st.current_track.as_ref().map(|t| t.title.as_str()), Some("Real Song 500"));
+        }
+
+        // Verify RemoteStateUpdated projects remote PlaybackClock in live_position_secs & playback_clock_snapshot
+        let now_srv = core.connect.now_server_ms();
+        core.apply_remote_state_view(&RemoteStateView {
+            sender_device_id: remote_dev.device_pk.to_hex(),
+            session_epoch: 3,
+            clock: PlaybackClock::new(45_000, now_srv - 2_000, 1.0, ClockState::Playing),
+            queue_rev: 10,
+            active_item_id: Some(500),
+            current_track: Some(CompactTrackMeta {
+                id: "tr_500".into(),
+                title: "Real Song 500".into(),
+                duration_ms: 180_000,
+                available: true,
+                canonical_track_id: "tr_500".into(),
+                ..Default::default()
+            }),
+            context: PlaybackContext::None,
+            shuffle: false,
+            smart_shuffle: false,
+            repeat: RepeatModeWire::Playlist,
+            dj_enabled: false,
+            volume: 0.72,
+            muted: false,
+            speed_pitch: 1.0,
+        });
+        let snap = core.playback_clock_snapshot();
+        assert!(snap.is_playing);
+        assert!(snap.position_secs >= 46.5 && snap.position_secs <= 50.0);
+        assert!(core.live_position_secs() >= 46.5);
+
+        // Apply delta (10 -> 11), then verify stale QueueManifest(rev=10) on Bulk lane NEVER downgrades rev=11!
+        core.apply_remote_queue_delta(QueueDelta {
+            base_rev: 10,
+            new_rev: 11,
+            active_item_id: Some(500),
+            op: QueueDeltaOp::InsertAfter {
+                after_item_id: Some(500),
+                items: vec![QueueItemRef {
+                    queue_item_id: 2001,
+                    track_id: "tr_extra".to_string(),
+                }],
+            },
+        });
+        assert_eq!(core.state.read().queue.len(), 2001);
+        assert_eq!(core.state.read().queue_revision, 11);
+
+        let stale_manifest = QueueManifest {
+            queue_rev: 10,
+            items: (1..=2000u64)
+                .map(|id| QueueItemRef {
+                    queue_item_id: id,
+                    track_id: format!("tr_{id}"),
+                })
+                .collect(),
+            active_item_id: Some(500),
+            shuffle_order: None,
+            repeat: RepeatModeWire::Playlist,
+            context: PlaybackContext::None,
+            ai_injected_ids: Vec::new(),
+        };
+        core.apply_remote_queue_manifest(stale_manifest);
+        assert_eq!(core.state.read().queue.len(), 2001);
+        assert_eq!(core.state.read().queue_revision, 11);
+
+        // Mobile background/foreground lifecycle flag
+        assert!(!core.app_in_background.load(Ordering::Acquire));
+        core.on_mobile_background();
+        assert!(core.app_in_background.load(Ordering::Acquire));
+        core.on_mobile_foreground();
+        assert!(!core.app_in_background.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn clock_sync_action_executes_noop_slew_and_snap_without_mutating_user_speed() {
+        use noctune_connect_proto::{ClockState, ClockSyncAction, PlaybackClock};
+        use std::sync::atomic::Ordering;
+
+        let (_guard, _root) = crate::test_core_lock().await;
+        let (core, _rx) = crate::PlayerCore::start(Some("noctune_clock_sync_test"), false)
+            .await
+            .unwrap();
+        {
+            let mut st = core.state.write();
+            st.current_track = Some(noctune_api::Track {
+                id: "tr_clock".into(),
+                title: "Clock Track".into(),
+                duration_ms: 180_000,
+                available: true,
+                ..Default::default()
+            });
+            st.duration_secs = 180.0;
+            st.position_secs = 20.0;
+            st.playback_speed = 1.0;
+            st.is_playing = false;
+        }
+        let now_srv = core.connect.now_server_ms();
+
+        // 1. Drift < 40ms -> Noop
+        let noop_clock = PlaybackClock::new(20_025, now_srv, 0.0, ClockState::Paused);
+        let a1 = core.apply_clock_sync_action(&noop_clock).await;
+        assert_eq!(a1, ClockSyncAction::Noop);
+        assert!(!core.clock_sync_slew_active.load(Ordering::Acquire));
+        assert_eq!(core.state.read().playback_speed, 1.0);
+
+        // 2. Drift 120ms -> Slew (preserves user st.playback_speed == 1.0)
+        let slew_clock = PlaybackClock::new(20_120, now_srv, 0.0, ClockState::Paused);
+        let a2 = core.apply_clock_sync_action(&slew_clock).await;
+        assert!(matches!(a2, ClockSyncAction::Slew { rate_factor } if rate_factor > 1.0));
+        assert!(core.clock_sync_slew_active.load(Ordering::Acquire));
+        assert_eq!(*core.clock_sync_base_speed.read(), Some(1.0));
+        assert_eq!(core.state.read().playback_speed, 1.0);
+
+        // 3. Convergence back < 40ms -> Noop clears slew and restores base speed
+        let a3 = core.apply_clock_sync_action(&noop_clock).await;
+        assert_eq!(a3, ClockSyncAction::Noop);
+        assert!(!core.clock_sync_slew_active.load(Ordering::Acquire));
+        assert_eq!(*core.clock_sync_base_speed.read(), None);
+        assert_eq!(core.state.read().playback_speed, 1.0);
+
+        // 4. Drift >= 250ms -> Snap seeks to target position cleanly
+        let snap_clock = PlaybackClock::new(45_500, now_srv, 0.0, ClockState::Paused);
+        let a4 = core.apply_clock_sync_action(&snap_clock).await;
+        assert_eq!(a4, ClockSyncAction::Snap { target_pos_ms: 45_500 });
+        assert!(!core.clock_sync_slew_active.load(Ordering::Acquire));
+        assert!((core.state.read().position_secs - 45.5).abs() < 1e-3);
+        assert_eq!(core.state.read().playback_speed, 1.0);
+    }
+
+    #[test]
+    fn build_remote_play_track_list_bounds_window_and_frame_size_for_200_and_1500_tracks() {
+        use crate::queue::build_remote_play_track_list;
+        use noctune_api::Track;
+        use noctune_connect_proto::{PlaybackContext, RemotePlaybackCmd};
+
+        let make_tracks = |n: usize| -> Vec<Track> {
+            (0..n)
+                .map(|i| Track {
+                    id: format!("1000{i}"),
+                    title: format!("Track {i}"),
+                    duration_ms: 180_000,
+                    available: true,
+                    ..Default::default()
+                })
+                .collect()
+        };
+
+        // 20 tracks: inline full metadata, zero track_ids needed
+        let t20 = make_tracks(20);
+        let (cmd20, bulk20) =
+            build_remote_play_track_list(&t20, 7, false, false, false, PlaybackContext::None, 1);
+        assert!(bulk20.is_none());
+        assert!(serde_json::to_vec(&cmd20).unwrap().len() <= 44 * 1024);
+        match cmd20 {
+            RemotePlaybackCmd::PlayTrackList {
+                tracks,
+                track_ids,
+                manifest_pending,
+                start_index,
+                ..
+            } => {
+                assert_eq!(tracks.len(), 20);
+                assert!(track_ids.is_empty());
+                assert!(!manifest_pending);
+                assert_eq!(start_index, 7);
+            }
+            other => panic!("unexpected cmd: {other:?}"),
+        }
+
+        // 200 tracks at index 120: windowed [-10..+30] (41 tracks) + 200 track_ids, <= 44 KiB
+        let t200 = make_tracks(200);
+        let (cmd200, bulk200) =
+            build_remote_play_track_list(&t200, 120, false, false, false, PlaybackContext::None, 2);
+        assert!(bulk200.is_none());
+        assert!(serde_json::to_vec(&cmd200).unwrap().len() <= 44 * 1024);
+        match cmd200 {
+            RemotePlaybackCmd::PlayTrackList {
+                tracks,
+                track_ids,
+                manifest_pending,
+                start_index,
+                ..
+            } => {
+                assert_eq!(tracks.len(), 41);
+                assert_eq!(track_ids.len(), 200);
+                assert!(!manifest_pending);
+                assert_eq!(start_index, 120);
+                assert_eq!(tracks[10].id, "1000120");
+            }
+            other => panic!("unexpected cmd: {other:?}"),
+        }
+
+        // 1500 tracks at index 700: manifest_pending + BulkTransfer QueueManifest
+        let t1500 = make_tracks(1500);
+        let (cmd1500, bulk1500) = build_remote_play_track_list(
+            &t1500,
+            700,
+            false,
+            false,
+            true,
+            PlaybackContext::None,
+            9,
+        );
+        assert!(serde_json::to_vec(&cmd1500).unwrap().len() <= 44 * 1024);
+        match cmd1500 {
+            RemotePlaybackCmd::PlayTrackList {
+                tracks,
+                track_ids,
+                manifest_pending,
+                start_index,
+                dj_mix,
+                ..
+            } => {
+                assert_eq!(tracks.len(), 41);
+                assert!(track_ids.is_empty());
+                assert!(manifest_pending);
+                assert_eq!(start_index, 10);
+                assert_eq!(tracks[start_index].id, "1000700");
+                assert!(dj_mix);
+            }
+            other => panic!("unexpected cmd: {other:?}"),
+        }
+        let (manifest, window) = bulk1500.expect("1500-track list must attach bulk manifest");
+        assert_eq!(manifest.items.len(), 1500);
+        assert_eq!(manifest.active_item_id, Some(701));
+        assert_eq!(window.tracks.len(), 41);
+        assert_eq!(window.center_item_id, Some(701));
+    }
+
+    #[tokio::test]
+    async fn mywave_context_preserves_mood_energy_and_filters_without_mutating_local_settings() {
+        use noctune_connect_proto::{PlaybackContext, WaveFiltersSnapshot};
+
+        let (_guard, _root) = crate::test_core_lock().await;
+        let (core, _rx) = crate::PlayerCore::start(Some("noctune_wave_ctx_test"), false)
+            .await
+            .unwrap();
+        {
+            let mut st = core.state.write();
+            st.settings.wave_mood_level = 1;
+            st.settings.wave_energy_level = 1;
+            st.settings.wave_allow_explicit = false;
+            st.settings.wave_child_safe = true;
+            st.settings.wave_incognito = false;
+            st.settings.wave_ai_reduced = false;
+        }
+        core.apply_playback_context_to_state(&PlaybackContext::MyWave {
+            wave_session_id: Some("rotor-sid-42".into()),
+            seeds: vec!["user:onyourwave".into(), "moodEnergy:happy".into()],
+            mood_level: 4,
+            energy_level: 3,
+            filters: WaveFiltersSnapshot {
+                incognito: true,
+                ai_reduced: true,
+                allow_explicit: true,
+                child_safe: false,
+                title: "Вечерний вайб".into(),
+            },
+        });
+        let st = core.state.read();
+        assert_eq!(st.wave_mood_level, 4);
+        assert_eq!(st.wave_energy_level, 3);
+        assert!(st.wave_allow_explicit);
+        assert!(!st.wave_child_safe);
+        assert!(st.wave_incognito);
+        assert!(st.wave_ai_reduced);
+        // Local user settings must NOT be overwritten by transferred wave state
+        assert_eq!(st.settings.wave_mood_level, 1);
+        assert_eq!(st.settings.wave_energy_level, 1);
+        assert!(!st.settings.wave_allow_explicit);
+        assert!(st.settings.wave_child_safe);
     }
 }

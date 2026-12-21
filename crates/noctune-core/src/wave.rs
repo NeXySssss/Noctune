@@ -9,6 +9,7 @@ use noctune_api::{
 };
 use noctune_audio::{AudioCommand, PlayTrackRequest, TrackDjAnalysis, TrackMediaInput};
 use noctune_cache::WavePreset;
+use noctune_connect_proto::RemotePlaybackCmd;
 
 /// Maps a 4×4 Mood (`1..=4`, sad→fun) × Energy (`1..=4`, calm→active) XY cell to:
 /// 1. Yandex `POST /rotor/station/{id}/settings2` `moodEnergy` enum (`"active" | "fun" | "calm" | "sad" | "all"`).
@@ -325,6 +326,10 @@ impl PlayerCore {
             st.wave_feedback_count = hist_len;
             st.wave_incognito = incognito;
             st.wave_ai_reduced = ai_reduced;
+            st.wave_allow_explicit = st.settings.wave_allow_explicit;
+            st.wave_child_safe = st.settings.wave_child_safe;
+            st.wave_mood_level = st.settings.wave_mood_level;
+            st.wave_energy_level = st.settings.wave_energy_level;
             st.shuffle = false;
             st.smart_shuffle = false;
         }
@@ -344,6 +349,56 @@ impl PlayerCore {
 
     /// Start Rotor v2 ("My Vibe" or Vibe by arbitrary multi-seed combinations).
     pub async fn start_wave(self: &Arc<Self>, seeds: Vec<String>, title: String) {
+        self.record_user_action();
+        if self.playback_target().is_remote() {
+            self.send_remote_cmd(RemotePlaybackCmd::StartWave {
+                seeds,
+                title,
+                session_id: None,
+                continue_from_current: false,
+            });
+            return;
+        }
+        self.start_wave_local(seeds, title).await;
+    }
+
+    pub(crate) async fn start_wave_with_session_local(
+        self: &Arc<Self>,
+        seeds: Vec<String>,
+        title: String,
+        session_id: Option<String>,
+    ) {
+        if let Some(sid) = session_id.filter(|s| !s.trim().is_empty())
+            && let Some(cli) = self.client()
+        {
+            let (recent_ids, incog, allow_explicit, ai_red) = {
+                let st = self.state.read();
+                (
+                    collect_recent_wave_queue_ids(&st.queue, &st.history_tracks, 20),
+                    st.settings.wave_incognito,
+                    st.settings.wave_allow_explicit,
+                    st.settings.wave_ai_reduced,
+                )
+            };
+            match cli
+                .rotor_session_clone(&sid, &recent_ids, &[], incog, allow_explicit, ai_red)
+                .await
+            {
+                Ok(resp) if !resp.sequence.is_empty() => {
+                    self.activate_rotor_response(resp, seeds, title, incog, ai_red, Vec::new())
+                        .await;
+                    return;
+                }
+                Err(e) => {
+                    tracing::debug!("Remote StartWave clone({sid}) failed, falling back to new session: {e:#}");
+                }
+                _ => {}
+            }
+        }
+        self.start_wave_local(seeds, title).await;
+    }
+
+    pub(crate) async fn start_wave_local(self: &Arc<Self>, seeds: Vec<String>, title: String) {
         let Some(cli) = self.client() else {
             self.emit(CoreNotification::Toast("Сначала войди в аккаунт".into()));
             return;
@@ -369,6 +424,20 @@ impl PlayerCore {
     /// Launch a saved WavePreset, cloning its warmed-up session or replaying its captured
     /// feedback history when available!
     pub async fn start_wave_preset(self: &Arc<Self>, preset: WavePreset) {
+        self.record_user_action();
+        if self.playback_target().is_remote() {
+            self.send_remote_cmd(RemotePlaybackCmd::StartWave {
+                seeds: preset.seeds,
+                title: preset.name,
+                session_id: preset.session_id,
+                continue_from_current: false,
+            });
+            return;
+        }
+        self.start_wave_preset_local(preset).await;
+    }
+
+    pub(crate) async fn start_wave_preset_local(self: &Arc<Self>, preset: WavePreset) {
         let Some(cli) = self.client() else {
             self.emit(CoreNotification::Toast("Сначала войди в аккаунт".into()));
             return;
@@ -445,6 +514,20 @@ impl PlayerCore {
     /// Seamlessly continue playback with a Wave anchored on the currently playing track
     /// (`trackToStartFrom`) WITHOUT interrupting the playing audio!
     pub async fn continue_wave_from_current_track(self: &Arc<Self>) {
+        self.record_user_action();
+        if self.playback_target().is_remote() {
+            self.send_remote_cmd(RemotePlaybackCmd::StartWave {
+                seeds: Vec::new(),
+                title: String::new(),
+                session_id: None,
+                continue_from_current: true,
+            });
+            return;
+        }
+        self.continue_wave_from_current_track_local().await;
+    }
+
+    pub(crate) async fn continue_wave_from_current_track_local(self: &Arc<Self>) {
         let Some(cli) = self.client() else {
             self.emit(CoreNotification::Toast("Сначала войди в аккаунт".into()));
             return;
@@ -477,7 +560,7 @@ impl PlayerCore {
         match cli.rotor_session_new_full(&opts).await {
             Ok(resp) => {
                 self.ingest_rotor_track_params(&resp.sequence);
-                let mut next_tracks: Vec<Track> = resp
+                let next_tracks: Vec<Track> = resp
                     .sequence
                     .into_iter()
                     .map(|s| s.track)
@@ -515,8 +598,10 @@ impl PlayerCore {
                     let mut st = self.state.write();
                     // Keep current track playing seamlessly; replace only upcoming queue after it!
                     let keep_len = (st.queue_index + 1).min(st.queue.len());
-                    st.queue.truncate(keep_len);
-                    st.queue.append(&mut next_tracks);
+                    st.truncate_queue(keep_len);
+                    for tr in next_tracks {
+                        st.push_queue_track(tr);
+                    }
                     st.queue_revision = st.queue_revision.wrapping_add(1);
                     st.wave_active = true;
                     st.wave_generative_active = false;
@@ -526,7 +611,13 @@ impl PlayerCore {
                     st.wave_feedback_count = 1;
                     st.wave_incognito = incog;
                     st.wave_ai_reduced = ai_red;
+                    st.wave_allow_explicit = st.settings.wave_allow_explicit;
+                    st.wave_child_safe = st.settings.wave_child_safe;
+                    st.wave_mood_level = st.settings.wave_mood_level;
+                    st.wave_energy_level = st.settings.wave_energy_level;
                 }
+                self.publish_connect_queue_manifest();
+                self.publish_connect_state();
                 self.clear_preload_sync();
                 self.broadcast_jam_state_if_host();
                 self.maybe_preload_next().await;
@@ -582,7 +673,7 @@ impl PlayerCore {
         {
             Ok(resp) => {
                 self.ingest_rotor_track_params(&resp.sequence);
-                let mut fresh: Vec<Track> = resp.sequence.into_iter().map(|s| s.track).collect();
+                let fresh: Vec<Track> = resp.sequence.into_iter().map(|s| s.track).collect();
                 if fresh.is_empty() {
                     self.emit(CoreNotification::Toast("Клон сессии не вернул треки".into()));
                     return;
@@ -600,13 +691,21 @@ impl PlayerCore {
                 {
                     let mut st = self.state.write();
                     let keep_len = (st.queue_index + 1).min(st.queue.len());
-                    st.queue.truncate(keep_len);
-                    st.queue.append(&mut fresh);
+                    st.truncate_queue(keep_len);
+                    for tr in fresh {
+                        st.push_queue_track(tr);
+                    }
+                    st.queue_revision = st.queue_revision.wrapping_add(1);
                     st.wave_session_id = Some(new_sid);
                     st.wave_feedback_count = hist_len;
                     st.wave_incognito = incog;
                     st.wave_ai_reduced = ai_red;
+                    st.wave_allow_explicit = st.settings.wave_allow_explicit;
+                    st.wave_child_safe = st.settings.wave_child_safe;
+                    st.wave_mood_level = st.settings.wave_mood_level;
+                    st.wave_energy_level = st.settings.wave_energy_level;
                 }
+                self.publish_connect_queue_manifest();
                 self.clear_preload_sync();
                 self.broadcast_jam_state_if_host();
                 self.maybe_preload_next().await;
@@ -689,6 +788,7 @@ impl PlayerCore {
             ai_red,
             incog,
             allow_explicit,
+            child_safe,
             chrono_queue_ids,
             existing_queue_ids,
             recent_history_ids,
@@ -740,9 +840,10 @@ impl PlayerCore {
             (
                 seeds,
                 cur_id,
-                st.settings.wave_ai_reduced,
-                st.settings.wave_incognito,
-                st.settings.wave_allow_explicit,
+                st.wave_ai_reduced,
+                st.wave_incognito,
+                st.wave_allow_explicit,
+                st.wave_child_safe,
                 chrono_ids,
                 existing_ids,
                 history_ids,
@@ -814,9 +915,12 @@ impl PlayerCore {
                             if !st.wave_active || st.wave_generative_active {
                                 return false;
                             }
-                            st.queue.extend(fresh);
+                            for tr in fresh {
+                                st.push_queue_track(tr);
+                            }
                             st.queue_revision = st.queue_revision.wrapping_add(1);
                         }
+                        self.publish_connect_queue_manifest();
                         if let Some(ref mut r) = *self.rotor.write()
                             && r.session_id == sid
                             && let Some(bid) = resp.batch_id
@@ -867,6 +971,72 @@ impl PlayerCore {
             });
         }
 
+        // 1b. Secondary path: clone expired/exhausted Rotor session preserving accumulated feedbacks.
+        if let Some(ref prior) = prior_session
+            && let Ok(resp) = cli
+                .rotor_session_clone(
+                    &prior.session_id,
+                    &chrono_queue_ids,
+                    &prior.feedbacks,
+                    incog,
+                    allow_explicit,
+                    ai_red,
+                )
+                .await
+        {
+            let still_compatible = {
+                let st = self.state.read();
+                let cur_sid = self.rotor.read().as_ref().map(|r| r.session_id.clone());
+                st.wave_active
+                    && !st.wave_generative_active
+                    && cur_sid.as_deref() == Some(prior.session_id.as_str())
+            };
+            if still_compatible {
+                let params_seq = resp.sequence.clone();
+                let fresh = filter_recovered_wave_tracks(
+                    resp.sequence.into_iter().map(|s| s.track).collect(),
+                    &existing_queue_ids,
+                    &recent_history_ids,
+                    cur_track_id.as_deref(),
+                    is_blocked,
+                );
+                if !fresh.is_empty() {
+                    self.ingest_rotor_track_params(&params_seq);
+                    let new_sid = resp.radio_session_id.clone();
+                    let new_bid = resp.batch_id.clone();
+                    let added_count = fresh.len();
+                    let hist_len = prior.feedbacks.len();
+                    *self.rotor.write() = Some(RotorState {
+                        session_id: new_sid.clone(),
+                        batch_id: new_bid,
+                        seeds: seeds.clone(),
+                        pending_feedbacks: Vec::new(),
+                        history_feedbacks: prior.feedbacks.clone(),
+                    });
+                    {
+                        let mut st = self.state.write();
+                        for tr in fresh {
+                            st.push_queue_track(tr);
+                        }
+                        st.queue_revision = st.queue_revision.wrapping_add(1);
+                        st.wave_session_id = Some(new_sid.clone());
+                        st.wave_feedback_count = hist_len;
+                    }
+                    crate::diagnostics::record_diag_event(
+                        "wave_clone_refill_ok",
+                        format!(
+                            "new_sid={} added={added_count}",
+                            new_sid.chars().take(8).collect::<String>()
+                        ),
+                    );
+                    self.publish_connect_queue_manifest();
+                    self.broadcast_jam_state_if_host();
+                    self.maybe_preload_next().await;
+                    return true;
+                }
+            }
+        }
+
         // 2. Recovery path: start a fresh Rotor session anchored on `current_track` + chronological `queue`.
         let expected_old_sid = prior_session.as_ref().map(|p| p.session_id.clone());
         let prior_feedbacks = prior_session
@@ -877,7 +1047,7 @@ impl PlayerCore {
             seeds: seeds.clone(),
             incognito: incog,
             allow_explicit,
-            child: self.state.read().settings.wave_child_safe,
+            child: child_safe,
             ai_content_reduced: ai_red,
             track_to_start_from: cur_track_id.clone(),
             queue: chrono_queue_ids.clone(),
@@ -949,11 +1119,14 @@ impl PlayerCore {
                 });
                 {
                     let mut st = self.state.write();
-                    st.queue.extend(fresh);
+                    for tr in fresh {
+                        st.push_queue_track(tr);
+                    }
                     st.queue_revision = st.queue_revision.wrapping_add(1);
                     st.wave_session_id = Some(new_sid.clone());
                     st.wave_feedback_count = hist_len;
                 }
+                self.publish_connect_queue_manifest();
                 if !incog {
                     let cli_fb = cli.clone();
                     let sid_fb = new_sid.clone();
@@ -1109,6 +1282,8 @@ impl PlayerCore {
             let mut st = self.state.write();
             st.settings.wave_mood_level = m;
             st.settings.wave_energy_level = e;
+            st.wave_mood_level = m;
+            st.wave_energy_level = e;
             let _ = st.settings.save();
             let raw_div = st
                 .wave_seeds
@@ -1192,7 +1367,7 @@ impl PlayerCore {
             let ai_red = opts.ai_content_reduced;
             if let Ok(resp) = cli.rotor_session_new_full(&opts).await {
                 self.ingest_rotor_track_params(&resp.sequence);
-                let mut next_tracks: Vec<Track> = resp
+                let next_tracks: Vec<Track> = resp
                     .sequence
                     .into_iter()
                     .map(|s| s.track)
@@ -1226,8 +1401,10 @@ impl PlayerCore {
                     {
                         let mut st = self.state.write();
                         let keep_len = (st.queue_index + 1).min(st.queue.len());
-                        st.queue.truncate(keep_len);
-                        st.queue.append(&mut next_tracks);
+                        st.truncate_queue(keep_len);
+                        for tr in next_tracks {
+                            st.push_queue_track(tr);
+                        }
                         st.queue_revision = st.queue_revision.wrapping_add(1);
                         st.wave_title = wave_name;
                         st.wave_seeds = next_seeds;
@@ -1235,7 +1412,10 @@ impl PlayerCore {
                         st.wave_feedback_count = 1;
                         st.wave_incognito = incog;
                         st.wave_ai_reduced = ai_red;
+                        st.wave_allow_explicit = st.settings.wave_allow_explicit;
+                        st.wave_child_safe = st.settings.wave_child_safe;
                     }
+                    self.publish_connect_queue_manifest();
                     self.clear_preload_sync();
                     self.broadcast_jam_state_if_host();
                     self.maybe_preload_next().await;
@@ -1332,8 +1512,9 @@ impl PlayerCore {
         self.clear_preload_sync();
         {
             let mut st = self.state.write();
-            st.queue = vec![synthetic.clone()];
+            st.set_queue_with_fresh_ids(vec![synthetic.clone()]);
             st.queue_index = 0;
+            st.queue_revision = st.queue_revision.wrapping_add(1);
             st.current_track = Some(synthetic.clone());
             st.is_buffering = true;
             st.is_playing = true;

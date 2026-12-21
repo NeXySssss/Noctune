@@ -111,9 +111,16 @@ impl NoctuneApp {
         let accent = theme::accent_gold();
         let accent2 = theme::accent_secondary();
 
-        let vol_val = if self.ui.muted { 0.0 } else { self.ui.volume };
-        let vol_pct = (vol_val * 100.0).round() as u32;
-        let vol_ic = if self.ui.muted || vol_pct == 0 {
+        let is_remote = self.ui.connect.target.is_remote();
+        let (vol_visual_eff, vol_muted_eff, vol_pct) =
+            super::connect_ui::connect_active_volume_state(
+                is_remote,
+                self.ui.connect.active_device_volume,
+                self.ui.connect.active_device_muted,
+                self.vol_visual,
+                self.ui.muted,
+            );
+        let vol_ic = if vol_muted_eff || vol_pct == 0 {
             Icon::VolMute
         } else if vol_pct < 40 {
             Icon::VolLow
@@ -269,7 +276,13 @@ impl NoctuneApp {
         };
         let sleep_mod_on = self.ui.settings.modules.sleep_timer;
 
-        let mut col = div().flex().flex_col().gap_3();
+        let mut col = div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .when_some(self.render_remote_banner("mp", true, cx), |d, banner| {
+                d.child(banner)
+            });
 
         // Optional compact utility header inside MobileHub player tab (FLAC + Jam + Sleep + DJ + EQ + Fullscreen)
         if hub_mode {
@@ -1041,7 +1054,7 @@ impl NoctuneApp {
                 ),
         );
 
-        // 5. Volume Card (Mute + slider + mouse wheel + %)
+        // 5. Volume Card (Mute + slider + mouse wheel + % + Devices)
         col = col.child(
             div()
                 .id("mp_vol_card")
@@ -1062,11 +1075,21 @@ impl NoctuneApp {
                     };
                     if dy.abs() > 0.01 {
                         cx.stop_propagation();
-                        let step = if this.ui.volume <= 0.12 { 0.01 } else { 0.03 };
-                        let next = (this.ui.volume + dy.signum() * step).clamp(0.0, 1.0);
+                        let cur_v = if this.ui.connect.target.is_remote() {
+                            this.ui.connect.active_device_volume
+                        } else {
+                            this.ui.volume
+                        };
+                        let step = if cur_v <= 0.12 { 0.01 } else { 0.03 };
+                        let next = (cur_v + dy.signum() * step).clamp(0.0, 1.0);
                         this.core.set_volume(next);
-                        this.ui.volume = next;
-                        this.ui.muted = false;
+                        if this.ui.connect.target.is_remote() {
+                            this.ui.connect.active_device_volume = next;
+                            this.ui.connect.active_device_muted = false;
+                        } else {
+                            this.ui.volume = next;
+                            this.ui.muted = false;
+                        }
                         cx.notify();
                     }
                 }))
@@ -1090,18 +1113,25 @@ impl NoctuneApp {
                 .child(
                     div().flex_1().min_w_0().flex().items_center().child(bar_slider(
                         "mp_vol_bar",
-                        self.vol_visual.clamp(0.0, 1.0),
+                        vol_visual_eff.clamp(0.0, 1.0),
                         16.0,
                         theme::white(),
                         rgba(0xffffff26).into(),
                         None,
                         cx.listener(|this, &ratio: &f32, _, cx| {
                             this.core.set_volume(ratio);
-                            this.ui.volume = ratio;
-                            if ratio > 0.0 {
-                                this.ui.muted = false;
+                            if this.ui.connect.target.is_remote() {
+                                this.ui.connect.active_device_volume = ratio;
+                                if ratio > 0.0 {
+                                    this.ui.connect.active_device_muted = false;
+                                }
+                            } else {
+                                this.ui.volume = ratio;
+                                if ratio > 0.0 {
+                                    this.ui.muted = false;
+                                }
+                                this.vol_visual = ratio;
                             }
-                            this.vol_visual = ratio;
                             cx.notify();
                         }),
                     )),
@@ -1115,7 +1145,15 @@ impl NoctuneApp {
                         .text_size(px(11.0))
                         .text_color(theme::text_muted())
                         .child(format!("{vol_pct}%")),
-                ),
+                )
+                .child(self.render_devices_button(
+                    "mp_devices".into(),
+                    24.0,
+                    14.0,
+                    6.0,
+                    false,
+                    cx,
+                )),
         );
 
         // 6. Live embedded Acoustic Stage visualizer strip (click cycles bars -> wave -> radial)
@@ -1471,14 +1509,27 @@ impl NoctuneApp {
                         };
                         if dy.abs() > 0.01 {
                             cx.stop_propagation();
-                            let step = if this.ui.volume <= 0.12 { 0.01 } else { 0.03 };
-                            let next = (this.ui.volume + dy.signum() * step).clamp(0.0, 1.0);
+                            let cur_v = if this.ui.connect.target.is_remote() {
+                                this.ui.connect.active_device_volume
+                            } else {
+                                this.ui.volume
+                            };
+                            let step = if cur_v <= 0.12 { 0.01 } else { 0.03 };
+                            let next = (cur_v + dy.signum() * step).clamp(0.0, 1.0);
                             this.core.set_volume(next);
-                            this.ui.volume = next;
-                            this.ui.muted = false;
+                            if this.ui.connect.target.is_remote() {
+                                this.ui.connect.active_device_volume = next;
+                                this.ui.connect.active_device_muted = false;
+                            } else {
+                                this.ui.volume = next;
+                                this.ui.muted = false;
+                            }
                             cx.notify();
                         }
                     }))
+                    .when_some(self.render_remote_banner("mini", true, cx), |d, banner| {
+                        d.child(banner)
+                    })
                     .child(
                         div()
                             .w_full()
@@ -1533,6 +1584,14 @@ impl NoctuneApp {
                                             ),
                                     ),
                             )
+                            .child(self.render_devices_button(
+                                "mini_pl_devices".into(),
+                                26.0,
+                                13.5,
+                                7.0,
+                                true,
+                                cx,
+                            ))
                             .when_some(tr_like, |d, tr_l| {
                                 d.child(
                                     sq_btn(HubSqBtn {
@@ -1547,7 +1606,7 @@ impl NoctuneApp {
                                         } else {
                                             theme::text_secondary()
                                         },
-                                        sz: 28.0,
+                                        sz: 26.0,
                                         ic_sz: 13.0,
                                         radius: 7.0,
                                         bg: if liked {

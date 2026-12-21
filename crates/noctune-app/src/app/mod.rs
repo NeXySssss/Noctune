@@ -1,6 +1,7 @@
 mod actions;
 mod ai_playlist;
 mod auth;
+mod connect_ui;
 mod detail;
 mod eq;
 mod fullscreen;
@@ -146,6 +147,7 @@ pub struct NoctuneApp {
     artist_context_menu: Option<ArtistContextMenu>,
     folder_popover: Option<FolderPopover>,
     folder_context_menu: Option<FolderContextMenu>,
+    connect_popover: Option<ConnectPopover>,
     input_modal: Option<InputModal>,
     modal_input: String,
     playlist_picker_track: Option<Track>,
@@ -306,6 +308,14 @@ pub struct NoctuneApp {
     update_status_msg: Option<String>,
     scroll_settings_to_updates_frames: u8,
     settings_updates_y: Arc<AtomicU32>,
+    scroll_settings_to_connect_frames: u8,
+    settings_connect_y: Arc<AtomicU32>,
+    // Noctune Connect v2
+    connect_device_name_input: String,
+    connect_relay_url_input: String,
+    connect_spake_code_input: String,
+    connect_pair_uri_input: String,
+    connect_show_qr: bool,
     // Zero-cost Cloud Sync (WebDAV / Yandex.Disk + Nostr NIP-78 E2EE)
     sync_backend: noctune_cache::CloudSyncBackend,
     sync_auto: bool,
@@ -429,6 +439,8 @@ impl NoctuneApp {
         let init_jam_url = ui.settings.modules.jam_last_url.clone();
         let init_viz_dock = ui.settings.modules.visualizer;
         let init_sync = core.cloud_sync_config();
+        let init_connect_name = ui.connect.self_device_name.clone();
+        let init_connect_url = ui.connect.private_relay_url.clone();
         let cover_cache = image_cache::LruImageCache::new(cx);
         core.set_spectrum_ui_active(lights_visible || init_viz_dock);
         let mut app = Self {
@@ -459,6 +471,7 @@ impl NoctuneApp {
             artist_context_menu: None,
             folder_popover: None,
             folder_context_menu: None,
+            connect_popover: None,
             input_modal: None,
             modal_input: String::new(),
             playlist_picker_track: None,
@@ -609,6 +622,13 @@ impl NoctuneApp {
             update_status_msg: None,
             scroll_settings_to_updates_frames: 0,
             settings_updates_y: Arc::new(AtomicU32::new(f32::NAN.to_bits())),
+            scroll_settings_to_connect_frames: 0,
+            settings_connect_y: Arc::new(AtomicU32::new(f32::NAN.to_bits())),
+            connect_device_name_input: init_connect_name,
+            connect_relay_url_input: init_connect_url,
+            connect_spake_code_input: String::new(),
+            connect_pair_uri_input: String::new(),
+            connect_show_qr: false,
             sync_backend: init_sync.backend,
             sync_auto: init_sync.auto_sync,
             sync_profile: init_sync.sync_profile,
@@ -820,8 +840,10 @@ impl NoctuneApp {
                         || snap.queue_index != this.ui.queue_index
                         || track_changed;
 
+                    let mut connect_changed = false;
                     if library_changed {
                         this.ui = snap.clone();
+                        connect_changed = true;
                         last_playing = playing;
                         last_track_id = cur_id.clone();
                         last_vol_pct = vol_pct;
@@ -865,6 +887,7 @@ impl NoctuneApp {
                         || snap.sleep_timer_end_ts != this.ui.sleep_timer_end_ts
                         || snap.sleep_after_current != this.ui.sleep_after_current
                         || snap.jam != this.ui.jam
+                        || snap.connect != this.ui.connect
                         || snap.current_track_uncensor_badge != this.ui.current_track_uncensor_badge
                         || snap.uncensor_manifest_count != this.ui.uncensor_manifest_count
                         || snap.uncensor_manifest_statuses != this.ui.uncensor_manifest_statuses
@@ -938,6 +961,10 @@ impl NoctuneApp {
                         if snap.jam != this.ui.jam {
                             this.ui.jam = snap.jam.clone();
                         }
+                        if snap.connect != this.ui.connect {
+                            this.ui.connect = snap.connect.clone();
+                            connect_changed = true;
+                        }
                         if snap.current_track_uncensor_badge != this.ui.current_track_uncensor_badge {
                             this.ui.current_track_uncensor_badge =
                                 snap.current_track_uncensor_badge.clone();
@@ -966,6 +993,10 @@ impl NoctuneApp {
                     }
                     drop(snap);
 
+                    if connect_changed {
+                        this.sync_connect_inputs_from_snapshot();
+                    }
+
                     if has_cloud_sync_notif {
                         // Preserve pre-sync flag so CloudSyncUpdated detects `syncing: true -> false`.
                         this.ui.cloud_sync.syncing = prev_cloud_syncing;
@@ -988,6 +1019,9 @@ impl NoctuneApp {
                     if now.duration_since(last_calendar_check) >= Duration::from_secs(1) {
                         last_calendar_check = now;
                         dirty |= this.refresh_holiday_event();
+                        if this.page == Page::Settings && this.ui.connect.spake2_code.is_some() {
+                            dirty = true;
+                        }
                     }
 
                     for n in notifs {
@@ -2259,6 +2293,30 @@ impl NoctuneApp {
             }
         }
 
+        if self.scroll_settings_to_connect_frames > 0 {
+            if self.page != Page::Settings {
+                self.scroll_settings_to_connect_frames = 0;
+            } else {
+                let anchor_y = f32::from_bits(self.settings_connect_y.load(Ordering::Relaxed));
+                let max_y = f32::from(self.center_scroll.max_offset().y).max(0.0);
+                if anchor_y.is_finite() && max_y > 0.5 {
+                    let vp_top = f32::from(self.center_scroll.bounds().top());
+                    let cur_y = f32::from(self.center_scroll.offset().y);
+                    let target =
+                        compute_scroll_target_for_anchor(cur_y, vp_top, anchor_y, max_y, 24.0);
+                    self.center_scroll.scroll_to_smooth(target);
+                    self.scroll_settings_to_connect_frames = 0;
+                    animating = true;
+                } else {
+                    self.scroll_settings_to_connect_frames =
+                        self.scroll_settings_to_connect_frames.saturating_sub(1);
+                    if self.scroll_settings_to_connect_frames > 0 {
+                        animating = true;
+                    }
+                }
+            }
+        }
+
         // 2. Smooth inertial VSync scrolling across ALL scrollable panels, shelves & popovers
         let mut scrolled = self.center_scroll.tick(dt)
             | self.sidebar_scroll.tick(dt)
@@ -2285,6 +2343,7 @@ impl NoctuneApp {
             || self.artist_context_menu.is_some()
             || self.folder_context_menu.is_some()
             || self.folder_popover.is_some()
+            || self.connect_popover.is_some()
             || self.playlist_picker_track.is_some()
             || self.input_modal.is_some();
         if has_overlay && !self.had_overlay {
@@ -2565,6 +2624,7 @@ impl Render for NoctuneApp {
                     || this.artist_context_menu.is_some()
                     || this.folder_context_menu.is_some()
                     || this.folder_popover.is_some()
+                    || this.connect_popover.is_some()
                 {
                     this.trackpad_nav.reset();
                     return;
@@ -2749,10 +2809,17 @@ impl Render for NoctuneApp {
         } else {
             0.0
         };
+        let remote_banner_h = if (self.fullscreen || show_bottom_player)
+            && self.ui.connect.target.is_remote()
+        {
+            self.s(28.0)
+        } else {
+            0.0
+        };
         let base_toast_bottom = if self.fullscreen {
-            self.s(80.0) + 14.0
+            self.s(80.0) + remote_banner_h + 14.0
         } else if show_bottom_player {
-            self.s(80.0) + viz_dock_h + 12.0
+            self.s(80.0) + viz_dock_h + remote_banner_h + 12.0
         } else if layout_mode == noctune_cache::LayoutMode::MobileHub && self.right_open {
             self.s(64.0) + 12.0
         } else {
@@ -3043,6 +3110,15 @@ impl Render for NoctuneApp {
                         .inset_0()
                         .opacity(overlay_fade)
                         .child(self.render_folder_popover(&pop, cx)),
+                )
+            })
+            .when_some(self.connect_popover, |d, pop| {
+                d.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .opacity(overlay_fade)
+                        .child(self.render_connect_popover(&pop, cx)),
                 )
             })
             .when_some(self.folder_context_menu.clone(), |d, menu| {

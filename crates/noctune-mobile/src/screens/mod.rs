@@ -318,6 +318,7 @@ mod dsl {
         }
         now_playing_overlay := mod.widgets.NowPlayingOverlay{}
         track_actions := mod.widgets.TrackActionsSheet{}
+        connect_sheet := mod.widgets.ConnectSheet{}
         toast_layer := mod.widgets.ToastBar{
             padding.top: mod.widgets.SAFE_INSET_PAD_TOP
         }
@@ -860,6 +861,7 @@ pub(crate) fn sync_route_stage_config(ui: &WidgetRef, cx: &mut Cx, state: &Mobil
     let (can_back, preview_under) = route_back_preview(state);
     stage.set_back_config(can_back, preview_under);
     let blocked = state.choice_open
+        || state.connect.sheet_open
         || state.pending_track.is_some()
         || state.auth_visible
         || state.now_playing_open
@@ -882,6 +884,7 @@ pub(crate) fn sync_route_stage_config(ui: &WidgetRef, cx: &mut Cx, state: &Mobil
         lyrics_can_back.then_some(live_id!(np_cover_stage)),
     );
     let np_blocked = state.choice_open
+        || state.connect.sheet_open
         || state.pending_track.is_some()
         || state.auth_visible
         || !state.now_playing_open

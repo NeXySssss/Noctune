@@ -1071,9 +1071,16 @@ impl NoctuneApp {
                     )
             });
 
-        let vol_val = if self.ui.muted { 0.0 } else { self.ui.volume };
-        let vol_pct = (vol_val * 100.0).round() as u32;
-        let vol_ic = if self.ui.muted || vol_pct == 0 {
+        let is_remote = self.ui.connect.target.is_remote();
+        let (vol_visual_eff, vol_muted_eff, vol_pct) =
+            super::connect_ui::connect_active_volume_state(
+                is_remote,
+                self.ui.connect.active_device_volume,
+                self.ui.connect.active_device_muted,
+                self.vol_visual,
+                self.ui.muted,
+            );
+        let vol_ic = if vol_muted_eff || vol_pct == 0 {
             Icon::VolMute
         } else if vol_pct < 40 {
             Icon::VolLow
@@ -1126,8 +1133,8 @@ impl NoctuneApp {
         } else {
             self.s(86.0)
         };
-        // Core always-visible right controls: Lyrics + Queue + Fullscreen + Mute + Volume slider
-        let mut used_w = 4.0 * 28.0 + 4.0 * gap_px + vol_w;
+        // Core always-visible right controls: Lyrics + Queue + Fullscreen + Devices + Mute + Volume slider
+        let mut used_w = super::connect_ui::classic_base_controls_width(vol_w, gap_px);
         if jam_active {
             used_w += self.s(110.0) + gap_px;
         }
@@ -1586,6 +1593,14 @@ impl NoctuneApp {
                     cx.notify();
                 })),
             )
+            .child(self.render_devices_button(
+                eid("pb_devices"),
+                28.0,
+                16.0,
+                7.0,
+                false,
+                cx,
+            ))
             .child(icon_btn(eid("pb_mute"), vol_ic, theme::white()).on_click(
                 cx.listener(|this, _, _, cx| {
                     this.core.toggle_mute();
@@ -1605,28 +1620,45 @@ impl NoctuneApp {
                         };
                         if dy.abs() > 0.01 {
                             cx.stop_propagation();
-                            let step = if this.ui.volume <= 0.12 { 0.01 } else { 0.03 };
-                            let next = (this.ui.volume + dy.signum() * step).clamp(0.0, 1.0);
+                            let cur_v = if this.ui.connect.target.is_remote() {
+                                this.ui.connect.active_device_volume
+                            } else {
+                                this.ui.volume
+                            };
+                            let step = if cur_v <= 0.12 { 0.01 } else { 0.03 };
+                            let next = (cur_v + dy.signum() * step).clamp(0.0, 1.0);
                             this.core.set_volume(next);
-                            this.ui.volume = next;
-                            this.ui.muted = false;
+                            if this.ui.connect.target.is_remote() {
+                                this.ui.connect.active_device_volume = next;
+                                this.ui.connect.active_device_muted = false;
+                            } else {
+                                this.ui.volume = next;
+                                this.ui.muted = false;
+                            }
                             cx.notify();
                         }
                     }))
                     .child(bar_slider(
                         eid("vol_bar"),
-                        self.vol_visual.clamp(0.0, 1.0),
+                        vol_visual_eff.clamp(0.0, 1.0),
                         16.0,
                         theme::white(),
                         rgba(0xffffff28).into(),
                         Some(vol_w),
                         cx.listener(|this, &ratio: &f32, _, cx| {
                             this.core.set_volume(ratio);
-                            this.ui.volume = ratio;
-                            if ratio > 0.0 {
-                                this.ui.muted = false;
+                            if this.ui.connect.target.is_remote() {
+                                this.ui.connect.active_device_volume = ratio;
+                                if ratio > 0.0 {
+                                    this.ui.connect.active_device_muted = false;
+                                }
+                            } else {
+                                this.ui.volume = ratio;
+                                if ratio > 0.0 {
+                                    this.ui.muted = false;
+                                }
+                                this.vol_visual = ratio;
                             }
-                            this.vol_visual = ratio;
                             cx.notify();
                         }),
                     )),
@@ -1647,7 +1679,7 @@ impl NoctuneApp {
                 )
             });
 
-        div()
+        let bar = div()
             .relative()
             .h(self.spx(80.))
             .w_full()
@@ -1668,7 +1700,17 @@ impl NoctuneApp {
             })
             .child(left_slot)
             .child(center)
-            .child(right)
+            .child(right);
+
+        div()
+            .w_full()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .when_some(self.render_remote_banner(id_prefix, false, cx), |d, banner| {
+                d.child(banner)
+            })
+            .child(bar)
     }
 
 }

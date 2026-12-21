@@ -11,12 +11,14 @@ tokio = { workspace = true, features = ["process"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
 parking_lot.workspace = true
+bytes.workspace = true
 chrono.workspace = true
 uuid.workspace = true
 dirs.workspace = true
 reqwest.workspace = true
 futures-util.workspace = true
 tokio-tungstenite.workspace = true
+zeroize.workspace = true
 sha2.workspace = true
 hex.workspace = true
 base64.workspace = true
@@ -27,6 +29,7 @@ flate2 = "1"
 noctune-api = { path = "../noctune-api" }
 noctune-audio = { path = "../noctune-audio" }
 noctune-cache = { path = "../noctune-cache" }
+noctune-connect-proto = { path = "../noctune-connect-proto" }
 noctune-os-media = { path = "../noctune-os-media" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
@@ -34,6 +37,9 @@ tar = "0.4"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 zip = { version = "2", default-features = false, features = ["deflate"] }
+
+[dev-dependencies]
+noctune-relay = { path = "../noctune-relay" }
 
 [lints]
 workspace = true

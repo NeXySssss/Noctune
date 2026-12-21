@@ -3,6 +3,7 @@
 pub mod charts;
 pub mod lists;
 pub mod primitives;
+pub mod qr_code;
 pub mod route_stage;
 pub mod seek_bar;
 pub mod touch_pad;
@@ -20,6 +21,7 @@ pub use primitives::{
     DrawDjCurve, DrawEnergyBar, DrawMiniProgressBar, EnergyArcViz, MiniProgressBar,
     PlayerRailTarget, PLAYER_RAIL_ITEMS,
 };
+pub use qr_code::{DrawQrCell, QrCodeView, QrCodeViewRef, QrCodeViewWidgetRefExt};
 pub use route_stage::{
     DrawEdgeShadow, DrawRouteTint, RouteStage, RouteStageAction, RouteStageRef, RouteStageWidgetRefExt,
 };
@@ -49,6 +51,7 @@ pub fn script_mod(vm: &mut makepad_widgets::ScriptVm) {
     wave_orb::script_mod(vm);
     winter::script_mod(vm);
     primitives::script_mod(vm);
+    qr_code::script_mod(vm);
     lists::script_mod(vm);
 }
 
@@ -91,6 +94,7 @@ mod tests {
             PlayerRail{}
             DjCurveView{}
             EnergyArcViz{}
+            QrCodeView{}
             IconFolder{}
             IconStats{}
             IconSpark{}

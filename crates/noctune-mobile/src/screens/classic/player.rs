@@ -4,6 +4,14 @@ script_mod! {
     use mod.prelude.widgets.*
     use mod.widgets.*
 
+    mod.widgets.ClassicIconDevices = Vector{
+        width: 20 height: 20 viewbox: vec4(0 0 24 24)
+        Path{
+            d: "M7 4h10a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2zM12 15.5a2.5 2.5 0 1 0 0-5a2.5 2.5 0 0 0 0 5zM12 7h0.1"
+            fill: false stroke: #xe4e4ec stroke_width: 1.8 stroke_linecap: "round" stroke_linejoin: "round"
+        }
+    }
+
     mod.widgets.ClassicMiniPlayerView = RoundedView{
         new_batch: true
         visible: false
@@ -28,6 +36,25 @@ script_mod! {
                 mini_current := ClassicMiniCard{}
                 mini_neighbor := ClassicMiniCard{visible: false}
                 row_pad := mod.widgets.TouchPad{pull_player: true swipe_tracks: true}
+            }
+            btn_mini_devices := View{
+                flow: Overlay
+                width: 48 height: 48
+                align: Center
+                show_bg: true
+                cursor: MouseCursor.Hand
+                draw_bg.color: #x00000000
+                View{
+                    width: Fit height: Fit flow: Right spacing: 2 align: Center
+                    mod.widgets.ClassicIconDevices{ width: 20 height: 20 }
+                    mini_devices_dot := RoundedView{
+                        visible: false
+                        width: 5 height: 5
+                        draw_bg.color: #xffcc00
+                        draw_bg.border_radius: 1.25
+                    }
+                }
+                press_pad := mod.widgets.TouchPad{ a11y_name: "Устройства Noctune Connect" }
             }
             btn_mini_like := ClassicTabItem{
                 width: 40 height: 48
@@ -175,6 +202,30 @@ script_mod! {
                 width: Fill height: Fit
                 flow: Down spacing: 8
 
+                np_remote_banner := RoundedView{
+                    visible: false
+                    width: Fill height: Fit
+                    padding: Inset{left: 12 right: 6 top: 4 bottom: 4}
+                    flow: Right spacing: 8 align: Align{y: 0.5}
+                    draw_bg.color: #x302918
+                    draw_bg.border_radius: 8.0
+                    draw_bg.border_size: 1.0
+                    draw_bg.border_color: #x544522
+                    np_remote_label := Label{
+                        width: Fill padding: 0
+                        max_lines: 1 text_overflow: Ellipsis
+                        text: ""
+                        draw_text.color: #xffedc2
+                        draw_text.text_style: theme.font_bold{font_size: 9.0}
+                    }
+                    btn_np_listen_here := ClassicAccentBtn{
+                        width: Fit height: 48
+                        content.padding: Inset{left: 12 right: 12}
+                        content.label.text: "Слушать здесь"
+                        press_pad.a11y_name: "Слушать на этом устройстве"
+                    }
+                }
+
                 // Track Title + Artist + Heart (fixed 2-line caption height so np_cover_stage never jumps mid-swipe)
                 View{
                     width: Fill height: Fit
@@ -308,6 +359,21 @@ script_mod! {
                         content.label.text: "Скачать"
                         press_pad.a11y_name: "Сохранить для офлайна"
                     }
+                    btn_np_devices := ClassicHeaderIcon{
+                        width: 48 height: 48
+                        show_bg: true draw_bg.color: #x00000000
+                        View{
+                            width: Fit height: Fit flow: Right spacing: 2 align: Center
+                            mod.widgets.ClassicIconDevices{width: 22 height: 22}
+                            np_devices_dot := RoundedView{
+                                visible: false
+                                width: 5 height: 5
+                                draw_bg.color: #xffcc00
+                                draw_bg.border_radius: 1.25
+                            }
+                        }
+                        press_pad.a11y_name: "Устройства Noctune Connect"
+                    }
                     btn_np_more := ClassicHeaderIcon{
                         show_bg: true draw_bg.color: #x00000000
                         ClassicIconMore{width: 26 height: 26}
@@ -352,6 +418,28 @@ pub(crate) fn sync(
             .set_visible(cx, state.lyrics_open);
     }
     crate::screens::sync_route_stage_config(ui, cx, state);
+    let devices_active = state.connect.is_remote || state.connect.connected;
+    let dot_col = if state.connect.is_remote {
+        state.palette.accent_primary
+    } else {
+        state.palette.mint
+    };
+    ui.view(cx, ids!(mini_devices_dot))
+        .set_visible(cx, devices_active);
+    ui.view(cx, ids!(np_devices_dot))
+        .set_visible(cx, devices_active);
+    tint(cx, ui.widget(cx, ids!(mini_devices_dot)), dot_col);
+    tint(cx, ui.widget(cx, ids!(np_devices_dot)), dot_col);
+    ui.view(cx, ids!(np_remote_banner))
+        .set_visible(cx, !state.lyrics_open && state.connect.is_remote);
+    if state.connect.is_remote {
+        let label = if state.connect.active_device_name.trim().is_empty() {
+            "Играет на другом устройстве".to_owned()
+        } else {
+            format!("Играет на {}", state.connect.active_device_name)
+        };
+        ui.label(cx, ids!(np_remote_label)).set_text(cx, &label);
+    }
     let Some(core) = core else {
         return;
     };
@@ -409,8 +497,21 @@ pub(crate) fn sync(
         };
         ui.label(cx, ids!(mini_current.mini_title))
             .set_text(cx, &mini_title);
-        ui.label(cx, ids!(mini_current.mini_artist))
-            .set_text(cx, &tr.artist_names());
+        let mini_artist = if state.connect.is_remote && !state.connect.active_device_name.is_empty() {
+            format!("На {} · {}", state.connect.active_device_name, tr.artist_names())
+        } else {
+            tr.artist_names()
+        };
+        let mini_artist_lbl = ui.label(cx, ids!(mini_current.mini_artist));
+        mini_artist_lbl.set_text(cx, &mini_artist);
+        mini_artist_lbl.set_text_color(
+            cx,
+            if state.connect.is_remote {
+                state.palette.accent_primary
+            } else {
+                state.palette.text_muted
+            },
+        );
         ui.view(cx, ids!(mini_ico_play))
             .set_visible(cx, !st.is_playing);
         ui.view(cx, ids!(mini_ico_pause))
@@ -634,6 +735,25 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
     );
     ui.label(cx, ids!(lyrics_retry.label))
         .set_text_color(cx, palette.text_primary);
+
+    tint_with_border(
+        cx,
+        ui.widget(cx, ids!(np_remote_banner)),
+        palette.accent_surface,
+        palette.accent_primary,
+    );
+    ui.label(cx, ids!(np_remote_label))
+        .set_text_color(cx, palette.text_primary);
+    tint_with_border(
+        cx,
+        ui.widget(cx, ids!(btn_np_listen_here)),
+        palette.accent_primary,
+        palette.accent_hover,
+    );
+    ui.label(cx, ids!(btn_np_listen_here.label))
+        .set_text_color(cx, palette.on_accent);
+    tint(cx, ui.widget(cx, ids!(mini_devices_dot)), palette.accent_primary);
+    tint(cx, ui.widget(cx, ids!(np_devices_dot)), palette.accent_primary);
 
     ui.widget(cx, ids!(mini_progress)).redraw(cx);
     ui.widget(cx, ids!(np_seek)).redraw(cx);

@@ -185,6 +185,7 @@ pub fn ensure_core_started(storage_root: Option<PathBuf>) {
 
     #[cfg(target_os = "android")]
     {
+        crate::android_auto::init_connect_vault_hook();
         noctune_os_media::mobile_bridge::set_service_start_hook(|| {
             let _ = crate::android_auto::notify_or_start_playback_service();
         });
@@ -195,6 +196,7 @@ pub fn ensure_core_started(storage_root: Option<PathBuf>) {
 
     #[cfg(target_os = "ios")]
     {
+        crate::ios_bridge::init_connect_vault_hook();
         crate::ios_bridge::init_memory_warning_hook();
         crate::ios_bridge::init_live_activity_bridge();
     }
@@ -266,6 +268,187 @@ pub fn ensure_core_started(storage_root: Option<PathBuf>) {
             }
         }
     });
+}
+
+use crate::state::MobileConnectState;
+use noctune_cache::{normalize_relay_http_base, ConnectRelayMode};
+use noctune_connect_proto::{
+    encode_connect_pairing_uri, normalize_spake2_code, parse_connect_pairing_uri,
+    ConnectPairingUri,
+};
+
+pub fn sync_connect_state_from_core(state: &mut MobileConnectState, core: &PlayerCore) {
+    let had_qr = state.pairing_qr_uri.clone();
+    let snap = core.connect_snapshot();
+    let is_remote = snap.target.is_remote();
+    state.apply_core_snapshot(snap);
+    if state.pairing_qr_uri.is_none()
+        && state.sheet_open
+        && state.sheet_mode == crate::state::ConnectSheetMode::ShowQr
+    {
+        state.pairing_qr_uri = had_qr;
+    }
+    if !is_remote {
+        let st = core.state.read();
+        state.active_volume = st.volume;
+        state.active_muted = st.muted;
+    }
+}
+
+pub fn connect_on_background(core: &PlayerCore) {
+    core.on_mobile_background();
+}
+
+pub fn connect_on_foreground(core: &PlayerCore) {
+    core.on_mobile_foreground();
+}
+
+pub fn connect_toggle_enabled(core: &PlayerCore, state: &mut MobileConnectState) {
+    let mut cfg = core.connect_config();
+    cfg.enabled = !cfg.enabled;
+    core.connect_set_config(cfg.clone());
+    state.last_error = None;
+    state.status_text = if cfg.enabled {
+        "Подключение…".to_owned()
+    } else {
+        "Выключено".to_owned()
+    };
+    state.sync_from_config(cfg);
+}
+
+pub fn connect_set_device_name(
+    core: &PlayerCore,
+    state: &mut MobileConnectState,
+    name: String,
+) -> Result<(), String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err("Введите имя устройства".to_owned());
+    }
+    let mut cfg = core.connect_config();
+    cfg.device_name = trimmed.chars().take(48).collect();
+    core.connect_set_config(cfg.clone());
+    state.sync_from_config(cfg);
+    Ok(())
+}
+
+pub fn connect_set_relay_mode(
+    core: &PlayerCore,
+    state: &mut MobileConnectState,
+    mode: ConnectRelayMode,
+) {
+    let mut cfg = core.connect_config();
+    cfg.relay_mode = mode;
+    core.connect_set_config(cfg.clone());
+    state.last_error = None;
+    state.sync_from_config(cfg);
+}
+
+pub fn connect_set_private_url(
+    core: &PlayerCore,
+    state: &mut MobileConnectState,
+    raw: String,
+) -> Result<(), String> {
+    let trimmed = raw.trim();
+    if !trimmed.is_empty() && normalize_relay_http_base(trimmed).is_none() {
+        return Err("Некорректный адрес сервера relay".to_owned());
+    }
+    let mut cfg = core.connect_config();
+    cfg.set_private_relay_url(trimmed);
+    if !trimmed.is_empty() {
+        cfg.relay_mode = ConnectRelayMode::Private;
+    }
+    core.connect_set_config(cfg.clone());
+    state.last_error = None;
+    state.sync_from_config(cfg);
+    Ok(())
+}
+
+pub fn connect_generate_qr(core: &PlayerCore, state: &mut MobileConnectState) -> Result<(), String> {
+    core.connect_refresh_qr();
+    let snap = core.connect_snapshot();
+    state.pairing_qr_uri = snap.pairing_qr_uri;
+    state.last_error = None;
+    Ok(())
+}
+
+pub fn connect_create_code(core: &PlayerCore, state: &mut MobileConnectState) {
+    state.busy = true;
+    state.last_error = None;
+    core.connect_create_spake2_code();
+}
+
+pub fn connect_join_qr_uri(
+    core: &PlayerCore,
+    state: &mut MobileConnectState,
+    uri: ConnectPairingUri,
+) -> Result<String, String> {
+    let encoded = encode_connect_pairing_uri(&uri.room_secret, &uri.relay_url, &uri.host_name);
+    core.connect_pair_qr_uri(encoded);
+    state.busy = true;
+    state.last_error = None;
+    Ok(format!("Подключаемся к комнате ({})…", uri.host_name))
+}
+
+pub fn connect_join_input(
+    core: &PlayerCore,
+    state: &mut MobileConnectState,
+    raw: &str,
+) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Введите 8-значный код или ссылку подключения".to_owned());
+    }
+    if parse_connect_pairing_uri(trimmed).is_some() {
+        core.connect_pair_qr_uri(trimmed.to_owned());
+        state.busy = true;
+        state.last_error = None;
+        return Ok("Подключаемся по ссылке…".to_owned());
+    }
+    let normalized = normalize_spake2_code(trimmed).map_err(|_| {
+        "Нужен 8-значный код вида XXXX-XXXX или ссылка noctune-connect://".to_owned()
+    })?;
+    core.connect_join_spake2_code(normalized.clone());
+    state.busy = true;
+    state.last_error = None;
+    Ok(format!("Подключаемся по коду {normalized}…"))
+}
+
+pub fn connect_derive_from_cloud_sync(
+    core: &PlayerCore,
+    state: &mut MobileConnectState,
+) -> Result<String, String> {
+    if !core.cloud_sync_config().is_configured() {
+        return Err("Сначала настройте облачную синхронизацию".to_owned());
+    }
+    core.connect_derive_from_sync();
+    state.busy = true;
+    state.last_error = None;
+    Ok("Подключаем комнату по ключу синхронизации…".to_owned())
+}
+
+pub fn connect_set_active_volume(core: &PlayerCore, state: &mut MobileConnectState, volume: f32) {
+    let clamped = volume.clamp(0.0, 1.0);
+    state.active_volume = clamped;
+    core.connect_set_active_volume(clamped);
+}
+
+pub fn connect_toggle_active_mute(core: &PlayerCore, state: &mut MobileConnectState) {
+    let next_muted = !state.active_muted;
+    state.active_muted = next_muted;
+    core.connect_set_active_muted(next_muted);
+}
+
+pub fn connect_transfer_to(core: &PlayerCore, target_device_id: String) {
+    core.connect_transfer_to(target_device_id);
+}
+
+pub fn connect_listen_here(core: &PlayerCore) {
+    core.connect_listen_here();
+}
+
+pub fn connect_revoke_device(core: &PlayerCore, device_id: String) {
+    core.connect_revoke_device(device_id);
 }
 
 /// Exercise the production core without restoring a user session or using their settings.

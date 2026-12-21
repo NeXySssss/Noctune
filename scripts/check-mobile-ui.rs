@@ -40,6 +40,7 @@ const INTERACTIVE_TOUCH_CONTROLS: &[&str] = &[
     "ChoiceButton",
     "SheetActionRow",
     "PlayerRail",
+    "ConnectVolumeBar",
 ];
 
 fn collect_rs(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -549,6 +550,95 @@ fn main() {
             !text.contains("rfd::") && !text.contains("prompt_for_paths"),
             "Desktop file dialog reference found in mobile crate at {}",
             path.display()
+        );
+    }
+
+    // 8. Noctune Connect v2 parity across Monolith & Classic, ConnectSheet z-order, and >= 48dp controls
+    let shell_classic = include_str!("../crates/noctune-mobile/src/screens/classic/shell.rs");
+    let player_mono = include_str!("../crates/noctune-mobile/src/screens/player.rs");
+    let player_classic = include_str!("../crates/noctune-mobile/src/screens/classic/player.rs");
+
+    for (skin, shell_src, sheet_type) in [
+        ("Monolith", screens_mod, "connect_sheet := mod.widgets.ConnectSheet{}"),
+        ("Classic", shell_classic, "connect_sheet := mod.widgets.ClassicConnectSheet{}"),
+    ] {
+        let np_idx = shell_src
+            .find("now_playing_overlay :=")
+            .unwrap_or_else(|| panic!("Missing now_playing_overlay in {skin} shell"));
+        let conn_idx = shell_src
+            .find(sheet_type)
+            .unwrap_or_else(|| panic!("Missing {sheet_type} in {skin} shell"));
+        let toast_idx = shell_src
+            .find("toast_layer :=")
+            .unwrap_or_else(|| panic!("Missing toast_layer in {skin} shell"));
+        let choice_idx = shell_src
+            .find("choice_sheet :=")
+            .unwrap_or_else(|| panic!("Missing choice_sheet in {skin} shell"));
+        assert!(
+            np_idx < conn_idx && conn_idx < toast_idx && conn_idx < choice_idx,
+            "Invalid ConnectSheet z-order in {skin} shell (must be above now_playing_overlay and below toast_layer & choice_sheet)"
+        );
+    }
+
+    for widget_id in [
+        "btn_mini_devices :=",
+        "btn_np_devices :=",
+        "np_remote_banner :=",
+        "btn_np_listen_here :=",
+    ] {
+        assert!(
+            player_mono.contains(widget_id),
+            "Missing Monolith player Connect widget {widget_id}"
+        );
+        assert!(
+            player_classic.contains(widget_id),
+            "Missing Classic player Connect widget {widget_id}"
+        );
+    }
+
+    for widget_id in [
+        "connect_scrim :=",
+        "connect_panel :=",
+        "connect_grip :=",
+        "connect_vol_slider :=",
+        "btn_connect_mute :=",
+        "connect_qr_view :=",
+        "connect_input_field :=",
+        "btn_connect_paste :=",
+        "btn_connect_submit :=",
+        "btn_connect_listen_here :=",
+        "connect_dev_0 :=",
+        "connect_dev_15 :=",
+    ] {
+        assert!(
+            overlays_mono.contains(widget_id),
+            "Missing Monolith ConnectSheet widget {widget_id}"
+        );
+        assert!(
+            overlays_classic.contains(widget_id),
+            "Missing Classic ConnectSheet widget {widget_id}"
+        );
+    }
+
+    for widget_id in [
+        "pref_connect_enabled :=",
+        "pref_connect_name :=",
+        "pref_connect_mode :=",
+        "pref_connect_url :=",
+        "pref_connect_devices :=",
+        "btn_connect_qr :=",
+        "btn_connect_code :=",
+        "btn_connect_show_qr :=",
+        "btn_connect_create_code :=",
+        "connect_status_note :=",
+    ] {
+        assert!(
+            settings_mono.contains(widget_id),
+            "Missing Monolith settings Connect control {widget_id}"
+        );
+        assert!(
+            settings_classic.contains(widget_id),
+            "Missing Classic settings Connect control {widget_id}"
         );
     }
 

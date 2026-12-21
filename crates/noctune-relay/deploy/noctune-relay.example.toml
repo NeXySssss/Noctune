@@ -1,0 +1,43 @@
+# Noctune Connect v2 Relay Configuration
+#
+# Pure-RAM, zero-audio metadata relay sized for a 200 Mbps server.
+# Copy to /etc/noctune-relay/noctune-relay.toml and adjust `public_url` before starting.
+
+# Deployment mode:
+#   - "private":  Self-hosted personal/private relay (TOFU relay_pk pinning on first resolve/WS).
+#   - "official": Official Noctune relay cluster node.
+#   - "community": Opt-in NRN community relay node.
+mode = "private"
+
+# Socket address to bind the HTTP/WebSocket listener on.
+# Keep on 127.0.0.1:8787 when fronted by Caddy/Nginx TLS reverse proxy on the same host,
+# or 0.0.0.0:8787 when exposing directly / inside Docker.
+listen_addr = "0.0.0.0:8787"
+
+# Public WebSocket URL advertised in /v1/resolve RoomAssignment responses.
+# Must match the external TLS endpoint clients connect to (including /v1/ws).
+public_url = "wss://connect.example.com/v1/ws"
+
+# Monotonic relay epoch bumped when migrating/restarting authoritative assignment state.
+relay_epoch = 1
+
+# Optional 64-character hex (32-byte) secp256k1 Schnorr signing key for deterministic
+# `relay_pk` across restarts (recommended for production private/official relays).
+# If omitted or commented out, a fresh ephemeral keypair is generated on each boot.
+# relay_signing_key_hex = "0000000000000000000000000000000000000000000000000000000000000000"
+
+# Maximum simultaneous TCP/WebSocket connections accepted from a single source IP.
+# Note: When running behind a local reverse proxy (Caddy/Nginx), ensure your proxy
+# either preserves client behavior or raise this appropriately if all traffic arrives via 127.0.0.1.
+max_conns_per_ip = 32
+
+# Maximum authenticated devices permitted in a single Connect room.
+max_devices_per_room = 16
+
+# Global RAM semaphore budget for in-flight BulkTransfer payloads (QueueManifest / chunks).
+# Default: 134217728 bytes (128 MiB).
+global_bulk_mem_bytes = 134217728
+
+# Per-room RAM budget for in-flight BulkTransfer payloads (charged once per shared Arc frame).
+# Default: 262144 bytes (256 KiB).
+room_bulk_mem_bytes = 262144

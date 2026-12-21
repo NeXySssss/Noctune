@@ -717,3 +717,301 @@ pub extern "system" fn Java_ru_nexys_ymrust_NoctuneQrScannerActivity_nativeOnQrS
         crate::qr_scan::push_platform_event(crate::qr_scan::PlatformEvent::QrScanned(raw));
     }
 }
+
+// -----------------------------------------------------------------------------
+// AndroidKeyStore AES-256-GCM Vault Cipher for Noctune Connect v2
+// Uses Android bootclasspath classes directly over JNI (zero app-ClassLoader
+// lookup pitfalls on native worker threads, zero Gradle/Jetpack dependencies).
+// -----------------------------------------------------------------------------
+
+const ANDROID_KEYSTORE_ALIAS: &str = "noctune_connect_v2";
+const ANDROID_KEYSTORE_MAGIC: &[u8] = b"NCTN_ANDROID_KS\x01";
+static KEYSTORE_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
+/// Hardware/OS-backed `AndroidKeyStore` AES-256-GCM cipher for Noctune Connect v2.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct AndroidVaultCipher;
+
+/// Register [`AndroidVaultCipher`] with `noctune_cache::set_connect_vault_hooks`.
+/// Call at startup after Android context initialization and before `PlayerCore::start()`.
+pub fn init_connect_vault_hook() {
+    noctune_cache::set_connect_vault_hooks(std::sync::Arc::new(AndroidVaultCipher));
+}
+
+impl noctune_cache::ConnectVaultCipher for AndroidVaultCipher {
+    fn seal(&self, plaintext: &[u8]) -> anyhow::Result<Vec<u8>> {
+        self.seal_bytes(plaintext)
+    }
+
+    fn open(&self, ciphertext: &[u8]) -> anyhow::Result<Vec<u8>> {
+        self.open_bytes(ciphertext)
+    }
+}
+
+fn clear_jni_exception(env: &mut JNIEnv) {
+    if env.exception_check().unwrap_or(false) {
+        let _ = env.exception_clear();
+    }
+}
+
+fn get_or_create_keystore_key<'local>(
+    env: &mut JNIEnv<'local>,
+    create_if_missing: bool,
+) -> jni::errors::Result<jni::objects::JObject<'local>> {
+    use jni::objects::{JObject, JValue};
+
+    let ks_name = env.new_string("AndroidKeyStore")?;
+    let ks = env
+        .call_static_method(
+            "java/security/KeyStore",
+            "getInstance",
+            "(Ljava/lang/String;)Ljava/security/KeyStore;",
+            &[JValue::Object(&ks_name)],
+        )?
+        .l()?;
+    let null_obj = JObject::null();
+    env.call_method(
+        &ks,
+        "load",
+        "(Ljava/security/KeyStore$LoadStoreParameter;)V",
+        &[JValue::Object(&null_obj)],
+    )?;
+
+    let alias = env.new_string(ANDROID_KEYSTORE_ALIAS)?;
+    let has_alias = env
+        .call_method(
+            &ks,
+            "containsAlias",
+            "(Ljava/lang/String;)Z",
+            &[JValue::Object(&alias)],
+        )?
+        .z()?;
+
+    if has_alias {
+        let key = env
+            .call_method(
+                &ks,
+                "getKey",
+                "(Ljava/lang/String;[C)Ljava/security/Key;",
+                &[JValue::Object(&alias), JValue::Object(&null_obj)],
+            )?
+            .l()?;
+        if !key.is_null() {
+            return Ok(key);
+        }
+    }
+
+    if !create_if_missing {
+        return Err(jni::errors::Error::NullPtr("AndroidKeyStore key missing"));
+    }
+
+    let purpose_enc = env
+        .get_static_field("android/security/keystore/KeyProperties", "PURPOSE_ENCRYPT", "I")?
+        .i()?;
+    let purpose_dec = env
+        .get_static_field("android/security/keystore/KeyProperties", "PURPOSE_DECRYPT", "I")?
+        .i()?;
+    let purposes = purpose_enc | purpose_dec;
+
+    let builder = env.new_object(
+        "android/security/keystore/KeyGenParameterSpec$Builder",
+        "(Ljava/lang/String;I)V",
+        &[JValue::Object(&alias), JValue::Int(purposes)],
+    )?;
+
+    let str_cls = env.find_class("java/lang/String")?;
+    let gcm_mode = env.new_string("GCM")?;
+    let bm_arr = env.new_object_array(1, &str_cls, &gcm_mode)?;
+    let _ = env.call_method(
+        &builder,
+        "setBlockModes",
+        "([Ljava/lang/String;)Landroid/security/keystore/KeyGenParameterSpec$Builder;",
+        &[JValue::Object(&bm_arr)],
+    )?;
+
+    let no_pad = env.new_string("NoPadding")?;
+    let pad_arr = env.new_object_array(1, &str_cls, &no_pad)?;
+    let _ = env.call_method(
+        &builder,
+        "setEncryptionPaddings",
+        "([Ljava/lang/String;)Landroid/security/keystore/KeyGenParameterSpec$Builder;",
+        &[JValue::Object(&pad_arr)],
+    )?;
+
+    let _ = env.call_method(
+        &builder,
+        "setKeySize",
+        "(I)Landroid/security/keystore/KeyGenParameterSpec$Builder;",
+        &[JValue::Int(256)],
+    )?;
+    let _ = env.call_method(
+        &builder,
+        "setRandomizedEncryptionRequired",
+        "(Z)Landroid/security/keystore/KeyGenParameterSpec$Builder;",
+        &[JValue::Bool(1)],
+    )?;
+
+    let spec = env
+        .call_method(
+            &builder,
+            "build",
+            "()Landroid/security/keystore/KeyGenParameterSpec;",
+            &[],
+        )?
+        .l()?;
+
+    let aes_alg = env.new_string("AES")?;
+    let kgen = env
+        .call_static_method(
+            "javax/crypto/KeyGenerator",
+            "getInstance",
+            "(Ljava/lang/String;Ljava/lang/String;)Ljavax/crypto/KeyGenerator;",
+            &[JValue::Object(&aes_alg), JValue::Object(&ks_name)],
+        )?
+        .l()?;
+    env.call_method(
+        &kgen,
+        "init",
+        "(Ljava/security/spec/AlgorithmParameterSpec;)V",
+        &[JValue::Object(&spec)],
+    )?;
+    let secret_key = env
+        .call_method(&kgen, "generateKey", "()Ljavax/crypto/SecretKey;", &[])?
+        .l()?;
+    if secret_key.is_null() {
+        return Err(jni::errors::Error::NullPtr(
+            "KeyGenerator.generateKey returned null",
+        ));
+    }
+    Ok(secret_key)
+}
+
+impl AndroidVaultCipher {
+    pub fn seal_bytes(&self, plaintext: &[u8]) -> anyhow::Result<Vec<u8>> {
+        use jni::objects::{JByteArray, JValue};
+        anyhow::ensure!(!plaintext.is_empty(), "Cannot seal empty secret vault");
+        anyhow::ensure!(runtime::has_android_context(), "Android context unavailable");
+
+        let _guard = KEYSTORE_LOCK.lock();
+        let ctx = ndk_context::android_context();
+        // SAFETY: runtime::has_android_context() guarantees JavaVM lives for process lifetime.
+        let vm = unsafe { jni::JavaVM::from_raw(ctx.vm().cast()) }?;
+        let mut env = vm.attach_current_thread()?;
+
+        let res = env.with_local_frame(32, |env| -> jni::errors::Result<(Vec<u8>, Vec<u8>)> {
+            let key = get_or_create_keystore_key(env, true)?;
+            let xform = env.new_string("AES/GCM/NoPadding")?;
+            let cipher = env
+                .call_static_method(
+                    "javax/crypto/Cipher",
+                    "getInstance",
+                    "(Ljava/lang/String;)Ljavax/crypto/Cipher;",
+                    &[JValue::Object(&xform)],
+                )?
+                .l()?;
+            let enc_mode = env
+                .get_static_field("javax/crypto/Cipher", "ENCRYPT_MODE", "I")?
+                .i()?;
+            env.call_method(
+                &cipher,
+                "init",
+                "(ILjava/security/Key;)V",
+                &[JValue::Int(enc_mode), JValue::Object(&key)],
+            )?;
+
+            let pt_arr = env.byte_array_from_slice(plaintext)?;
+            let ct_obj = env
+                .call_method(&cipher, "doFinal", "([B)[B", &[JValue::Object(&pt_arr)])?
+                .l()?;
+            let iv_obj = env.call_method(&cipher, "getIV", "()[B", &[])?.l()?;
+            if ct_obj.is_null() || iv_obj.is_null() {
+                return Err(jni::errors::Error::NullPtr("Cipher returned null IV/ciphertext"));
+            }
+            let ct = env.convert_byte_array(JByteArray::from(ct_obj))?;
+            let iv = env.convert_byte_array(JByteArray::from(iv_obj))?;
+            Ok((iv, ct))
+        });
+
+        clear_jni_exception(&mut env);
+        let (iv, ct) = res?;
+        anyhow::ensure!(
+            !iv.is_empty() && iv.len() <= 32,
+            "Unexpected AndroidKeyStore AES-GCM IV length: {}",
+            iv.len()
+        );
+        let mut out = Vec::with_capacity(ANDROID_KEYSTORE_MAGIC.len() + 1 + iv.len() + ct.len());
+        out.extend_from_slice(ANDROID_KEYSTORE_MAGIC);
+        out.push(iv.len() as u8);
+        out.extend_from_slice(&iv);
+        out.extend_from_slice(&ct);
+        Ok(out)
+    }
+
+    pub fn open_bytes(&self, ciphertext: &[u8]) -> anyhow::Result<Vec<u8>> {
+        use jni::objects::{JByteArray, JValue};
+        anyhow::ensure!(
+            ciphertext.starts_with(ANDROID_KEYSTORE_MAGIC),
+            "Unrecognized AndroidKeyStore vault header"
+        );
+        let rest = &ciphertext[ANDROID_KEYSTORE_MAGIC.len()..];
+        let Some((&iv_len_byte, body)) = rest.split_first() else {
+            anyhow::bail!("Truncated AndroidKeyStore vault payload");
+        };
+        let iv_len = usize::from(iv_len_byte);
+        anyhow::ensure!(
+            (1..=32).contains(&iv_len) && body.len() > iv_len,
+            "Invalid AndroidKeyStore IV length or truncated ciphertext"
+        );
+        let (iv, ct) = body.split_at(iv_len);
+
+        anyhow::ensure!(runtime::has_android_context(), "Android context unavailable");
+        let _guard = KEYSTORE_LOCK.lock();
+        let ctx = ndk_context::android_context();
+        // SAFETY: runtime::has_android_context() guarantees JavaVM lives for process lifetime.
+        let vm = unsafe { jni::JavaVM::from_raw(ctx.vm().cast()) }?;
+        let mut env = vm.attach_current_thread()?;
+
+        let res = env.with_local_frame(32, |env| -> jni::errors::Result<Vec<u8>> {
+            let key = get_or_create_keystore_key(env, false)?;
+            let iv_arr = env.byte_array_from_slice(iv)?;
+            let gcm_spec = env.new_object(
+                "javax/crypto/spec/GCMParameterSpec",
+                "(I[B)V",
+                &[JValue::Int(128), JValue::Object(&iv_arr)],
+            )?;
+            let xform = env.new_string("AES/GCM/NoPadding")?;
+            let cipher = env
+                .call_static_method(
+                    "javax/crypto/Cipher",
+                    "getInstance",
+                    "(Ljava/lang/String;)Ljavax/crypto/Cipher;",
+                    &[JValue::Object(&xform)],
+                )?
+                .l()?;
+            let dec_mode = env
+                .get_static_field("javax/crypto/Cipher", "DECRYPT_MODE", "I")?
+                .i()?;
+            env.call_method(
+                &cipher,
+                "init",
+                "(ILjava/security/Key;Ljava/security/spec/AlgorithmParameterSpec;)V",
+                &[
+                    JValue::Int(dec_mode),
+                    JValue::Object(&key),
+                    JValue::Object(&gcm_spec),
+                ],
+            )?;
+            let ct_arr = env.byte_array_from_slice(ct)?;
+            let pt_obj = env
+                .call_method(&cipher, "doFinal", "([B)[B", &[JValue::Object(&ct_arr)])?
+                .l()?;
+            if pt_obj.is_null() {
+                return Err(jni::errors::Error::NullPtr("Cipher.doFinal returned null"));
+            }
+            env.convert_byte_array(JByteArray::from(pt_obj))
+        });
+
+        clear_jni_exception(&mut env);
+        Ok(res?)
+    }
+}

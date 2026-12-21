@@ -16,9 +16,13 @@ parking_lot.workspace = true
 chrono.workspace = true
 uuid.workspace = true
 sha2.workspace = true
+hmac.workspace = true
 hex.workspace = true
+base64.workspace = true
+zeroize.workspace = true
 noctune-api = { path = "../noctune-api" }
 noctune-audio = { path = "../noctune-audio" }
+noctune-connect-proto = { path = "../noctune-connect-proto" }
 
 [lints]
 workspace = true

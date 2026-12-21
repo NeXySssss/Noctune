@@ -37,6 +37,7 @@ rqrr = "0.11"
 noctune-api = { path = "../noctune-api" }
 noctune-audio = { path = "../noctune-audio" }
 noctune-cache = { path = "../noctune-cache" }
+noctune-connect-proto = { path = "../noctune-connect-proto" }
 noctune-core = { path = "../noctune-core" }
 noctune-os-media = { path = "../noctune-os-media" }
 makepad-widgets = { git = "https://github.com/makepad/makepad", rev = "15cf31c3a0f67f762acf7c382b8322554b6415d3", default-features = false, features = ["vector"] }

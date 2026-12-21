@@ -132,6 +132,7 @@ script_mod! {
         }
         now_playing_overlay := mod.widgets.ClassicNowPlayingOverlay{}
         track_actions := mod.widgets.ClassicTrackActionsSheet{}
+        connect_sheet := mod.widgets.ClassicConnectSheet{}
         toast_layer := mod.widgets.ClassicToastBar{}
         auth_overlay := mod.widgets.AuthOverlay{}
         choice_sheet := mod.widgets.ClassicChoiceSheet{}

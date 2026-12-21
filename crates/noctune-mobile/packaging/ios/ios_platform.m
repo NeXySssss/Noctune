@@ -4,6 +4,7 @@
 #import <Foundation/Foundation.h>
 #import <ImageIO/ImageIO.h>
 #import <QuartzCore/QuartzCore.h>
+#import <Security/Security.h>
 #import <UIKit/UIKit.h>
 #import <UserNotifications/UserNotifications.h>
 #import <objc/runtime.h>
@@ -570,7 +571,7 @@ void noctune_ios_register_memory_warning(NoctuneIosVoidCallback cb) {
     // Bottom hint label
     self.hintLabel = [[UILabel alloc] init];
     self.hintLabel.translatesAutoresizingMaskIntoConstraints = NO;
-    self.hintLabel.text = @"Наведите камеру на QR-код синхронизации или Noctune Jam";
+    self.hintLabel.text = @"Наведите камеру на QR-код Connect, синхронизации или Noctune Jam";
     self.hintLabel.textColor = ivory;
     self.hintLabel.font = [UIFont systemFontOfSize:14.0 weight:UIFontWeightMedium];
     self.hintLabel.textAlignment = NSTextAlignmentCenter;
@@ -801,7 +802,7 @@ didOutputMetadataObjects:(NSArray<__kindof AVMetadataObject *> *)metadataObjects
         if (!valid) {
             dispatch_async(dispatch_get_main_queue(), ^{
                 if (!self.handled) {
-                    self.hintLabel.text = @"Это не QR-код Noctune Sync или Noctune Jam";
+                    self.hintLabel.text = @"Это не QR-код Noctune Connect, Sync или Jam";
                     self.hintLabel.textColor = [UIColor colorWithRed:1.0 green:0.42 blue:0.173 alpha:1.0];
                 }
             });
@@ -1197,4 +1198,106 @@ char *noctune_ios_live_activity_encode_cover_thumb(const char *src_path_c) {
         g_la_thumb_b64 = [bestB64 copy];
     }
     return bestB64 ? strdup([bestB64 UTF8String]) : NULL;
+}
+
+// -----------------------------------------------------------------------------
+// iOS Keychain Vault Helpers for Noctune Connect v2
+// Uses kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly (never synced to iCloud
+// Keychain or unencrypted backups, readable during background CarPlay/audio).
+// -----------------------------------------------------------------------------
+
+static NSString *const kNoctuneConnectKeychainService = @"ru.nexys.noctune.connect";
+static NSString *const kNoctuneConnectKeychainAccount = @"secrets_v2";
+
+int32_t noctune_ios_keychain_seal(const uint8_t *data, size_t len) {
+    if (!data || len == 0) {
+        return (int32_t)errSecParam;
+    }
+    @autoreleasepool {
+        NSData *secretData = [NSData dataWithBytes:data length:len];
+        if (!secretData) {
+            return (int32_t)errSecAllocate;
+        }
+        NSDictionary *query = @{
+            (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
+            (__bridge id)kSecAttrService: kNoctuneConnectKeychainService,
+            (__bridge id)kSecAttrAccount: kNoctuneConnectKeychainAccount,
+        };
+        NSDictionary *updateAttrs = @{
+            (__bridge id)kSecValueData: secretData,
+            (__bridge id)kSecAttrAccessible: (__bridge id)kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+        };
+        OSStatus status = SecItemUpdate((__bridge CFDictionaryRef)query, (__bridge CFDictionaryRef)updateAttrs);
+        if (status == errSecItemNotFound) {
+            NSMutableDictionary *addAttrs = [query mutableCopy];
+            [addAttrs addEntriesFromDictionary:updateAttrs];
+            status = SecItemAdd((__bridge CFDictionaryRef)addAttrs, NULL);
+            if (status == errSecDuplicateItem) {
+                status = SecItemUpdate((__bridge CFDictionaryRef)query, (__bridge CFDictionaryRef)updateAttrs);
+            }
+        }
+        return (int32_t)status;
+    }
+}
+
+uint8_t *noctune_ios_keychain_open(size_t *out_len, int32_t *out_status) {
+    if (out_len) *out_len = 0;
+    if (out_status) *out_status = (int32_t)errSecParam;
+    if (!out_len) {
+        return NULL;
+    }
+    @autoreleasepool {
+        NSDictionary *query = @{
+            (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
+            (__bridge id)kSecAttrService: kNoctuneConnectKeychainService,
+            (__bridge id)kSecAttrAccount: kNoctuneConnectKeychainAccount,
+            (__bridge id)kSecReturnData: @YES,
+            (__bridge id)kSecMatchLimit: (__bridge id)kSecMatchLimitOne,
+        };
+        CFTypeRef result = NULL;
+        OSStatus status = SecItemCopyMatching((__bridge CFDictionaryRef)query, &result);
+        if (out_status) *out_status = (int32_t)status;
+        if (status != errSecSuccess || !result) {
+            if (result) CFRelease(result);
+            return NULL;
+        }
+        NSData *data = (__bridge_transfer NSData *)result;
+        if (![data isKindOfClass:[NSData class]] || data.length == 0) {
+            if (out_status) *out_status = (int32_t)errSecItemNotFound;
+            return NULL;
+        }
+        size_t len = (size_t)data.length;
+        uint8_t *buf = (uint8_t *)malloc(len);
+        if (!buf) {
+            if (out_status) *out_status = (int32_t)errSecAllocate;
+            return NULL;
+        }
+        memcpy(buf, data.bytes, len);
+        *out_len = len;
+        return buf;
+    }
+}
+
+int32_t noctune_ios_keychain_delete(void) {
+    @autoreleasepool {
+        NSDictionary *query = @{
+            (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
+            (__bridge id)kSecAttrService: kNoctuneConnectKeychainService,
+            (__bridge id)kSecAttrAccount: kNoctuneConnectKeychainAccount,
+        };
+        OSStatus status = SecItemDelete((__bridge CFDictionaryRef)query);
+        return (status == errSecItemNotFound) ? (int32_t)errSecSuccess : (int32_t)status;
+    }
+}
+
+void noctune_ios_free_bytes(uint8_t *ptr, size_t len) {
+    if (ptr) {
+        if (len > 0) {
+            volatile uint8_t *p = (volatile uint8_t *)ptr;
+            for (size_t i = 0; i < len; i++) {
+                p[i] = 0;
+            }
+        }
+        free(ptr);
+    }
 }

@@ -50,6 +50,14 @@ unsafe extern "C" {
     fn noctune_ios_live_activity_encode_cover_thumb(src_path: *const c_char) -> *mut c_char;
 }
 
+#[link(name = "Security", kind = "framework")]
+unsafe extern "C" {
+    fn noctune_ios_keychain_seal(data: *const u8, len: usize) -> i32;
+    fn noctune_ios_keychain_open(out_len: *mut usize, out_status: *mut i32) -> *mut u8;
+    fn noctune_ios_keychain_delete() -> i32;
+    fn noctune_ios_free_bytes(ptr: *mut u8, len: usize);
+}
+
 extern "C" fn on_ios_permission_result(perm: *const c_char, granted: bool) {
     if perm.is_null() {
         return;
@@ -281,5 +289,81 @@ pub fn open_qr_scanner() -> bool {
             on_ios_scanned_qr,
             on_ios_permission_result,
         )
+    }
+}
+
+const IOS_KEYCHAIN_MARKER: &[u8] = b"NCTN_IOS_KEYCHAIN\x01";
+static KEYCHAIN_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
+/// Hardware/OS-protected Keychain vault cipher for Noctune Connect v2 on iOS.
+///
+/// Stores the secret blob directly in the iOS Keychain under
+/// `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly` and writes only a non-secret
+/// sentinel marker (`NCTN_IOS_KEYCHAIN\x01`) to `connect_secrets.json`.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct IosVaultCipher;
+
+/// Register [`IosVaultCipher`] with `noctune_cache::set_connect_vault_hooks`.
+/// Call at startup before `PlayerCore::start()`.
+pub fn init_connect_vault_hook() {
+    noctune_cache::set_connect_vault_hooks(std::sync::Arc::new(IosVaultCipher));
+}
+
+impl noctune_cache::ConnectVaultCipher for IosVaultCipher {
+    fn seal(&self, plaintext: &[u8]) -> anyhow::Result<Vec<u8>> {
+        self.seal_bytes(plaintext)
+    }
+
+    fn open(&self, ciphertext: &[u8]) -> anyhow::Result<Vec<u8>> {
+        self.open_bytes(ciphertext)
+    }
+}
+
+impl IosVaultCipher {
+    pub fn seal_bytes(&self, plaintext: &[u8]) -> anyhow::Result<Vec<u8>> {
+        anyhow::ensure!(!plaintext.is_empty(), "Cannot seal empty secret vault");
+        let _guard = KEYCHAIN_LOCK.lock();
+        let status = unsafe { noctune_ios_keychain_seal(plaintext.as_ptr(), plaintext.len()) };
+        anyhow::ensure!(
+            status == 0,
+            "iOS Keychain seal failed with OSStatus {status}"
+        );
+        Ok(IOS_KEYCHAIN_MARKER.to_vec())
+    }
+
+    pub fn open_bytes(&self, ciphertext: &[u8]) -> anyhow::Result<Vec<u8>> {
+        anyhow::ensure!(
+            ciphertext == IOS_KEYCHAIN_MARKER,
+            "Unrecognized iOS Keychain vault marker"
+        );
+        let _guard = KEYCHAIN_LOCK.lock();
+        let mut out_len: usize = 0;
+        let mut status: i32 = 0;
+        let ptr = unsafe { noctune_ios_keychain_open(&mut out_len, &mut status) };
+        if ptr.is_null() {
+            anyhow::bail!("iOS Keychain open failed with OSStatus {status}");
+        }
+        if out_len == 0 {
+            unsafe {
+                noctune_ios_free_bytes(ptr, 0);
+            }
+            anyhow::bail!("iOS Keychain returned empty secret item");
+        }
+        // SAFETY: `noctune_ios_keychain_open` allocated `out_len` readable bytes on success.
+        let bytes = unsafe { std::slice::from_raw_parts(ptr, out_len) }.to_vec();
+        unsafe {
+            noctune_ios_free_bytes(ptr, out_len);
+        }
+        Ok(bytes)
+    }
+
+    pub fn delete_keychain_item(&self) -> anyhow::Result<()> {
+        let _guard = KEYCHAIN_LOCK.lock();
+        let status = unsafe { noctune_ios_keychain_delete() };
+        anyhow::ensure!(
+            status == 0,
+            "iOS Keychain delete failed with OSStatus {status}"
+        );
+        Ok(())
     }
 }

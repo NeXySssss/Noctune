@@ -11,6 +11,7 @@ use gpui::{
 };
 use noctune_audio::{DjSetMode, DjTransitionStyle, EqSettings, EQ_BANDS_HZ, EQ_BAND_LABELS};
 use noctune_cache::RepeatMode;
+use noctune_core::TrackPlaceholderExt;
 
 thread_local! {
     static DJ_SETTINGS_OPEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -2096,6 +2097,13 @@ impl NoctuneApp {
                     .min(q_total);
                 let q_vis = ((vp_h / q_row_h).ceil() as usize) + overscan * 2 + 4;
                 let q_end = (q_start + q_vis).min(q_total);
+                if q_start < q_end
+                    && self.ui.queue[q_start..q_end]
+                        .iter()
+                        .any(TrackPlaceholderExt::is_placeholder)
+                {
+                    self.core.hydrate_queue_range(q_start..q_end);
+                }
                 let q_top_pad = q_start as f32 * q_row_h;
                 let q_bot_pad = (q_total - q_end) as f32 * q_row_h;
 
