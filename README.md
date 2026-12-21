@@ -100,22 +100,25 @@
 
 ## Noctune Connect v2 (управление и перенос между устройствами)
 
-**Noctune Connect v2** объединяет ваши десктопы и телефоны в единую доверенную комнату со сквозным шифрованием (`XChaCha20-Poly1305`, подписи `secp256k1` Schnorr).
+**Noctune Connect v2** объединяет ваши десктопы, телефоны и headless-колонки (`noctune-speaker`, тип устройства **`Колонка`** / `DeviceKind::Speaker`) в единую доверенную комнату со сквозным шифрованием (`XChaCha20-Poly1305`, подписи `secp256k1` Schnorr).
 
 - **Аудио никогда не проходит через релей:** `noctune-relay` пересылает только зашифрованные метаданные, очередь, часы воспроизведения и команды управления. Каждое устройство скачивает FLAC/AAC напрямую с серверов Яндекс Музыки или играет свои локальные/офлайн-файлы. Токены Яндекс ID никогда не покидают устройство.
 - **Локальные настройки не затираются:** перенос воспроизведения никогда не меняет качество звука, **«Адаптивное качество»**, нормализацию R128 и громкость/Mute на принимающем устройстве. Локальные треки из модуля «Оригинальные и Explicit версии» передаются по каноническому ID Яндекс Музыки и подхватываются локально на целевом устройстве (или проигрываются с Яндекса, если локального файла там нет).
 
+> [!IMPORTANT]
+> **Совместимость с `DeviceKind::Speaker` (`v0.8.7 (Beta2)+`):** при подключении колонки (`noctune-speaker`) в комнату **релей `noctune-relay` и все клиенты в этой комнате (десктоп и мобильное приложение) должны быть обновлены до `v0.8.7 (Beta2)` или новее**. Более ранние сборки `v0.8.7-beta` не содержат `DeviceKind::Speaker` и будут отклонять сообщения присутствия от колонки.
+
 ### Подключение устройств (3 способа)
 
-Настройка находится в **Настройки → Устройства (Noctune Connect)**:
+Настройка находится в **Настройки → Устройства (Noctune Connect)** (а для headless-колонки — в CLI `noctune-speaker pair`):
 
-1. **QR-код (`noctune-connect://v2/...`):** нажмите **«Показать QR для телефона»** на ПК (или покажите QR на телефоне) и отсканируйте встроенным сканером камеры — 256-битный секрет комнаты передаётся напрямую без ввода паролей.
-2. **8-значный код SPAKE2 (ПК ↔ ПК без камеры):** нажмите **«Создать код»** (`XXXX-XXXX`, срок жизни 180 секунд, одноразовый слот на `/v1/pair`) и введите его на втором устройстве. Ключ комнаты выводится по протоколу SPAKE2 на кривой `secp256k1` — сервер не видит ни код, ни ключ комнаты.
-3. **Автоподключение через Облачную синхронизацию:** если на устройствах уже настроена **Облачная синхронизация** (WebDAV или Nostr), Noctune автоматически выводит одинаковый `room_secret` из ключа синхронизации через HKDF-SHA256 и объединяет ваши устройства в одну комнату без повторного сканирования QR.
+1. **QR-код (`noctune-connect://v2/...`):** нажмите **«Показать QR для телефона»** на ПК (или покажите QR на телефоне) и отсканируйте встроенным сканером камеры — 256-битный секрет комнаты передаётся напрямую без ввода паролей. Для колонки URI передаётся через `noctune-speaker pair --qr "noctune-connect://v2/..."`.
+2. **8-значный код SPAKE2 (ПК ↔ ПК / колонка без камеры):** нажмите **«Создать код»** (`NC-XXXX-XXXX` / `XXXX-XXXX`, срок жизни 180 секунд, одноразовый слот на `/v1/pair`) и введите его на втором устройстве (или передайте в `noctune-speaker pair --code NC-XXXX-XXXX`). Ключ комнаты выводится по протоколу SPAKE2 на кривой `secp256k1` — сервер не видит ни код, ни ключ комнаты.
+3. **Автоподключение через Облачную синхронизацию:** если на устройствах уже настроена **Облачная синхронизация** (WebDAV или Nostr), Noctune автоматически выводит одинаковый `room_secret` из ключа синхронизации через HKDF-SHA256 и объединяет ваши устройства в одну комнату без повторного сканирования QR (для колонки поддерживается `noctune-speaker pair --sync-key`).
 
 ### Единое управление и перенос в 1 клик / 1 тап (2PC)
 
-- **Кнопка «Устройства»** (рядом с громкостью на всех трёх десктопных раскладках, в мини-плеере и полноэкранном плеере на Android/iOS в обоих стилях) открывает список устройств комнаты и **живой регулятор громкости активного плеера**.
+- **Кнопка «Устройства»** (рядом с громкостью на всех трёх десктопных раскладках, в мини-плеере и полноэкранном плеере на Android/iOS в обоих стилях) открывает список устройств комнаты (с иконкой и подписью **`Колонка`** для `noctune-speaker`) и **живой регулятор громкости активного плеера**.
 - **Единый фасад управления:** когда активен другой ПК или телефон, сверху появляется баннер `Играет на <Устройство> · [Слушать здесь]`, а все кнопки плеера (Play/Pause, перемотка, следующий/предыдущий трек, редактирование очереди, Shuffle/Repeat, AI DJ, Моя волна, лайк, громкость) управляют удалённым устройством в реальном времени с плавной проекцией прогресса по часам сервера.
 - **Бесшовный 2PC-перенос:** при нажатии **«Перенести сюда» / «Слушать здесь»** используется двухфазный перенос: новое устройство сначала подготавливает трек, и только затем старый плеер ставится на паузу на точной миллисекунде. Если целевое устройство не смогло подготовиться — воспроизведение на текущем не прерывается; если связь временно пропала, музыка продолжает играть (soft lease) с автоматической синхронизацией состояния при переподключении. «Моя волна» при переносе бесшовно подтягивает следующие батчи (`tracks → clone → new`).
 
@@ -215,6 +218,133 @@ sudo systemctl enable --now noctune-relay
 
 ```bash
 cargo run --release -p noctune-relay --bin noctune-relay-bench -- --connections 1024 --rooms 256 --duration-secs 15
+```
+
+---
+
+## Noctune Speaker (headless-клиент для колонок, мини-ПК и серверов)
+
+**`noctune-speaker`** (`crates/noctune-speaker`) — чистый headless-клиент Noctune Connect без GUI-зависимостей (без X11, Wayland и Vulkan), предназначенный для умных/активных колонок, Raspberry Pi / ARM64-плат, мини-ПК и домашних серверов. Настраивается полностью по SSH, отображается в шторке «Устройства» на телефоне и ПК как **`Колонка`** (`DeviceKind::Speaker`) и управляется удалённо 24/7.
+
+### 1. Готовые архивы и сборка из исходников
+
+На странице [Releases](https://github.com/NeXySssss/Noctune/releases/latest) доступны готовые архивы (содержат бинарник `noctune-speaker`, `Dockerfile` и файлы `deploy/`):
+- **`noctune-speaker-linux-x86_64.tar.gz`** — Linux x86_64;
+- **`noctune-speaker-linux-aarch64.tar.gz`** — Linux ARM64 (Raspberry Pi 4/5, Orange Pi, ARM-серверы).
+
+Сборка из исходников (Ubuntu / Debian):
+```bash
+sudo apt install build-essential pkg-config libclang-dev libdbus-1-dev libasound2-dev libpipewire-0.3-dev
+cargo build --release -p noctune-speaker --bin noctune-speaker
+# Бинарник: target/release/noctune-speaker
+```
+
+### 2. Быстрый старт через CLI (по SSH без браузера)
+
+```bash
+# 1. Вход в Яндекс ID (показывает компактный QR-код прямо в терминале,
+#    с автоматическим fallback на Device OAuth; также доступны --qr, --ascii, --device-code, --token)
+noctune-speaker login
+
+# 2. Просмотр доступных аудиовыходов (* отмечает устройство по умолчанию; поддерживается --json)
+noctune-speaker devices
+
+# 3. Привязка к комнате Noctune Connect (выберите один из 3 способов):
+noctune-speaker pair --code NC-1234-5678 --name "Колонка в гостиной"
+# или по QR URI:
+# noctune-speaker pair --qr "noctune-connect://v2/pair?..."
+# или по ключу облачной синхронизации:
+# noctune-speaker pair --sync-key "NSYNC1-..."
+
+# 4. Проверка состояния авторизации и комнаты Connect
+noctune-speaker status
+
+# 5. Запуск демона (корректно завершается по SIGINT/SIGTERM: отправляет DeviceSleep,
+#    дожидается сброса WebSocket и освобождает аудиоустройство)
+noctune-speaker run --name "Колонка в гостиной" --audio-device "default" --quality lossless --max-volume 85
+
+# Отвязка от комнаты (при необходимости)
+noctune-speaker unpair
+```
+
+> [!TIP]
+> Если вы настраиваете колонку под системный `systemd`-сервис (где задан `NOCTUNE_PORTABLE_DIR=/var/lib/noctune-speaker`), выполняйте `login`, `pair` и `status` от пользователя `noctune-speaker` с `--data-dir /var/lib/noctune-speaker`, чтобы файлы авторизации (`0600`) принадлежали сервисному пользователю.
+
+### 3. Флаги CLI и TOML-конфигурация (`crates/noctune-speaker/deploy/noctune-speaker.example.toml`)
+
+Приоритет параметров: **CLI-флаг > TOML-конфиг > значение по умолчанию**. Глобальные флаги: `--config <PATH>` (`-c`) и `--data-dir <PATH>`.
+
+Основные параметры `run` и поля TOML:
+- `--name` / `name` — отображаемое имя устройства в комнате (по умолчанию берётся имя, сохранённое при `pair --name`, либо `"Noctune Speaker"`).
+- `--audio-device` / `audio_device` — имя аудиовыхода из `noctune-speaker devices` или `"default"`.
+- `--quality` / `quality` — `lossless` (по умолчанию), `high`, `standard` или `low`. **Локальное качество зафиксировано** — оно не перезаписывается ни при 2PC-переносе с телефона/ПК, ни через облачную синхронизацию.
+- `--volume` / `volume` — начальная громкость `0..=100` (по умолчанию `70`, ограничивается значением `max_volume`).
+- `--max-volume` / `max_volume` — **жёсткий потолок громкости** `1..=100` (по умолчанию `100`), принудительно ограничивающий как локальные настройки, так и удалённые команды `SetVolume`.
+- `--idle-release-secs` / `idle_release_secs` — пауза/простой в секундах до автоматического освобождения ALSA/PipeWire-потока (по умолчанию `30`, `0` — держать устройство открытым всегда). При новом `Play` или 2PC-переносе аудиовыход мгновенно открывается заново.
+- `--cache-mb` / `cache_mb` (по умолчанию `300`) и `--cache-dir` / `cache_dir` — размер и путь кольцевого потокового кэша.
+- `--relay-mode` / `relay_mode` (`official`, `community`, `private`) и `--relay-url` / `relay_url` — выбор координатора/релея (для `private` URL обязателен).
+- `--headless-audio` — программный null-аудиовыход (удобно для CI и проверки без звуковой карты).
+
+В `noctune-speaker.example.toml` поля `name` и `relay_mode` по умолчанию закомментированы, чтобы `run --config` не перезаписывал настройки, сохранённые командой `pair --qr` или `pair --name` (раскомментируйте их только если хотите принудительно переопределить значения из `connect_config.json`):
+
+```toml
+# name = "Noctune Speaker"
+audio_device = "default"
+quality = "lossless"
+volume = 70
+max_volume = 100
+idle_release_secs = 30
+cache_mb = 300
+# relay_mode = "official"
+# relay_url = "https://noctune.advansednx.ru"
+```
+
+### 4. Автозапуск через `systemd` (`crates/noctune-speaker/deploy/noctune-speaker.service`)
+
+Юнит использует выделенного системного пользователя `User=noctune-speaker` и группу `Group=audio` (`NOCTUNE_PORTABLE_DIR=/var/lib/noctune-speaker`) с прямым доступом к `/dev/snd` для ALSA на headless-серверах.
+
+1. Создайте системного пользователя `noctune-speaker` (в группе `audio`) и каталоги состояния/конфига:
+   ```bash
+   sudo useradd --system --home-dir /var/lib/noctune-speaker --create-home --groups audio noctune-speaker
+   sudo install -d -o noctune-speaker -g audio /var/lib/noctune-speaker /etc/noctune-speaker
+   ```
+2. Установите бинарник, скопируйте конфиг и выполните первичные `login` и `pair` **от имени `noctune-speaker`** (файлы `auth.json` и `connect_secrets.json` создаются с правами `0600` и должны принадлежать `noctune-speaker`):
+   ```bash
+   sudo install -m 0755 noctune-speaker /usr/local/bin/noctune-speaker
+   sudo cp deploy/noctune-speaker.example.toml /etc/noctune-speaker/noctune-speaker.toml
+   sudo -u noctune-speaker noctune-speaker --data-dir /var/lib/noctune-speaker login
+   sudo -u noctune-speaker noctune-speaker --data-dir /var/lib/noctune-speaker pair --code NC-1234-5678
+   ```
+   > [!WARNING]
+   > Если ранее вы запускали `login` или `pair` из-под `root`, сервис не сможет прочитать `0600`-файлы — перед запуском исправьте владельца: `sudo chown -R noctune-speaker:audio /var/lib/noctune-speaker`.
+3. Установите и включите сервис:
+   ```bash
+   sudo cp deploy/noctune-speaker.service /etc/systemd/system/
+   sudo systemctl daemon-reload
+   sudo systemctl enable --now noctune-speaker
+   ```
+
+> [!NOTE]
+> **Если звук выводится через пользовательский PipeWire:** сокет PipeWire находится в пользовательской сессии (`/run/user/<UID>/pipewire-0`). В таком случае запускайте `noctune-speaker` как `systemd --user` сервис либо укажите в юните `User=<username>` и `Environment=XDG_RUNTIME_DIR=/run/user/<UID>` / `PIPEWIRE_RUNTIME_DIR=/run/user/<UID>` (подробнее см. комментарии в `crates/noctune-speaker/deploy/noctune-speaker.service`).
+
+### 5. Запуск в Docker (`crates/noctune-speaker/Dockerfile`)
+
+`crates/noctune-speaker/Dockerfile` должен собираться из **корня git-репозитория Noctune** (в контексте сборки должны быть `Cargo.toml`, `Cargo.lock` и `crates/`):
+
+```bash
+# Выполняйте из корня git-репозитория
+docker build -f crates/noctune-speaker/Dockerfile -t noctune-speaker .
+```
+
+Внутри контейнера демон работает от непривилегированного пользователя `noctune:audio` (UID `10001`). Если вы пробрасываете хостовый каталог `/var/lib/noctune-speaker` (например, после локального `login` / `pair`), убедитесь, что права совпадают с пользователем контейнера (`sudo chown -R 10001:audio /var/lib/noctune-speaker`, либо используйте `--user` с нужным UID/GID):
+
+```bash
+docker run -d --name noctune-speaker \
+  --restart unless-stopped \
+  --device /dev/snd \
+  -v /etc/noctune-speaker/noctune-speaker.toml:/etc/noctune-speaker/noctune-speaker.toml:ro \
+  -v /var/lib/noctune-speaker:/var/lib/noctune-speaker \
+  noctune-speaker
 ```
 
 ---

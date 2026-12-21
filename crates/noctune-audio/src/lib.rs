@@ -15,9 +15,9 @@ pub use dsp::{
     OUTPUT_SAMPLE_RATE,
 };
 pub use engine::{
-    AudioCommand, AudioEngine, AudioTelemetry, PlayTrackRequest, PreRenderedTransition,
-    SpeedPitchProcessor, MAX_PITCH_SEMITONES, MAX_PLAYBACK_SPEED, MIN_PITCH_SEMITONES,
-    MIN_PLAYBACK_SPEED,
+    AudioCommand, AudioEngine, AudioEngineOptions, AudioTelemetry, PlayTrackRequest,
+    PreRenderedTransition, SpeedPitchProcessor, MAX_PITCH_SEMITONES, MAX_PLAYBACK_SPEED,
+    MIN_PITCH_SEMITONES, MIN_PLAYBACK_SPEED,
 };
 pub use neural_dj::{
     ensure_neural_model_ready, find_sample_accurate_splice_lag, is_neural_dj_allowed_on_host,
@@ -27,7 +27,10 @@ pub use neural_dj::{
 };
 #[cfg(target_os = "ios")]
 pub use sink::ios_output::{set_ios_audio_interrupt_hook, IosAudioEvent};
-pub use sink::{AudioBeatSnapshot, BeatTracker, SpectrumAnalyzer, SPECTRUM_BANDS};
+pub use sink::{
+    list_output_devices, AudioBeatSnapshot, AudioOutputDevice, BeatTracker, SpectrumAnalyzer,
+    SPECTRUM_BANDS,
+};
 pub use source::{
     estimated_bandwidth_bps, had_recent_network_issue, record_network_issue,
     record_network_sample, TrackMediaInput,

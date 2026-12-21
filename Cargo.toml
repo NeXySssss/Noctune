@@ -10,6 +10,7 @@ members = [
     "crates/noctune-core",
     "crates/noctune-app",
     "crates/noctune-mobile",
+    "crates/noctune-speaker",
 ]
 
 [workspace.package]

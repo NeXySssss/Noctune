@@ -155,6 +155,17 @@ pub(super) fn device_kind_short_label(kind: DeviceKind) -> &'static str {
     kind.label_ru()
 }
 
+pub(super) fn device_kind_icon(kind: DeviceKind) -> Icon {
+    match kind {
+        DeviceKind::Speaker => Icon::Speaker,
+        DeviceKind::Desktop
+        | DeviceKind::Android
+        | DeviceKind::Ios
+        | DeviceKind::Web
+        | DeviceKind::Unknown => Icon::Devices,
+    }
+}
+
 pub(super) fn is_cloud_sync_available(
     sync_backend: CloudSyncBackend,
     cloud_configured: bool,
@@ -754,6 +765,16 @@ impl NoctuneApp {
                 } else {
                     c.self_device_name.clone()
                 };
+                let self_kind = c
+                    .devices
+                    .iter()
+                    .find(|d| d.is_self)
+                    .map(|d| d.device_kind)
+                    .unwrap_or(DeviceKind::Desktop);
+                let self_sub = format!(
+                    "{} · Это устройство",
+                    device_kind_short_label(self_kind)
+                );
                 list = list.child(
                     div()
                         .id("connect_pop_self_transfer")
@@ -776,6 +797,21 @@ impl NoctuneApp {
                         }))
                         .child(
                             div()
+                                .flex_shrink_0()
+                                .size(px(28.))
+                                .rounded(px(7.))
+                                .bg(theme::bg_chip())
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(icon(
+                                    device_kind_icon(self_kind),
+                                    self.s(15.0),
+                                    theme::white(),
+                                )),
+                        )
+                        .child(
+                            div()
                                 .flex_1()
                                 .min_w_0()
                                 .flex()
@@ -792,7 +828,7 @@ impl NoctuneApp {
                                     div()
                                         .text_size(px(10.5))
                                         .text_color(theme::text_muted())
-                                        .child("ПК · Это устройство"),
+                                        .child(self_sub),
                                 ),
                         )
                         .child(
@@ -813,11 +849,19 @@ impl NoctuneApp {
             for (idx, dev) in other_devices.into_iter().enumerate() {
                 let dev_id = dev.device_id.clone();
                 let dev_name = dev.device_name.clone();
+                let dev_kind = dev.device_kind;
                 let status_str =
                     connect_device_status_label(dev.is_active, dev.is_sleeping, dev.online);
-                let sub = format!("{} · {}", device_kind_short_label(dev.device_kind), status_str);
+                let sub = format!("{} · {}", device_kind_short_label(dev_kind), status_str);
                 let btn_label = format!("Играть на {}", dev.device_name);
                 let reachable = dev.online;
+                let dev_ic_col = if dev.is_sleeping {
+                    accent
+                } else if reachable {
+                    theme::white()
+                } else {
+                    theme::text_muted()
+                };
 
                 list = list.child(
                     div()
@@ -845,6 +889,21 @@ impl NoctuneApp {
                                 cx.notify();
                             }))
                         })
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .size(px(28.))
+                                .rounded(px(7.))
+                                .bg(theme::bg_chip())
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(icon(
+                                    device_kind_icon(dev_kind),
+                                    self.s(15.0),
+                                    dev_ic_col,
+                                )),
+                        )
                         .child(
                             div()
                                 .flex_1()
@@ -1521,12 +1580,18 @@ impl NoctuneApp {
             for (idx, td) in c.trusted_devices.iter().enumerate() {
                 let dev_id = td.device_id.clone();
                 let dev_name = td.device_name.clone();
+                let dev_kind = td.device_kind;
                 let fp = short_device_fingerprint(&td.key_fingerprint, &td.device_id);
-                let kind_lbl = device_kind_short_label(td.device_kind);
+                let kind_lbl = device_kind_short_label(dev_kind);
                 let is_online = c
                     .devices
                     .iter()
                     .any(|d| d.device_id == td.device_id && d.online);
+                let td_ic_col = if td.is_self || is_online {
+                    theme::white()
+                } else {
+                    theme::text_secondary()
+                };
 
                 trusted_list = trusted_list.child(
                     div()
@@ -1544,56 +1609,79 @@ impl NoctuneApp {
                         .child(
                             div()
                                 .flex_1()
-                                .min_w_0()
+                                .min_w(px(180.))
                                 .flex()
-                                .flex_col()
-                                .gap_0p5()
+                                .items_center()
+                                .gap_2p5()
                                 .child(
                                     div()
+                                        .flex_shrink_0()
+                                        .size(px(28.))
+                                        .rounded(px(7.))
+                                        .bg(theme::bg_chip())
                                         .flex()
                                         .items_center()
-                                        .gap_1p5()
-                                        .child(
-                                            div()
-                                                .truncate()
-                                                .text_xs()
-                                                .font_weight(FontWeight::BOLD)
-                                                .text_color(theme::white())
-                                                .child(dev_name.clone()),
-                                        )
-                                        .when(td.is_self, |d| {
-                                            d.child(
-                                                div()
-                                                    .flex_shrink_0()
-                                                    .px_1p5()
-                                                    .py(px(1.))
-                                                    .rounded_full()
-                                                    .bg(theme::with_alpha(
-                                                        theme::badge_green(),
-                                                        0.16,
-                                                    ))
-                                                    .text_size(px(10.0))
-                                                    .font_weight(FontWeight::BOLD)
-                                                    .text_color(theme::badge_green())
-                                                    .child("Это устройство"),
-                                            )
-                                        })
-                                        .when(!td.is_self && is_online, |d| {
-                                            d.child(
-                                                div()
-                                                    .flex_shrink_0()
-                                                    .size(px(6.))
-                                                    .rounded_full()
-                                                    .bg(theme::badge_green()),
-                                            )
-                                        }),
+                                        .justify_center()
+                                        .child(icon(
+                                            device_kind_icon(dev_kind),
+                                            self.s(15.0),
+                                            td_ic_col,
+                                        )),
                                 )
                                 .child(
                                     div()
-                                        .truncate()
-                                        .text_size(px(10.5))
-                                        .text_color(theme::text_muted())
-                                        .child(format!("{kind_lbl} · Ключ {fp}")),
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_0p5()
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap_1p5()
+                                                .child(
+                                                    div()
+                                                        .truncate()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::BOLD)
+                                                        .text_color(theme::white())
+                                                        .child(dev_name.clone()),
+                                                )
+                                                .when(td.is_self, |d| {
+                                                    d.child(
+                                                        div()
+                                                            .flex_shrink_0()
+                                                            .px_1p5()
+                                                            .py(px(1.))
+                                                            .rounded_full()
+                                                            .bg(theme::with_alpha(
+                                                                theme::badge_green(),
+                                                                0.16,
+                                                            ))
+                                                            .text_size(px(10.0))
+                                                            .font_weight(FontWeight::BOLD)
+                                                            .text_color(theme::badge_green())
+                                                            .child("Это устройство"),
+                                                    )
+                                                })
+                                                .when(!td.is_self && is_online, |d| {
+                                                    d.child(
+                                                        div()
+                                                            .flex_shrink_0()
+                                                            .size(px(6.))
+                                                            .rounded_full()
+                                                            .bg(theme::badge_green()),
+                                                    )
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .text_size(px(10.5))
+                                                .text_color(theme::text_muted())
+                                                .child(format!("{kind_lbl} · Ключ {fp}")),
+                                        ),
                                 ),
                         )
                         .when(!td.is_self, |d| {
@@ -1755,6 +1843,13 @@ mod tests {
         );
         assert_eq!(device_kind_short_label(DeviceKind::Desktop), "ПК");
         assert_eq!(device_kind_short_label(DeviceKind::Android), "Android");
+        assert_eq!(device_kind_short_label(DeviceKind::Speaker), "Колонка");
+        assert!(matches!(device_kind_icon(DeviceKind::Speaker), Icon::Speaker));
+        assert!(matches!(device_kind_icon(DeviceKind::Desktop), Icon::Devices));
+        assert!(matches!(device_kind_icon(DeviceKind::Android), Icon::Devices));
+        assert!(matches!(device_kind_icon(DeviceKind::Ios), Icon::Devices));
+        assert!(matches!(device_kind_icon(DeviceKind::Web), Icon::Devices));
+        assert!(matches!(device_kind_icon(DeviceKind::Unknown), Icon::Devices));
         assert!(is_cloud_sync_available(CloudSyncBackend::Nostr, false));
         assert!(is_cloud_sync_available(CloudSyncBackend::Disabled, true));
         assert!(!is_cloud_sync_available(CloudSyncBackend::Disabled, false));

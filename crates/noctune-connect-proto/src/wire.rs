@@ -16,7 +16,9 @@ pub enum DeviceKind {
     Android,
     Ios,
     Web,
+    Speaker,
     #[default]
+    #[serde(other)]
     Unknown,
 }
 
@@ -27,6 +29,7 @@ impl DeviceKind {
             Self::Android => 2,
             Self::Ios => 3,
             Self::Web => 4,
+            Self::Speaker => 5,
             Self::Unknown => 0,
         }
     }
@@ -37,6 +40,7 @@ impl DeviceKind {
             Self::Android => "Android",
             Self::Ios => "iPhone / iPad",
             Self::Web => "Веб",
+            Self::Speaker => "Колонка",
             Self::Unknown => "Устройство",
         }
     }
@@ -274,5 +278,41 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn device_kind_speaker_and_serde_other_compat() {
+        assert_eq!(
+            serde_json::to_string(&DeviceKind::Speaker).unwrap(),
+            r#""speaker""#
+        );
+        assert_eq!(
+            serde_json::from_str::<DeviceKind>(r#""speaker""#).unwrap(),
+            DeviceKind::Speaker
+        );
+        assert_eq!(DeviceKind::Speaker.as_tag_byte(), 5);
+        assert_eq!(DeviceKind::Speaker.label_ru(), "Колонка");
+
+        let v087_cases = [
+            (DeviceKind::Desktop, r#""desktop""#, 1u8, "ПК"),
+            (DeviceKind::Android, r#""android""#, 2u8, "Android"),
+            (DeviceKind::Ios, r#""ios""#, 3u8, "iPhone / iPad"),
+            (DeviceKind::Web, r#""web""#, 4u8, "Веб"),
+            (DeviceKind::Unknown, r#""unknown""#, 0u8, "Устройство"),
+        ];
+        for (kind, json, tag, label) in v087_cases {
+            assert_eq!(serde_json::to_string(&kind).unwrap(), json);
+            assert_eq!(serde_json::from_str::<DeviceKind>(json).unwrap(), kind);
+            assert_eq!(kind.as_tag_byte(), tag);
+            assert_eq!(kind.label_ru(), label);
+        }
+
+        // Unknown future device_kind values fall back to DeviceKind::Unknown via #[serde(other)]
+        for future in [r#""tv""#, r#""car_audio""#, r#""smart_watch_v9""#] {
+            assert_eq!(
+                serde_json::from_str::<DeviceKind>(future).unwrap(),
+                DeviceKind::Unknown
+            );
+        }
     }
 }

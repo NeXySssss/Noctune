@@ -775,6 +775,7 @@ impl ConnectTransport for WsRelayTransport {
             let (outbound_tx, outbound_rx) = mpsc::channel::<WireMessage>(128);
             let (inbound_tx, inbound_rx) = mpsc::channel::<TransportEvent>(256);
             let (close_tx, close_rx) = watch::channel(false);
+            let (closed_tx, closed_rx) = watch::channel(false);
 
             tokio::spawn(run_ws_session_loop(
                 ws_sink,
@@ -782,13 +783,19 @@ impl ConnectTransport for WsRelayTransport {
                 outbound_rx,
                 inbound_tx,
                 close_rx,
+                closed_tx,
             ));
 
             Ok(TransportConnection {
                 auth_ok,
                 relay_pk,
                 tofu_newly_pinned_pk,
-                session: TransportSession::from_channels(outbound_tx, inbound_rx, close_tx),
+                session: TransportSession::from_channels_with_closed(
+                    outbound_tx,
+                    inbound_rx,
+                    close_tx,
+                    closed_rx,
+                ),
             })
         })
     }
@@ -823,17 +830,70 @@ where
     .map_err(|_| anyhow!("WS handshake timeout"))?
 }
 
+struct ClosedSignalGuard(Option<watch::Sender<bool>>);
+
+impl ClosedSignalGuard {
+    fn mark_closed(&mut self) {
+        if let Some(tx) = self.0.take() {
+            let _ = tx.send(true);
+        }
+    }
+}
+
+impl Drop for ClosedSignalGuard {
+    fn drop(&mut self) {
+        self.mark_closed();
+    }
+}
+
+async fn send_wire_to_ws_sink<SinkT>(ws_sink: &mut SinkT, msg: WireMessage) -> Result<(), ()>
+where
+    SinkT: futures_util::Sink<Message, Error = tokio_tungstenite::tungstenite::Error> + Unpin,
+{
+    match msg.to_frame_bytes() {
+        Ok(bytes) => match String::from_utf8(bytes) {
+            Ok(txt) => ws_sink.send(Message::Text(txt.into())).await.map_err(|_| ()),
+            Err(err) => {
+                let raw = err.into_bytes();
+                ws_sink.send(Message::Binary(raw.into())).await.map_err(|_| ())
+            }
+        },
+        Err(err) => {
+            tracing::warn!(error = %err, "Dropping oversized/unserializable outbound WireMessage");
+            Ok(())
+        }
+    }
+}
+
+async fn drain_outbound_and_close_ws<SinkT>(
+    ws_sink: &mut SinkT,
+    outbound_rx: &mut mpsc::Receiver<WireMessage>,
+) where
+    SinkT: futures_util::Sink<Message, Error = tokio_tungstenite::tungstenite::Error> + Unpin,
+{
+    while let Ok(msg) = outbound_rx.try_recv() {
+        if send_wire_to_ws_sink(ws_sink, msg).await.is_err() {
+            return;
+        }
+    }
+    let _ = ws_sink.flush().await;
+    let _ = ws_sink.send(Message::Close(None)).await;
+    let _ = ws_sink.flush().await;
+}
+
 async fn run_ws_session_loop<SinkT, StreamT>(
     mut ws_sink: SinkT,
     mut ws_rx: StreamT,
     mut outbound_rx: mpsc::Receiver<WireMessage>,
     inbound_tx: mpsc::Sender<TransportEvent>,
     mut close_rx: watch::Receiver<bool>,
+    closed_tx: watch::Sender<bool>,
 ) where
     SinkT: futures_util::Sink<Message, Error = tokio_tungstenite::tungstenite::Error> + Unpin,
     StreamT: futures_util::Stream<Item = std::result::Result<Message, tokio_tungstenite::tungstenite::Error>>
         + Unpin,
 {
+    let mut closed_guard = ClosedSignalGuard(Some(closed_tx));
     let mut ping_interval = tokio::time::interval(WS_PING_INTERVAL);
     ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // Skip immediate first tick at t=0
@@ -841,14 +901,14 @@ async fn run_ws_session_loop<SinkT, StreamT>(
 
     let close_reason: String = loop {
         if *close_rx.borrow() {
-            let _ = ws_sink.send(Message::Close(None)).await;
+            drain_outbound_and_close_ws(&mut ws_sink, &mut outbound_rx).await;
             break "local_close".to_string();
         }
 
         tokio::select! {
-            _ = close_rx.changed() => {
-                if *close_rx.borrow() {
-                    let _ = ws_sink.send(Message::Close(None)).await;
+            changed = close_rx.changed() => {
+                if *close_rx.borrow() || changed.is_err() {
+                    drain_outbound_and_close_ws(&mut ws_sink, &mut outbound_rx).await;
                     break "local_close".to_string();
                 }
             }
@@ -864,28 +924,13 @@ async fn run_ws_session_loop<SinkT, StreamT>(
             }
             maybe_out = outbound_rx.recv() => {
                 let Some(msg) = maybe_out else {
+                    let _ = ws_sink.flush().await;
                     let _ = ws_sink.send(Message::Close(None)).await;
+                    let _ = ws_sink.flush().await;
                     break "outbound_dropped".to_string();
                 };
-                match msg.to_frame_bytes() {
-                    Ok(bytes) => {
-                        match String::from_utf8(bytes) {
-                            Ok(txt) => {
-                                if ws_sink.send(Message::Text(txt.into())).await.is_err() {
-                                    break "ws_send_failed".to_string();
-                                }
-                            }
-                            Err(err) => {
-                                let raw = err.into_bytes();
-                                if ws_sink.send(Message::Binary(raw.into())).await.is_err() {
-                                    break "ws_send_failed".to_string();
-                                }
-                            }
-                        }
-                    }
-                    Err(err) => {
-                        tracing::warn!(error = %err, "Dropping oversized/unserializable outbound WireMessage");
-                    }
+                if send_wire_to_ws_sink(&mut ws_sink, msg).await.is_err() {
+                    break "ws_send_failed".to_string();
                 }
             }
             maybe_in = ws_rx.next() => {
@@ -937,9 +982,87 @@ async fn run_ws_session_loop<SinkT, StreamT>(
         }
     };
 
+    closed_guard.mark_closed();
     let _ = inbound_tx
         .send(TransportEvent::Closed {
             reason: close_reason,
         })
         .await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn ws_session_loop_drains_outbound_messages_before_sending_close() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server_task = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let (_sink, mut rx) = ws.split();
+            let mut received = Vec::new();
+            let mut saw_close = false;
+            while let Some(frame_res) = rx.next().await {
+                match frame_res.unwrap() {
+                    Message::Text(txt) => {
+                        let msg = WireMessage::from_frame_bytes(txt.as_bytes()).unwrap();
+                        received.push(msg);
+                    }
+                    Message::Close(_) => {
+                        saw_close = true;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            (received, saw_close)
+        });
+
+        let (client_ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}"))
+            .await
+            .unwrap();
+        let (ws_sink, ws_rx) = client_ws.split();
+        let (outbound_tx, outbound_rx) = mpsc::channel::<WireMessage>(16);
+        let (inbound_tx, _inbound_rx) = mpsc::channel::<TransportEvent>(16);
+        let (close_tx, close_rx) = watch::channel(false);
+        let (closed_tx, closed_rx) = watch::channel(false);
+
+        tokio::spawn(run_ws_session_loop(
+            ws_sink,
+            ws_rx,
+            outbound_rx,
+            inbound_tx,
+            close_rx,
+            closed_tx,
+        ));
+
+        let session = TransportSession::from_channels_with_closed(
+            outbound_tx,
+            mpsc::channel(1).1,
+            close_tx,
+            closed_rx,
+        );
+        let dev_pk = PubKey32([42u8; 32]);
+        session
+            .try_send(WireMessage::DeviceSleep { device_pk: dev_pk })
+            .unwrap();
+        session.close_and_wait(Duration::from_secs(2)).await;
+
+        let (received, saw_close) = tokio::time::timeout(Duration::from_secs(2), server_task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(saw_close, "server must observe WS Close frame");
+        assert!(
+            matches!(
+                received.as_slice(),
+                [WireMessage::DeviceSleep { device_pk: pk }] if *pk == dev_pk
+            ),
+            "DeviceSleep must be drained & flushed before WS Close: {received:?}"
+        );
+    }
 }

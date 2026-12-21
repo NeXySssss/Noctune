@@ -12,7 +12,7 @@ use noctune_audio::{DjSetMode, DjTransitionStyle, EqSettings};
 pub use noctune_cache::settings::MobileInterface;
 use noctune_cache::settings::CatCoat;
 use noctune_cache::{ConnectConfig, ConnectRelayMode, RepeatMode};
-use noctune_core::{AiPlaylistRequest, PlayerUiState};
+use noctune_core::{AiPlaylistRequest, DeviceKind, PlayerUiState};
 use parking_lot::RwLock;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
@@ -766,6 +766,7 @@ pub enum ConnectSheetMode {
 pub struct ConnectDeviceUiItem {
     pub device_id: String,
     pub device_name: String,
+    pub device_kind: DeviceKind,
     pub device_kind_label: &'static str,
     pub is_self: bool,
     pub is_active: bool,
@@ -778,6 +779,7 @@ pub struct ConnectDeviceUiItem {
 pub struct TrustedDeviceUiItem {
     pub device_id: String,
     pub device_name: String,
+    pub device_kind: DeviceKind,
     pub device_kind_label: &'static str,
     pub is_self: bool,
     pub fingerprint: String,
@@ -895,6 +897,7 @@ impl MobileConnectState {
             .map(|d| ConnectDeviceUiItem {
                 device_id: d.device_id,
                 device_name: d.device_name,
+                device_kind: d.device_kind,
                 device_kind_label: d.device_kind.label_ru(),
                 is_self: d.is_self,
                 is_active: d.is_active,
@@ -909,6 +912,7 @@ impl MobileConnectState {
             .map(|d| TrustedDeviceUiItem {
                 device_id: d.device_id,
                 device_name: d.device_name,
+                device_kind: d.device_kind,
                 device_kind_label: d.device_kind.label_ru(),
                 is_self: d.is_self,
                 fingerprint: d.key_fingerprint,
@@ -2262,25 +2266,48 @@ mod tests {
             active_device_name: Some("MacBook Pro".into()),
             active_device_volume: 0.42,
             active_device_muted: true,
-            devices: vec![noctune_core::types::ConnectDeviceUi {
-                device_id: "desk-id".into(),
-                device_name: "MacBook Pro".into(),
-                device_kind: noctune_core::types::DeviceKind::Desktop,
-                is_active: true,
-                is_self: false,
-                is_sleeping: false,
-                volume: 0.42,
-                muted: true,
-                online: true,
-            }],
-            trusted_devices: vec![noctune_core::types::TrustedDeviceUi {
-                device_id: "desk-id".into(),
-                device_name: "MacBook Pro".into(),
-                device_kind: noctune_core::types::DeviceKind::Desktop,
-                key_fingerprint: "abcdef…1234".into(),
-                issued_at_ms: 1_700_000_000_000,
-                is_self: false,
-            }],
+            devices: vec![
+                noctune_core::types::ConnectDeviceUi {
+                    device_id: "desk-id".into(),
+                    device_name: "MacBook Pro".into(),
+                    device_kind: noctune_core::types::DeviceKind::Desktop,
+                    is_active: true,
+                    is_self: false,
+                    is_sleeping: false,
+                    volume: 0.42,
+                    muted: true,
+                    online: true,
+                },
+                noctune_core::types::ConnectDeviceUi {
+                    device_id: "spk-id".into(),
+                    device_name: "Колонка в гостиной".into(),
+                    device_kind: noctune_core::types::DeviceKind::Speaker,
+                    is_active: false,
+                    is_self: false,
+                    is_sleeping: false,
+                    volume: 0.70,
+                    muted: false,
+                    online: true,
+                },
+            ],
+            trusted_devices: vec![
+                noctune_core::types::TrustedDeviceUi {
+                    device_id: "desk-id".into(),
+                    device_name: "MacBook Pro".into(),
+                    device_kind: noctune_core::types::DeviceKind::Desktop,
+                    key_fingerprint: "abcdef…1234".into(),
+                    issued_at_ms: 1_700_000_000_000,
+                    is_self: false,
+                },
+                noctune_core::types::TrustedDeviceUi {
+                    device_id: "spk-id".into(),
+                    device_name: "Колонка в гостиной".into(),
+                    device_kind: noctune_core::types::DeviceKind::Speaker,
+                    key_fingerprint: "112233…4455".into(),
+                    issued_at_ms: 1_700_000_000_001,
+                    is_self: false,
+                },
+            ],
             pairing_qr_uri: Some("noctune-connect://join?v=2".into()),
             spake2_code: Some("ABCD-EFGH".into()),
             spake2_expires_at_ms: Some(123_456),
@@ -2293,8 +2320,13 @@ mod tests {
         assert_eq!(state.connect.active_device_name, "MacBook Pro");
         assert!((state.connect.active_volume - 0.42).abs() < 1e-6);
         assert!(state.connect.active_muted);
-        assert_eq!(state.connect.devices.len(), 1);
-        assert_eq!(state.connect.trusted_devices.len(), 1);
+        assert_eq!(state.connect.devices.len(), 2);
+        assert_eq!(state.connect.devices[0].device_kind, DeviceKind::Desktop);
+        assert_eq!(state.connect.devices[1].device_kind, DeviceKind::Speaker);
+        assert_eq!(state.connect.devices[1].device_kind_label, "Колонка");
+        assert_eq!(state.connect.trusted_devices.len(), 2);
+        assert_eq!(state.connect.trusted_devices[1].device_kind, DeviceKind::Speaker);
+        assert_eq!(state.connect.trusted_devices[1].device_kind_label, "Колонка");
         assert_eq!(state.connect.spake2_code.as_deref(), Some("ABCD-EFGH"));
         assert!(!state.connect.busy);
     }

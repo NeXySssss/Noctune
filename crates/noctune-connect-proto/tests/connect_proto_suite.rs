@@ -1100,3 +1100,229 @@ fn t9_playback_clock_rates_slew_snap_and_noop() {
         }
     );
 }
+
+#[test]
+fn t10_device_kind_speaker_and_v087_backward_forward_compatibility() {
+    // 1. DeviceKind::Speaker wire serialization, tag byte, and Russian label
+    assert_eq!(
+        serde_json::to_string(&DeviceKind::Speaker).expect("serialize Speaker"),
+        r#""speaker""#
+    );
+    assert_eq!(
+        serde_json::from_str::<DeviceKind>(r#""speaker""#).expect("deserialize Speaker"),
+        DeviceKind::Speaker
+    );
+    assert_eq!(DeviceKind::Speaker.as_tag_byte(), 5);
+    assert_eq!(DeviceKind::Speaker.label_ru(), "Колонка");
+
+    // 2. Exact v0.8.7-beta variant preservation (JSON + tag bytes 1, 2, 3, 4, 0)
+    let legacy_variants = [
+        (DeviceKind::Desktop, r#""desktop""#, 1u8, "ПК"),
+        (DeviceKind::Android, r#""android""#, 2u8, "Android"),
+        (DeviceKind::Ios, r#""ios""#, 3u8, "iPhone / iPad"),
+        (DeviceKind::Web, r#""web""#, 4u8, "Веб"),
+        (DeviceKind::Unknown, r#""unknown""#, 0u8, "Устройство"),
+    ];
+    for (kind, expected_json, expected_tag, expected_label) in legacy_variants {
+        assert_eq!(serde_json::to_string(&kind).expect("serialize"), expected_json);
+        assert_eq!(
+            serde_json::from_str::<DeviceKind>(expected_json).expect("deserialize"),
+            kind
+        );
+        assert_eq!(kind.as_tag_byte(), expected_tag);
+        assert_eq!(kind.label_ru(), expected_label);
+    }
+
+    // 3. RoomManifest signing & verification works with both legacy and Speaker entries
+    let now_ms = 1_700_000_500_000i64;
+    let (room, dev, cert) = make_room_and_device("t10-room", now_ms);
+    let manifest = RoomManifest::new_signed(
+        &room,
+        vec![TrustedDeviceEntry {
+            device_pk: dev.device_pk,
+            device_name: "Living Room Speaker".to_string(),
+            device_kind: DeviceKind::Speaker,
+            cert: cert.clone(),
+            added_at_ms: now_ms,
+        }],
+        now_ms,
+    )
+    .expect("sign manifest with Speaker");
+    assert!(manifest.verify().is_ok());
+
+    // 4. Forward compatibility: unknown future device_kind strings deserialize to DeviceKind::Unknown
+    // across all wire & pairing structs, while "speaker" roundtrips cleanly as DeviceKind::Speaker.
+    let room_dev = RoomDeviceInfo {
+        device_pk: dev.device_pk,
+        device_id: dev.device_id.clone(),
+        device_name: "Speaker".to_string(),
+        device_kind: DeviceKind::Speaker,
+        capabilities: DeviceCapabilities::default(),
+        is_sleeping: false,
+        volume: 0.7,
+        muted: false,
+        connected_at_ms: now_ms,
+    };
+    let mut room_dev_val = serde_json::to_value(&room_dev).expect("to_value RoomDeviceInfo");
+    assert_eq!(room_dev_val["device_kind"], "speaker");
+    assert_eq!(
+        serde_json::from_value::<RoomDeviceInfo>(room_dev_val.clone())
+            .expect("roundtrip Speaker RoomDeviceInfo")
+            .device_kind,
+        DeviceKind::Speaker
+    );
+    room_dev_val["device_kind"] = serde_json::json!("car_audio");
+    let room_dev_future: RoomDeviceInfo =
+        serde_json::from_value(room_dev_val.clone()).expect("future RoomDeviceInfo");
+    assert_eq!(room_dev_future.device_kind, DeviceKind::Unknown);
+
+    // TrustedDeviceEntry
+    let trusted = TrustedDeviceEntry {
+        device_pk: dev.device_pk,
+        device_name: "Kitchen".to_string(),
+        device_kind: DeviceKind::Speaker,
+        cert: cert.clone(),
+        added_at_ms: now_ms,
+    };
+    let mut trusted_val = serde_json::to_value(&trusted).expect("to_value TrustedDeviceEntry");
+    assert_eq!(trusted_val["device_kind"], "speaker");
+    trusted_val["device_kind"] = serde_json::json!("smart_tv");
+    let trusted_future: TrustedDeviceEntry =
+        serde_json::from_value(trusted_val).expect("future TrustedDeviceEntry");
+    assert_eq!(trusted_future.device_kind, DeviceKind::Unknown);
+
+    // WireMessage::AuthResponse
+    let auth_resp = WireMessage::AuthResponse {
+        room_id: room.room_id(),
+        device_pk: dev.device_pk,
+        device_name: "Kitchen".to_string(),
+        device_kind: DeviceKind::Speaker,
+        cert,
+        capabilities: DeviceCapabilities::default(),
+        last_playback_epoch: 1,
+        sig: Sig64::default(),
+    };
+    let mut auth_val = serde_json::to_value(&auth_resp).expect("to_value AuthResponse");
+    assert_eq!(auth_val["device_kind"], "speaker");
+    assert!(matches!(
+        serde_json::from_value::<WireMessage>(auth_val.clone()).expect("roundtrip AuthResponse"),
+        WireMessage::AuthResponse {
+            device_kind: DeviceKind::Speaker,
+            ..
+        }
+    ));
+    auth_val["device_kind"] = serde_json::json!("future_watch");
+    assert!(matches!(
+        serde_json::from_value::<WireMessage>(auth_val).expect("future AuthResponse"),
+        WireMessage::AuthResponse {
+            device_kind: DeviceKind::Unknown,
+            ..
+        }
+    ));
+
+    // WireMessage::RoomPresence
+    let presence = WireMessage::RoomPresence {
+        session_version: SessionVersion {
+            relay_epoch: 1,
+            playback_epoch: 2,
+            state_revision: 3,
+        },
+        active_device_pk: Some(dev.device_pk),
+        devices: vec![room_dev],
+    };
+    let mut presence_val = serde_json::to_value(&presence).expect("to_value RoomPresence");
+    assert_eq!(presence_val["devices"][0]["device_kind"], "speaker");
+    presence_val["devices"][0] = room_dev_val;
+    match serde_json::from_value::<WireMessage>(presence_val).expect("future RoomPresence") {
+        WireMessage::RoomPresence { devices, .. } => {
+            assert_eq!(devices.len(), 1);
+            assert_eq!(devices[0].device_kind, DeviceKind::Unknown);
+        }
+        other => panic!("expected RoomPresence, got {other:?}"),
+    }
+
+    // PairRequest::Confirm
+    let pair_confirm = PairRequest::Confirm {
+        code: "23456789".to_string(),
+        join_token: "tok".to_string(),
+        confirm_b: [0x11u8; 32],
+        device_pk: dev.device_pk,
+        device_name: "Speaker".to_string(),
+        device_kind: DeviceKind::Speaker,
+    };
+    let mut confirm_val = serde_json::to_value(&pair_confirm).expect("to_value PairRequest::Confirm");
+    assert_eq!(confirm_val["device_kind"], "speaker");
+    assert!(matches!(
+        serde_json::from_value::<PairRequest>(confirm_val.clone()).expect("roundtrip PairRequest"),
+        PairRequest::Confirm {
+            device_kind: DeviceKind::Speaker,
+            ..
+        }
+    ));
+    confirm_val["device_kind"] = serde_json::json!("vr_headset");
+    assert!(matches!(
+        serde_json::from_value::<PairRequest>(confirm_val).expect("future PairRequest::Confirm"),
+        PairRequest::Confirm {
+            device_kind: DeviceKind::Unknown,
+            ..
+        }
+    ));
+
+    // PairPollResponse
+    let poll_resp = PairPollResponse {
+        ready: true,
+        p_b: Some(SPAKE2_N_COMPRESSED),
+        confirm_b: Some([0x22u8; 32]),
+        device_pk: Some(dev.device_pk),
+        device_name: Some("Speaker".to_string()),
+        device_kind: Some(DeviceKind::Speaker),
+    };
+    let mut poll_val = serde_json::to_value(&poll_resp).expect("to_value PairPollResponse");
+    assert_eq!(poll_val["device_kind"], "speaker");
+    assert_eq!(
+        serde_json::from_value::<PairPollResponse>(poll_val.clone())
+            .expect("roundtrip PairPollResponse")
+            .device_kind,
+        Some(DeviceKind::Speaker)
+    );
+    poll_val["device_kind"] = serde_json::json!("quantum_dac");
+    let poll_future: PairPollResponse =
+        serde_json::from_value(poll_val).expect("future PairPollResponse");
+    assert_eq!(poll_future.device_kind, Some(DeviceKind::Unknown));
+}
+
+#[test]
+fn t11_spake2_nc_prefix_normalization_and_handshake() {
+    assert_eq!(
+        normalize_spake2_code("NC-2345-6789").expect("NC- uppercase"),
+        "23456789"
+    );
+    assert_eq!(
+        normalize_spake2_code(" nc-2345 6789 ").expect("nc- lowercase with spaces"),
+        "23456789"
+    );
+    assert_eq!(
+        normalize_spake2_code("Nc-23456789").expect("Nc- mixed case"),
+        "23456789"
+    );
+    assert_eq!(
+        format_spake2_code("NC-2345-6789").expect("format with NC- prefix"),
+        "2345-6789"
+    );
+    // Code starting with NC without '-' stays 8 chars
+    assert_eq!(
+        normalize_spake2_code("NC23-4567").expect("NC without dash is part of code"),
+        "NC234567"
+    );
+    assert!(normalize_spake2_code("NC-2345").is_err());
+
+    // Handshake between host ("2345-6789") and speaker joiner ("NC-2345-6789") must match
+    let (host, p_a) = Spake2Initiator::start("2345-6789").expect("host start");
+    let (joiner, p_b) = Spake2Joiner::start(" nc-2345 6789 ").expect("joiner start");
+    let host_keys = host.finish(&p_b).expect("host finish");
+    let joiner_keys = joiner.finish(&p_a).expect("joiner finish");
+    assert_eq!(*host_keys.ke, *joiner_keys.ke);
+    assert_eq!(*host_keys.kca, *joiner_keys.kca);
+    assert_eq!(*host_keys.kcb, *joiner_keys.kcb);
+    assert_eq!(host_keys.transcript, joiner_keys.transcript);
+}

@@ -55,10 +55,13 @@ impl PlayerCore {
     }
 
     pub fn set_quality(self: &Arc<Self>, q: AudioQuality) {
+        if self.locked_quality.is_some() {
+            return;
+        }
         {
             let mut st = self.state.write();
             st.settings.quality = q;
-            let _ = st.settings.save();
+            self.save_settings_if_persistent(&st.settings);
         }
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         self.mark_sync_dirty();
@@ -74,10 +77,13 @@ impl PlayerCore {
     }
 
     pub fn set_adaptive_quality(self: &Arc<Self>, enabled: bool) {
+        if self.locked_quality.is_some() {
+            return;
+        }
         {
             let mut st = self.state.write();
             st.settings.adaptive_quality = enabled;
-            let _ = st.settings.save();
+            self.save_settings_if_persistent(&st.settings);
         }
         self.prefetch_gen
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);

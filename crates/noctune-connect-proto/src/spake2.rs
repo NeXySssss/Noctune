@@ -80,10 +80,20 @@ pub fn generate_spake2_code() -> String {
     format!("{left}-{right}")
 }
 
-/// Normalize a user-entered SPAKE2 code (strips `-` and whitespace, uppercases, validates 8 chars).
+/// Normalize a user-entered SPAKE2 code (strips optional `"NC-"` / `"nc-"` prefix, `-`, and whitespace, uppercases, validates 8 chars).
 pub fn normalize_spake2_code(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    let body = if trimmed
+        .get(..3)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("nc-"))
+    {
+        &trimmed[3..]
+    } else {
+        trimmed
+    };
+
     let mut out = String::with_capacity(8);
-    for ch in raw.chars() {
+    for ch in body.chars() {
         if ch == '-' || ch.is_whitespace() {
             continue;
         }
@@ -581,6 +591,23 @@ mod tests {
         assert!(normalize_spake2_code("2345-678I").is_err());
         assert!(normalize_spake2_code("2345-6780").is_err());
         assert!(normalize_spake2_code("2345-6781").is_err());
+
+        // Optional NC- / nc- prefix (after trimming)
+        assert_eq!(normalize_spake2_code("NC-2345-6789").unwrap(), "23456789");
+        assert_eq!(
+            normalize_spake2_code(" nc-2345 6789 ").unwrap(),
+            "23456789"
+        );
+        assert_eq!(normalize_spake2_code("Nc-23456789").unwrap(), "23456789");
+        assert_eq!(
+            format_spake2_code("NC-2345-6789").unwrap(),
+            "2345-6789"
+        );
+        // Codes starting with "NC" without "-" must NOT strip "NC"
+        assert_eq!(normalize_spake2_code("NC23-4567").unwrap(), "NC234567");
+        // Prefix alone or with invalid chars must still fail
+        assert!(normalize_spake2_code("NC-").is_err());
+        assert!(normalize_spake2_code("NC-2345-678O").is_err());
     }
 
     #[test]

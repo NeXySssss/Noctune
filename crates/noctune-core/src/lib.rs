@@ -22,6 +22,7 @@ mod wave;
 pub use ai_playlist::{
     AiPlaylistRequest, AiPlaylistTrack, BpmBand, EnergyArc, GeneratedAiPlaylist,
 };
+pub use connect::engine::ConnectEngineOptions;
 pub use connect::{
     ConnectDeviceUi, ConnectEngine, ConnectEngineEvent, ConnectLocalState, ConnectTransport,
     ConnectUiSnapshot, PlaybackTarget, RemoteStateView, TrustedDeviceUi, WsRelayTransport,
@@ -45,12 +46,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::mpsc;
 use uuid::Uuid;
-use noctune_api::{
-    RotorFeedbackPayload, Track, NoctuneApiClient,
-};
+use noctune_api::{AudioQuality, NoctuneApiClient, RotorFeedbackPayload, Track};
 use noctune_audio::{
-    AudioCommand, AudioEngine, DjConfig, DjSetMode,
-    DjTransitionStyle, PlayTrackRequest,
+    AudioCommand, AudioEngine, AudioEngineOptions, DjConfig, DjSetMode, DjTransitionStyle,
+    PlayTrackRequest,
 };
 use noctune_cache::{AppSettings, CacheStore, CloudSyncConfig, PlaybackSession};
 #[cfg(any(target_os = "android", target_os = "ios"))]
@@ -102,6 +101,30 @@ pub(crate) struct RemoteManifestSyncState {
     pub expected_rev: u64,
     pub last_requested_rev: u64,
     pub last_requested_at: Option<std::time::Instant>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct PlayerCoreConnectOverride {
+    pub config: ConnectConfig,
+    pub secrets: ConnectSecretsBlob,
+    pub coordinator_pk_override: Option<PubKey32>,
+    pub persist_to_disk: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct PlayerCoreOptions {
+    pub bus_suffix: Option<String>,
+    pub enable_tray: bool,
+    pub device_kind: Option<DeviceKind>,
+    pub audio_output_device: Option<String>,
+    pub headless_audio: bool,
+    pub initial_volume: Option<f32>,
+    pub max_volume: Option<f32>,
+    pub locked_quality: Option<AudioQuality>,
+    pub stream_cache_dir: Option<PathBuf>,
+    pub stream_cache_max_bytes: Option<u64>,
+    pub connect_override: Option<PlayerCoreConnectOverride>,
+    pub isolated_dir: Option<PathBuf>,
 }
 
 pub struct PlayerCore {
@@ -164,6 +187,8 @@ pub struct PlayerCore {
     connect: ConnectEngine,
     app_in_background: std::sync::atomic::AtomicBool,
     isolated_storage: bool,
+    max_volume: f32,
+    locked_quality: Option<AudioQuality>,
     last_user_action_ms: std::sync::atomic::AtomicI64,
     active_playback_context: Arc<RwLock<noctune_connect_proto::PlaybackContext>>,
     prepared_transfer: Arc<RwLock<Option<PreparedTransfer>>>,
@@ -190,9 +215,12 @@ impl PlayerCore {
         bus_suffix: Option<&str>,
         enable_tray: bool,
     ) -> Result<(Arc<Self>, mpsc::UnboundedReceiver<CoreNotification>)> {
-        let (connect, connect_rx) = ConnectEngine::start();
-        Self::start_with_connect_engine(bus_suffix, enable_tray, connect, connect_rx, None, false)
-            .await
+        Self::start_with_options(PlayerCoreOptions {
+            bus_suffix: bus_suffix.map(str::to_string),
+            enable_tray,
+            ..Default::default()
+        })
+        .await
     }
 
     pub async fn start_with_connect(
@@ -204,31 +232,71 @@ impl PlayerCore {
         persist_connect_to_disk: bool,
         isolated_dir: Option<PathBuf>,
     ) -> Result<(Arc<Self>, mpsc::UnboundedReceiver<CoreNotification>)> {
-        let (connect, connect_rx) = ConnectEngine::start_with_ws_config(
-            connect_config,
-            connect_secrets,
-            coordinator_pk_override,
-            persist_connect_to_disk,
-        );
-        Self::start_with_connect_engine(
-            bus_suffix,
+        Self::start_with_options(PlayerCoreOptions {
+            bus_suffix: bus_suffix.map(str::to_string),
             enable_tray,
-            connect,
-            connect_rx,
+            connect_override: Some(PlayerCoreConnectOverride {
+                config: connect_config,
+                secrets: connect_secrets,
+                coordinator_pk_override,
+                persist_to_disk: persist_connect_to_disk,
+            }),
             isolated_dir,
-            !persist_connect_to_disk,
-        )
+            ..Default::default()
+        })
         .await
     }
 
+    pub async fn start_with_options(
+        opts: PlayerCoreOptions,
+    ) -> Result<(Arc<Self>, mpsc::UnboundedReceiver<CoreNotification>)> {
+        let (connect, connect_rx, isolated_flag) = match opts.connect_override.clone() {
+            Some(co) => {
+                let persist = co.persist_to_disk;
+                let (c, rx) = ConnectEngine::start_with_options(ConnectEngineOptions {
+                    config: co.config,
+                    secrets: co.secrets,
+                    coordinator_pk_override: co.coordinator_pk_override,
+                    persist_to_disk: persist,
+                    device_kind: opts.device_kind,
+                });
+                (c, rx, !persist)
+            }
+            None => {
+                let (c, rx) = ConnectEngine::start_with_device_kind(opts.device_kind);
+                (c, rx, false)
+            }
+        };
+        Self::start_with_connect_engine_and_options(connect, connect_rx, opts, isolated_flag).await
+    }
+
+    #[cfg(test)]
     async fn start_with_connect_engine(
         bus_suffix: Option<&str>,
         enable_tray: bool,
         connect: ConnectEngine,
-        mut connect_rx: mpsc::UnboundedReceiver<ConnectEngineEvent>,
+        connect_rx: mpsc::UnboundedReceiver<ConnectEngineEvent>,
         isolated_dir: Option<PathBuf>,
         isolated_flag: bool,
     ) -> Result<(Arc<Self>, mpsc::UnboundedReceiver<CoreNotification>)> {
+        let opts = PlayerCoreOptions {
+            bus_suffix: bus_suffix.map(str::to_string),
+            enable_tray,
+            isolated_dir,
+            ..Default::default()
+        };
+        Self::start_with_connect_engine_and_options(connect, connect_rx, opts, isolated_flag).await
+    }
+
+    async fn start_with_connect_engine_and_options(
+        connect: ConnectEngine,
+        mut connect_rx: mpsc::UnboundedReceiver<ConnectEngineEvent>,
+        opts: PlayerCoreOptions,
+        isolated_flag: bool,
+    ) -> Result<(Arc<Self>, mpsc::UnboundedReceiver<CoreNotification>)> {
+        let bus_suffix = opts.bus_suffix.as_deref();
+        let enable_tray = opts.enable_tray;
+        let isolated_dir = opts.isolated_dir;
         let isolated_storage = isolated_flag || isolated_dir.is_some();
         let mut settings = if isolated_storage {
             AppSettings::default()
@@ -239,6 +307,20 @@ impl PlayerCore {
         if !isolated_storage && settings.migrate_mobile_audio_defaults(is_mobile) {
             let _ = settings.save();
         }
+        let locked_quality = opts.locked_quality;
+        if let Some(q) = locked_quality {
+            settings.quality = q;
+        }
+        let max_volume = opts
+            .max_volume
+            .map(|v| {
+                if v.is_finite() {
+                    v.clamp(0.01, 1.0)
+                } else {
+                    1.0
+                }
+            })
+            .unwrap_or(1.0);
         let sync_cfg = if isolated_storage {
             CloudSyncConfig::default()
         } else {
@@ -258,8 +340,17 @@ impl PlayerCore {
         } else {
             Arc::new(CacheStore::open()?)
         };
-        let volume = settings.playback_volume(is_mobile);
-        let audio = Arc::new(AudioEngine::new(volume)?);
+        let raw_volume = opts
+            .initial_volume
+            .filter(|v| v.is_finite())
+            .unwrap_or_else(|| settings.playback_volume(is_mobile));
+        let volume = raw_volume.clamp(0.0, max_volume);
+        settings.volume = volume;
+        let audio = Arc::new(AudioEngine::new_with_options(AudioEngineOptions {
+            initial_volume: volume,
+            output_device: opts.audio_output_device.clone(),
+            headless: opts.headless_audio,
+        })?);
         audio.send(AudioCommand::SetMuted(settings.muted));
         audio.send(AudioCommand::SetEq(settings.eq.clone()));
         audio.send(AudioCommand::SetNormalization(settings.normalization));
@@ -313,7 +404,21 @@ impl PlayerCore {
             .user_agent("YandexMusicDesktop/5.128.0")
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
-        let stream_cache = if let Some(ref iso) = isolated_dir {
+        let stream_cache = if opts.stream_cache_dir.is_some() || opts.stream_cache_max_bytes.is_some()
+        {
+            let default_dir = if let Some(ref iso) = isolated_dir {
+                iso.join("stream_cache")
+            } else if isolated_storage {
+                std::env::temp_dir().join(format!("noctune-stream-iso-{}", Uuid::new_v4()))
+            } else {
+                noctune_cache::cache_dir().join("stream_cache")
+            };
+            let dir = opts.stream_cache_dir.unwrap_or(default_dir);
+            let max_bytes = opts
+                .stream_cache_max_bytes
+                .unwrap_or(stream_cache::STREAM_CACHE_MAX_BYTES);
+            Arc::new(stream_cache::StreamCache::new(dir, max_bytes))
+        } else if let Some(ref iso) = isolated_dir {
             Arc::new(stream_cache::StreamCache::new(
                 iso.join("stream_cache"),
                 64 * 1024 * 1024,
@@ -535,6 +640,8 @@ impl PlayerCore {
             connect,
             app_in_background: std::sync::atomic::AtomicBool::new(false),
             isolated_storage,
+            max_volume,
+            locked_quality,
             last_user_action_ms: std::sync::atomic::AtomicI64::new(0),
             active_playback_context: Arc::new(RwLock::new(
                 noctune_connect_proto::PlaybackContext::None,
@@ -1009,6 +1116,53 @@ impl PlayerCore {
             std::sync::atomic::Ordering::Release,
         );
     }
+
+    pub fn max_volume(&self) -> f32 {
+        self.max_volume
+    }
+
+    pub fn locked_quality(&self) -> Option<AudioQuality> {
+        self.locked_quality
+    }
+
+    pub fn release_audio_output(&self) -> bool {
+        self.audio.release_output()
+    }
+
+    pub fn release_audio_output_if_idle(&self) -> bool {
+        if self.prepared_transfer.read().is_some() {
+            return false;
+        }
+        if !self.playback_target().is_remote() {
+            let st = self.state.read();
+            if st.is_playing || st.is_buffering {
+                return false;
+            }
+            if self
+                .loading_inflight
+                .load(std::sync::atomic::Ordering::Acquire)
+                > 0
+            {
+                return false;
+            }
+        }
+        self.audio.release_output_if_idle()
+    }
+
+    pub fn ensure_audio_output(&self) -> Result<()> {
+        self.audio.ensure_output_open()
+    }
+
+    pub fn is_audio_output_open(&self) -> bool {
+        self.audio.is_output_open()
+    }
+
+    pub async fn shutdown_gracefully(&self) {
+        self.stop_local();
+        self.save_session_now();
+        let _ = self.release_audio_output();
+        self.connect.sleep_and_shutdown().await;
+    }
 }
 
 impl Drop for PlayerCore {
@@ -1121,5 +1275,242 @@ mod tests {
 
         core.set_spectrum_ui_active(true);
         assert!(core.audio.is_spectrum_enabled());
+    }
+
+    #[tokio::test]
+    async fn player_core_options_max_volume_clamping_and_locked_quality() {
+        let (_guard, root) = test_core_lock().await;
+        let iso = root.join(format!("core-opts-{}", Uuid::new_v4()));
+        let custom_cache = iso.join("custom_stream_cache");
+        std::fs::create_dir_all(&iso).unwrap();
+
+        let (core, _rx) = PlayerCore::start_with_options(PlayerCoreOptions {
+            bus_suffix: Some("noctune_opts_clamp_test".into()),
+            enable_tray: false,
+            headless_audio: true,
+            initial_volume: Some(0.95),
+            max_volume: Some(0.60),
+            locked_quality: Some(AudioQuality::High),
+            stream_cache_dir: Some(custom_cache.clone()),
+            stream_cache_max_bytes: Some(123_456),
+            isolated_dir: Some(iso.clone()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        assert!((core.max_volume() - 0.60).abs() < 1e-6);
+        assert!((core.state.read().volume - 0.60).abs() < 1e-6);
+        assert_eq!(core.locked_quality(), Some(AudioQuality::High));
+        assert_eq!(core.state.read().settings.quality, AudioQuality::High);
+        assert!(custom_cache.is_dir());
+
+        // Local set_volume above ceiling is clamped
+        core.set_volume(0.85);
+        assert!((core.state.read().volume - 0.60).abs() < 1e-6);
+        assert!((core.state.read().settings.volume - 0.60).abs() < 1e-6);
+
+        // Remote SetVolume above ceiling is clamped
+        core.execute_remote_command(noctune_connect_proto::RemotePlaybackCmd::SetVolume {
+            volume: 0.99,
+        })
+        .await;
+        assert!((core.state.read().volume - 0.60).abs() < 1e-6);
+
+        // Remote SetVolume below ceiling applies normally
+        core.execute_remote_command(noctune_connect_proto::RemotePlaybackCmd::SetVolume {
+            volume: 0.42,
+        })
+        .await;
+        assert!((core.state.read().volume - 0.42).abs() < 1e-6);
+
+        // set_quality / set_adaptive_quality cannot override locked_quality
+        core.set_quality(AudioQuality::Lossless);
+        core.set_adaptive_quality(true);
+        assert_eq!(core.state.read().settings.quality, AudioQuality::High);
+
+        let _ = std::fs::remove_dir_all(&iso);
+    }
+
+    #[tokio::test]
+    async fn player_core_audio_idle_release_prepare_transfer_restore_and_shutdown_gracefully() {
+        let (_guard, root) = test_core_lock().await;
+        let iso = root.join(format!("core-idle-rel-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&iso).unwrap();
+
+        let relay = noctune_relay::spawn_relay(noctune_relay::RelayConfig {
+            listen_addr: "127.0.0.1:0".to_string(),
+            public_url: "ws://127.0.0.1:0/v1/ws".to_string(),
+            max_conns_per_ip: 128,
+            handshake_burst: 256,
+            handshake_refill_per_sec: 256.0,
+            ..noctune_relay::RelayConfig::default()
+        })
+        .await
+        .unwrap();
+
+        let room = noctune_connect_proto::RoomIdentity::generate().unwrap();
+        let peer_id = noctune_connect_proto::DeviceIdentity::generate().unwrap();
+        let spk_id_obj = noctune_connect_proto::DeviceIdentity::generate().unwrap();
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let peer_cert = room.sign_device_cert(peer_id.device_pk, now_ms).unwrap();
+        let spk_cert = room.sign_device_cert(spk_id_obj.device_pk, now_ms).unwrap();
+        let gk = room.initial_group_key().unwrap();
+        let manifest = noctune_connect_proto::RoomManifest::new_signed(
+            &room,
+            vec![
+                noctune_connect_proto::TrustedDeviceEntry {
+                    device_pk: peer_id.device_pk,
+                    device_name: "Peer".into(),
+                    device_kind: DeviceKind::Desktop,
+                    cert: peer_cert.clone(),
+                    added_at_ms: now_ms,
+                },
+                noctune_connect_proto::TrustedDeviceEntry {
+                    device_pk: spk_id_obj.device_pk,
+                    device_name: "Test Speaker".into(),
+                    device_kind: DeviceKind::Speaker,
+                    cert: spk_cert.clone(),
+                    added_at_ms: now_ms,
+                },
+            ],
+            now_ms,
+        )
+        .unwrap();
+
+        let mut peer_secrets = ConnectSecretsBlob::default();
+        peer_secrets.device_identity =
+            noctune_cache::StoredDeviceIdentity::from_device_identity(&peer_id);
+        peer_secrets.set_room_secret(room.room_secret());
+        peer_secrets.device_cert = Some(peer_cert);
+        peer_secrets.upsert_group_key(gk.key_epoch, &gk.key);
+        peer_secrets.room_manifest = Some(manifest.clone());
+        let (peer_engine, mut peer_events) = ConnectEngine::start_with_options(ConnectEngineOptions {
+            config: ConnectConfig {
+                enabled: true,
+                relay_mode: ConnectRelayMode::Private,
+                private_relay_url: relay.http_url().to_string(),
+                device_name: "Peer".into(),
+                ..Default::default()
+            },
+            secrets: peer_secrets,
+            coordinator_pk_override: Some(relay.relay_pk()),
+            persist_to_disk: false,
+            device_kind: Some(DeviceKind::Desktop),
+        });
+
+        let mut spk_secrets = ConnectSecretsBlob::default();
+        spk_secrets.device_identity =
+            noctune_cache::StoredDeviceIdentity::from_device_identity(&spk_id_obj);
+        spk_secrets.set_room_secret(room.room_secret());
+        spk_secrets.device_cert = Some(spk_cert);
+        spk_secrets.upsert_group_key(gk.key_epoch, &gk.key);
+        spk_secrets.room_manifest = Some(manifest);
+        let (core, _rx) = PlayerCore::start_with_options(PlayerCoreOptions {
+            bus_suffix: Some("noctune_idle_release_test".into()),
+            enable_tray: false,
+            device_kind: Some(DeviceKind::Speaker),
+            headless_audio: true,
+            initial_volume: Some(0.95),
+            max_volume: Some(0.60),
+            connect_override: Some(PlayerCoreConnectOverride {
+                config: ConnectConfig {
+                    enabled: true,
+                    relay_mode: ConnectRelayMode::Private,
+                    private_relay_url: relay.http_url().to_string(),
+                    device_name: "Test Speaker".into(),
+                    ..Default::default()
+                },
+                secrets: spk_secrets,
+                coordinator_pk_override: Some(relay.relay_pk()),
+                persist_to_disk: false,
+            }),
+            isolated_dir: Some(iso.clone()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let spk_id = core.connect_engine().self_device_id().to_string();
+
+        // Wait until peer sees speaker online as DeviceKind::Speaker
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let snap = peer_engine.snapshot();
+                if snap.connected
+                    && snap.devices.iter().any(|d| {
+                        d.device_id == spk_id && d.online && d.device_kind == DeviceKind::Speaker
+                    })
+                {
+                    break;
+                }
+                if peer_events.recv().await.is_none() {
+                    panic!("peer_events ended");
+                }
+            }
+        })
+        .await
+        .expect("peer sees speaker online");
+
+        // Remote SetVolume above max_volume clamps locally and publishes clamped 0.60 to peer
+        core.execute_remote_command(noctune_connect_proto::RemotePlaybackCmd::SetVolume {
+            volume: 0.99,
+        })
+        .await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let snap = peer_engine.snapshot();
+                if let Some(dev) = snap.devices.iter().find(|d| d.device_id == spk_id)
+                    && (dev.volume - 0.60).abs() < 1e-4
+                {
+                    break;
+                }
+                if peer_events.recv().await.is_none() {
+                    panic!("peer_events ended before clamped volume observed");
+                }
+            }
+        })
+        .await
+        .expect("peer observes clamped 0.60 volume from speaker");
+
+        assert!(core.is_audio_output_open());
+
+        // Refuses idle release while marked playing
+        core.state.write().is_playing = true;
+        assert!(!core.release_audio_output_if_idle());
+        assert!(core.is_audio_output_open());
+
+        // Succeeds once idle
+        core.state.write().is_playing = false;
+        assert!(core.release_audio_output_if_idle());
+        assert!(!core.is_audio_output_open());
+
+        // prepare_transfer_playback restores audio output before confirming ready
+        core.prepare_transfer_playback(42, None).await;
+        assert!(core.is_audio_output_open());
+
+        // shutdown_gracefully stops playback, releases audio output, and sends DeviceSleep
+        core.shutdown_gracefully().await;
+        assert!(!core.is_audio_output_open());
+        assert!(!core.connect_engine().is_connected());
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let snap = peer_engine.snapshot();
+                if let Some(dev) = snap.devices.iter().find(|d| d.device_id == spk_id)
+                    && (!dev.online || dev.is_sleeping)
+                {
+                    break;
+                }
+                if peer_events.recv().await.is_none() {
+                    panic!("peer_events ended before speaker sleep");
+                }
+            }
+        })
+        .await
+        .expect("peer observes speaker offline after shutdown_gracefully");
+
+        peer_engine.shutdown();
+        relay.shutdown().await;
+        let _ = std::fs::remove_dir_all(&iso);
     }
 }

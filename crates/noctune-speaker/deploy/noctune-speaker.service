@@ -1,0 +1,43 @@
+[Unit]
+Description=Noctune Connect v2 Headless Speaker Daemon
+Documentation=https://github.com/NeXySssss/Noctune
+After=network-online.target sound.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/noctune-speaker run --config /etc/noctune-speaker/noctune-speaker.toml
+Restart=always
+RestartSec=3s
+TimeoutStopSec=15s
+
+# Dedicated static system user & audio group access
+# Create once on host before `login`/`pair`:
+#   sudo useradd --system --gid audio --home-dir /var/lib/noctune-speaker --shell /usr/sbin/nologin noctune-speaker
+#   sudo install -d -o noctune-speaker -g audio -m 0750 /var/lib/noctune-speaker
+User=noctune-speaker
+Group=audio
+StateDirectory=noctune-speaker
+Environment=NOCTUNE_PORTABLE_DIR=/var/lib/noctune-speaker
+Environment=RUST_LOG=noctune_speaker=info,noctune_core=warn
+
+# Filesystem & device hardening
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=no
+DeviceAllow=/dev/snd rw
+ReadOnlyPaths=/etc/noctune-speaker
+
+StandardOutput=journal
+StandardError=journal
+
+# PipeWire user-session alternative (for sharing audio with a desktop session):
+#   1. Run as a systemd user service (`~/.config/systemd/user/noctune-speaker.service`)
+#      without User=/Group=/ProtectHome=yes/PrivateDevices, OR
+#   2. Point Environment=XDG_RUNTIME_DIR=/run/user/1000 and PIPEWIRE_RUNTIME_DIR=/run/user/1000
+#      if connecting a system service to a logged-in user's PipeWire socket.
+
+[Install]
+WantedBy=multi-user.target

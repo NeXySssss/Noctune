@@ -551,6 +551,17 @@ script_mod! {
         width: 21 height: 21 viewbox: vec4(0 0 24 24)
         Path{d: "M9 17V5l11-2v12M9 17a3 3 0 1 1-3-2a3 3 0 0 1 3 2zM20 15a3 3 0 1 1-3-2a3 3 0 0 1 3 2z" fill: false stroke: #xff6b2c stroke_width: 1.6 stroke_linecap: "round" stroke_linejoin: "round"}
     }
+    mod.widgets.IconSpeaker = Vector{
+        width: 20 height: 20 viewbox: vec4(0 0 24 24)
+        Path{
+            d: "M6 3h12a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z"
+            fill: false stroke: #xf3efe8 stroke_width: 1.8 stroke_linecap: "round" stroke_linejoin: "round"
+        }
+        Path{
+            d: "M12 7h0.01M12 11a3.2 3.2 0 1 0 0 6.4a3.2 3.2 0 1 0 0-6.4zM12 14.2h0.01"
+            fill: false stroke: #x9c9891 stroke_width: 1.8 stroke_linecap: "round" stroke_linejoin: "round"
+        }
+    }
     mod.widgets.Record = Vector{
         width: 44 height: 44 viewbox: vec4(0 0 120 120)
         Path{d: "M60 2a58 58 0 1 0 0 116a58 58 0 1 0 0-116Z" fill: #x131317 stroke: #xffffff1a stroke_width: 1.5}

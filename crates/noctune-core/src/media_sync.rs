@@ -2140,11 +2140,18 @@ impl PlayerCore {
         self.notify_connect_background_pause_check();
     }
 
-    async fn prepare_transfer_playback(
+    pub(crate) async fn prepare_transfer_playback(
         self: &Arc<Self>,
         transfer_id: u64,
         state: Option<RemoteStateView>,
     ) {
+        if let Err(err) = self.audio.ensure_output_open() {
+            *self.prepared_transfer.write() = None;
+            self.connect
+                .abort_transfer_prepare(transfer_id, format!("audio_device_unavailable: {err}"));
+            return;
+        }
+
         let target_track = state
             .as_ref()
             .and_then(|s| s.current_track.as_ref())

@@ -232,12 +232,24 @@ impl SyncedProfile {
     /// Platform-aware profile merge.
     /// On mobile, `quality` and `normalization` are strictly device-local:
     /// mobile neither adopts desktop's cloud values nor overwrites them in the cloud.
+    #[cfg(test)]
     fn merge_for_platform(local: &Self, remote: &Self, is_mobile: bool) -> (Self, bool, bool) {
+        Self::merge_for_policy(local, remote, is_mobile, is_mobile)
+    }
+
+    fn merge_for_policy(
+        local: &Self,
+        remote: &Self,
+        is_mobile: bool,
+        preserve_local_quality: bool,
+    ) -> (Self, bool, bool) {
         let local_owned;
-        let effective_local = if is_mobile {
+        let effective_local = if is_mobile || preserve_local_quality {
             let mut copy = local.clone();
             copy.quality = remote.quality;
-            copy.normalization = remote.normalization;
+            if is_mobile {
+                copy.normalization = remote.normalization;
+            }
             local_owned = copy;
             &local_owned
         } else {
@@ -293,18 +305,27 @@ impl SyncedProfile {
         (merged, local_changed, remote_needs_push)
     }
 
-    fn apply_to_settings(&self, s: &mut AppSettings) {
-        self.apply_to_settings_for_platform(s, cfg!(any(target_os = "android", target_os = "ios")));
+    #[cfg(test)]
+    fn apply_to_settings_for_platform(&self, s: &mut AppSettings, is_mobile: bool) {
+        self.apply_to_settings_with_policy(s, is_mobile, is_mobile);
     }
 
-    fn apply_to_settings_for_platform(&self, s: &mut AppSettings, is_mobile: bool) {
+    fn apply_to_settings_with_policy(
+        &self,
+        s: &mut AppSettings,
+        is_mobile: bool,
+        preserve_local_quality: bool,
+    ) {
         s.theme_accent = self.theme_accent.clone();
         s.theme_bg = self.theme_bg.clone();
         s.layout_mode = self.layout_mode;
-        // Audio quality & loudness normalization are device-local on mobile so desktop's
-        // FLAC / -14 LUFS defaults never overwrite mobile settings via Cloud Sync.
-        if !is_mobile {
+        // Audio quality & loudness normalization are device-local on mobile (and quality is
+        // device-local when locked via `PlayerCoreOptions::locked_quality`) so desktop's
+        // FLAC / -14 LUFS defaults never overwrite local device policy via Cloud Sync.
+        if !is_mobile && !preserve_local_quality {
             s.quality = self.quality;
+        }
+        if !is_mobile {
             s.normalization = self.normalization;
         }
         s.crossfade_secs = self.crossfade_secs;
@@ -1442,10 +1463,13 @@ impl PlayerCore {
             return Ok((local_profile, false, true));
         };
 
-        let (merged, changed_local, remote_needs_push) = SyncedProfile::merge_for_platform(
+        let is_mobile = cfg!(any(target_os = "android", target_os = "ios"));
+        let preserve_local_quality = is_mobile || self.locked_quality.is_some();
+        let (merged, changed_local, remote_needs_push) = SyncedProfile::merge_for_policy(
             &local_profile,
             &remote_profile,
-            cfg!(any(target_os = "android", target_os = "ios")),
+            is_mobile,
+            preserve_local_quality,
         );
 
         if changed_local {
@@ -1455,7 +1479,14 @@ impl PlayerCore {
                 let mut st = self.state.write();
                 let before_unc = st.settings.modules.prefer_original_tracks;
                 let before_urls = st.settings.modules.effective_uncensor_manifest_urls();
-                merged.apply_to_settings(&mut st.settings);
+                merged.apply_to_settings_with_policy(
+                    &mut st.settings,
+                    is_mobile,
+                    preserve_local_quality,
+                );
+                if let Some(locked_q) = self.locked_quality {
+                    st.settings.quality = locked_q;
+                }
                 let after_unc = st.settings.modules.prefer_original_tracks;
                 let after_urls = st.settings.modules.effective_uncensor_manifest_urls();
                 if !after_unc {
@@ -1468,7 +1499,7 @@ impl PlayerCore {
                     st.track_ratings.clear();
                     st.track_ratings.shrink_to_fit();
                 }
-                let _ = st.settings.save();
+                self.save_settings_if_persistent(&st.settings);
                 (
                     st.settings.eq.clone(),
                     st.settings.normalization,
@@ -1854,5 +1885,45 @@ mod tests {
             assert_eq!(st.track_ratings.get("t43"), Some(&4));
             assert_eq!(st.track_tags.get("t43"), Some(&vec!["focus".to_string()]));
         }
+    }
+
+    #[tokio::test]
+    async fn reconcile_profile_preserves_locked_quality() {
+        let (_guard, root) = crate::test_core_lock().await;
+        let iso = root.join(format!("sync-locked-q-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&iso).unwrap();
+
+        let (core, _rx) = PlayerCore::start_with_options(crate::PlayerCoreOptions {
+            bus_suffix: Some("noctune_sync_locked_q_test".into()),
+            enable_tray: false,
+            headless_audio: true,
+            locked_quality: Some(noctune_api::AudioQuality::Standard),
+            isolated_dir: Some(iso.clone()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(
+            core.state.read().settings.quality,
+            noctune_api::AudioQuality::Standard
+        );
+
+        let mut remote = SyncedProfile {
+            updated_at: Utc::now().timestamp() + 1000,
+            quality: noctune_api::AudioQuality::Lossless,
+            holiday_lights: false,
+            ..Default::default()
+        };
+        remote.track_ratings.insert("t99".into(), 5);
+
+        let (merged, changed_local, _) = core.reconcile_profile(Some(remote), 1).await.unwrap();
+        assert!(changed_local);
+        assert_eq!(merged.quality, noctune_api::AudioQuality::Lossless);
+        assert_eq!(
+            core.state.read().settings.quality,
+            noctune_api::AudioQuality::Standard
+        );
+        let _ = std::fs::remove_dir_all(&iso);
     }
 }

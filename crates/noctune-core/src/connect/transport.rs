@@ -54,6 +54,7 @@ pub struct TransportSession {
     outbound_tx: mpsc::Sender<WireMessage>,
     inbound_rx: mpsc::Receiver<TransportEvent>,
     close_tx: watch::Sender<bool>,
+    closed_rx: watch::Receiver<bool>,
 }
 
 impl TransportSession {
@@ -63,10 +64,28 @@ impl TransportSession {
         inbound_rx: mpsc::Receiver<TransportEvent>,
         close_tx: watch::Sender<bool>,
     ) -> Self {
+        let (_closed_tx, closed_rx) = watch::channel(true);
         Self {
             outbound_tx,
             inbound_rx,
             close_tx,
+            closed_rx,
+        }
+    }
+
+    /// Construct a `TransportSession` with an explicit completion watch (`closed_rx`) signaled
+    /// when the underlying transport loop has drained outbound frames, closed, and flushed.
+    pub fn from_channels_with_closed(
+        outbound_tx: mpsc::Sender<WireMessage>,
+        inbound_rx: mpsc::Receiver<TransportEvent>,
+        close_tx: watch::Sender<bool>,
+        closed_rx: watch::Receiver<bool>,
+    ) -> Self {
+        Self {
+            outbound_tx,
+            inbound_rx,
+            close_tx,
+            closed_rx,
         }
     }
 
@@ -110,6 +129,28 @@ impl TransportSession {
 
     pub fn close(&self) {
         let _ = self.close_tx.send(true);
+    }
+
+    /// Close the transport session and wait up to `timeout` for the transport loop to drain
+    /// pending outbound messages, send the close frame, and flush. Returns immediately for
+    /// in-memory test sessions or already-closed transports.
+    pub async fn close_and_wait(&self, timeout: std::time::Duration) {
+        self.close();
+        if *self.closed_rx.borrow() {
+            return;
+        }
+        let mut rx = self.closed_rx.clone();
+        let _ = tokio::time::timeout(timeout, async move {
+            loop {
+                if *rx.borrow_and_update() {
+                    break;
+                }
+                if rx.changed().await.is_err() {
+                    break;
+                }
+            }
+        })
+        .await;
     }
 
     pub fn is_closed(&self) -> bool {

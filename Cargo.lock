@@ -6400,6 +6400,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "noctune-speaker"
+version = "0.8.7"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "clap 4.6.10",
+ "dirs",
+ "noctune-api",
+ "noctune-audio",
+ "noctune-cache",
+ "noctune-connect-proto",
+ "noctune-core",
+ "noctune-relay",
+ "serde",
+ "serde_json",
+ "tokio",
+ "toml 0.8.23",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
 name = "nom"
 version = "7.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"

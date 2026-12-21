@@ -164,6 +164,14 @@ script_mod! {
         }
     }
 
+    mod.widgets.ClassicIconSpeaker = Vector{
+        width: 20 height: 20 viewbox: vec4(0 0 24 24)
+        Path{
+            d: "M6 3h12a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2zM12 7h0.01M12 11a3.2 3.2 0 1 0 0 6.4a3.2 3.2 0 1 0 0-6.4zM12 14.2h0.01"
+            fill: false stroke: #xe4e4ec stroke_width: 1.8 stroke_linecap: "round" stroke_linejoin: "round"
+        }
+    }
+
     mod.widgets.ClassicConnectDeviceRow = RoundedView{
         width: Fill height: 52
         flow: Overlay
@@ -176,6 +184,11 @@ script_mod! {
             width: Fill height: Fill
             padding: Inset{left: 12 right: 12}
             flow: Right spacing: 10 align: Align{y: 0.5}
+            icon := View{
+                width: 20 height: 20 align: Center
+                icon_default := View{ width: Fit height: Fit mod.widgets.ClassicIconDevices{ width: 18 height: 18 } }
+                icon_speaker := View{ visible: false width: Fit height: Fit mod.widgets.ClassicIconSpeaker{ width: 18 height: 18 } }
+            }
             label := Label{
                 width: Fill padding: 0
                 max_lines: 1 text_overflow: Ellipsis
@@ -753,6 +766,7 @@ mod tests {
             ConnectDeviceUiItem {
                 device_id: "dev-pc".into(),
                 device_name: "Studio PC".into(),
+                device_kind: DeviceKind::Desktop,
                 device_kind_label: "ПК",
                 is_self: false,
                 is_active: true,
@@ -763,6 +777,7 @@ mod tests {
             ConnectDeviceUiItem {
                 device_id: "dev-self".into(),
                 device_name: "Телефон".into(),
+                device_kind: DeviceKind::Android,
                 device_kind_label: "Телефон",
                 is_self: true,
                 is_active: false,
@@ -770,11 +785,23 @@ mod tests {
                 volume: 1.0,
                 muted: false,
             },
+            ConnectDeviceUiItem {
+                device_id: "dev-spk".into(),
+                device_name: "Колонка".into(),
+                device_kind: DeviceKind::Speaker,
+                device_kind_label: DeviceKind::Speaker.label_ru(),
+                is_self: false,
+                is_active: false,
+                is_sleeping: false,
+                volume: 0.8,
+                muted: false,
+            },
         ];
         state.connect.trusted_devices = vec![
             TrustedDeviceUiItem {
                 device_id: "dev-pc".into(),
                 device_name: "Studio PC".into(),
+                device_kind: DeviceKind::Desktop,
                 device_kind_label: "ПК",
                 is_self: false,
                 fingerprint: "ABCD…1234".into(),
@@ -816,11 +843,24 @@ mod tests {
         assert!(ui.view(&cx, ids!(connect_remote_banner)).visible());
         assert!(ui.widget(&cx, ids!(connect_dev_0)).visible());
         assert!(ui.widget(&cx, ids!(connect_dev_1)).visible());
-        assert!(!ui.widget(&cx, ids!(connect_dev_2)).visible());
+        assert!(ui.widget(&cx, ids!(connect_dev_2)).visible());
+        assert!(!ui.widget(&cx, ids!(connect_dev_3)).visible());
         assert_eq!(
             ui.label(&cx, ids!(connect_dev_0.label)).text(),
             "Studio PC"
         );
+        assert!(ui.widget(&cx, ids!(connect_dev_0)).view(&cx, ids!(icon_default)).visible());
+        assert!(!ui.widget(&cx, ids!(connect_dev_0)).view(&cx, ids!(icon_speaker)).visible());
+        assert_eq!(
+            ui.label(&cx, ids!(connect_dev_2.label)).text(),
+            "Колонка"
+        );
+        assert_eq!(
+            ui.label(&cx, ids!(connect_dev_2.meta)).text(),
+            "Колонка · Перенести"
+        );
+        assert!(!ui.widget(&cx, ids!(connect_dev_2)).view(&cx, ids!(icon_default)).visible());
+        assert!(ui.widget(&cx, ids!(connect_dev_2)).view(&cx, ids!(icon_speaker)).visible());
 
         state.connect.pairing_qr_uri = Some(
             "noctune-connect://v2/pair?r=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&relay=wss%3A%2F%2Fconnect.example.com%2Fv1%2Fws&n=Phone".into(),

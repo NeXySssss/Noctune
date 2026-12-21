@@ -4,7 +4,9 @@ use crate::dj::{
 };
 use crate::dsp::{r128_gain, EqSettings, OUTPUT_SAMPLE_RATE};
 use crate::neural_dj::find_sample_accurate_splice_lag;
-use crate::sink::{start_audio_sink, AudioSinkHandle, OutputShared};
+use crate::sink::{
+    try_start_audio_sink_with_options, AudioSinkHandle, OutputShared,
+};
 use crate::source::{open_media_source_with_stall, TrackMediaInput};
 use anyhow::{Context, Result};
 use parking_lot::Mutex;
@@ -275,6 +277,19 @@ struct DecoderCommand {
     load_gen: u64,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct AudioEngineOptions {
+    pub initial_volume: f32,
+    pub output_device: Option<String>,
+    pub headless: bool,
+}
+
+enum SinkState {
+    Open(AudioSinkHandle),
+    Released(ringbuf::HeapCons<f32>),
+    Unavailable,
+}
+
 pub struct AudioEngine {
     cmd_tx: Sender<DecoderCommand>,
     shared: Arc<OutputShared>,
@@ -286,7 +301,11 @@ pub struct AudioEngine {
     has_active_track: Arc<AtomicBool>,
     latest_load_gen: Arc<AtomicU64>,
     active_stream_stalled: Arc<AtomicBool>,
-    _sink: AudioSinkHandle,
+    sink_state: Mutex<SinkState>,
+    output_device: Option<String>,
+    headless: bool,
+    #[cfg(test)]
+    test_sink_override: Mutex<Option<(Option<String>, bool)>>,
 }
 
 struct DecoderClock {
@@ -380,12 +399,26 @@ impl Drop for AudioEngine {
 
 impl AudioEngine {
     pub fn new(initial_volume: f32) -> Result<Self> {
+        Self::new_with_options(AudioEngineOptions {
+            initial_volume,
+            output_device: None,
+            headless: false,
+        })
+    }
+
+    pub fn new_with_options(opts: AudioEngineOptions) -> Result<Self> {
         let rb = HeapRb::<f32>::new(RINGBUF_SAMPLES);
         let (prod, cons) = rb.split();
 
-        let shared = Arc::new(OutputShared::new(initial_volume));
+        let shared = Arc::new(OutputShared::new(opts.initial_volume));
 
-        let sink = start_audio_sink(cons, shared.clone())?;
+        let sink = try_start_audio_sink_with_options(
+            cons,
+            shared.clone(),
+            opts.output_device.as_deref(),
+            opts.headless,
+        )
+        .map_err(|(err, _cons)| err)?;
         let (cmd_tx, cmd_rx) = mpsc::channel::<DecoderCommand>();
         let telemetry = Arc::new(Mutex::new(AudioTelemetry::default()));
         let base_pos_frames = Arc::new(AtomicU64::new(0));
@@ -426,8 +459,100 @@ impl AudioEngine {
             has_active_track,
             latest_load_gen,
             active_stream_stalled,
-            _sink: sink,
+            sink_state: Mutex::new(SinkState::Open(sink)),
+            output_device: opts.output_device,
+            headless: opts.headless,
+            #[cfg(test)]
+            test_sink_override: Mutex::new(None),
         })
+    }
+
+    fn effective_sink_target(&self) -> (Option<String>, bool) {
+        #[cfg(test)]
+        if let Some((dev, headless)) = self.test_sink_override.lock().clone() {
+            return (dev, headless);
+        }
+        (self.output_device.clone(), self.headless)
+    }
+
+    fn ensure_output_open_locked(&self, state: &mut SinkState) -> Result<()> {
+        if matches!(state, SinkState::Open(_)) {
+            return Ok(());
+        }
+        let prev = std::mem::replace(state, SinkState::Unavailable);
+        match prev {
+            SinkState::Open(handle) => {
+                *state = SinkState::Open(handle);
+                Ok(())
+            }
+            SinkState::Released(cons) => {
+                let (output_device, headless) = self.effective_sink_target();
+                match try_start_audio_sink_with_options(
+                    cons,
+                    self.shared.clone(),
+                    output_device.as_deref(),
+                    headless,
+                ) {
+                    Ok(handle) => {
+                        *state = SinkState::Open(handle);
+                        Ok(())
+                    }
+                    Err((err, returned_cons)) => {
+                        *state = SinkState::Released(returned_cons);
+                        Err(err)
+                    }
+                }
+            }
+            SinkState::Unavailable => Err(anyhow::anyhow!("Audio output consumer unavailable")),
+        }
+    }
+
+    pub fn is_output_open(&self) -> bool {
+        matches!(*self.sink_state.lock(), SinkState::Open(_))
+    }
+
+    pub fn release_output(&self) -> bool {
+        let mut state = self.sink_state.lock();
+        if !matches!(&*state, SinkState::Open(_)) {
+            return false;
+        }
+        self.shared.playing.store(false, Ordering::Release);
+        self.shared.wake_sink();
+        self.telemetry.lock().is_playing = false;
+        let prev = std::mem::replace(&mut *state, SinkState::Unavailable);
+        if let SinkState::Open(handle) = prev
+            && let Some(cons) = handle.stop_and_take_consumer()
+        {
+            *state = SinkState::Released(cons);
+            return true;
+        }
+        false
+    }
+
+    pub fn release_output_if_idle(&self) -> bool {
+        let mut state = self.sink_state.lock();
+        if !matches!(&*state, SinkState::Open(_)) {
+            return false;
+        }
+        {
+            let tel = self.telemetry.lock();
+            if self.shared.playing.load(Ordering::Acquire) || tel.is_buffering {
+                return false;
+            }
+        }
+        let prev = std::mem::replace(&mut *state, SinkState::Unavailable);
+        if let SinkState::Open(handle) = prev
+            && let Some(cons) = handle.stop_and_take_consumer()
+        {
+            *state = SinkState::Released(cons);
+            return true;
+        }
+        false
+    }
+
+    pub fn ensure_output_open(&self) -> Result<()> {
+        let mut state = self.sink_state.lock();
+        self.ensure_output_open_locked(&mut state)
     }
 
     pub fn send(&self, cmd: AudioCommand) {
@@ -435,27 +560,58 @@ impl AudioEngine {
         match &cmd {
             AudioCommand::SetPlaying(p) => {
                 if *p {
+                    let mut state = self.sink_state.lock();
+                    if let Err(err) = self.ensure_output_open_locked(&mut state) {
+                        tracing::error!(
+                            "Failed to reopen audio output for SetPlaying(true): {err:#}"
+                        );
+                        let mut tel = self.telemetry.lock();
+                        tel.is_playing = false;
+                        tel.last_error = Some(err.to_string());
+                        self.shared.playing.store(false, Ordering::Release);
+                        return;
+                    }
                     self.shared.stopped.store(false, Ordering::Release);
+                    self.shared.playing.store(true, Ordering::Release);
+                    self.shared.wake_sink();
+                    self.telemetry.lock().is_playing = true;
+                } else {
+                    self.shared.playing.store(false, Ordering::Release);
+                    self.shared.wake_sink();
+                    self.telemetry.lock().is_playing = false;
                 }
-                self.shared.playing.store(*p, Ordering::Release);
-                self.shared.wake_sink();
-                self.telemetry.lock().is_playing = *p;
             }
             AudioCommand::LoadTrack(req) => {
                 // Immediately hide the previous track's audio clock & telemetry so callers
                 // (seekbar, media_sync, lyrics) never read the outgoing track's timestamp.
                 let load_gen = self.prepare_track_switch();
                 let start_playing = req.start_playing;
-                {
+                if start_playing {
+                    let mut state = self.sink_state.lock();
+                    if let Err(err) = self.ensure_output_open_locked(&mut state) {
+                        tracing::error!("Failed to reopen audio output for LoadTrack: {err:#}");
+                        let mut tel = self.telemetry.lock();
+                        tel.is_buffering = false;
+                        tel.is_playing = false;
+                        tel.last_error = Some(err.to_string());
+                        self.shared.playing.store(false, Ordering::Release);
+                        return;
+                    }
                     let mut tel = self.telemetry.lock();
                     if self.latest_load_gen.load(Ordering::Acquire) != load_gen {
                         return;
                     }
                     self.shared.stopped.store(false, Ordering::Release);
-                    tel.is_buffering = start_playing;
-                }
-                if start_playing {
+                    tel.is_buffering = true;
+                    drop(tel);
                     self.shared.wake_sink();
+                } else {
+                    let mut tel = self.telemetry.lock();
+                    if self.latest_load_gen.load(Ordering::Acquire) != load_gen {
+                        return;
+                    }
+                    self.shared.stopped.store(false, Ordering::Release);
+                    tel.is_buffering = false;
                 }
                 let _ = self.cmd_tx.send(DecoderCommand { cmd, load_gen });
                 return;
@@ -530,16 +686,37 @@ impl AudioEngine {
     /// `expected_gen`. Returns `false` if the request was dropped as stale.
     pub fn load_track_for_switch(&self, req: PlayTrackRequest, expected_gen: u64) -> bool {
         let start_playing = req.start_playing;
-        {
+        if start_playing {
+            let mut state = self.sink_state.lock();
+            if self.latest_load_gen.load(Ordering::Acquire) != expected_gen {
+                return false;
+            }
+            if let Err(err) = self.ensure_output_open_locked(&mut state) {
+                tracing::error!(
+                    "Failed to reopen audio output for load_track_for_switch: {err:#}"
+                );
+                let mut tel = self.telemetry.lock();
+                tel.is_buffering = false;
+                tel.is_playing = false;
+                tel.last_error = Some(err.to_string());
+                self.shared.playing.store(false, Ordering::Release);
+                return false;
+            }
             let mut tel = self.telemetry.lock();
             if self.latest_load_gen.load(Ordering::Acquire) != expected_gen {
                 return false;
             }
             self.shared.stopped.store(false, Ordering::Release);
-            tel.is_buffering = start_playing;
-        }
-        if start_playing {
+            tel.is_buffering = true;
+            drop(tel);
             self.shared.wake_sink();
+        } else {
+            let mut tel = self.telemetry.lock();
+            if self.latest_load_gen.load(Ordering::Acquire) != expected_gen {
+                return false;
+            }
+            self.shared.stopped.store(false, Ordering::Release);
+            tel.is_buffering = false;
         }
         let _ = self.cmd_tx.send(DecoderCommand {
             cmd: AudioCommand::LoadTrack(req),
@@ -2730,6 +2907,14 @@ mod tests {
             f.write_all(&buf).unwrap();
         }
 
+        struct TempWavGuard(std::path::PathBuf);
+        impl Drop for TempWavGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        let _wav_guard = TempWavGuard(wav_path.clone());
+
         let rb = HeapRb::<f32>::new(super::RINGBUF_SAMPLES);
         let (prod, mut cons) = rb.split();
         let shared = Arc::new(OutputShared::new(1.0));
@@ -2779,18 +2964,21 @@ mod tests {
             })
             .unwrap();
 
-        // Wait until paused decoder fills the ringbuffer with ~0.1 pre-seek audio.
+        // Wait until the paused decoder completely fills the ringbuffer with ~0.1 pre-seek
+        // audio and parks on `cmd_rx.recv()`.
         let deadline = Instant::now() + Duration::from_secs(3);
-        while cons.occupied_len() < 130_000 && Instant::now() < deadline {
+        while cons.occupied_len() < super::RINGBUF_SAMPLES - 2048 && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(
-            cons.occupied_len() >= 130_000,
+            cons.occupied_len() >= super::RINGBUF_SAMPLES - 2048,
             "decoder did not prefill ringbuf while paused: {}",
             cons.occupied_len()
         );
+        std::thread::sleep(Duration::from_millis(20));
 
-        // Drain ~48_000 samples (0.5s) via render_audio_block as if played briefly, then pause.
+        // Drain ~48_000 samples (0.5s) via render_audio_block as if played briefly, then pause
+        // and settle DSP `play_env` to 0 while the decoder stays parked with free ringbuf space.
         shared.playing.store(true, Ordering::Release);
         shared.stream_playing.store(true, Ordering::Release);
         let mut out = vec![0.0f32; 2048];
@@ -2799,11 +2987,14 @@ mod tests {
         }
         shared.playing.store(false, Ordering::Release);
         shared.stream_playing.store(false, Ordering::Release);
-        // Settle DSP play_env to 0 while paused
         for _ in 0..8 {
             render_audio_block(&mut cons, &shared, &mut out);
         }
-        std::thread::sleep(Duration::from_millis(30));
+        assert!(
+            cons.occupied_len() >= 65_536 && super::RINGBUF_SAMPLES - cons.occupied_len() >= 32_768,
+            "expected pre-seek samples and >=32768 free slots before SeekSecs, occupied={}",
+            cons.occupied_len()
+        );
 
         // Now ringbuf has pre-seek (~0.1) samples AND free space. Seek to 2.0s while paused!
         cmd_tx
@@ -2862,7 +3053,6 @@ mod tests {
             load_gen: 0,
         });
         let _ = dec_handle.join();
-        let _ = std::fs::remove_file(&wav_path);
     }
 
     #[test]
@@ -3445,5 +3635,302 @@ mod tests {
         assert!(!shared2.playing.load(Ordering::Acquire));
 
         let _ = std::fs::remove_file(&wav_path);
+    }
+
+    fn write_test_sine_wav(tag: &str, secs: f32) -> std::path::PathBuf {
+        use std::io::Write;
+        let sr = OUTPUT_SAMPLE_RATE;
+        let total_frames = (sr as f32 * secs).round() as usize;
+        let data_bytes = (total_frames * 4) as u32;
+        let wav_path = std::env::temp_dir().join(format!(
+            "noctune-m2-{tag}-{}-{}.wav",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut f = std::fs::File::create(&wav_path).unwrap();
+        f.write_all(b"RIFF").unwrap();
+        f.write_all(&(36 + data_bytes).to_le_bytes()).unwrap();
+        f.write_all(b"WAVEfmt ").unwrap();
+        f.write_all(&16u32.to_le_bytes()).unwrap();
+        f.write_all(&1u16.to_le_bytes()).unwrap();
+        f.write_all(&2u16.to_le_bytes()).unwrap();
+        f.write_all(&sr.to_le_bytes()).unwrap();
+        f.write_all(&(sr * 4).to_le_bytes()).unwrap();
+        f.write_all(&4u16.to_le_bytes()).unwrap();
+        f.write_all(&16u16.to_le_bytes()).unwrap();
+        f.write_all(b"data").unwrap();
+        f.write_all(&data_bytes.to_le_bytes()).unwrap();
+        let mut buf = Vec::with_capacity(data_bytes as usize);
+        for n in 0..total_frames {
+            let s = (0.35 * (2.0 * std::f32::consts::PI * 440.0 * n as f32 / sr as f32).sin()
+                * 32767.0)
+                .round() as i16;
+            let bytes = s.to_le_bytes();
+            buf.extend_from_slice(&bytes);
+            buf.extend_from_slice(&bytes);
+        }
+        f.write_all(&buf).unwrap();
+        wav_path
+    }
+
+    fn make_wav_request(wav_path: &std::path::Path, track_id: &str, start_playing: bool) -> super::PlayTrackRequest {
+        super::PlayTrackRequest {
+            track_id: track_id.into(),
+            media: crate::source::TrackMediaInput::LocalFile {
+                path: wav_path.to_path_buf(),
+                codec_hint: Some("wav".into()),
+            },
+            duration_ms: 2000,
+            r128_lufs: None,
+            r128_peak: None,
+            start_playing,
+            start_position_secs: 0.0,
+            dj_analysis: None,
+        }
+    }
+
+    #[test]
+    fn headless_engine_advances_frames_and_telemetry() {
+        use super::{AudioCommand, AudioEngine, AudioEngineOptions};
+        use std::time::{Duration, Instant};
+
+        let wav = write_test_sine_wav("headless-play", 2.0);
+        let engine = AudioEngine::new_with_options(AudioEngineOptions {
+            initial_volume: 0.8,
+            output_device: Some("nonexistent-ignored-when-headless".into()),
+            headless: true,
+        })
+        .expect("headless AudioEngine should start without hardware");
+        assert!(engine.is_output_open());
+
+        engine.send(AudioCommand::LoadTrack(make_wav_request(&wav, "t1", true)));
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if engine.position_secs().is_some_and(|p| p >= 0.08) && engine.signal_level() > 0.01 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+
+        let snap = engine.snapshot();
+        assert!(snap.is_playing);
+        assert_eq!(snap.track_id.as_deref(), Some("t1"));
+        assert!(
+            snap.position_secs >= 0.08,
+            "headless playback should advance position_secs, got {}",
+            snap.position_secs
+        );
+        assert!(engine.signal_level() > 0.01);
+
+        engine.send(AudioCommand::SetPlaying(false));
+        std::thread::sleep(Duration::from_millis(40));
+        let paused_snap = engine.snapshot();
+        assert!(!paused_snap.is_playing);
+
+        drop(engine);
+        let _ = std::fs::remove_file(&wav);
+    }
+
+    #[test]
+    fn missing_output_device_fails_fast_on_new_with_options() {
+        use super::{AudioEngine, AudioEngineOptions};
+
+        let res = AudioEngine::new_with_options(AudioEngineOptions {
+            initial_volume: 0.5,
+            output_device: Some("noctune-nonexistent-output-device-9999".into()),
+            headless: false,
+        });
+        assert!(res.is_err(), "expected missing output device to fail fast");
+    }
+
+    #[test]
+    fn release_output_and_idle_release_lifecycle() {
+        use super::{AudioCommand, AudioEngine, AudioEngineOptions};
+        use std::time::{Duration, Instant};
+
+        let wav = write_test_sine_wav("idle-release", 2.0);
+        let engine = AudioEngine::new_with_options(AudioEngineOptions {
+            initial_volume: 0.7,
+            output_device: None,
+            headless: true,
+        })
+        .unwrap();
+        assert!(engine.is_output_open());
+
+        // Idle initially -> release_output_if_idle releases and is idempotent
+        assert!(engine.release_output_if_idle());
+        assert!(!engine.is_output_open());
+        assert!(!engine.release_output_if_idle());
+        assert!(!engine.release_output());
+
+        // ensure_output_open restores and is idempotent
+        engine.ensure_output_open().unwrap();
+        assert!(engine.is_output_open());
+        engine.ensure_output_open().unwrap();
+        assert!(engine.is_output_open());
+
+        // While playing, release_output_if_idle must NOT close the sink
+        engine.send(AudioCommand::LoadTrack(make_wav_request(&wav, "t-idle", true)));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if engine.position_secs().is_some_and(|p| p > 0.03) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(engine.snapshot().is_playing);
+        assert!(!engine.release_output_if_idle());
+        assert!(engine.is_output_open());
+
+        // Force release_output pauses playback and closes sink
+        assert!(engine.release_output());
+        assert!(!engine.is_output_open());
+        assert!(!engine.snapshot().is_playing);
+
+        drop(engine);
+        let _ = std::fs::remove_file(&wav);
+    }
+
+    #[test]
+    fn auto_reopen_on_set_playing_load_track_and_switch() {
+        use super::{AudioCommand, AudioEngine, AudioEngineOptions};
+        use std::time::{Duration, Instant};
+
+        let wav = write_test_sine_wav("auto-reopen", 2.0);
+        let engine = AudioEngine::new_with_options(AudioEngineOptions {
+            initial_volume: 0.75,
+            output_device: None,
+            headless: true,
+        })
+        .unwrap();
+
+        // 1. Load paused, release output, then SetPlaying(true) reopens and plays
+        engine.send(AudioCommand::LoadTrack(make_wav_request(&wav, "t1", false)));
+        let load_deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < load_deadline {
+            if engine.position_secs().is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(engine.release_output());
+        assert!(!engine.is_output_open());
+
+        engine.send(AudioCommand::SetPlaying(true));
+        assert!(engine.is_output_open());
+        assert!(engine.snapshot().is_playing);
+        let play_deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < play_deadline {
+            if engine.position_secs().is_some_and(|p| p >= 0.05) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(engine.position_secs().unwrap_or(0.0) >= 0.05);
+
+        // 2. Release output, then LoadTrack(start_playing: true) reopens
+        assert!(engine.release_output());
+        assert!(!engine.is_output_open());
+        engine.send(AudioCommand::LoadTrack(make_wav_request(&wav, "t2", true)));
+        assert!(engine.is_output_open());
+
+        let t2_deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < t2_deadline {
+            if engine.snapshot().track_id.as_deref() == Some("t2") && engine.snapshot().is_playing {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(engine.snapshot().track_id.as_deref(), Some("t2"));
+        assert!(engine.snapshot().is_playing);
+
+        // 3. Release output, then load_track_for_switch(start_playing: true) reopens
+        assert!(engine.release_output());
+        assert!(!engine.is_output_open());
+        let expected_gen = engine.prepare_track_switch();
+        assert!(engine.load_track_for_switch(make_wav_request(&wav, "t3", true), expected_gen));
+        assert!(engine.is_output_open());
+
+        let t3_deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < t3_deadline {
+            if engine.snapshot().track_id.as_deref() == Some("t3") && engine.snapshot().is_playing {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(engine.snapshot().track_id.as_deref(), Some("t3"));
+        assert!(engine.snapshot().is_playing);
+
+        drop(engine);
+        let _ = std::fs::remove_file(&wav);
+    }
+
+    #[test]
+    fn reopen_failure_preserves_released_consumer_and_records_clean_error() {
+        use super::{AudioCommand, AudioEngine, AudioEngineOptions};
+        use std::sync::atomic::Ordering;
+
+        let wav = write_test_sine_wav("reopen-fail", 1.0);
+        let engine = AudioEngine::new_with_options(AudioEngineOptions {
+            initial_volume: 0.75,
+            output_device: None,
+            headless: true,
+        })
+        .unwrap();
+
+        assert!(engine.release_output());
+        assert!(!engine.is_output_open());
+
+        // Inject an unavailable device selector for subsequent reopen attempts
+        *engine.test_sink_override.lock() =
+            Some((Some("noctune-unplugged-device-xyz".into()), false));
+
+        // 1. ensure_output_open returns Err and keeps Released state
+        assert!(engine.ensure_output_open().is_err());
+        assert!(!engine.is_output_open());
+
+        // 2. SetPlaying(true) fails cleanly without flipping playing flags
+        engine.send(AudioCommand::SetPlaying(true));
+        assert!(!engine.is_output_open());
+        assert!(!engine.shared.playing.load(Ordering::Acquire));
+        let snap1 = engine.snapshot();
+        assert!(!snap1.is_playing);
+        assert!(snap1.last_error.is_some());
+
+        // 3. LoadTrack(start_playing: true) fails cleanly without leaving is_buffering = true
+        engine.telemetry.lock().last_error = None;
+        engine.send(AudioCommand::LoadTrack(make_wav_request(&wav, "t-fail", true)));
+        assert!(!engine.is_output_open());
+        assert!(!engine.shared.playing.load(Ordering::Acquire));
+        let snap2 = engine.snapshot();
+        assert!(!snap2.is_playing);
+        assert!(!snap2.is_buffering);
+        assert!(snap2.last_error.is_some());
+
+        // 4. load_track_for_switch(start_playing: true) returns false cleanly without stale is_buffering
+        engine.telemetry.lock().last_error = None;
+        let expected_gen = engine.prepare_track_switch();
+        assert!(!engine.load_track_for_switch(
+            make_wav_request(&wav, "t-switch-fail", true),
+            expected_gen
+        ));
+        assert!(!engine.is_output_open());
+        assert!(!engine.shared.playing.load(Ordering::Acquire));
+        let snap3 = engine.snapshot();
+        assert!(!snap3.is_playing);
+        assert!(!snap3.is_buffering);
+        assert!(snap3.last_error.is_some());
+
+        // 5. Restoring headless mode succeeds because HeapCons<f32> was preserved across all failures
+        *engine.test_sink_override.lock() = None;
+        engine.ensure_output_open().unwrap();
+        assert!(engine.is_output_open());
+
+        drop(engine);
+        let _ = std::fs::remove_file(&wav);
     }
 }

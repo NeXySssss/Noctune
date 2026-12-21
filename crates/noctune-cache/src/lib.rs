@@ -11,7 +11,8 @@ pub use connect::{
 };
 pub use connect_vault::{
     clear_connect_secrets, connect_secrets_path, derive_room_secret_from_sync,
-    load_connect_secrets, load_or_init_connect_secrets, save_connect_secrets,
+    load_connect_secrets, load_connect_secrets_from_path, load_or_init_connect_secrets,
+    load_or_init_connect_secrets_at, save_connect_secrets, save_connect_secrets_to_path,
     set_connect_vault_hooks, ConnectSecretsBlob, ConnectVaultCipher, StoredDeviceIdentity,
     StoredGroupKey,
 };

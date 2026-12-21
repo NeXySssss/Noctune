@@ -1544,7 +1544,13 @@ async fn e2e_clocksync_and_offline_a_mywave_transfer_projects_clock_without_clob
     off_cfg.enabled = false;
     core_a.connect_set_config(off_cfg);
     wait_until(Duration::from_secs(4), "WaveB saw WaveA go offline", || {
-        core_b.connect_snapshot().devices.len() == 1
+        let snap = core_b.connect_snapshot();
+        snap.devices.iter().filter(|d| d.online).count() == 1
+            && snap
+                .devices
+                .iter()
+                .find(|d| d.device_name == "WaveA")
+                .is_some_and(|d| !d.online)
     })
     .await;
 

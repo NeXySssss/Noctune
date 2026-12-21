@@ -61,9 +61,10 @@ jobs:
           TAG="${{ inputs.tag || github.ref_name }}"
           NOCTUNE_RELEASE_VERSION="${TAG#v}" cargo build --release -p noctune-app
           NOCTUNE_RELEASE_VERSION="${TAG#v}" cargo build --release -p noctune-relay --bin noctune-relay
+          NOCTUNE_RELEASE_VERSION="${TAG#v}" cargo build --release -p noctune-speaker --bin noctune-speaker
       - name: Package tar.gz
         run: |
-          mkdir -p dist stage/.legacy-updater relay-stage/deploy
+          mkdir -p dist stage/.legacy-updater relay-stage/deploy speaker-stage/deploy
           cp target/release/noctune stage/noctune
           cp target/release/noctune stage/.legacy-updater/ym-native
           chmod +x stage/noctune stage/.legacy-updater/ym-native
@@ -73,7 +74,12 @@ jobs:
           cp crates/noctune-relay/Dockerfile relay-stage/Dockerfile
           cp crates/noctune-relay/deploy/* relay-stage/deploy/
           tar -C relay-stage -czf dist/noctune-relay-linux-x86_64.tar.gz noctune-relay Dockerfile deploy
-          ls -lh dist/noctune-linux-x86_64.tar.gz dist/noctune-relay-linux-x86_64.tar.gz
+          cp target/release/noctune-speaker speaker-stage/noctune-speaker
+          chmod +x speaker-stage/noctune-speaker
+          cp crates/noctune-speaker/Dockerfile speaker-stage/Dockerfile
+          cp crates/noctune-speaker/deploy/* speaker-stage/deploy/
+          tar -C speaker-stage -czf dist/noctune-speaker-linux-x86_64.tar.gz noctune-speaker Dockerfile deploy
+          ls -lh dist/noctune-linux-x86_64.tar.gz dist/noctune-relay-linux-x86_64.tar.gz dist/noctune-speaker-linux-x86_64.tar.gz
       - name: Publish Linux asset to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
@@ -81,6 +87,41 @@ jobs:
           files: |
             dist/noctune-linux-x86_64.tar.gz
             dist/noctune-relay-linux-x86_64.tar.gz
+            dist/noctune-speaker-linux-x86_64.tar.gz
+
+  linux-arm64:
+    needs: create-release
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.platform == 'all' || inputs.platform == 'linux' }}
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Linux ARM64 dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libclang-dev pkg-config libdbus-1-dev libasound2-dev libpipewire-0.3-dev
+      - name: Build release (Linux aarch64)
+        run: |
+          TAG="${{ inputs.tag || github.ref_name }}"
+          NOCTUNE_RELEASE_VERSION="${TAG#v}" cargo build --release -p noctune-speaker --bin noctune-speaker
+      - name: Package tar.gz
+        run: |
+          mkdir -p dist speaker-stage/deploy
+          cp target/release/noctune-speaker speaker-stage/noctune-speaker
+          chmod +x speaker-stage/noctune-speaker
+          cp crates/noctune-speaker/Dockerfile speaker-stage/Dockerfile
+          cp crates/noctune-speaker/deploy/* speaker-stage/deploy/
+          tar -C speaker-stage -czf dist/noctune-speaker-linux-aarch64.tar.gz noctune-speaker Dockerfile deploy
+          ls -lh dist/noctune-speaker-linux-aarch64.tar.gz
+      - name: Publish Linux ARM64 asset to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          files: |
+            dist/noctune-speaker-linux-aarch64.tar.gz
 
   windows-x64:
     needs: create-release
@@ -206,7 +247,7 @@ jobs:
             dist/noctune-macos-arm64.zip
 
   publish-latest:
-    needs: [create-release, linux-x64, windows-x64, macos-arm64]
+    needs: [create-release, linux-x64, linux-arm64, windows-x64, macos-arm64]
     if: ${{ !failure() && !cancelled() && !contains(inputs.tag || github.ref_name, '-') && (github.event_name != 'workflow_dispatch' || inputs.platform == 'all' || inputs.platform == 'macos' || inputs.platform == 'windows' || inputs.platform == 'linux') }}
     runs-on: ubuntu-24.04
     steps:

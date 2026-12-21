@@ -6780,6 +6780,7 @@ mod tests {
             crate::state::ConnectDeviceUiItem {
                 device_id: "desk-1".into(),
                 device_name: "Рабочий ПК".into(),
+                device_kind: noctune_core::DeviceKind::Desktop,
                 device_kind_label: "ПК",
                 is_self: false,
                 is_active: true,
@@ -6790,6 +6791,7 @@ mod tests {
             crate::state::ConnectDeviceUiItem {
                 device_id: "phone-1".into(),
                 device_name: "Этот телефон".into(),
+                device_kind: noctune_core::DeviceKind::Android,
                 device_kind_label: "Телефон",
                 is_self: true,
                 is_active: false,
@@ -6797,10 +6799,22 @@ mod tests {
                 volume: 0.80,
                 muted: false,
             },
+            crate::state::ConnectDeviceUiItem {
+                device_id: "spk-1".into(),
+                device_name: "Спальня".into(),
+                device_kind: noctune_core::DeviceKind::Speaker,
+                device_kind_label: noctune_core::DeviceKind::Speaker.label_ru(),
+                is_self: false,
+                is_active: false,
+                is_sleeping: false,
+                volume: 0.70,
+                muted: false,
+            },
         ];
         app.state.connect.trusted_devices = vec![crate::state::TrustedDeviceUiItem {
             device_id: "desk-1".into(),
             device_name: "Рабочий ПК".into(),
+            device_kind: noctune_core::DeviceKind::Desktop,
             device_kind_label: "ПК",
             is_self: false,
             fingerprint: "deadbe…beef".into(),
@@ -6923,9 +6937,18 @@ mod tests {
                     "connect_panel rect too small for {iface:?} {mode:?}: {panel_rect:?}"
                 );
                 if mode == ConnectSheetMode::Devices {
-                    assert!(app.ui.view(&cx, ids!(connect_dev_0)).visible());
-                    assert!(app.ui.view(&cx, ids!(connect_dev_1)).visible());
-                    assert!(!app.ui.view(&cx, ids!(connect_dev_2)).visible());
+                    let dev0 = app.ui.view(&cx, ids!(connect_dev_0));
+                    let dev1 = app.ui.view(&cx, ids!(connect_dev_1));
+                    let dev2 = app.ui.view(&cx, ids!(connect_dev_2));
+                    assert!(dev0.visible());
+                    assert!(dev1.visible());
+                    assert!(dev2.visible());
+                    assert!(!app.ui.view(&cx, ids!(connect_dev_3)).visible());
+                    assert!(dev0.view(&cx, ids!(icon_default)).visible());
+                    assert!(!dev0.view(&cx, ids!(icon_speaker)).visible());
+                    assert!(!dev2.view(&cx, ids!(icon_default)).visible());
+                    assert!(dev2.view(&cx, ids!(icon_speaker)).visible());
+                    assert_eq!(dev2.label(&cx, ids!(meta)).text(), "Колонка · Перенести");
                 }
             }
             screens::overlays::close_connect_sheet(

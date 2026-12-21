@@ -111,8 +111,8 @@ impl PlayerCore {
                     .get(&track.id)
                     .cloned(),
                 st.settings.modules.prefer_original_tracks,
-                st.settings.quality,
-                st.settings.adaptive_quality,
+                self.locked_quality.unwrap_or(st.settings.quality),
+                st.settings.adaptive_quality && self.locked_quality.is_none(),
             )
         };
         let (effective_quality, stepped_down) = select_effective_quality(
@@ -875,8 +875,8 @@ impl PlayerCore {
             (
                 list,
                 st.current_track.as_ref().map(|t| t.id.clone()),
-                st.settings.quality,
-                st.settings.adaptive_quality,
+                self.locked_quality.unwrap_or(st.settings.quality),
+                st.settings.adaptive_quality && self.locked_quality.is_none(),
             )
         };
         if targets.is_empty() {
@@ -1561,7 +1561,11 @@ impl PlayerCore {
     }
 
     pub fn set_volume(&self, v: f32) {
-        let v = v.clamp(0.0, 1.0);
+        let v = if v.is_finite() {
+            v.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         if self.playback_target().is_remote() {
             self.connect_set_active_volume(v);
             return;
@@ -1570,7 +1574,11 @@ impl PlayerCore {
     }
 
     pub(crate) fn set_volume_local(&self, v: f32) {
-        let v = v.clamp(0.0, 1.0);
+        let v = if v.is_finite() {
+            v.clamp(0.0, self.max_volume)
+        } else {
+            0.0
+        };
         self.audio.send(AudioCommand::SetVolume(v));
         let mut st = self.state.write();
         st.volume = v;

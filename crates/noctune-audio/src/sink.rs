@@ -2,7 +2,7 @@ use crate::dsp::{DspProcessor, EqSettings, OUTPUT_SAMPLE_RATE};
 use anyhow::Result;
 use parking_lot::{Condvar, Mutex};
 use ringbuf::traits::Consumer;
-#[cfg(target_os = "linux")]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 use ringbuf::traits::Split;
 use ringbuf::HeapCons;
 use std::f32::consts::PI;
@@ -630,12 +630,10 @@ impl OutputShared {
         self.sink_wake.1.notify_all();
     }
 
-    #[cfg(any(target_os = "android", target_os = "ios"))]
     pub(crate) fn prepare_sink_wait(&self) {
         *self.sink_wake.0.lock() = false;
     }
 
-    #[cfg(any(target_os = "android", target_os = "ios"))]
     pub(crate) fn wait_sink_if_not_signaled(&self, timeout: Option<std::time::Duration>) {
         let mut signaled = self.sink_wake.0.lock();
         if !*signaled {
@@ -894,12 +892,155 @@ fn signal_level(out: &[f32]) -> f32 {
     (power / samples.max(1) as f32).sqrt()
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioOutputDevice {
+    pub name: String,
+    pub is_default: bool,
+}
+
+pub fn list_output_devices() -> Result<Vec<AudioOutputDevice>> {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        use cpal::traits::{DeviceTrait, HostTrait};
+        let host = cpal::default_host();
+        let default_name = host
+            .default_output_device()
+            .and_then(|d| d.name().ok());
+        let mut out = Vec::new();
+        for dev in host.output_devices()? {
+            if let Ok(name) = dev.name() {
+                let is_default = default_name.as_deref() == Some(name.as_str());
+                out.push(AudioOutputDevice { name, is_default });
+            }
+        }
+        Ok(out)
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        Ok(Vec::new())
+    }
+}
+
+#[cfg(any(not(any(target_os = "android", target_os = "ios")), test))]
+fn is_default_device_selector(selector: Option<&str>) -> bool {
+    match selector {
+        None => true,
+        Some(s) => s.trim().eq_ignore_ascii_case("default"),
+    }
+}
+
+#[cfg(any(not(any(target_os = "android", target_os = "ios")), test))]
+pub(crate) fn select_output_device_by_name<T>(
+    mut devices: Vec<(String, T)>,
+    selector: &str,
+) -> Result<T> {
+    let trimmed = selector.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("Audio output device '{selector}' not found");
+    }
+
+    // 1. Exact match
+    if let Some(idx) = devices
+        .iter()
+        .position(|(name, _)| name == selector || name == trimmed)
+    {
+        return Ok(devices.swap_remove(idx).1);
+    }
+
+    // 2. Case-insensitive exact match
+    let needle_lower = trimmed.to_lowercase();
+    let ci_exact_indices: Vec<usize> = devices
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, (name, _))| (name.to_lowercase() == needle_lower).then_some(idx))
+        .collect();
+    if ci_exact_indices.len() == 1 {
+        return Ok(devices.swap_remove(ci_exact_indices[0]).1);
+    }
+    if ci_exact_indices.len() > 1 {
+        let candidates: Vec<&str> = ci_exact_indices
+            .iter()
+            .map(|&i| devices[i].0.as_str())
+            .collect();
+        anyhow::bail!(
+            "Audio output device '{selector}' is ambiguous; matching devices: {}",
+            candidates.join(", ")
+        );
+    }
+
+    // 3. Unique case-insensitive substring match
+    let sub_indices: Vec<usize> = devices
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, (name, _))| {
+            name.to_lowercase()
+                .contains(&needle_lower)
+                .then_some(idx)
+        })
+        .collect();
+    match sub_indices.len() {
+        0 => anyhow::bail!("Audio output device '{selector}' not found"),
+        1 => Ok(devices.swap_remove(sub_indices[0]).1),
+        _ => {
+            let candidates: Vec<&str> = sub_indices
+                .iter()
+                .map(|&i| devices[i].0.as_str())
+                .collect();
+            anyhow::bail!(
+                "Audio output device '{selector}' is ambiguous; matching devices: {}",
+                candidates.join(", ")
+            );
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn resolve_cpal_device(host: &cpal::Host, selector: &str) -> Result<cpal::Device> {
+    use cpal::traits::{DeviceTrait, HostTrait};
+    let mut named = Vec::new();
+    for dev in host.output_devices()? {
+        if let Ok(name) = dev.name() {
+            named.push((name, dev));
+        }
+    }
+    select_output_device_by_name(named, selector)
+}
+
+/// Zero-lock RAII guard returning `HeapCons<f32>` back into `slot` when dropped
+/// (e.g. when the audio stream/callback drops on sink shutdown).
+struct ConsReturnGuard {
+    cons: Option<HeapCons<f32>>,
+    slot: Arc<Mutex<Option<HeapCons<f32>>>>,
+}
+
+impl ConsReturnGuard {
+    fn new(cons: HeapCons<f32>, slot: Arc<Mutex<Option<HeapCons<f32>>>>) -> Self {
+        Self {
+            cons: Some(cons),
+            slot,
+        }
+    }
+
+    fn get_mut(&mut self) -> Option<&mut HeapCons<f32>> {
+        self.cons.as_mut()
+    }
+}
+
+impl Drop for ConsReturnGuard {
+    fn drop(&mut self) {
+        if let Some(cons) = self.cons.take() {
+            *self.slot.lock() = Some(cons);
+        }
+    }
+}
+
 pub enum AudioSinkHandle {
     #[cfg(target_os = "linux")]
     PipeWire {
         stop: Arc<AtomicBool>,
         quit_tx: pipewire::channel::Sender<()>,
-        _thread: std::thread::JoinHandle<()>,
+        cons_slot: Arc<Mutex<Option<HeapCons<f32>>>>,
+        thread: Option<std::thread::JoinHandle<()>>,
     },
     #[cfg(target_os = "android")]
     Android {
@@ -907,16 +1048,29 @@ pub enum AudioSinkHandle {
         shared: Arc<OutputShared>,
         _thread: std::thread::JoinHandle<()>,
     },
-    #[cfg(not(target_os = "android"))]
+    #[cfg(target_os = "ios")]
     Cpal {
         stop_tx: std::sync::mpsc::Sender<()>,
         shared: Arc<OutputShared>,
         _thread: std::thread::JoinHandle<()>,
     },
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    Cpal {
+        stop_tx: std::sync::mpsc::Sender<()>,
+        shared: Arc<OutputShared>,
+        cons_slot: Arc<Mutex<Option<HeapCons<f32>>>>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    },
+    Null {
+        stop: Arc<AtomicBool>,
+        shared: Arc<OutputShared>,
+        cons_slot: Arc<Mutex<Option<HeapCons<f32>>>>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    },
 }
 
-impl Drop for AudioSinkHandle {
-    fn drop(&mut self) {
+impl AudioSinkHandle {
+    fn signal_stop(&self) {
         match self {
             #[cfg(target_os = "linux")]
             Self::PipeWire { stop, quit_tx, .. } => {
@@ -930,14 +1084,67 @@ impl Drop for AudioSinkHandle {
                 let _ = stop_tx.send(());
                 shared.wake_sink();
             }
-            #[cfg(not(target_os = "android"))]
+            #[cfg(target_os = "ios")]
             Self::Cpal {
                 stop_tx, shared, ..
             } => {
                 let _ = stop_tx.send(());
                 shared.wake_sink();
             }
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            Self::Cpal {
+                stop_tx, shared, ..
+            } => {
+                let _ = stop_tx.send(());
+                shared.wake_sink();
+            }
+            Self::Null { stop, shared, .. } => {
+                stop.store(true, Ordering::Release);
+                shared.wake_sink();
+            }
         }
+    }
+
+    pub fn stop_and_take_consumer(mut self) -> Option<HeapCons<f32>> {
+        self.signal_stop();
+        match &mut self {
+            #[cfg(target_os = "linux")]
+            Self::PipeWire {
+                cons_slot, thread, ..
+            } => {
+                if let Some(handle) = thread.take() {
+                    let _ = handle.join();
+                }
+                cons_slot.lock().take()
+            }
+            #[cfg(target_os = "android")]
+            Self::Android { .. } => None,
+            #[cfg(target_os = "ios")]
+            Self::Cpal { .. } => None,
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            Self::Cpal {
+                cons_slot, thread, ..
+            } => {
+                if let Some(handle) = thread.take() {
+                    let _ = handle.join();
+                }
+                cons_slot.lock().take()
+            }
+            Self::Null {
+                cons_slot, thread, ..
+            } => {
+                if let Some(handle) = thread.take() {
+                    let _ = handle.join();
+                }
+                cons_slot.lock().take()
+            }
+        }
+    }
+}
+
+impl Drop for AudioSinkHandle {
+    fn drop(&mut self) {
+        self.signal_stop();
     }
 }
 
@@ -945,33 +1152,189 @@ pub fn start_audio_sink(
     cons: HeapCons<f32>,
     shared: Arc<OutputShared>,
 ) -> Result<AudioSinkHandle> {
-    #[cfg(target_os = "linux")]
+    start_audio_sink_with_options(cons, shared, None, false)
+}
+
+pub fn start_audio_sink_with_options(
+    cons: HeapCons<f32>,
+    shared: Arc<OutputShared>,
+    output_device: Option<&str>,
+    headless: bool,
+) -> Result<AudioSinkHandle> {
+    try_start_audio_sink_with_options(cons, shared, output_device, headless)
+        .map_err(|(err, _cons)| err)
+}
+
+pub(crate) fn try_start_audio_sink_with_options(
+    cons: HeapCons<f32>,
+    shared: Arc<OutputShared>,
+    output_device: Option<&str>,
+    headless: bool,
+) -> std::result::Result<AudioSinkHandle, (anyhow::Error, HeapCons<f32>)> {
+    if headless {
+        return start_null_sink(cons, shared);
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
-        match start_pipewire_sink(cons, shared.clone()) {
-            Ok(handle) => {
-                tracing::info!("Started native PipeWire audio sink (application.name = Noctune, 1024/48000)");
-                Ok(handle)
+        if !is_default_device_selector(output_device) {
+            return start_cpal_sink_for_device(cons, shared, output_device);
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            match start_pipewire_sink(cons, shared.clone()) {
+                Ok(handle) => {
+                    tracing::info!("Started native PipeWire audio sink (application.name = Noctune, 1024/48000)");
+                    Ok(handle)
+                }
+                Err((err, returned_cons)) => {
+                    tracing::warn!("PipeWire sink unavailable ({err:#}), falling back to cpal");
+                    start_cpal_sink_for_device(returned_cons, shared, None)
+                }
             }
-            Err((err, returned_cons)) => {
-                tracing::warn!("PipeWire sink unavailable ({err:#}), falling back to cpal");
-                start_cpal_sink(returned_cons, shared)
-            }
+        }
+
+        #[cfg(not(target_os = "linux"))]
+        {
+            start_cpal_sink_for_device(cons, shared, None)
         }
     }
 
     #[cfg(target_os = "android")]
     {
+        let _ = output_device;
         android_output::start_android_sink(cons, shared)
+            .map_err(|e| (e, ringbuf::HeapRb::<f32>::new(4).split().1))
     }
 
     #[cfg(target_os = "ios")]
     {
+        let _ = output_device;
         ios_output::start_ios_sink(cons, shared)
+            .map_err(|e| (e, ringbuf::HeapRb::<f32>::new(4).split().1))
     }
+}
 
-    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "ios")))]
-    {
-        start_cpal_sink(cons, shared)
+fn start_null_sink(
+    cons: HeapCons<f32>,
+    shared: Arc<OutputShared>,
+) -> std::result::Result<AudioSinkHandle, (anyhow::Error, HeapCons<f32>)> {
+    const NULL_SINK_FRAMES: usize = 1024;
+    const NULL_SINK_SAMPLES: usize = NULL_SINK_FRAMES * 2;
+    const NULL_SINK_INTERVAL: std::time::Duration = std::time::Duration::from_nanos(21_333_333);
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_thread = stop.clone();
+    let cons_slot = Arc::new(Mutex::new(Some(cons)));
+    let cons_thread = cons_slot.clone();
+    let shared_thread = shared.clone();
+    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<()>>(1);
+
+    let thread = match std::thread::Builder::new()
+        .name("noctune-null-sink".into())
+        .spawn(move || {
+            let taken = cons_thread.lock().take();
+            let mut cons_guard = taken.map(|c| ConsReturnGuard::new(c, cons_thread));
+            let mut buf = vec![0.0f32; NULL_SINK_SAMPLES];
+            let mut was_playing = false;
+
+            shared_thread.stream_playing.store(true, Ordering::Release);
+            let _ = ready_tx.send(Ok(()));
+
+            let mut next_tick = std::time::Instant::now();
+            loop {
+                if stop_thread.load(Ordering::Acquire) {
+                    break;
+                }
+
+                let is_playing = shared_thread.playing.load(Ordering::Acquire);
+                let has_flush = shared_thread.flush_requested.load(Ordering::Acquire)
+                    || shared_thread.skip_stale_samples.load(Ordering::Acquire) > 0;
+
+                if is_playing || has_flush || was_playing {
+                    if let Some(c) = cons_guard.as_mut().and_then(ConsReturnGuard::get_mut) {
+                        render_audio_block(c, &shared_thread, &mut buf);
+                        if !is_playing && was_playing {
+                            // One extra silent pass completes DSP 8ms ramp + 2ms tail -> level_bits = 0.0
+                            render_audio_block(c, &shared_thread, &mut buf);
+                        }
+                    }
+                    was_playing = is_playing;
+                }
+
+                if is_playing {
+                    let now = std::time::Instant::now();
+                    if next_tick + NULL_SINK_INTERVAL <= now {
+                        next_tick = now + NULL_SINK_INTERVAL;
+                    } else {
+                        next_tick += NULL_SINK_INTERVAL;
+                    }
+                    let wait_dur = next_tick.saturating_duration_since(now);
+                    shared_thread.prepare_sink_wait();
+                    if stop_thread.load(Ordering::Acquire) {
+                        break;
+                    }
+                    if shared_thread.playing.load(Ordering::Acquire)
+                        && !shared_thread.flush_requested.load(Ordering::Acquire)
+                        && shared_thread.skip_stale_samples.load(Ordering::Acquire) == 0
+                    {
+                        shared_thread.wait_sink_if_not_signaled(Some(wait_dur));
+                    }
+                } else {
+                    shared_thread.prepare_sink_wait();
+                    if stop_thread.load(Ordering::Acquire) {
+                        break;
+                    }
+                    if !shared_thread.playing.load(Ordering::Acquire)
+                        && !shared_thread.flush_requested.load(Ordering::Acquire)
+                        && shared_thread.skip_stale_samples.load(Ordering::Acquire) == 0
+                    {
+                        shared_thread.wait_sink_if_not_signaled(None);
+                    }
+                    next_tick = std::time::Instant::now();
+                }
+            }
+
+            shared_thread.stream_playing.store(false, Ordering::Release);
+            drop(cons_guard);
+        }) {
+        Ok(t) => t,
+        Err(e) => {
+            if let Some(c) = cons_slot.lock().take() {
+                return Err((anyhow::anyhow!("spawn noctune-null-sink: {e}"), c));
+            }
+            unreachable!("consumer never moved before thread spawn");
+        }
+    };
+
+    match ready_rx.recv() {
+        Ok(Ok(())) => Ok(AudioSinkHandle::Null {
+            stop,
+            shared,
+            cons_slot,
+            thread: Some(thread),
+        }),
+        Ok(Err(e)) => {
+            stop.store(true, Ordering::Release);
+            shared.wake_sink();
+            let _ = thread.join();
+            let recovered = cons_slot
+                .lock()
+                .take()
+                .unwrap_or_else(|| ringbuf::HeapRb::<f32>::new(4).split().1);
+            Err((e, recovered))
+        }
+        Err(e) => {
+            stop.store(true, Ordering::Release);
+            shared.wake_sink();
+            let _ = thread.join();
+            let recovered = cons_slot
+                .lock()
+                .take()
+                .unwrap_or_else(|| ringbuf::HeapRb::<f32>::new(4).split().1);
+            Err((anyhow::anyhow!("Null sink thread exited prematurely: {e}"), recovered))
+        }
     }
 }
 
@@ -1049,7 +1412,7 @@ fn start_pipewire_sink(
                 move |_| ml.quit()
             });
 
-            let mut cons_opt: Option<HeapCons<f32>> = None;
+            let mut cons_guard: Option<ConsReturnGuard> = None;
             let cons_for_cb = cons_thread.clone();
             let shared_cb = shared.clone();
             let stop_cb = stop_clone.clone();
@@ -1064,8 +1427,10 @@ fn start_pipewire_sink(
                         }
                         return;
                     }
-                    if cons_opt.is_none() {
-                        cons_opt = cons_for_cb.lock().take();
+                    if cons_guard.is_none()
+                        && let Some(c) = cons_for_cb.lock().take()
+                    {
+                        cons_guard = Some(ConsReturnGuard::new(c, cons_for_cb.clone()));
                     }
                     let Some(mut buffer) = stream.dequeue_buffer() else {
                         return;
@@ -1091,7 +1456,7 @@ fn start_pipewire_sink(
                                 n_samples,
                             )
                         };
-                        if let Some(ref mut c) = cons_opt {
+                        if let Some(c) = cons_guard.as_mut().and_then(ConsReturnGuard::get_mut) {
                             render_audio_block(c, &shared_cb, f32_slice);
                         } else {
                             f32_slice.fill(0.0);
@@ -1157,6 +1522,8 @@ fn start_pipewire_sink(
             let _ = ready_tx.send(Ok(()));
             mainloop.run();
             shared.stream_playing.store(false, Ordering::Release);
+            drop(_listener);
+            drop(stream);
         }) {
         Ok(t) => t,
         Err(e) => {
@@ -1172,7 +1539,8 @@ fn start_pipewire_sink(
         Ok(Ok(())) => Ok(AudioSinkHandle::PipeWire {
             stop,
             quit_tx,
-            _thread: thread,
+            cons_slot,
+            thread: Some(thread),
         }),
         Ok(Err(e)) => {
             let _ = quit_tx.send(());
@@ -1195,24 +1563,46 @@ fn start_pipewire_sink(
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-fn start_cpal_sink(
-    mut cons: HeapCons<f32>,
+fn start_cpal_sink_for_device(
+    cons: HeapCons<f32>,
     shared: Arc<OutputShared>,
-) -> Result<AudioSinkHandle> {
+    device_selector: Option<&str>,
+) -> std::result::Result<AudioSinkHandle, (anyhow::Error, HeapCons<f32>)> {
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 
     let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<()>>(1);
     let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
     let shared_handle = shared.clone();
+    let cons_slot = Arc::new(Mutex::new(Some(cons)));
+    let cons_thread = cons_slot.clone();
+    let selector_owned = device_selector.map(str::to_string);
 
-    let thread = std::thread::Builder::new()
+    let thread = match std::thread::Builder::new()
         .name("noctune-cpal".into())
         .spawn(move || {
+            let taken = cons_thread.lock().take();
+            let mut cons_guard = taken.map(|c| ConsReturnGuard::new(c, cons_thread));
+
             let host = cpal::default_host();
-            let Some(device) = host.default_output_device() else {
-                let _ = ready_tx.send(Err(anyhow::anyhow!("No default audio output device found")));
-                return;
+            let device = match selector_owned {
+                Some(ref sel) => match resolve_cpal_device(&host, sel) {
+                    Ok(d) => d,
+                    Err(e) => {
+                        let _ = ready_tx.send(Err(e));
+                        return;
+                    }
+                },
+                None => match host.default_output_device() {
+                    Some(d) => d,
+                    None => {
+                        let _ = ready_tx.send(Err(anyhow::anyhow!(
+                            "No default audio output device found"
+                        )));
+                        return;
+                    }
+                },
             };
+
             let (config, out_channels) = match device.supported_output_configs() {
                 Ok(mut ranges) => {
                     let supports_48k_stereo = ranges.any(|r| {
@@ -1264,7 +1654,13 @@ fn start_cpal_sink(
             let shared_cb = shared.clone();
             let stream = match device.build_output_stream(
                 &config,
-                move |data: &mut [f32], _| output.render(&mut cons, &shared_cb, data),
+                move |data: &mut [f32], _| {
+                    if let Some(c) = cons_guard.as_mut().and_then(ConsReturnGuard::get_mut) {
+                        output.render(c, &shared_cb, data);
+                    } else {
+                        data.fill(0.0);
+                    }
+                },
                 |err| tracing::error!("cpal audio output error: {err}"),
                 None,
             ) {
@@ -1275,6 +1671,7 @@ fn start_cpal_sink(
                 }
             };
             if let Err(e) = stream.play() {
+                drop(stream);
                 let _ = ready_tx.send(Err(e.into()));
                 return;
             }
@@ -1283,14 +1680,41 @@ fn start_cpal_sink(
             let _ = stop_rx.recv();
             shared.stream_playing.store(false, Ordering::Release);
             drop(stream);
-        })?;
+        }) {
+        Ok(t) => t,
+        Err(e) => {
+            if let Some(c) = cons_slot.lock().take() {
+                return Err((anyhow::anyhow!("spawn noctune-cpal: {e}"), c));
+            }
+            unreachable!("consumer never moved before thread spawn");
+        }
+    };
 
-    ready_rx.recv()??;
-    Ok(AudioSinkHandle::Cpal {
-        stop_tx,
-        shared: shared_handle,
-        _thread: thread,
-    })
+    match ready_rx.recv() {
+        Ok(Ok(())) => Ok(AudioSinkHandle::Cpal {
+            stop_tx,
+            shared: shared_handle,
+            cons_slot,
+            thread: Some(thread),
+        }),
+        Ok(Err(e)) => {
+            let _ = stop_tx.send(());
+            let _ = thread.join();
+            let recovered = cons_slot
+                .lock()
+                .take()
+                .unwrap_or_else(|| ringbuf::HeapRb::<f32>::new(4).split().1);
+            Err((e, recovered))
+        }
+        Err(e) => {
+            let _ = thread.join();
+            let recovered = cons_slot
+                .lock()
+                .take()
+                .unwrap_or_else(|| ringbuf::HeapRb::<f32>::new(4).split().1);
+            Err((anyhow::anyhow!("CPAL thread exited prematurely: {e}"), recovered))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1555,5 +1979,129 @@ mod tests {
         assert!(!shared.is_spectrum_enabled());
         assert!(shared.spectrum_analyzer.lock().is_none());
         assert_eq!(shared.spectrum(), [0.0; SPECTRUM_BANDS]);
+    }
+
+    #[test]
+    fn list_output_devices_returns_without_panicking() {
+        let res = super::list_output_devices();
+        assert!(res.is_ok(), "list_output_devices failed: {res:?}");
+    }
+
+    #[test]
+    fn default_selector_recognizes_none_and_default_only() {
+        assert!(super::is_default_device_selector(None));
+        assert!(super::is_default_device_selector(Some("default")));
+        assert!(super::is_default_device_selector(Some("  DeFaUlT  ")));
+        assert!(!super::is_default_device_selector(Some("")));
+        assert!(!super::is_default_device_selector(Some("   ")));
+        assert!(!super::is_default_device_selector(Some("USB DAC")));
+    }
+
+    #[test]
+    fn select_output_device_by_name_is_deterministic_and_reports_errors() {
+        let make_list = || {
+            vec![
+                ("Built-in Audio Analog Stereo".to_string(), 1usize),
+                ("USB Audio".to_string(), 2usize),
+                ("USB Audio Pro".to_string(), 3usize),
+                ("Динамики (Realtek)".to_string(), 4usize),
+            ]
+        };
+
+        // 1. Exact match beats substring/prefix collision
+        assert_eq!(
+            super::select_output_device_by_name(make_list(), "USB Audio").unwrap(),
+            2
+        );
+        // 2. Case-insensitive exact match (ASCII & Cyrillic) beats prefix/substring matches
+        assert_eq!(
+            super::select_output_device_by_name(make_list(), "usb audio").unwrap(),
+            2
+        );
+        assert_eq!(
+            super::select_output_device_by_name(make_list(), "usb audio pro").unwrap(),
+            3
+        );
+        assert_eq!(
+            super::select_output_device_by_name(make_list(), "динамики (realtek)").unwrap(),
+            4
+        );
+        // 3. Unique case-insensitive substring match
+        assert_eq!(
+            super::select_output_device_by_name(make_list(), "analog stereo").unwrap(),
+            1
+        );
+        // Ambiguous substring match lists candidates
+        let amb = super::select_output_device_by_name(make_list(), "usb").unwrap_err();
+        let amb_msg = amb.to_string();
+        assert!(amb_msg.contains("ambiguous"), "unexpected error: {amb_msg}");
+        assert!(amb_msg.contains("USB Audio") && amb_msg.contains("USB Audio Pro"));
+
+        // Missing & empty selectors fail with clear "not found" error
+        let missing = super::select_output_device_by_name(make_list(), "NoSuchDevice").unwrap_err();
+        assert_eq!(
+            missing.to_string(),
+            "Audio output device 'NoSuchDevice' not found"
+        );
+        let empty = super::select_output_device_by_name(make_list(), "   ").unwrap_err();
+        assert_eq!(empty.to_string(), "Audio output device '   ' not found");
+    }
+
+    #[test]
+    fn null_sink_consumes_samples_updates_telemetry_and_recovers_consumer() {
+        use ringbuf::traits::{Producer, Split};
+        use ringbuf::HeapRb;
+        use std::sync::atomic::Ordering;
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        let rb = HeapRb::<f32>::new(48_000 * 2);
+        let (mut prod, cons) = rb.split();
+        let shared = Arc::new(OutputShared::new(1.0));
+
+        // Push 0.5s of 440 Hz stereo audio
+        let mut pcm = Vec::with_capacity(24_000 * 2);
+        for n in 0..24_000 {
+            let s = 0.4 * (2.0 * PI * 440.0 * n as f32 / OUTPUT_SAMPLE_RATE as f32).sin();
+            pcm.push(s);
+            pcm.push(s);
+        }
+        assert_eq!(prod.push_slice(&pcm), pcm.len());
+
+        let handle = super::start_audio_sink_with_options(cons, shared.clone(), None, true)
+            .expect("headless null sink should start");
+        assert!(shared.stream_playing.load(Ordering::Acquire));
+
+        shared.playing.store(true, Ordering::Release);
+        shared.wake_sink();
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while shared.played_frames.load(Ordering::Acquire) < 2048 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            shared.played_frames.load(Ordering::Acquire) >= 2048,
+            "null sink should advance played_frames"
+        );
+        let level = f32::from_bits(shared.level_bits.load(Ordering::Relaxed));
+        assert!(level > 0.05, "expected non-zero signal level, got {level}");
+
+        // Pause and verify flush_requested clears promptly on wake_sink
+        shared.playing.store(false, Ordering::Release);
+        shared.flush_requested.store(true, Ordering::Release);
+        shared.wake_sink();
+
+        let flush_deadline = Instant::now() + Duration::from_secs(1);
+        while shared.flush_requested.load(Ordering::Acquire) && Instant::now() < flush_deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!shared.flush_requested.load(Ordering::Acquire));
+
+        let recovered = handle.stop_and_take_consumer();
+        assert!(
+            recovered.is_some(),
+            "stop_and_take_consumer must return HeapCons<f32>"
+        );
+        assert!(!shared.stream_playing.load(Ordering::Acquire));
     }
 }

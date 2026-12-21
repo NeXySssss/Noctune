@@ -233,7 +233,18 @@ enum EngineCmd {
         backgrounded: bool,
         is_local_playing: bool,
     },
+    SleepAndShutdown(tokio::sync::oneshot::Sender<()>),
     Shutdown,
+}
+
+/// Explicit startup options for [`ConnectEngine::start_with_options`].
+#[derive(Debug, Clone, Default)]
+pub struct ConnectEngineOptions {
+    pub config: ConnectConfig,
+    pub secrets: ConnectSecretsBlob,
+    pub coordinator_pk_override: Option<PubKey32>,
+    pub persist_to_disk: bool,
+    pub device_kind: Option<DeviceKind>,
 }
 
 enum InternalMsg {
@@ -265,6 +276,14 @@ impl ConnectEngine {
     /// Start the production `ConnectEngine` backed by `WsRelayTransport`, `ConnectConfig`,
     /// and `ConnectSecretsBlob` (auto-deriving `room_secret` from `CloudSyncConfig` when configured).
     pub fn start() -> (Self, mpsc::UnboundedReceiver<ConnectEngineEvent>) {
+        Self::start_with_device_kind(None)
+    }
+
+    /// Start the production `ConnectEngine` loading config/secrets from disk while overriding
+    /// the local [`DeviceKind`] (for example `Some(DeviceKind::Speaker)`).
+    pub fn start_with_device_kind(
+        device_kind: Option<DeviceKind>,
+    ) -> (Self, mpsc::UnboundedReceiver<ConnectEngineEvent>) {
         let mut config = load_connect_config();
         let mut secrets = match load_or_init_connect_secrets() {
             Ok(blob) => blob,
@@ -290,7 +309,13 @@ impl ConnectEngine {
         }
 
         let ws_transport = Arc::new(WsRelayTransport::new(config.clone()));
-        Self::start_with_transport_internal(config, secrets, ws_transport, true)
+        Self::start_with_transport_internal(
+            config,
+            secrets,
+            ws_transport,
+            true,
+            device_kind.unwrap_or_else(current_device_kind),
+        )
     }
 
     /// Start a `ConnectEngine` with an explicit transport and storage mode (used in tests
@@ -301,7 +326,13 @@ impl ConnectEngine {
         transport: Arc<dyn ConnectTransport>,
         persist_to_disk: bool,
     ) -> (Self, mpsc::UnboundedReceiver<ConnectEngineEvent>) {
-        Self::start_with_transport_internal(config, secrets, transport, persist_to_disk)
+        Self::start_with_transport_internal(
+            config,
+            secrets,
+            transport,
+            persist_to_disk,
+            current_device_kind(),
+        )
     }
 
     /// Start a `ConnectEngine` backed by [`WsRelayTransport`] with explicit initial config/secrets
@@ -312,12 +343,31 @@ impl ConnectEngine {
         coordinator_pk_override: Option<PubKey32>,
         persist_to_disk: bool,
     ) -> (Self, mpsc::UnboundedReceiver<ConnectEngineEvent>) {
+        Self::start_with_options(ConnectEngineOptions {
+            config,
+            secrets,
+            coordinator_pk_override,
+            persist_to_disk,
+            device_kind: None,
+        })
+    }
+
+    /// Start a `ConnectEngine` backed by [`WsRelayTransport`] with explicit [`ConnectEngineOptions`].
+    pub fn start_with_options(
+        opts: ConnectEngineOptions,
+    ) -> (Self, mpsc::UnboundedReceiver<ConnectEngineEvent>) {
         let ws = Arc::new(
-            WsRelayTransport::new(config.clone())
-                .with_coordinator_pk_override(coordinator_pk_override)
-                .with_persist_tofu_to_disk(persist_to_disk),
+            WsRelayTransport::new(opts.config.clone())
+                .with_coordinator_pk_override(opts.coordinator_pk_override)
+                .with_persist_tofu_to_disk(opts.persist_to_disk),
         );
-        Self::start_with_transport_internal(config, secrets, ws, persist_to_disk)
+        Self::start_with_transport_internal(
+            opts.config,
+            opts.secrets,
+            ws,
+            opts.persist_to_disk,
+            opts.device_kind.unwrap_or_else(current_device_kind),
+        )
     }
 
     fn start_with_transport_internal(
@@ -325,6 +375,7 @@ impl ConnectEngine {
         mut secrets: ConnectSecretsBlob,
         transport: Arc<dyn ConnectTransport>,
         persist_to_disk: bool,
+        device_kind: DeviceKind,
     ) -> (Self, mpsc::UnboundedReceiver<ConnectEngineEvent>) {
         let device_identity = match secrets.device_identity() {
             Ok(id) => id,
@@ -370,7 +421,7 @@ impl ConnectEngine {
                     vec![TrustedDeviceEntry {
                         device_pk: device_identity.device_pk,
                         device_name: config.device_name.clone(),
-                        device_kind: current_device_kind(),
+                        device_kind,
                         cert,
                         added_at_ms: now_ms,
                     }],
@@ -423,6 +474,7 @@ impl ConnectEngine {
             config,
             secrets,
             device_identity,
+            device_kind,
             room,
             transport,
             persist_to_disk,
@@ -623,6 +675,15 @@ impl ConnectEngine {
         });
     }
 
+    /// Announce `DeviceSleep`, checkpoint `persisted_last_seq`, flush and close the active WS
+    /// session cleanly (up to 1s), publish a disconnected snapshot, and stop the Connect actor.
+    pub async fn sleep_and_shutdown(&self) {
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        if self.cmd_tx.send(EngineCmd::SleepAndShutdown(done_tx)).is_ok() {
+            let _ = done_rx.await;
+        }
+    }
+
     pub fn shutdown(&self) {
         let _ = self.cmd_tx.send(EngineCmd::Shutdown);
     }
@@ -632,6 +693,7 @@ struct ActorInit {
     config: ConnectConfig,
     secrets: ConnectSecretsBlob,
     device_identity: DeviceIdentity,
+    device_kind: DeviceKind,
     room: Option<RoomIdentity>,
     transport: Arc<dyn ConnectTransport>,
     persist_to_disk: bool,
@@ -651,6 +713,7 @@ struct ConnectActor {
     config: ConnectConfig,
     secrets: ConnectSecretsBlob,
     device_identity: DeviceIdentity,
+    device_kind: DeviceKind,
     room: Option<RoomIdentity>,
     transport: Arc<dyn ConnectTransport>,
     persist_to_disk: bool,
@@ -722,6 +785,7 @@ impl ConnectActor {
             config: init.config,
             secrets: init.secrets,
             device_identity: init.device_identity,
+            device_kind: init.device_kind,
             room: init.room,
             transport: init.transport,
             persist_to_disk: init.persist_to_disk,
@@ -779,11 +843,18 @@ impl ConnectActor {
                         self.graceful_shutdown();
                         break;
                     };
-                    if matches!(cmd, EngineCmd::Shutdown) {
-                        self.graceful_shutdown();
-                        break;
+                    match cmd {
+                        EngineCmd::Shutdown => {
+                            self.graceful_shutdown();
+                            break;
+                        }
+                        EngineCmd::SleepAndShutdown(done_tx) => {
+                            self.sleep_and_shutdown().await;
+                            let _ = done_tx.send(());
+                            break;
+                        }
+                        other => self.handle_command(other),
                     }
-                    self.handle_command(cmd);
                 }
                 maybe_internal = self.internal_rx.recv() => {
                     let Some(msg) = maybe_internal else {
@@ -810,6 +881,27 @@ impl ConnectActor {
         if let Some(sess) = self.session.take() {
             sess.close();
         }
+        self.status_text = "Отключено".to_string();
+        self.publish_snapshot();
+    }
+
+    async fn sleep_and_shutdown(&mut self) {
+        self.cancel_spake2_session();
+        self.sleeping_disconnected = true;
+        self.connect_inflight_gen = None;
+        self.reconnect_at = None;
+        self.abort_all_pending_transfers("shutdown");
+        if let Some(sess) = self.session.take() {
+            let _ = sess.try_send(WireMessage::DeviceSleep {
+                device_pk: self.device_identity.device_pk,
+            });
+            self.persist_seq_checkpoint(true);
+            sess.close_and_wait(Duration::from_millis(1000)).await;
+        } else {
+            self.persist_seq_checkpoint(true);
+        }
+        self.online_devices.clear();
+        self.active_device_pk = None;
         self.status_text = "Отключено".to_string();
         self.publish_snapshot();
     }
@@ -1075,7 +1167,7 @@ impl ConnectActor {
                 }
                 self.publish_snapshot();
             }
-            EngineCmd::Shutdown => {}
+            EngineCmd::SleepAndShutdown(_) | EngineCmd::Shutdown => {}
         }
     }
 
@@ -2143,7 +2235,13 @@ impl ConnectActor {
                         self.save_secrets_if_persisted();
                     }
                 }
-                if manifest.manifest_seq > local_seq {
+                let adopt = manifest.manifest_seq > local_seq
+                    || should_adopt_equal_seq_manifest(
+                        self.secrets.room_manifest.as_ref(),
+                        &manifest,
+                        self.device_identity.device_pk,
+                    );
+                if adopt {
                     let self_listed = manifest
                         .trusted_devices
                         .iter()
@@ -2256,7 +2354,13 @@ impl ConnectActor {
             .as_ref()
             .map(|m| m.manifest_seq)
             .unwrap_or(0);
-        if manifest.manifest_seq > local_seq {
+        let manifest_lists_self = manifest
+            .trusted_devices
+            .iter()
+            .any(|d| d.device_pk == self.device_identity.device_pk);
+        if manifest.manifest_seq > local_seq
+            || (manifest.manifest_seq == local_seq && !manifest_lists_self)
+        {
             self.apply_updated_manifest(manifest);
             self.save_secrets_if_persisted();
         }
@@ -2269,11 +2373,19 @@ impl ConnectActor {
         let Some(ref cert) = self.secrets.device_cert else {
             return;
         };
-        let server_seq = server_blob
+        let server_manifest = server_blob
             .and_then(|b| serde_json::from_slice::<RoomManifest>(b).ok())
-            .filter(|m| m.room_id == room.room_id() && m.verify().is_ok())
+            .filter(|m| m.room_id == room.room_id() && m.verify().is_ok());
+        let server_manifest_present = server_manifest.is_some();
+        let server_seq = server_manifest
+            .as_ref()
             .map(|m| m.manifest_seq)
             .unwrap_or(0);
+        let server_listed = server_manifest.as_ref().is_some_and(|m| {
+            m.trusted_devices
+                .iter()
+                .any(|d| d.device_pk == self.device_identity.device_pk)
+        });
 
         let local_listed = self.secrets.room_manifest.as_ref().is_some_and(|m| {
             m.trusted_devices
@@ -2287,7 +2399,7 @@ impl ConnectActor {
             .map(|m| m.manifest_seq)
             .unwrap_or(0);
 
-        let register = if !local_listed {
+        let register = if !local_listed || (server_manifest_present && !server_listed) {
             room.sign_register_device(
                 self.device_identity.device_pk,
                 cert.clone(),
@@ -2591,7 +2703,7 @@ impl ConnectActor {
             device_identity: self.device_identity.clone(),
             device_cert: cert.clone(),
             device_name: self.config.device_name.clone(),
-            device_kind: current_device_kind(),
+            device_kind: self.device_kind,
             capabilities: DeviceCapabilities::default(),
             last_playback_epoch: self.playback_epoch(),
             expected_relay_pk,
@@ -2645,7 +2757,7 @@ impl ConnectActor {
                     vec![TrustedDeviceEntry {
                         device_pk: self.device_identity.device_pk,
                         device_name: self.config.device_name.clone(),
-                        device_kind: current_device_kind(),
+                        device_kind: self.device_kind,
                         cert: c.clone(),
                         added_at_ms: now_ms,
                     }],
@@ -2812,7 +2924,7 @@ impl ConnectActor {
             .with_persist_tofu_to_disk(self.persist_to_disk);
         let device = self.device_identity.clone();
         let name = self.config.device_name.clone();
-        let kind = current_device_kind();
+        let kind = self.device_kind;
         let internal_tx = self.internal_tx.clone();
         tokio::spawn(async move {
             let res = ws_transport
@@ -3094,6 +3206,45 @@ fn build_snapshot(ctx: &SnapshotBuildCtx<'_>) -> ConnectUiSnapshot {
         spake2_code: ctx.spake2_code.map(str::to_string),
         spake2_expires_at_ms: ctx.spake2_expires_at_ms,
         last_error: ctx.last_error.map(str::to_string),
+    }
+}
+
+fn should_adopt_equal_seq_manifest(
+    local: Option<&RoomManifest>,
+    incoming: &RoomManifest,
+    self_pk: PubKey32,
+) -> bool {
+    let Some(local_m) = local else {
+        return true;
+    };
+    if incoming.manifest_seq != local_m.manifest_seq {
+        return incoming.manifest_seq > local_m.manifest_seq;
+    }
+    if incoming.is_revoked(&self_pk) && !local_m.is_revoked(&self_pk) {
+        return true;
+    }
+    let incoming_has_self = incoming
+        .trusted_devices
+        .iter()
+        .any(|d| d.device_pk == self_pk);
+    if incoming_has_self {
+        return false;
+    }
+    match incoming
+        .trusted_devices
+        .len()
+        .cmp(&local_m.trusted_devices.len())
+    {
+        std::cmp::Ordering::Greater => true,
+        std::cmp::Ordering::Less => false,
+        std::cmp::Ordering::Equal => {
+            let inc_min = incoming.trusted_devices.iter().map(|d| d.device_pk).min();
+            let loc_min = local_m.trusted_devices.iter().map(|d| d.device_pk).min();
+            match (inc_min, loc_min) {
+                (Some(a), Some(b)) if a != b => a < b,
+                _ => incoming.room_sig.0 < local_m.room_sig.0,
+            }
+        }
     }
 }
 
@@ -4040,5 +4191,254 @@ mod tests {
         assert_eq!(*unwrapped.key, *gk2.key);
 
         engine_a.shutdown();
+    }
+
+    #[tokio::test]
+    async fn connect_engine_options_speaker_kind_and_sleep_and_shutdown_delivers_device_sleep() {
+        let relay = noctune_relay::spawn_relay(noctune_relay::RelayConfig {
+            listen_addr: "127.0.0.1:0".to_string(),
+            public_url: "ws://127.0.0.1:0/v1/ws".to_string(),
+            max_conns_per_ip: 128,
+            handshake_burst: 256,
+            handshake_refill_per_sec: 256.0,
+            ..noctune_relay::RelayConfig::default()
+        })
+        .await
+        .expect("spawn_relay");
+
+        let room = RoomIdentity::generate().expect("room");
+        let peer_id = DeviceIdentity::generate().expect("peer id");
+        let spk_id_obj = DeviceIdentity::generate().expect("spk id");
+        let now_ms = Utc::now().timestamp_millis();
+        let peer_cert = room.sign_device_cert(peer_id.device_pk, now_ms).expect("peer cert");
+        let spk_cert = room.sign_device_cert(spk_id_obj.device_pk, now_ms).expect("spk cert");
+        let gk = room.initial_group_key().expect("gk");
+        let manifest = RoomManifest::new_signed(
+            &room,
+            vec![
+                TrustedDeviceEntry {
+                    device_pk: peer_id.device_pk,
+                    device_name: "Peer Desktop".to_string(),
+                    device_kind: DeviceKind::Desktop,
+                    cert: peer_cert.clone(),
+                    added_at_ms: now_ms,
+                },
+                TrustedDeviceEntry {
+                    device_pk: spk_id_obj.device_pk,
+                    device_name: "Living Room Speaker".to_string(),
+                    device_kind: DeviceKind::Speaker,
+                    cert: spk_cert.clone(),
+                    added_at_ms: now_ms,
+                },
+            ],
+            now_ms,
+        )
+        .expect("manifest");
+
+        let mut peer_secrets = ConnectSecretsBlob::default();
+        peer_secrets.device_identity = StoredDeviceIdentity::from_device_identity(&peer_id);
+        peer_secrets.set_room_secret(room.room_secret());
+        peer_secrets.device_cert = Some(peer_cert);
+        peer_secrets.upsert_group_key(gk.key_epoch, &gk.key);
+        peer_secrets.room_manifest = Some(manifest.clone());
+        let peer_cfg = ConnectConfig {
+            enabled: true,
+            relay_mode: ConnectRelayMode::Private,
+            private_relay_url: relay.http_url().to_string(),
+            device_name: "Peer Desktop".to_string(),
+            ..Default::default()
+        };
+        let (peer_engine, mut peer_events) = ConnectEngine::start_with_options(ConnectEngineOptions {
+            config: peer_cfg,
+            secrets: peer_secrets,
+            coordinator_pk_override: Some(relay.relay_pk()),
+            persist_to_disk: false,
+            device_kind: Some(DeviceKind::Desktop),
+        });
+
+        let mut spk_secrets = ConnectSecretsBlob::default();
+        spk_secrets.device_identity = StoredDeviceIdentity::from_device_identity(&spk_id_obj);
+        spk_secrets.set_room_secret(room.room_secret());
+        spk_secrets.device_cert = Some(spk_cert);
+        spk_secrets.upsert_group_key(gk.key_epoch, &gk.key);
+        spk_secrets.room_manifest = Some(manifest);
+        let spk_cfg = ConnectConfig {
+            enabled: true,
+            relay_mode: ConnectRelayMode::Private,
+            private_relay_url: relay.http_url().to_string(),
+            device_name: "Living Room Speaker".to_string(),
+            ..Default::default()
+        };
+        let (spk_engine, mut spk_events) = ConnectEngine::start_with_options(ConnectEngineOptions {
+            config: spk_cfg,
+            secrets: spk_secrets,
+            coordinator_pk_override: Some(relay.relay_pk()),
+            persist_to_disk: false,
+            device_kind: Some(DeviceKind::Speaker),
+        });
+        let spk_id = spk_engine.self_device_id().to_string();
+
+        // Wait until peer sees the speaker online with DeviceKind::Speaker
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let snap = peer_engine.snapshot();
+                if snap.connected
+                    && snap.devices.iter().any(|d| {
+                        d.device_id == spk_id
+                            && d.online
+                            && d.device_kind == DeviceKind::Speaker
+                            && !d.is_sleeping
+                    })
+                {
+                    break;
+                }
+                if peer_events.recv().await.is_none() {
+                    panic!("peer_events closed unexpectedly");
+                }
+            }
+        })
+        .await
+        .expect("peer should see speaker online as DeviceKind::Speaker");
+
+        // Ensure speaker snapshot is connected before graceful sleep shutdown
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !spk_engine.is_connected() {
+                if spk_events.recv().await.is_none() {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("speaker connected");
+
+        // sleep_and_shutdown sends DeviceSleep, drains & closes WS, publishes disconnected snapshot
+        spk_engine.sleep_and_shutdown().await;
+        assert!(!spk_engine.is_connected());
+
+        // Peer must receive RoomPresence showing speaker offline/sleeping promptly!
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let snap = peer_engine.snapshot();
+                if let Some(dev) = snap.devices.iter().find(|d| d.device_id == spk_id)
+                    && (!dev.online || dev.is_sleeping)
+                {
+                    break;
+                }
+                if peer_events.recv().await.is_none() {
+                    panic!("peer_events closed before observing speaker sleep");
+                }
+            }
+        })
+        .await
+        .expect("peer should observe speaker offline/sleeping after sleep_and_shutdown");
+
+        peer_engine.shutdown();
+        relay.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn independent_seq1_qr_or_synckey_manifests_converge_to_both_trusted_devices() {
+        let relay = noctune_relay::spawn_relay(noctune_relay::RelayConfig {
+            listen_addr: "127.0.0.1:0".to_string(),
+            public_url: "ws://127.0.0.1:0/v1/ws".to_string(),
+            max_conns_per_ip: 128,
+            handshake_burst: 256,
+            handshake_refill_per_sec: 256.0,
+            ..noctune_relay::RelayConfig::default()
+        })
+        .await
+        .expect("spawn_relay");
+
+        let room = RoomIdentity::generate().expect("room");
+
+        // Peer A starts with only room_secret -> initializes its own seq=1 manifest containing [A]
+        let mut secrets_a = ConnectSecretsBlob::new_fresh().expect("secrets_a");
+        secrets_a.set_room_secret(room.room_secret());
+        let (engine_a, mut events_a) = ConnectEngine::start_with_options(ConnectEngineOptions {
+            config: ConnectConfig {
+                enabled: true,
+                relay_mode: ConnectRelayMode::Private,
+                private_relay_url: relay.http_url().to_string(),
+                device_name: "Desktop A".to_string(),
+                ..Default::default()
+            },
+            secrets: secrets_a,
+            coordinator_pk_override: Some(relay.relay_pk()),
+            persist_to_disk: false,
+            device_kind: Some(DeviceKind::Desktop),
+        });
+        let id_a = engine_a.self_device_id().to_string();
+
+        // Wait until A is connected and has uploaded its seq=1 manifest to the relay
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !engine_a.is_connected() {
+                if events_a.recv().await.is_none() {
+                    panic!("events_a closed");
+                }
+            }
+        })
+        .await
+        .expect("A connected");
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        // Speaker B also starts independently with only room_secret -> initializes its own seq=1
+        // manifest containing [B] (exact QR/SyncKey bootstrap tie)
+        let mut secrets_b = ConnectSecretsBlob::new_fresh().expect("secrets_b");
+        secrets_b.set_room_secret(room.room_secret());
+        let (engine_b, mut events_b) = ConnectEngine::start_with_options(ConnectEngineOptions {
+            config: ConnectConfig {
+                enabled: true,
+                relay_mode: ConnectRelayMode::Private,
+                private_relay_url: relay.http_url().to_string(),
+                device_name: "Speaker B".to_string(),
+                ..Default::default()
+            },
+            secrets: secrets_b,
+            coordinator_pk_override: Some(relay.relay_pk()),
+            persist_to_disk: false,
+            device_kind: Some(DeviceKind::Speaker),
+        });
+        let id_b = engine_b.self_device_id().to_string();
+
+        // Both engines MUST converge so trusted_devices on BOTH contains [A, B]!
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let sa = engine_a.snapshot();
+                let sb = engine_b.snapshot();
+                let a_has_both = sa.trusted_devices.iter().any(|d| d.device_id == id_a)
+                    && sa.trusted_devices.iter().any(|d| d.device_id == id_b);
+                let b_has_both = sb.trusted_devices.iter().any(|d| d.device_id == id_a)
+                    && sb.trusted_devices.iter().any(|d| d.device_id == id_b);
+                if a_has_both && b_has_both {
+                    break;
+                }
+                tokio::select! {
+                    ev = events_a.recv() => {
+                        if ev.is_none() { panic!("events_a closed"); }
+                    }
+                    ev = events_b.recv() => {
+                        if ev.is_none() { panic!("events_b closed"); }
+                    }
+                }
+            }
+        })
+        .await
+        .expect("both devices must converge into trusted_devices after seq=1 tie");
+
+        // Also verify Speaker B appears with DeviceKind::Speaker in A's trusted_devices
+        let sa = engine_a.snapshot();
+        let sb = engine_b.snapshot();
+        assert_eq!(sa.trusted_devices.len(), 2);
+        assert_eq!(sb.trusted_devices.len(), 2);
+        let b_in_a = sa
+            .trusted_devices
+            .iter()
+            .find(|d| d.device_id == id_b)
+            .expect("B in A trusted_devices");
+        assert_eq!(b_in_a.device_kind, DeviceKind::Speaker);
+
+        engine_a.shutdown();
+        engine_b.shutdown();
+        relay.shutdown().await;
     }
 }

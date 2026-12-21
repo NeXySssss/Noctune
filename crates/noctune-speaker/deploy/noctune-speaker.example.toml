@@ -1,0 +1,40 @@
+# Noctune Speaker Configuration
+#
+# Copy to /etc/noctune-speaker/noctune-speaker.toml before starting the service.
+
+# Speaker display name in Noctune Connect.
+# Leave commented out to keep the device name saved by `noctune-speaker pair`;
+# uncommenting `name` overrides the persisted Connect device name on `run`.
+# name = "Noctune Speaker"
+
+# Audio output device name from `noctune-speaker devices`, or "default"
+audio_device = "default"
+
+# Preferred local quality: "lossless", "high", "standard", or "low"
+# Never overwritten by 2PC transfer from phone/desktop.
+quality = "lossless"
+
+# Initial volume (0-100, optional; defaults to 70, clamped to max_volume)
+volume = 70
+
+# Hard volume ceiling (1-100) enforced on both local and remote SetVolume commands
+max_volume = 100
+
+# Seconds of pause/idle before releasing ALSA/PipeWire device (0 = keep open)
+idle_release_secs = 30
+
+# Rolling stream cache size in MiB
+cache_mb = 300
+
+# Optional overrides for directories
+# cache_dir = "/var/cache/noctune-speaker"
+# data_dir = "/var/lib/noctune-speaker"
+
+# Relay mode: "official", "community", or "private".
+# Leave commented out so `run --config` preserves the relay mode & URL saved by
+# `noctune-speaker pair` (for example, when pairing via `--qr` to a private relay);
+# uncommenting `relay_mode` or `relay_url` overrides what `pair` saved.
+# relay_mode = "official"
+
+# Custom relay URL (used when relay_mode = "private", or custom coordinator)
+# relay_url = "https://noctune.advansednx.ru"

@@ -21,7 +21,7 @@ use crate::widgets::touch_pad::{contact, tapped};
 use makepad_widgets::makepad_platform::event::DigitId;
 use makepad_widgets::*;
 use noctune_api::{AudioQuality, Track};
-use noctune_core::{JamRole, PlayerCore};
+use noctune_core::{DeviceKind, JamRole, PlayerCore};
 use std::sync::Arc;
 
 #[derive(Default)]
@@ -1148,22 +1148,22 @@ script_mod! {
                                 draw_text.text_style: theme.font_code{font_size: 8.25}
                             }
 
-                            connect_dev_0 := mod.widgets.SheetActionRow{ visible: false height: 52 row_shell.row_body.icon +: { mod.widgets.IconDevices{ width: 18 height: 18 } } }
-                            connect_dev_1 := mod.widgets.SheetActionRow{ visible: false height: 52 row_shell.row_body.icon +: { mod.widgets.IconDevices{ width: 18 height: 18 } } }
-                            connect_dev_2 := mod.widgets.SheetActionRow{ visible: false height: 52 row_shell.row_body.icon +: { mod.widgets.IconDevices{ width: 18 height: 18 } } }
-                            connect_dev_3 := mod.widgets.SheetActionRow{ visible: false height: 52 row_shell.row_body.icon +: { mod.widgets.IconDevices{ width: 18 height: 18 } } }
-                            connect_dev_4 := mod.widgets.SheetActionRow{ visible: false height: 52 row_shell.row_body.icon +: { mod.widgets.IconDevices{ width: 18 height: 18 } } }
-                            connect_dev_5 := mod.widgets.SheetActionRow{ visible: false height: 52 row_shell.row_body.icon +: { mod.widgets.IconDevices{ width: 18 height: 18 } } }
-                            connect_dev_6 := mod.widgets.SheetActionRow{ visible: false height: 52 row_shell.row_body.icon +: { mod.widgets.IconDevices{ width: 18 height: 18 } } }
-                            connect_dev_7 := mod.widgets.SheetActionRow{ visible: false height: 52 row_shell.row_body.icon +: { mod.widgets.IconDevices{ width: 18 height: 18 } } }
-                            connect_dev_8 := mod.widgets.SheetActionRow{ visible: false height: 52 row_shell.row_body.icon +: { mod.widgets.IconDevices{ width: 18 height: 18 } } }
-                            connect_dev_9 := mod.widgets.SheetActionRow{ visible: false height: 52 row_shell.row_body.icon +: { mod.widgets.IconDevices{ width: 18 height: 18 } } }
-                            connect_dev_10 := mod.widgets.SheetActionRow{ visible: false height: 52 row_shell.row_body.icon +: { mod.widgets.IconDevices{ width: 18 height: 18 } } }
-                            connect_dev_11 := mod.widgets.SheetActionRow{ visible: false height: 52 row_shell.row_body.icon +: { mod.widgets.IconDevices{ width: 18 height: 18 } } }
-                            connect_dev_12 := mod.widgets.SheetActionRow{ visible: false height: 52 row_shell.row_body.icon +: { mod.widgets.IconDevices{ width: 18 height: 18 } } }
-                            connect_dev_13 := mod.widgets.SheetActionRow{ visible: false height: 52 row_shell.row_body.icon +: { mod.widgets.IconDevices{ width: 18 height: 18 } } }
-                            connect_dev_14 := mod.widgets.SheetActionRow{ visible: false height: 52 row_shell.row_body.icon +: { mod.widgets.IconDevices{ width: 18 height: 18 } } }
-                            connect_dev_15 := mod.widgets.SheetActionRow{ visible: false height: 52 row_shell.row_body.icon +: { mod.widgets.IconDevices{ width: 18 height: 18 } } }
+                            connect_dev_0 := mod.widgets.SheetActionRow{ visible: false height: 52 row_shell.row_body.icon +: { icon_default := View{ visible: true width: Fit height: Fit mod.widgets.IconDevices{ width: 18 height: 18 } } icon_speaker := View{ visible: false width: Fit height: Fit mod.widgets.IconSpeaker{ width: 18 height: 18 } } } }
+                            connect_dev_1 := mod.widgets.SheetActionRow{ visible: false height: 52 row_shell.row_body.icon +: { icon_default := View{ visible: true width: Fit height: Fit mod.widgets.IconDevices{ width: 18 height: 18 } } icon_speaker := View{ visible: false width: Fit height: Fit mod.widgets.IconSpeaker{ width: 18 height: 18 } } } }
+                            connect_dev_2 := mod.widgets.SheetActionRow{ visible: false height: 52 row_shell.row_body.icon +: { icon_default := View{ visible: true width: Fit height: Fit mod.widgets.IconDevices{ width: 18 height: 18 } } icon_speaker := View{ visible: false width: Fit height: Fit mod.widgets.IconSpeaker{ width: 18 height: 18 } } } }
+                            connect_dev_3 := mod.widgets.SheetActionRow{ visible: false height: 52 row_shell.row_body.icon +: { icon_default := View{ visible: true width: Fit height: Fit mod.widgets.IconDevices{ width: 18 height: 18 } } icon_speaker := View{ visible: false width: Fit height: Fit mod.widgets.IconSpeaker{ width: 18 height: 18 } } } }
+                            connect_dev_4 := mod.widgets.SheetActionRow{ visible: false height: 52 row_shell.row_body.icon +: { icon_default := View{ visible: true width: Fit height: Fit mod.widgets.IconDevices{ width: 18 height: 18 } } icon_speaker := View{ visible: false width: Fit height: Fit mod.widgets.IconSpeaker{ width: 18 height: 18 } } } }
+                            connect_dev_5 := mod.widgets.SheetActionRow{ visible: false height: 52 row_shell.row_body.icon +: { icon_default := View{ visible: true width: Fit height: Fit mod.widgets.IconDevices{ width: 18 height: 18 } } icon_speaker := View{ visible: false width: Fit height: Fit mod.widgets.IconSpeaker{ width: 18 height: 18 } } } }
+                            connect_dev_6 := mod.widgets.SheetActionRow{ visible: false height: 52 row_shell.row_body.icon +: { icon_default := View{ visible: true width: Fit height: Fit mod.widgets.IconDevices{ width: 18 height: 18 } } icon_speaker := View{ visible: false width: Fit height: Fit mod.widgets.IconSpeaker{ width: 18 height: 18 } } } }
+                            connect_dev_7 := mod.widgets.SheetActionRow{ visible: false height: 52 row_shell.row_body.icon +: { icon_default := View{ visible: true width: Fit height: Fit mod.widgets.IconDevices{ width: 18 height: 18 } } icon_speaker := View{ visible: false width: Fit height: Fit mod.widgets.IconSpeaker{ width: 18 height: 18 } } } }
+                            connect_dev_8 := mod.widgets.SheetActionRow{ visible: false height: 52 row_shell.row_body.icon +: { icon_default := View{ visible: true width: Fit height: Fit mod.widgets.IconDevices{ width: 18 height: 18 } } icon_speaker := View{ visible: false width: Fit height: Fit mod.widgets.IconSpeaker{ width: 18 height: 18 } } } }
+                            connect_dev_9 := mod.widgets.SheetActionRow{ visible: false height: 52 row_shell.row_body.icon +: { icon_default := View{ visible: true width: Fit height: Fit mod.widgets.IconDevices{ width: 18 height: 18 } } icon_speaker := View{ visible: false width: Fit height: Fit mod.widgets.IconSpeaker{ width: 18 height: 18 } } } }
+                            connect_dev_10 := mod.widgets.SheetActionRow{ visible: false height: 52 row_shell.row_body.icon +: { icon_default := View{ visible: true width: Fit height: Fit mod.widgets.IconDevices{ width: 18 height: 18 } } icon_speaker := View{ visible: false width: Fit height: Fit mod.widgets.IconSpeaker{ width: 18 height: 18 } } } }
+                            connect_dev_11 := mod.widgets.SheetActionRow{ visible: false height: 52 row_shell.row_body.icon +: { icon_default := View{ visible: true width: Fit height: Fit mod.widgets.IconDevices{ width: 18 height: 18 } } icon_speaker := View{ visible: false width: Fit height: Fit mod.widgets.IconSpeaker{ width: 18 height: 18 } } } }
+                            connect_dev_12 := mod.widgets.SheetActionRow{ visible: false height: 52 row_shell.row_body.icon +: { icon_default := View{ visible: true width: Fit height: Fit mod.widgets.IconDevices{ width: 18 height: 18 } } icon_speaker := View{ visible: false width: Fit height: Fit mod.widgets.IconSpeaker{ width: 18 height: 18 } } } }
+                            connect_dev_13 := mod.widgets.SheetActionRow{ visible: false height: 52 row_shell.row_body.icon +: { icon_default := View{ visible: true width: Fit height: Fit mod.widgets.IconDevices{ width: 18 height: 18 } } icon_speaker := View{ visible: false width: Fit height: Fit mod.widgets.IconSpeaker{ width: 18 height: 18 } } } }
+                            connect_dev_14 := mod.widgets.SheetActionRow{ visible: false height: 52 row_shell.row_body.icon +: { icon_default := View{ visible: true width: Fit height: Fit mod.widgets.IconDevices{ width: 18 height: 18 } } icon_speaker := View{ visible: false width: Fit height: Fit mod.widgets.IconSpeaker{ width: 18 height: 18 } } } }
+                            connect_dev_15 := mod.widgets.SheetActionRow{ visible: false height: 52 row_shell.row_body.icon +: { icon_default := View{ visible: true width: Fit height: Fit mod.widgets.IconDevices{ width: 18 height: 18 } } icon_speaker := View{ visible: false width: Fit height: Fit mod.widgets.IconSpeaker{ width: 18 height: 18 } } } }
 
                             connect_empty_note := Note{
                                 padding: Inset{top: 2 bottom: 2}
@@ -2351,6 +2351,9 @@ fn sync_connect_sheet(
             if let Some(dev) = c.devices.get(idx) {
                 shown += 1;
                 row.set_visible(cx, true);
+                let is_speaker = dev.device_kind == DeviceKind::Speaker;
+                row.view(cx, ids!(icon_speaker)).set_visible(cx, is_speaker);
+                row.view(cx, ids!(icon_default)).set_visible(cx, !is_speaker);
                 row.label(cx, ids!(label)).set_text(cx, &dev.device_name);
                 let meta_txt = if dev.is_active {
                     if dev.is_self {
@@ -3499,5 +3502,81 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[test]
+    fn monolith_connect_sheet_renders_speaker_icon_and_label() {
+        let _guard = crate::state::snapshot_test_guard();
+        render_snapshot().write().reduce_motion = true;
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.init_cx_os();
+        cx.freeze_font_set();
+        let ui = cx.with_vm(|vm| {
+            crate::makepad_widgets::script_mod(vm);
+            crate::widgets::script_mod(vm);
+            crate::screens::script_mod(vm);
+            let value = script_eval!(vm, {
+                mod.widgets.View{
+                    connect_sheet := mod.widgets.ConnectSheet{}
+                }
+            });
+            WidgetRef::script_from_value(vm, value)
+        });
+
+        let mut state = MobileState::default();
+        state.apply_palette("amber", "monolith");
+        state.connect.enabled = true;
+        state.connect.connected = true;
+        state.connect.devices = vec![
+            crate::state::ConnectDeviceUiItem {
+                device_id: "dev-desk".into(),
+                device_name: "Studio PC".into(),
+                device_kind: DeviceKind::Desktop,
+                device_kind_label: DeviceKind::Desktop.label_ru(),
+                is_self: false,
+                is_active: false,
+                is_sleeping: false,
+                volume: 0.7,
+                muted: false,
+            },
+            crate::state::ConnectDeviceUiItem {
+                device_id: "dev-spk".into(),
+                device_name: "Гостиная".into(),
+                device_kind: DeviceKind::Speaker,
+                device_kind_label: DeviceKind::Speaker.label_ru(),
+                is_self: false,
+                is_active: true,
+                is_sleeping: false,
+                volume: 0.6,
+                muted: false,
+            },
+        ];
+
+        let mut driver = SheetDriver::default();
+        open_connect_sheet(
+            &ui,
+            &mut cx,
+            &mut state,
+            &mut driver,
+            ConnectSheetMode::Devices,
+            None,
+        );
+        apply_palette(&ui, &mut cx, &state.palette);
+        sync(&ui, &mut cx, &state, None);
+
+        let dev0 = ui.widget(&cx, ids!(connect_dev_0));
+        assert!(dev0.visible());
+        assert!(dev0.view(&cx, ids!(icon_default)).visible());
+        assert!(!dev0.view(&cx, ids!(icon_speaker)).visible());
+        assert_eq!(dev0.label(&cx, ids!(meta)).text(), "ПК · Перенести");
+
+        let dev1 = ui.widget(&cx, ids!(connect_dev_1));
+        assert!(dev1.visible());
+        assert!(!dev1.view(&cx, ids!(icon_default)).visible());
+        assert!(dev1.view(&cx, ids!(icon_speaker)).visible());
+        assert_eq!(dev1.label(&cx, ids!(label)).text(), "Гостиная");
+        assert_eq!(dev1.label(&cx, ids!(meta)).text(), "Колонка · Играет");
+        render_snapshot().write().reduce_motion = false;
     }
 }

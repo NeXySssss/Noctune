@@ -1,0 +1,550 @@
+use anyhow::{Context, Result, bail};
+use clap::ValueEnum;
+use noctune_api::AudioQuality;
+use noctune_cache::{
+    ConnectRelayMode, cache_dir as default_cache_dir, connect_config_path, connect_secrets_path,
+    normalize_relay_http_base, settings::sync_config_path,
+};
+use serde::{Deserialize, Deserializer, Serialize};
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+
+pub const DEFAULT_SPEAKER_NAME: &str = "Noctune Speaker";
+pub const DEFAULT_VOLUME_PCT: u8 = 70;
+pub const DEFAULT_MAX_VOLUME_PCT: u8 = 100;
+pub const DEFAULT_IDLE_RELEASE_SECS: u64 = 30;
+pub const DEFAULT_CACHE_MB: u64 = 300;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SpeakerQuality {
+    #[default]
+    Lossless,
+    High,
+    Standard,
+    Low,
+}
+
+impl SpeakerQuality {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Lossless => "lossless",
+            Self::High => "high",
+            Self::Standard => "standard",
+            Self::Low => "low",
+        }
+    }
+
+    pub fn to_audio_quality(self) -> AudioQuality {
+        match self {
+            Self::Lossless => AudioQuality::Lossless,
+            Self::High => AudioQuality::High,
+            Self::Standard | Self::Low => AudioQuality::Standard,
+        }
+    }
+}
+
+impl fmt::Display for SpeakerQuality {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for SpeakerQuality {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "lossless" => Ok(Self::Lossless),
+            "high" => Ok(Self::High),
+            "standard" => Ok(Self::Standard),
+            "low" => Ok(Self::Low),
+            other => bail!("unsupported quality '{other}' (expected lossless|high|standard|low)"),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for SpeakerQuality {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        <Self as FromStr>::from_str(&raw).map_err(serde::de::Error::custom)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SpeakerRelayMode {
+    #[default]
+    Official,
+    Community,
+    Private,
+}
+
+impl SpeakerRelayMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Official => "official",
+            Self::Community => "community",
+            Self::Private => "private",
+        }
+    }
+
+    pub fn to_connect_relay_mode(self) -> ConnectRelayMode {
+        match self {
+            Self::Official => ConnectRelayMode::Official,
+            Self::Community => ConnectRelayMode::OfficialAndCommunity,
+            Self::Private => ConnectRelayMode::Private,
+        }
+    }
+
+    pub fn from_connect_relay_mode(mode: ConnectRelayMode) -> Self {
+        match mode {
+            ConnectRelayMode::Official => Self::Official,
+            ConnectRelayMode::OfficialAndCommunity => Self::Community,
+            ConnectRelayMode::Private => Self::Private,
+        }
+    }
+}
+
+impl fmt::Display for SpeakerRelayMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for SpeakerRelayMode {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "official" => Ok(Self::Official),
+            "community" | "official_and_community" => Ok(Self::Community),
+            "private" => Ok(Self::Private),
+            other => bail!("unsupported relay_mode '{other}' (expected official|community|private)"),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for SpeakerRelayMode {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        <Self as FromStr>::from_str(&raw).map_err(serde::de::Error::custom)
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct SpeakerTomlConfig {
+    pub name: Option<String>,
+    pub audio_device: Option<String>,
+    pub quality: Option<SpeakerQuality>,
+    pub volume: Option<u8>,
+    pub max_volume: Option<u8>,
+    pub idle_release_secs: Option<u64>,
+    pub cache_mb: Option<u64>,
+    pub cache_dir: Option<PathBuf>,
+    pub data_dir: Option<PathBuf>,
+    pub relay_mode: Option<SpeakerRelayMode>,
+    pub relay_url: Option<String>,
+}
+
+impl SpeakerTomlConfig {
+    pub fn load_from_path(path: &Path) -> Result<Self> {
+        let raw = std::fs::read_to_string(path)
+            .with_context(|| format!("failed to read config file {}", path.display()))?;
+        let cfg: Self = toml::from_str(&raw)
+            .with_context(|| format!("failed to parse TOML config {}", path.display()))?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if let Some(max_v) = self.max_volume
+            && !(1..=100).contains(&max_v)
+        {
+            bail!("max_volume must be in 1..=100 (got {max_v})");
+        }
+        if let Some(vol) = self.volume
+            && vol > 100
+        {
+            bail!("volume must be in 0..=100 (got {vol})");
+        }
+        if let Some(ref url) = self.relay_url
+            && !url.trim().is_empty()
+            && normalize_relay_http_base(url).is_none()
+        {
+            bail!("invalid relay_url '{url}' (expected valid http(s):// or ws(s):// URL)");
+        }
+        if self.relay_mode == Some(SpeakerRelayMode::Private) {
+            let valid_url = self
+                .relay_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .and_then(normalize_relay_http_base)
+                .is_some();
+            if !valid_url {
+                bail!("relay_mode = \"private\" requires a valid non-empty HTTP/WS relay_url");
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct RunCliOverrides {
+    pub name: Option<String>,
+    pub audio_device: Option<String>,
+    pub quality: Option<SpeakerQuality>,
+    pub volume: Option<u8>,
+    pub max_volume: Option<u8>,
+    pub idle_release_secs: Option<u64>,
+    pub cache_mb: Option<u64>,
+    pub cache_dir: Option<PathBuf>,
+    pub data_dir: Option<PathBuf>,
+    pub relay_mode: Option<SpeakerRelayMode>,
+    pub relay_url: Option<String>,
+    pub headless_audio: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedRunConfig {
+    pub name: Option<String>,
+    pub audio_device: Option<String>,
+    pub quality: SpeakerQuality,
+    pub volume: u8,
+    pub max_volume: u8,
+    pub idle_release_secs: u64,
+    pub cache_mb: u64,
+    pub cache_dir: Option<PathBuf>,
+    pub data_dir: Option<PathBuf>,
+    pub relay_mode: Option<SpeakerRelayMode>,
+    pub relay_url: Option<String>,
+    pub headless_audio: bool,
+}
+
+impl Default for ResolvedRunConfig {
+    fn default() -> Self {
+        Self {
+            name: None,
+            audio_device: None,
+            quality: SpeakerQuality::Lossless,
+            volume: DEFAULT_VOLUME_PCT,
+            max_volume: DEFAULT_MAX_VOLUME_PCT,
+            idle_release_secs: DEFAULT_IDLE_RELEASE_SECS,
+            cache_mb: DEFAULT_CACHE_MB,
+            cache_dir: None,
+            data_dir: None,
+            relay_mode: None,
+            relay_url: None,
+            headless_audio: false,
+        }
+    }
+}
+
+impl ResolvedRunConfig {
+    pub fn resolve(toml_cfg: &SpeakerTomlConfig, cli: &RunCliOverrides) -> Result<Self> {
+        let name = cli
+            .name
+            .as_deref()
+            .or(toml_cfg.name.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+
+        let audio_device = cli
+            .audio_device
+            .as_deref()
+            .or(toml_cfg.audio_device.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+
+        let quality = cli.quality.or(toml_cfg.quality).unwrap_or_default();
+
+        let max_volume = cli
+            .max_volume
+            .or(toml_cfg.max_volume)
+            .unwrap_or(DEFAULT_MAX_VOLUME_PCT);
+        if !(1..=100).contains(&max_volume) {
+            bail!("max_volume must be in 1..=100 (got {max_volume})");
+        }
+
+        let raw_volume = cli.volume.or(toml_cfg.volume).unwrap_or(DEFAULT_VOLUME_PCT);
+        if raw_volume > 100 {
+            bail!("volume must be in 0..=100 (got {raw_volume})");
+        }
+        let volume = raw_volume.min(max_volume);
+
+        let idle_release_secs = cli
+            .idle_release_secs
+            .or(toml_cfg.idle_release_secs)
+            .unwrap_or(DEFAULT_IDLE_RELEASE_SECS);
+
+        let cache_mb = cli
+            .cache_mb
+            .or(toml_cfg.cache_mb)
+            .unwrap_or(DEFAULT_CACHE_MB);
+
+        let cache_dir = cli.cache_dir.clone().or_else(|| toml_cfg.cache_dir.clone());
+        let data_dir = cli.data_dir.clone().or_else(|| toml_cfg.data_dir.clone());
+
+        let relay_mode = cli.relay_mode.or(toml_cfg.relay_mode);
+        let relay_url = cli
+            .relay_url
+            .as_deref()
+            .or(toml_cfg.relay_url.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+
+        if let Some(ref url) = relay_url
+            && normalize_relay_http_base(url).is_none()
+        {
+            bail!("invalid relay_url '{url}' (expected valid http(s):// or ws(s):// URL)");
+        }
+        if relay_mode == Some(SpeakerRelayMode::Private) && relay_url.is_none() {
+            bail!("relay_mode = \"private\" requires a valid non-empty HTTP/WS relay_url");
+        }
+
+        Ok(Self {
+            name,
+            audio_device,
+            quality,
+            volume,
+            max_volume,
+            idle_release_secs,
+            cache_mb,
+            cache_dir,
+            data_dir,
+            relay_mode,
+            relay_url,
+            headless_audio: cli.headless_audio,
+        })
+    }
+
+    pub fn initial_volume_f32(&self) -> f32 {
+        f32::from(self.volume) / 100.0
+    }
+
+    pub fn max_volume_f32(&self) -> f32 {
+        f32::from(self.max_volume) / 100.0
+    }
+
+    pub fn stream_cache_max_bytes(&self) -> u64 {
+        self.cache_mb.saturating_mul(1024 * 1024)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SpeakerPaths {
+    pub auth_json: PathBuf,
+    pub device_id_file: PathBuf,
+    pub connect_config_json: PathBuf,
+    pub connect_secrets_json: PathBuf,
+    pub sync_config_json: PathBuf,
+    pub stream_cache_dir: PathBuf,
+}
+
+impl SpeakerPaths {
+    /// Resolve storage paths. When `data_dir` is `Some(root)`, resolves all paths under `root`
+    /// without reading or mutating any process-global `OnceLock`s.
+    pub fn resolve(data_dir: Option<&Path>) -> Self {
+        if let Some(root) = data_dir {
+            let cfg = root.join("config");
+            let cache = root.join("cache");
+            Self {
+                auth_json: cfg.join("auth.json"),
+                device_id_file: cfg.join("device_id"),
+                connect_config_json: cfg.join("connect_config.json"),
+                connect_secrets_json: cfg.join("connect_secrets.json"),
+                sync_config_json: cfg.join("sync_config.json"),
+                stream_cache_dir: cache.join("stream_cache"),
+            }
+        } else {
+            let auth_json = noctune_api::auth::auth_config_path();
+            let device_id_file = auth_json
+                .parent()
+                .map(|p| p.join("device_id"))
+                .unwrap_or_else(|| PathBuf::from("device_id"));
+            Self {
+                auth_json,
+                device_id_file,
+                connect_config_json: connect_config_path(),
+                connect_secrets_json: connect_secrets_path(),
+                sync_config_json: sync_config_path(),
+                stream_cache_dir: default_cache_dir().join("stream_cache"),
+            }
+        }
+    }
+}
+
+pub fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp_name = format!(
+        ".{}.tmp.{}",
+        path.file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("private"),
+        uuid::Uuid::new_v4().simple()
+    );
+    let tmp_path = path.with_file_name(tmp_name);
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&tmp_path)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(&tmp_path, bytes)?;
+    }
+    if let Err(err) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quality_case_insensitive_and_maps_correctly() {
+        assert_eq!(
+            "LoSsLeSs".parse::<SpeakerQuality>().unwrap().to_audio_quality(),
+            AudioQuality::Lossless
+        );
+        assert_eq!(
+            "HIGH".parse::<SpeakerQuality>().unwrap().to_audio_quality(),
+            AudioQuality::High
+        );
+        assert_eq!(
+            "Standard".parse::<SpeakerQuality>().unwrap().to_audio_quality(),
+            AudioQuality::Standard
+        );
+        assert_eq!(
+            "low".parse::<SpeakerQuality>().unwrap().to_audio_quality(),
+            AudioQuality::Standard
+        );
+        assert!("ultra".parse::<SpeakerQuality>().is_err());
+
+        let parsed: SpeakerTomlConfig = toml::from_str(r#"quality = "LoW""#).unwrap();
+        assert_eq!(parsed.quality, Some(SpeakerQuality::Low));
+    }
+
+    #[test]
+    fn precedence_cli_over_toml_over_default_and_volume_clamping() {
+        let toml_cfg: SpeakerTomlConfig = toml::from_str(
+            r#"
+name = "TOML Speaker"
+audio_device = "ALSA DAC"
+quality = "high"
+volume = 90
+max_volume = 80
+idle_release_secs = 45
+cache_mb = 512
+data_dir = "/tmp/toml-data"
+relay_mode = "private"
+relay_url = "https://relay.example.com"
+"#,
+        )
+        .unwrap();
+        toml_cfg.validate().unwrap();
+
+        // No CLI overrides -> TOML wins, volume clamped to max_volume=80
+        let resolved_toml = ResolvedRunConfig::resolve(&toml_cfg, &RunCliOverrides::default()).unwrap();
+        assert_eq!(resolved_toml.name.as_deref(), Some("TOML Speaker"));
+        assert_eq!(resolved_toml.audio_device.as_deref(), Some("ALSA DAC"));
+        assert_eq!(resolved_toml.quality, SpeakerQuality::High);
+        assert_eq!(resolved_toml.max_volume, 80);
+        assert_eq!(resolved_toml.volume, 80);
+        assert_eq!(resolved_toml.idle_release_secs, 45);
+        assert_eq!(resolved_toml.cache_mb, 512);
+        assert_eq!(resolved_toml.data_dir, Some(PathBuf::from("/tmp/toml-data")));
+        assert_eq!(resolved_toml.relay_mode, Some(SpeakerRelayMode::Private));
+        assert_eq!(
+            resolved_toml.relay_url.as_deref(),
+            Some("https://relay.example.com")
+        );
+
+        // CLI overrides win over TOML
+        let cli = RunCliOverrides {
+            name: Some("CLI Speaker".into()),
+            quality: Some(SpeakerQuality::Low),
+            volume: Some(75),
+            max_volume: Some(60),
+            idle_release_secs: Some(0),
+            data_dir: Some(PathBuf::from("/tmp/cli-data")),
+            relay_mode: Some(SpeakerRelayMode::Official),
+            ..Default::default()
+        };
+        let resolved_cli = ResolvedRunConfig::resolve(&toml_cfg, &cli).unwrap();
+        assert_eq!(resolved_cli.name.as_deref(), Some("CLI Speaker"));
+        assert_eq!(resolved_cli.quality, SpeakerQuality::Low);
+        assert_eq!(resolved_cli.max_volume, 60);
+        assert_eq!(resolved_cli.volume, 60);
+        assert_eq!(resolved_cli.idle_release_secs, 0);
+        assert_eq!(resolved_cli.data_dir, Some(PathBuf::from("/tmp/cli-data")));
+        assert_eq!(resolved_cli.relay_mode, Some(SpeakerRelayMode::Official));
+
+        // Defaults when neither TOML nor CLI sets volume: defaults to 70, clamped to max_volume
+        let empty = SpeakerTomlConfig::default();
+        let def_cfg = ResolvedRunConfig::resolve(&empty, &RunCliOverrides::default()).unwrap();
+        assert_eq!(def_cfg.volume, 70);
+        assert_eq!(def_cfg.max_volume, 100);
+        assert_eq!(def_cfg.idle_release_secs, 30);
+        assert_eq!(def_cfg.cache_mb, 300);
+        assert_eq!(def_cfg.quality, SpeakerQuality::Lossless);
+
+        let low_ceil = ResolvedRunConfig::resolve(
+            &empty,
+            &RunCliOverrides {
+                max_volume: Some(50),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(low_ceil.volume, 50);
+    }
+
+    #[test]
+    fn validation_rejects_bad_volume_and_private_without_url() {
+        let bad_max: SpeakerTomlConfig = toml::from_str("max_volume = 0").unwrap();
+        assert!(bad_max.validate().is_err());
+
+        let bad_max_hi: SpeakerTomlConfig = toml::from_str("max_volume = 101").unwrap();
+        assert!(bad_max_hi.validate().is_err());
+
+        let bad_vol: SpeakerTomlConfig = toml::from_str("volume = 101").unwrap();
+        assert!(bad_vol.validate().is_err());
+
+        let priv_missing: SpeakerTomlConfig = toml::from_str(r#"relay_mode = "private""#).unwrap();
+        assert!(priv_missing.validate().is_err());
+
+        let priv_bad_url: SpeakerTomlConfig =
+            toml::from_str("relay_mode = \"private\"\nrelay_url = \"ftp://bad\"").unwrap();
+        assert!(priv_bad_url.validate().is_err());
+
+        let priv_ok: SpeakerTomlConfig =
+            toml::from_str("relay_mode = \"private\"\nrelay_url = \"ws://127.0.0.1:8787/v1/ws\"")
+                .unwrap();
+        assert!(priv_ok.validate().is_ok());
+    }
+}
