@@ -30,6 +30,7 @@ noctune-audio = { path = "../noctune-audio" }
 noctune-cache = { path = "../noctune-cache" }
 noctune-os-media = { path = "../noctune-os-media" }
 noctune-core = { path = "../noctune-core" }
+noctune-glass = { path = "../noctune-glass" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 gpui_platform = { version = "0.3.0", features = ["wayland"] }

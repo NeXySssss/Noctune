@@ -198,25 +198,31 @@ script_mod! {
                 press_pad := mod.widgets.TouchPad{ a11y_name: "Свернуть плеер" }
             }
             View{
-                width: Fill height: 24
+                width: Fill height: 48
                 padding: Inset{left: 4 right: 4}
                 align: Center
-                np_quality_pill := View{
-                    width: Fit height: 24
-                    flow: Right spacing: 6
-                    align: Center
-                    np_quality_dot := RoundedView{
-                        width: 5 height: 5
-                        draw_bg.color: #x38d9a9
-                        draw_bg.border_radius: 1.25
+                clip_x: true
+                np_quality_pill := TabItem{
+                    width: Fit height: 48
+                    pill := View{
+                        width: Fit height: 24
+                        padding: Inset{left: 6 right: 6}
+                        flow: Right spacing: 6
+                        align: Center
+                        np_quality_dot := RoundedView{
+                            width: 5 height: 5
+                            draw_bg.color: #x38d9a9
+                            draw_bg.border_radius: 1.25
+                        }
+                        np_quality_label := Label{
+                            width: Fit padding: 0
+                            max_lines: 1 text_overflow: Ellipsis
+                            text: "FLAC"
+                            draw_text.color: #x9c9891
+                            draw_text.text_style: theme.font_code{font_size: 8.25}
+                        }
                     }
-                    np_quality_label := Label{
-                        width: Fit padding: 0
-                        max_lines: 1 text_overflow: Ellipsis
-                        text: "FLAC"
-                        draw_text.color: #x9c9891
-                        draw_text.text_style: theme.font_code{font_size: 8.25}
-                    }
+                    press_pad := mod.widgets.TouchPad{ width: Fill height: Fill a11y_name: "Источник и версии с YouTube" }
                 }
             }
             np_eq := TabItem{
@@ -827,8 +833,66 @@ pub(crate) fn format_np_quality(badge: &str) -> String {
     }
 }
 
+pub(crate) fn format_np_quality_pill(st: &PlayerUiState) -> (String, bool, bool) {
+    let base_qual = if st.quality_badge.is_empty() {
+        "Аудио".to_owned()
+    } else {
+        format_np_quality(&st.quality_badge)
+    };
+    let unc_badge = st
+        .current_track_uncensor_badge
+        .as_deref()
+        .filter(|b| !b.trim().is_empty());
+    let is_local_unc = unc_badge.is_some_and(|b| b.eq_ignore_ascii_case("LOCAL"));
+    let is_yt = st.current_playback_origin.is_youtube()
+        || st.current_track.as_ref().is_some_and(|t| t.is_youtube())
+        || unc_badge.is_some_and(|b| b.to_ascii_uppercase().contains("YT"));
+    let origin_badge = if st.current_playback_origin.is_youtube() {
+        Some(st.current_playback_origin.badge())
+    } else if st.current_track.as_ref().is_some_and(|t| t.is_youtube()) {
+        Some("YT")
+    } else {
+        None
+    };
+
+    let text = match unc_badge {
+        Some(b) => {
+            let compact = crate::uncensor_ui::uncensor_compact_pill_tag(b);
+            if base_qual.eq_ignore_ascii_case(compact)
+                || base_qual.eq_ignore_ascii_case("MANIFEST")
+                || base_qual.eq_ignore_ascii_case("LOCAL")
+                || base_qual == "Аудио"
+            {
+                crate::uncensor_ui::uncensor_short_badge(b).to_owned()
+            } else {
+                format!("{base_qual} · {compact}")
+            }
+        }
+        None => match origin_badge {
+            Some(ob) => {
+                if base_qual == "Аудио" || base_qual.eq_ignore_ascii_case(ob) {
+                    ob.to_owned()
+                } else if base_qual.to_ascii_uppercase().contains("YT") {
+                    if ob != "YT" && !base_qual.to_ascii_uppercase().contains(ob) {
+                        format!("{ob} · {}", base_qual.trim_start_matches("YT · "))
+                    } else {
+                        base_qual.clone()
+                    }
+                } else {
+                    format!("{ob} · {base_qual}")
+                }
+            }
+            None => base_qual.clone(),
+        },
+    };
+
+    let is_mint = !is_yt && (base_qual.to_ascii_uppercase().contains("FLAC") || is_local_unc);
+    let is_accent = is_yt || (unc_badge.is_some() && !is_local_unc);
+    (text, is_mint, is_accent)
+}
+
 pub fn format_np_source(st: &PlayerUiState, saved: bool) -> String {
-    let mut parts: Vec<&'static str> = Vec::with_capacity(3);
+    let mut parts: Vec<&'static str> = Vec::with_capacity(4);
     if st.wave_generative_active {
         parts.push("НЕЙРОМУЗЫКА");
     } else if st.wave_active {
@@ -847,6 +911,12 @@ pub fn format_np_source(st: &PlayerUiState, saved: bool) -> String {
         .filter(|b| !b.trim().is_empty())
     {
         parts.push(crate::uncensor_ui::uncensor_source_badge(badge));
+    } else if st.current_playback_origin.is_youtube() {
+        parts.push(crate::uncensor_ui::uncensor_source_badge(
+            st.current_playback_origin.badge(),
+        ));
+    } else if st.current_track.as_ref().is_some_and(|t| t.is_youtube()) {
+        parts.push("YOUTUBE");
     }
     parts.join(" · ")
 }
@@ -1321,13 +1391,47 @@ pub(crate) fn request_lyrics(
     let client = core.client();
     let core_for_la = Arc::clone(core);
     runtime::spawn(async move {
-        let lyrics = match client {
-            Some(client) => client.get_lyrics(&track_id).await.ok(),
-            None => None,
+        let lyrics = if let Some(lyr) = core_for_la.cached_live_lyrics_for(&track_id) {
+            Some(lyr)
+        } else if let Some(client) = client {
+            let mut cached_after_load = None;
+            let target_id = if let Some(vid) = track_id.strip_prefix(noctune_api::YT_ID_PREFIX) {
+                if let Some(link) = core_for_la.cache().get_canonical_link_for_yt(vid) {
+                    Some(link.ym_track_id)
+                } else {
+                    // Cold-cache Cross-Karaoke: let PlayerCore resolve, cache & fetch lyrics once.
+                    core_for_la.load_lyrics(track_id.clone()).await;
+                    cached_after_load = core_for_la.cached_live_lyrics_for(&track_id);
+                    if cached_after_load.is_some() {
+                        None
+                    } else {
+                        core_for_la
+                            .cache()
+                            .get_canonical_link_for_yt(vid)
+                            .map(|link| link.ym_track_id)
+                    }
+                }
+            } else {
+                Some(track_id.clone())
+            };
+            if cached_after_load.is_some() {
+                cached_after_load
+            } else {
+                let fetched = match target_id {
+                    Some(id) => client.get_lyrics(&id).await.ok().map(|mut lyr| {
+                        lyr.track_id = track_id.clone();
+                        lyr
+                    }),
+                    None => None,
+                };
+                if let Some(ref lyr) = fetched {
+                    core_for_la.cache_live_lyrics(lyr.clone());
+                }
+                fetched
+            }
+        } else {
+            None
         };
-        if let Some(ref lyr) = lyrics {
-            core_for_la.cache_live_lyrics(lyr.clone());
-        }
         let _ = send.send(lyrics);
         runtime::notify_ui();
     });
@@ -1804,15 +1908,22 @@ pub(crate) fn sync(
         };
         ui.label(cx, ids!(mini_current.mini_title))
             .set_text(cx, &mini_title);
+        let artist_line = if st.current_playback_origin.is_youtube() {
+            format!("{} · {}", st.current_playback_origin.badge(), tr.artist_names())
+        } else if tr.is_youtube() {
+            format!("YT · {}", tr.artist_names())
+        } else {
+            tr.artist_names()
+        };
         let mini_artist = if state.connect.is_remote {
             let dev = if state.connect.active_device_name.trim().is_empty() {
                 "другом устройстве"
             } else {
                 state.connect.active_device_name.as_str()
             };
-            format!("На {dev} · {}", tr.artist_names())
+            format!("На {dev} · {artist_line}")
         } else {
-            tr.artist_names()
+            artist_line
         };
         ui.label(cx, ids!(mini_current.mini_artist))
             .set_text(cx, &mini_artist);
@@ -1852,34 +1963,14 @@ pub(crate) fn sync(
         ui.view(cx, ids!(np_rep_on)).set_visible(cx, rep_on);
         ui.view(cx, ids!(np_rep_dot)).set_visible(cx, rep_on);
 
-        let qual = format_np_quality(&st.quality_badge);
-        let unc_badge = st
-            .current_track_uncensor_badge
-            .as_deref()
-            .filter(|b| !b.trim().is_empty());
-        let is_local_unc = unc_badge.is_some_and(|b| b.eq_ignore_ascii_case("LOCAL"));
-        let is_lossless = qual.to_ascii_uppercase().contains("FLAC") || is_local_unc;
-        let qual_display = match unc_badge {
-            Some(b) => {
-                let compact = crate::uncensor_ui::uncensor_compact_pill_tag(b);
-                if qual.eq_ignore_ascii_case(compact)
-                    || qual.eq_ignore_ascii_case("MANIFEST")
-                    || qual.eq_ignore_ascii_case("LOCAL")
-                {
-                    crate::uncensor_ui::uncensor_short_badge(b).to_owned()
-                } else {
-                    format!("{qual} · {compact}")
-                }
-            }
-            None => qual,
-        };
+        let (qual_display, is_mint, is_accent) = format_np_quality_pill(&st);
         ui.label(cx, ids!(np_quality_label))
             .set_text(cx, &qual_display);
         let palette = render_snapshot().read().palette;
         tint(
             cx,
             ui.widget(cx, ids!(np_quality_dot)),
-            if is_lossless {
+            if is_mint {
                 palette.mint
             } else {
                 palette.accent_primary
@@ -1890,9 +1981,9 @@ pub(crate) fn sync(
         src_lbl.set_text(cx, &format_np_source(&st, saved));
         src_lbl.set_text_color(
             cx,
-            if is_local_unc {
+            if is_mint && st.current_track_uncensor_badge.is_some() {
                 palette.mint
-            } else if unc_badge.is_some() {
+            } else if is_accent {
                 palette.accent_primary
             } else {
                 palette.text_muted
@@ -2171,6 +2262,17 @@ pub(crate) fn handle_actions(
     if state.now_playing_open && tapped(ui.widget(cx, ids!(np_eq)), actions, cx) {
         return vec![UiAction::SwitchPlayerRail(PlayerRailTarget::Equalizer)];
     }
+    if state.now_playing_open
+        && !state.lyrics_open
+        && tapped(ui.widget(cx, ids!(np_quality_pill)), actions, cx)
+    {
+        if let Some(core) = runtime::get_core() {
+            if let Some(track) = core.state.read().current_track.clone() {
+                return vec![UiAction::YtVersionsLoad(track)];
+            }
+        }
+        return Vec::new();
+    }
     if tapped(ui.widget(cx, ids!(btn_mini_devices)), actions, cx)
         || (state.now_playing_open && tapped(ui.widget(cx, ids!(btn_np_devices)), actions, cx))
     {
@@ -2299,8 +2401,8 @@ pub(crate) fn handle_actions(
 
 #[cfg(test)]
 mod tests {
-    use super::{format_np_quality, format_np_source, is_compact_layout};
-    use noctune_core::PlayerUiState;
+    use super::{format_np_quality, format_np_quality_pill, format_np_source, is_compact_layout};
+    use noctune_core::{PlaybackOrigin, PlayerUiState};
 
     #[test]
     fn responsive_layout_threshold_detects_portrait_and_landscape() {
@@ -2327,6 +2429,23 @@ mod tests {
         st.wave_active = false;
         st.current_track_uncensor_badge = Some("LOCAL".into());
         assert_eq!(format_np_source(&st, false), "ЛОКАЛЬНЫЙ ФАЙЛ");
+
+        st.current_track_uncensor_badge = None;
+        st.current_playback_origin = PlaybackOrigin::YtUncut;
+        st.quality_badge = "YT · OPUS".into();
+        assert_eq!(format_np_source(&st, false), "YT UNCUT");
+        assert_eq!(
+            format_np_quality_pill(&st),
+            ("YT UNCUT · OPUS".to_owned(), false, true)
+        );
+
+        st.current_playback_origin = PlaybackOrigin::YtFallback;
+        st.quality_badge.clear();
+        assert_eq!(format_np_source(&st, false), "YT FALLBACK");
+        assert_eq!(
+            format_np_quality_pill(&st),
+            ("YT FALLBACK".to_owned(), false, true)
+        );
     }
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]

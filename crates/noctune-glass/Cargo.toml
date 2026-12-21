@@ -1,0 +1,13 @@
+[package]
+name = "noctune-glass"
+version.workspace = true
+edition.workspace = true
+description = "Adaptive Liquid Glass design tokens, concentric geometry, and GPU glass elements for Noctune"
+
+[lints]
+workspace = true
+
+[dependencies]
+gpui = "0.3.0"
+noctune-cache = { path = "../noctune-cache" }
+smallvec = "1"

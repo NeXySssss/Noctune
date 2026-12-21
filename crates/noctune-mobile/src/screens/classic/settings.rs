@@ -1,10 +1,15 @@
 use super::*;
 
-const SWITCH_IDS: [&[LiveId]; 16] = [
+const SWITCH_IDS: [&[LiveId]; 21] = [
     ids!(pref_connect_enabled),
     ids!(pref_adaptive_quality),
     ids!(btn_norm_toggle),
     ids!(pref_uncensor),
+    ids!(pref_yt_enabled),
+    ids!(pref_yt_lan_client),
+    ids!(pref_yt_fallback),
+    ids!(pref_yt_uncensor),
+    ids!(pref_yt_unified_search),
     ids!(pref_motion),
     ids!(pref_ios_live_activity),
     ids!(pref_nav_labels),
@@ -19,11 +24,12 @@ const SWITCH_IDS: [&[LiveId]; 16] = [
     ids!(pref_cat),
 ];
 
-const GROUP_IDS: [&[LiveId]; 10] = [
+const GROUP_IDS: [&[LiveId]; 11] = [
     ids!(settings_group_sync),
     ids!(settings_group_connect),
     ids!(settings_group_audio),
     ids!(settings_group_uncensor),
+    ids!(settings_group_yt),
     ids!(settings_group_theme),
     ids!(settings_group_lyrics),
     ids!(settings_group_storage),
@@ -32,11 +38,12 @@ const GROUP_IDS: [&[LiveId]; 10] = [
     ids!(settings_group_bg),
 ];
 
-const HEADING_IDS: [&[LiveId]; 11] = [
+const HEADING_IDS: [&[LiveId]; 12] = [
     ids!(settings_heading_sync),
     ids!(settings_heading_connect),
     ids!(settings_heading_audio),
     ids!(settings_heading_uncensor),
+    ids!(settings_heading_yt),
     ids!(settings_heading_theme),
     ids!(settings_heading_lyrics),
     ids!(settings_heading_storage),
@@ -46,7 +53,7 @@ const HEADING_IDS: [&[LiveId]; 11] = [
     ids!(settings_heading_auto),
 ];
 
-const DIVIDER_IDS: [&[LiveId]; 27] = [
+const DIVIDER_IDS: [&[LiveId]; 34] = [
     ids!(settings_div_sync_0),
     ids!(settings_div_sync_1),
     ids!(settings_div_sync_2),
@@ -61,6 +68,13 @@ const DIVIDER_IDS: [&[LiveId]; 27] = [
     ids!(settings_div_unc_0),
     ids!(settings_div_unc_1),
     ids!(settings_div_unc_2),
+    ids!(settings_div_yt_0),
+    ids!(settings_div_yt_1),
+    ids!(settings_div_yt_2),
+    ids!(settings_div_yt_3),
+    ids!(settings_div_yt_4),
+    ids!(settings_div_yt_5),
+    ids!(settings_div_yt_6),
     ids!(settings_div_3),
     ids!(settings_div_4),
     ids!(settings_div_5),
@@ -268,6 +282,38 @@ script_mod! {
                     text: "Выключено (кэш и базы в памяти очищены)."
                 }
 
+                settings_heading_yt := ClassicSettingsHeading{text: "YouTube Music"}
+                settings_group_yt := ClassicSettingsGroup{
+                    pref_yt_enabled := ClassicTogglePreference{ row.name.text: "YouTube Music" press_pad.a11y_name: "Включить YouTube Music" }
+                    settings_div_yt_0 := SolidView{width: Fill height: 1 draw_bg.color: #x342f39}
+                    pref_yt_proxy := ClassicPreference{ row.name.text: "SOCKS5 / HTTP прокси" row.value.width: Fit row.value.text: "Нет" press_pad.a11y_name: "SOCKS5 или HTTP прокси для YouTube Music" }
+                    settings_div_yt_1 := SolidView{width: Fill height: 1 draw_bg.color: #x342f39}
+                    pref_yt_lan_client := ClassicTogglePreference{ row.name.text: "Через ПК / Колонку (LAN)" press_pad.a11y_name: "Проксировать YouTube Music через ПК или Колонку в локальной сети" }
+                    settings_div_yt_2 := SolidView{width: Fill height: 1 draw_bg.color: #x342f39}
+                    pref_yt_fallback := ClassicTogglePreference{ row.name.text: "Автозамена недоступных (YT)" press_pad.a11y_name: "Автозамена недоступных треков с YouTube Music" }
+                    settings_div_yt_3 := SolidView{width: Fill height: 1 draw_bg.color: #x342f39}
+                    pref_yt_uncensor := ClassicTogglePreference{ row.name.text: "Авто-разблокировка Uncensor (YT)" press_pad.a11y_name: "Автопоиск оригинальных версий на YouTube Music" }
+                    settings_div_yt_4 := SolidView{width: Fill height: 1 draw_bg.color: #x342f39}
+                    pref_yt_unified_search := ClassicTogglePreference{ row.name.text: "Единый поиск (ЯМ + YT)" press_pad.a11y_name: "Единый поиск по Яндекс Музыке и YouTube Music" }
+                    settings_div_yt_5 := SolidView{width: Fill height: 1 draw_bg.color: #x342f39}
+                    pref_yt_wave_mix := ClassicPreference{ row.name.text: "Доля YT в Супер-Волне" row.value.width: Fit row.value.text: "25%" press_pad.a11y_name: "Доля треков YouTube Music в Супер-Волне" }
+                    settings_div_yt_6 := SolidView{width: Fill height: 1 draw_bg.color: #x342f39}
+                    pref_yt_auth := ClassicPreference{ row.name.text: "Аккаунт YouTube (Cookie)" row.value.width: Fit row.value.text: "Гость" press_pad.a11y_name: "Аккаунт YouTube Music и cookie" }
+                }
+                View{
+                    width: Fill height: Fit
+                    padding: Inset{top: 2 bottom: 2}
+                    btn_yt_check := ClassicSubtleBtn{
+                        width: Fill height: 48
+                        content.label.text: "Проверить соединение"
+                        press_pad.a11y_name: "Проверить соединение с YouTube Music"
+                    }
+                }
+                yt_status_note := ClassicNote{
+                    max_lines: 3 text_overflow: Ellipsis
+                    text: "YT: не проверялось"
+                }
+
                 settings_heading_theme := ClassicSettingsHeading{text: "Оформление"}
                 settings_group_theme := ClassicSettingsGroup{
                     pref_interface := ClassicPreference{ row.name.text: "Интерфейс" row.value.width: Fit row.value.text: "Классический" press_pad.a11y_name: "Интерфейс" }
@@ -382,10 +428,39 @@ pub(crate) fn sync_preferences(
         (ids!(btn_norm_toggle), s.normalization),
         (ids!(pref_adaptive_quality), s.adaptive_quality),
         (ids!(pref_uncensor), s.modules.prefer_original_tracks),
+        (ids!(pref_yt_enabled), s.yt_music.enabled),
+        (ids!(pref_yt_lan_client), s.yt_music.use_lan_gateway),
+        (ids!(pref_yt_fallback), s.yt_music.auto_fallback),
+        (ids!(pref_yt_uncensor), s.yt_music.auto_uncensor),
+        (ids!(pref_yt_unified_search), s.yt_music.unified_search),
         (ids!(pref_measure), metrics_enabled),
     ] {
         set_switch_visual(ui, cx, id, enabled);
     }
+    let yt_proxy_label = if s.yt_music.proxy_url.trim().is_empty() {
+        "Нет".to_owned()
+    } else {
+        let masked = noctune_ytmusic::mask_proxy_display(&s.yt_music.proxy_url);
+        if masked.is_empty() {
+            "Настроен".to_owned()
+        } else {
+            crate::uncensor_ui::truncate_chars(&masked, 22)
+        }
+    };
+    ui.label(cx, ids!(pref_yt_proxy.value))
+        .set_text(cx, &yt_proxy_label);
+    ui.label(cx, ids!(pref_yt_wave_mix.value))
+        .set_text(cx, &format!("{}%", s.yt_music.super_wave_yt_percent.min(100)));
+    ui.label(cx, ids!(pref_yt_auth.value)).set_text(
+        cx,
+        if !s.yt_music.cookie_header.trim().is_empty()
+            || !s.yt_music.oauth_token.trim().is_empty()
+        {
+            "Авторизован"
+        } else {
+            "Гость"
+        },
+    );
     ui.view(cx, ids!(pref_ios_live_activity))
         .set_visible(cx, cfg!(target_os = "ios"));
 
@@ -622,6 +697,32 @@ pub(crate) fn sync(
             ui.label(cx, ids!(uncensor_status_note))
                 .set_text(cx, &unc_summary.status_note);
 
+            let yt_note = if !st.settings.yt_music.enabled {
+                "YouTube Music выключен".to_owned()
+            } else {
+                state.yt_status_text.clone()
+            };
+            let yt_note_label = ui.label(cx, ids!(yt_status_note));
+            yt_note_label.set_text(cx, &yt_note);
+            yt_note_label.set_text_color(
+                cx,
+                if !st.settings.yt_music.enabled {
+                    state.palette.text_secondary
+                } else if yt_note.contains("недоступен") {
+                    state.palette.danger_fg
+                } else if matches!(
+                    state.yt_transport_status,
+                    noctune_core::YtTransportStatus::Direct
+                        | noctune_core::YtTransportStatus::Socks5 { .. }
+                        | noctune_core::YtTransportStatus::HttpProxy { .. }
+                        | noctune_core::YtTransportStatus::LanGateway { .. }
+                ) {
+                    state.palette.mint
+                } else {
+                    state.palette.text_secondary
+                },
+            );
+
             let notif_val = ui.label(cx, ids!(pref_notifications.value));
             match state.notif_granted {
                 Some(true) => {
@@ -778,6 +879,7 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
         ids!(btn_connect_code),
         ids!(btn_connect_show_qr),
         ids!(btn_connect_create_code),
+        ids!(btn_yt_check),
     ] {
         tint_with_border(
             cx,
@@ -809,5 +911,7 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
         crate::screens::apply_switch_palette(ui, cx, id, palette);
     }
     ui.label(cx, ids!(uncensor_status_note))
+        .set_text_color(cx, palette.text_secondary);
+    ui.label(cx, ids!(yt_status_note))
         .set_text_color(cx, palette.text_secondary);
 }

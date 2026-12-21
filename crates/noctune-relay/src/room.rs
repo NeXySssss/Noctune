@@ -499,6 +499,7 @@ impl RoomActor {
             volume: 1.0,
             muted: false,
             connected_at_ms: now_ms,
+            yt_gateway: None,
         };
 
         let mut devices_snapshot: Vec<RoomDeviceInfo> = self

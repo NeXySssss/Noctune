@@ -1025,10 +1025,13 @@ impl PlayerCore {
 
             // Build diverse seed groups sampled across the ENTIRE queue so recommendations cover the whole playlist
             let mut seed_groups: Vec<Vec<String>> = Vec::new();
-            if let Some(hint) = seed_hint {
+            if let Some(hint) = seed_hint.filter(|h| !h.starts_with("track:yt:")) {
                 seed_groups.push(vec![hint]);
             }
-            if let Some(ref cur) = st.current_track {
+            if let Some(ref cur) = st.current_track
+                && !cur.is_youtube()
+                && !cur.id.starts_with("generative:")
+            {
                 seed_groups.push(vec![format!("track:{}", cur.id)]);
             }
             if !user_upcoming.is_empty() {
@@ -1036,7 +1039,10 @@ impl PlayerCore {
                 let step = (user_upcoming.len() / sample_count).max(1);
                 let mut used_seed_ids = HashSet::new();
                 for tr in user_upcoming.iter().step_by(step).take(sample_count) {
-                    if used_seed_ids.insert(tr.id.clone()) {
+                    if !tr.is_youtube()
+                        && !tr.id.starts_with("generative:")
+                        && used_seed_ids.insert(tr.id.clone())
+                    {
                         seed_groups.push(vec![format!("track:{}", tr.id)]);
                     }
                 }

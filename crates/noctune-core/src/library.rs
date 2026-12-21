@@ -1,19 +1,26 @@
 use crate::media_sync::track_to_compact;
-use crate::{CoreNotification, PlayerCore};
+use crate::{CoreNotification, PlayerCore, TrackSource, UnifiedSearchResponse};
 use anyhow::Result;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 use noctune_api::{
     clear_auth, decode_hex_key, decrypt_encraw_in_place, exchange_x_token_for_music_token,
     load_saved_auth, poll_device_token, poll_magic_qr, refresh_oauth_token, request_device_code,
     revoke_oauth_token, save_auth, stable_device_id, start_magic_qr, AccountStatus, Album,
-    ArtistBriefInfo, ArtistDirectAlbumsResponse, DeviceCodeResponse, DevicePollResult,
+    Artist, ArtistBriefInfo, ArtistDirectAlbumsResponse, DeviceCodeResponse, DevicePollResult,
     LandingBlock, LandingEntity, LandingResponse, MagicQrPollResult, MagicQrSession,
-    NoctuneApiClient, OAuthTokenResponse, StoredAuth, Track, YnisonClient,
+    NoctuneApiClient, OAuthTokenResponse, Playlist, SearchBucket, SearchResponse, StoredAuth,
+    Track, YnisonClient,
 };
-use noctune_audio::AudioCommand;
+use noctune_audio::{AudioCommand, TrackMediaInput};
+use noctune_cache::{
+    CanonicalLinkKind, CanonicalTrackLink, HybridPlaylistRecord, is_canonical_track_match,
+    normalize_match_text,
+};
 use noctune_connect_proto::{PlaybackContext, RemotePlaybackCmd};
+use noctune_ytmusic::{YtSearchFilter, YtTrack};
 
 /// Bounded FIFO map of cover URL -> cached disk path.
 /// Intentionally decoupled from `PlayerCore::state` so `cached_cover_path` / `insert_cover_map`
@@ -536,16 +543,37 @@ impl PlayerCore {
     pub async fn sync_library(self: &Arc<Self>) {
         let Some(cli) = self.client() else { return };
 
-        // 1. Likes (incremental by revision!)
+        // 1. Likes (incremental by revision; preserve locally liked yt: tracks!)
         if let Ok(lib) = cli.get_liked_track_ids().await {
-            let ids: HashSet<String> = lib.tracks.iter().map(|t| t.id.clone()).collect();
+            let existing_yt_likes: Vec<Track> = self
+                .state
+                .read()
+                .liked_tracks
+                .iter()
+                .filter(|t| t.is_youtube())
+                .cloned()
+                .collect();
+            let mut ids: HashSet<String> = lib.tracks.iter().map(|t| t.id.clone()).collect();
+            for yt in &existing_yt_likes {
+                ids.insert(yt.id.clone());
+            }
             self.state.write().liked_ids = ids;
 
             let old_rev = *self.liked_revision.read();
             let cached_empty = self.state.read().liked_tracks.is_empty();
             if lib.revision != old_rev || cached_empty {
-                let id_list: Vec<String> = lib.tracks.iter().map(|t| t.id.clone()).collect();
-                if let Ok(tracks) = cli.get_tracks(&id_list).await {
+                let id_list: Vec<String> = lib
+                    .tracks
+                    .iter()
+                    .filter(|t| !t.id.starts_with(noctune_api::YT_ID_PREFIX))
+                    .map(|t| t.id.clone())
+                    .collect();
+                if let Ok(mut tracks) = cli.get_tracks(&id_list).await {
+                    for yt in existing_yt_likes {
+                        if !tracks.iter().any(|t| t.id == yt.id) {
+                            tracks.push(yt);
+                        }
+                    }
                     let _ = self.cache.save_liked_tracks(lib.revision, &tracks);
                     *self.liked_revision.write() = lib.revision;
                     self.state.write().liked_tracks = tracks;
@@ -558,7 +586,7 @@ impl PlayerCore {
             self.state.write().disliked_ids = dis.tracks.into_iter().map(|t| t.id).collect();
         }
 
-        // 3. Playlists (own + liked editorial/yearly/other playlists like "Мой 2026", "Мой 2025", etc.)
+        // 3. Playlists (own + liked editorial/yearly/other playlists + local hybrid playlists)
         {
             let mut merged = Vec::new();
             let mut seen = HashSet::new();
@@ -582,15 +610,47 @@ impl PlayerCore {
             }
             if own_ok || liked_ok {
                 let _ = self.cache.save_playlists(&merged);
+                for rec in self.cache.load_hybrid_playlists() {
+                    let pl = rec.to_playlist();
+                    if seen.insert((pl.owner_uid(), pl.kind)) {
+                        merged.push(pl);
+                    }
+                }
                 self.state.write().playlists = merged;
             }
         }
 
-        // 4. Liked albums & artists
-        if let Ok(albums) = cli.get_liked_albums().await {
+        // 4. Liked albums & artists (preserve any locally liked yt: entries)
+        if let Ok(mut albums) = cli.get_liked_albums().await {
+            let yt_albums: Vec<Album> = self
+                .state
+                .read()
+                .liked_albums
+                .iter()
+                .filter(|a| a.is_youtube())
+                .cloned()
+                .collect();
+            for ya in yt_albums {
+                if !albums.iter().any(|a| a.id == ya.id) {
+                    albums.push(ya);
+                }
+            }
             self.state.write().liked_albums = albums;
         }
-        if let Ok(artists) = cli.get_liked_artists().await {
+        if let Ok(mut artists) = cli.get_liked_artists().await {
+            let yt_artists: Vec<Artist> = self
+                .state
+                .read()
+                .liked_artists
+                .iter()
+                .filter(|a| a.is_youtube())
+                .cloned()
+                .collect();
+            for ya in yt_artists {
+                if !artists.iter().any(|a| a.id == ya.id) {
+                    artists.push(ya);
+                }
+            }
             self.state.write().liked_artists = artists;
         }
 
@@ -637,8 +697,150 @@ impl PlayerCore {
         self.search_page(query, kind, 0).await;
     }
 
+    pub async fn search_unified(&self, query: &str) {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let yt_enabled = self.state.read().settings.yt_music.enabled;
+        let cli_opt = self.client();
+        if cli_opt.is_none() && !yt_enabled {
+            self.emit(CoreNotification::SearchFailed("Нет активной сессии".into()));
+            return;
+        }
+
+        let ym_fut = async {
+            match cli_opt {
+                Some(ref cli) => Some(cli.search(trimmed, "all", 0).await),
+                None => None,
+            }
+        };
+        let yt_fut = async {
+            if yt_enabled {
+                Some(self.yt.client().search(trimmed, YtSearchFilter::All).await)
+            } else {
+                None
+            }
+        };
+        let (ym_res, yt_res) = tokio::join!(ym_fut, yt_fut);
+
+        let ym_ok = ym_res.as_ref().and_then(|r| r.as_ref().ok()).cloned();
+        let yt_ok = yt_res.as_ref().and_then(|r| r.as_ref().ok()).cloned();
+
+        if ym_ok.is_none() && yt_ok.is_none() {
+            let err_msg = ym_res
+                .and_then(|r| r.err())
+                .map(|e| e.to_string())
+                .or_else(|| yt_res.and_then(|r| r.err()).map(|e| e.to_string()))
+                .unwrap_or_else(|| "Поиск не удался".to_string());
+            self.emit(CoreNotification::SearchFailed(err_msg));
+            return;
+        }
+
+        let unified = build_unified_search_response(trimmed, ym_ok.as_ref(), yt_ok.as_ref());
+        self.state.write().unified_search = Some(unified.clone());
+        self.emit(CoreNotification::UnifiedSearchLoaded(unified));
+    }
+
+    pub fn switch_unified_search_source(&self, canonical_key: &str) -> Option<TrackSource> {
+        let updated = {
+            let mut st = self.state.write();
+            let resp = st.unified_search.as_mut()?;
+            let group = resp
+                .tracks
+                .iter_mut()
+                .find(|g| g.canonical_key == canonical_key)?;
+            if !group.can_switch_source() {
+                return None;
+            }
+            group.toggle_source();
+            let src = group.selected_source.clone();
+            let snap = resp.clone();
+            Some((src, snap))
+        };
+        if let Some((src, snap)) = updated {
+            self.emit(CoreNotification::UnifiedSearchLoaded(snap));
+            Some(src)
+        } else {
+            None
+        }
+    }
+
     pub async fn search_page(self: &Arc<Self>, query: String, kind: String, page: u32) {
-        let Some(cli) = self.client() else {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let (yt_enabled, unified_enabled) = {
+            let st = self.state.read();
+            (
+                st.settings.yt_music.enabled,
+                st.settings.yt_music.unified_search,
+            )
+        };
+        let cli_opt = self.client();
+
+        if page == 0 && yt_enabled && unified_enabled && (kind == "all" || kind == "track") {
+            let ym_fut = async {
+                match cli_opt {
+                    Some(ref cli) => Some(cli.search(trimmed, &kind, 0).await),
+                    None => None,
+                }
+            };
+            let yt_fut = self.yt.client().search(trimmed, YtSearchFilter::All);
+            let (ym_res, yt_res) = tokio::join!(ym_fut, yt_fut);
+            let ym_ok = ym_res.as_ref().and_then(|r| r.as_ref().ok()).cloned();
+            let yt_ok = yt_res.ok();
+
+            if ym_ok.is_none() && yt_ok.is_none() {
+                let err_msg = ym_res
+                    .and_then(|r| r.err())
+                    .map(|e| e.to_string())
+                    .unwrap_or_else(|| "Ошибка поиска".to_string());
+                self.emit(CoreNotification::SearchFailed(err_msg.clone()));
+                self.emit(CoreNotification::Toast(format!("Ошибка поиска: {err_msg}")));
+                return;
+            }
+
+            let unified = build_unified_search_response(trimmed, ym_ok.as_ref(), yt_ok.as_ref());
+            self.state.write().unified_search = Some(unified.clone());
+            self.emit(CoreNotification::UnifiedSearchLoaded(unified));
+
+            if let Some(ym) = ym_ok {
+                self.emit(CoreNotification::SearchLoaded(ym));
+            } else if let Some(ref yt) = yt_ok {
+                self.emit(CoreNotification::SearchLoaded(yt_search_to_ym_response(
+                    trimmed, yt,
+                )));
+            }
+            return;
+        }
+
+        let Some(cli) = cli_opt else {
+            if page == 0 && yt_enabled {
+                let filter = match kind.as_str() {
+                    "album" => YtSearchFilter::Albums,
+                    "artist" => YtSearchFilter::Artists,
+                    "playlist" => YtSearchFilter::Playlists,
+                    "track" => YtSearchFilter::Songs,
+                    _ => YtSearchFilter::All,
+                };
+                match self.yt.client().search(trimmed, filter).await {
+                    Ok(yt) => {
+                        let unified = build_unified_search_response(trimmed, None, Some(&yt));
+                        self.state.write().unified_search = Some(unified.clone());
+                        self.emit(CoreNotification::UnifiedSearchLoaded(unified));
+                        self.emit(CoreNotification::SearchLoaded(yt_search_to_ym_response(
+                            trimmed, &yt,
+                        )));
+                    }
+                    Err(e) => {
+                        self.emit(CoreNotification::SearchFailed(e.to_string()));
+                        self.emit(CoreNotification::Toast(format!("Ошибка поиска: {e}")));
+                    }
+                }
+                return;
+            }
             if page == 0 {
                 self.emit(CoreNotification::SearchFailed("Нет активной сессии".into()));
             } else {
@@ -646,10 +848,7 @@ impl PlayerCore {
             }
             return;
         };
-        let trimmed = query.trim();
-        if trimmed.is_empty() {
-            return;
-        }
+
         match cli.search(trimmed, &kind, page).await {
             Ok(res) => {
                 if page == 0 {
@@ -674,38 +873,272 @@ impl PlayerCore {
         }
     }
 
-    pub async fn load_artist(self: &Arc<Self>, artist_id: String) {
-        let Some(cli) = self.client() else {
-            self.emit(CoreNotification::ArtistLoadFailed {
-                artist_id,
-                error: "Нет активной сессии".into(),
+    pub async fn load_yt_versions(&self, track: Track) {
+        self.state.write().yt_versions_loading = true;
+        if !self.state.read().settings.yt_music.enabled {
+            self.state.write().yt_versions_loading = false;
+            self.emit(CoreNotification::YtVersionsFailed {
+                track_id: track.id,
+                error: "YouTube Music отключён в настройках".into(),
             });
             return;
+        }
+        let artist = if track.artists.is_empty() {
+            String::new()
+        } else {
+            track.artist_names()
         };
-        let (brief_res, direct_res) = tokio::join!(
-            cli.get_artist_brief(&artist_id),
-            cli.get_artist_direct_albums(&artist_id, 0, ARTIST_ALBUMS_PAGE_SIZE, "year"),
-        );
-        match brief_res {
-            Ok(mut info) => {
-                let direct = match direct_res {
-                    Ok(d) => Some(d),
-                    Err(e) => {
-                        tracing::warn!(
-                            "direct-albums failed for artist {artist_id}, falling back to lastReleases + brief.albums: {e:#}"
-                        );
-                        None
-                    }
-                };
-                merge_artist_releases(&mut info, direct);
-                self.emit(CoreNotification::ArtistLoaded(info));
+        let base = crate::uncensor::base_title(&track.title);
+        let title = if base.is_empty() {
+            track.title.clone()
+        } else {
+            base
+        };
+        match self.yt.client().search_versions(&artist, &title).await {
+            Ok(versions) => {
+                {
+                    let mut st = self.state.write();
+                    st.yt_versions_loading = false;
+                    st.yt_versions_for_track = Some((track.id.clone(), versions.clone()));
+                }
+                self.emit(CoreNotification::YtVersionsLoaded {
+                    track_id: track.id,
+                    versions,
+                });
             }
             Err(e) => {
-                self.emit(CoreNotification::ArtistLoadFailed {
-                    artist_id,
+                self.state.write().yt_versions_loading = false;
+                self.emit(CoreNotification::YtVersionsFailed {
+                    track_id: track.id,
                     error: e.to_string(),
                 });
-                self.emit(CoreNotification::Toast(format!("Ошибка артиста: {e}")));
+            }
+        }
+    }
+
+    pub async fn pin_yt_version(self: &Arc<Self>, ym_track_id: String, yt_track: YtTrack) {
+        let ym_id = ym_track_id.trim().to_string();
+        let vid = yt_track.video_id.trim().to_string();
+        if ym_id.is_empty() || vid.is_empty() {
+            return;
+        }
+        let ym_dur = {
+            let st = self.state.read();
+            st.current_track
+                .iter()
+                .chain(st.queue.iter())
+                .chain(st.liked_tracks.iter())
+                .chain(st.history_tracks.iter())
+                .find(|t| t.id == ym_id)
+                .map(|t| t.duration_ms)
+                .or_else(|| self.cache.get_track(&ym_id).map(|t| t.duration_ms))
+                .unwrap_or(0)
+        };
+        let link = CanonicalTrackLink {
+            ym_track_id: ym_id.clone(),
+            yt_video_id: vid,
+            isrc: None,
+            norm_artist: normalize_match_text(&yt_track.artist_names()),
+            norm_title: normalize_match_text(&yt_track.title),
+            ym_duration_ms: ym_dur,
+            yt_duration_ms: yt_track.duration_secs.unwrap_or(0).saturating_mul(1000),
+            link_kind: CanonicalLinkKind::Manual,
+            yt_codec: None,
+            yt_bitrate_kbps: None,
+            updated_at: chrono::Utc::now().timestamp(),
+        };
+        if let Err(e) = self.cache.upsert_canonical_link(&link) {
+            self.emit(CoreNotification::Toast(format!(
+                "Не удалось закрепить версию: {e}"
+            )));
+            return;
+        }
+        self.uncensor_cache.write().remove(&ym_id);
+        self.clear_preload_sync();
+        self.emit(CoreNotification::LibraryUpdated);
+        self.emit(CoreNotification::Toast(format!(
+            "Закреплена версия YouTube: {}",
+            yt_track.title
+        )));
+        self.reload_current_track_if_matching(&ym_id);
+    }
+
+    pub async fn unpin_yt_version(self: &Arc<Self>, ym_track_id: &str) {
+        let ym_id = ym_track_id.trim().to_string();
+        if ym_id.is_empty() {
+            return;
+        }
+        let _ = self
+            .cache
+            .delete_canonical_link(&ym_id, Some(CanonicalLinkKind::Manual));
+        self.uncensor_cache.write().remove(&ym_id);
+        self.clear_preload_sync();
+        self.emit(CoreNotification::LibraryUpdated);
+        self.emit(CoreNotification::Toast(
+            "Закрепление версии YouTube снято".into(),
+        ));
+        self.reload_current_track_if_matching(&ym_id);
+    }
+
+    pub async fn play_yt_version(self: &Arc<Self>, yt_track: YtTrack) {
+        let model = crate::ytmusic::yt_track_to_model(&yt_track);
+        let _ = self.cache.upsert_tracks(std::slice::from_ref(&model));
+        self.play_queue(vec![model], 0, false).await;
+    }
+
+    pub async fn queue_yt_version(self: &Arc<Self>, yt_track: YtTrack, next: bool) {
+        let model = crate::ytmusic::yt_track_to_model(&yt_track);
+        let _ = self.cache.upsert_tracks(std::slice::from_ref(&model));
+        if next {
+            self.enqueue_next(model).await;
+        } else {
+            self.enqueue_tail(model);
+        }
+    }
+
+    pub async fn fetch_merged_artist_discography(&self, artist_id: &str) -> Result<ArtistBriefInfo> {
+        let yt_enabled = self.state.read().settings.yt_music.enabled;
+        let cli_opt = self.client();
+
+        if artist_id.starts_with(noctune_api::YT_ID_PREFIX) {
+            if !yt_enabled {
+                anyhow::bail!("YouTube Music отключён в настройках");
+            }
+            let yt_detail = self.yt.client().get_artist(artist_id).await?;
+            let mut brief = crate::ytmusic::yt_artist_to_brief_info(&yt_detail);
+            if let Some(cli) = cli_opt
+                && !yt_detail.name.trim().is_empty()
+                && let Ok(Ok(sr)) = tokio::time::timeout(
+                    Duration::from_secs(4),
+                    cli.search(&yt_detail.name, "artist", 0),
+                )
+                .await
+            {
+                let target_norm = normalize_match_text(&yt_detail.name);
+                if let Some(ym_art) = sr.artists.and_then(|b| {
+                    b.results
+                        .into_iter()
+                        .find(|a| normalize_match_text(&a.name) == target_norm)
+                }) {
+                    let (ym_brief_res, ym_direct_res) = tokio::join!(
+                        cli.get_artist_brief(&ym_art.id),
+                        cli.get_artist_direct_albums(
+                            &ym_art.id,
+                            0,
+                            ARTIST_ALBUMS_PAGE_SIZE,
+                            "year",
+                        ),
+                    );
+                    if let Ok(mut ym_brief) = ym_brief_res {
+                        merge_artist_releases(&mut ym_brief, ym_direct_res.ok());
+                        let yt_releases: Vec<_> = yt_detail
+                            .albums
+                            .into_iter()
+                            .chain(yt_detail.singles)
+                            .collect();
+                        ym_brief.albums =
+                            crate::ytmusic::merge_unified_albums(ym_brief.albums, yt_releases);
+                        for yt_tr in yt_detail.top_tracks {
+                            let model = crate::ytmusic::yt_track_to_model(&yt_tr);
+                            if !ym_brief.popular_tracks.iter().any(|ym| {
+                                is_canonical_track_match(
+                                    &ym.artist_names(),
+                                    &ym.display_title(),
+                                    ym.duration_ms,
+                                    None,
+                                    &model.artist_names(),
+                                    &model.display_title(),
+                                    model.duration_ms,
+                                    None,
+                                )
+                            }) {
+                                ym_brief.popular_tracks.push(model);
+                            }
+                        }
+                        brief = ym_brief;
+                    }
+                }
+            }
+            return Ok(brief);
+        }
+
+        let Some(cli) = cli_opt else {
+            anyhow::bail!("Нет активной сессии");
+        };
+        let (brief_res, direct_res) = tokio::join!(
+            cli.get_artist_brief(artist_id),
+            cli.get_artist_direct_albums(artist_id, 0, ARTIST_ALBUMS_PAGE_SIZE, "year"),
+        );
+        let mut info = brief_res?;
+        let direct = match direct_res {
+            Ok(d) => Some(d),
+            Err(e) => {
+                tracing::warn!(
+                    "direct-albums failed for artist {artist_id}, falling back to lastReleases + brief.albums: {e:#}"
+                );
+                None
+            }
+        };
+        merge_artist_releases(&mut info, direct);
+
+        if yt_enabled && !info.artist.name.trim().is_empty() {
+            let target_norm = normalize_match_text(&info.artist.name);
+            if let Ok(Ok(sr)) = tokio::time::timeout(
+                Duration::from_secs(4),
+                self.yt.client().search(&info.artist.name, YtSearchFilter::Artists),
+            )
+            .await
+                && let Some(yt_art) = sr
+                    .artists
+                    .into_iter()
+                    .find(|a| normalize_match_text(&a.name) == target_norm)
+                && let Ok(Ok(yt_detail)) = tokio::time::timeout(
+                    Duration::from_secs(4),
+                    self.yt.client().get_artist(&yt_art.browse_id),
+                )
+                .await
+            {
+                let yt_releases: Vec<_> = yt_detail
+                    .albums
+                    .into_iter()
+                    .chain(yt_detail.singles)
+                    .collect();
+                info.albums =
+                    crate::ytmusic::merge_unified_albums(std::mem::take(&mut info.albums), yt_releases);
+                for yt_tr in yt_detail.top_tracks {
+                    let model = crate::ytmusic::yt_track_to_model(&yt_tr);
+                    if !info.popular_tracks.iter().any(|ym| {
+                        is_canonical_track_match(
+                            &ym.artist_names(),
+                            &ym.display_title(),
+                            ym.duration_ms,
+                            None,
+                            &model.artist_names(),
+                            &model.display_title(),
+                            model.duration_ms,
+                            None,
+                        )
+                    }) {
+                        info.popular_tracks.push(model);
+                    }
+                }
+            }
+        }
+        Ok(info)
+    }
+
+    pub async fn load_artist(self: &Arc<Self>, artist_id: String) {
+        match self.fetch_merged_artist_discography(&artist_id).await {
+            Ok(info) => self.emit(CoreNotification::ArtistLoaded(info)),
+            Err(e) => {
+                let msg = e.to_string();
+                self.emit(CoreNotification::ArtistLoadFailed {
+                    artist_id,
+                    error: msg.clone(),
+                });
+                if msg != "Нет активной сессии" {
+                    self.emit(CoreNotification::Toast(format!("Ошибка артиста: {msg}")));
+                }
             }
         }
     }
@@ -751,6 +1184,33 @@ impl PlayerCore {
     }
 
     pub async fn load_album(self: &Arc<Self>, album_id: String) {
+        if album_id.starts_with(noctune_api::YT_ID_PREFIX) {
+            if !self.state.read().settings.yt_music.enabled {
+                self.emit(CoreNotification::AlbumLoadFailed {
+                    album_id,
+                    error: "YouTube Music отключён в настройках".into(),
+                });
+                return;
+            }
+            match self.yt.client().get_album(&album_id).await {
+                Ok(yt_alb) => {
+                    let alb = crate::ytmusic::yt_album_with_tracks(&yt_alb);
+                    let tracks = alb.all_tracks();
+                    if !tracks.is_empty() {
+                        let _ = self.cache.upsert_tracks(&tracks);
+                    }
+                    self.emit(CoreNotification::AlbumLoaded(alb));
+                }
+                Err(e) => {
+                    self.emit(CoreNotification::AlbumLoadFailed {
+                        album_id,
+                        error: e.to_string(),
+                    });
+                    self.emit(CoreNotification::Toast(format!("Ошибка альбома: {e}")));
+                }
+            }
+            return;
+        }
         let Some(cli) = self.client() else {
             self.emit(CoreNotification::AlbumLoadFailed {
                 album_id,
@@ -771,6 +1231,35 @@ impl PlayerCore {
     }
 
     pub async fn play_album_by_id(self: &Arc<Self>, album_id: String) {
+        if album_id.starts_with(noctune_api::YT_ID_PREFIX) {
+            if !self.state.read().settings.yt_music.enabled {
+                self.emit(CoreNotification::Toast(
+                    "YouTube Music отключён в настройках".into(),
+                ));
+                return;
+            }
+            match self.yt.client().get_album(&album_id).await {
+                Ok(yt_alb) => {
+                    let alb = crate::ytmusic::yt_album_with_tracks(&yt_alb);
+                    let alb_title = alb.title.clone();
+                    let tracks = alb.all_tracks();
+                    if tracks.is_empty() {
+                        self.emit(CoreNotification::Toast(
+                            "В альбоме нет доступных треков".into(),
+                        ));
+                    } else {
+                        let _ = self.cache.upsert_tracks(&tracks);
+                        *self.active_playback_context.write() = PlaybackContext::Album {
+                            album_id,
+                            title: alb_title,
+                        };
+                        self.play_queue(tracks, 0, false).await;
+                    }
+                }
+                Err(e) => self.emit(CoreNotification::Toast(format!("Ошибка альбома: {e}"))),
+            }
+            return;
+        }
         let Some(cli) = self.client() else { return };
         match cli.get_album_with_tracks(&album_id).await {
             Ok(alb) => {
@@ -790,7 +1279,108 @@ impl PlayerCore {
         }
     }
 
+    pub(crate) async fn resolve_yt_or_hybrid_playlist_with_client(
+        &self,
+        yt: &noctune_ytmusic::YtMusicClient,
+        kind: u64,
+    ) -> std::result::Result<Playlist, String> {
+        if let Some(rec) = self.cache.get_hybrid_playlist_by_kind(kind) {
+            return Ok(rec.to_playlist());
+        }
+        let candidate = {
+            let st = self.state.read();
+            st.unified_search
+                .as_ref()
+                .and_then(|u| {
+                    u.playlists
+                        .iter()
+                        .find(|p| p.owner_uid() == 0 && p.kind == kind)
+                        .cloned()
+                })
+                .or_else(|| {
+                    st.playlists
+                        .iter()
+                        .find(|p| p.owner_uid() == 0 && p.kind == kind)
+                        .cloned()
+                })
+        };
+        let Some(stub) = candidate else {
+            return Err("Гибридный плейлист не найден".to_string());
+        };
+        let yt_pid = stub
+            .description
+            .as_deref()
+            .and_then(noctune_ytmusic::parse_playlist_id);
+        let Some(pid) = yt_pid else {
+            if !stub.tracks.is_empty() {
+                return Ok(stub);
+            }
+            return Err("Гибридный плейлист не найден".to_string());
+        };
+        if !self.state.read().settings.yt_music.enabled {
+            if !stub.tracks.is_empty() {
+                return Ok(stub);
+            }
+            return Err("YouTube Music отключён в настройках".to_string());
+        }
+        match yt.get_playlist(&pid).await {
+            Ok(yt_pl) => {
+                let mut pl = crate::ytmusic::yt_playlist_to_model(&yt_pl);
+                pl.uid = 0;
+                pl.kind = kind;
+                if pl.title.trim().is_empty() && !stub.title.trim().is_empty() {
+                    pl.title = stub.title;
+                }
+                if pl.cover.is_none() {
+                    pl.cover = stub.cover;
+                    pl.og_image = stub.og_image;
+                }
+                Ok(pl)
+            }
+            Err(e) => {
+                if !stub.tracks.is_empty() {
+                    Ok(stub)
+                } else {
+                    Err(format!("Не удалось загрузить плейлист YouTube: {e}"))
+                }
+            }
+        }
+    }
+
     pub async fn play_playlist_by_id(self: &Arc<Self>, owner_uid: u64, kind: u64) {
+        self.play_playlist_by_id_with_yt(self.yt.client(), owner_uid, kind)
+            .await;
+    }
+
+    pub(crate) async fn play_playlist_by_id_with_yt(
+        self: &Arc<Self>,
+        yt: &noctune_ytmusic::YtMusicClient,
+        owner_uid: u64,
+        kind: u64,
+    ) {
+        if owner_uid == 0 {
+            match self.resolve_yt_or_hybrid_playlist_with_client(yt, kind).await {
+                Ok(pl) => {
+                    let pl_title = pl.title.clone();
+                    let tracks: Vec<Track> = pl.tracks.into_iter().filter_map(|e| e.track).collect();
+                    if tracks.is_empty() {
+                        self.emit(CoreNotification::Toast("В плейлисте нет треков".into()));
+                    } else {
+                        let _ = self.cache.upsert_tracks(&tracks);
+                        *self.active_playback_context.write() = PlaybackContext::Playlist {
+                            owner_uid,
+                            kind,
+                            title: pl_title,
+                        };
+                        self.play_queue(tracks, 0, false).await;
+                    }
+                }
+                Err(err) => {
+                    self.emit(CoreNotification::Toast(err));
+                }
+            }
+            return;
+        }
         let Some(cli) = self.client() else { return };
         match cli.get_playlist(owner_uid, kind).await {
             Ok(pl) => {
@@ -812,6 +1402,29 @@ impl PlayerCore {
     }
 
     pub async fn load_playlist(self: &Arc<Self>, owner_uid: u64, kind: u64) {
+        self.load_playlist_with_yt(self.yt.client(), owner_uid, kind)
+            .await;
+    }
+
+    pub(crate) async fn load_playlist_with_yt(
+        self: &Arc<Self>,
+        yt: &noctune_ytmusic::YtMusicClient,
+        owner_uid: u64,
+        kind: u64,
+    ) {
+        if owner_uid == 0 {
+            match self.resolve_yt_or_hybrid_playlist_with_client(yt, kind).await {
+                Ok(pl) => self.emit(CoreNotification::PlaylistLoaded(pl)),
+                Err(error) => {
+                    self.emit(CoreNotification::PlaylistLoadFailed {
+                        owner_uid,
+                        kind,
+                        error,
+                    });
+                }
+            }
+            return;
+        }
         let Some(cli) = self.client() else {
             self.emit(CoreNotification::PlaylistLoadFailed {
                 owner_uid,
@@ -833,6 +1446,60 @@ impl PlayerCore {
         }
     }
 
+    pub async fn import_yt_playlist(self: &Arc<Self>, url_or_id: String) {
+        if !self.state.read().settings.yt_music.enabled {
+            let msg = "YouTube Music отключён в настройках".to_string();
+            self.emit(CoreNotification::HybridPlaylistImportFailed(msg.clone()));
+            self.emit(CoreNotification::Toast(msg));
+            return;
+        }
+        let trimmed = url_or_id.trim();
+        if trimmed.is_empty() {
+            let msg = "Укажи ссылку или ID плейлиста YouTube Music".to_string();
+            self.emit(CoreNotification::HybridPlaylistImportFailed(msg.clone()));
+            self.emit(CoreNotification::Toast(msg));
+            return;
+        }
+        match self.yt.client().get_playlist(trimmed).await {
+            Ok(yt_pl) => {
+                let rec = crate::ytmusic::yt_playlist_to_hybrid_record(&yt_pl);
+                match self.cache.save_hybrid_playlist(&rec) {
+                    Ok(saved) => {
+                        let pl = saved.to_playlist();
+                        {
+                            let mut st = self.state.write();
+                            st.playlists
+                                .retain(|p| !(p.owner_uid() == 0 && p.kind == pl.kind));
+                            st.playlists.insert(0, pl.clone());
+                        }
+                        self.mark_sync_dirty();
+                        self.sync_mobile_browse_tree();
+                        self.emit(CoreNotification::HybridPlaylistImported(pl.clone()));
+                        self.emit(CoreNotification::LibraryUpdated);
+                        self.emit(CoreNotification::Toast(format!(
+                            "Импортирован плейлист «{}» ({} треков)",
+                            pl.title, pl.track_count
+                        )));
+                    }
+                    Err(e) => {
+                        let msg = format!("Ошибка сохранения плейлиста: {e}");
+                        self.emit(CoreNotification::HybridPlaylistImportFailed(msg.clone()));
+                        self.emit(CoreNotification::Toast(msg));
+                    }
+                }
+            }
+            Err(e) => {
+                let msg = format!("Не удалось импортировать плейлист YouTube: {e}");
+                self.emit(CoreNotification::HybridPlaylistImportFailed(msg.clone()));
+                self.emit(CoreNotification::Toast(msg));
+            }
+        }
+    }
+
+    pub async fn fetch_lyrics(self: &Arc<Self>, track_id: String) {
+        self.load_lyrics(track_id).await;
+    }
+
     pub async fn load_lyrics(self: &Arc<Self>, track_id: String) {
         let Some(cli) = self.client() else {
             self.emit(CoreNotification::LyricsFailed {
@@ -841,8 +1508,103 @@ impl PlayerCore {
             });
             return;
         };
-        match cli.get_lyrics(&track_id).await {
-            Ok(lyr) => {
+
+        let target_ym_id = if let Some(vid) = track_id.strip_prefix(noctune_api::YT_ID_PREFIX) {
+            if let Some(link) = self.cache.get_canonical_link_for_yt(vid) {
+                link.ym_track_id
+            } else {
+                let meta_track = {
+                    let st = self.state.read();
+                    st.current_track
+                        .iter()
+                        .chain(st.queue.iter())
+                        .chain(st.liked_tracks.iter())
+                        .chain(st.history_tracks.iter())
+                        .find(|t| t.id == track_id)
+                        .cloned()
+                }
+                .or_else(|| self.cache.get_track(&track_id));
+                let yt_track = match meta_track {
+                    Some(t) => Some(t),
+                    None if self.state.read().settings.yt_music.enabled => self
+                        .yt
+                        .client()
+                        .get_track_meta(vid)
+                        .await
+                        .ok()
+                        .flatten()
+                        .map(|yt| crate::ytmusic::yt_track_to_model(&yt)),
+                    None => None,
+                };
+                let Some(yt_tr) = yt_track.filter(|t| !t.artists.is_empty() && !t.title.trim().is_empty()) else {
+                    self.emit(CoreNotification::LyricsFailed {
+                        track_id,
+                        error: "Текст песни недоступен".into(),
+                    });
+                    return;
+                };
+                let yt_artist = yt_tr.artist_names();
+                let yt_title = yt_tr.display_title();
+                let base = crate::uncensor::base_title(&yt_tr.title);
+                let title_q = if base.is_empty() { yt_tr.title.trim() } else { base.as_str() };
+                let query = format!("{yt_artist} {title_q}");
+                let matched_ym = match cli.search(&query, "track", 0).await {
+                    Ok(resp) => resp
+                        .tracks
+                        .into_iter()
+                        .flat_map(|b| b.results)
+                        .find(|cand| {
+                            is_canonical_track_match(
+                                &cand.artist_names(),
+                                &cand.display_title(),
+                                cand.duration_ms,
+                                None,
+                                &yt_artist,
+                                &yt_title,
+                                yt_tr.duration_ms,
+                                None,
+                            ) || is_canonical_track_match(
+                                &cand.artist_names(),
+                                &cand.title,
+                                cand.duration_ms,
+                                None,
+                                &yt_artist,
+                                &yt_tr.title,
+                                yt_tr.duration_ms,
+                                None,
+                            )
+                        }),
+                    Err(_) => None,
+                };
+                let Some(ym_tr) = matched_ym else {
+                    self.emit(CoreNotification::LyricsFailed {
+                        track_id,
+                        error: "Текст песни недоступен".into(),
+                    });
+                    return;
+                };
+                let _ = self.cache.upsert_canonical_link(&CanonicalTrackLink {
+                    ym_track_id: ym_tr.id.clone(),
+                    yt_video_id: vid.to_string(),
+                    isrc: None,
+                    norm_artist: normalize_match_text(&yt_artist),
+                    norm_title: normalize_match_text(&yt_title),
+                    ym_duration_ms: ym_tr.duration_ms,
+                    yt_duration_ms: yt_tr.duration_ms,
+                    link_kind: CanonicalLinkKind::Fallback,
+                    yt_codec: None,
+                    yt_bitrate_kbps: None,
+                    updated_at: chrono::Utc::now().timestamp(),
+                });
+                ym_tr.id
+            }
+        } else {
+            track_id.clone()
+        };
+
+        match cli.get_lyrics(&target_ym_id).await {
+            Ok(mut lyr) => {
+                lyr.track_id = track_id.clone();
                 if self
                     .state
                     .read()
@@ -863,12 +1625,54 @@ impl PlayerCore {
         }
     }
 
+    pub fn cached_live_lyrics_for(&self, track_id: &str) -> Option<noctune_api::TrackLyrics> {
+        self.live_lyrics
+            .read()
+            .as_ref()
+            .filter(|lyr| lyr.track_id == track_id)
+            .cloned()
+    }
+
+    fn upsert_hybrid_playlist_in_state(&self, pl: &Playlist) {
+        let mut st = self.state.write();
+        st.playlists
+            .retain(|p| !(p.owner_uid() == 0 && p.kind == pl.kind));
+        st.playlists.insert(0, pl.clone());
+    }
+
     pub async fn create_playlist(self: &Arc<Self>, title: String) {
-        let Some(cli) = self.client() else { return };
-        if title.trim().is_empty() {
+        let clean = title.trim();
+        if clean.is_empty() {
             return;
         }
-        match cli.create_playlist(title.trim(), "private").await {
+        let Some(cli) = self.client() else {
+            let rec = HybridPlaylistRecord {
+                id: format!("hybrid:{}", uuid::Uuid::new_v4()),
+                kind: 0,
+                title: clean.to_string(),
+                description: None,
+                cover_url: None,
+                source_yt_playlist_id: None,
+                tracks: Vec::new(),
+                updated_at: chrono::Utc::now().timestamp(),
+            };
+            match self.cache.save_hybrid_playlist(&rec) {
+                Ok(saved) => {
+                    let pl = saved.to_playlist();
+                    self.upsert_hybrid_playlist_in_state(&pl);
+                    self.mark_sync_dirty();
+                    self.sync_mobile_browse_tree();
+                    self.emit(CoreNotification::Toast(format!("Плейлист «{}» создан", pl.title)));
+                    self.emit(CoreNotification::PlaylistLoaded(pl));
+                    self.emit(CoreNotification::LibraryUpdated);
+                }
+                Err(e) => self.emit(CoreNotification::Toast(format!(
+                    "Не удалось создать плейлист: {e}"
+                ))),
+            }
+            return;
+        };
+        match cli.create_playlist(clean, "private").await {
             Ok(pl) => {
                 self.emit(CoreNotification::Toast(format!("Плейлист «{}» создан", pl.title)));
                 self.sync_library().await;
@@ -878,11 +1682,41 @@ impl PlayerCore {
     }
 
     pub async fn create_playlist_with_track(self: &Arc<Self>, title: String, track: Track) {
-        let Some(cli) = self.client() else { return };
         let clean = title.trim();
         if clean.is_empty() {
             return;
         }
+        if track.is_youtube() || self.client().is_none() {
+            let rec = HybridPlaylistRecord {
+                id: format!("hybrid:{}", uuid::Uuid::new_v4()),
+                kind: 0,
+                title: clean.to_string(),
+                description: None,
+                cover_url: track.cover_url(300),
+                source_yt_playlist_id: None,
+                tracks: vec![track],
+                updated_at: chrono::Utc::now().timestamp(),
+            };
+            match self.cache.save_hybrid_playlist(&rec) {
+                Ok(saved) => {
+                    let pl = saved.to_playlist();
+                    self.upsert_hybrid_playlist_in_state(&pl);
+                    self.mark_sync_dirty();
+                    self.sync_mobile_browse_tree();
+                    self.emit(CoreNotification::Toast(format!(
+                        "Создан «{}» и добавлен трек",
+                        pl.title
+                    )));
+                    self.emit(CoreNotification::PlaylistLoaded(pl));
+                    self.emit(CoreNotification::LibraryUpdated);
+                }
+                Err(e) => self.emit(CoreNotification::Toast(format!(
+                    "Не удалось создать гибридный плейлист: {e}"
+                ))),
+            }
+            return;
+        }
+        let Some(cli) = self.client() else { return };
         match cli.create_playlist(clean, "private").await {
             Ok(pl) => match cli
                 .playlist_add_track(pl.kind, pl.revision, &track.id, track.album_id())
@@ -910,9 +1744,42 @@ impl PlayerCore {
     }
 
     pub async fn rename_playlist(self: &Arc<Self>, kind: u64, new_title: String) {
+        let clean = new_title.trim();
+        if clean.is_empty() {
+            return;
+        }
+        if let Some(mut rec) = self.cache.get_hybrid_playlist_by_kind(kind) {
+            rec.title = clean.to_string();
+            rec.updated_at = chrono::Utc::now().timestamp();
+            match self.cache.save_hybrid_playlist(&rec) {
+                Ok(saved) => {
+                    let pl = saved.to_playlist();
+                    {
+                        let mut st = self.state.write();
+                        let pl_key = format!("pl:0:{kind}");
+                        if st.settings.custom_names.remove(&pl_key).is_some() {
+                            let _ = st.settings.save();
+                        }
+                    }
+                    self.upsert_hybrid_playlist_in_state(&pl);
+                    self.mark_sync_dirty();
+                    self.sync_mobile_browse_tree();
+                    self.emit(CoreNotification::Toast(format!(
+                        "Переименовано в «{}»",
+                        pl.title
+                    )));
+                    self.emit(CoreNotification::PlaylistLoaded(pl));
+                    self.emit(CoreNotification::LibraryUpdated);
+                }
+                Err(e) => {
+                    self.emit(CoreNotification::Toast(format!("Ошибка переименования: {e}")));
+                }
+            }
+            return;
+        }
         let Some(cli) = self.client() else { return };
         let uid = cli.uid();
-        match cli.rename_playlist(kind, new_title.trim()).await {
+        match cli.rename_playlist(kind, clean).await {
             Ok(pl) => {
                 // Remove any stale local alias so the new Yandex Music title is reflected everywhere.
                 {
@@ -931,6 +1798,29 @@ impl PlayerCore {
     }
 
     pub async fn delete_playlist(self: &Arc<Self>, kind: u64) {
+        if let Some(rec) = self.cache.get_hybrid_playlist_by_kind(kind) {
+            match self.cache.delete_hybrid_playlist(&rec.id) {
+                Ok(_) => {
+                    {
+                        let mut st = self.state.write();
+                        st.playlists
+                            .retain(|p| !(p.owner_uid() == 0 && p.kind == kind));
+                        let pl_key = format!("pl:0:{kind}");
+                        st.settings.custom_names.remove(&pl_key);
+                        st.settings.pinned_items.retain(|k| k != &pl_key);
+                        st.settings.remove_item_from_folders(&pl_key);
+                        let _ = st.settings.save();
+                    }
+                    self.mark_sync_dirty();
+                    self.sync_mobile_browse_tree();
+                    self.emit(CoreNotification::PlaylistDeleted { owner_uid: 0, kind });
+                    self.emit(CoreNotification::Toast("Плейлист удалён".into()));
+                    self.emit(CoreNotification::LibraryUpdated);
+                }
+                Err(e) => self.emit(CoreNotification::Toast(format!("Ошибка удаления: {e}"))),
+            }
+            return;
+        }
         let Some(cli) = self.client() else { return };
         let uid = cli.uid();
         match cli.delete_playlist(kind).await {
@@ -955,6 +1845,132 @@ impl PlayerCore {
     }
 
     pub async fn add_track_to_playlist(self: &Arc<Self>, kind: u64, track: Track) {
+        if let Some(rec) = self.cache.get_hybrid_playlist_by_kind(kind) {
+            if rec.tracks.iter().any(|t| t.id == track.id) {
+                self.emit(CoreNotification::Toast(format!(
+                    "Трек уже есть в «{}»",
+                    rec.title
+                )));
+                return;
+            }
+            match self.cache.add_track_to_hybrid_playlist(&rec.id, track) {
+                Ok(saved) => {
+                    let pl = saved.to_playlist();
+                    self.upsert_hybrid_playlist_in_state(&pl);
+                    self.mark_sync_dirty();
+                    self.sync_mobile_browse_tree();
+                    self.emit(CoreNotification::Toast(format!("Добавлено в «{}»", pl.title)));
+                    self.emit(CoreNotification::PlaylistLoaded(pl));
+                    self.emit(CoreNotification::LibraryUpdated);
+                }
+                Err(e) => self.emit(CoreNotification::Toast(format!("Ошибка добавления: {e}"))),
+            }
+            return;
+        }
+
+        if track.is_youtube() {
+            let existing_meta = {
+                let st = self.state.read();
+                st.playlists
+                    .iter()
+                    .find(|p| p.kind == kind && p.owner_uid() != 0)
+                    .or_else(|| st.playlists.iter().find(|p| p.kind == kind))
+                    .cloned()
+            };
+            let ym_owner_uid = existing_meta
+                .as_ref()
+                .map(|p| p.owner_uid())
+                .or_else(|| self.client().map(|c| c.uid()))
+                .unwrap_or(0);
+            let promoted_id = format!("hybrid:ym:{ym_owner_uid}:{kind}");
+            if let Some(existing_hybrid) = self.cache.get_hybrid_playlist(&promoted_id) {
+                if existing_hybrid.tracks.iter().any(|t| t.id == track.id) {
+                    self.emit(CoreNotification::Toast(format!(
+                        "Трек уже есть в «{}»",
+                        existing_hybrid.title
+                    )));
+                    return;
+                }
+                match self
+                    .cache
+                    .add_track_to_hybrid_playlist(&existing_hybrid.id, track)
+                {
+                    Ok(saved) => {
+                        let pl = saved.to_playlist();
+                        self.upsert_hybrid_playlist_in_state(&pl);
+                        self.mark_sync_dirty();
+                        self.sync_mobile_browse_tree();
+                        self.emit(CoreNotification::Toast(format!("Добавлено в «{}»", pl.title)));
+                        self.emit(CoreNotification::PlaylistLoaded(pl));
+                        self.emit(CoreNotification::LibraryUpdated);
+                    }
+                    Err(e) => {
+                        self.emit(CoreNotification::Toast(format!("Ошибка добавления: {e}")));
+                    }
+                }
+                return;
+            }
+
+            let ym_pl = if ym_owner_uid > 0
+                && let Some(cli) = self.client()
+            {
+                cli.get_playlist(ym_owner_uid, kind)
+                    .await
+                    .ok()
+                    .or(existing_meta)
+            } else {
+                existing_meta
+            };
+            let mut tracks: Vec<Track> = ym_pl
+                .as_ref()
+                .map(|p| p.tracks.iter().filter_map(|e| e.track.clone()).collect())
+                .unwrap_or_default();
+            let base_title = ym_pl
+                .as_ref()
+                .map(|p| p.title.trim())
+                .filter(|t| !t.is_empty())
+                .unwrap_or("Гибридный плейлист");
+            if tracks.iter().any(|t| t.id == track.id) {
+                self.emit(CoreNotification::Toast(format!(
+                    "Трек уже есть в «{}»",
+                    base_title
+                )));
+                return;
+            }
+            let cover_url = ym_pl
+                .as_ref()
+                .and_then(|p| p.cover_url(300))
+                .or_else(|| track.cover_url(300));
+            let description = ym_pl.as_ref().and_then(|p| p.description.clone());
+            tracks.push(track);
+            let rec = HybridPlaylistRecord {
+                id: promoted_id,
+                kind: 0,
+                title: format!("{base_title} (Гибрид)"),
+                description,
+                cover_url,
+                source_yt_playlist_id: None,
+                tracks,
+                updated_at: chrono::Utc::now().timestamp(),
+            };
+            match self.cache.save_hybrid_playlist(&rec) {
+                Ok(saved) => {
+                    let pl = saved.to_playlist();
+                    self.upsert_hybrid_playlist_in_state(&pl);
+                    self.mark_sync_dirty();
+                    self.sync_mobile_browse_tree();
+                    self.emit(CoreNotification::Toast(format!(
+                        "Создана гибридная копия «{}» с треком YouTube",
+                        pl.title
+                    )));
+                    self.emit(CoreNotification::PlaylistLoaded(pl));
+                    self.emit(CoreNotification::LibraryUpdated);
+                }
+                Err(e) => self.emit(CoreNotification::Toast(format!("Ошибка сохранения: {e}"))),
+            }
+            return;
+        }
+
         let Some(cli) = self.client() else { return };
         let owner_uid = cli.uid();
         match cli.get_playlist(owner_uid, kind).await {
@@ -1041,6 +2057,37 @@ impl PlayerCore {
         hint_index: usize,
         expected_track_id: Option<String>,
     ) {
+        if let Some(mut rec) = self.cache.get_hybrid_playlist_by_kind(kind) {
+            let local_index = if let Some(ref tid) = expected_track_id {
+                if rec.tracks.get(hint_index).is_some_and(|t| t.id == *tid) {
+                    Some(hint_index)
+                } else {
+                    rec.tracks.iter().position(|t| t.id == *tid)
+                }
+            } else {
+                (hint_index < rec.tracks.len()).then_some(hint_index)
+            };
+            let Some(idx) = local_index else {
+                self.emit(CoreNotification::Toast("Трек уже отсутствует в плейлисте".into()));
+                self.emit(CoreNotification::PlaylistLoaded(rec.to_playlist()));
+                return;
+            };
+            rec.tracks.remove(idx);
+            rec.updated_at = chrono::Utc::now().timestamp();
+            match self.cache.save_hybrid_playlist(&rec) {
+                Ok(saved) => {
+                    let pl = saved.to_playlist();
+                    self.upsert_hybrid_playlist_in_state(&pl);
+                    self.mark_sync_dirty();
+                    self.sync_mobile_browse_tree();
+                    self.emit(CoreNotification::Toast("Трек удалён из плейлиста".into()));
+                    self.emit(CoreNotification::PlaylistLoaded(pl));
+                    self.emit(CoreNotification::LibraryUpdated);
+                }
+                Err(e) => self.emit(CoreNotification::Toast(format!("Ошибка удаления: {e}"))),
+            }
+            return;
+        }
         let Some(cli) = self.client() else { return };
         let owner_uid = cli.uid();
         match cli.get_playlist(owner_uid, kind).await {
@@ -1101,6 +2148,31 @@ impl PlayerCore {
     }
 
     pub(crate) async fn toggle_like_track_local(self: &Arc<Self>, track: Track) {
+        if track.is_youtube() {
+            let (already, likes_copy) = {
+                let mut st = self.state.write();
+                let already = st.liked_ids.contains(&track.id);
+                if already {
+                    st.liked_ids.remove(&track.id);
+                    st.liked_tracks.retain(|t| t.id != track.id);
+                } else {
+                    st.liked_ids.insert(track.id.clone());
+                    st.disliked_ids.remove(&track.id);
+                    if !st.liked_tracks.iter().any(|t| t.id == track.id) {
+                        st.liked_tracks.insert(0, track.clone());
+                    }
+                }
+                (already, st.liked_tracks.clone())
+            };
+            let rev = *self.liked_revision.read();
+            let _ = self.cache.save_liked_tracks(rev, &likes_copy);
+            self.sync_mobile_browse_tree();
+            self.emit(CoreNotification::LibraryUpdated);
+            if already {
+                self.emit(CoreNotification::UnlikedTrack { track });
+            }
+            return;
+        }
         let Some(cli) = self.client() else { return };
         let already = self.state.read().liked_ids.contains(&track.id);
         let res = if already {
@@ -1135,6 +2207,26 @@ impl PlayerCore {
     }
 
     pub async fn toggle_like_artist(self: &Arc<Self>, artist: noctune_api::Artist) {
+        if artist.is_youtube() {
+            let already = {
+                let mut st = self.state.write();
+                let already = st.liked_artists.iter().any(|a| a.id == artist.id);
+                if already {
+                    st.liked_artists.retain(|a| a.id != artist.id);
+                } else if !st.liked_artists.iter().any(|a| a.id == artist.id) {
+                    st.liked_artists.insert(0, artist.clone());
+                }
+                already
+            };
+            self.sync_mobile_browse_tree();
+            self.emit(CoreNotification::LibraryUpdated);
+            self.emit(CoreNotification::Toast(if already {
+                format!("«{}» убран из любимых артистов", artist.name)
+            } else {
+                format!("«{}» добавлен в любимые артисты", artist.name)
+            }));
+            return;
+        }
         let Some(cli) = self.client() else { return };
         let already = self
             .state
@@ -1169,6 +2261,30 @@ impl PlayerCore {
     }
 
     pub async fn toggle_like_album(self: &Arc<Self>, album: noctune_api::Album) {
+        if album.is_youtube() {
+            let already = {
+                let mut st = self.state.write();
+                let already = st.liked_albums.iter().any(|a| a.id == album.id);
+                if already {
+                    st.liked_albums.retain(|a| a.id != album.id);
+                    let key = format!("alb:{}", album.id);
+                    st.settings.pinned_items.retain(|k| k != &key);
+                    st.settings.remove_item_from_folders(&key);
+                    let _ = st.settings.save();
+                } else if !st.liked_albums.iter().any(|a| a.id == album.id) {
+                    st.liked_albums.insert(0, album.clone());
+                }
+                already
+            };
+            self.sync_mobile_browse_tree();
+            self.emit(CoreNotification::LibraryUpdated);
+            self.emit(CoreNotification::Toast(if already {
+                format!("Альбом «{}» убран из медиатеки", album.title)
+            } else {
+                format!("Альбом «{}» сохранён в медиатеку", album.title)
+            }));
+            return;
+        }
         let Some(cli) = self.client() else { return };
         let already = self
             .state
@@ -1219,8 +2335,11 @@ impl PlayerCore {
     }
 
     pub async fn toggle_like_playlist(self: &Arc<Self>, playlist: noctune_api::Playlist) {
-        let Some(cli) = self.client() else { return };
         let owner_uid = playlist.owner_uid();
+        if owner_uid == 0 {
+            return;
+        }
+        let Some(cli) = self.client() else { return };
         let kind = playlist.kind;
         if owner_uid == cli.uid() {
             return;
@@ -1279,14 +2398,40 @@ impl PlayerCore {
     }
 
     pub async fn fetch_tracks_by_ids(self: &Arc<Self>, ids: Vec<String>) {
-        let Some(cli) = self.client() else { return };
         if ids.is_empty() {
             return;
         }
-        if let Ok(tracks) = cli.get_tracks(&ids).await
-            && !tracks.is_empty()
+        let mut ym_ids = Vec::new();
+        let mut yt_ids = Vec::new();
+        for id in ids {
+            if id.starts_with(noctune_api::YT_ID_PREFIX) {
+                yt_ids.push(id);
+            } else if !id.is_empty() {
+                ym_ids.push(id);
+            }
+        }
+        let mut resolved = Vec::new();
+        if !ym_ids.is_empty()
+            && let Some(cli) = self.client()
+            && let Ok(tracks) = cli.get_tracks(&ym_ids).await
         {
-            self.emit(CoreNotification::StatsTracksResolved(tracks));
+            resolved.extend(tracks);
+        }
+        let yt_enabled = self.state.read().settings.yt_music.enabled;
+        for ytid in yt_ids {
+            if let Some(cached) = self.cache.get_track(&ytid) {
+                resolved.push(cached);
+            } else if yt_enabled
+                && let Some(vid) = ytid.strip_prefix(noctune_api::YT_ID_PREFIX)
+                && let Ok(Some(meta)) = self.yt.client().get_track_meta(vid).await
+            {
+                let model = crate::ytmusic::yt_track_to_model(&meta);
+                let _ = self.cache.upsert_tracks(std::slice::from_ref(&model));
+                resolved.push(model);
+            }
+        }
+        if !resolved.is_empty() {
+            self.emit(CoreNotification::StatsTracksResolved(resolved));
         }
     }
 
@@ -1320,7 +2465,6 @@ impl PlayerCore {
     }
 
     pub async fn dislike_track(self: &Arc<Self>, track: Track) {
-        let Some(cli) = self.client() else { return };
         let (already, was_liked) = {
             let st = self.state.read();
             (
@@ -1328,10 +2472,15 @@ impl PlayerCore {
                 st.liked_ids.contains(&track.id),
             )
         };
-        let res = if already {
-            cli.undislike_track(&track.id).await
+        let res = if track.is_youtube() {
+            Ok(())
         } else {
-            cli.dislike_track(&track.id).await
+            let Some(cli) = self.client() else { return };
+            if already {
+                cli.undislike_track(&track.id).await
+            } else {
+                cli.dislike_track(&track.id).await
+            }
         };
         match res {
             Ok(()) => {
@@ -1398,15 +2547,17 @@ impl PlayerCore {
     }
 
     pub async fn undo_dislike_track(self: &Arc<Self>, track: Track, restore_like: bool) {
-        let Some(cli) = self.client() else { return };
-        if let Err(e) = cli.undislike_track(&track.id).await {
-            self.emit(CoreNotification::Toast(format!(
-                "Не удалось отменить дизлайк: {e}"
-            )));
-            return;
-        }
-        if restore_like {
-            let _ = cli.like_track(&track.id).await;
+        if !track.is_youtube() {
+            let Some(cli) = self.client() else { return };
+            if let Err(e) = cli.undislike_track(&track.id).await {
+                self.emit(CoreNotification::Toast(format!(
+                    "Не удалось отменить дизлайк: {e}"
+                )));
+                return;
+            }
+            if restore_like {
+                let _ = cli.like_track(&track.id).await;
+            }
         }
         {
             let mut st = self.state.write();
@@ -1434,9 +2585,95 @@ impl PlayerCore {
 
     /// Download & decrypt a track for offline playback.
     pub async fn download_offline_track(self: &Arc<Self>, track: Track) {
+        let tid = track.id.clone();
+
+        if let Some(vid) = track.youtube_video_id().map(str::to_string) {
+            let yt_enabled = self.state.read().settings.yt_music.enabled;
+            let result: Result<()> = async {
+                if !yt_enabled {
+                    anyhow::bail!("YouTube Music отключён в настройках");
+                }
+                let resolved = self.yt.resolve_playable_m4a_or_opus(&vid).await?;
+                let TrackMediaInput::YtStreamUrl {
+                    url,
+                    codec_hint,
+                    proxy_url,
+                    headers,
+                    ..
+                } = resolved.media
+                else {
+                    anyhow::bail!("Неподдерживаемый тип медиапотока YT");
+                };
+                let codec = codec_hint.unwrap_or_else(|| resolved.format.container.clone());
+                let ext = if codec.contains("webm") || codec.contains("weba") {
+                    "webm"
+                } else if codec.contains("mka") {
+                    "mka"
+                } else if codec.contains("ogg") || codec.contains("opus") {
+                    "ogg"
+                } else {
+                    "m4a"
+                };
+                let mut builder = reqwest::Client::builder()
+                    .connect_timeout(Duration::from_secs(12))
+                    .read_timeout(Duration::from_secs(30));
+                if let Some(ref raw_proxy) = proxy_url {
+                    let norm = noctune_ytmusic::normalize_yt_proxy_url(raw_proxy)
+                        .map_err(|e| anyhow::anyhow!("Некорректный прокси YT: {e}"))?;
+                    builder = builder.proxy(reqwest::Proxy::all(&norm)?);
+                } else {
+                    builder = builder.no_proxy();
+                }
+                let http = builder.build()?;
+                let mut req = http.get(&url);
+                for (name, val) in &headers {
+                    if !name.eq_ignore_ascii_case("host") {
+                        req = req.header(name.as_str(), val.as_str());
+                    }
+                }
+                let bytes = req.send().await?.error_for_status()?.bytes().await?;
+                tokio::fs::create_dir_all(self.cache.offline_dir()).await?;
+                let safe_stem = tid.replace(':', "_");
+                let dest = self.cache.offline_dir().join(format!("{safe_stem}.{ext}"));
+                let tmp = dest.with_extension("tmp");
+                tokio::fs::write(&tmp, &bytes).await?;
+                tokio::fs::rename(&tmp, &dest).await?;
+                self.cache
+                    .save_offline_track(&track, dest, &codec, bytes.len() as u64)?;
+                Ok(())
+            }
+            .await;
+
+            match result {
+                Ok(()) => {
+                    let offline_list = self.cache.list_offline_tracks();
+                    let mut st = self.state.write();
+                    st.offline_ids = offline_list.iter().map(|(t, _)| t.id.clone()).collect();
+                    st.offline_tracks = offline_list
+                        .into_iter()
+                        .map(|(t, e)| (t, e.size_bytes))
+                        .collect();
+                    self.emit(CoreNotification::DownloadProgress {
+                        track_id: tid,
+                        done: true,
+                        error: None,
+                    });
+                    self.emit(CoreNotification::Toast(format!("Скачано: {}", track.title)));
+                }
+                Err(e) => {
+                    self.emit(CoreNotification::DownloadProgress {
+                        track_id: tid,
+                        done: false,
+                        error: Some(e.to_string()),
+                    });
+                    self.emit(CoreNotification::Toast(format!("Ошибка загрузки: {e}")));
+                }
+            }
+            return;
+        }
+
         let Some(cli) = self.client() else { return };
         let quality = self.state.read().settings.quality;
-        let tid = track.id.clone();
 
         let result: Result<()> = async {
             let info = cli.get_file_info(&tid, quality).await?;
@@ -1592,7 +2829,14 @@ impl PlayerCore {
         }
         let me = self.clone();
         self.rt_handle.spawn(async move {
-            let res = me.cache.ensure_cover_cached(&url).await;
+            let res = if noctune_cache::is_youtube_media_host(&url) {
+                match me.yt.fetch_cover_bytes_routed(&url).await {
+                    Ok(bytes) => me.cache.store_cover_bytes(&url, &bytes).await,
+                    Err(e) => Err(e),
+                }
+            } else {
+                me.cache.ensure_cover_cached(&url).await
+            };
             me.cover_inflight.write().remove(&url);
             if let Ok(path) = res {
                 me.insert_cover_map(&url, path.clone());
@@ -1713,6 +2957,128 @@ impl PlayerCore {
             }
     }
 
+}
+
+pub(crate) fn build_unified_search_response(
+    query: &str,
+    ym: Option<&SearchResponse>,
+    yt: Option<&noctune_ytmusic::YtSearchResults>,
+) -> UnifiedSearchResponse {
+    let ym_tracks: Vec<Track> = ym
+        .and_then(|r| r.tracks.as_ref())
+        .map(|b| b.results.clone())
+        .unwrap_or_default();
+    let ym_albums: Vec<Album> = ym
+        .and_then(|r| r.albums.as_ref())
+        .map(|b| b.results.clone())
+        .unwrap_or_default();
+    let ym_artists: Vec<Artist> = ym
+        .and_then(|r| r.artists.as_ref())
+        .map(|b| b.results.clone())
+        .unwrap_or_default();
+    let mut playlists: Vec<Playlist> = ym
+        .and_then(|r| r.playlists.as_ref())
+        .map(|b| b.results.clone())
+        .unwrap_or_default();
+
+    let yt_tracks: Vec<YtTrack> = yt
+        .map(|r| {
+            let mut combined = r.tracks.clone();
+            let mut seen: HashSet<String> = combined.iter().map(|t| t.video_id.clone()).collect();
+            for v in &r.videos {
+                if seen.insert(v.video_id.clone()) {
+                    combined.push(v.clone());
+                }
+            }
+            combined
+        })
+        .unwrap_or_default();
+    let yt_albums = yt.map(|r| r.albums.clone()).unwrap_or_default();
+    let yt_artists = yt.map(|r| r.artists.clone()).unwrap_or_default();
+    if let Some(yt_res) = yt {
+        for yt_pl in &yt_res.playlists {
+            playlists.push(crate::ytmusic::yt_playlist_to_model(yt_pl));
+        }
+    }
+
+    UnifiedSearchResponse {
+        query: query.to_string(),
+        tracks: crate::ytmusic::deduplicate_unified_tracks(ym_tracks, yt_tracks),
+        albums: crate::ytmusic::merge_unified_albums(ym_albums, yt_albums),
+        artists: crate::ytmusic::merge_unified_artists(ym_artists, yt_artists),
+        playlists,
+    }
+}
+
+fn yt_search_to_ym_response(query: &str, yt: &noctune_ytmusic::YtSearchResults) -> SearchResponse {
+    let mut tracks: Vec<Track> = yt
+        .tracks
+        .iter()
+        .map(crate::ytmusic::yt_track_to_model)
+        .collect();
+    let mut seen: HashSet<String> = tracks.iter().map(|t| t.id.clone()).collect();
+    for v in &yt.videos {
+        let model = crate::ytmusic::yt_track_to_model(v);
+        if seen.insert(model.id.clone()) {
+            tracks.push(model);
+        }
+    }
+    let albums: Vec<Album> = yt
+        .albums
+        .iter()
+        .map(crate::ytmusic::yt_album_to_model)
+        .collect();
+    let artists: Vec<Artist> = yt
+        .artists
+        .iter()
+        .map(crate::ytmusic::yt_artist_to_model)
+        .collect();
+    let playlists: Vec<Playlist> = yt
+        .playlists
+        .iter()
+        .map(crate::ytmusic::yt_playlist_to_model)
+        .collect();
+
+    SearchResponse {
+        text: query.to_string(),
+        tracks: if tracks.is_empty() {
+            None
+        } else {
+            Some(SearchBucket {
+                total: tracks.len() as u32,
+                per_page: tracks.len() as u32,
+                results: tracks,
+            })
+        },
+        artists: if artists.is_empty() {
+            None
+        } else {
+            Some(SearchBucket {
+                total: artists.len() as u32,
+                per_page: artists.len() as u32,
+                results: artists,
+            })
+        },
+        albums: if albums.is_empty() {
+            None
+        } else {
+            Some(SearchBucket {
+                total: albums.len() as u32,
+                per_page: albums.len() as u32,
+                results: albums,
+            })
+        },
+        playlists: if playlists.is_empty() {
+            None
+        } else {
+            Some(SearchBucket {
+                total: playlists.len() as u32,
+                per_page: playlists.len() as u32,
+                results: playlists,
+            })
+        },
+        podcasts: None,
+    }
 }
 
 #[cfg(test)]
@@ -2035,5 +3401,622 @@ mod tests {
         assert!(core.cache.existing_cover_path(url).is_none());
         assert!(!path.exists());
         assert_eq!(core.state.read().current_cover_path, None);
+    }
+
+    #[tokio::test]
+    async fn unified_search_deduplicates_tracks_merges_catalog_and_toggles_source() {
+        let (_guard, _root) = crate::test_core_lock().await;
+        let (core, _rx) = PlayerCore::start(Some("noctune_unified_search_test"), false)
+            .await
+            .unwrap();
+
+        let ym_track = Track {
+            id: "10001".into(),
+            title: "Midnight City".into(),
+            artists: vec![Artist {
+                id: "501".into(),
+                name: "M83".into(),
+                ..Default::default()
+            }],
+            duration_ms: 243_000,
+            available: true,
+            ..Default::default()
+        };
+        let ym_resp_unavail = SearchResponse {
+            text: "M83".into(),
+            tracks: Some(SearchBucket {
+                total: 1,
+                per_page: 20,
+                results: vec![Track {
+                    available: false,
+                    ..ym_track.clone()
+                }],
+            }),
+            albums: None,
+            artists: None,
+            playlists: None,
+            podcasts: None,
+        };
+        let ym_resp = SearchResponse {
+            text: "M83".into(),
+            tracks: Some(SearchBucket {
+                total: 1,
+                per_page: 20,
+                results: vec![ym_track],
+            }),
+            albums: Some(SearchBucket {
+                total: 1,
+                per_page: 20,
+                results: vec![make_album("7001", "Hurry Up, We're Dreaming", "2011-10-18", None)],
+            }),
+            artists: Some(SearchBucket {
+                total: 1,
+                per_page: 20,
+                results: vec![Artist {
+                    id: "501".into(),
+                    name: "M83".into(),
+                    ..Default::default()
+                }],
+            }),
+            playlists: None,
+            podcasts: None,
+        };
+
+        let yt_match = YtTrack {
+            video_id: "dX3k_QDnzHE".into(),
+            title: "Midnight City".into(),
+            artists: vec![noctune_ytmusic::YtArtistRef {
+                browse_id: Some("UCm83".into()),
+                name: "M83".into(),
+            }],
+            duration_secs: Some(244), // +1s within +-3s canonical tolerance
+            category: noctune_ytmusic::YtTrackCategory::Song,
+            ..Default::default()
+        };
+        let yt_unique_video = YtTrack {
+            video_id: "9a9b9c9d9e9".into(),
+            title: "Outro Live Session".into(),
+            artists: vec![noctune_ytmusic::YtArtistRef {
+                browse_id: Some("UCm83".into()),
+                name: "M83".into(),
+            }],
+            duration_secs: Some(250),
+            category: noctune_ytmusic::YtTrackCategory::Live,
+            ..Default::default()
+        };
+        let yt_resp = noctune_ytmusic::YtSearchResults {
+            tracks: vec![yt_match],
+            videos: vec![yt_unique_video],
+            albums: vec![noctune_ytmusic::YtAlbum {
+                browse_id: "MPREb_junk_album".into(),
+                title: "Junk".into(),
+                artists: vec![noctune_ytmusic::YtArtistRef {
+                    browse_id: Some("UCm83".into()),
+                    name: "M83".into(),
+                }],
+                year: Some(2016),
+                ..Default::default()
+            }],
+            artists: vec![noctune_ytmusic::YtArtistDetail {
+                browse_id: "UCother".into(),
+                name: "Kiasmos".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        let unified = build_unified_search_response("M83", Some(&ym_resp), Some(&yt_resp));
+        assert_eq!(unified.tracks.len(), 2);
+
+        let merged = unified
+            .tracks
+            .iter()
+            .find(|g| g.ym_track.is_some() && g.yt_track.is_some())
+            .expect("matching YM + YT tracks should merge into one UnifiedTrackGroup");
+        assert!(merged.can_switch_source());
+        assert_eq!(merged.selected_source, TrackSource::Yandex);
+        assert_eq!(merged.active_track().map(|t| t.id.as_str()), Some("10001"));
+
+        let yt_only = unified
+            .tracks
+            .iter()
+            .find(|g| g.ym_track.is_none() && g.yt_track.is_some())
+            .expect("unique YT video must stay in unified results");
+        assert!(!yt_only.can_switch_source());
+        assert_eq!(
+            yt_only.selected_source,
+            TrackSource::YouTube {
+                video_id: "9a9b9c9d9e9".into(),
+            }
+        );
+        assert_eq!(unified.albums.len(), 2);
+        assert_eq!(unified.artists.len(), 2);
+
+        let key = merged.canonical_key.clone();
+        let yt_only_key = yt_only.canonical_key.clone();
+        core.state.write().unified_search = Some(unified);
+
+        assert_eq!(
+            core.switch_unified_search_source(&key),
+            Some(TrackSource::YouTube {
+                video_id: "dX3k_QDnzHE".into(),
+            })
+        );
+        assert_eq!(
+            core.switch_unified_search_source(&key),
+            Some(TrackSource::Yandex)
+        );
+        assert_eq!(
+            core.switch_unified_search_source(&yt_only_key),
+            None
+        );
+
+        let unavail_unified =
+            build_unified_search_response("M83", Some(&ym_resp_unavail), Some(&yt_resp));
+        let unavail_merged = unavail_unified
+            .tracks
+            .iter()
+            .find(|g| g.ym_track.is_some() && g.yt_track.is_some())
+            .expect("unavailable YM + YT match should still merge");
+        assert_eq!(
+            unavail_merged.selected_source,
+            TrackSource::YouTube {
+                video_id: "dX3k_QDnzHE".into(),
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn guest_yt_likes_tracks_by_ids_and_hybrid_playlist_work_without_ym_auth() {
+        let (_guard, _root) = crate::test_core_lock().await;
+        let (core, mut rx) = PlayerCore::start(Some("noctune_guest_yt_lib_test"), false)
+            .await
+            .unwrap();
+        assert!(core.client().is_none(), "test assumes guest mode without YM auth");
+
+        let yt_model = crate::ytmusic::yt_track_to_model(&YtTrack {
+            video_id: "dQw4w9WgXcQ".into(),
+            title: "Guest YT Track".into(),
+            artists: vec![noctune_ytmusic::YtArtistRef {
+                browse_id: None,
+                name: "Guest Artist".into(),
+            }],
+            duration_secs: Some(213),
+            category: noctune_ytmusic::YtTrackCategory::Song,
+            ..Default::default()
+        });
+
+        // 1. Guest YT like toggles locally without requiring YM auth.
+        core.toggle_like_track_local(yt_model.clone()).await;
+        assert!(core.state.read().liked_ids.contains("yt:dQw4w9WgXcQ"));
+        assert!(core
+            .state
+            .read()
+            .liked_tracks
+            .iter()
+            .any(|t| t.id == "yt:dQw4w9WgXcQ"));
+
+        // 2. Partitioned fetch_tracks_by_ids resolves cached YT tracks without YM client.
+        core.cache
+            .upsert_tracks(std::slice::from_ref(&yt_model))
+            .unwrap();
+        while rx.try_recv().is_ok() {}
+        core.fetch_tracks_by_ids(vec!["999999".into(), "yt:dQw4w9WgXcQ".into()])
+            .await;
+        let mut resolved_ids = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            if let CoreNotification::StatsTracksResolved(tracks) = ev {
+                resolved_ids.extend(tracks.into_iter().map(|t| t.id));
+            }
+        }
+        assert_eq!(resolved_ids, vec!["yt:dQw4w9WgXcQ".to_string()]);
+
+        // 3. Hybrid playlist (`owner_uid == 0`) loads from local CacheStore without YM auth.
+        let rec = crate::ytmusic::yt_playlist_to_hybrid_record(&noctune_ytmusic::YtPlaylist {
+            playlist_id: "PLguest123".into(),
+            browse_id: "VLPLguest123".into(),
+            title: "Guest Hybrid Mix".into(),
+            author: Some("YouTube".into()),
+            cover_url: None,
+            tracks: vec![YtTrack {
+                video_id: "dQw4w9WgXcQ".into(),
+                title: "Guest YT Track".into(),
+                artists: vec![noctune_ytmusic::YtArtistRef {
+                    browse_id: None,
+                    name: "Guest Artist".into(),
+                }],
+                duration_secs: Some(213),
+                ..Default::default()
+            }],
+            continuation: None,
+        });
+        let saved = core.cache.save_hybrid_playlist(&rec).unwrap();
+        core.load_playlist(0, saved.kind).await;
+
+        let mut loaded_title = None;
+        while let Ok(ev) = rx.try_recv() {
+            if let CoreNotification::PlaylistLoaded(pl) = ev {
+                loaded_title = Some(pl.title);
+            }
+        }
+        assert_eq!(loaded_title.as_deref(), Some("Guest Hybrid Mix"));
+    }
+
+    #[tokio::test]
+    async fn hybrid_playlist_crud_and_yt_promotion_work_without_ym_auth() {
+        let (_guard, _root) = crate::test_core_lock().await;
+        let (core, mut rx) = PlayerCore::start(Some("noctune_hybrid_crud_test"), false)
+            .await
+            .unwrap();
+        assert!(core.client().is_none(), "test assumes guest mode without YM auth");
+
+        let yt_track = crate::ytmusic::yt_track_to_model(&YtTrack {
+            video_id: "hybVid1".into(),
+            title: "Hybrid YT Song".into(),
+            artists: vec![noctune_ytmusic::YtArtistRef {
+                browse_id: None,
+                name: "YT Artist".into(),
+            }],
+            duration_secs: Some(195),
+            ..Default::default()
+        });
+        let yt_track_2 = crate::ytmusic::yt_track_to_model(&YtTrack {
+            video_id: "hybVid2".into(),
+            title: "Hybrid YT Song 2".into(),
+            artists: vec![noctune_ytmusic::YtArtistRef {
+                browse_id: None,
+                name: "YT Artist".into(),
+            }],
+            duration_secs: Some(205),
+            ..Default::default()
+        });
+        let ym_track = Track {
+            id: "888001".into(),
+            title: "Mixed YM Song".into(),
+            artists: vec![Artist {
+                id: "901".into(),
+                name: "YM Artist".into(),
+                ..Default::default()
+            }],
+            duration_ms: 210_000,
+            available: true,
+            ..Default::default()
+        };
+
+        // 1. create_playlist_with_track with yt: track creates HybridPlaylistRecord
+        core.create_playlist_with_track("YT Test Mix".into(), yt_track.clone())
+            .await;
+        let created = core
+            .state
+            .read()
+            .playlists
+            .iter()
+            .find(|p| p.owner_uid() == 0 && p.title == "YT Test Mix")
+            .cloned()
+            .expect("hybrid playlist should be inserted into state");
+        let h_kind = created.kind;
+
+        // 2. add_track_to_playlist mixes YM track into owner_uid == 0 hybrid playlist & ignores dupes
+        core.add_track_to_playlist(h_kind, ym_track.clone()).await;
+        core.add_track_to_playlist(h_kind, yt_track.clone()).await;
+        let after_add = core.cache.get_hybrid_playlist_by_kind(h_kind).unwrap();
+        assert_eq!(after_add.tracks.len(), 2);
+        assert_eq!(after_add.tracks[0].id, "yt:hybVid1");
+        assert_eq!(after_add.tracks[1].id, "888001");
+
+        // 3. rename_playlist updates owner_uid == 0 hybrid playlist locally
+        core.rename_playlist(h_kind, "Renamed Hybrid Mix".into())
+            .await;
+        let renamed = core.cache.get_hybrid_playlist_by_kind(h_kind).unwrap();
+        assert_eq!(renamed.title, "Renamed Hybrid Mix");
+        assert!(core
+            .state
+            .read()
+            .playlists
+            .iter()
+            .any(|p| p.owner_uid() == 0 && p.kind == h_kind && p.title == "Renamed Hybrid Mix"));
+
+        // 4. remove_track_from_playlist removes yt: track cleanly from owner_uid == 0
+        core.remove_track_from_playlist(h_kind, 0, Some(yt_track.id.clone()))
+            .await;
+        let after_rm = core.cache.get_hybrid_playlist_by_kind(h_kind).unwrap();
+        assert_eq!(after_rm.tracks.len(), 1);
+        assert_eq!(after_rm.tracks[0].id, "888001");
+
+        // 5. Adding a yt: track to an existing YM playlist promotes/appends in CacheStore cleanly
+        core.state.write().playlists.push(Playlist {
+            uid: 777,
+            kind: 4242,
+            title: "Original YM List".into(),
+            track_count: 0,
+            ..Default::default()
+        });
+        core.add_track_to_playlist(4242, yt_track.clone()).await;
+        core.add_track_to_playlist(4242, yt_track_2.clone()).await;
+        let promoted = core
+            .cache
+            .get_hybrid_playlist("hybrid:ym:777:4242")
+            .expect("adding yt: track to YM playlist must promote to hybrid playlist");
+        assert_eq!(promoted.tracks.len(), 2);
+        assert_eq!(promoted.tracks[0].id, "yt:hybVid1");
+        assert_eq!(promoted.tracks[1].id, "yt:hybVid2");
+
+        // 6. delete_playlist removes owner_uid == 0 hybrid playlist & emits PlaylistDeleted
+        while rx.try_recv().is_ok() {}
+        core.delete_playlist(h_kind).await;
+        assert!(core.cache.get_hybrid_playlist_by_kind(h_kind).is_none());
+        assert!(!core
+            .state
+            .read()
+            .playlists
+            .iter()
+            .any(|p| p.owner_uid() == 0 && p.kind == h_kind));
+        let mut saw_deleted = false;
+        while let Ok(ev) = rx.try_recv() {
+            if let CoreNotification::PlaylistDeleted { owner_uid: 0, kind } = ev
+                && kind == h_kind
+            {
+                saw_deleted = true;
+            }
+        }
+        assert!(saw_deleted);
+    }
+
+    #[tokio::test]
+    async fn yt_artist_album_and_hybrid_playlist_like_guards_skip_ym_api() {
+        let (_guard, _root) = crate::test_core_lock().await;
+        let (core, _rx) = PlayerCore::start(Some("noctune_yt_like_guards_test"), false)
+            .await
+            .unwrap();
+        assert!(core.client().is_none(), "test assumes guest mode without YM auth");
+
+        let yt_artist = Artist {
+            id: "yt:UCtestArtist".into(),
+            name: "YT Test Artist".into(),
+            ..Default::default()
+        };
+        assert!(yt_artist.is_youtube());
+        core.toggle_like_artist(yt_artist.clone()).await;
+        assert!(core
+            .state
+            .read()
+            .liked_artists
+            .iter()
+            .any(|a| a.id == "yt:UCtestArtist"));
+        core.toggle_like_artist(yt_artist).await;
+        assert!(!core
+            .state
+            .read()
+            .liked_artists
+            .iter()
+            .any(|a| a.id == "yt:UCtestArtist"));
+
+        let yt_album = Album {
+            id: "yt:MPREb_testAlbum".into(),
+            title: "YT Test Album".into(),
+            ..Default::default()
+        };
+        assert!(yt_album.is_youtube());
+        core.toggle_like_album(yt_album.clone()).await;
+        assert!(core
+            .state
+            .read()
+            .liked_albums
+            .iter()
+            .any(|a| a.id == "yt:MPREb_testAlbum"));
+        core.toggle_like_album(yt_album).await;
+        assert!(!core
+            .state
+            .read()
+            .liked_albums
+            .iter()
+            .any(|a| a.id == "yt:MPREb_testAlbum"));
+
+        let hybrid_pl = Playlist {
+            uid: 0,
+            kind: 99999,
+            title: "Hybrid Guard Test".into(),
+            ..Default::default()
+        };
+        core.toggle_like_playlist(hybrid_pl).await;
+        assert!(!core
+            .state
+            .read()
+            .playlists
+            .iter()
+            .any(|p| p.kind == 99999));
+    }
+
+    #[tokio::test]
+    async fn unimported_yt_search_playlist_opens_and_plays_without_sqlite_pollution() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let (_guard, root) = crate::test_core_lock().await;
+        let iso = root.join(format!("yt-search-pl-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&iso).unwrap();
+        let (core, mut rx) = PlayerCore::start_with_options(crate::PlayerCoreOptions {
+            bus_suffix: Some("noctune_yt_search_pl_test".into()),
+            headless_audio: true,
+            isolated_dir: Some(iso.clone()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        assert!(core.client().is_none(), "test runs in guest mode");
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let browse_body = serde_json::json!({
+            "header": {
+                "musicDetailHeaderRenderer": {
+                    "title": { "runs": [{ "text": "Search YT Playlist" }] },
+                    "subtitle": { "runs": [{ "text": "YouTube Creator" }] }
+                }
+            },
+            "contents": {
+                "singleColumnBrowseResultsRenderer": {
+                    "tabs": [{
+                        "tabRenderer": {
+                            "content": {
+                                "sectionListRenderer": {
+                                    "contents": [{
+                                        "musicPlaylistShelfRenderer": {
+                                            "contents": [
+                                                {
+                                                    "musicResponsiveListItemRenderer": {
+                                                        "playlistItemData": { "videoId": "srchPlVid1" },
+                                                        "flexColumns": [
+                                                            { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Track One" }] } } },
+                                                            { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Artist A" }] } } }
+                                                        ],
+                                                        "fixedColumns": [
+                                                            { "musicResponsiveListItemFixedColumnRenderer": { "text": { "runs": [{ "text": "3:15" }] } } }
+                                                        ]
+                                                    }
+                                                },
+                                                {
+                                                    "musicResponsiveListItemRenderer": {
+                                                        "playlistItemData": { "videoId": "srchPlVid2" },
+                                                        "flexColumns": [
+                                                            { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Track Two" }] } } },
+                                                            { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Artist B" }] } } }
+                                                        ],
+                                                        "fixedColumns": [
+                                                            { "musicResponsiveListItemFixedColumnRenderer": { "text": { "runs": [{ "text": "4:02" }] } } }
+                                                        ]
+                                                    }
+                                                }
+                                            ]
+                                        }
+                                    }]
+                                }
+                            }
+                        }
+                    }]
+                }
+            }
+        })
+        .to_string();
+
+        let srv = tokio::spawn(async move {
+            let dummy_audio = b"DUMMY_M4A_BYTES_0123456789";
+            for _ in 0..8 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let body_clone = browse_body.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req_txt = String::from_utf8_lossy(&buf[..n]);
+                    if req_txt.starts_with("POST ") {
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body_clone.len()
+                        );
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                        let _ = sock.write_all(body_clone.as_bytes()).await;
+                    } else {
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            dummy_audio.len()
+                        );
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                        let _ = sock.write_all(dummy_audio).await;
+                    }
+                });
+            }
+        });
+
+        // Pre-populate StreamCache for the first track so play_playlist_by_id resolves locally.
+        let audio_url = format!("http://{addr}/stream.m4a");
+        core.stream_cache
+            .download_to_cache_routed(
+                None,
+                None,
+                &[],
+                &crate::stream_cache::yt_stream_cache_key("srchPlVid1"),
+                noctune_api::AudioQuality::High,
+                &audio_url,
+                None,
+                "m4a",
+                &|| false,
+                None,
+            )
+            .await
+            .unwrap();
+
+        let yt_stub = noctune_ytmusic::YtPlaylist {
+            playlist_id: "PLsearch999".into(),
+            browse_id: "VLPLsearch999".into(),
+            title: "Search YT Playlist".into(),
+            author: Some("YouTube Creator".into()),
+            cover_url: None,
+            tracks: Vec::new(),
+            continuation: None,
+        };
+        let unified = build_unified_search_response(
+            "search pl",
+            None,
+            Some(&noctune_ytmusic::YtSearchResults {
+                playlists: vec![yt_stub],
+                ..Default::default()
+            }),
+        );
+        let pl_kind = unified.playlists[0].kind;
+        assert_eq!(unified.playlists[0].owner_uid(), 0);
+        assert!(core.cache.load_hybrid_playlists().is_empty());
+        core.state.write().unified_search = Some(unified);
+
+        let mock_yt = noctune_ytmusic::YtMusicClient::with_endpoints(
+            Arc::clone(core.yt.router()),
+            noctune_ytmusic::YtEndpointConfig::with_mock_base(format!("http://{addr}")),
+        );
+
+        while rx.try_recv().is_ok() {}
+        core.load_playlist_with_yt(&mock_yt, 0, pl_kind).await;
+
+        let mut loaded_pl = None;
+        while let Ok(ev) = rx.try_recv() {
+            if let CoreNotification::PlaylistLoaded(pl) = ev {
+                loaded_pl = Some(pl);
+            }
+        }
+        let loaded_pl = loaded_pl.expect("unimported YT search playlist should emit PlaylistLoaded");
+        assert_eq!(loaded_pl.owner_uid(), 0);
+        assert_eq!(loaded_pl.kind, pl_kind);
+        assert_eq!(loaded_pl.title, "Search YT Playlist");
+        assert_eq!(loaded_pl.tracks.len(), 2);
+        assert!(
+            core.cache.load_hybrid_playlists().is_empty(),
+            "opening YT search playlist must NOT pollute SQLite hybrid_playlists"
+        );
+
+        core.play_playlist_by_id_with_yt(&mock_yt, 0, pl_kind).await;
+        {
+            let st = core.state.read();
+            assert_eq!(st.queue.len(), 2);
+            assert_eq!(st.queue[0].id, "yt:srchPlVid1");
+            assert_eq!(st.queue[1].id, "yt:srchPlVid2");
+        }
+        assert!(
+            core.cache.load_hybrid_playlists().is_empty(),
+            "playing YT search playlist must NOT pollute SQLite hybrid_playlists"
+        );
+
+        // Unknown synthetic kind still returns PlaylistLoadFailed cleanly
+        while rx.try_recv().is_ok() {}
+        core.load_playlist(0, 123_456_789).await;
+        let mut saw_failed = false;
+        while let Ok(ev) = rx.try_recv() {
+            if let CoreNotification::PlaylistLoadFailed { owner_uid: 0, kind: 123_456_789, .. } = ev {
+                saw_failed = true;
+            }
+        }
+        assert!(saw_failed);
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&iso);
     }
 }

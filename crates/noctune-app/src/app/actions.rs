@@ -226,12 +226,20 @@ impl NoctuneApp {
             }
             TrackSource::History => self.ui.history_tracks.get(idx).cloned(),
             TrackSource::Offline => self.ui.offline_tracks.get(idx).map(|(t, _)| t.clone()),
-            TrackSource::Search => self
-                .search_result
-                .as_ref()
-                .and_then(|sr| sr.tracks.as_ref())
-                .and_then(|tb| tb.results.get(idx))
-                .cloned(),
+            TrackSource::Search => {
+                if let Some(unified) = self.active_unified_search() {
+                    unified
+                        .tracks
+                        .get(idx)
+                        .and_then(|g| g.active_track().cloned())
+                } else {
+                    self.search_result
+                        .as_ref()
+                        .and_then(|sr| sr.tracks.as_ref())
+                        .and_then(|tb| tb.results.get(idx))
+                        .cloned()
+                }
+            }
             TrackSource::ArtistPopular => self
                 .artist_detail
                 .as_ref()
@@ -416,11 +424,17 @@ impl NoctuneApp {
                 self.detail_loading = false;
                 self.detail_error = None;
                 self.search_result = None;
+                self.unified_search = None;
                 self.search_page = 0;
                 self.search_exhausted = false;
                 self.search_loading_more = false;
                 self.search_error = None;
                 self.search_query.clear();
+                self.yt_versions_modal = None;
+                self.yt_import_modal_open = false;
+                self.yt_import_busy = false;
+                self.yt_import_error = None;
+                self.yt_check_busy = false;
                 self.stats_report = None;
                 self.stats_resolved_tracks.clear();
                 self.ai_pl_result = None;
@@ -1170,6 +1184,67 @@ impl NoctuneApp {
                 self.update_status_msg = Some(format!("Ошибка: {err}"));
                 self.show_toast(format!("Обновление не удалось: {err}"));
             }
+            CoreNotification::YtStatusUpdated { status, text } => {
+                self.ui.yt_transport_status = status;
+                self.ui.yt_transport_status_text = text.clone();
+                if !text.is_empty() {
+                    self.yt_status_text = text;
+                } else {
+                    self.yt_status_text = self.ui.yt_transport_status.ui_label();
+                }
+                self.yt_check_busy = false;
+            }
+            CoreNotification::YtVersionsLoaded { track_id, versions } => {
+                if let Some(ref mut modal) = self.yt_versions_modal
+                    && modal.track.id == track_id
+                {
+                    modal.loading = false;
+                    modal.versions = versions;
+                    modal.error = None;
+                }
+            }
+            CoreNotification::YtVersionsFailed { track_id, error } => {
+                if let Some(ref mut modal) = self.yt_versions_modal
+                    && modal.track.id == track_id
+                {
+                    modal.loading = false;
+                    modal.error = Some(error);
+                }
+            }
+            CoreNotification::UnifiedSearchLoaded(unified) => {
+                let tracks: Vec<Track> = unified
+                    .tracks
+                    .iter()
+                    .filter_map(|g| g.active_track().cloned())
+                    .collect();
+                self.prefetch_tracks(&tracks, 24);
+                self.unified_search = Some(unified.clone());
+                self.ui.unified_search = Some(unified);
+                self.search_loading = false;
+                self.search_loading_more = false;
+                self.search_error = None;
+            }
+            CoreNotification::HybridPlaylistImported(pl) => {
+                self.yt_import_busy = false;
+                self.yt_import_error = None;
+                self.yt_import_modal_open = false;
+                self.yt_import_url_buf.clear();
+                if self.active_field == ActiveField::YtPlaylistImport {
+                    self.active_field = ActiveField::None;
+                }
+                let owner_uid = pl.owner_uid();
+                let kind = pl.kind;
+                self.ui
+                    .playlists
+                    .retain(|p| !(p.owner_uid() == owner_uid && p.kind == kind));
+                self.ui.playlists.insert(0, pl.clone());
+                self.playlist_detail = Some(pl);
+                self.navigate(Page::Playlist { owner_uid, kind }, cx);
+            }
+            CoreNotification::HybridPlaylistImportFailed(err) => {
+                self.yt_import_busy = false;
+                self.yt_import_error = Some(err);
+            }
             CoreNotification::Toast(msg) => self.show_toast(msg),
             CoreNotification::RaiseWindow | CoreNotification::ToggleWindow => {
                 cx.activate(true);
@@ -1455,6 +1530,249 @@ impl NoctuneApp {
         }
     }
 
+    pub(crate) fn active_unified_search(&self) -> Option<&noctune_core::UnifiedSearchResponse> {
+        if !self.ui.settings.yt_music.enabled || !self.ui.settings.yt_music.unified_search {
+            return None;
+        }
+        if !matches!(self.search_tab, SearchTab::All | SearchTab::Tracks) {
+            return None;
+        }
+        self.unified_search.as_ref().filter(|u| !u.query.is_empty())
+    }
+
+    pub(crate) fn open_yt_versions(&mut self, track: Track, cx: &mut Context<Self>) {
+        self.close_all_popovers();
+        self.yt_versions_modal = Some(YtVersionsModalState {
+            track: track.clone(),
+            loading: true,
+            versions: Vec::new(),
+            error: None,
+        });
+        let c = self.core.clone();
+        self.rt.spawn(async move {
+            c.load_yt_versions(track).await;
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn close_yt_versions(&mut self, cx: &mut Context<Self>) {
+        self.yt_versions_modal = None;
+        cx.notify();
+    }
+
+    pub(crate) fn play_yt_version(
+        &mut self,
+        yt_track: noctune_core::YtTrack,
+        cx: &mut Context<Self>,
+    ) {
+        let c = self.core.clone();
+        self.rt.spawn(async move {
+            c.play_yt_version(yt_track).await;
+        });
+        self.yt_versions_modal = None;
+        cx.notify();
+    }
+
+    pub(crate) fn queue_yt_version(
+        &mut self,
+        yt_track: noctune_core::YtTrack,
+        next: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let c = self.core.clone();
+        self.rt.spawn(async move {
+            c.queue_yt_version(yt_track, next).await;
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn pin_yt_version(
+        &mut self,
+        ym_track_id: String,
+        yt_track: noctune_core::YtTrack,
+        cx: &mut Context<Self>,
+    ) {
+        let c = self.core.clone();
+        self.rt.spawn(async move {
+            c.pin_yt_version(ym_track_id, yt_track).await;
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn unpin_yt_version(&mut self, ym_track_id: String, cx: &mut Context<Self>) {
+        let c = self.core.clone();
+        self.rt.spawn(async move {
+            c.unpin_yt_version(&ym_track_id).await;
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn switch_unified_source(&mut self, canonical_key: &str, cx: &mut Context<Self>) {
+        if self.core.switch_unified_search_source(canonical_key).is_some() {
+            let snap = self.core.state.read().unified_search.clone();
+            self.unified_search = snap.clone();
+            self.ui.unified_search = snap;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn open_yt_playlist_import(&mut self, cx: &mut Context<Self>) {
+        self.close_all_popovers();
+        self.yt_import_modal_open = true;
+        self.yt_import_busy = false;
+        self.yt_import_error = None;
+        self.active_field = ActiveField::YtPlaylistImport;
+        self.input_select_all = !self.yt_import_url_buf.is_empty();
+        cx.notify();
+    }
+
+    pub(crate) fn close_yt_playlist_import(&mut self, cx: &mut Context<Self>) {
+        self.yt_import_modal_open = false;
+        self.yt_import_busy = false;
+        self.yt_import_error = None;
+        if self.active_field == ActiveField::YtPlaylistImport {
+            self.active_field = ActiveField::None;
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn submit_yt_playlist_import(&mut self, url: String, cx: &mut Context<Self>) {
+        let trimmed = url.trim().to_string();
+        if trimmed.is_empty() {
+            self.yt_import_error = Some("Укажи ссылку или ID плейлиста YouTube Music".to_string());
+            cx.notify();
+            return;
+        }
+        self.yt_import_url_buf = trimmed.clone();
+        self.yt_import_busy = true;
+        self.yt_import_error = None;
+        if self.active_field == ActiveField::YtPlaylistImport {
+            self.active_field = ActiveField::None;
+        }
+        let c = self.core.clone();
+        self.rt.spawn(async move {
+            c.import_yt_playlist(trimmed).await;
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn check_yt_connectivity(&mut self, cx: &mut Context<Self>) {
+        if self.yt_check_busy {
+            return;
+        }
+        self.yt_check_busy = true;
+        self.yt_status_text = "YT: проверка соединения...".to_string();
+        let c = self.core.clone();
+        self.rt.spawn(async move {
+            let _ = c.check_yt_connectivity().await;
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn save_yt_proxy(&mut self, raw: String, cx: &mut Context<Self>) {
+        let trimmed = raw.trim().to_string();
+        self.yt_proxy_buf = trimmed.clone();
+        self.core.set_yt_proxy(trimmed);
+        if self.active_field == ActiveField::YtProxyUrl {
+            self.active_field = ActiveField::None;
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn save_yt_gateway_port(&mut self, raw: String, cx: &mut Context<Self>) {
+        let trimmed = raw.trim();
+        let Ok(port) = trimmed.parse::<u16>() else {
+            self.show_toast("Порт LAN-шлюза должен быть числом от 1024 до 65535");
+            return;
+        };
+        if port < 1024 {
+            self.show_toast("Порт LAN-шлюза должен быть не ниже 1024");
+            return;
+        }
+        self.yt_gateway_port_buf = port.to_string();
+        let host_enabled = self.ui.settings.yt_music.lan_gateway_host_enabled;
+        self.core.set_yt_lan_gateway_host(host_enabled, port);
+        if self.active_field == ActiveField::YtGatewayPort {
+            self.active_field = ActiveField::None;
+        }
+        self.show_toast(format!("Порт LAN-шлюза сохранён: {port}"));
+        cx.notify();
+    }
+
+    pub(crate) fn save_yt_cookies(&mut self, raw: String, cx: &mut Context<Self>) {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            self.clear_yt_cookies(cx);
+            return;
+        }
+        let stripped = trimmed
+            .strip_prefix("Cookie:")
+            .or_else(|| trimmed.strip_prefix("cookie:"))
+            .unwrap_or(trimmed)
+            .trim();
+        if let Some(tok) = stripped
+            .strip_prefix("Bearer ")
+            .or_else(|| stripped.strip_prefix("bearer "))
+        {
+            self.yt_cookie_buf = stripped.to_string();
+            self.core
+                .import_yt_cookies(String::new(), Some(tok.trim().to_string()));
+        } else {
+            self.yt_cookie_buf = stripped.to_string();
+            self.core.import_yt_cookies(stripped.to_string(), None);
+        }
+        if self.active_field == ActiveField::YtCookieImport {
+            self.active_field = ActiveField::None;
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn clear_yt_cookies(&mut self, cx: &mut Context<Self>) {
+        self.yt_cookie_buf.clear();
+        self.core.clear_yt_cookies();
+        if self.active_field == ActiveField::YtCookieImport {
+            self.active_field = ActiveField::None;
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn delete_hybrid_playlist(&mut self, kind: u64, cx: &mut Context<Self>) {
+        let Some(rec) = self.core.cache().get_hybrid_playlist_by_kind(kind) else {
+            self.show_toast("Гибридный плейлист не найден");
+            return;
+        };
+        match self.core.cache().delete_hybrid_playlist(&rec.id) {
+            Ok(true) => {
+                {
+                    let mut st = self.core.state.write();
+                    st.playlists
+                        .retain(|p| !(p.owner_uid() == 0 && p.kind == kind));
+                    let pl_key = format!("pl:0:{kind}");
+                    st.settings.custom_names.remove(&pl_key);
+                    st.settings.pinned_items.retain(|k| k != &pl_key);
+                    st.settings.remove_item_from_folders(&pl_key);
+                    let _ = st.settings.save();
+                }
+                self.ui
+                    .playlists
+                    .retain(|p| !(p.owner_uid() == 0 && p.kind == kind));
+                self.core.emit(CoreNotification::PlaylistDeleted {
+                    owner_uid: 0,
+                    kind,
+                });
+                self.core.emit(CoreNotification::LibraryUpdated);
+                self.show_toast("Гибридный плейлист удалён");
+                cx.notify();
+            }
+            Ok(false) => {
+                self.show_toast("Гибридный плейлист не найден");
+            }
+            Err(err) => {
+                self.show_toast(format!("Не удалось удалить плейлист: {err}"));
+            }
+        }
+    }
+
     pub(super) fn submit_search(&mut self, cx: &mut Context<Self>) {
         self.active_field = ActiveField::None;
         self.input_select_all = false;
@@ -1462,6 +1780,7 @@ impl NoctuneApp {
         let q = self.search_query.trim().to_string();
         if q.is_empty() {
             self.search_result = None;
+            self.unified_search = None;
             self.search_error = None;
             self.search_loading = false;
             cx.notify();
@@ -1475,6 +1794,7 @@ impl NoctuneApp {
         self.search_page = 0;
         self.search_exhausted = false;
         self.search_error = None;
+        self.unified_search = None;
         let kind = self.search_tab.api_type().to_string();
         let c = self.core.clone();
         self.rt.spawn(async move { c.search_page(q, kind, 0).await });
@@ -2146,12 +2466,21 @@ impl NoctuneApp {
                     .cloned()
                     .collect()
             }
-            TrackSource::Search => self
-                .search_result
-                .as_ref()
-                .and_then(|sr| sr.tracks.as_ref())
-                .map(|tb| tb.results.clone())
-                .unwrap_or_default(),
+            TrackSource::Search => {
+                if let Some(unified) = self.active_unified_search() {
+                    unified
+                        .tracks
+                        .iter()
+                        .filter_map(|g| g.active_track().cloned())
+                        .collect()
+                } else {
+                    self.search_result
+                        .as_ref()
+                        .and_then(|sr| sr.tracks.as_ref())
+                        .map(|tb| tb.results.clone())
+                        .unwrap_or_default()
+                }
+            }
             TrackSource::ArtistPopular => self
                 .artist_detail
                 .as_ref()
@@ -2435,6 +2764,15 @@ impl NoctuneApp {
             self.input_select_all = false;
             if self.power_bar_open {
                 self.close_power_bar();
+            } else if self.yt_versions_modal.is_some() {
+                self.yt_versions_modal = None;
+            } else if self.yt_import_modal_open {
+                self.yt_import_modal_open = false;
+                self.yt_import_busy = false;
+                self.yt_import_error = None;
+                if self.active_field == ActiveField::YtPlaylistImport {
+                    self.active_field = ActiveField::None;
+                }
             } else if self.input_modal.is_some() {
                 self.input_modal = None;
                 self.active_field = ActiveField::None;
@@ -2469,12 +2807,22 @@ impl NoctuneApp {
             cx.notify();
             return;
         }
-        if key == "f11" && !self.auth_required && self.input_modal.is_none() {
+        if key == "f11"
+            && !self.auth_required
+            && self.input_modal.is_none()
+            && self.yt_versions_modal.is_none()
+            && !self.yt_import_modal_open
+        {
             self.fullscreen = !self.fullscreen;
             if self.fullscreen {
                 self.ensure_lyrics_for_current();
             }
             cx.notify();
+            return;
+        }
+        // Tab / Shift+Tab keyboard focus cycling across active view inputs (trapped inside modals).
+        if key == "tab" && !self.auth_required && !cmd && !ks.modifiers.alt {
+            self.handle_tab_focus(ks.modifiers.shift, window, cx);
             return;
         }
 
@@ -2685,6 +3033,22 @@ impl NoctuneApp {
                             }
                             cx.notify();
                         }
+                        ActiveField::YtProxyUrl => {
+                            let val = self.yt_proxy_buf.clone();
+                            self.save_yt_proxy(val, cx);
+                        }
+                        ActiveField::YtGatewayPort => {
+                            let val = self.yt_gateway_port_buf.clone();
+                            self.save_yt_gateway_port(val, cx);
+                        }
+                        ActiveField::YtCookieImport => {
+                            let val = self.yt_cookie_buf.clone();
+                            self.save_yt_cookies(val, cx);
+                        }
+                        ActiveField::YtPlaylistImport => {
+                            let val = self.yt_import_url_buf.clone();
+                            self.submit_yt_playlist_import(val, cx);
+                        }
                         _ => {
                             self.active_field = ActiveField::None;
                             cx.notify();
@@ -2726,6 +3090,8 @@ impl NoctuneApp {
 
         // Global playback shortcuts only when no modifiers, no auth screen, and no blocking modal/menu
         let modal_blocking = self.input_modal.is_some()
+            || self.yt_versions_modal.is_some()
+            || self.yt_import_modal_open
             || self.playlist_picker_track.is_some()
             || self.context_menu.is_some()
             || self.lib_context_menu.is_some()
@@ -2791,6 +3157,98 @@ impl NoctuneApp {
         }
     }
 
+    fn focusable_fields_for_current_view(&self) -> Vec<ActiveField> {
+        if self.connect_popover.is_some() {
+            return vec![
+                ActiveField::ConnectDeviceName,
+                ActiveField::ConnectRelayUrl,
+                ActiveField::ConnectSpakeCode,
+                ActiveField::ConnectPairUri,
+            ];
+        }
+        let mut fields = vec![ActiveField::Search];
+        match self.page {
+            Page::Collection(CollectionTab::Likes) => fields.push(ActiveField::LikesFilter),
+            Page::Collection(CollectionTab::Playlists) if self.creating_playlist => {
+                fields.push(ActiveField::NewPlaylist);
+            }
+            Page::Collection(CollectionTab::Offline) => fields.push(ActiveField::OfflineFilter),
+            Page::Playlist { .. } => fields.push(ActiveField::PlaylistFilter),
+            Page::Wave => {
+                fields.push(ActiveField::WaveStationSearch);
+                fields.push(ActiveField::MultivibeJoin);
+            }
+            Page::AiPlaylist => {
+                fields.push(ActiveField::AiPlaylistPrompt);
+                fields.push(ActiveField::AiPlaylistGenreSearch);
+                fields.push(ActiveField::AiPlaylistTitle);
+            }
+            Page::Modules => {
+                fields.extend_from_slice(&[
+                    ActiveField::ModuleWledUrl,
+                    ActiveField::ModuleHaUrl,
+                    ActiveField::ModuleHaToken,
+                    ActiveField::ModuleHaEntity,
+                    ActiveField::ModuleJamUrl,
+                    ActiveField::ModuleBackupPath,
+                    ActiveField::ModuleCombineTitle,
+                    ActiveField::ModuleUncensorManifest,
+                ]);
+            }
+            Page::Settings => {
+                fields.extend_from_slice(&[
+                    ActiveField::YtProxyUrl,
+                    ActiveField::YtGatewayPort,
+                    ActiveField::YtCookieImport,
+                    ActiveField::SyncWebDavUrl,
+                    ActiveField::SyncWebDavDir,
+                    ActiveField::SyncWebDavUser,
+                    ActiveField::SyncWebDavPass,
+                    ActiveField::SyncNostrKey,
+                ]);
+            }
+            _ => {}
+        }
+        fields.push(ActiveField::None);
+        fields
+    }
+
+    fn handle_tab_focus(
+        &mut self,
+        reverse: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.focus_handle.focus(window, cx);
+        self.input_select_all = false;
+        if self.power_bar_open {
+            self.power_bar_move_selection(if reverse { -1 } else { 1 }, cx);
+            return;
+        }
+        if self.yt_import_modal_open {
+            self.active_field = ActiveField::YtPlaylistImport;
+            cx.notify();
+            return;
+        }
+        if self.input_modal.is_some() {
+            self.active_field = ActiveField::ModalInput;
+            cx.notify();
+            return;
+        }
+        if self.playlist_picker_track.is_some() {
+            self.active_field = ActiveField::PlaylistPickerNew;
+            cx.notify();
+            return;
+        }
+        if self.yt_versions_modal.is_some() {
+            cx.notify();
+            return;
+        }
+        let fields = self.focusable_fields_for_current_view();
+        self.active_field = cycle_focus_field(self.active_field, &fields, reverse);
+        cx.notify();
+    }
+
     fn on_active_input_edited(&mut self) {
         match self.active_field {
             ActiveField::PowerBar => {
@@ -2803,6 +3261,9 @@ impl NoctuneApp {
             ActiveField::AiPlaylistTitle => {
                 self.ai_pl_title_dirty = true;
                 self.ai_pl_saved_playlist = None;
+            }
+            ActiveField::YtPlaylistImport => {
+                self.yt_import_error = None;
             }
             _ => {}
         }
@@ -2842,6 +3303,10 @@ impl NoctuneApp {
             ActiveField::ConnectRelayUrl => &mut self.connect_relay_url_input,
             ActiveField::ConnectSpakeCode => &mut self.connect_spake_code_input,
             ActiveField::ConnectPairUri => &mut self.connect_pair_uri_input,
+            ActiveField::YtProxyUrl => &mut self.yt_proxy_buf,
+            ActiveField::YtGatewayPort => &mut self.yt_gateway_port_buf,
+            ActiveField::YtCookieImport => &mut self.yt_cookie_buf,
+            ActiveField::YtPlaylistImport => &mut self.yt_import_url_buf,
             ActiveField::None => &mut self.search_query,
         }
     }
@@ -2867,11 +3332,43 @@ impl NoctuneApp {
     }
 }
 
+fn cycle_focus_field(
+    current: ActiveField,
+    fields: &[ActiveField],
+    reverse: bool,
+) -> ActiveField {
+    if fields.is_empty() {
+        return ActiveField::None;
+    }
+    match fields.iter().position(|&f| f == current) {
+        Some(idx) => {
+            let next_idx = if reverse {
+                if idx == 0 {
+                    fields.len() - 1
+                } else {
+                    idx - 1
+                }
+            } else {
+                (idx + 1) % fields.len()
+            };
+            fields[next_idx]
+        }
+        None => {
+            if reverse {
+                fields[fields.len() - 1]
+            } else {
+                fields[0]
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        COVER_PATH_CAP, COVER_PATH_EVICT_BATCH, RageKeyAction, classify_cat_rage_key,
-        evict_oldest_cover_paths, should_notify_update_toast,
+        ActiveField, COVER_PATH_CAP, COVER_PATH_EVICT_BATCH, RageKeyAction,
+        classify_cat_rage_key, cycle_focus_field, evict_oldest_cover_paths,
+        should_notify_update_toast,
     };
     use crate::garland::CatRage;
     use gpui::rgb;
@@ -2994,6 +3491,40 @@ mod tests {
         assert_eq!(
             classify_cat_rage_key(shattered_ready, "k", true, false, false),
             RageKeyAction::Block
+        );
+    }
+
+    #[test]
+    fn tab_focus_cycles_forward_and_backward_with_wrap() {
+        let fields = [
+            ActiveField::Search,
+            ActiveField::YtProxyUrl,
+            ActiveField::YtGatewayPort,
+            ActiveField::None,
+        ];
+        assert_eq!(
+            cycle_focus_field(ActiveField::None, &fields, false),
+            ActiveField::Search
+        );
+        assert_eq!(
+            cycle_focus_field(ActiveField::Search, &fields, false),
+            ActiveField::YtProxyUrl
+        );
+        assert_eq!(
+            cycle_focus_field(ActiveField::YtProxyUrl, &fields, true),
+            ActiveField::Search
+        );
+        assert_eq!(
+            cycle_focus_field(ActiveField::Search, &fields, true),
+            ActiveField::None
+        );
+        assert_eq!(
+            cycle_focus_field(ActiveField::LikesFilter, &fields, false),
+            ActiveField::Search
+        );
+        assert_eq!(
+            cycle_focus_field(ActiveField::LikesFilter, &fields, true),
+            ActiveField::None
         );
     }
 }

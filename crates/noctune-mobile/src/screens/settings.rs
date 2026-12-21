@@ -33,11 +33,16 @@ pub const QUALITIES: [(AudioQuality, &str); 3] = [
     (AudioQuality::Standard, "192 кбит/с"),
 ];
 
-const SWITCH_IDS: [&[LiveId]; 15] = [
+const SWITCH_IDS: [&[LiveId]; 20] = [
     ids!(pref_connect_enabled),
     ids!(pref_adaptive_quality),
     ids!(btn_norm_toggle),
     ids!(pref_uncensor),
+    ids!(pref_yt_enabled),
+    ids!(pref_yt_lan_client),
+    ids!(pref_yt_fallback),
+    ids!(pref_yt_uncensor),
+    ids!(pref_yt_unified_search),
     ids!(pref_motion),
     ids!(pref_ios_live_activity),
     ids!(pref_follow),
@@ -51,17 +56,18 @@ const SWITCH_IDS: [&[LiveId]; 15] = [
     ids!(pref_cat),
 ];
 
-const HEADING_IDS: [&[LiveId]; 7] = [
+const HEADING_IDS: [&[LiveId]; 8] = [
     ids!(settings_heading_connect),
     ids!(settings_heading_sync),
     ids!(settings_heading_audio),
     ids!(settings_heading_uncensor),
+    ids!(settings_heading_yt),
     ids!(settings_heading_theme),
     ids!(settings_heading_storage),
     ids!(settings_heading_winter),
 ];
 
-const PREF_IDS: [&[LiveId]; 40] = [
+const PREF_IDS: [&[LiveId]; 48] = [
     ids!(pref_connect_enabled),
     ids!(pref_connect_name),
     ids!(pref_connect_mode),
@@ -81,6 +87,14 @@ const PREF_IDS: [&[LiveId]; 40] = [
     ids!(pref_uncensor_manifests),
     ids!(pref_local_audio_dir),
     ids!(pref_uncensor_overrides),
+    ids!(pref_yt_enabled),
+    ids!(pref_yt_proxy),
+    ids!(pref_yt_lan_client),
+    ids!(pref_yt_fallback),
+    ids!(pref_yt_uncensor),
+    ids!(pref_yt_unified_search),
+    ids!(pref_yt_wave_mix),
+    ids!(pref_yt_auth),
     ids!(pref_accent),
     ids!(pref_bg),
     ids!(pref_reset_colors),
@@ -407,6 +421,60 @@ script_mod! {
                 text: "Выключено (кэш и базы в памяти очищены)."
             }
 
+            settings_heading_yt := SettingsHeading{ text: "YOUTUBE MUSIC" }
+            pref_yt_enabled := TogglePreference{
+                pref_col.row.title_col.name.text: "YouTube Music"
+                press_pad.a11y_name: "Включить YouTube Music"
+            }
+            pref_yt_proxy := Preference{
+                pref_col.row.title_col.name.text: "SOCKS5 / HTTP прокси"
+                pref_col.row.value.text: "Нет"
+                press_pad.a11y_name: "SOCKS5 или HTTP прокси для YouTube Music"
+            }
+            pref_yt_lan_client := TogglePreference{
+                pref_col.row.title_col.name.text: "Проксировать через ПК / Колонку (LAN)"
+                press_pad.a11y_name: "Проксировать YouTube Music через ПК или Колонку в локальной сети"
+            }
+            pref_yt_fallback := TogglePreference{
+                pref_col.row.title_col.name.text: "Автозамена недоступных (YT)"
+                press_pad.a11y_name: "Автозамена недоступных треков с YouTube Music"
+            }
+            pref_yt_uncensor := TogglePreference{
+                pref_col.row.title_col.name.text: "Авто-разблокировка Uncensor (YT)"
+                press_pad.a11y_name: "Автопоиск оригинальных версий на YouTube Music"
+            }
+            pref_yt_unified_search := TogglePreference{
+                pref_col.row.title_col.name.text: "Единый поиск (ЯМ + YT)"
+                press_pad.a11y_name: "Единый поиск по Яндекс Музыке и YouTube Music"
+            }
+            pref_yt_wave_mix := Preference{
+                pref_col.row.title_col.name.text: "Доля YT в Супер-Волне"
+                pref_col.row.value.text: "25%"
+                press_pad.a11y_name: "Доля треков YouTube Music в Супер-Волне"
+            }
+            pref_yt_auth := Preference{
+                pref_col.row.title_col.name.text: "Аккаунт YouTube (Cookie)"
+                pref_col.row.value.text: "Гость"
+                pref_col.pref_div.visible: false
+                press_pad.a11y_name: "Аккаунт YouTube Music и cookie"
+            }
+            View{
+                width: Fill height: Fit
+                padding: Inset{top: 4 bottom: 4}
+                btn_yt_check := MatteBtn{
+                    width: Fill height: 48
+                    content.padding: Inset{left: 10 right: 10}
+                    content.label.draw_text.text_style: theme.font_bold{font_size: 9.25}
+                    content.label.text: "Проверить соединение"
+                    press_pad.a11y_name: "Проверить соединение с YouTube Music"
+                }
+            }
+            yt_status_note := Note{
+                padding: Inset{top: 2 bottom: 6}
+                max_lines: 3 text_overflow: Ellipsis
+                text: "YT: не проверялось"
+            }
+
             settings_heading_theme := SettingsHeading{ text: "ОФОРМЛЕНИЕ И ТЕКСТ" }
             pref_interface := Preference{
                 pref_col.row.title_col.name.text: "Интерфейс"
@@ -616,10 +684,39 @@ pub(crate) fn sync_preferences(
         (ids!(btn_norm_toggle), s.normalization),
         (ids!(pref_adaptive_quality), s.adaptive_quality),
         (ids!(pref_uncensor), s.modules.prefer_original_tracks),
+        (ids!(pref_yt_enabled), s.yt_music.enabled),
+        (ids!(pref_yt_lan_client), s.yt_music.use_lan_gateway),
+        (ids!(pref_yt_fallback), s.yt_music.auto_fallback),
+        (ids!(pref_yt_uncensor), s.yt_music.auto_uncensor),
+        (ids!(pref_yt_unified_search), s.yt_music.unified_search),
         (ids!(pref_measure), metrics_enabled),
     ] {
         set_switch_visual(ui, cx, id, enabled);
     }
+    let yt_proxy_label = if s.yt_music.proxy_url.trim().is_empty() {
+        "Нет".to_owned()
+    } else {
+        let masked = noctune_ytmusic::mask_proxy_display(&s.yt_music.proxy_url);
+        if masked.is_empty() {
+            "Настроен".to_owned()
+        } else {
+            crate::uncensor_ui::truncate_chars(&masked, 22)
+        }
+    };
+    ui.label(cx, ids!(pref_yt_proxy.value))
+        .set_text(cx, &yt_proxy_label);
+    ui.label(cx, ids!(pref_yt_wave_mix.value))
+        .set_text(cx, &format!("{}%", s.yt_music.super_wave_yt_percent.min(100)));
+    ui.label(cx, ids!(pref_yt_auth.value)).set_text(
+        cx,
+        if !s.yt_music.cookie_header.trim().is_empty()
+            || !s.yt_music.oauth_token.trim().is_empty()
+        {
+            "Авторизован"
+        } else {
+            "Гость"
+        },
+    );
     ui.view(cx, ids!(pref_ios_live_activity))
         .set_visible(cx, cfg!(target_os = "ios"));
 
@@ -873,6 +970,32 @@ pub(crate) fn sync(
             ui.label(cx, ids!(uncensor_status_note))
                 .set_text(cx, &unc_summary.status_note);
 
+            let yt_note = if !st.settings.yt_music.enabled {
+                "YouTube Music выключен".to_owned()
+            } else {
+                state.yt_status_text.clone()
+            };
+            let yt_note_label = ui.label(cx, ids!(yt_status_note));
+            yt_note_label.set_text(cx, &yt_note);
+            yt_note_label.set_text_color(
+                cx,
+                if !st.settings.yt_music.enabled {
+                    state.palette.text_secondary
+                } else if yt_note.contains("недоступен") {
+                    state.palette.danger_fg
+                } else if matches!(
+                    state.yt_transport_status,
+                    noctune_core::YtTransportStatus::Direct
+                        | noctune_core::YtTransportStatus::Socks5 { .. }
+                        | noctune_core::YtTransportStatus::HttpProxy { .. }
+                        | noctune_core::YtTransportStatus::LanGateway { .. }
+                ) {
+                    state.palette.mint
+                } else {
+                    state.palette.text_secondary
+                },
+            );
+
             // Runtime permission badges (Android 13+ notifications & camera)
             let notif_val = ui.label(cx, ids!(pref_notifications.value));
             match state.notif_granted {
@@ -1044,6 +1167,7 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
         ids!(btn_connect_code) as &[LiveId],
         ids!(btn_connect_show_qr),
         ids!(btn_connect_create_code),
+        ids!(btn_yt_check),
     ] {
         tint_with_border(
             cx,
@@ -1108,6 +1232,7 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
         ids!(perf_status),
         ids!(winter_note),
         ids!(uncensor_status_note),
+        ids!(yt_status_note),
     ] {
         ui.label(cx, id)
             .set_text_color(cx, palette.text_secondary);
@@ -1255,6 +1380,16 @@ pub(crate) fn handle_actions(
         }];
     }
 
+    if tap!(pref_yt_proxy) {
+        return vec![UiAction::YtOpenProxySheet];
+    }
+    if tap!(btn_yt_check) {
+        return vec![UiAction::YtCheckConnection];
+    }
+    if tap!(pref_yt_auth) {
+        return vec![UiAction::YtOpenAuthSheet];
+    }
+
     let Some(core) = runtime::get_core() else {
         return Vec::new();
     };
@@ -1314,6 +1449,47 @@ pub(crate) fn handle_actions(
         return vec![UiAction::OpenChoices {
             title,
             hint,
+            options,
+        }];
+    }
+    if tap!(pref_yt_enabled) {
+        let next = !core.state.read().settings.yt_music.enabled;
+        return vec![UiAction::YtToggleEnabled(next)];
+    }
+    if tap!(pref_yt_lan_client) {
+        let next = !core.state.read().settings.yt_music.use_lan_gateway;
+        return vec![UiAction::YtToggleUseLanGateway(next)];
+    }
+    if tap!(pref_yt_fallback) {
+        let next = !core.state.read().settings.yt_music.auto_fallback;
+        return vec![UiAction::YtToggleAutoFallback(next)];
+    }
+    if tap!(pref_yt_uncensor) {
+        let next = !core.state.read().settings.yt_music.auto_uncensor;
+        return vec![UiAction::YtToggleAutoUncensor(next)];
+    }
+    if tap!(pref_yt_unified_search) {
+        let next = !core.state.read().settings.yt_music.unified_search;
+        return vec![UiAction::YtToggleUnifiedSearch(next)];
+    }
+    if tap!(pref_yt_wave_mix) {
+        let cur = core.state.read().settings.yt_music.super_wave_yt_percent;
+        let options = [0u8, 15, 25, 50, 75, 100]
+            .into_iter()
+            .map(|pct| {
+                let label = if pct == 0 {
+                    "Только Яндекс (0%)".to_owned()
+                } else if pct == 100 {
+                    "Только YouTube Music (100%)".to_owned()
+                } else {
+                    format!("{pct}% треков с YouTube Music")
+                };
+                ChoiceEntry::new(ChoiceValue::YtWaveMix(pct), label, cur == pct)
+            })
+            .collect();
+        return vec![UiAction::OpenChoices {
+            title: "Доля YT в Супер-Волне".into(),
+            hint: "Сколько рекомендаций подмешивать из YouTube Music".into(),
             options,
         }];
     }

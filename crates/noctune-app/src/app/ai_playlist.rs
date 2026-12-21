@@ -1,3 +1,4 @@
+use super::liquid_glass_views::{lg_secondary_ink, lg_tabular_nums, LgViewTokens};
 use super::types::*;
 use super::NoctuneApp;
 use crate::icons::{icon, Icon};
@@ -138,11 +139,25 @@ impl NoctuneApp {
             }
         }
 
+        let is_lg = self.is_liquid_glass();
+        let card_r = self.lg_card_radius(12.0);
+        let row_r = if is_lg {
+            LgViewTokens::TRACK_ROW_RADIUS
+        } else {
+            8.0
+        };
+        let row_cover_r = if is_lg {
+            LgViewTokens::TRACK_ROW_COVER_RADIUS
+        } else {
+            5.0
+        };
+
         // ── 01. Full-bleed atmospheric header (matches clean Wave Studio language) ──
         let hero = div()
             .w_full()
             .px_7()
-            .pt_6()
+            .when(is_lg, |d| d.pt_2())
+            .when(!is_lg, |d| d.pt_6())
             .pb_5()
             .bg(linear_gradient(
                 180.0,
@@ -162,7 +177,11 @@ impl NoctuneApp {
             .child(
                 div()
                     .text_sm()
-                    .text_color(theme::text_secondary())
+                    .text_color(if is_lg {
+                        lg_secondary_ink()
+                    } else {
+                        theme::text_secondary()
+                    })
                     .child("Сборка по описанию из данных Яндекса: твои лайки, история, 700 станций и реальные BPM / энергия"),
             );
 
@@ -990,7 +1009,7 @@ impl NoctuneApp {
 
         let studio_card = div()
             .p_5()
-            .rounded(px(12.))
+            .rounded(px(card_r))
             .bg(surface)
             .flex()
             .flex_col()
@@ -1016,7 +1035,7 @@ impl NoctuneApp {
             body = body.child(
                 div()
                     .p_4()
-                    .rounded(px(10.))
+                    .rounded(px(self.lg_card_cover_radius(10.0)))
                     .bg(rgba(0xf15e6c1a))
                     .text_xs()
                     .text_color(theme::danger_red())
@@ -1028,7 +1047,7 @@ impl NoctuneApp {
             body = body.child(
                 div()
                     .p_6()
-                    .rounded(px(12.))
+                    .rounded(px(card_r))
                     .bg(surface)
                     .flex()
                     .items_center()
@@ -1199,7 +1218,7 @@ impl NoctuneApp {
                         .id(SharedString::from(format!("ai_tr_{idx}")))
                         .px_2p5()
                         .py_1p5()
-                        .rounded(px(8.))
+                        .rounded(px(row_r))
                         .when(is_blocked_ym, |d| {
                             d.bg(theme::with_alpha(red, 0.11))
                                 .border_1()
@@ -1245,6 +1264,7 @@ impl NoctuneApp {
                                 .w(self.spx(22.))
                                 .flex_shrink_0()
                                 .text_xs()
+                                .when(is_lg, |d| d.font_features(lg_tabular_nums()))
                                 .text_color(if is_blocked_ym {
                                     red
                                 } else if is_cur {
@@ -1258,7 +1278,7 @@ impl NoctuneApp {
                                     format!("{}", idx + 1).into_any_element()
                                 }),
                         )
-                        .child(self.cover_img(tr.cover_url(100), 38.0, 5.0))
+                        .child(self.cover_img(tr.cover_url(100), 38.0, row_cover_r))
                         .child(
                             div()
                                 .flex_1()
@@ -1373,6 +1393,7 @@ impl NoctuneApp {
                                     .w(self.spx(58.))
                                     .flex_shrink_0()
                                     .text_size(px(11.0))
+                                    .when(is_lg, |d| d.font_features(lg_tabular_nums()))
                                     .text_color(theme::text_muted())
                                     .child(bpm_txt),
                             )
@@ -1382,6 +1403,7 @@ impl NoctuneApp {
                                 .w(self.spx(38.))
                                 .flex_shrink_0()
                                 .text_xs()
+                                .when(is_lg, |d| d.font_features(lg_tabular_nums()))
                                 .text_color(theme::text_muted())
                                 .child(theme::format_mmss(tr.duration_secs())),
                         )
@@ -1422,7 +1444,7 @@ impl NoctuneApp {
 
             let mut preview_card = div()
                 .p_5()
-                .rounded(px(12.))
+                .rounded(px(card_r))
                 .bg(surface)
                 .flex()
                 .flex_col()

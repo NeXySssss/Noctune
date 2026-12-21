@@ -524,6 +524,8 @@ impl AccountStatus {
     }
 }
 
+pub const YT_ID_PREFIX: &str = "yt:";
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct Cover {
@@ -586,6 +588,14 @@ pub struct Artist {
 }
 
 impl Artist {
+    pub fn is_youtube(&self) -> bool {
+        self.id.starts_with(YT_ID_PREFIX)
+    }
+
+    pub fn youtube_browse_id(&self) -> Option<&str> {
+        self.id.strip_prefix(YT_ID_PREFIX).filter(|s| !s.is_empty())
+    }
+
     pub fn cover_url(&self, size: u32) -> Option<String> {
         self.cover
             .as_ref()
@@ -631,6 +641,14 @@ pub struct Album {
 }
 
 impl Album {
+    pub fn is_youtube(&self) -> bool {
+        self.id.starts_with(YT_ID_PREFIX)
+    }
+
+    pub fn youtube_browse_id(&self) -> Option<&str> {
+        self.id.strip_prefix(YT_ID_PREFIX).filter(|s| !s.is_empty())
+    }
+
     pub fn cover_url(&self, size: u32) -> Option<String> {
         self.cover_uri
             .as_deref()
@@ -763,6 +781,53 @@ pub struct DerivedColors {
 }
 
 impl Track {
+    pub fn is_youtube(&self) -> bool {
+        self.id.starts_with(YT_ID_PREFIX)
+    }
+
+    pub fn youtube_video_id(&self) -> Option<&str> {
+        self.id.strip_prefix(YT_ID_PREFIX).filter(|s| !s.is_empty())
+    }
+
+    pub fn from_youtube(
+        video_id: &str,
+        title: String,
+        artists: Vec<Artist>,
+        album: Option<Album>,
+        duration_ms: u64,
+        cover_url: Option<String>,
+        explicit: bool,
+    ) -> Self {
+        let clean_id = video_id.strip_prefix(YT_ID_PREFIX).unwrap_or(video_id).trim();
+        Self {
+            id: format!("{YT_ID_PREFIX}{clean_id}"),
+            real_id: Some(clean_id.to_string()),
+            title,
+            version: None,
+            duration_ms,
+            available: !clean_id.is_empty(),
+            error: None,
+            disclaimers: Vec::new(),
+            artists,
+            albums: album.into_iter().collect(),
+            cover_uri: cover_url.clone(),
+            og_image: cover_url,
+            r128: None,
+            lyrics_info: None,
+            content_warning: explicit.then(|| "explicit".to_string()),
+            derived_colors: None,
+            substituted: None,
+        }
+    }
+
+    pub fn with_loudness_db(mut self, loudness_db: Option<f32>) -> Self {
+        self.r128 = loudness_db.map(|db| R128Info {
+            i: (-14.0 + db).clamp(-40.0, 0.0),
+            tp: 0.0,
+        });
+        self
+    }
+
     /// True when Yandex Music marks this track as unavailable / blocked (e.g. RKN / no-rights)
     /// and there is no playable `substituted` counterpart attached.
     pub fn is_unavailable(&self) -> bool {
@@ -809,9 +874,12 @@ impl Track {
             .unwrap_or_default()
     }
 
-    /// Exact Yandex Music track URL for MPRIS `xesam:url` and clipboard sharing.
-    /// NEVER falls back to `/collection` or bare `/album/<id>`.
+    /// Exact track URL for MPRIS `xesam:url` and clipboard sharing (`music.youtube.com` for YT,
+    /// `music.yandex.ru` for YM). NEVER falls back to `/collection` or bare `/album/<id>`.
     pub fn track_url(&self) -> String {
+        if let Some(vid) = self.youtube_video_id() {
+            return format!("https://music.youtube.com/watch?v={vid}");
+        }
         if let Some(aid) = self.album_id() {
             format!("https://music.yandex.ru/album/{aid}/track/{}", self.id)
         } else {
@@ -940,6 +1008,18 @@ pub struct Playlist {
 }
 
 impl Playlist {
+    pub fn is_hybrid_or_youtube(&self) -> bool {
+        self.owner_uid() == 0
+            || self
+                .description
+                .as_deref()
+                .is_some_and(|d| d.contains("music.youtube.com") || d.contains("yt:"))
+            || self.tracks.iter().any(|entry| {
+                entry.id.starts_with(YT_ID_PREFIX)
+                    || entry.track.as_ref().is_some_and(Track::is_youtube)
+            })
+    }
+
     pub fn owner_uid(&self) -> u64 {
         self.owner.as_ref().map(|o| o.uid).filter(|&u| u > 0).unwrap_or(self.uid)
     }
@@ -2089,5 +2169,52 @@ mod tests {
         let ft: super::AlbumWithTracks = serde_json::from_str(ft_json).unwrap();
         assert_eq!(ft.kind_label(), "Подкаст");
         assert_eq!(ft.to_album().kind_label(), "Подкаст");
+    }
+
+    #[test]
+    fn youtube_model_helpers_work_cleanly() {
+        let artist = super::Artist {
+            id: "yt:UC12345".into(),
+            name: "Artist".into(),
+            ..Default::default()
+        };
+        assert!(artist.is_youtube());
+        assert_eq!(artist.youtube_browse_id(), Some("UC12345"));
+
+        let album = super::Album {
+            id: "yt:MPREb_abc".into(),
+            title: "Album".into(),
+            ..Default::default()
+        };
+        assert!(album.is_youtube());
+        assert_eq!(album.youtube_browse_id(), Some("MPREb_abc"));
+
+        let track = Track::from_youtube(
+            "dQw4w9WgXcQ",
+            "Track".into(),
+            vec![artist],
+            Some(album),
+            212_000,
+            Some("https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg".into()),
+            true,
+        )
+        .with_loudness_db(Some(-2.5));
+        assert!(track.is_youtube());
+        assert_eq!(track.youtube_video_id(), Some("dQw4w9WgXcQ"));
+        assert_eq!(track.track_url(), "https://music.youtube.com/watch?v=dQw4w9WgXcQ");
+        assert!(track.is_explicit());
+        assert_eq!(track.r128.as_ref().map(|r| r.i), Some(-16.5));
+
+        let pl = super::Playlist {
+            uid: 0,
+            kind: 42,
+            title: "Hybrid".into(),
+            tracks: vec![super::PlaylistTrackEntry {
+                id: track.id.clone(),
+                track: Some(track),
+            }],
+            ..Default::default()
+        };
+        assert!(pl.is_hybrid_or_youtube());
     }
 }

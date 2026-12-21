@@ -1,3 +1,4 @@
+use super::liquid_glass_views::lg_tabular_nums;
 use super::types::*;
 use super::NoctuneApp;
 use crate::icons::{icon, Icon};
@@ -503,13 +504,16 @@ impl NoctuneApp {
                         theme::apply_theme(&settings.theme_accent, &settings.theme_bg);
                         this.ui_scale = settings.ui_scale.clamp(0.75, 1.50);
                         this.sidebar_width = settings.sidebar_width.clamp(190.0, 440.0);
-                        let min_rp = if settings.layout_mode == LayoutMode::Classic {
-                            240.0
-                        } else {
-                            290.0
+                        let min_rp = match settings.layout_mode {
+                            LayoutMode::Classic => 240.0,
+                            LayoutMode::LiquidGlass => 280.0,
+                            LayoutMode::RightPlayer | LayoutMode::MobileHub => 290.0,
                         };
                         this.right_panel_width = settings.right_panel_width.clamp(min_rp, 540.0);
-                        if settings.layout_mode != LayoutMode::Classic {
+                        if matches!(
+                            settings.layout_mode,
+                            LayoutMode::RightPlayer | LayoutMode::MobileHub
+                        ) {
                             this.right_open = true;
                         }
                         if settings.layout_mode != LayoutMode::MobileHub
@@ -772,16 +776,17 @@ impl NoctuneApp {
         if !first { r = r.border_t_1().border_color(theme::hairline()); }
         let mut hdr_row = div().w_full().min_h(self.spx(56.)).px_4().py_3().hover(|s| s.bg(rgba(0xffffff05)))
             .flex().items_center().justify_between().gap_3().child(left).child(right);
+        let card_r = self.lg_card_radius(10.0);
         if first {
-            hdr_row = hdr_row.rounded_t(px(10.));
+            hdr_row = hdr_row.rounded_t(px(card_r));
         }
         if last && drawer_el.is_none() {
-            hdr_row = hdr_row.rounded_b(px(10.));
+            hdr_row = hdr_row.rounded_b(px(card_r));
         }
         r = r.child(hdr_row);
         if let Some(mut d) = drawer_el {
             if last {
-                d = d.rounded_b(px(10.));
+                d = d.rounded_b(px(card_r));
             }
             r = r.child(d);
         }
@@ -1819,7 +1824,7 @@ impl NoctuneApp {
     fn render_group(&self, tab: ModulesTab, title: &'static str, show_title: bool, wide: bool, cx: &mut Context<Self>) -> gpui::Div {
         let items: Vec<&ModRow> = MODULES.iter().filter(|s| s.0 == tab).collect();
         let len = items.len();
-        let mut card = col(0.).w_full().rounded(px(10.)).bg(theme::bg_card()).overflow_hidden();
+        let mut card = col(0.).w_full().rounded(px(self.lg_card_radius(10.0))).bg(theme::bg_card()).overflow_hidden();
         for (i, spec) in items.into_iter().enumerate() {
             card = card.child(self.module_row(spec, i == 0, i + 1 == len, wide, cx));
         }
@@ -1836,10 +1841,14 @@ impl NoctuneApp {
             t.open_power_bar_from_modules(w, cx);
         });
 
+        let is_lg = self.is_liquid_glass();
         let hdr_l = col(2.)
             .child(div().text_2xl().font_weight(FontWeight::BOLD).text_color(theme::white()).child("Модули"))
-            .child(mut_t(format!("{active_total} из {total_modules} активно")));
-        let hdr_r = row(8.).id("mod_open_powerbar_hdr").min_h(self.spx(32.)).py_1().px_3().rounded(px(8.))
+            .child(
+                mut_t(format!("{active_total} из {total_modules} активно"))
+                    .when(is_lg, |d| d.font_features(lg_tabular_nums())),
+            );
+        let hdr_r = row(8.).id("mod_open_powerbar_hdr").min_h(self.spx(32.)).py_1().px_3().rounded(px(self.lg_card_cover_radius(8.0)))
             .bg(theme::bg_chip()).hover(|s| s.bg(theme::bg_chip_hover())).cursor_pointer().on_click(pb_cb)
             .child(icon(Icon::Search, self.s(13.0), theme::text_secondary()))
             .child(lbl("Поиск команд (Ctrl+K)", theme::white(), FontWeight::MEDIUM));
@@ -1880,7 +1889,15 @@ impl NoctuneApp {
                 body = body.child(self.render_group(tab, title, show_titles, wide, cx));
             }
         }
-        col(20.).w_full().px_7().pt_6().pb_10().child(hdr).child(tabs).child(body)
+        col(20.)
+            .w_full()
+            .px_7()
+            .when(is_lg, |d| d.pt_2())
+            .when(!is_lg, |d| d.pt_6())
+            .pb_10()
+            .child(hdr)
+            .child(tabs)
+            .child(body)
     }
 }
 

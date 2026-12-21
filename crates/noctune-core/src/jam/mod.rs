@@ -1509,6 +1509,92 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn jam_lan_ws_cross_service_yt_and_ym_sync() {
+        let rt = tokio::runtime::Handle::current();
+        let host = JamController::new();
+        let guest = JamController::new();
+        let (host_tx, mut host_rx) = mpsc::unbounded_channel();
+        let (guest_tx, mut guest_rx) = mpsc::unbounded_channel();
+
+        let yt_track = sample_track("yt:dQw4w9WgXcQ", "Never Gonna Give You Up");
+        let ym_track = sample_track("101", "Yandex Track");
+        let initial_state = JamWireMessage::SyncState {
+            track: Some(yt_track.clone()),
+            position_secs: 42.5,
+            is_playing: true,
+            queue: vec![yt_track.clone(), ym_track.clone()],
+            queue_index: 0,
+            sent_at_ms: chrono::Utc::now().timestamp_millis(),
+        };
+
+        let host_snap = host
+            .start_host(&rt, 0, initial_state, host_tx)
+            .expect("host start");
+        let port = host_snap
+            .room_url
+            .rsplit(':')
+            .next()
+            .expect("port")
+            .to_string();
+        guest.join_guest(&rt, format!("ws://127.0.0.1:{port}"), guest_tx);
+
+        let synced = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match guest_rx.recv().await {
+                    Some(JamIncomingEvent::StateSynced {
+                        track,
+                        position_secs,
+                        is_playing,
+                        queue,
+                        queue_index,
+                        ..
+                    }) => break (track, position_secs, is_playing, queue, queue_index),
+                    Some(_) => continue,
+                    None => panic!("guest channel closed"),
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for cross-service guest sync");
+
+        let synced_tr = synced.0.expect("active track present");
+        assert_eq!(synced_tr.id, "yt:dQw4w9WgXcQ");
+        assert!(synced_tr.is_youtube());
+        assert_eq!(synced_tr.youtube_video_id(), Some("dQw4w9WgXcQ"));
+        assert!(
+            (42.49..=44.5).contains(&synced.1),
+            "expected cross-service Jam position around 42.5s (with real-time compensation), got {}",
+            synced.1
+        );
+        assert!(synced.2);
+        assert_eq!(synced.3.len(), 2);
+        assert_eq!(synced.3[0].id, "yt:dQw4w9WgXcQ");
+        assert_eq!(synced.3[1].id, "101");
+        assert_eq!(synced.4, 0);
+
+        // Guest adds another YouTube track cross-service -> Host receives intact yt: ID.
+        guest.send_guest_add_track(sample_track("yt:kJQP7kiw5Fk", "Guest YT Pick"));
+        let added = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match host_rx.recv().await {
+                    Some(JamIncomingEvent::GuestAddedTrack(tr)) => break tr,
+                    Some(_) => continue,
+                    None => panic!("host channel closed"),
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for YT GuestAddedTrack");
+        assert_eq!(added.id, "yt:kJQP7kiw5Fk");
+        assert!(added.is_youtube());
+        assert_eq!(added.youtube_video_id(), Some("kJQP7kiw5Fk"));
+
+        guest.stop();
+        host.stop();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+
     /// Live end-to-end smoke test through real public Nostr relays + real iroh P2P upgrade!
     /// Run manually with: `cargo test -p noctune-core live_hybrid_nostr_and_iroh_upgrade -- --ignored --nocapture`
     #[tokio::test]

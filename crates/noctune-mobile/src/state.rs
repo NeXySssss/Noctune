@@ -12,7 +12,10 @@ use noctune_audio::{DjSetMode, DjTransitionStyle, EqSettings};
 pub use noctune_cache::settings::MobileInterface;
 use noctune_cache::settings::CatCoat;
 use noctune_cache::{ConnectConfig, ConnectRelayMode, RepeatMode};
-use noctune_core::{AiPlaylistRequest, DeviceKind, PlayerUiState};
+use noctune_core::{
+    AiPlaylistRequest, DeviceKind, PlaybackOrigin, PlayerUiState, TrackSource,
+    UnifiedSearchResponse, YtTrack, YtTransportStatus,
+};
 use parking_lot::RwLock;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
@@ -161,6 +164,9 @@ pub struct ListEntry {
     pub cover_url: Option<String>,
     pub is_liked: bool,
     pub can_like: bool,
+    pub source_badge: Option<String>,
+    pub alt_switch_action: Option<UiAction>,
+    pub yt_versions_track: Option<Track>,
     pub action: EntryAction,
 }
 
@@ -208,7 +214,7 @@ pub enum QueueChoice {
     Clear { revision: u64, index: usize },
 }
 
-#[derive(Clone, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum ChoiceValue {
     Interface(MobileInterface),
     Library(LibraryMode),
@@ -273,9 +279,21 @@ pub enum ChoiceValue {
         device_name: String,
     },
     ConnectRevokeDevice(String),
+    YtProxyInput,
+    YtProxyClear,
+    YtWaveMix(u8),
+    YtAuthPaste,
+    YtAuthClear,
+    YtVersionSelect(usize),
+    YtVersionPlay(usize),
+    YtVersionQueue(usize),
+    YtVersionQueueTail(usize),
+    YtVersionPin(usize),
+    YtVersionUnpin(String),
+    YtImportPlaylistPaste,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct ChoiceEntry {
     pub value: ChoiceValue,
     pub label: String,
@@ -398,6 +416,8 @@ pub struct RenderSnapshot {
     pub connect_volume_preview: f32,
     pub connect_is_remote: bool,
     pub connect_connected: bool,
+    pub current_playback_origin: PlaybackOrigin,
+    pub yt_status_text: String,
 }
 
 impl RenderSnapshot {
@@ -666,6 +686,8 @@ impl Default for RenderSnapshot {
             connect_volume_preview: 1.0,
             connect_is_remote: false,
             connect_connected: false,
+            current_playback_origin: PlaybackOrigin::default(),
+            yt_status_text: "YT: не проверялось".to_owned(),
         }
     }
 }
@@ -677,7 +699,7 @@ pub fn render_snapshot() -> &'static RwLock<RenderSnapshot> {
     &RENDER_SNAPSHOT
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub enum UiAction {
     Navigate(NavRoute),
     SwitchPlayerRail(PlayerRailTarget),
@@ -749,6 +771,56 @@ pub enum UiAction {
     ConnectSavePrivateUrl(String),
     ConnectPasteInput,
     ConnectDeriveFromCloudSync,
+    YtCheckConnection,
+    YtSetProxy(String),
+    YtSetCookie(String),
+    YtClearCookie,
+    YtSearchSwitchSource {
+        canonical_key: String,
+    },
+    YtVersionsLoad(Track),
+    YtVersionPlay {
+        base_track: Track,
+        yt_track: YtTrack,
+    },
+    YtVersionQueue {
+        yt_track: YtTrack,
+        next: bool,
+    },
+    YtVersionPin {
+        ym_track_id: String,
+        yt_track: YtTrack,
+    },
+    YtVersionUnpin(String),
+    YtImportPlaylist(String),
+    YtOpenImportSheet,
+    YtOpenProxySheet,
+    YtOpenAuthSheet,
+    YtSubmitModalInput(String),
+    YtPasteModalInput,
+    YtClearModalInput,
+    YtToggleEnabled(bool),
+    YtToggleUseLanGateway(bool),
+    YtToggleAutoFallback(bool),
+    YtToggleAutoUncensor(bool),
+    YtToggleUnifiedSearch(bool),
+    YtSetWaveMixPercent(u8),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum YtInputModalKind {
+    Proxy,
+    Cookie,
+    ImportPlaylist,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct YtVersionsSheetState {
+    pub open: bool,
+    pub loading: bool,
+    pub track: Option<Track>,
+    pub versions: Vec<YtTrack>,
+    pub error: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -948,6 +1020,13 @@ pub struct PlaybackStamp {
     pub uncensor_overrides_len: usize,
     pub prefer_original_tracks: bool,
     pub uncensor_manifest_count: usize,
+    pub current_playback_origin: PlaybackOrigin,
+    pub yt_enabled: bool,
+    pub yt_use_lan_gateway: bool,
+    pub yt_auto_fallback: bool,
+    pub yt_auto_uncensor: bool,
+    pub yt_unified_search: bool,
+    pub yt_wave_mix_percent: u8,
 }
 
 impl PlaybackStamp {
@@ -1081,6 +1160,12 @@ pub struct MobileState {
     pub metrics: Metrics,
     pub perf_summary: Option<String>,
     pub connect: MobileConnectState,
+    pub current_playback_origin: PlaybackOrigin,
+    pub yt_transport_status: YtTransportStatus,
+    pub yt_status_text: String,
+    pub unified_search: Option<UnifiedSearchResponse>,
+    pub yt_versions_sheet: YtVersionsSheetState,
+    pub yt_input_modal: Option<YtInputModalKind>,
 }
 
 impl Default for MobileState {
@@ -1169,7 +1254,33 @@ impl Default for MobileState {
             metrics: Metrics::default(),
             perf_summary: None,
             connect: MobileConnectState::default(),
+            current_playback_origin: PlaybackOrigin::default(),
+            yt_transport_status: YtTransportStatus::default(),
+            yt_status_text: YtTransportStatus::default().ui_label(),
+            unified_search: None,
+            yt_versions_sheet: YtVersionsSheetState::default(),
+            yt_input_modal: None,
         }
+    }
+}
+
+fn track_source_badge(st: &PlayerUiState, track: &Track) -> Option<String> {
+    if st
+        .current_track
+        .as_ref()
+        .is_some_and(|cur| cur.id == track.id)
+    {
+        match st.current_playback_origin {
+            PlaybackOrigin::YtUncut | PlaybackOrigin::YtFallback | PlaybackOrigin::Yt => {
+                return Some(st.current_playback_origin.badge().to_owned());
+            }
+            PlaybackOrigin::YmFlac => {}
+        }
+    }
+    if track.is_youtube() {
+        Some("YT".to_owned())
+    } else {
+        None
     }
 }
 
@@ -1324,19 +1435,19 @@ impl MobileState {
                         .cloned()
                         .and_then(|v| serde_json::from_value(v).ok())
                         .or_else(|| serde_json::from_value(ent.data.clone()).ok());
-                    if let Some(pl) = pl_opt.filter(|p| !p.title.is_empty() && p.kind > 0) {
-                        if seen_ed.insert((pl.owner_uid(), pl.kind)) {
-                            editorial.push(CardEntry {
+                    if let Some(pl) = pl_opt.filter(|p| !p.title.is_empty() && p.kind > 0)
+                        && seen_ed.insert((pl.owner_uid(), pl.kind))
+                    {
+                        editorial.push(CardEntry {
+                            title: pl.title.clone(),
+                            subtitle: plural_ru(pl.track_count as usize, "трек", "трека", "треков"),
+                            cover_url: pl.cover_url(400),
+                            action: EntryAction::OpenPlaylist {
+                                owner_uid: pl.owner_uid(),
+                                kind: pl.kind,
                                 title: pl.title.clone(),
-                                subtitle: plural_ru(pl.track_count as usize, "трек", "трека", "треков"),
-                                cover_url: pl.cover_url(400),
-                                action: EntryAction::OpenPlaylist {
-                                    owner_uid: pl.owner_uid(),
-                                    kind: pl.kind,
-                                    title: pl.title.clone(),
-                                },
-                            });
-                        }
+                            },
+                        });
                     }
                 }
             }
@@ -1390,6 +1501,136 @@ impl MobileState {
         // 2. Search list
         let mut search = Vec::new();
         let trimmed_query = self.search_query.trim();
+        let unified_active = self.unified_search.as_ref().filter(|u| {
+            (trimmed_query.is_empty() || u.query.eq_ignore_ascii_case(trimmed_query))
+                && ((st.settings.yt_music.enabled && st.settings.yt_music.unified_search)
+                    || self.search_resp.is_none())
+        });
+        let use_unified_tab = unified_active.is_some()
+            && self.search_pages.get(self.search_filter).copied().unwrap_or(0) == 0;
+        if let Some(unified) = unified_active.filter(|_| use_unified_tab) {
+            match self.search_filter {
+                0 if !unified.tracks.is_empty() || self.search_resp.is_none() => {
+                    let all_tracks = Arc::new(
+                        unified
+                            .tracks
+                            .iter()
+                            .filter_map(|g| g.active_track().cloned())
+                            .collect::<Vec<_>>(),
+                    );
+                    let mut idx = 0usize;
+                    for group in &unified.tracks {
+                        let Some(t) = group.active_track() else {
+                            continue;
+                        };
+                        let badge = if group.can_switch_source() {
+                            Some(match &group.selected_source {
+                                TrackSource::YouTube { .. } => "YT ⇄ YM".to_owned(),
+                                TrackSource::Yandex => "YM ⇄ YT".to_owned(),
+                            })
+                        } else if !group.badge.is_empty() {
+                            Some(group.badge.to_owned())
+                        } else {
+                            track_source_badge(st, t)
+                        };
+                        search.push(ListEntry {
+                            title: t.display_title(),
+                            subtitle: crate::uncensor_ui::track_list_subtitle(st, t),
+                            meta: fmt_time(t.duration_secs()),
+                            is_ai: false,
+                            cover_url: t.cover_url(200),
+                            is_liked: st.liked_ids.contains(&t.id),
+                            can_like: !t.is_youtube(),
+                            source_badge: badge,
+                            alt_switch_action: group.can_switch_source().then(|| {
+                                UiAction::YtSearchSwitchSource {
+                                    canonical_key: group.canonical_key.clone(),
+                                }
+                            }),
+                            yt_versions_track: Some(t.clone()),
+                            action: EntryAction::PlayTrackInList {
+                                tracks: Arc::clone(&all_tracks),
+                                index: idx,
+                            },
+                        });
+                        idx += 1;
+                    }
+                }
+                1 if !unified.artists.is_empty() || self.search_resp.is_none() => {
+                    for artist in &unified.artists {
+                        let is_yt = artist.is_youtube();
+                        search.push(ListEntry {
+                            title: artist.name.clone(),
+                            subtitle: if is_yt {
+                                "Исполнитель · YouTube".into()
+                            } else {
+                                "Исполнитель".into()
+                            },
+                            meta: "›".into(),
+                            cover_url: artist.cover_url(200),
+                            is_ai: false,
+                            is_liked: false,
+                            can_like: false,
+                            source_badge: is_yt.then(|| "YT".to_owned()),
+                            alt_switch_action: None,
+                            yt_versions_track: None,
+                            action: EntryAction::Artist(artist.id.clone()),
+                        });
+                    }
+                }
+                2 if !unified.albums.is_empty() || self.search_resp.is_none() => {
+                    for album in &unified.albums {
+                        let is_yt = album.is_youtube();
+                        let artists = album.artist_names();
+                        let subtitle = match (artists.is_empty(), album.release_date_short()) {
+                            (false, Some(d)) => format!("{artists} · {d}"),
+                            (false, None) => artists,
+                            (true, Some(d)) => d,
+                            (true, None) => String::new(),
+                        };
+                        search.push(ListEntry {
+                            title: album.display_title(),
+                            subtitle,
+                            meta: album.kind_label().to_owned(),
+                            cover_url: album.cover_url(200),
+                            is_ai: false,
+                            is_liked: false,
+                            can_like: false,
+                            source_badge: is_yt.then(|| "YT".to_owned()),
+                            alt_switch_action: None,
+                            yt_versions_track: None,
+                            action: EntryAction::Album(album.id.clone()),
+                        });
+                    }
+                }
+                3 if !unified.playlists.is_empty() || self.search_resp.is_none() => {
+                    for pl in &unified.playlists {
+                        let is_yt = pl.is_hybrid_or_youtube() || pl.owner_uid() == 0;
+                        search.push(ListEntry {
+                            title: pl.title.clone(),
+                            subtitle: format!(
+                                "Плейлист · {}",
+                                plural_ru(pl.track_count as usize, "трек", "трека", "треков")
+                            ),
+                            meta: String::new(),
+                            is_ai: false,
+                            cover_url: pl.cover_url(200),
+                            is_liked: false,
+                            can_like: false,
+                            source_badge: is_yt.then(|| "YT".to_owned()),
+                            alt_switch_action: None,
+                            yt_versions_track: None,
+                            action: EntryAction::OpenPlaylist {
+                                owner_uid: pl.owner_uid(),
+                                kind: pl.kind,
+                                title: pl.title.clone(),
+                            },
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
         if let Some(ref resp) = self.search_resp {
             let push_more = |list: &mut Vec<ListEntry>,
                              filter_idx: usize,
@@ -1412,6 +1653,9 @@ impl MobileState {
                     cover_url: None,
                     is_liked: false,
                     can_like: false,
+                    source_badge: None,
+                    alt_switch_action: None,
+                    yt_versions_track: None,
                     action: EntryAction::LoadMoreSearch {
                         query: trimmed_query.to_owned(),
                         kind: kind.to_owned(),
@@ -1421,86 +1665,113 @@ impl MobileState {
                 });
             };
             if let Some(trs) = resp.tracks.as_ref().filter(|_| self.search_filter == 0) {
-                let all_tracks = Arc::new(trs.results.clone());
-                for (i, t) in trs.results.iter().enumerate() {
-                    search.push(ListEntry {
-                        title: t.display_title(),
-                        subtitle: crate::uncensor_ui::track_list_subtitle(st, t),
-                        meta: fmt_time(t.duration_secs()),
-                        is_ai: false,
-                        cover_url: t.cover_url(200),
-                        is_liked: st.liked_ids.contains(&t.id),
-                        can_like: true,
-                        action: EntryAction::PlayTrackInList {
-                            tracks: Arc::clone(&all_tracks),
-                            index: i,
-                        },
-                    });
+                if search.is_empty() {
+                    let all_tracks = Arc::new(trs.results.clone());
+                    for (i, t) in trs.results.iter().enumerate() {
+                        search.push(ListEntry {
+                            title: t.display_title(),
+                            subtitle: crate::uncensor_ui::track_list_subtitle(st, t),
+                            meta: fmt_time(t.duration_secs()),
+                            is_ai: false,
+                            cover_url: t.cover_url(200),
+                            is_liked: st.liked_ids.contains(&t.id),
+                            can_like: true,
+                            source_badge: track_source_badge(st, t),
+                            alt_switch_action: None,
+                            yt_versions_track: Some(t.clone()),
+                            action: EntryAction::PlayTrackInList {
+                                tracks: Arc::clone(&all_tracks),
+                                index: i,
+                            },
+                        });
+                    }
                 }
                 if !self.search_exhausted[0] && trs.has_more(self.search_pages[0]) {
                     push_more(&mut search, 0, "track", trs.results.len(), trs.total);
                 }
             }
             if let Some(bucket) = resp.artists.as_ref().filter(|_| self.search_filter == 1) {
-                for artist in &bucket.results {
-                    search.push(ListEntry {
-                        title: artist.name.clone(),
-                        subtitle: "Исполнитель".into(),
-                        meta: "›".into(),
-                        cover_url: artist.cover_url(200),
-                        is_ai: false,
-                        is_liked: false,
-                        can_like: false,
-                        action: EntryAction::Artist(artist.id.clone()),
-                    });
+                if search.is_empty() {
+                    for artist in &bucket.results {
+                        let is_yt = artist.is_youtube();
+                        search.push(ListEntry {
+                            title: artist.name.clone(),
+                            subtitle: if is_yt {
+                                "Исполнитель · YouTube".into()
+                            } else {
+                                "Исполнитель".into()
+                            },
+                            meta: "›".into(),
+                            cover_url: artist.cover_url(200),
+                            is_ai: false,
+                            is_liked: false,
+                            can_like: false,
+                            source_badge: is_yt.then(|| "YT".to_owned()),
+                            alt_switch_action: None,
+                            yt_versions_track: None,
+                            action: EntryAction::Artist(artist.id.clone()),
+                        });
+                    }
                 }
                 if !self.search_exhausted[1] && bucket.has_more(self.search_pages[1]) {
                     push_more(&mut search, 1, "artist", bucket.results.len(), bucket.total);
                 }
             }
             if let Some(bucket) = resp.albums.as_ref().filter(|_| self.search_filter == 2) {
-                for album in &bucket.results {
-                    let artists = album.artist_names();
-                    let subtitle = match (artists.is_empty(), album.release_date_short()) {
-                        (false, Some(d)) => format!("{artists} · {d}"),
-                        (false, None) => artists,
-                        (true, Some(d)) => d,
-                        (true, None) => String::new(),
-                    };
-                    search.push(ListEntry {
-                        title: album.display_title(),
-                        subtitle,
-                        meta: album.kind_label().to_owned(),
-                        cover_url: album.cover_url(200),
-                        is_ai: false,
-                        is_liked: false,
-                        can_like: false,
-                        action: EntryAction::Album(album.id.clone()),
-                    });
+                if search.is_empty() {
+                    for album in &bucket.results {
+                        let is_yt = album.is_youtube();
+                        let artists = album.artist_names();
+                        let subtitle = match (artists.is_empty(), album.release_date_short()) {
+                            (false, Some(d)) => format!("{artists} · {d}"),
+                            (false, None) => artists,
+                            (true, Some(d)) => d,
+                            (true, None) => String::new(),
+                        };
+                        search.push(ListEntry {
+                            title: album.display_title(),
+                            subtitle,
+                            meta: album.kind_label().to_owned(),
+                            cover_url: album.cover_url(200),
+                            is_ai: false,
+                            is_liked: false,
+                            can_like: false,
+                            source_badge: is_yt.then(|| "YT".to_owned()),
+                            alt_switch_action: None,
+                            yt_versions_track: None,
+                            action: EntryAction::Album(album.id.clone()),
+                        });
+                    }
                 }
                 if !self.search_exhausted[2] && bucket.has_more(self.search_pages[2]) {
                     push_more(&mut search, 2, "album", bucket.results.len(), bucket.total);
                 }
             }
             if let Some(pls_bucket) = resp.playlists.as_ref().filter(|_| self.search_filter == 3) {
-                for pl in &pls_bucket.results {
-                    search.push(ListEntry {
-                        title: pl.title.clone(),
-                        subtitle: format!(
-                            "Плейлист · {}",
-                            plural_ru(pl.track_count as usize, "трек", "трека", "треков")
-                        ),
-                        meta: String::new(),
-                        is_ai: false,
-                        cover_url: pl.cover_url(200),
-                        is_liked: false,
-                        can_like: false,
-                        action: EntryAction::OpenPlaylist {
-                            owner_uid: pl.owner_uid(),
-                            kind: pl.kind,
+                if search.is_empty() {
+                    for pl in &pls_bucket.results {
+                        let is_yt = pl.is_hybrid_or_youtube() || pl.owner_uid() == 0;
+                        search.push(ListEntry {
                             title: pl.title.clone(),
-                        },
-                    });
+                            subtitle: format!(
+                                "Плейлист · {}",
+                                plural_ru(pl.track_count as usize, "трек", "трека", "треков")
+                            ),
+                            meta: String::new(),
+                            is_ai: false,
+                            cover_url: pl.cover_url(200),
+                            is_liked: false,
+                            can_like: false,
+                            source_badge: is_yt.then(|| "YT".to_owned()),
+                            alt_switch_action: None,
+                            yt_versions_track: None,
+                            action: EntryAction::OpenPlaylist {
+                                owner_uid: pl.owner_uid(),
+                                kind: pl.kind,
+                                title: pl.title.clone(),
+                            },
+                        });
+                    }
                 }
                 if !self.search_exhausted[3] && pls_bucket.has_more(self.search_pages[3]) {
                     push_more(
@@ -1526,7 +1797,10 @@ impl MobileState {
                     is_ai: false,
                     cover_url: t.cover_url(200),
                     is_liked: st.liked_ids.contains(&t.id),
-                    can_like: true,
+                    can_like: !t.is_youtube(),
+                    source_badge: track_source_badge(st, t),
+                    alt_switch_action: None,
+                    yt_versions_track: Some(t.clone()),
                     action: EntryAction::PlayTrackInList {
                         tracks: Arc::clone(&all_tracks),
                         index: i,
@@ -1548,6 +1822,9 @@ impl MobileState {
                         cover_url: alb.cover_url(200),
                         is_liked: false,
                         can_like: false,
+                        source_badge: None,
+                        alt_switch_action: None,
+                        yt_versions_track: None,
                         action: EntryAction::Album(alb.id.clone()),
                     });
                 }
@@ -1567,6 +1844,9 @@ impl MobileState {
                         cover_url: None,
                         is_liked: false,
                         can_like: false,
+                        source_badge: None,
+                        alt_switch_action: None,
+                        yt_versions_track: None,
                         action: EntryAction::LoadMoreArtistAlbums {
                             artist_id: artist.artist.id.clone(),
                             next_page: pager.page + 1,
@@ -1586,6 +1866,9 @@ impl MobileState {
                         cover_url: alb.cover_url(200),
                         is_liked: false,
                         can_like: false,
+                        source_badge: None,
+                        alt_switch_action: None,
+                        yt_versions_track: None,
                         action: EntryAction::Album(alb.id.clone()),
                     });
                 }
@@ -1599,7 +1882,10 @@ impl MobileState {
                         is_ai: false,
                         cover_url: t.cover_url(200),
                         is_liked: st.liked_ids.contains(&t.id),
-                        can_like: true,
+                        can_like: !t.is_youtube(),
+                        source_badge: track_source_badge(st, t),
+                        alt_switch_action: None,
+                        yt_versions_track: Some(t.clone()),
                         action: EntryAction::PlayTrackInList {
                             tracks: Arc::clone(&all_tracks),
                             index: i,
@@ -1620,6 +1906,9 @@ impl MobileState {
                             cover_url: t.cover_url(200),
                             is_liked: true,
                             can_like: true,
+                            source_badge: track_source_badge(st, t),
+                            alt_switch_action: None,
+                            yt_versions_track: Some(t.clone()),
                             action: EntryAction::PlayTrackInList {
                                 tracks: Arc::clone(&all_tracks),
                                 index: i,
@@ -1644,6 +1933,9 @@ impl MobileState {
                                 cover_url: None,
                                 is_liked: false,
                                 can_like: false,
+                                source_badge: None,
+                                alt_switch_action: None,
+                                yt_versions_track: None,
                                 action: EntryAction::Folder(folder.id.clone()),
                             });
                         }
@@ -1661,6 +1953,9 @@ impl MobileState {
                             cover_url: pl.cover_url(200),
                             is_liked: false,
                             can_like: false,
+                            source_badge: None,
+                            alt_switch_action: None,
+                            yt_versions_track: None,
                             action: EntryAction::FiledPlaylist {
                                 owner_uid: pl.owner_uid(),
                                 kind: pl.kind,
@@ -1680,6 +1975,9 @@ impl MobileState {
                                 cover_url: artist.cover_url(200),
                                 is_liked: false,
                                 can_like: false,
+                                source_badge: None,
+                                alt_switch_action: None,
+                                yt_versions_track: None,
                                 action: EntryAction::Artist(artist.id.clone()),
                             });
                         }
@@ -1700,6 +1998,9 @@ impl MobileState {
                                 cover_url: alb.cover_url(200),
                                 is_liked: false,
                                 can_like: false,
+                                source_badge: None,
+                                alt_switch_action: None,
+                                yt_versions_track: None,
                                 action: EntryAction::Album(alb.id.clone()),
                             });
                         }
@@ -1721,7 +2022,10 @@ impl MobileState {
                             is_ai: false,
                             cover_url: t.cover_url(200),
                             is_liked: st.liked_ids.contains(&t.id),
-                            can_like: true,
+                            can_like: !t.is_youtube(),
+                            source_badge: track_source_badge(st, t),
+                            alt_switch_action: None,
+                            yt_versions_track: Some(t.clone()),
                             action: EntryAction::PlayTrackInList {
                                 tracks: Arc::clone(&all_tracks),
                                 index: i,
@@ -1739,7 +2043,10 @@ impl MobileState {
                             is_ai: false,
                             cover_url: t.cover_url(200),
                             is_liked: st.liked_ids.contains(&t.id),
-                            can_like: true,
+                            can_like: !t.is_youtube(),
+                            source_badge: track_source_badge(st, t),
+                            alt_switch_action: None,
+                            yt_versions_track: Some(t.clone()),
                             action: EntryAction::PlayTrackInList {
                                 tracks: Arc::clone(&all_tracks),
                                 index: i,
@@ -1761,7 +2068,10 @@ impl MobileState {
                 is_ai,
                 cover_url: t.cover_url(200),
                 is_liked: st.liked_ids.contains(&t.id),
-                can_like: true,
+                can_like: !t.is_youtube(),
+                source_badge: track_source_badge(st, t),
+                alt_switch_action: None,
+                yt_versions_track: Some(t.clone()),
                 action: EntryAction::JumpQueue {
                     index: i,
                     revision: st.queue_revision,
@@ -1776,7 +2086,9 @@ impl MobileState {
         snap.editorial_cards = Arc::new(editorial);
         snap.playlist_cards = Arc::new(pls);
         snap.search_entries = Arc::new(search);
-        snap.search_has_response = self.search_resp.is_some();
+        snap.search_has_response = self.search_resp.is_some() || unified_active.is_some();
+        snap.current_playback_origin = st.current_playback_origin;
+        snap.yt_status_text = self.yt_status_text.clone();
         snap.library_entries = Arc::new(lib);
         snap.library_numbered = self.opened_playlist.is_some();
         snap.library_hide_like = self.opened_playlist.is_none()
@@ -2277,6 +2589,7 @@ mod tests {
                     volume: 0.42,
                     muted: true,
                     online: true,
+                    yt_gateway: None,
                 },
                 noctune_core::types::ConnectDeviceUi {
                     device_id: "spk-id".into(),
@@ -2288,6 +2601,7 @@ mod tests {
                     volume: 0.70,
                     muted: false,
                     online: true,
+                    yt_gateway: None,
                 },
             ],
             trusted_devices: vec![
@@ -2329,5 +2643,153 @@ mod tests {
         assert_eq!(state.connect.trusted_devices[1].device_kind_label, "Колонка");
         assert_eq!(state.connect.spake2_code.as_deref(), Some("ABCD-EFGH"));
         assert!(!state.connect.busy);
+    }
+
+    #[test]
+    fn unified_search_populates_yt_source_badges_and_switch_action() {
+        let _guard = snapshot_test_guard();
+        let st = PlayerUiState::default();
+        let mut ym = Track::default();
+        ym.id = "100".into();
+        ym.title = "Test Track".into();
+        let mut yt = Track::default();
+        yt.id = "yt:abc123".into();
+        yt.title = "Test Track".into();
+
+        let mut mobile = MobileState::new();
+        mobile.search_query = "test".into();
+        mobile.unified_search = Some(UnifiedSearchResponse {
+            query: "test".into(),
+            tracks: vec![noctune_core::UnifiedTrackGroup {
+                canonical_key: "artist::test track".into(),
+                ym_track: Some(ym),
+                yt_track: Some(yt),
+                default_source: TrackSource::Yandex,
+                selected_source: TrackSource::Yandex,
+                badge: "YM",
+            }],
+            albums: Vec::new(),
+            artists: Vec::new(),
+            playlists: Vec::new(),
+        });
+        mobile.rebuild_lists(&st);
+        let snap = render_snapshot().read();
+        assert_eq!(snap.search_entries.len(), 1);
+        let row = &snap.search_entries[0];
+        assert_eq!(row.source_badge.as_deref(), Some("YM ⇄ YT"));
+        assert!(matches!(
+            row.alt_switch_action,
+            Some(UiAction::YtSearchSwitchSource { ref canonical_key }) if canonical_key == "artist::test track"
+        ));
+        assert!(row.yt_versions_track.is_some());
+    }
+
+    #[test]
+    fn unified_search_preserves_merged_yt_and_ym_across_all_tabs() {
+        let _guard = snapshot_test_guard();
+        let st = PlayerUiState::default();
+
+        let ym_artist = noctune_api::Artist {
+            id: "10".into(),
+            name: "Кино".into(),
+            ..Default::default()
+        };
+        let yt_artist = noctune_api::Artist {
+            id: "yt:UC123".into(),
+            name: "Kino Live".into(),
+            ..Default::default()
+        };
+        let ym_album = Album {
+            id: "20".into(),
+            title: "Группа крови".into(),
+            ..Default::default()
+        };
+        let yt_album = Album {
+            id: "yt:MPREb_1".into(),
+            title: "Gruppa Krovi (Remaster)".into(),
+            ..Default::default()
+        };
+        let ym_pl = Playlist {
+            uid: 99,
+            kind: 3,
+            title: "Мой YM плейлист".into(),
+            track_count: 10,
+            ..Default::default()
+        };
+        let yt_pl = Playlist {
+            uid: 0,
+            kind: 42,
+            title: "YT Mix".into(),
+            description: Some("https://music.youtube.com/playlist?list=PL42".into()),
+            track_count: 5,
+            ..Default::default()
+        };
+
+        let mut mobile = MobileState::new();
+        mobile.search_query = "кино".into();
+        mobile.search_resp = Some(SearchResponse {
+            text: "кино".into(),
+            artists: Some(noctune_api::SearchBucket {
+                total: 1,
+                per_page: 20,
+                results: vec![ym_artist.clone()],
+            }),
+            albums: Some(noctune_api::SearchBucket {
+                total: 1,
+                per_page: 20,
+                results: vec![ym_album.clone()],
+            }),
+            playlists: Some(noctune_api::SearchBucket {
+                total: 1,
+                per_page: 20,
+                results: vec![ym_pl.clone()],
+            }),
+            ..Default::default()
+        });
+        mobile.unified_search = Some(UnifiedSearchResponse {
+            query: "кино".into(),
+            tracks: vec![noctune_core::UnifiedTrackGroup {
+                canonical_key: "kino::gruppa".into(),
+                ym_track: Some(Track {
+                    id: "1".into(),
+                    title: "Группа крови".into(),
+                    ..Default::default()
+                }),
+                yt_track: None,
+                default_source: TrackSource::Yandex,
+                selected_source: TrackSource::Yandex,
+                badge: "YM",
+            }],
+            artists: vec![ym_artist, yt_artist],
+            albums: vec![ym_album, yt_album],
+            playlists: vec![ym_pl, yt_pl],
+        });
+
+        for filter in 0..=3 {
+            mobile.search_filter = filter;
+            mobile.rebuild_lists(&st);
+            let snap = render_snapshot().read();
+            match filter {
+                0 => assert_eq!(snap.search_entries.len(), 1),
+                1 => {
+                    assert_eq!(snap.search_entries.len(), 2);
+                    assert_eq!(snap.search_entries[0].subtitle, "Исполнитель");
+                    assert_eq!(snap.search_entries[0].source_badge, None);
+                    assert_eq!(snap.search_entries[1].subtitle, "Исполнитель · YouTube");
+                    assert_eq!(snap.search_entries[1].source_badge.as_deref(), Some("YT"));
+                }
+                2 => {
+                    assert_eq!(snap.search_entries.len(), 2);
+                    assert_eq!(snap.search_entries[0].source_badge, None);
+                    assert_eq!(snap.search_entries[1].source_badge.as_deref(), Some("YT"));
+                }
+                3 => {
+                    assert_eq!(snap.search_entries.len(), 2);
+                    assert_eq!(snap.search_entries[0].source_badge, None);
+                    assert_eq!(snap.search_entries[1].source_badge.as_deref(), Some("YT"));
+                }
+                _ => unreachable!(),
+            }
+        }
     }
 }

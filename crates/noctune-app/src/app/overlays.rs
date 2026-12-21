@@ -8,6 +8,8 @@ use gpui::{
     Context, FontWeight, Hsla, MouseButton, PathPromptOptions, SharedString, Window,
 };
 use noctune_api::{Album, Artist, Playlist, Track};
+use noctune_cache::CanonicalLinkKind;
+use noctune_core::YtTrackCategory;
 
 impl NoctuneApp {
     fn resolve_album_for_menu(
@@ -220,7 +222,7 @@ impl NoctuneApp {
         });
 
         let menu_w = self.s(268.0);
-        let mut base_h = 310.0;
+        let mut base_h = 342.0;
         if first_artist_id.is_some() {
             base_h += 32.0;
         }
@@ -297,18 +299,25 @@ impl NoctuneApp {
                         .child(label),
                 )
         };
+        let is_lg = self.is_liquid_glass();
+        let danger_col = if is_lg {
+            theme::lg_danger_ink()
+        } else {
+            theme::danger_red()
+        };
+        let heart_col = if is_lg {
+            theme::lg_heart_ink()
+        } else {
+            theme::heart_red()
+        };
         let item_row = |id: &'static str,
                         ic: Icon,
                         label: &'static str,
                         danger: bool,
                         on_click: MenuClick| {
-            let fg = if danger {
-                theme::danger_red()
-            } else {
-                theme::white()
-            };
+            let fg = if danger { danger_col } else { theme::white() };
             let ic_col = if danger {
-                theme::danger_red()
+                danger_col
             } else {
                 theme::text_secondary()
             };
@@ -326,22 +335,26 @@ impl NoctuneApp {
         let tr4 = track.clone();
         let tr5 = track.clone();
         let tr6 = track.clone();
+        let tr_yt_ver = track.clone();
         let menu_max_h = (self.viewport_h - top_y - 12.0).max(160.0);
 
         let mut card = div()
             .id("ctx_menu_card")
-            .absolute()
-            .left(px(left_x))
-            .top(px(top_y))
-            .w(px(menu_w))
+            .when(!is_lg, |d| {
+                d.absolute()
+                    .left(px(left_x))
+                    .top(px(top_y))
+                    .w(px(menu_w))
+                    .rounded(px(8.))
+                    .bg(theme::bg_popover())
+                    .border_1()
+                    .border_color(rgba(0xffffff1c))
+                    .shadow(soft_card_shadow())
+            })
+            .when(is_lg, |d| d.w_full())
             .max_h(px(menu_max_h))
             .overflow_y_scroll()
             .p_1()
-            .rounded(px(8.))
-            .bg(theme::bg_popover())
-            .border_1()
-            .border_color(rgba(0xffffff1c))
-            .shadow(soft_card_shadow())
             .flex()
             .flex_col()
             .gap_0p5()
@@ -359,7 +372,7 @@ impl NoctuneApp {
                     Icon::HeartOutline
                 },
                 if liked {
-                    theme::heart_red()
+                    heart_col
                 } else {
                     theme::text_secondary()
                 },
@@ -487,6 +500,15 @@ impl NoctuneApp {
                         this.rt.spawn(async move { c.download_offline_track(t).await });
                     }
                     cx.notify();
+                })),
+            ))
+            .child(item_row(
+                "ctx_yt_versions",
+                Icon::Disc,
+                "Версии с YouTube",
+                false,
+                Box::new(cx.listener(move |this, _, _, cx| {
+                    this.open_yt_versions(tr_yt_ver.clone(), cx);
                 })),
             ))
             .child(item_row(
@@ -732,6 +754,11 @@ impl NoctuneApp {
         card = card.child(div().my_1().h(px(1.)).bg(theme::hairline()));
 
         if mods.trashbin {
+            let trash_danger_col = if is_lg {
+                theme::lg_danger_ink()
+            } else {
+                theme::with_alpha(theme::danger_red(), 0.85)
+            };
             let blk_tid = track.id.clone();
             let blk_label = Some(format!("{} — {}", track.artist_names(), track.display_title()));
             card = card.child(item_row_styled(
@@ -740,12 +767,12 @@ impl NoctuneApp {
                 if track_blocked {
                     theme::accent_gold()
                 } else {
-                    theme::with_alpha(theme::danger_red(), 0.85)
+                    trash_danger_col
                 },
                 if track_blocked {
                     theme::accent_gold()
                 } else {
-                    theme::with_alpha(theme::danger_red(), 0.85)
+                    trash_danger_col
                 },
                 if track_blocked {
                     "Вернуть трек из Trashbin"
@@ -774,12 +801,12 @@ impl NoctuneApp {
                     if artist_blocked {
                         theme::accent_gold()
                     } else {
-                        theme::with_alpha(theme::danger_red(), 0.85)
+                        trash_danger_col
                     },
                     if artist_blocked {
                         theme::accent_gold()
                     } else {
-                        theme::with_alpha(theme::danger_red(), 0.85)
+                        trash_danger_col
                     },
                     if artist_blocked {
                         "Вернуть артиста из Trashbin"
@@ -876,7 +903,15 @@ impl NoctuneApp {
                     cx.notify();
                 }),
             )
-            .child(card)
+            .child(self.wrap_glass_overlay_at(
+                "lg_ctx_menu_glass",
+                14.0,
+                left_x,
+                top_y,
+                menu_w,
+                Some(menu_max_h),
+                card,
+            ))
     }
 
     pub(super) fn render_lib_context_menu(
@@ -968,20 +1003,24 @@ impl NoctuneApp {
         let wave_cover = menu.cover_url.clone();
 
         let lib_max_h = (self.viewport_h - top_y - 12.0).max(160.0);
+        let is_lg = self.is_liquid_glass();
         let mut card = div()
             .id("lib_ctx_card")
-            .absolute()
-            .left(px(left_x))
-            .top(px(top_y))
-            .w(px(menu_w))
+            .when(!is_lg, |d| {
+                d.absolute()
+                    .left(px(left_x))
+                    .top(px(top_y))
+                    .w(px(menu_w))
+                    .rounded(px(10.))
+                    .bg(theme::bg_popover())
+                    .border_1()
+                    .border_color(rgba(0xffffff1c))
+                    .shadow(soft_card_shadow())
+            })
+            .when(is_lg, |d| d.w_full())
             .max_h(px(lib_max_h))
             .overflow_y_scroll()
             .p_1p5()
-            .rounded(px(10.))
-            .bg(theme::bg_popover())
-            .border_1()
-            .border_color(rgba(0xffffff1c))
-            .shadow(soft_card_shadow())
             .flex()
             .flex_col()
             .gap_0p5()
@@ -1452,7 +1491,15 @@ impl NoctuneApp {
                     cx.notify();
                 }),
             )
-            .child(card)
+            .child(self.wrap_glass_overlay_at(
+                "lg_lib_ctx_glass",
+                14.0,
+                left_x,
+                top_y,
+                menu_w,
+                Some(lib_max_h),
+                card,
+            ))
     }
 
     pub(super) fn render_folder_popover(
@@ -1713,18 +1760,22 @@ impl NoctuneApp {
             .overflow_y_scroll()
             .child(rows_inner);
 
+        let is_lg = self.is_liquid_glass();
         let card = div()
             .id("fld_pop_card")
-            .absolute()
-            .left(px(left_x))
-            .top(px(top_y))
-            .w(px(pop_w))
+            .when(!is_lg, |d| {
+                d.absolute()
+                    .left(px(left_x))
+                    .top(px(top_y))
+                    .w(px(pop_w))
+                    .rounded(px(12.))
+                    .bg(theme::bg_popover())
+                    .border_1()
+                    .border_color(rgba(0xffffff20))
+                    .shadow(soft_card_shadow())
+            })
+            .when(is_lg, |d| d.w_full())
             .p_3()
-            .rounded(px(12.))
-            .bg(theme::bg_popover())
-            .border_1()
-            .border_color(rgba(0xffffff20))
-            .shadow(soft_card_shadow())
             .flex()
             .flex_col()
             .gap_2p5()
@@ -1851,7 +1902,15 @@ impl NoctuneApp {
                     cx.notify();
                 }),
             )
-            .child(card)
+            .child(self.wrap_glass_overlay_at(
+                "lg_fld_pop_glass",
+                18.0,
+                left_x,
+                top_y,
+                pop_w,
+                None,
+                card,
+            ))
     }
 
     pub(super) fn render_artist_context_menu(
@@ -1894,18 +1953,22 @@ impl NoctuneApp {
         let artist_url = format!("https://music.yandex.ru/artist/{}", menu.artist_id);
         let name_block = menu.artist_name.clone();
 
+        let is_lg = self.is_liquid_glass();
         let card = div()
             .id("actx_card")
-            .absolute()
-            .left(px(left_x))
-            .top(px(top_y))
-            .w(px(menu_w))
+            .when(!is_lg, |d| {
+                d.absolute()
+                    .left(px(left_x))
+                    .top(px(top_y))
+                    .w(px(menu_w))
+                    .rounded(px(10.))
+                    .bg(theme::bg_popover())
+                    .border_1()
+                    .border_color(rgba(0xffffff1c))
+                    .shadow(soft_card_shadow())
+            })
+            .when(is_lg, |d| d.w_full())
             .p_1p5()
-            .rounded(px(10.))
-            .bg(theme::bg_popover())
-            .border_1()
-            .border_color(rgba(0xffffff1c))
-            .shadow(soft_card_shadow())
             .flex()
             .flex_col()
             .gap_0p5()
@@ -2150,7 +2213,15 @@ impl NoctuneApp {
                     cx.notify();
                 }),
             )
-            .child(card)
+            .child(self.wrap_glass_overlay_at(
+                "lg_actx_glass",
+                14.0,
+                left_x,
+                top_y,
+                menu_w,
+                None,
+                card,
+            ))
     }
 
     pub(super) fn render_folder_context_menu(
@@ -2184,18 +2255,22 @@ impl NoctuneApp {
             .min((self.viewport_h - self.s(110.0) - 12.0).max(min_top))
             .max(min_top);
 
+        let is_lg = self.is_liquid_glass();
         let card = div()
             .id("fctx_card")
-            .absolute()
-            .left(px(left_x))
-            .top(px(top_y))
-            .w(px(menu_w))
+            .when(!is_lg, |d| {
+                d.absolute()
+                    .left(px(left_x))
+                    .top(px(top_y))
+                    .w(px(menu_w))
+                    .rounded(px(10.))
+                    .bg(theme::bg_popover())
+                    .border_1()
+                    .border_color(rgba(0xffffff1c))
+                    .shadow(soft_card_shadow())
+            })
+            .when(is_lg, |d| d.w_full())
             .p_1p5()
-            .rounded(px(10.))
-            .bg(theme::bg_popover())
-            .border_1()
-            .border_color(rgba(0xffffff1c))
-            .shadow(soft_card_shadow())
             .flex()
             .flex_col()
             .gap_0p5()
@@ -2317,7 +2392,15 @@ impl NoctuneApp {
                     cx.notify();
                 }),
             )
-            .child(card)
+            .child(self.wrap_glass_overlay_at(
+                "lg_fctx_glass",
+                14.0,
+                left_x,
+                top_y,
+                menu_w,
+                None,
+                card,
+            ))
     }
 
     pub(super) fn render_input_modal(&self, modal: &InputModal, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2396,38 +2479,21 @@ impl NoctuneApp {
             ),
         };
 
-        div()
-            .id("input_modal_backdrop")
-            .absolute()
-            .inset_0()
-            .occlude()
-            .on_scroll(|_, _, cx| cx.stop_propagation())
-            .bg(rgba(0x000000aa))
-            .flex()
-            .items_center()
-            .justify_center()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    this.input_modal = None;
-                    this.active_field = ActiveField::None;
-                    cx.notify();
-                }),
-            )
-            .child(
-                div()
-                    .w(self.spx(420.))
-                    .max_w(px((self.viewport_w - 32.0).max(280.0)))
-                    .p_5()
-                    .rounded(px(14.))
+        let is_lg = self.is_liquid_glass();
+        let modal_card = div()
+            .w_full()
+            .when(!is_lg, |d| {
+                d.rounded(px(14.))
                     .bg(theme::bg_popover())
                     .border_1()
                     .border_color(rgba(0xffffff1e))
                     .shadow(soft_card_shadow())
-                    .flex()
-                    .flex_col()
-                    .gap_4()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            })
+            .p_5()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(
                         div()
                             .flex()
@@ -2589,7 +2655,31 @@ impl NoctuneApp {
                                     }))
                                     .child(action_label),
                             ),
-                    ),
+                    );
+
+        div()
+            .id("input_modal_backdrop")
+            .absolute()
+            .inset_0()
+            .occlude()
+            .on_scroll(|_, _, cx| cx.stop_propagation())
+            .bg(rgba(0x000000aa))
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.input_modal = None;
+                    this.active_field = ActiveField::None;
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .w(self.spx(420.))
+                    .max_w(px((self.viewport_w - 32.0).max(280.0)))
+                    .child(self.wrap_glass_overlay("lg_input_modal_glass", 18.0, modal_card)),
             )
     }
 
@@ -2610,13 +2700,27 @@ impl NoctuneApp {
             .gap_1();
         let mut editable_count = 0usize;
         for (i, pl) in self.ui.playlists.iter().enumerate() {
-            if pl.owner_uid() != my_uid || pl.kind == 3 {
+            let owner = pl.owner_uid();
+            let is_hybrid = owner == 0;
+            if (!is_hybrid && owner != my_uid) || (!is_hybrid && pl.kind == 3) {
                 continue;
             }
             editable_count += 1;
             let kind = pl.kind;
             let tr = track.clone();
-            let disp_title = self.item_display_name(&playlist_key(pl.owner_uid(), pl.kind), &pl.title);
+            let disp_title = self.item_display_name(&playlist_key(owner, kind), &pl.title);
+            let is_hybrid_or_yt = is_hybrid || pl.is_hybrid_or_youtube();
+            let has_ym_tracks = pl.tracks.iter().any(|e| !e.id.starts_with("yt:"));
+            let has_yt_tracks = pl.tracks.iter().any(|e| e.id.starts_with("yt:"));
+            let source_pill_label = if is_hybrid_or_yt {
+                if has_ym_tracks && has_yt_tracks {
+                    Some("ГИБРИД")
+                } else {
+                    Some("YT")
+                }
+            } else {
+                None
+            };
             list_inner = list_inner.child(
                 div()
                     .id(SharedString::from(format!("pick_pl_{i}")))
@@ -2644,19 +2748,35 @@ impl NoctuneApp {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .truncate()
-                            .text_sm()
-                            .font_weight(FontWeight::MEDIUM)
-                            .child(disp_title),
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_sm()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child(disp_title),
+                            )
+                            .when_some(source_pill_label, |d, lbl| {
+                                d.child(self.render_source_pill(lbl, true, false))
+                            }),
                     ),
             );
         }
         if editable_count == 0 {
+            let empty_ink = if self.is_liquid_glass() {
+                super::liquid_glass_views::lg_secondary_ink()
+            } else {
+                theme::text_muted()
+            };
             list_inner = list_inner.child(
                 div()
                     .py_5()
                     .text_sm()
-                    .text_color(theme::text_muted())
+                    .text_color(empty_ink)
                     .child("Нет своих плейлистов — создай новый выше и трек добавится сразу."),
             );
         }
@@ -2743,6 +2863,60 @@ impl NoctuneApp {
                     .child("Создать и добавить"),
             );
 
+        let is_lg = self.is_liquid_glass();
+        let picker_card = div()
+            .w_full()
+            .when(!is_lg, |d| {
+                d.rounded(px(12.))
+                    .bg(theme::bg_popover())
+                    .border_1()
+                    .border_color(theme::hairline())
+                    .shadow(soft_card_shadow())
+            })
+            .p_5()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_base()
+                            .font_weight(FontWeight::BOLD)
+                            .child(format!("Добавить «{}»", track.display_title())),
+                    )
+                    .child(
+                        div()
+                            .id("pick_close")
+                            .flex_shrink_0()
+                            .p_1()
+                            .rounded_full()
+                            .hover(|s| s.bg(theme::bg_row_hover()))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.playlist_picker_track = None;
+                                this.playlist_picker_new_name.clear();
+                                if this.active_field == ActiveField::PlaylistPickerNew {
+                                    this.active_field = ActiveField::None;
+                                }
+                                cx.notify();
+                            }))
+                            .child(icon(Icon::Close, 15.0, theme::text_secondary())),
+                    ),
+            )
+            .child(create_row)
+            .child(div().h(px(1.)).bg(theme::hairline()))
+            .child(list);
+
         div()
             .id("picker_backdrop")
             .absolute()
@@ -2781,55 +2955,663 @@ impl NoctuneApp {
                 div()
                     .w(px(440.))
                     .max_w(px((self.viewport_w - 32.0).max(280.0)))
-                    .p_5()
-                    .rounded(px(12.))
-                    .bg(theme::bg_popover())
-                    .border_1()
-                    .border_color(theme::hairline())
-                    .shadow(soft_card_shadow())
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_base()
-                                    .font_weight(FontWeight::BOLD)
-                                    .child(format!("Добавить «{}»", track.display_title())),
-                            )
-                            .child(
-                                div()
-                                    .id("pick_close")
-                                    .flex_shrink_0()
-                                    .p_1()
-                                    .rounded_full()
-                                    .hover(|s| s.bg(theme::bg_row_hover()))
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.playlist_picker_track = None;
-                                        this.playlist_picker_new_name.clear();
-                                        if this.active_field == ActiveField::PlaylistPickerNew {
-                                            this.active_field = ActiveField::None;
-                                        }
-                                        cx.notify();
-                                    }))
-                                    .child(icon(Icon::Close, 15.0, theme::text_secondary())),
-                            ),
-                    )
-                    .child(create_row)
-                    .child(div().h(px(1.)).bg(theme::hairline()))
-                    .child(list),
+                    .child(self.wrap_glass_overlay("lg_picker_glass", 18.0, picker_card)),
             )
     }
 
+    pub(super) fn render_yt_versions_modal(
+        &self,
+        modal: &YtVersionsModalState,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let is_ym_base = !modal.track.is_youtube();
+        let pinned_link = if is_ym_base {
+            self.core
+                .cache()
+                .get_canonical_link_for_ym(&modal.track.id, Some(CanonicalLinkKind::Manual))
+        } else {
+            None
+        };
+        let pinned_vid = pinned_link.as_ref().map(|l| l.yt_video_id.clone());
+        let ym_id_base = modal.track.id.clone();
+        let retry_track = modal.track.clone();
+        let list_max_h = (self.viewport_h - 240.0).clamp(180.0, 440.0);
+
+        let body: gpui::AnyElement = if modal.loading {
+            div()
+                .py_8()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::white())
+                        .child("Ищу версии на YouTube Music…"),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme::text_muted())
+                        .child("Live, Remix, Slowed, Acoustic и официальные клипы"),
+                )
+                .into_any_element()
+        } else if let Some(ref err) = modal.error {
+            let err_msg = err.clone();
+            let tr_retry = retry_track.clone();
+            div()
+                .p_4()
+                .rounded(px(10.))
+                .bg(theme::with_alpha(theme::danger_red(), 0.10))
+                .border_1()
+                .border_color(theme::with_alpha(theme::danger_red(), 0.35))
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme::danger_red())
+                        .child(err_msg),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .justify_end()
+                        .child(self.action_chip(
+                            "yt_ver_retry",
+                            "Повторить",
+                            cx.listener(move |this, _, _, cx| {
+                                this.open_yt_versions(tr_retry.clone(), cx);
+                            }),
+                        )),
+                )
+                .into_any_element()
+        } else if modal.versions.is_empty() {
+            let tr_retry = retry_track.clone();
+            div()
+                .py_8()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap_3()
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(theme::text_secondary())
+                        .child("Версии на YouTube Music не найдены"),
+                )
+                .child(self.action_chip(
+                    "yt_ver_empty_retry",
+                    "Повторить поиск",
+                    cx.listener(move |this, _, _, cx| {
+                        this.open_yt_versions(tr_retry.clone(), cx);
+                    }),
+                ))
+                .into_any_element()
+        } else {
+            let mut list_inner = div()
+                .w_full()
+                .min_h_full()
+                .on_scroll(cx.listener(|this, ev: &gpui::ScrollEvent, _, cx| {
+                    cx.stop_propagation();
+                    if this.modal_scroll.on_wheel(ev) {
+                        cx.notify();
+                    }
+                }))
+                .flex()
+                .flex_col()
+                .gap_1p5();
+
+            for (vi, ver) in modal.versions.iter().enumerate() {
+                let (cat_label, cat_color) = match ver.category {
+                    YtTrackCategory::Live => ("Live", theme::danger_red()),
+                    YtTrackCategory::Remix => ("Remix", theme::accent_secondary()),
+                    YtTrackCategory::Slowed => ("Slowed", theme::liked_purple()),
+                    YtTrackCategory::Acoustic => ("Acoustic", theme::badge_green()),
+                    YtTrackCategory::Video => ("Клип", theme::accent_gold()),
+                    YtTrackCategory::Song => ("Трек", theme::text_secondary()),
+                    YtTrackCategory::Other => ("Версия", theme::text_secondary()),
+                };
+                let dur_str = ver
+                    .duration_secs
+                    .map(|s| theme::format_mmss(s as f64))
+                    .unwrap_or_else(|| "—:—".to_string());
+                let meta_line = match ver.views_text.as_deref().filter(|s| !s.is_empty()) {
+                    Some(views) => format!("{} · {} · {views}", ver.artist_names(), dur_str),
+                    None => format!("{} · {}", ver.artist_names(), dur_str),
+                };
+                let is_pinned = pinned_vid.as_deref() == Some(ver.video_id.as_str());
+                let v_play = ver.clone();
+                let v_queue = ver.clone();
+                let v_queue_title = ver.title.clone();
+                let v_pin = ver.clone();
+                let ym_id_pin = ym_id_base.clone();
+
+                list_inner = list_inner.child(
+                    div()
+                        .id(SharedString::from(format!("yt_ver_row_{vi}")))
+                        .w_full()
+                        .p_2()
+                        .rounded(px(8.))
+                        .bg(if is_pinned {
+                            theme::with_alpha(theme::accent_gold(), 0.10)
+                        } else {
+                            theme::bg_card()
+                        })
+                        .border_1()
+                        .border_color(if is_pinned {
+                            theme::with_alpha(theme::accent_gold(), 0.38)
+                        } else {
+                            theme::hairline()
+                        })
+                        .hover(|s| s.bg(theme::bg_row_hover()))
+                        .flex()
+                        .items_center()
+                        .gap_2p5()
+                        .child(self.cover_img(ver.cover_url.clone(), 44.0, 6.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap_0p5()
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_sm()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme::white())
+                                                .child(ver.title.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .px_1p5()
+                                                .py(px(1.))
+                                                .rounded(px(4.))
+                                                .bg(theme::with_alpha(cat_color, 0.16))
+                                                .border_1()
+                                                .border_color(theme::with_alpha(cat_color, 0.40))
+                                                .text_size(self.spx(10.0))
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(cat_color)
+                                                .whitespace_nowrap()
+                                                .child(cat_label),
+                                        )
+                                        .when(ver.is_explicit, |d| {
+                                            d.child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .px_1()
+                                                    .py(px(1.))
+                                                    .rounded(px(3.))
+                                                    .bg(rgba(0xffffff1a))
+                                                    .text_size(self.spx(9.5))
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(theme::text_secondary())
+                                                    .child("E"),
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_xs()
+                                        .text_color(theme::text_secondary())
+                                        .child(meta_line),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!("yt_ver_play_{vi}")))
+                                        .px_2p5()
+                                        .py_1p5()
+                                        .rounded_full()
+                                        .bg(theme::accent_gold())
+                                        .hover(|s| s.bg(theme::accent_gold_hover()))
+                                        .active(|s| s.opacity(0.78))
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .text_xs()
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(theme::text_on_accent())
+                                        .whitespace_nowrap()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.play_yt_version(v_play.clone(), cx);
+                                        }))
+                                        .child(icon(Icon::Play, self.s(11.0), theme::text_on_accent()))
+                                        .child("Играть"),
+                                )
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!("yt_ver_q_{vi}")))
+                                        .px_2p5()
+                                        .py_1p5()
+                                        .rounded_full()
+                                        .bg(theme::bg_chip())
+                                        .hover(|s| s.bg(theme::bg_chip_hover()))
+                                        .active(|s| s.opacity(0.78))
+                                        .cursor_pointer()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme::white())
+                                        .whitespace_nowrap()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.queue_yt_version(v_queue.clone(), false, cx);
+                                            this.show_toast(format!(
+                                                "Добавлено в очередь: {v_queue_title}"
+                                            ));
+                                        }))
+                                        .child("В очередь"),
+                                )
+                                .when(is_ym_base, |d| {
+                                    d.child(
+                                        div()
+                                            .id(SharedString::from(format!("yt_ver_pin_{vi}")))
+                                            .px_2p5()
+                                            .py_1p5()
+                                            .rounded_full()
+                                            .bg(if is_pinned {
+                                                theme::with_alpha(theme::accent_gold(), 0.22)
+                                            } else {
+                                                theme::bg_chip()
+                                            })
+                                            .border_1()
+                                            .border_color(if is_pinned {
+                                                theme::accent_gold()
+                                            } else {
+                                                theme::hairline()
+                                            })
+                                            .hover(|s| s.bg(theme::bg_chip_hover()))
+                                            .active(|s| s.opacity(0.78))
+                                            .cursor_pointer()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(if is_pinned {
+                                                theme::accent_gold()
+                                            } else {
+                                                theme::text_secondary()
+                                            })
+                                            .whitespace_nowrap()
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if is_pinned {
+                                                    this.unpin_yt_version(ym_id_pin.clone(), cx);
+                                                } else {
+                                                    this.pin_yt_version(
+                                                        ym_id_pin.clone(),
+                                                        v_pin.clone(),
+                                                        cx,
+                                                    );
+                                                }
+                                            }))
+                                            .child(if is_pinned {
+                                                "Открепить"
+                                            } else {
+                                                "Закрепить за треком"
+                                            }),
+                                    )
+                                }),
+                        ),
+                );
+            }
+
+            div()
+                .id("yt_ver_scroll")
+                .track_scroll(&self.modal_scroll)
+                .max_h(px(list_max_h))
+                .overflow_y_scroll()
+                .child(list_inner)
+                .into_any_element()
+        };
+
+        let ym_id_unpin = ym_id_base.clone();
+        let is_lg = self.is_liquid_glass();
+        let yt_ver_card = div()
+            .w_full()
+            .when(!is_lg, |d| {
+                d.rounded(px(14.))
+                    .bg(theme::bg_popover())
+                    .border_1()
+                    .border_color(rgba(0xffffff1e))
+                    .shadow(soft_card_shadow())
+            })
+            .p_5()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .flex()
+                    .items_start()
+                    .justify_between()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_base()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(theme::white())
+                                            .child("Версии с YouTube"),
+                                    )
+                                    .child(self.render_source_pill("YT", true, false)),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(theme::text_secondary())
+                                    .child(format!(
+                                        "{} — {}",
+                                        modal.track.artist_names(),
+                                        modal.track.display_title()
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("yt_ver_close")
+                            .flex_shrink_0()
+                            .p_1()
+                            .rounded_full()
+                            .hover(|s| s.bg(theme::bg_row_hover()))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.close_yt_versions(cx);
+                            }))
+                            .child(icon(Icon::Close, 15.0, theme::text_secondary())),
+                    ),
+            )
+            .when_some(pinned_link, |d, link| {
+                d.child(
+                    div()
+                        .px_3()
+                        .py_2()
+                        .rounded(px(8.))
+                        .bg(theme::with_alpha(theme::accent_gold(), 0.12))
+                        .border_1()
+                        .border_color(theme::with_alpha(theme::accent_gold(), 0.32))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme::accent_gold())
+                                .child(format!(
+                                    "Закреплена YT-версия (ID: {})",
+                                    link.yt_video_id
+                                )),
+                        )
+                        .child(self.action_chip(
+                            "yt_ver_unpin_hdr",
+                            "Открепить",
+                            cx.listener(move |this, _, _, cx| {
+                                this.unpin_yt_version(ym_id_unpin.clone(), cx);
+                            }),
+                        )),
+                )
+            })
+            .child(div().h(px(1.)).bg(theme::hairline()))
+            .child(body);
+
+        div()
+            .id("yt_ver_backdrop")
+            .absolute()
+            .inset_0()
+            .occlude()
+            .on_scroll(|_, _, cx| cx.stop_propagation())
+            .bg(rgba(0x000000aa))
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.close_yt_versions(cx);
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.close_yt_versions(cx);
+                }),
+            )
+            .child(
+                div()
+                    .w(self.spx(640.))
+                    .max_w(px((self.viewport_w - 32.0).max(300.0)))
+                    .child(self.wrap_glass_overlay("lg_yt_ver_glass", 18.0, yt_ver_card)),
+            )
+    }
+
+    pub(super) fn render_yt_import_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let busy = self.yt_import_busy;
+        let is_lg = self.is_liquid_glass();
+        let yt_imp_card = div()
+            .w_full()
+            .when(!is_lg, |d| {
+                d.rounded(px(14.))
+                    .bg(theme::bg_popover())
+                    .border_1()
+                    .border_color(rgba(0xffffff1e))
+                    .shadow(soft_card_shadow())
+            })
+            .p_5()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .flex()
+                    .items_start()
+                    .justify_between()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_base()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(theme::white())
+                                            .child("Импорт плейлиста YouTube Music"),
+                                    )
+                                    .child(self.render_source_pill("YT", true, false)),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme::text_secondary())
+                                    .child("Вставь ссылку на плейлист или ID (PL...) — создастся гибридный плейлист"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("yt_imp_close")
+                            .flex_shrink_0()
+                            .p_1()
+                            .rounded_full()
+                            .hover(|s| s.bg(theme::bg_row_hover()))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.close_yt_playlist_import(cx);
+                            }))
+                            .child(icon(Icon::Close, 15.0, theme::text_secondary())),
+                    ),
+            )
+            .child(self.render_input_box(
+                "yt_import_url_in",
+                ActiveField::YtPlaylistImport,
+                &self.yt_import_url_buf,
+                "https://music.youtube.com/playlist?list=PL...",
+                cx,
+            ))
+            .when(busy, |d| {
+                d.child(
+                    div()
+                        .text_xs()
+                        .text_color(theme::accent_gold())
+                        .child("Загружаю треки плейлиста с YouTube Music…"),
+                )
+            })
+            .when_some(self.yt_import_error.clone(), |d, err| {
+                d.child(
+                    div()
+                        .px_3()
+                        .py_2()
+                        .rounded(px(8.))
+                        .bg(theme::with_alpha(theme::danger_red(), 0.12))
+                        .border_1()
+                        .border_color(theme::with_alpha(theme::danger_red(), 0.36))
+                        .text_xs()
+                        .text_color(theme::danger_red())
+                        .child(err),
+                )
+            })
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .gap_2()
+                    .child(
+                        div()
+                            .id("yt_imp_cancel")
+                            .px_4()
+                            .py_2()
+                            .rounded_full()
+                            .bg(theme::bg_chip())
+                            .hover(|s| s.bg(theme::bg_chip_hover()))
+                            .cursor_pointer()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme::white())
+                            .whitespace_nowrap()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.close_yt_playlist_import(cx);
+                            }))
+                            .child("Отмена"),
+                    )
+                    .child(
+                        div()
+                            .id("yt_imp_submit")
+                            .px_5()
+                            .py_2()
+                            .rounded_full()
+                            .bg(if busy {
+                                theme::bg_chip()
+                            } else {
+                                theme::accent_gold()
+                            })
+                            .when(!busy, |d| {
+                                d.hover(|s| s.bg(theme::accent_gold_hover()))
+                            })
+                            .cursor_pointer()
+                            .text_xs()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(if busy {
+                                theme::text_secondary()
+                            } else {
+                                theme::text_on_accent()
+                            })
+                            .whitespace_nowrap()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if this.yt_import_busy {
+                                    return;
+                                }
+                                let url = this.yt_import_url_buf.clone();
+                                this.submit_yt_playlist_import(url, cx);
+                            }))
+                            .child(if busy {
+                                "Импортирую…"
+                            } else {
+                                "Импортировать"
+                            }),
+                    ),
+            );
+
+        div()
+            .id("yt_imp_backdrop")
+            .absolute()
+            .inset_0()
+            .occlude()
+            .on_scroll(|_, _, cx| cx.stop_propagation())
+            .bg(rgba(0x000000aa))
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.close_yt_playlist_import(cx);
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.close_yt_playlist_import(cx);
+                }),
+            )
+            .child(
+                div()
+                    .w(self.spx(460.))
+                    .max_w(px((self.viewport_w - 32.0).max(280.0)))
+                    .child(self.wrap_glass_overlay("lg_yt_imp_glass", 18.0, yt_imp_card)),
+            )
+    }
 }

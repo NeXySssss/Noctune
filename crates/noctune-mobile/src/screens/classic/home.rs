@@ -22,6 +22,21 @@ script_mod! {
                     draw_text.color: #xffcc00
                     draw_text.text_style: theme.font_bold{font_size: 14.25}
                 }
+                home_quality := View{
+                    width: Fit height: Fit
+                    padding: Inset{right: 6}
+                    flow: Right spacing: 5 align: Align{y: 0.5}
+                    home_quality_dot := RoundedView{
+                        width: 5 height: 5
+                        draw_bg.color: #x38d9a9
+                        draw_bg.border_radius: 1.25
+                    }
+                    home_quality_lbl := Label{
+                        padding: 0 text: "FLAC"
+                        draw_text.color: #x9c9891
+                        draw_text.text_style: theme.font_code{font_size: 8.25}
+                    }
+                }
                 shortcut_tree := ClassicTabItem{
                     visible: false width: 48 height: 48
                     Vector{
@@ -297,24 +312,78 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Optio
         c.state.read().settings.show_holiday_tree(chrono::Local::now().date_naive())
     });
     ui.view(cx, ids!(shortcut_tree)).set_visible(cx, show_tree);
-    let (wave_active, is_playing, wave_title, current_track, liked_count, liked_preview) =
-        if let Some(core) = core {
-            let st = core.state.read();
-            let preview = state.wave_preview.as_ref().filter(|t| {
-                !st.wave_active && st.current_track.as_ref().is_none_or(|cur| cur.id != t.id)
-            });
-            let preview_liked = preview.is_some_and(|t| st.liked_ids.contains(&t.id));
-            (
-                st.wave_active,
-                st.is_playing,
-                st.wave_title.clone(),
-                preview.cloned(),
-                st.liked_tracks.len(),
-                preview_liked,
-            )
+    let (
+        wave_active,
+        is_playing,
+        wave_title,
+        current_track,
+        liked_count,
+        liked_preview,
+        q_badge,
+        q_setting,
+        playback_origin,
+        cur_is_yt,
+        yt_mix_pct,
+    ) = if let Some(core) = core {
+        let st = core.state.read();
+        let preview = state.wave_preview.as_ref().filter(|t| {
+            !st.wave_active && st.current_track.as_ref().is_none_or(|cur| cur.id != t.id)
+        });
+        let preview_liked = preview.is_some_and(|t| st.liked_ids.contains(&t.id));
+        let yt_pct = if st.settings.yt_music.enabled {
+            st.settings.yt_music.super_wave_yt_percent
         } else {
-            (false, false, String::new(), None, 0, false)
+            0
         };
+        (
+            st.wave_active,
+            st.is_playing,
+            st.wave_title.clone(),
+            preview.cloned(),
+            st.liked_tracks.len(),
+            preview_liked,
+            st.quality_badge.clone(),
+            st.settings.quality,
+            st.current_playback_origin,
+            st.current_track.as_ref().is_some_and(|t| t.is_youtube()),
+            yt_pct,
+        )
+    } else {
+        (
+            false,
+            false,
+            String::new(),
+            None,
+            0,
+            false,
+            String::new(),
+            AudioQuality::Lossless,
+            noctune_core::PlaybackOrigin::default(),
+            false,
+            0,
+        )
+    };
+
+    let (qual_txt, is_lossless) = format_home_quality(&q_badge, q_setting);
+    let (header_qual, header_mint) = if playback_origin.is_youtube() {
+        (playback_origin.badge(), false)
+    } else if cur_is_yt {
+        ("YT", false)
+    } else {
+        (qual_txt, is_lossless)
+    };
+    ui.label(cx, ids!(home_quality_lbl))
+        .set_text(cx, header_qual);
+    let palette = render_snapshot().read().palette;
+    tint(
+        cx,
+        ui.widget(cx, ids!(home_quality_dot)),
+        if header_mint {
+            palette.mint
+        } else {
+            palette.accent_primary
+        },
+    );
 
     show_wave_preview(ui, cx, current_track.as_ref(), liked_preview);
 
@@ -324,16 +393,19 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Optio
     ui.view(cx, ids!(wave_pause_ico))
         .set_visible(cx, wave_playing);
 
-    let wave_sub = if wave_active && !wave_title.is_empty() {
-        wave_title.as_str()
+    let custom_wave = wave_active && !wave_title.is_empty() && wave_title != "Моя волна";
+    let wave_sub = if custom_wave && yt_mix_pct > 0 {
+        format!("{wave_title} · YT микс {yt_mix_pct}%")
+    } else if custom_wave {
+        wave_title.clone()
+    } else if yt_mix_pct > 0 {
+        format!("Супер-Волна · YT микс {yt_mix_pct}%")
     } else {
-        "Бесконечный поток под ваш вкус"
+        "Бесконечный поток под ваш вкус".to_owned()
     };
-    ui.label(cx, ids!(wave_sub_lbl)).set_text(cx, wave_sub);
-    ui.label(cx, ids!(wave_sub_lbl)).set_visible(
-        cx,
-        wave_active && !wave_title.is_empty() && wave_title != "Моя волна",
-    );
+    ui.label(cx, ids!(wave_sub_lbl)).set_text(cx, &wave_sub);
+    ui.label(cx, ids!(wave_sub_lbl))
+        .set_visible(cx, custom_wave || yt_mix_pct > 0);
 
     let likes_sub = if core.is_some() {
         plural_ru(liked_count, "трек", "трека", "треков")
@@ -370,6 +442,8 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Optio
 pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette) {
     ui.label(cx, ids!(brand))
         .set_text_color(cx, palette.accent_primary);
+    ui.label(cx, ids!(home_quality_lbl))
+        .set_text_color(cx, palette.text_secondary);
     ui.label(cx, ids!(shortcut_stats_lbl))
         .set_text_color(cx, palette.text_primary);
     tint_with_border(

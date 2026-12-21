@@ -52,6 +52,16 @@ script_mod! {
             filter_3 := ClassicSegChip{ idle.lbl.text: "Плейлисты" active.lbl.text: "Плейлисты" press_pad.a11y_name: "Плейлисты" }
         }
 
+        search_status_label := Label{
+            visible: false
+            width: Fill
+            padding: Inset{left: 16 right: 16 top: 4 bottom: 4}
+            max_lines: 1 text_overflow: Ellipsis
+            text: ""
+            draw_text.color: #x88889a
+            draw_text.text_style: theme.font_bold{font_size: 8.25}
+        }
+
         search_list := ClassicSearchList{}
     }
 }
@@ -68,19 +78,57 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, _core: Opti
     {
         set_seg_active(ui, cx, id, i == state.search_filter);
     }
-    let has_text = !ui
-        .text_input(cx, ids!(search_field.input))
-        .text()
-        .is_empty();
+    let input_text = ui.text_input(cx, ids!(search_field.input)).text();
+    let has_text = !input_text.is_empty();
     ui.view(cx, ids!(btn_search_clear))
         .set_visible(cx, has_text);
-    ui.view(cx, ids!(btn_search_back))
-        .set_visible(cx, has_text || state.search_resp.is_some());
+    ui.view(cx, ids!(btn_search_back)).set_visible(
+        cx,
+        has_text || state.search_resp.is_some() || state.unified_search.is_some(),
+    );
+
+    let (in_progress, has_response, has_entries) = {
+        let snap = render_snapshot().read();
+        (
+            snap.search_in_progress,
+            snap.search_has_response,
+            !snap.search_entries.is_empty(),
+        )
+    };
+    let q_trimmed = if !state.search_query.trim().is_empty() {
+        state.search_query.trim()
+    } else {
+        input_text.trim()
+    };
+    let show_status = !q_trimmed.is_empty() && (in_progress || has_response);
+    let status_lbl = ui.label(cx, ids!(search_status_label));
+    status_lbl.set_visible(cx, show_status);
+    if show_status {
+        let q_up = q_trimmed.to_uppercase();
+        let unified_active = state
+            .unified_search
+            .as_ref()
+            .is_some_and(|u| u.query.trim().eq_ignore_ascii_case(q_trimmed));
+        let text = if in_progress {
+            format!("ИЩЕМ «{q_up}»…")
+        } else if has_entries {
+            if unified_active {
+                format!("YM + YT ПО ЗАПРОСУ «{q_up}»")
+            } else {
+                format!("НАЙДЕНО ПО ЗАПРОСУ «{q_up}»")
+            }
+        } else {
+            format!("ПО ЗАПРОСУ «{q_up}» НИЧЕГО НЕ НАЙДЕНО")
+        };
+        status_lbl.set_text(cx, &text);
+    }
 }
 
 pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette) {
     ui.label(cx, ids!(search_title))
         .set_text_color(cx, palette.text_primary);
+    ui.label(cx, ids!(search_status_label))
+        .set_text_color(cx, palette.text_secondary);
     tint_with_border(
         cx,
         ui.widget(cx, ids!(search_field)),

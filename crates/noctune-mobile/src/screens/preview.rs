@@ -165,6 +165,9 @@ pub(crate) fn apply_queue_preview_fixture(
                     cover_url: None,
                     is_liked: i == 2,
                     can_like: true,
+                    source_badge: None,
+                    alt_switch_action: None,
+                    yt_versions_track: None,
                     action: EntryAction::JumpQueue {
                         index: i,
                         revision: st.queue_revision,

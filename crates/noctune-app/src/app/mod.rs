@@ -8,6 +8,8 @@ mod fullscreen;
 mod home;
 mod image_cache;
 mod library;
+mod liquid_glass;
+mod liquid_glass_views;
 mod lyrics;
 mod mobile_hub;
 mod modules;
@@ -48,7 +50,7 @@ use noctune_api::{
 };
 use noctune_core::{
     updater, BpmBand, CombineMode, CoreNotification, EnergyArc, GeneratedAiPlaylist,
-    HolidayTreeArtist, ListeningStatsReport, PlayerCore, PlayerUiState,
+    HolidayTreeArtist, ListeningStatsReport, PlayerCore, PlayerUiState, UnifiedSearchResponse,
 };
 
 /// Snow updates belong to the window, outside the cached player subtree.
@@ -71,13 +73,14 @@ impl PlayerWindow {
 
 impl Render for PlayerWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (top, snow_visible, rage, scares) = {
+        let (top, snow_visible, rage, scares, is_liquid_glass) = {
             let player = self.player.read(cx);
             (
                 player.top_inset(),
                 player.snow_visible,
                 player.garland.cat_rage(),
                 player.garland.cat_scare_count(),
+                player.is_liquid_glass(),
             )
         };
         let enraged = !matches!(rage, crate::garland::CatRage::Calm);
@@ -88,8 +91,8 @@ impl Render for PlayerWindow {
         #[cfg(windows)]
         let root = root.child(crate::desktop::drag_area(top));
         let root = if snow_visible {
-            let root = if enraged {
-                // Skip view caching during cat rage so VSync drives slashes & live glitch vibration.
+            let root = if enraged || is_liquid_glass {
+                // Skip view caching during cat rage or Liquid Glass so backdrop barriers & live animations stay crisp.
                 root.child(self.player.clone())
             } else {
                 root.child(
@@ -141,6 +144,9 @@ pub struct NoctuneApp {
     right_tab: RightTab,
     right_scroll_offsets: HashMap<RightTab, f32>,
     fullscreen: bool,
+    lg_sidebar_manual_collapsed: bool,
+    last_window_layout_mode: Option<noctune_cache::LayoutMode>,
+    last_window_glass_material: Option<noctune_cache::GlassMaterialMode>,
     sidebar_filter: SidebarFilter,
     context_menu: Option<TrackContextMenu>,
     lib_context_menu: Option<LibraryContextMenu>,
@@ -378,6 +384,17 @@ pub struct NoctuneApp {
     profile_refreshing: bool,
     track_credits_loading: bool,
     stream_widget: Option<crate::stream_widget::StreamWidget>,
+    pub(crate) yt_versions_modal: Option<YtVersionsModalState>,
+    pub(crate) yt_import_modal_open: bool,
+    pub(crate) yt_import_url_buf: String,
+    pub(crate) yt_import_busy: bool,
+    pub(crate) yt_import_error: Option<String>,
+    pub(crate) yt_proxy_buf: String,
+    pub(crate) yt_cookie_buf: String,
+    pub(crate) yt_gateway_port_buf: String,
+    pub(crate) yt_check_busy: bool,
+    pub(crate) yt_status_text: String,
+    pub(crate) unified_search: Option<UnifiedSearchResponse>,
 }
 
 
@@ -441,6 +458,15 @@ impl NoctuneApp {
         let init_sync = core.cloud_sync_config();
         let init_connect_name = ui.connect.self_device_name.clone();
         let init_connect_url = ui.connect.private_relay_url.clone();
+        let init_yt_proxy = ui.settings.yt_music.proxy_url.clone();
+        let init_yt_cookie = ui.settings.yt_music.cookie_header.clone();
+        let init_yt_port = ui.settings.yt_music.lan_gateway_port.to_string();
+        let init_yt_status = if ui.yt_transport_status_text.is_empty() {
+            ui.yt_transport_status.ui_label()
+        } else {
+            ui.yt_transport_status_text.clone()
+        };
+        let init_unified_search = ui.unified_search.clone();
         let cover_cache = image_cache::LruImageCache::new(cx);
         core.set_spectrum_ui_active(lights_visible || init_viz_dock);
         let mut app = Self {
@@ -465,6 +491,9 @@ impl NoctuneApp {
             right_tab: RightTab::NowPlaying,
             right_scroll_offsets: HashMap::new(),
             fullscreen: false,
+            lg_sidebar_manual_collapsed: false,
+            last_window_layout_mode: None,
+            last_window_glass_material: None,
             sidebar_filter: SidebarFilter::Playlists,
             context_menu: None,
             lib_context_menu: None,
@@ -691,7 +720,21 @@ impl NoctuneApp {
             profile_refreshing: false,
             track_credits_loading: false,
             stream_widget: None,
+            yt_versions_modal: None,
+            yt_import_modal_open: false,
+            yt_import_url_buf: String::new(),
+            yt_import_busy: false,
+            yt_import_error: None,
+            yt_proxy_buf: init_yt_proxy,
+            yt_cookie_buf: init_yt_cookie,
+            yt_gateway_port_buf: init_yt_port,
+            yt_check_busy: false,
+            yt_status_text: init_yt_status,
+            unified_search: init_unified_search,
         };
+
+        let init_layout_mode = app.ui.settings.layout_mode;
+        app.sync_window_background_appearance(init_layout_mode, window);
 
         if app.ui.settings.stream_widget_enabled {
             app.set_stream_widget_enabled(true, cx);
@@ -842,7 +885,21 @@ impl NoctuneApp {
 
                     let mut connect_changed = false;
                     if library_changed {
+                        let prev_unified = this.unified_search.clone();
                         this.ui = snap.clone();
+                        if !this.ui.yt_transport_status_text.is_empty() {
+                            this.yt_status_text = this.ui.yt_transport_status_text.clone();
+                        }
+                        if !this.search_loading
+                            || snap
+                                .unified_search
+                                .as_ref()
+                                .is_some_and(|u| u.query == this.search_query.trim())
+                        {
+                            this.unified_search = this.ui.unified_search.clone();
+                        } else {
+                            this.unified_search = prev_unified;
+                        }
                         connect_changed = true;
                         last_playing = playing;
                         last_track_id = cur_id.clone();
@@ -892,6 +949,15 @@ impl NoctuneApp {
                         || snap.uncensor_manifest_count != this.ui.uncensor_manifest_count
                         || snap.uncensor_manifest_statuses != this.ui.uncensor_manifest_statuses
                         || snap.cloud_sync != this.ui.cloud_sync
+                        || snap.current_playback_origin != this.ui.current_playback_origin
+                        || snap.yt_transport_status != this.ui.yt_transport_status
+                        || snap.yt_transport_status_text != this.ui.yt_transport_status_text
+                        || snap.settings.yt_music != this.ui.settings.yt_music
+                        || snap.unified_search.as_ref().map(|u| {
+                            (&u.query, &u.tracks, u.albums.len(), u.artists.len(), u.playlists.len())
+                        }) != this.ui.unified_search.as_ref().map(|u| {
+                            (&u.query, &u.tracks, u.albums.len(), u.artists.len(), u.playlists.len())
+                        })
                         || (snap.position_secs - this.ui.position_secs).abs() > 0.35
                     {
                         this.ui.is_playing = snap.is_playing;
@@ -976,6 +1042,32 @@ impl NoctuneApp {
                         }
                         if snap.cloud_sync != this.ui.cloud_sync {
                             this.ui.cloud_sync = snap.cloud_sync.clone();
+                        }
+                        this.ui.current_playback_origin = snap.current_playback_origin;
+                        this.ui.yt_transport_status = snap.yt_transport_status.clone();
+                        if snap.yt_transport_status_text != this.ui.yt_transport_status_text {
+                            this.ui.yt_transport_status_text = snap.yt_transport_status_text.clone();
+                            if !snap.yt_transport_status_text.is_empty() {
+                                this.yt_status_text = snap.yt_transport_status_text.clone();
+                            }
+                        }
+                        if snap.settings.yt_music != this.ui.settings.yt_music {
+                            this.ui.settings.yt_music = snap.settings.yt_music.clone();
+                        }
+                        if snap.unified_search.as_ref().map(|u| {
+                            (&u.query, &u.tracks, u.albums.len(), u.artists.len(), u.playlists.len())
+                        }) != this.ui.unified_search.as_ref().map(|u| {
+                            (&u.query, &u.tracks, u.albums.len(), u.artists.len(), u.playlists.len())
+                        }) {
+                            this.ui.unified_search = snap.unified_search.clone();
+                            if !this.search_loading
+                                || snap
+                                    .unified_search
+                                    .as_ref()
+                                    .is_some_and(|u| u.query == this.search_query.trim())
+                            {
+                                this.unified_search = snap.unified_search.clone();
+                            }
                         }
                         if track_changed {
                             this.ui.current_track = snap.current_track.clone();
@@ -1155,6 +1247,12 @@ impl NoctuneApp {
     /// Compute responsive sidebar & right-panel widths so all visible panes ALWAYS fit inside
     /// `self.viewport_w` and the center island never gets crushed below 360px.
     fn effective_pane_widths(&self) -> (f32, f32, f32) {
+        if self.layout_mode() == noctune_cache::LayoutMode::LiquidGlass {
+            let geom = self.liquid_glass_geometry();
+            let center = (self.viewport_w.max(640.0) - geom.content_left_pad - geom.content_right_pad)
+                .max(260.0);
+            return (geom.sidebar_w, center, geom.right_w);
+        }
         let vw = self.viewport_w.max(640.0);
         let right_slide = theme::smoothstep(self.right_width_anim);
         let show_left = self.layout_mode() != noctune_cache::LayoutMode::MobileHub;
@@ -1554,7 +1652,9 @@ impl NoctuneApp {
             ActiveField::Search | ActiveField::LikesFilter | ActiveField::WaveStationSearch => {
                 Some(Icon::Search)
             }
-            ActiveField::AuthToken => Some(Icon::Link),
+            ActiveField::AuthToken
+            | ActiveField::YtProxyUrl
+            | ActiveField::YtPlaylistImport => Some(Icon::Link),
             _ => None,
         };
 
@@ -1768,21 +1868,24 @@ impl NoctuneApp {
         let ver_label = format!("Вышла новая версия v{}", info.version);
         let prog = self.update_progress;
         let top_offset = self.top_inset() + 12.0;
+        let is_lg = self.is_liquid_glass();
 
-        Some(
-            div()
-                .id("floating_update_banner")
-                .absolute()
-                .top(px(top_offset))
-                .right(px(20.))
-                .w(px(348.))
-                .occlude()
-                .p_3()
-                .rounded(px(12.))
-                .bg(theme::with_alpha(theme::bg_popover(), 0.96))
-                .border_1()
-                .border_color(theme::with_alpha(theme::accent_gold(), 0.45))
-                .shadow(soft_card_shadow())
+        let card = div()
+            .id("floating_update_banner")
+            .when(!is_lg, |d| {
+                d.absolute()
+                    .top(px(top_offset))
+                    .right(px(20.))
+                    .w(px(348.))
+                    .rounded(px(12.))
+                    .bg(theme::with_alpha(theme::bg_popover(), 0.96))
+                    .border_1()
+                    .border_color(theme::with_alpha(theme::accent_gold(), 0.45))
+                    .shadow(soft_card_shadow())
+            })
+            .when(is_lg, |d| d.w_full())
+            .occlude()
+            .p_3()
                 .flex()
                 .flex_col()
                 .gap_2()
@@ -1924,9 +2027,89 @@ impl NoctuneApp {
                                     .child("Обновить"),
                             )
                         }),
+                );
+
+        if is_lg {
+            Some(
+                div()
+                    .absolute()
+                    .top(px(top_offset))
+                    .right(px(20.))
+                    .w(px(348.))
+                    .child(self.wrap_glass_overlay("lg_update_banner_glass", 16.0, card))
+                    .into_any_element(),
+            )
+        } else {
+            Some(card.into_any_element())
+        }
+    }
+
+    fn render_toast_banner(
+        &self,
+        bottom_px: f32,
+        toast_ease: f32,
+        msg: String,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let is_lg = self.is_liquid_glass();
+        let has_toast_undo = self.toast_undo.is_some();
+        let card = div()
+            .when(!is_lg, |d| {
+                d.rounded(px(10.))
+                    .bg(theme::bg_popover())
+                    .border_1()
+                    .border_color(rgba(0xffffff1a))
+                    .shadow(soft_card_shadow())
+            })
+            .px_4()
+            .py_2p5()
+            .flex()
+            .items_center()
+            .gap_2p5()
+            .child(
+                div()
+                    .size(px(6.))
+                    .rounded_full()
+                    .flex_shrink_0()
+                    .bg(theme::accent_gold()),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme::white())
+                    .child(msg),
+            )
+            .when(has_toast_undo, |d| {
+                d.child(
+                    div()
+                        .id("toast_undo_btn")
+                        .flex_shrink_0()
+                        .px_2p5()
+                        .py_1()
+                        .rounded(px(6.))
+                        .bg(theme::with_alpha(theme::accent_gold(), 0.20))
+                        .hover(|s| s.bg(theme::with_alpha(theme::accent_gold(), 0.34)))
+                        .cursor_pointer()
+                        .text_xs()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(theme::accent_gold())
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.perform_toast_undo(cx);
+                        }))
+                        .child("Отменить"),
                 )
-                .into_any_element(),
-        )
+            });
+        div()
+            .absolute()
+            .bottom(px(bottom_px))
+            .right(px(24.))
+            .max_w(px(460.))
+            .opacity(toast_ease)
+            .child(self.wrap_glass_overlay("lg_toast_glass", 14.0, card))
     }
 
     fn render_cat_rage_overlay_for(
@@ -2345,7 +2528,9 @@ impl NoctuneApp {
             || self.folder_popover.is_some()
             || self.connect_popover.is_some()
             || self.playlist_picker_track.is_some()
-            || self.input_modal.is_some();
+            || self.input_modal.is_some()
+            || self.yt_versions_modal.is_some()
+            || self.yt_import_modal_open;
         if has_overlay && !self.had_overlay {
             self.overlay_anim = 0.0;
         }
@@ -2483,13 +2668,21 @@ impl NoctuneApp {
         let playing_audio = self.ui.is_playing && !self.ui.is_buffering;
         let viz_visible = self.ui.settings.modules.visualizer
             && (self.fullscreen
-                || (self.visualizer_dock_open && self.layout_mode() == noctune_cache::LayoutMode::Classic)
+                || (self.visualizer_dock_open
+                    && matches!(
+                        self.layout_mode(),
+                        noctune_cache::LayoutMode::Classic | noctune_cache::LayoutMode::LiquidGlass
+                    ))
                 || (!self.fullscreen
                     && self.right_open
                     && (self.right_tab == RightTab::Eq
                         || (self.visualizer_dock_open
                             && self.right_tab == RightTab::NowPlaying
-                            && self.layout_mode() != noctune_cache::LayoutMode::Classic)))
+                            && matches!(
+                                self.layout_mode(),
+                                noctune_cache::LayoutMode::RightPlayer
+                                    | noctune_cache::LayoutMode::MobileHub
+                            ))))
                 || self.page == Page::Eq
                 || (self.page == Page::Modules
                     && self.expanded_module == Some("visualizer")));
@@ -2513,10 +2706,14 @@ impl NoctuneApp {
         let cat_jam_visible = playing_audio
             && self.ui.settings.modules.cat_jam
             && (self.fullscreen
-                || (self.layout_mode() == noctune_cache::LayoutMode::Classic
-                    && ((self.viewport_w - 460.0) * 0.5) >= self.s(310.0))
-                || (self.layout_mode() != noctune_cache::LayoutMode::Classic
-                    && self.right_open
+                || (matches!(
+                    self.layout_mode(),
+                    noctune_cache::LayoutMode::Classic | noctune_cache::LayoutMode::LiquidGlass
+                ) && ((self.viewport_w - 460.0) * 0.5) >= self.s(310.0))
+                || (matches!(
+                    self.layout_mode(),
+                    noctune_cache::LayoutMode::RightPlayer | noctune_cache::LayoutMode::MobileHub
+                ) && self.right_open
                     && self.right_tab == RightTab::NowPlaying));
         animating |= cat_jam_visible;
         self.frame_pending = animating && window.is_visible();
@@ -2538,6 +2735,20 @@ impl Render for NoctuneApp {
             window.set_rem_size(px(16.0 * self.ui_scale));
             self.applied_rem_scale = self.ui_scale;
         }
+
+        let cur_mode = self.layout_mode();
+        let cur_effective_mat = if window.increased_contrast() || !window.supports_gpu_liquid_glass() {
+            noctune_cache::GlassMaterialMode::Solid
+        } else {
+            self.ui.settings.desktop_glass_material
+        };
+        if self.last_window_layout_mode != Some(cur_mode)
+            || self.last_window_glass_material != Some(cur_effective_mat)
+        {
+            self.sync_window_background_appearance(cur_mode, window);
+        }
+        let is_lg = cur_mode == noctune_cache::LayoutMode::LiquidGlass;
+        theme::set_liquid_glass_active(is_lg);
 
         let dragging_edge = self.dragging_resize.map(|d| d.edge);
 
@@ -2617,6 +2828,8 @@ impl Render for NoctuneApp {
             .on_scroll(cx.listener(|this, ev: &gpui::ScrollEvent, _, cx| {
                 if this.auth_required
                     || this.input_modal.is_some()
+                    || this.yt_versions_modal.is_some()
+                    || this.yt_import_modal_open
                     || this.playlist_picker_track.is_some()
                     || this.power_bar_open
                     || this.context_menu.is_some()
@@ -2661,16 +2874,18 @@ impl Render for NoctuneApp {
                         let dx = (f32::from(ev.position.x) - drag.start_x) / this.ui_scale;
                         match drag.edge {
                             ResizeEdge::Left => {
-                                this.sidebar_width = (drag.start_width + dx).clamp(190.0, 440.0);
+                                let max_sb = if this.is_liquid_glass() { 400.0 } else { 440.0 };
+                                this.sidebar_width = (drag.start_width + dx).clamp(190.0, max_sb);
                             }
                             ResizeEdge::Right => {
-                                let min_rp = if this.layout_mode() == noctune_cache::LayoutMode::Classic {
-                                    240.0
-                                } else {
-                                    290.0
+                                let (min_rp, max_rp) = match this.layout_mode() {
+                                    noctune_cache::LayoutMode::Classic => (240.0, 540.0),
+                                    noctune_cache::LayoutMode::LiquidGlass => (280.0, 520.0),
+                                    noctune_cache::LayoutMode::RightPlayer
+                                    | noctune_cache::LayoutMode::MobileHub => (290.0, 540.0),
                                 };
                                 this.right_panel_width =
-                                    (drag.start_width - dx).clamp(min_rp, 540.0);
+                                    (drag.start_width - dx).clamp(min_rp, max_rp);
                             }
                         }
                         cx.notify();
@@ -2707,72 +2922,23 @@ impl Render for NoctuneApp {
                 "Adwaita Sans"
             })
             .text_color(theme::text_primary())
-            .bg(theme::bg_outer())
-            .pt(px(self.top_inset()))
+            .when(!is_lg, |d| d.bg(theme::bg_outer()).pt(px(self.top_inset())))
             .relative();
 
         let toast_ease = theme::smoothstep(self.toast_anim);
-        let has_toast_undo = self.toast_undo.is_some();
-        let render_toast_banner = |bottom_px: f32, msg: String, cx: &mut Context<Self>| {
-            div()
-                .absolute()
-                .bottom(px(bottom_px))
-                .right(px(24.))
-                .max_w(px(460.))
-                .opacity(toast_ease)
-                .px_4()
-                .py_2p5()
-                .rounded(px(10.))
-                .bg(theme::bg_popover())
-                .border_1()
-                .border_color(rgba(0xffffff1a))
-                .shadow(soft_card_shadow())
-                .flex()
-                .items_center()
-                .gap_2p5()
-                .child(
-                    div()
-                        .size(px(6.))
-                        .rounded_full()
-                        .flex_shrink_0()
-                        .bg(theme::accent_gold()),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme::white())
-                        .child(msg),
-                )
-                .when(has_toast_undo, |d| {
-                    d.child(
-                        div()
-                            .id("toast_undo_btn")
-                            .flex_shrink_0()
-                            .px_2p5()
-                            .py_1()
-                            .rounded(px(6.))
-                            .bg(theme::with_alpha(theme::accent_gold(), 0.20))
-                            .hover(|s| s.bg(theme::with_alpha(theme::accent_gold(), 0.34)))
-                            .cursor_pointer()
-                            .text_xs()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(theme::accent_gold())
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.perform_toast_undo(cx);
-                            }))
-                            .child("Отменить"),
-                    )
-                })
-        };
 
         if self.auth_required {
+            let auth_root = if is_lg {
+                let alpha = self.liquid_glass_canvas_alpha(self.glass_profile(window));
+                root_div
+                    .bg(theme::with_alpha(theme::bg_outer(), alpha))
+                    .pt(px(self.top_inset()))
+            } else {
+                root_div
+            };
             let auth = self
                 .with_garland(
-                    root_div
+                    auth_root
                         .child(self.render_auth(cx))
                         .when_some(self.fireworks.elapsed(), |d, t| {
                             d.child(crate::fireworks::render(t))
@@ -2782,7 +2948,7 @@ impl Render for NoctuneApp {
                 .when_some(self.render_update_banner(cx), |d, banner| d.child(banner))
                 .when_some(self.toast_text.clone(), |d, msg| {
                     let b = 24.0 - (1.0 - toast_ease) * 16.0;
-                    d.child(render_toast_banner(b, msg, cx))
+                    d.child(self.render_toast_banner(b, toast_ease, msg, cx))
                 });
             return auth;
         }
@@ -2800,16 +2966,22 @@ impl Render for NoctuneApp {
         // so seek/volume/prev/next/shuffle/repeat are never lost.
         let show_bottom_player = layout_mode == noctune_cache::LayoutMode::Classic
             || (layout_mode == noctune_cache::LayoutMode::RightPlayer && !self.right_open);
-        let viz_dock_h = if show_bottom_player
+        let has_bottom_dock =
+            show_bottom_player || layout_mode == noctune_cache::LayoutMode::LiquidGlass;
+        let viz_dock_h = if has_bottom_dock
             && self.ui.settings.modules.visualizer
             && self.visualizer_dock_open
             && !self.fullscreen
         {
-            self.s(68.0)
+            if layout_mode == noctune_cache::LayoutMode::LiquidGlass {
+                self.s(56.0) + 10.0
+            } else {
+                self.s(68.0)
+            }
         } else {
             0.0
         };
-        let remote_banner_h = if (self.fullscreen || show_bottom_player)
+        let remote_banner_h = if (self.fullscreen || has_bottom_dock)
             && self.ui.connect.target.is_remote()
         {
             self.s(28.0)
@@ -2818,6 +2990,8 @@ impl Render for NoctuneApp {
         };
         let base_toast_bottom = if self.fullscreen {
             self.s(80.0) + remote_banner_h + 14.0
+        } else if layout_mode == noctune_cache::LayoutMode::LiquidGlass {
+            16.0 + self.s(74.0) + viz_dock_h + remote_banner_h + 12.0
         } else if show_bottom_player {
             self.s(80.0) + viz_dock_h + remote_banner_h + 12.0
         } else if layout_mode == noctune_cache::LayoutMode::MobileHub && self.right_open {
@@ -2827,8 +3001,9 @@ impl Render for NoctuneApp {
         };
         let toast_bottom = base_toast_bottom - (1.0 - toast_ease) * 16.0;
 
-        let mut out = root_div.flex().flex_col();
-        if !fully_fullscreen {
+        let out = if fully_fullscreen {
+            root_div.flex().flex_col()
+        } else {
             let center_body: gpui::AnyElement = match self.page.clone() {
                 Page::Home => self.render_home(cx).into_any_element(),
                 Page::Wave => self.render_wave(cx).into_any_element(),
@@ -2845,125 +3020,74 @@ impl Render for NoctuneApp {
                 Page::Settings => self.render_settings(cx).into_any_element(),
             };
 
-            // Smooth ambient tint morph + pure GPU opacity page fade (zero pixel jumping!)
-            let tint = self.cur_header_tint;
-            let page_ease = 0.5 + 0.5 * theme::smoothstep(self.page_anim);
+            if layout_mode == noctune_cache::LayoutMode::LiquidGlass {
+                self.render_liquid_glass_shell(root_div, center_body, window, cx)
+            } else {
+                // Smooth ambient tint morph + pure GPU opacity page fade (zero pixel jumping!)
+                let tint = self.cur_header_tint;
+                let page_ease = 0.5 + 0.5 * theme::smoothstep(self.page_anim);
 
-            let center_island = div()
-                .relative()
-                .flex_1()
-                .min_w_0()
-                .h_full()
-                .child(
-                    div()
-                        .size_full()
-                        .rounded(px(10.))
-                        .overflow_hidden()
-                        .bg(linear_gradient(
-                            180.0,
-                            linear_color_stop(tint, 0.0),
-                            linear_color_stop(theme::bg_island(), 0.36),
-                        ))
-                        .flex()
-                        .flex_col()
-                        .child(self.render_center_topbar(cx))
-                        .child(
-                            div()
-                                .id("center_main_scroll")
-                                .track_scroll(&self.center_scroll)
-                                .flex_1()
-                                .min_h_0()
-                                .overflow_y_scroll()
-                                .child(
-                                    div()
-                                        .w_full()
-                                        .min_h_full()
-                                        .on_scroll(cx.listener(|this, ev: &gpui::ScrollEvent, _, cx| {
-                                            if this.center_scroll.on_wheel(ev) {
-                                                cx.stop_propagation();
-                                                cx.notify();
-                                            }
-                                        }))
-                                        .opacity(page_ease)
-                                        .child(center_body),
-                                ),
-                        ),
-                )
-                .when(self.snow_visible, |d| {
-                    d.child(crate::snow::render_snow_cap(11, 8.5, 10.0))
-                });
+                let center_island = div()
+                    .relative()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .child(
+                        div()
+                            .size_full()
+                            .rounded(px(10.))
+                            .overflow_hidden()
+                            .bg(linear_gradient(
+                                180.0,
+                                linear_color_stop(tint, 0.0),
+                                linear_color_stop(theme::bg_island(), 0.36),
+                            ))
+                            .flex()
+                            .flex_col()
+                            .child(self.render_center_topbar(cx))
+                            .child(
+                                div()
+                                    .id("center_main_scroll")
+                                    .track_scroll(&self.center_scroll)
+                                    .flex_1()
+                                    .min_h_0()
+                                    .overflow_y_scroll()
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .min_h_full()
+                                            .on_scroll(cx.listener(|this, ev: &gpui::ScrollEvent, _, cx| {
+                                                if this.center_scroll.on_wheel(ev) {
+                                                    cx.stop_propagation();
+                                                    cx.notify();
+                                                }
+                                            }))
+                                            .opacity(page_ease)
+                                            .child(center_body),
+                                    ),
+                            ),
+                    )
+                    .when(self.snow_visible, |d| {
+                        d.child(crate::snow::render_snow_cap(11, 8.5, 10.0))
+                    });
 
-            let left_handle = div()
-                .id("resize_left_handle")
-                .w(px(8.))
-                .h_full()
-                .flex_shrink_0()
-                .cursor_col_resize()
-                .flex()
-                .items_center()
-                .justify_center()
-                .group("rsz_l")
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, ev: &gpui::MouseDownEvent, _, cx| {
-                        this.dragging_resize = Some(ResizeDrag {
-                            edge: ResizeEdge::Left,
-                            start_x: f32::from(ev.position.x),
-                            start_width: this.sidebar_width,
-                        });
-                        cx.notify();
-                    }),
-                )
-                .child(
-                    div()
-                        .w(px(2.))
-                        .h(if dragging_edge == Some(ResizeEdge::Left) {
-                            px(120.)
-                        } else {
-                            px(48.)
-                        })
-                        .rounded_full()
-                        .bg(if dragging_edge == Some(ResizeEdge::Left) {
-                            theme::accent_gold()
-                        } else {
-                            rgba(0xffffff00).into()
-                        })
-                        .group_hover("rsz_l", |s| s.bg(rgba(0xffffff44)).h(px(96.))),
-                );
-
-            let mut workspace = div()
-                .flex_1()
-                .w_full()
-                .overflow_hidden()
-                .flex()
-                .px_2()
-                .pt_2()
-                .when(!show_bottom_player, |d| d.pb_2());
-            if show_left_sidebar {
-                workspace = workspace
-                    .child(self.render_sidebar(cx))
-                    .child(left_handle);
-            }
-            workspace = workspace.child(center_island);
-
-            if self.right_open || self.right_width_anim > 0.01 {
-                let right_handle = div()
-                    .id("resize_right_handle")
-                    .w(px(8. * theme::smoothstep(self.right_width_anim)))
+                let left_handle = div()
+                    .id("resize_left_handle")
+                    .w(px(8.))
                     .h_full()
                     .flex_shrink_0()
                     .cursor_col_resize()
                     .flex()
                     .items_center()
                     .justify_center()
-                    .group("rsz_r")
+                    .group("rsz_l")
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, ev: &gpui::MouseDownEvent, _, cx| {
                             this.dragging_resize = Some(ResizeDrag {
-                                edge: ResizeEdge::Right,
+                                edge: ResizeEdge::Left,
                                 start_x: f32::from(ev.position.x),
-                                start_width: this.right_panel_width,
+                                start_width: this.sidebar_width,
                             });
                             cx.notify();
                         }),
@@ -2971,127 +3095,182 @@ impl Render for NoctuneApp {
                     .child(
                         div()
                             .w(px(2.))
-                            .h(if dragging_edge == Some(ResizeEdge::Right) {
+                            .h(if dragging_edge == Some(ResizeEdge::Left) {
                                 px(120.)
                             } else {
                                 px(48.)
                             })
                             .rounded_full()
-                            .bg(if dragging_edge == Some(ResizeEdge::Right) {
+                            .bg(if dragging_edge == Some(ResizeEdge::Left) {
                                 theme::accent_gold()
                             } else {
                                 rgba(0xffffff00).into()
                             })
-                            .group_hover("rsz_r", |s| s.bg(rgba(0xffffff44)).h(px(96.))),
+                            .group_hover("rsz_l", |s| s.bg(rgba(0xffffff44)).h(px(96.))),
                     );
 
-                workspace = workspace
-                    .child(right_handle)
-                    .child(self.render_right_island(cx));
-            }
+                let mut workspace = div()
+                    .flex_1()
+                    .w_full()
+                    .overflow_hidden()
+                    .flex()
+                    .px_2()
+                    .pt_2()
+                    .when(!show_bottom_player, |d| d.pb_2());
+                if show_left_sidebar {
+                    workspace = workspace
+                        .child(self.render_sidebar(cx))
+                        .child(left_handle);
+                }
+                workspace = workspace.child(center_island);
 
-            let mut main_col = out.child(workspace);
-            if show_bottom_player
-                && self.ui.settings.modules.visualizer
-                && self.visualizer_dock_open
-                && !self.fullscreen
-            {
-                let cur_style = self.ui.settings.modules.visualizer_style.clone();
-                let mode_pill = |id: &'static str, key: &'static str, label: &'static str| {
-                    let active = cur_style == key;
-                    div()
-                        .id(id)
-                        .px_2()
-                        .py_0p5()
-                        .rounded_full()
-                        .cursor_pointer()
-                        .text_size(px(10.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .bg(if active {
-                            theme::accent_gold()
-                        } else {
-                            rgba(0x00000055).into()
-                        })
-                        .text_color(if active {
-                            theme::text_on_accent()
-                        } else {
-                            theme::text_secondary()
-                        })
-                        .hover(|s| {
-                            if active {
-                                s.bg(theme::accent_gold_hover())
-                            } else {
-                                s.bg(theme::bg_chip_hover()).text_color(theme::white())
-                            }
-                        })
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.ui.settings.modules.visualizer_style = key.into();
-                            this.core.mutate_settings(|s| {
-                                s.modules.visualizer_style = key.into();
-                            });
-                            cx.notify();
-                        }))
-                        .child(label)
-                };
-                main_col = main_col.child(
-                    div()
-                        .relative()
-                        .w_full()
-                        .h(self.spx(68.))
+                if self.right_open || self.right_width_anim > 0.01 {
+                    let right_handle = div()
+                        .id("resize_right_handle")
+                        .w(px(8. * theme::smoothstep(self.right_width_anim)))
+                        .h_full()
                         .flex_shrink_0()
-                        .px_4()
-                        .bg(theme::bg_recessed())
-                        .border_t_1()
-                        .border_color(theme::hairline())
+                        .cursor_col_resize()
                         .flex()
                         .items_center()
-                        .child(crate::visualizer::render_visualizer(
-                            &self.visualizer_state,
-                            &cur_style,
-                            theme::accent_gold(),
-                            theme::accent_secondary(),
-                            self.s(62.0),
-                            true,
-                        ))
+                        .justify_center()
+                        .group("rsz_r")
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, ev: &gpui::MouseDownEvent, _, cx| {
+                                this.dragging_resize = Some(ResizeDrag {
+                                    edge: ResizeEdge::Right,
+                                    start_x: f32::from(ev.position.x),
+                                    start_width: this.right_panel_width,
+                                });
+                                cx.notify();
+                            }),
+                        )
                         .child(
                             div()
-                                .absolute()
-                                .top_1p5()
-                                .right_3()
-                                .px_1p5()
-                                .py_0p5()
+                                .w(px(2.))
+                                .h(if dragging_edge == Some(ResizeEdge::Right) {
+                                    px(120.)
+                                } else {
+                                    px(48.)
+                                })
                                 .rounded_full()
-                                .bg(rgba(0x00000072))
-                                .border_1()
-                                .border_color(theme::hairline())
-                                .flex()
-                                .items_center()
-                                .gap_1()
-                                .child(mode_pill("dock_viz_bars", "bars", "Спектр"))
-                                .child(mode_pill("dock_viz_wave", "wave", "Волна"))
-                                .child(mode_pill("dock_viz_radial", "radial", "Кольцо"))
-                                .child(
-                                    div()
-                                        .id("dock_viz_close")
-                                        .p_0p5()
-                                        .rounded_full()
-                                        .cursor_pointer()
-                                        .hover(|s| s.bg(theme::bg_chip()))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.visualizer_dock_open = false;
-                                            cx.notify();
-                                        }))
-                                        .child(icon(Icon::Close, 11.0, theme::text_muted())),
-                                ),
-                        ),
-                );
+                                .bg(if dragging_edge == Some(ResizeEdge::Right) {
+                                    theme::accent_gold()
+                                } else {
+                                    rgba(0xffffff00).into()
+                                })
+                                .group_hover("rsz_r", |s| s.bg(rgba(0xffffff44)).h(px(96.))),
+                        );
+
+                    workspace = workspace
+                        .child(right_handle)
+                        .child(self.render_right_island(cx));
+                }
+
+                let mut main_col = root_div.flex().flex_col().child(workspace);
+                if show_bottom_player
+                    && self.ui.settings.modules.visualizer
+                    && self.visualizer_dock_open
+                    && !self.fullscreen
+                {
+                    let cur_style = self.ui.settings.modules.visualizer_style.clone();
+                    let mode_pill = |id: &'static str, key: &'static str, label: &'static str| {
+                        let active = cur_style == key;
+                        div()
+                            .id(id)
+                            .px_2()
+                            .py_0p5()
+                            .rounded_full()
+                            .cursor_pointer()
+                            .text_size(px(10.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .bg(if active {
+                                theme::accent_gold()
+                            } else {
+                                rgba(0x00000055).into()
+                            })
+                            .text_color(if active {
+                                theme::text_on_accent()
+                            } else {
+                                theme::text_secondary()
+                            })
+                            .hover(|s| {
+                                if active {
+                                    s.bg(theme::accent_gold_hover())
+                                } else {
+                                    s.bg(theme::bg_chip_hover()).text_color(theme::white())
+                                }
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.ui.settings.modules.visualizer_style = key.into();
+                                this.core.mutate_settings(|s| {
+                                    s.modules.visualizer_style = key.into();
+                                });
+                                cx.notify();
+                            }))
+                            .child(label)
+                    };
+                    main_col = main_col.child(
+                        div()
+                            .relative()
+                            .w_full()
+                            .h(self.spx(68.))
+                            .flex_shrink_0()
+                            .px_4()
+                            .bg(theme::bg_recessed())
+                            .border_t_1()
+                            .border_color(theme::hairline())
+                            .flex()
+                            .items_center()
+                            .child(crate::visualizer::render_visualizer(
+                                &self.visualizer_state,
+                                &cur_style,
+                                theme::accent_gold(),
+                                theme::accent_secondary(),
+                                self.s(62.0),
+                                true,
+                            ))
+                            .child(
+                                div()
+                                    .absolute()
+                                    .top_1p5()
+                                    .right_3()
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded_full()
+                                    .bg(rgba(0x00000072))
+                                    .border_1()
+                                    .border_color(theme::hairline())
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(mode_pill("dock_viz_bars", "bars", "Спектр"))
+                                    .child(mode_pill("dock_viz_wave", "wave", "Волна"))
+                                    .child(mode_pill("dock_viz_radial", "radial", "Кольцо"))
+                                    .child(
+                                        div()
+                                            .id("dock_viz_close")
+                                            .p_0p5()
+                                            .rounded_full()
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(theme::bg_chip()))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.visualizer_dock_open = false;
+                                                cx.notify();
+                                            }))
+                                            .child(icon(Icon::Close, 11.0, theme::text_muted())),
+                                    ),
+                            ),
+                    );
+                }
+                if show_bottom_player {
+                    main_col.child(self.render_player_bar("main", false, cx))
+                } else {
+                    main_col
+                }
             }
-            out = if show_bottom_player {
-                main_col.child(self.render_player_bar("main", false, cx))
-            } else {
-                main_col
-            };
-        }
+        };
 
         let overlay_fade = 0.20 + 0.80 * theme::smoothstep(self.overlay_anim);
         let elem = self.with_garland(
@@ -3175,6 +3354,24 @@ impl Render for NoctuneApp {
                         .child(self.render_input_modal(&modal, cx)),
                 )
             })
+            .when_some(self.yt_versions_modal.clone(), |d, modal| {
+                d.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .opacity(overlay_fade)
+                        .child(self.render_yt_versions_modal(&modal, cx)),
+                )
+            })
+            .when(self.yt_import_modal_open, |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .opacity(overlay_fade)
+                        .child(self.render_yt_import_modal(cx)),
+                )
+            })
             .when(self.power_bar_open, |d| {
                 d.child(self.render_power_bar(cx))
             })
@@ -3231,7 +3428,7 @@ impl Render for NoctuneApp {
                 },
             )
             .when_some(self.toast_text.clone(), |d, msg| {
-                d.child(render_toast_banner(toast_bottom, msg, cx))
+                d.child(self.render_toast_banner(toast_bottom, toast_ease, msg, cx))
             });
 
         // Kick off fetching for any newly rendered uncached covers immediately!

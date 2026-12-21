@@ -137,6 +137,17 @@ pub enum LayoutMode {
     Classic,
     RightPlayer,
     MobileHub,
+    LiquidGlass,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum GlassMaterialMode {
+    Clear,
+    #[default]
+    #[serde(alias = "frosted")]
+    Regular,
+    Solid,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -182,6 +193,133 @@ pub struct TrackBookmark {
     pub position_secs: f64,
     pub note: String,
     pub created_at: i64,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct YouTubeMusicSettings {
+    pub enabled: bool,
+    pub proxy_url: String,
+    pub lan_gateway_host_enabled: bool,
+    pub lan_gateway_port: u16,
+    pub use_lan_gateway: bool,
+    pub auto_fallback: bool,
+    pub auto_uncensor: bool,
+    pub unified_search: bool,
+    pub super_wave_yt_percent: u8,
+    pub yt_dlp_fallback: bool,
+    pub cookie_header: String,
+    pub oauth_token: String,
+}
+
+impl std::fmt::Debug for YouTubeMusicSettings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let proxy_redacted = if self.proxy_url.is_empty() {
+            ""
+        } else if self.proxy_url.contains('@') {
+            "<redacted-auth-proxy>"
+        } else {
+            self.proxy_url.as_str()
+        };
+        f.debug_struct("YouTubeMusicSettings")
+            .field("enabled", &self.enabled)
+            .field("proxy_url", &proxy_redacted)
+            .field("lan_gateway_host_enabled", &self.lan_gateway_host_enabled)
+            .field("lan_gateway_port", &self.lan_gateway_port)
+            .field("use_lan_gateway", &self.use_lan_gateway)
+            .field("auto_fallback", &self.auto_fallback)
+            .field("auto_uncensor", &self.auto_uncensor)
+            .field("unified_search", &self.unified_search)
+            .field("super_wave_yt_percent", &self.super_wave_yt_percent)
+            .field("yt_dlp_fallback", &self.yt_dlp_fallback)
+            .field(
+                "cookie_header",
+                &if self.cookie_header.is_empty() {
+                    ""
+                } else {
+                    "<redacted>"
+                },
+            )
+            .field(
+                "oauth_token",
+                &if self.oauth_token.is_empty() {
+                    ""
+                } else {
+                    "<redacted>"
+                },
+            )
+            .finish()
+    }
+}
+
+impl Default for YouTubeMusicSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            proxy_url: String::new(),
+            lan_gateway_host_enabled: false,
+            lan_gateway_port: 47480,
+            use_lan_gateway: true,
+            auto_fallback: true,
+            auto_uncensor: true,
+            unified_search: true,
+            super_wave_yt_percent: 25,
+            yt_dlp_fallback: false,
+            cookie_header: String::new(),
+            oauth_token: String::new(),
+        }
+    }
+}
+
+fn host_matches_domain(host: &str, domain: &str) -> bool {
+    host == domain
+        || (host.len() > domain.len()
+            && host.ends_with(domain)
+            && host.as_bytes()[host.len() - domain.len() - 1] == b'.')
+}
+
+/// Returns `true` only for YouTube / Google media & InnerTube hosts (never `yandex.*`).
+pub fn is_youtube_media_host(url: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let after_scheme = if let Some((scheme, rest)) = trimmed.split_once("://") {
+        if !scheme.eq_ignore_ascii_case("https") && !scheme.eq_ignore_ascii_case("http") {
+            return false;
+        }
+        rest
+    } else if let Some(rest) = trimmed.strip_prefix("//") {
+        rest
+    } else {
+        return false;
+    };
+
+    let authority = after_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("");
+    let host_port = authority
+        .rsplit_once('@')
+        .map(|(_, h)| h)
+        .unwrap_or(authority);
+    let raw_host = if let Some(stripped) = host_port.strip_prefix('[') {
+        stripped.split(']').next().unwrap_or("")
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    let host = raw_host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty() || host.starts_with("yandex.") || host.contains(".yandex.") {
+        return false;
+    }
+
+    host_matches_domain(&host, "ytimg.com")
+        || host_matches_domain(&host, "ggpht.com")
+        || host == "lh3.googleusercontent.com"
+        || host_matches_domain(&host, "googlevideo.com")
+        || host_matches_domain(&host, "youtube.com")
+        || host == "youtu.be"
+        || host == "youtubei.googleapis.com"
 }
 
 /// Configuration and toggles for all Spicetify-inspired Noctune modules.
@@ -409,6 +547,8 @@ pub struct AppSettings {
     pub theme_bg: String,
     #[serde(default)]
     pub layout_mode: LayoutMode,
+    #[serde(default)]
+    pub desktop_glass_material: GlassMaterialMode,
     pub holiday_lights: bool,
     pub holiday_cat_repairs: bool,
     pub holiday_cat_coat: CatCoat,
@@ -443,6 +583,8 @@ pub struct AppSettings {
     pub wave_mood_level: u8,
     pub wave_energy_level: u8,
     pub modules: ModulesConfig,
+    #[serde(default)]
+    pub yt_music: YouTubeMusicSettings,
 }
 
 impl AppSettings {
@@ -523,6 +665,7 @@ impl Default for AppSettings {
             theme_accent: "gold".to_owned(),
             theme_bg: "obsidian".to_owned(),
             layout_mode: LayoutMode::Classic,
+            desktop_glass_material: GlassMaterialMode::Regular,
             holiday_lights: true,
             holiday_cat_repairs: true,
             holiday_cat_coat: CatCoat::default(),
@@ -553,6 +696,7 @@ impl Default for AppSettings {
             wave_mood_level: 2,
             wave_energy_level: 2,
             modules: ModulesConfig::default(),
+            yt_music: YouTubeMusicSettings::default(),
         }
     }
 }
@@ -1627,7 +1771,13 @@ mod tests {
         let legacy: AppSettings = serde_json::from_str("{}").unwrap();
         assert_eq!(legacy.layout_mode, LayoutMode::Classic);
 
-        for mode in [LayoutMode::Classic, LayoutMode::RightPlayer, LayoutMode::MobileHub] {
+        for (mode, expected_json) in [
+            (LayoutMode::Classic, "\"classic\""),
+            (LayoutMode::RightPlayer, "\"right_player\""),
+            (LayoutMode::MobileHub, "\"mobile_hub\""),
+            (LayoutMode::LiquidGlass, "\"liquid_glass\""),
+        ] {
+            assert_eq!(serde_json::to_string(&mode).unwrap(), expected_json);
             let s = AppSettings { layout_mode: mode, ..Default::default() };
             let raw = serde_json::to_string(&s).unwrap();
             let parsed: AppSettings = serde_json::from_str(&raw).unwrap();
@@ -1749,5 +1899,109 @@ mod tests {
             serde_json::from_str(&serde_json::to_string(&updated).expect("serialize"))
                 .expect("deserialize");
         assert_eq!(roundtrip.wave_session_id.as_deref(), Some("sid-abc-123"));
+    }
+
+    #[test]
+    fn youtube_music_settings_defaults_partial_compat_and_redacted_debug() {
+        use super::YouTubeMusicSettings;
+
+        // Legacy settings JSON without `yt_music` populates full defaults
+        let legacy: AppSettings = serde_json::from_str(r#"{"volume": 0.5}"#).unwrap();
+        assert_eq!(legacy.yt_music, YouTubeMusicSettings::default());
+        assert!(legacy.yt_music.enabled);
+        assert!(legacy.yt_music.proxy_url.is_empty());
+        assert!(!legacy.yt_music.lan_gateway_host_enabled);
+        assert_eq!(legacy.yt_music.lan_gateway_port, 47480);
+        assert!(legacy.yt_music.use_lan_gateway);
+        assert!(legacy.yt_music.auto_fallback);
+        assert!(legacy.yt_music.auto_uncensor);
+        assert!(legacy.yt_music.unified_search);
+        assert_eq!(legacy.yt_music.super_wave_yt_percent, 25);
+        assert!(!legacy.yt_music.yt_dlp_fallback);
+        assert!(legacy.yt_music.cookie_header.is_empty());
+        assert!(legacy.yt_music.oauth_token.is_empty());
+
+        // Partial `yt_music` JSON merges missing keys from defaults
+        let partial: AppSettings = serde_json::from_str(
+            r#"{"yt_music": {"proxy_url": "socks5h://127.0.0.1:1080", "super_wave_yt_percent": 40, "lan_gateway_host_enabled": true}}"#,
+        )
+        .unwrap();
+        assert_eq!(partial.yt_music.proxy_url, "socks5h://127.0.0.1:1080");
+        assert_eq!(partial.yt_music.super_wave_yt_percent, 40);
+        assert!(partial.yt_music.lan_gateway_host_enabled);
+        assert_eq!(partial.yt_music.lan_gateway_port, 47480);
+        assert!(partial.yt_music.auto_fallback);
+
+        // Roundtrip + Debug redaction of secrets
+        let mut custom = YouTubeMusicSettings {
+            proxy_url: "socks5h://user:secret@10.0.0.2:1080".into(),
+            cookie_header: "SAPISID=secret_cookie".into(),
+            oauth_token: "ya29.secret_oauth".into(),
+            yt_dlp_fallback: true,
+            ..Default::default()
+        };
+        let dbg = format!("{custom:?}");
+        assert!(!dbg.contains("secret_cookie"));
+        assert!(!dbg.contains("secret_oauth"));
+        assert!(!dbg.contains("user:secret"));
+
+        custom.proxy_url = "http://127.0.0.1:8080".into();
+        let json = serde_json::to_string(&custom).unwrap();
+        let restored: YouTubeMusicSettings = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored, custom);
+    }
+
+    #[test]
+    fn youtube_media_host_matching_allows_only_yt_and_rejects_yandex() {
+        use super::is_youtube_media_host;
+
+        assert!(is_youtube_media_host("https://i.ytimg.com/vi/abc/hqdefault.jpg"));
+        assert!(is_youtube_media_host("https://yt3.ggpht.com/a/default-user"));
+        assert!(is_youtube_media_host("https://lh3.googleusercontent.com/xyz=w544-h544"));
+        assert!(is_youtube_media_host("https://rr1---sn-4g5e6nsz.googlevideo.com/videoplayback"));
+        assert!(is_youtube_media_host("https://music.youtube.com/watch?v=123"));
+        assert!(is_youtube_media_host("https://youtu.be/dQw4w9WgXcQ"));
+        assert!(is_youtube_media_host("https://youtubei.googleapis.com/youtubei/v1/search"));
+
+        // Never matches Yandex or spoofed subdomains
+        assert!(!is_youtube_media_host("https://avatars.yandex.net/get-music-content/1/200x200"));
+        assert!(!is_youtube_media_host("https://music.yandex.ru/track/123"));
+        assert!(!is_youtube_media_host("https://i.ytimg.com.yandex.ru/fake.jpg"));
+        assert!(!is_youtube_media_host("https://evil-ytimg.com/fake.jpg"));
+        assert!(!is_youtube_media_host("ftp://i.ytimg.com/vi/abc/hqdefault.jpg"));
+        assert!(!is_youtube_media_host(""));
+        assert!(!is_youtube_media_host("not-a-url"));
+    }
+
+    #[test]
+    fn glass_material_mode_roundtrip_and_backwards_compat() {
+        use super::GlassMaterialMode;
+
+        // Legacy settings JSON without `desktop_glass_material` populates `Regular`.
+        let legacy: AppSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(legacy.desktop_glass_material, GlassMaterialMode::Regular);
+
+        for (mode, expected_json) in [
+            (GlassMaterialMode::Clear, "\"clear\""),
+            (GlassMaterialMode::Regular, "\"regular\""),
+            (GlassMaterialMode::Solid, "\"solid\""),
+        ] {
+            assert_eq!(serde_json::to_string(&mode).unwrap(), expected_json);
+            let s = AppSettings {
+                desktop_glass_material: mode,
+                ..Default::default()
+            };
+            let raw = serde_json::to_string(&s).unwrap();
+            let parsed: AppSettings = serde_json::from_str(&raw).unwrap();
+            assert_eq!(parsed.desktop_glass_material, mode);
+        }
+
+        // Legacy `"frosted"` value maps cleanly to `Regular`.
+        let legacy_frosted: AppSettings =
+            serde_json::from_str(r#"{"desktop_glass_material":"frosted"}"#).unwrap();
+        assert_eq!(
+            legacy_frosted.desktop_glass_material,
+            GlassMaterialMode::Regular
+        );
     }
 }

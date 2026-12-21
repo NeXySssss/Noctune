@@ -521,18 +521,22 @@ impl NoctuneApp {
             theme::text_muted()
         };
 
+        let is_lg = self.is_liquid_glass();
         let mut card = div()
             .id("connect_pop_card")
-            .absolute()
-            .left(px(left_x))
-            .top(px(top_y))
-            .w(px(pop_w))
+            .when(!is_lg, |d| {
+                d.absolute()
+                    .left(px(left_x))
+                    .top(px(top_y))
+                    .w(px(pop_w))
+                    .rounded(px(12.))
+                    .bg(theme::bg_popover())
+                    .border_1()
+                    .border_color(rgba(0xffffff22))
+                    .shadow(soft_card_shadow())
+            })
+            .when(is_lg, |d| d.w_full())
             .p_3p5()
-            .rounded(px(12.))
-            .bg(theme::bg_popover())
-            .border_1()
-            .border_color(rgba(0xffffff22))
-            .shadow(soft_card_shadow())
             .flex()
             .flex_col()
             .gap_3()
@@ -1064,7 +1068,15 @@ impl NoctuneApp {
                     cx.notify();
                 }),
             )
-            .child(card)
+            .child(self.wrap_glass_overlay_at(
+                "lg_connect_pop_glass",
+                18.0,
+                left_x,
+                top_y,
+                pop_w,
+                None,
+                card,
+            ))
     }
 
     pub(super) fn render_connect_settings_card(&self, cx: &mut Context<Self>) -> impl IntoElement {

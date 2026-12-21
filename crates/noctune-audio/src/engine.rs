@@ -7,7 +7,7 @@ use crate::neural_dj::find_sample_accurate_splice_lag;
 use crate::sink::{
     try_start_audio_sink_with_options, AudioSinkHandle, OutputShared,
 };
-use crate::source::{open_media_source_with_stall, TrackMediaInput};
+use crate::source::{extract_http_fatal_status, open_media_source_with_stall, TrackMediaInput};
 use anyhow::{Context, Result};
 use parking_lot::Mutex;
 use ringbuf::traits::{Observer, Producer, Split};
@@ -96,6 +96,7 @@ pub struct AudioTelemetry {
     pub last_finished_was_error: bool,
     pub gapless_switched_track_id: Option<String>,
     pub last_error: Option<String>,
+    pub last_error_http_status: Option<u16>,
     pub dj_mixing: bool,
     pub dj_mix_progress: f32,
     pub dj_active_fx: String,
@@ -121,6 +122,7 @@ impl Default for AudioTelemetry {
             last_finished_was_error: false,
             gapless_switched_track_id: None,
             last_error: None,
+            last_error_http_status: None,
             dj_mixing: false,
             dj_mix_progress: 0.0,
             dj_active_fx: String::new(),
@@ -1356,9 +1358,9 @@ fn track_norm_gain(req: &PlayTrackRequest, norm_enabled: bool) -> f32 {
     if !norm_enabled {
         return 1.0;
     }
-    match (req.r128_lufs, req.r128_peak) {
-        (Some(i), Some(tp)) => r128_gain(i, tp),
-        _ => 1.0,
+    match req.r128_lufs {
+        Some(i) => r128_gain(i, req.r128_peak.unwrap_or(f32::NAN)),
+        None => 1.0,
     }
 }
 
@@ -1498,7 +1500,8 @@ fn commit_opened_load_track(
             t.stream_quality = None;
             t.is_buffering = false;
             t.is_playing = false;
-            t.last_error = Some(format!("Ошибка декодирования: {e}"));
+            t.last_error = Some(format!("Ошибка декодирования: {e:#}"));
+            t.last_error_http_status = extract_http_fatal_status(&e);
             false
         }
     }
@@ -1624,6 +1627,7 @@ fn decoder_loop(
                             t.duration_secs = req.duration_ms as f64 / 1000.0;
                             t.is_buffering = req.start_playing;
                             t.last_error = None;
+                            t.last_error_http_status = None;
                             t.dj_mixing = false;
                             t.dj_mix_progress = 0.0;
                             t.dj_active_fx.clear();
@@ -1874,6 +1878,7 @@ fn decoder_loop(
                     t.stream_quality = None;
                     t.is_playing = false;
                     t.is_buffering = false;
+                    t.last_error_http_status = None;
                     t.dj_mixing = false;
                     t.dj_mix_progress = 0.0;
                     t.dj_active_fx.clear();
@@ -2607,6 +2612,7 @@ fn decoder_loop(
                     t.track_id = None;
                     t.stream_quality = None;
                     t.is_playing = false;
+                    t.last_error_http_status = None;
                     t.last_finished_was_error = false;
                     t.finished_counter = t.finished_counter.wrapping_add(1);
                 }
@@ -2628,7 +2634,8 @@ fn decoder_loop(
                 t.track_id = None;
                 t.stream_quality = None;
                 t.is_playing = false;
-                t.last_error = Some(format!("Ошибка воспроизведения: {e}"));
+                t.last_error = Some(format!("Ошибка воспроизведения: {e:#}"));
+                t.last_error_http_status = extract_http_fatal_status(&e);
                 t.last_finished_was_error = true;
                 t.finished_counter = t.finished_counter.wrapping_add(1);
             }
@@ -3932,5 +3939,53 @@ mod tests {
 
         drop(engine);
         let _ = std::fs::remove_file(&wav);
+    }
+
+    #[test]
+    fn track_norm_gain_normalizes_youtube_lufs_without_peak_and_32band_eq_applies() {
+        use crate::dsp::{DspProcessor, EqSettings, OUTPUT_SAMPLE_RATE};
+        use crate::source::TrackMediaInput;
+
+        let make_yt_req = |lufs: Option<f32>| super::PlayTrackRequest {
+            track_id: "yt:dQw4w9WgXcQ".into(),
+            media: TrackMediaInput::YtStreamUrl {
+                url: "https://rr1.googlevideo.com/videoplayback".into(),
+                codec_hint: Some("m4a".into()),
+                proxy_url: None,
+                headers: Vec::new(),
+                content_length: None,
+            },
+            duration_ms: 180_000,
+            r128_lufs: lufs,
+            r128_peak: None,
+            start_playing: true,
+            start_position_secs: 0.0,
+            dj_analysis: None,
+        };
+
+        // Quiet YT track (-20 LUFS, no true peak): ~ +6 dB (~2.0x)
+        let quiet_gain = super::track_norm_gain(&make_yt_req(Some(-20.0)), true);
+        assert!((quiet_gain - 10f32.powf(6.0 / 20.0)).abs() < 0.01);
+
+        // Loud YT track (-8 LUFS, no true peak): ~ -6 dB (~0.5x)
+        let loud_gain = super::track_norm_gain(&make_yt_req(Some(-8.0)), true);
+        assert!((loud_gain - 10f32.powf(-6.0 / 20.0)).abs() < 0.01);
+
+        // Disabled normalization returns unity gain
+        assert_eq!(super::track_norm_gain(&make_yt_req(Some(-8.0)), false), 1.0);
+
+        // 32-band EQ processes normalized PCM cleanly without NaN or clipping
+        let mut dsp = DspProcessor::new(OUTPUT_SAMPLE_RATE, 1.0);
+        let mut eq = EqSettings::flat();
+        eq.enabled = true;
+        eq.set_gain(3, 6.0);
+        eq.set_gain(18, -3.0);
+        dsp.apply_eq(&eq);
+        dsp.set_playing(true);
+        let mut pcm: Vec<f32> = (0..512)
+            .map(|i| 0.4 * loud_gain * (i as f32 * 0.05).sin())
+            .collect();
+        dsp.process_interleaved(&mut pcm);
+        assert!(pcm.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
     }
 }

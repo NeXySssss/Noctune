@@ -1,3 +1,4 @@
+use super::liquid_glass_views::{lg_secondary_ink, lg_tabular_nums, LgViewTokens};
 use super::types::*;
 use super::NoctuneApp;
 use crate::icons::{icon, Icon};
@@ -255,6 +256,16 @@ impl NoctuneApp {
             );
         }
 
+        let is_lg = self.is_liquid_glass();
+        let err_card_r = self.lg_card_radius(12.0);
+        let search_card_r = self.lg_card_radius(8.0);
+        let search_cover_r = self.lg_card_cover_radius(6.0);
+        let search_card_pad = if is_lg {
+            px(LgViewTokens::CARD_COVER_PAD)
+        } else {
+            px(10.)
+        };
+
         let mut col = div().flex().flex_col().gap_5().px_6().pb_8().child(tabs);
 
         if self.search_loading {
@@ -263,7 +274,7 @@ impl NoctuneApp {
             col = col.child(
                 div()
                     .p_4()
-                    .rounded(px(12.))
+                    .rounded(px(err_card_r))
                     .bg(theme::bg_card())
                     .border_1()
                     .border_color(theme::with_alpha(theme::danger_red(), 0.35))
@@ -315,6 +326,8 @@ impl NoctuneApp {
                             .child("Повторить"),
                     ),
             );
+        } else if let Some(unified) = self.active_unified_search() {
+            col = col.child(self.render_unified_search_body(unified, cx));
         } else if let Some(ref sr) = self.search_result {
             let artist_limit = if self.search_tab == SearchTab::Artists {
                 usize::MAX
@@ -355,8 +368,8 @@ impl NoctuneApp {
                             .w(self.spx(148.))
                             .flex_shrink_0()
                             .overflow_hidden()
-                            .p_2p5()
-                            .rounded(px(8.))
+                            .p(search_card_pad)
+                            .rounded(px(search_card_r))
                             .bg(theme::bg_card())
                             .hover(|s| s.bg(theme::bg_card_hover()))
                             .cursor_pointer()
@@ -495,8 +508,8 @@ impl NoctuneApp {
                             .w(self.spx(164.))
                             .flex_shrink_0()
                             .overflow_hidden()
-                            .p_2p5()
-                            .rounded(px(8.))
+                            .p(search_card_pad)
+                            .rounded(px(search_card_r))
                             .bg(theme::bg_card())
                             .hover(|s| s.bg(theme::bg_card_hover()))
                             .cursor_pointer()
@@ -524,7 +537,7 @@ impl NoctuneApp {
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.navigate(Page::Album(aid.clone()), cx);
                             }))
-                            .child(self.cover_img(alb.cover_url(200), 144.0, 6.0))
+                            .child(self.cover_img(alb.cover_url(200), 144.0, search_cover_r))
                             .child(
                                 div()
                                     .w_full()
@@ -606,8 +619,8 @@ impl NoctuneApp {
                             .w(self.spx(164.))
                             .flex_shrink_0()
                             .overflow_hidden()
-                            .p_2p5()
-                            .rounded(px(8.))
+                            .p(search_card_pad)
+                            .rounded(px(search_card_r))
                             .bg(theme::bg_card())
                             .hover(|s| s.bg(theme::bg_card_hover()))
                             .cursor_pointer()
@@ -641,7 +654,7 @@ impl NoctuneApp {
                                     cx,
                                 );
                             }))
-                            .child(self.cover_img(pl.cover_url(200), 144.0, 6.0))
+                            .child(self.cover_img(pl.cover_url(200), 144.0, search_cover_r))
                             .child(
                                 div()
                                     .w_full()
@@ -776,19 +789,37 @@ impl NoctuneApp {
                     )
                 };
 
+                let is_lg = self.is_liquid_glass();
+                let hero_card_r = self.lg_hero_card_radius(8.0);
+                let hero_cover_r = self.lg_hero_card_cover_radius(8.0);
+
                 // Spotify-style Big Gradient Hero Header for Liked Songs!
                 let header = div()
                     .flex()
                     .items_end()
                     .gap_6()
-                    .px_6()
-                    .pt_4()
-                    .pb_6()
+                    .when(!is_lg, |d| d.px_6().pt_4().pb_6())
+                    .when(is_lg, |d| {
+                        d.mx_6()
+                            .mt_3()
+                            .p(px(LgViewTokens::HERO_CARD_COVER_PAD * 2.0))
+                            .rounded(px(hero_card_r))
+                            .bg(gpui::linear_gradient(
+                                135.0,
+                                gpui::linear_color_stop(
+                                    theme::with_alpha(theme::accent_secondary(), 0.24),
+                                    0.0,
+                                ),
+                                gpui::linear_color_stop(theme::bg_card(), 1.0),
+                            ))
+                            .border_1()
+                            .border_color(theme::hairline())
+                    })
                     .child(
                         div()
                             .flex_shrink_0()
                             .shadow(soft_card_shadow())
-                            .child(self.liked_gradient_cover(192.0, 8.0)),
+                            .child(self.liked_gradient_cover(192.0, hero_cover_r)),
                     )
                     .child(
                         div()
@@ -814,7 +845,12 @@ impl NoctuneApp {
                             .child(
                                 div()
                                     .text_sm()
-                                    .text_color(theme::text_secondary())
+                                    .text_color(if is_lg {
+                                        lg_secondary_ink()
+                                    } else {
+                                        theme::text_secondary()
+                                    })
+                                    .when(is_lg, |d| d.font_features(lg_tabular_nums()))
                                     .child(count_label),
                             ),
                     );
@@ -938,7 +974,7 @@ impl NoctuneApp {
                     TrackSource::LikedFiltered,
                     use_transformed,
                     None,
-                    408.0,
+                    408.0 + if is_lg { 4.0 } else { 0.0 },
                     cx,
                 );
 
@@ -953,6 +989,7 @@ impl NoctuneApp {
             }
             CollectionTab::Artists => {
                 // YT Music / Spotify Circular Artist Grid!
+                let card_r = self.lg_card_radius(10.0);
                 let mut grid = div().flex().flex_wrap().gap_5();
                 for (i, a) in self.ui.liked_artists.iter().enumerate() {
                     let aid = a.id.clone();
@@ -966,7 +1003,7 @@ impl NoctuneApp {
                             .flex_shrink_0()
                             .overflow_hidden()
                             .p_3()
-                            .rounded(px(10.))
+                            .rounded(px(card_r))
                             .hover(|s| s.bg(theme::bg_card_hover()))
                             .cursor_pointer()
                             .flex()
@@ -1062,10 +1099,20 @@ impl NoctuneApp {
                 });
                 let has_visible_albums = !indices.is_empty();
 
+                let is_lg = self.is_liquid_glass();
+                let card_r = self.lg_card_radius(8.0);
+                let cover_r = self.lg_card_cover_radius(6.0);
+                let card_pad = if is_lg {
+                    px(LgViewTokens::CARD_COVER_PAD)
+                } else {
+                    px(10.)
+                };
+
                 let mut grid = div().flex().flex_wrap().gap_5();
                 for i in indices {
                     let alb = &self.ui.liked_albums[i];
                     let aid = alb.id.clone();
+                    let yt_tag: Option<&'static str> = aid.starts_with("yt:").then_some("YT");
                     let key = album_key(&aid);
                     let pinned = self.ui.settings.is_pinned(&key);
                     let display_title = self.item_display_name(&key, &alb.title);
@@ -1087,8 +1134,8 @@ impl NoctuneApp {
                             .w(self.spx(176.))
                             .flex_shrink_0()
                             .overflow_hidden()
-                            .p_2p5()
-                            .rounded(px(8.))
+                            .p(card_pad)
+                            .rounded(px(card_r))
                             .bg(theme::bg_card())
                             .hover(|s| s.bg(theme::bg_card_hover()))
                             .cursor_pointer()
@@ -1124,7 +1171,7 @@ impl NoctuneApp {
                             .child(
                                 div()
                                     .relative()
-                                    .child(self.cover_img(alb.cover_url(200), 156.0, 6.0))
+                                    .child(self.cover_img(alb.cover_url(200), 156.0, cover_r))
                                     .when(pinned, |d| {
                                         d.child(
                                             div()
@@ -1141,6 +1188,19 @@ impl NoctuneApp {
                                                     Icon::Pin,
                                                     self.s(12.0),
                                                     theme::accent_gold(),
+                                                )),
+                                        )
+                                    })
+                                    .when_some(yt_tag, |d, tag| {
+                                        d.child(
+                                            div()
+                                                .absolute()
+                                                .top_1p5()
+                                                .left_1p5()
+                                                .child(self.render_source_pill(
+                                                    tag,
+                                                    tag == "YT",
+                                                    false,
                                                 )),
                                         )
                                     }),
@@ -1216,19 +1276,52 @@ impl NoctuneApp {
                 });
                 let has_visible_playlists = !indices.is_empty();
 
+                let is_lg = self.is_liquid_glass();
+                let card_r = self.lg_card_radius(8.0);
+                let cover_r = self.lg_card_cover_radius(6.0);
+                let card_pad = if is_lg {
+                    px(LgViewTokens::CARD_COVER_PAD)
+                } else {
+                    px(10.)
+                };
+
                 let mut grid = div().flex().flex_wrap().gap_5();
                 for i in indices {
                     let pl = &self.ui.playlists[i];
                     let owner = pl.owner_uid();
                     let kind = pl.kind;
+                    let is_hybrid_or_yt = owner == 0 || pl.is_hybrid_or_youtube();
+                    let has_ym_tracks = pl.tracks.iter().any(|e| !e.id.starts_with("yt:"));
+                    let has_yt_tracks = pl.tracks.iter().any(|e| e.id.starts_with("yt:"));
+                    let yt_tag = if is_hybrid_or_yt {
+                        if has_ym_tracks && has_yt_tracks {
+                            Some("Гибрид")
+                        } else {
+                            Some("YT")
+                        }
+                    } else {
+                        None
+                    };
                     let key = playlist_key(owner, kind);
                     let pinned = self.ui.settings.is_pinned(&key);
                     let display_title = self.item_display_name(&key, &pl.title);
-                    let subtitle = format!(
-                        "{} {}",
-                        pl.track_count,
-                        theme::plural_ru(pl.track_count as i64, "трек", "трека", "треков")
-                    );
+                    let subtitle = match yt_tag {
+                        Some("Гибрид") => format!(
+                            "{} {} · YM + YT",
+                            pl.track_count,
+                            theme::plural_ru(pl.track_count as i64, "трек", "трека", "треков")
+                        ),
+                        Some(_) => format!(
+                            "{} {} · YouTube Music",
+                            pl.track_count,
+                            theme::plural_ru(pl.track_count as i64, "трек", "трека", "треков")
+                        ),
+                        None => format!(
+                            "{} {}",
+                            pl.track_count,
+                            theme::plural_ru(pl.track_count as i64, "трек", "трека", "треков")
+                        ),
+                    };
                     let drag_item = DragLibraryItem {
                         key: key.clone(),
                         title: display_title.clone(),
@@ -1246,8 +1339,8 @@ impl NoctuneApp {
                             .w(self.spx(176.))
                             .flex_shrink_0()
                             .overflow_hidden()
-                            .p_2p5()
-                            .rounded(px(8.))
+                            .p(card_pad)
+                            .rounded(px(card_r))
                             .bg(theme::bg_card())
                             .hover(|s| s.bg(theme::bg_card_hover()))
                             .cursor_pointer()
@@ -1289,7 +1382,7 @@ impl NoctuneApp {
                             .child(
                                 div()
                                     .relative()
-                                    .child(self.cover_img(pl.cover_url(200), 156.0, 6.0))
+                                    .child(self.cover_img(pl.cover_url(200), 156.0, cover_r))
                                     .when(pinned, |d| {
                                         d.child(
                                             div()
@@ -1306,6 +1399,19 @@ impl NoctuneApp {
                                                     Icon::Pin,
                                                     self.s(12.0),
                                                     theme::accent_gold(),
+                                                )),
+                                        )
+                                    })
+                                    .when_some(yt_tag, |d, tag| {
+                                        d.child(
+                                            div()
+                                                .absolute()
+                                                .top_1p5()
+                                                .left_1p5()
+                                                .child(self.render_source_pill(
+                                                    tag,
+                                                    tag == "YT",
+                                                    false,
                                                 )),
                                         )
                                     }),
@@ -1345,42 +1451,78 @@ impl NoctuneApp {
                             .child(div().text_2xl().font_weight(FontWeight::BOLD).child("Плейлисты"))
                             .child(
                                 div()
-                                    .id("coll_new_pl_btn")
-                                    .px_3p5()
-                                    .h(self.spx(34.))
-                                    .rounded_full()
-                                    .bg(theme::accent_gold())
-                                    .hover(|s| s.bg(theme::accent_gold_hover()))
-                                    .active(|s| s.opacity(0.8))
-                                    .cursor_pointer()
                                     .flex()
+                                    .flex_wrap()
                                     .items_center()
-                                    .gap_1p5()
-                                    .text_xs()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(theme::text_on_accent())
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.creating_playlist = !this.creating_playlist;
-                                        if this.creating_playlist {
-                                            this.focus_handle.focus(window, cx);
-                                            this.active_field = ActiveField::NewPlaylist;
-                                        } else {
-                                            this.new_playlist_name.clear();
-                                            if this.active_field == ActiveField::NewPlaylist {
-                                                this.active_field = ActiveField::None;
-                                            }
-                                        }
-                                        cx.notify();
-                                    }))
-                                    .child(icon(Icon::Plus, self.s(14.0), theme::text_on_accent()))
-                                    .child("Новый плейлист"),
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .id("coll_import_yt_pl_btn")
+                                            .px_3p5()
+                                            .h(self.spx(34.))
+                                            .rounded_full()
+                                            .bg(theme::bg_chip())
+                                            .hover(|s| s.bg(theme::bg_chip_hover()))
+                                            .active(|s| s.opacity(0.8))
+                                            .cursor_pointer()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme::white())
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.focus_handle.focus(window, cx);
+                                                this.open_yt_playlist_import(cx);
+                                            }))
+                                            .child(icon(Icon::Link, self.s(13.0), theme::danger_red()))
+                                            .child("Импорт из YT Music"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("coll_new_pl_btn")
+                                            .px_3p5()
+                                            .h(self.spx(34.))
+                                            .rounded_full()
+                                            .bg(theme::accent_gold())
+                                            .hover(|s| s.bg(theme::accent_gold_hover()))
+                                            .active(|s| s.opacity(0.8))
+                                            .cursor_pointer()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .text_xs()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(theme::text_on_accent())
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.creating_playlist = !this.creating_playlist;
+                                                if this.creating_playlist {
+                                                    this.focus_handle.focus(window, cx);
+                                                    this.active_field = ActiveField::NewPlaylist;
+                                                } else {
+                                                    this.new_playlist_name.clear();
+                                                    if this.active_field == ActiveField::NewPlaylist
+                                                    {
+                                                        this.active_field = ActiveField::None;
+                                                    }
+                                                }
+                                                cx.notify();
+                                            }))
+                                            .child(icon(
+                                                Icon::Plus,
+                                                self.s(14.0),
+                                                theme::text_on_accent(),
+                                            ))
+                                            .child("Новый плейлист"),
+                                    ),
                             ),
                     )
                     .when(self.creating_playlist, |d| {
+                        let new_pl_r = self.lg_card_radius(10.0);
                         d.child(
                             div()
                                 .p_3()
-                                .rounded(px(10.))
+                                .rounded(px(new_pl_r))
                                 .bg(theme::bg_card())
                                 .border_1()
                                 .border_color(theme::hairline())
@@ -1698,6 +1840,9 @@ impl NoctuneApp {
                                         .whitespace_nowrap()
                                         .text_xs()
                                         .text_color(theme::text_muted())
+                                        .when(self.is_liquid_glass(), |d| {
+                                            d.font_features(lg_tabular_nums())
+                                        })
                                         .child(format!("{mb:.1} МБ")),
                                 )
                                 .child(

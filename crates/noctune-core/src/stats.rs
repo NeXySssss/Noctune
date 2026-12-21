@@ -338,4 +338,43 @@ mod tests {
         assert_eq!(report.top_artists.len(), 10);
         assert_eq!(report.most_skipped.len(), 8);
     }
+
+    #[test]
+    fn build_stats_report_handles_youtube_track_ids_alongside_yandex() {
+        let ts = 1_766_000_000i64;
+        let events = vec![
+            make_event(
+                "yt:dQw4w9WgXcQ",
+                "Never Gonna Give You Up",
+                "Rick Astley",
+                (213.0, 210.0, false),
+                Some(113.0),
+                ts,
+            ),
+            make_event(
+                "yt:dQw4w9WgXcQ",
+                "Never Gonna Give You Up",
+                "Rick Astley",
+                (213.0, 200.0, false),
+                Some(114.0),
+                ts + 300,
+            ),
+            make_event(
+                "12345678",
+                "Yandex Track",
+                "YM Artist",
+                (180.0, 5.0, true),
+                None,
+                ts + 600,
+            ),
+        ];
+        let report = build_stats_report(&events);
+        assert_eq!(report.total_plays, 2);
+        assert_eq!(report.total_skips, 1);
+        assert_eq!(report.top_tracks.len(), 1);
+        assert_eq!(report.top_tracks[0].track_id, "yt:dQw4w9WgXcQ");
+        assert_eq!(report.top_tracks[0].plays, 2);
+        assert_eq!(report.top_artists[0].artist, "Rick Astley");
+        assert_eq!(report.most_skipped[0].track_id, "12345678");
+    }
 }

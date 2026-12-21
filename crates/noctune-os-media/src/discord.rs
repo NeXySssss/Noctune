@@ -1,3 +1,5 @@
+use crate::MediaPlaybackOrigin;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::io::{Read, Write};
 use std::sync::{Mutex, mpsc};
@@ -11,7 +13,7 @@ pub const NOCTUNE_DOWNLOAD_URL: &str = "https://github.com/NeXySssss/Noctune/rel
 pub const NOCTUNE_ICON_URL: &str =
     "https://raw.githubusercontent.com/NeXySssss/Noctune/main/assets/icon.png";
 
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct DiscordPresence {
     pub track_id: String,
     pub title: String,
@@ -19,12 +21,14 @@ pub struct DiscordPresence {
     pub album: String,
     /// Public HTTPS URL of the cover art (e.g. `https://avatars.yandex.net/.../400x400`).
     pub cover_url: String,
-    /// Public Yandex Music track URL (`https://music.yandex.ru/album/<aid>/track/<tid>`).
+    /// Public track URL (`https://music.yandex.ru/album/<aid>/track/<tid>` or `https://music.youtube.com/watch?v=<vid>`).
     pub track_url: String,
     pub position_secs: f64,
     pub duration_secs: f64,
     pub is_playing: bool,
     pub show_time: bool,
+    #[serde(default)]
+    pub origin: MediaPlaybackOrigin,
 }
 
 enum RpcMsg {
@@ -144,6 +148,7 @@ impl SentState {
             || last.artist != next.artist
             || last.album != next.album
             || last.track_url != next.track_url
+            || last.origin != next.origin
         {
             return false;
         }
@@ -319,6 +324,17 @@ fn clock(seconds: f64) -> String {
     }
 }
 
+fn resolve_track_open_url(p: &DiscordPresence) -> Option<String> {
+    let trimmed = p.track_url.trim();
+    if trimmed.starts_with("https://") {
+        return Some(trimmed.to_string());
+    }
+    if let Some(vid) = p.track_id.strip_prefix("yt:").map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(format!("https://music.youtube.com/watch?v={vid}"));
+    }
+    None
+}
+
 fn listening_activity(p: &DiscordPresence, start_ms: i64, end_ms: i64) -> Value {
     let details = discord_str(&p.title);
     let mut state = if p.is_playing {
@@ -332,6 +348,9 @@ fn listening_activity(p: &DiscordPresence, start_ms: i64, end_ms: i64) -> Value 
         if p.duration_secs > 0.0 {
             state.push_str(&format!(" / {}", clock(p.duration_secs)));
         }
+    }
+    if p.origin.is_youtube() {
+        state.push_str(&format!(" · {}", p.origin.badge_str()));
     }
     if !p.artist.trim().is_empty() {
         state.push_str(&format!(" · {}", p.artist));
@@ -361,7 +380,13 @@ fn listening_activity(p: &DiscordPresence, start_ms: i64, end_ms: i64) -> Value 
     if p.cover_url.starts_with("http://") || p.cover_url.starts_with("https://") {
         assets.insert("large_image".into(), json!(p.cover_url));
         let large_text = if !p.album.trim().is_empty() {
-            discord_str(&p.album)
+            if p.origin.is_youtube() {
+                discord_str(&format!("{} · {}", p.album.trim(), p.origin.badge_str()))
+            } else {
+                discord_str(&p.album)
+            }
+        } else if p.origin.is_youtube() {
+            discord_str(&format!("{NOCTUNE_DISCORD_BRAND} · {}", p.origin.badge_str()))
         } else {
             NOCTUNE_DISCORD_BRAND.to_string()
         };
@@ -374,10 +399,10 @@ fn listening_activity(p: &DiscordPresence, start_ms: i64, end_ms: i64) -> Value 
     }
 
     let mut buttons = Vec::with_capacity(2);
-    if p.track_url.starts_with("https://") {
+    if let Some(url) = resolve_track_open_url(p) {
         buttons.push(json!({
             "label": "Открыть трек",
-            "url": p.track_url,
+            "url": url,
         }));
     }
     buttons.push(json!({
@@ -554,6 +579,7 @@ mod tests {
             duration_secs: 232.,
             is_playing: true,
             show_time: true,
+            origin: MediaPlaybackOrigin::YmFlac,
         }
     }
 
@@ -686,5 +712,46 @@ mod tests {
         sent.presence = p.clone();
         p.cover_url.clear();
         assert!(!sent.matches(&p, 10000));
+    }
+
+    #[test]
+    fn youtube_origins_and_music_youtube_url_surface_in_discord_activity() {
+        let mut p = playing();
+        p.track_id = "yt:dQw4w9WgXcQ".into();
+        p.track_url = "https://music.youtube.com/watch?v=dQw4w9WgXcQ".into();
+        p.origin = MediaPlaybackOrigin::YtUncut;
+
+        let act = listening_activity(&p, 1000, 233000);
+        assert_eq!(act["state"], "▶ Играет · YT UNCUT · Север");
+        assert_eq!(act["assets"]["large_text"], "Декабрь · YT UNCUT");
+        assert_eq!(
+            act["buttons"],
+            json!([
+                { "label": "Открыть трек", "url": "https://music.youtube.com/watch?v=dQw4w9WgXcQ" },
+                { "label": "Скачать Noctune", "url": NOCTUNE_DOWNLOAD_URL }
+            ])
+        );
+
+        let mut p_fallback = p.clone();
+        p_fallback.track_url.clear();
+        p_fallback.album.clear();
+        p_fallback.origin = MediaPlaybackOrigin::YtFallback;
+        let act_fb = listening_activity(&p_fallback, 1000, 233000);
+        assert_eq!(act_fb["state"], "▶ Играет · YT FALLBACK · Север");
+        assert_eq!(
+            act_fb["assets"]["large_text"],
+            format!("{NOCTUNE_DISCORD_BRAND} · YT FALLBACK")
+        );
+        assert_eq!(
+            act_fb["buttons"][0]["url"],
+            "https://music.youtube.com/watch?v=dQw4w9WgXcQ"
+        );
+
+        let sent = SentState {
+            presence: p.clone(),
+            start_ms: 1000,
+            sent_at: Instant::now(),
+        };
+        assert!(!sent.matches(&p_fallback, 1000));
     }
 }

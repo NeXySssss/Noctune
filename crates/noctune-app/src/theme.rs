@@ -1,9 +1,14 @@
 use gpui::{rgb, rgba, Hsla, Rgba};
 use std::path::Path;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 static ACTIVE_ACCENT: AtomicU8 = AtomicU8::new(0);
 static ACTIVE_BG: AtomicU8 = AtomicU8::new(0);
+static LIQUID_GLASS_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+pub fn set_liquid_glass_active(active: bool) {
+    LIQUID_GLASS_ACTIVE.store(active, Ordering::Relaxed);
+}
 
 pub use noctune_cache::palette::{AccentPreset, BgPreset, ACCENT_PRESETS, BG_PRESETS};
 
@@ -77,7 +82,25 @@ pub fn text_secondary() -> Hsla {
     rgb(0xb3b3b3).into()
 }
 pub fn text_muted() -> Hsla {
-    rgb(0x727272).into()
+    if LIQUID_GLASS_ACTIVE.load(Ordering::Relaxed) {
+        lg_muted_ink()
+    } else {
+        rgb(0x727272).into()
+    }
+}
+/// WCAG AA-compliant muted ink (`>= 4.8:1` over worst-case Regular glass `#414248` & Layer 0 canvas).
+pub fn lg_muted_ink() -> Hsla {
+    if is_dark_bg() {
+        rgb(0xb8bcc8).into()
+    } else {
+        rgb(0x4a4d58).into()
+    }
+}
+pub fn lg_heart_ink() -> Hsla {
+    rgb(0xff6b81).into()
+}
+pub fn lg_danger_ink() -> Hsla {
+    rgb(0xff7875).into()
 }
 pub fn text_dark() -> Hsla {
     rgb(0x000000).into()
@@ -99,6 +122,10 @@ fn srgb_luminance(c: Hsla) -> f32 {
 fn contrast_ratio(a: f32, b: f32) -> f32 {
     let (hi, lo) = if a > b { (a, b) } else { (b, a) };
     (hi + 0.05) / (lo + 0.05)
+}
+
+pub fn is_dark_bg() -> bool {
+    srgb_luminance(bg_outer()) < 0.35
 }
 
 /// Accessible ink color for solid `accent_gold()` fills across all accent presets.
@@ -325,5 +352,27 @@ mod tests {
         assert_eq!(progress, 0.0);
         assert!(!advance(&mut progress, true, 0.4, 0.2));
         assert_eq!(progress, 1.0);
+    }
+
+    #[test]
+    fn liquid_glass_inks_meet_wcag_contrast_over_worst_case_glass() {
+        apply_theme("gold", "obsidian");
+        let worst_regular_glass_bg: Hsla = rgb(0x414248).into();
+        let bg_lum = srgb_luminance(worst_regular_glass_bg);
+        let muted_ratio = contrast_ratio(srgb_luminance(lg_muted_ink()), bg_lum);
+        assert!(
+            muted_ratio >= 4.8,
+            "lg_muted_ink contrast too low over #414248: {muted_ratio:.2}"
+        );
+        let heart_ratio = contrast_ratio(srgb_luminance(lg_heart_ink()), bg_lum);
+        assert!(
+            heart_ratio >= 3.0,
+            "lg_heart_ink icon contrast too low over #414248: {heart_ratio:.2}"
+        );
+        let danger_ratio = contrast_ratio(srgb_luminance(lg_danger_ink()), bg_lum);
+        assert!(
+            danger_ratio >= 3.0,
+            "lg_danger_ink icon contrast too low over #414248: {danger_ratio:.2}"
+        );
     }
 }

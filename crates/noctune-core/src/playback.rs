@@ -1,4 +1,4 @@
-use crate::{CoreNotification, PlayerCore};
+use crate::{CoreNotification, PlaybackOrigin, PlayerCore};
 use anyhow::Result;
 use std::sync::Arc;
 use uuid::Uuid;
@@ -7,8 +7,28 @@ use noctune_audio::{
     AudioCommand, PlayTrackRequest,
     TrackMediaInput,
 };
-use noctune_cache::RepeatMode;
+use noctune_cache::{
+    CanonicalLinkKind, CanonicalTrackLink, RepeatMode, is_canonical_track_match,
+    normalize_match_text,
+};
 use noctune_connect_proto::RemotePlaybackCmd;
+use noctune_ytmusic::{YtSearchFilter, YtTrack};
+
+pub(crate) fn infer_playback_origin(
+    track: &Track,
+    badge: &str,
+    uncensor_badge: Option<&str>,
+) -> PlaybackOrigin {
+    if uncensor_badge == Some("YT FALLBACK") || badge == "YT FALLBACK" {
+        PlaybackOrigin::YtFallback
+    } else if uncensor_badge == Some("YT UNCUT") || badge == "YT UNCUT" {
+        PlaybackOrigin::YtUncut
+    } else if track.is_youtube() || badge == "YT" {
+        PlaybackOrigin::Yt
+    } else {
+        PlaybackOrigin::YmFlac
+    }
+}
 
 pub(crate) fn select_effective_quality(
     configured: AudioQuality,
@@ -82,12 +102,415 @@ impl PlayerCore {
         }
     }
 
+    async fn resolve_yt_stream_with_meta(
+        &self,
+        track: &Track,
+        video_id: &str,
+        badge: &str,
+        uncensor_badge: Option<&str>,
+        start_playing: bool,
+        cached_dj: Option<noctune_audio::TrackDjAnalysis>,
+    ) -> Result<(PlayTrackRequest, String, Option<String>, Option<(String, u32)>)> {
+        let clean_vid = video_id
+            .trim()
+            .strip_prefix(noctune_api::YT_ID_PREFIX)
+            .unwrap_or(video_id.trim())
+            .trim();
+        if clean_vid.is_empty() {
+            anyhow::bail!("Пустой YouTube video_id");
+        }
+        let yt_cache_key = crate::stream_cache::yt_stream_cache_key(clean_vid);
+        let recovering = {
+            let rec = self.mid_track_recovery.read();
+            rec.0.as_deref() == Some(track.id.as_str()) && rec.1 > 0
+        };
+        if recovering {
+            self.yt.invalidate_stream(clean_vid);
+        } else if let Some(cached) = self.stream_cache.get_exact(&yt_cache_key, AudioQuality::High) {
+            let effective_badge = if uncensor_badge.is_some() {
+                badge.to_string()
+            } else {
+                format!("CACHE {}", cached.codec.to_uppercase())
+            };
+            return Ok((
+                PlayTrackRequest {
+                    track_id: track.id.clone(),
+                    media: TrackMediaInput::LocalFile {
+                        path: cached.path,
+                        codec_hint: Some(cached.codec.clone()),
+                    },
+                    duration_ms: track.duration_ms,
+                    r128_lufs: cached.r128_lufs.or_else(|| track.r128.as_ref().map(|r| r.i)),
+                    r128_peak: None,
+                    start_playing,
+                    start_position_secs: 0.0,
+                    dj_analysis: cached_dj,
+                },
+                effective_badge,
+                uncensor_badge.map(str::to_string),
+                Some((cached.codec, 0)),
+            ));
+        }
+
+        match self.yt.resolve_playable_m4a_or_opus(clean_vid).await {
+            Ok(resolved) => {
+                let duration_ms = if track.duration_ms > 0 {
+                    track.duration_ms
+                } else {
+                    resolved.duration_ms
+                };
+                let r128_lufs = resolved
+                    .r128_lufs
+                    .or_else(|| track.r128.as_ref().map(|r| r.i));
+                if let Some(lufs) = resolved.r128_lufs {
+                    self.stream_cache.set_entry_r128_lufs(
+                        &yt_cache_key,
+                        AudioQuality::High,
+                        Some(lufs),
+                    );
+                }
+                let codec_meta = (
+                    resolved.format.codec.clone(),
+                    resolved.format.bitrate_bps / 1000,
+                );
+                let out_badge = if uncensor_badge.is_some() || badge != "YT" {
+                    badge.to_string()
+                } else {
+                    resolved.badge
+                };
+                Ok((
+                    PlayTrackRequest {
+                        track_id: track.id.clone(),
+                        media: resolved.media,
+                        duration_ms,
+                        r128_lufs,
+                        r128_peak: None,
+                        start_playing,
+                        start_position_secs: 0.0,
+                        dj_analysis: cached_dj,
+                    },
+                    out_badge,
+                    uncensor_badge.map(str::to_string),
+                    Some(codec_meta),
+                ))
+            }
+            Err(err) => {
+                if !recovering
+                    && let Some(cached) = self.stream_cache.get_any_fallback(&yt_cache_key)
+                {
+                    let effective_badge = if uncensor_badge.is_some() {
+                        badge.to_string()
+                    } else {
+                        format!("CACHE {}", cached.codec.to_uppercase())
+                    };
+                    return Ok((
+                        PlayTrackRequest {
+                            track_id: track.id.clone(),
+                            media: TrackMediaInput::LocalFile {
+                                path: cached.path,
+                                codec_hint: Some(cached.codec.clone()),
+                            },
+                            duration_ms: track.duration_ms,
+                            r128_lufs: cached.r128_lufs.or_else(|| track.r128.as_ref().map(|r| r.i)),
+                            r128_peak: None,
+                            start_playing,
+                            start_position_secs: 0.0,
+                            dj_analysis: cached_dj,
+                        },
+                        effective_badge,
+                        uncensor_badge.map(str::to_string),
+                        Some((cached.codec, 0)),
+                    ));
+                }
+                Err(err)
+            }
+        }
+    }
+
+    async fn resolve_yt_fallback_for_track(
+        &self,
+        track: &Track,
+        start_playing: bool,
+        cached_dj: Option<noctune_audio::TrackDjAnalysis>,
+    ) -> Result<(PlayTrackRequest, String, Option<String>)> {
+        if let Some(link) = self
+            .cache
+            .get_canonical_link_for_ym(&track.id, Some(CanonicalLinkKind::Manual))
+        {
+            match self
+                .resolve_yt_stream_with_meta(
+                    track,
+                    &link.yt_video_id,
+                    "YT FALLBACK",
+                    Some("YT FALLBACK"),
+                    start_playing,
+                    cached_dj.clone(),
+                )
+                .await
+            {
+                Ok((req, badge, unc, _)) => return Ok((req, badge, unc)),
+                Err(err) => {
+                    tracing::warn!(
+                        "Cached manual YT link {} failed for track {}: {err:#}; invalidating stale link",
+                        link.yt_video_id,
+                        track.id
+                    );
+                    let _ = self
+                        .cache
+                        .delete_canonical_link(&track.id, Some(CanonicalLinkKind::Manual));
+                }
+            }
+        }
+        if let Some(link) = self
+            .cache
+            .get_canonical_link_for_ym(&track.id, Some(CanonicalLinkKind::Fallback))
+        {
+            match self
+                .resolve_yt_stream_with_meta(
+                    track,
+                    &link.yt_video_id,
+                    "YT FALLBACK",
+                    Some("YT FALLBACK"),
+                    start_playing,
+                    cached_dj.clone(),
+                )
+                .await
+            {
+                Ok((req, badge, unc, _)) => return Ok((req, badge, unc)),
+                Err(err) => {
+                    tracing::warn!(
+                        "Cached YT fallback link {} failed for track {}: {err:#}; invalidating stale link",
+                        link.yt_video_id,
+                        track.id
+                    );
+                    let _ = self
+                        .cache
+                        .delete_canonical_link(&track.id, Some(CanonicalLinkKind::Fallback));
+                }
+            }
+        }
+
+        if track.artists.is_empty() || track.title.trim().is_empty() {
+            anyhow::bail!("Недостаточно метаданных для поиска замены на YouTube Music");
+        }
+        let ym_artist = track.artist_names();
+        let ym_title_disp = track.display_title();
+        let base = crate::uncensor::base_title(&track.title);
+        let title_q = if base.is_empty() {
+            track.title.trim()
+        } else {
+            base.as_str()
+        };
+        let query = format!("{ym_artist} {title_q}");
+
+        let pick_canonical = |tracks: &[YtTrack], videos: &[YtTrack]| -> Option<YtTrack> {
+            tracks.iter().chain(videos.iter()).find(|yt| {
+                let yt_ms = yt.duration_secs.unwrap_or(0).saturating_mul(1000);
+                let yt_artist = yt.artist_names();
+                is_canonical_track_match(
+                    &ym_artist,
+                    &ym_title_disp,
+                    track.duration_ms,
+                    None,
+                    &yt_artist,
+                    &yt.title,
+                    yt_ms,
+                    None,
+                ) || is_canonical_track_match(
+                    &ym_artist,
+                    &track.title,
+                    track.duration_ms,
+                    None,
+                    &yt_artist,
+                    &yt.title,
+                    yt_ms,
+                    None,
+                )
+            })
+            .cloned()
+        };
+
+        let songs_res = self
+            .yt
+            .client()
+            .search(&query, YtSearchFilter::Songs)
+            .await?;
+        let mut matched = pick_canonical(&songs_res.tracks, &songs_res.videos);
+        if matched.is_none()
+            && let Ok(all_res) = self.yt.client().search(&query, YtSearchFilter::All).await
+        {
+            matched = pick_canonical(&all_res.tracks, &all_res.videos);
+        }
+        let Some(yt_match) = matched else {
+            anyhow::bail!("Совпадение на YouTube Music не найдено");
+        };
+
+        let (req, badge, unc, codec_meta) = self
+            .resolve_yt_stream_with_meta(
+                track,
+                &yt_match.video_id,
+                "YT FALLBACK",
+                Some("YT FALLBACK"),
+                start_playing,
+                cached_dj,
+            )
+            .await?;
+        let _ = self.cache.upsert_canonical_link(&CanonicalTrackLink {
+            ym_track_id: track.id.clone(),
+            yt_video_id: yt_match.video_id.clone(),
+            isrc: None,
+            norm_artist: normalize_match_text(&ym_artist),
+            norm_title: normalize_match_text(&ym_title_disp),
+            ym_duration_ms: track.duration_ms,
+            yt_duration_ms: yt_match.duration_secs.unwrap_or(0).saturating_mul(1000),
+            link_kind: CanonicalLinkKind::Fallback,
+            yt_codec: codec_meta.as_ref().map(|(c, _)| c.clone()),
+            yt_bitrate_kbps: codec_meta.and_then(|(_, kb)| (kb > 0).then_some(kb)),
+            updated_at: chrono::Utc::now().timestamp(),
+        });
+        Ok((req, badge, unc))
+    }
+
+    async fn resolve_yt_uncut_for_track(
+        &self,
+        track: &Track,
+        start_playing: bool,
+        cached_dj: Option<noctune_audio::TrackDjAnalysis>,
+    ) -> Result<(PlayTrackRequest, String, Option<String>)> {
+        if let Some(link) = self
+            .cache
+            .get_canonical_link_for_ym(&track.id, Some(CanonicalLinkKind::Uncut))
+        {
+            match self
+                .resolve_yt_stream_with_meta(
+                    track,
+                    &link.yt_video_id,
+                    "YT UNCUT",
+                    Some("YT UNCUT"),
+                    start_playing,
+                    cached_dj.clone(),
+                )
+                .await
+            {
+                Ok((req, badge, unc, _)) => return Ok((req, badge, unc)),
+                Err(err) => {
+                    tracing::warn!(
+                        "Cached YT uncut link {} failed for track {}: {err:#}; invalidating stale link",
+                        link.yt_video_id,
+                        track.id
+                    );
+                    let _ = self
+                        .cache
+                        .delete_canonical_link(&track.id, Some(CanonicalLinkKind::Uncut));
+                }
+            }
+        }
+
+        if track.artists.is_empty() || track.title.trim().is_empty() {
+            anyhow::bail!("Недостаточно метаданных для поиска оригинала на YouTube Music");
+        }
+        let ym_artist = track.artist_names();
+        let ym_title_disp = track.display_title();
+        let base = crate::uncensor::base_title(&track.title);
+        let title_q = if base.is_empty() {
+            track.title.trim()
+        } else {
+            base.as_str()
+        };
+
+        let pick_uncut = |tracks: &[YtTrack], videos: &[YtTrack]| -> Option<YtTrack> {
+            let mut matches: Vec<YtTrack> = tracks
+                .iter()
+                .chain(videos.iter())
+                .filter(|yt| {
+                    if crate::uncensor::yt_title_looks_clean(&yt.title) {
+                        return false;
+                    }
+                    let yt_ms = yt.duration_secs.unwrap_or(0).saturating_mul(1000);
+                    let yt_artist = yt.artist_names();
+                    is_canonical_track_match(
+                        &ym_artist,
+                        title_q,
+                        track.duration_ms,
+                        None,
+                        &yt_artist,
+                        &yt.title,
+                        yt_ms,
+                        None,
+                    ) || is_canonical_track_match(
+                        &ym_artist,
+                        &ym_title_disp,
+                        track.duration_ms,
+                        None,
+                        &yt_artist,
+                        &yt.title,
+                        yt_ms,
+                        None,
+                    )
+                })
+                .cloned()
+                .collect();
+            matches.sort_by_key(|yt| !yt.is_explicit);
+            matches.into_iter().next()
+        };
+
+        let query_exp = format!("{ym_artist} {title_q} explicit");
+        let exp_res = self
+            .yt
+            .client()
+            .search(&query_exp, YtSearchFilter::Songs)
+            .await;
+        let mut matched = exp_res
+            .as_ref()
+            .ok()
+            .and_then(|r| pick_uncut(&r.tracks, &r.videos));
+        if matched.is_none() {
+            let query_plain = format!("{ym_artist} {title_q}");
+            if let Ok(plain_res) = self
+                .yt
+                .client()
+                .search(&query_plain, YtSearchFilter::Songs)
+                .await
+            {
+                matched = pick_uncut(&plain_res.tracks, &plain_res.videos);
+            }
+        }
+        let Some(yt_match) = matched else {
+            anyhow::bail!("Оригинальная версия на YouTube Music не найдена");
+        };
+
+        let (req, badge, unc, codec_meta) = self
+            .resolve_yt_stream_with_meta(
+                track,
+                &yt_match.video_id,
+                "YT UNCUT",
+                Some("YT UNCUT"),
+                start_playing,
+                cached_dj,
+            )
+            .await?;
+        let _ = self.cache.upsert_canonical_link(&CanonicalTrackLink {
+            ym_track_id: track.id.clone(),
+            yt_video_id: yt_match.video_id.clone(),
+            isrc: None,
+            norm_artist: normalize_match_text(&ym_artist),
+            norm_title: normalize_match_text(&ym_title_disp),
+            ym_duration_ms: track.duration_ms,
+            yt_duration_ms: yt_match.duration_secs.unwrap_or(0).saturating_mul(1000),
+            link_kind: CanonicalLinkKind::Uncut,
+            yt_codec: codec_meta.as_ref().map(|(c, _)| c.clone()),
+            yt_bitrate_kbps: codec_meta.and_then(|(_, kb)| (kb > 0).then_some(kb)),
+            updated_at: chrono::Utc::now().timestamp(),
+        });
+        Ok((req, badge, unc))
+    }
+
     pub(super) async fn resolve_track_request(
         &self,
         track: &Track,
         start_playing: bool,
     ) -> Result<(PlayTrackRequest, String, Option<String>)> {
-        let (cached_dj, local_override, local_audio_dir, quality, adaptive_quality) = {
+        let (cached_dj, local_override, local_audio_dir, quality, adaptive_quality, yt_settings) = {
             let st = self.state.read();
             (
                 st.dj_analyses.get(&track.id).cloned(),
@@ -95,6 +518,7 @@ impl PlayerCore {
                 st.settings.modules.local_audio_dir.trim().to_string(),
                 self.locked_quality.unwrap_or(st.settings.quality),
                 st.settings.adaptive_quality && self.locked_quality.is_none(),
+                st.settings.yt_music.clone(),
             )
         };
         let prefer_original = self.effective_uncensor_enabled();
@@ -286,6 +710,68 @@ impl PlayerCore {
             ));
         }
 
+        // 2a. YouTube Music tracks resolve directly via YtService WITHOUT requiring Yandex Music login!
+        if let Some(vid) = track.youtube_video_id() {
+            if !yt_settings.enabled {
+                let yt_key = crate::stream_cache::yt_stream_cache_key(vid);
+                if let Some(cached) = self.stream_cache.get_any_fallback(&yt_key) {
+                    let badge = format!("CACHE {}", cached.codec.to_uppercase());
+                    return Ok((
+                        PlayTrackRequest {
+                            track_id: track.id.clone(),
+                            media: TrackMediaInput::LocalFile {
+                                path: cached.path,
+                                codec_hint: Some(cached.codec),
+                            },
+                            duration_ms: track.duration_ms,
+                            r128_lufs: cached.r128_lufs.or_else(|| track.r128.as_ref().map(|r| r.i)),
+                            r128_peak: None,
+                            start_playing,
+                            start_position_secs: 0.0,
+                            dj_analysis: cached_dj,
+                        },
+                        badge,
+                        None,
+                    ));
+                }
+                anyhow::bail!("YouTube Music отключён в настройках");
+            }
+            let (req, badge, unc, _) = self
+                .resolve_yt_stream_with_meta(track, vid, "YT", None, start_playing, cached_dj)
+                .await?;
+            return Ok((req, badge, unc));
+        }
+
+        // 2aa. Pinned manual YouTube version (`pin_yt_version`) takes priority over YM default when active
+        if yt_settings.enabled
+            && !pinned_original
+            && manual_catalog_id.is_none()
+            && let Some(manual_yt) = self
+                .cache
+                .get_canonical_link_for_ym(&track.id, Some(CanonicalLinkKind::Manual))
+        {
+            match self
+                .resolve_yt_stream_with_meta(
+                    track,
+                    &manual_yt.yt_video_id,
+                    "YT",
+                    Some("YT VERSION"),
+                    start_playing,
+                    cached_dj.clone(),
+                )
+                .await
+            {
+                Ok((req, badge, unc, _)) => return Ok((req, badge, unc)),
+                Err(err) => {
+                    tracing::warn!(
+                        "Pinned YT version {} failed for track {} ({err}); falling back to YM",
+                        manual_yt.yt_video_id,
+                        track.id
+                    );
+                }
+            }
+        }
+
         // 2b. Rolling disk stream cache — instant playback & seek in tunnels / dead zones!
         if !auto_uncensor
             && manual_catalog_id.is_none()
@@ -300,7 +786,7 @@ impl PlayerCore {
                         codec_hint: Some(cached.codec),
                     },
                     duration_ms: track.duration_ms,
-                    r128_lufs: track.r128.as_ref().map(|r| r.i),
+                    r128_lufs: track.r128.as_ref().map(|r| r.i).or(cached.r128_lufs),
                     r128_peak: track.r128.as_ref().map(|r| r.tp),
                     start_playing,
                     start_position_secs: 0.0,
@@ -378,7 +864,7 @@ impl PlayerCore {
             }
         }
 
-        // 4. Network stream (manifest audioSourceId / catalog Uncensor twin + 403 fallback)
+        // 4. Network stream (manifest audioSourceId / catalog Uncensor twin / YT Fallback & Uncut)
         let Some(cli) = self.client() else {
             if let Some(cached) = self.stream_cache.get_any_fallback(&track.id) {
                 let badge = format!("CACHE {}", cached.codec.to_uppercase());
@@ -390,7 +876,7 @@ impl PlayerCore {
                             codec_hint: Some(cached.codec),
                         },
                         duration_ms: track.duration_ms,
-                        r128_lufs: track.r128.as_ref().map(|r| r.i),
+                        r128_lufs: track.r128.as_ref().map(|r| r.i).or(cached.r128_lufs),
                         r128_peak: track.r128.as_ref().map(|r| r.tp),
                         start_playing,
                         start_position_secs: 0.0,
@@ -399,6 +885,16 @@ impl PlayerCore {
                     badge,
                     None,
                 ));
+            }
+            if crate::uncensor::should_trigger_yt_fallback(
+                yt_settings.enabled,
+                yt_settings.auto_fallback,
+                track,
+            ) && let Ok(res) = self
+                .resolve_yt_fallback_for_track(track, start_playing, cached_dj)
+                .await
+            {
+                return Ok(res);
             }
             anyhow::bail!("Не авторизован");
         };
@@ -449,6 +945,44 @@ impl PlayerCore {
         } else {
             (track.id.clone(), None)
         };
+        let resolved_ym_twin_id = (stream_track_id != track.id).then_some(stream_track_id.as_str());
+
+        // 4a. Auto-Fallback (`YT FALLBACK`) when YM marks the track unavailable & no YM twin exists
+        if resolved_ym_twin_id.is_none()
+            && crate::uncensor::should_trigger_yt_fallback(
+                yt_settings.enabled,
+                yt_settings.auto_fallback,
+                track,
+            )
+            && let Ok(res) = self
+                .resolve_yt_fallback_for_track(track, start_playing, cached_dj.clone())
+                .await
+        {
+            return Ok(res);
+        }
+
+        // 4b. Auto-Uncensor (`YT UNCUT`): ONLY for clean/censored YM tracks without a YM twin!
+        // Intact YM tracks strictly remain in YM FLAC.
+        if crate::uncensor::should_trigger_yt_uncensor(
+            auto_uncensor,
+            yt_settings.enabled,
+            yt_settings.auto_uncensor,
+            track,
+            resolved_ym_twin_id,
+        ) {
+            match self
+                .resolve_yt_uncut_for_track(track, start_playing, cached_dj.clone())
+                .await
+            {
+                Ok(res) => return Ok(res),
+                Err(err) => {
+                    tracing::debug!(
+                        "YT Uncut lookup skipped for track {} ({err}); using YM catalog",
+                        track.id
+                    );
+                }
+            }
+        }
 
         if let Some(cached) = self
             .stream_cache
@@ -523,7 +1057,28 @@ impl PlayerCore {
         let info = match info_res {
             Ok(i) => i,
             Err(err) => {
-                if is_transient_load_error(&err.to_string())
+                let raw_err = err.to_string();
+                let has_plus = self
+                    .state
+                    .read()
+                    .account
+                    .as_ref()
+                    .map(|a| a.has_active_plus())
+                    .unwrap_or(true);
+                let is_fatal_unavail = !is_transient_load_error(&raw_err)
+                    && !raw_err.contains("Не авторизован")
+                    && !raw_err.contains("HTTP 401")
+                    && (has_plus || !raw_err.contains("no-rights"));
+                if is_fatal_unavail
+                    && yt_settings.enabled
+                    && yt_settings.auto_fallback
+                    && let Ok(res) = self
+                        .resolve_yt_fallback_for_track(track, start_playing, cached_dj.clone())
+                        .await
+                {
+                    return Ok(res);
+                }
+                if is_transient_load_error(&raw_err)
                     && let Some(cached) = self
                         .stream_cache
                         .get_any_fallback(&stream_track_id)
@@ -538,7 +1093,7 @@ impl PlayerCore {
                                 codec_hint: Some(cached.codec),
                             },
                             duration_ms: track.duration_ms,
-                            r128_lufs: track.r128.as_ref().map(|r| r.i),
+                            r128_lufs: track.r128.as_ref().map(|r| r.i).or(cached.r128_lufs),
                             r128_peak: track.r128.as_ref().map(|r| r.tp),
                             start_playing,
                             start_position_secs: 0.0,
@@ -700,6 +1255,11 @@ impl PlayerCore {
             st.ab_loop_a = None;
             st.ab_loop_b = None;
             st.current_track_uncensor_badge = None;
+            st.current_playback_origin = if track.is_youtube() {
+                PlaybackOrigin::Yt
+            } else {
+                PlaybackOrigin::YmFlac
+            };
             st.current_cover_path = track
                 .cover_url(300)
                 .and_then(|u| self.cover_map.read().get(&u).cloned());
@@ -762,6 +1322,8 @@ impl PlayerCore {
                     }
                     st.queue_index = target_idx.min(st.queue.len().saturating_sub(1));
                     st.current_track = Some(track.clone());
+                    st.current_playback_origin =
+                        infer_playback_origin(&track, &badge, uncensor_badge.as_deref());
                     st.quality_badge = badge;
                     st.current_track_uncensor_badge = uncensor_badge;
                     st.position_secs = start_pos;
@@ -772,7 +1334,7 @@ impl PlayerCore {
                     st.dj_neural_status.clear();
                 }
                 let req_copy = req.clone();
-                let is_network_media = matches!(req_copy.media, TrackMediaInput::EncrawUrl { .. });
+                let is_network_media = req_copy.media.is_network();
                 if !self.audio.load_track_for_switch(req, audio_load_gen) {
                     return;
                 }
@@ -913,9 +1475,9 @@ impl PlayerCore {
                     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                 }
             }
-            let Some(cli) = me.client() else {
-                return;
-            };
+            let cli_opt = me.client();
+            let yt_enabled = me.state.read().settings.yt_music.enabled;
+            let cancel = || me.prefetch_gen.load(std::sync::atomic::Ordering::Acquire) != my_gen;
             for target in targets {
                 if me.prefetch_gen.load(std::sync::atomic::Ordering::Acquire) != my_gen {
                     return;
@@ -923,6 +1485,71 @@ impl PlayerCore {
                 if me.cache.get_offline_track(&target.id).is_some() {
                     continue;
                 }
+                if let Some(vid) = target.youtube_video_id() {
+                    if !yt_enabled {
+                        continue;
+                    }
+                    let yt_key = crate::stream_cache::yt_stream_cache_key(vid);
+                    if me.stream_cache.get_exact(&yt_key, AudioQuality::High).is_some() {
+                        continue;
+                    }
+                    let Ok(resolved) = me.yt.resolve_playable_m4a_or_opus(vid).await else {
+                        continue;
+                    };
+                    if me.prefetch_gen.load(std::sync::atomic::Ordering::Acquire) != my_gen {
+                        return;
+                    }
+                    let yt_lufs = resolved.r128_lufs;
+                    if let TrackMediaInput::YtStreamUrl {
+                        url,
+                        codec_hint,
+                        proxy_url,
+                        headers,
+                        ..
+                    } = resolved.media
+                    {
+                        let codec = codec_hint.as_deref().unwrap_or("m4a");
+                        match me
+                            .stream_cache
+                            .download_to_cache_routed(
+                                None,
+                                proxy_url.as_deref(),
+                                &headers,
+                                &yt_key,
+                                AudioQuality::High,
+                                &url,
+                                None,
+                                codec,
+                                &cancel,
+                                cur_track_id.as_deref(),
+                            )
+                            .await
+                        {
+                            Ok(entry) => {
+                                if yt_lufs.is_some() {
+                                    me.stream_cache
+                                        .set_entry_r128_lufs(&yt_key, entry.tier, yt_lufs);
+                                }
+                                tracing::debug!(
+                                    "Lookahead cached YT track {} ({:?}, {} bytes)",
+                                    yt_key,
+                                    entry.tier,
+                                    entry.size_bytes
+                                );
+                            }
+                            Err(e) => {
+                                tracing::debug!(
+                                    "Lookahead YT cache skipped for {}: {e:#}",
+                                    yt_key
+                                );
+                            }
+                        }
+                    }
+                    continue;
+                }
+                let Some(ref cli) = cli_opt else {
+                    continue;
+                };
                 let (effective_q, _) = select_effective_quality(
                     configured_q,
                     adaptive_q,
@@ -933,7 +1560,7 @@ impl PlayerCore {
                     continue;
                 }
                 let Ok(info) = me
-                    .fetch_file_info_resilient(&cli, &target.id, effective_q)
+                    .fetch_file_info_resilient(cli, &target.id, effective_q)
                     .await
                 else {
                     continue;
@@ -949,7 +1576,6 @@ impl PlayerCore {
                 } else {
                     None
                 };
-                let cancel = || me.prefetch_gen.load(std::sync::atomic::Ordering::Acquire) != my_gen;
                 match me
                     .stream_cache
                     .download_to_cache(
@@ -1174,6 +1800,9 @@ impl PlayerCore {
             let _ = self.cache.record_play_event(&ev);
             self.mark_sync_dirty();
         }
+        if track.is_youtube() {
+            return;
+        }
         let Some(cli) = self.client() else { return };
         let pid = self.play_session_id.read().clone();
         let from = if wave { "desktop_win-radio" } else { "desktop_win-own_playlists" };
@@ -1254,6 +1883,8 @@ impl PlayerCore {
                     req.start_position_secs = pos;
                         {
                             let mut st = me.state.write();
+                            st.current_playback_origin =
+                                infer_playback_origin(&tr, &badge, uncensor_badge.as_deref());
                             st.quality_badge = badge;
                             st.current_track_uncensor_badge = uncensor_badge;
                             st.is_playing = true;
@@ -1833,5 +2464,282 @@ mod tests {
         assert!(!is_transient_load_error("Yandex API HTTP 403: Forbidden"));
         assert!(!is_transient_load_error("Yandex API HTTP 404: Not Found"));
         assert!(!is_transient_load_error("Yandex API HTTP 451: Unavailable"));
+    }
+
+    #[test]
+    fn infer_playback_origin_preserves_intact_ym_flac_and_identifies_yt_modes() {
+        let ym_intact = Track {
+            id: "12345".into(),
+            title: "Intact".into(),
+            available: true,
+            ..Default::default()
+        };
+        let yt_track = Track::from_youtube(
+            "dQw4w9WgXcQ",
+            "YT Track".into(),
+            Vec::new(),
+            None,
+            210_000,
+            None,
+            false,
+        );
+        assert_eq!(infer_playback_origin(&ym_intact, "FLAC", None), PlaybackOrigin::YmFlac);
+        assert_eq!(
+            infer_playback_origin(&ym_intact, "YT FALLBACK", Some("YT FALLBACK")),
+            PlaybackOrigin::YtFallback
+        );
+        assert_eq!(
+            infer_playback_origin(&ym_intact, "YT UNCUT", Some("YT UNCUT")),
+            PlaybackOrigin::YtUncut
+        );
+        assert_eq!(infer_playback_origin(&yt_track, "YT", None), PlaybackOrigin::Yt);
+        assert_eq!(infer_playback_origin(&yt_track, "CACHE M4A", None), PlaybackOrigin::Yt);
+
+        let net_media = TrackMediaInput::YtStreamUrl {
+            url: "https://rr1.googlevideo.com/videoplayback".into(),
+            codec_hint: Some("m4a".into()),
+            proxy_url: None,
+            headers: Vec::new(),
+            content_length: None,
+        };
+        assert!(net_media.is_network());
+    }
+
+    #[tokio::test]
+    async fn guest_yt_fallback_and_uncut_resolve_via_isolated_yt_stream_cache_keys() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let (_guard, root) = crate::test_core_lock().await;
+        let iso = root.join(format!("playback-yt-iso-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&iso).unwrap();
+        let (core, _rx) = PlayerCore::start_with_options(crate::PlayerCoreOptions {
+            bus_suffix: Some("noctune_playback_yt_test".into()),
+            headless_audio: true,
+            isolated_dir: Some(iso.clone()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        assert!(core.client().is_none(), "test runs in guest mode without YM login");
+
+        // Serve a tiny dummy m4a payload over loopback to populate StreamCache under yt:<vid>
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let payload = b"DUMMY_M4A_BYTES_0123456789";
+            for _ in 0..4 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload.len()
+                );
+                let _ = sock.write_all(hdr.as_bytes()).await;
+                let _ = sock.write_all(payload).await;
+            }
+        });
+
+        let url = format!("http://{addr}/stream.m4a");
+        for vid in ["guestVid1", "fbVid1", "uncutVid1"] {
+            let key = crate::stream_cache::yt_stream_cache_key(vid);
+            core.stream_cache
+                .download_to_cache_routed(
+                    None,
+                    None,
+                    &[],
+                    &key,
+                    AudioQuality::High,
+                    &url,
+                    None,
+                    "m4a",
+                    &|| false,
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+        srv.abort();
+
+        // 1. Guest YT playback works with no YM auth
+        let yt_track = Track::from_youtube(
+            "guestVid1",
+            "Guest Song".into(),
+            Vec::new(),
+            None,
+            180_000,
+            None,
+            false,
+        );
+        let (req_yt, badge_yt, unc_yt) = core.resolve_track_request(&yt_track, true).await.unwrap();
+        assert_eq!(req_yt.track_id, "yt:guestVid1");
+        assert_eq!(req_yt.r128_peak, None);
+        assert_eq!(infer_playback_origin(&yt_track, &badge_yt, unc_yt.as_deref()), PlaybackOrigin::Yt);
+
+        // 2. Auto-Fallback resolves unavailable YM track via canonical Fallback link & yt:<vid> cache key
+        let ym_blocked = Track {
+            id: "555001".into(),
+            title: "Blocked Song".into(),
+            available: false,
+            artists: vec![noctune_api::Artist {
+                id: "1".into(),
+                name: "Artist".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        core.cache
+            .upsert_canonical_link(&CanonicalTrackLink {
+                ym_track_id: "555001".into(),
+                yt_video_id: "fbVid1".into(),
+                isrc: None,
+                norm_artist: "artist".into(),
+                norm_title: "blocked song".into(),
+                ym_duration_ms: 180_000,
+                yt_duration_ms: 180_000,
+                link_kind: CanonicalLinkKind::Fallback,
+                yt_codec: Some("aac".into()),
+                yt_bitrate_kbps: Some(256),
+                updated_at: 1,
+            })
+            .unwrap();
+        assert!(core.stream_cache.get_any_fallback("555001").is_none());
+        let (req_fb, badge_fb, unc_fb) = core.resolve_track_request(&ym_blocked, true).await.unwrap();
+        assert_eq!(req_fb.track_id, "555001");
+        assert_eq!(req_fb.r128_peak, None);
+        assert_eq!(badge_fb, "YT FALLBACK");
+        assert_eq!(unc_fb.as_deref(), Some("YT FALLBACK"));
+        assert_eq!(
+            infer_playback_origin(&ym_blocked, &badge_fb, unc_fb.as_deref()),
+            PlaybackOrigin::YtFallback
+        );
+        // Disabling auto_fallback must NOT replay YT audio cached under ym_track_id
+        core.set_yt_auto_fallback(false);
+        assert!(core.resolve_track_request(&ym_blocked, true).await.is_err());
+
+        // 3. Intact YM track NEVER triggers YT Uncut; clean YM track DOES when uncensor + auto_uncensor are on
+        let ym_intact = Track {
+            id: "555002".into(),
+            title: "Intact Song".into(),
+            available: true,
+            ..Default::default()
+        };
+        assert!(!crate::uncensor::should_trigger_yt_uncensor(
+            true,
+            true,
+            true,
+            &ym_intact,
+            None
+        ));
+
+        let ym_clean = Track {
+            id: "555003".into(),
+            title: "Clean Song (Clean)".into(),
+            available: true,
+            content_warning: Some("clean".into()),
+            ..Default::default()
+        };
+        core.cache
+            .upsert_canonical_link(&CanonicalTrackLink {
+                ym_track_id: "555003".into(),
+                yt_video_id: "uncutVid1".into(),
+                isrc: None,
+                norm_artist: "artist".into(),
+                norm_title: "clean song".into(),
+                ym_duration_ms: 180_000,
+                yt_duration_ms: 180_000,
+                link_kind: CanonicalLinkKind::Uncut,
+                yt_codec: Some("aac".into()),
+                yt_bitrate_kbps: Some(256),
+                updated_at: 1,
+            })
+            .unwrap();
+        let (req_uc, badge_uc, unc_uc) = core
+            .resolve_yt_uncut_for_track(&ym_clean, true, None)
+            .await
+            .unwrap();
+        assert_eq!(req_uc.track_id, "555003");
+        assert_eq!(req_uc.r128_peak, None);
+        assert_eq!(badge_uc, "YT UNCUT");
+        assert_eq!(unc_uc.as_deref(), Some("YT UNCUT"));
+        assert_eq!(
+            infer_playback_origin(&ym_clean, &badge_uc, unc_uc.as_deref()),
+            PlaybackOrigin::YtUncut
+        );
+
+        // 4. StreamCache hit preserves persisted r128_lufs sidecar for YT tracks
+        let yt_key_lufs = crate::stream_cache::yt_stream_cache_key("guestVid1");
+        core.stream_cache
+            .set_entry_r128_lufs(&yt_key_lufs, AudioQuality::High, Some(-11.4));
+        let (req_yt_lufs, _, _) = core.resolve_track_request(&yt_track, true).await.unwrap();
+        assert_eq!(req_yt_lufs.r128_lufs, Some(-11.4));
+
+        // 5. Stale cached Fallback & Uncut links that fail resolution are invalidated and fall through
+        core.set_yt_proxy("http://127.0.0.1:9".into());
+        let dead_fb_track = Track {
+            id: "555004".into(),
+            title: String::new(),
+            available: false,
+            ..Default::default()
+        };
+        core.cache
+            .upsert_canonical_link(&CanonicalTrackLink {
+                ym_track_id: "555004".into(),
+                yt_video_id: "deadVid999".into(),
+                isrc: None,
+                norm_artist: "artist".into(),
+                norm_title: "dead song".into(),
+                ym_duration_ms: 180_000,
+                yt_duration_ms: 180_000,
+                link_kind: CanonicalLinkKind::Fallback,
+                yt_codec: None,
+                yt_bitrate_kbps: None,
+                updated_at: 1,
+            })
+            .unwrap();
+        assert!(core
+            .resolve_yt_fallback_for_track(&dead_fb_track, true, None)
+            .await
+            .is_err());
+        assert!(core
+            .cache
+            .get_canonical_link_for_ym("555004", Some(CanonicalLinkKind::Fallback))
+            .is_none());
+
+        let dead_uncut_track = Track {
+            id: "555005".into(),
+            title: String::new(),
+            available: true,
+            content_warning: Some("clean".into()),
+            ..Default::default()
+        };
+        core.cache
+            .upsert_canonical_link(&CanonicalTrackLink {
+                ym_track_id: "555005".into(),
+                yt_video_id: "deadUncut999".into(),
+                isrc: None,
+                norm_artist: "artist".into(),
+                norm_title: "dead uncut".into(),
+                ym_duration_ms: 180_000,
+                yt_duration_ms: 180_000,
+                link_kind: CanonicalLinkKind::Uncut,
+                yt_codec: None,
+                yt_bitrate_kbps: None,
+                updated_at: 1,
+            })
+            .unwrap();
+        assert!(core
+            .resolve_yt_uncut_for_track(&dead_uncut_track, true, None)
+            .await
+            .is_err());
+        assert!(core
+            .cache
+            .get_canonical_link_for_ym("555005", Some(CanonicalLinkKind::Uncut))
+            .is_none());
+
+        let _ = std::fs::remove_dir_all(&iso);
     }
 }

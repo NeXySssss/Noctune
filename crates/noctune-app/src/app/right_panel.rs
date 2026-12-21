@@ -1,3 +1,4 @@
+use super::liquid_glass_views::lg_secondary_ink;
 use super::types::*;
 use super::NoctuneApp;
 use crate::icons::{icon, Icon};
@@ -107,6 +108,53 @@ impl NoctuneApp {
         } else {
             self.right_tab
         };
+        let header = self.render_right_panel_header(effective_tab, mode, cx);
+        let body = self.render_right_panel_body(effective_tab, mode, cx);
+
+        let slide = theme::smoothstep(self.right_width_anim);
+        let (_, _, width) = self.effective_pane_widths();
+
+        let show_mini_player = matches!(
+            mode,
+            noctune_cache::LayoutMode::RightPlayer | noctune_cache::LayoutMode::MobileHub
+        ) && effective_tab != RightTab::NowPlaying;
+        let show_mobile_tabs = mode == noctune_cache::LayoutMode::MobileHub;
+
+        let snow = self.snow_visible;
+        div()
+            .relative()
+            .w(px(width))
+            .flex_shrink_0()
+            .h_full()
+            .opacity(slide)
+            .child(
+                div()
+                    .size_full()
+                    .rounded(px(10.))
+                    .bg(theme::bg_island())
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .when_some(header, |d, h| d.child(h))
+                    .child(body)
+                    .when(show_mini_player, |d| {
+                        d.child(self.render_mobile_mini_player(cx))
+                    })
+                    .when(show_mobile_tabs, |d| {
+                        d.child(self.render_mobile_bottom_tabs(cx))
+                    }),
+            )
+            .when(snow && slide > 0.15, |d| {
+                d.child(crate::snow::render_snow_cap(71, 8.5, 10.0))
+            })
+    }
+
+    pub(super) fn render_right_panel_header(
+        &self,
+        effective_tab: RightTab,
+        mode: noctune_cache::LayoutMode,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::Div> {
         let tab_btn = |id: &'static str, label: &'static str, t: RightTab, seg: bool, cx: &mut Context<Self>| {
             let active = effective_tab == t;
             div()
@@ -137,7 +185,7 @@ impl NoctuneApp {
                 .child(div().min_w_0().max_w_full().truncate().child(label))
         };
 
-        let header: Option<gpui::Div> = match mode {
+        match mode {
             noctune_cache::LayoutMode::Classic => Some(
                 div()
                     .flex()
@@ -174,6 +222,92 @@ impl NoctuneApp {
                             .child(icon(Icon::Close, 14.0, theme::text_secondary())),
                     ),
             ),
+            noctune_cache::LayoutMode::LiquidGlass => {
+                let glass_tab = |id: &'static str, label: &'static str, t: RightTab, cx: &mut Context<Self>| {
+                    let active = effective_tab == t;
+                    div()
+                        .id(id)
+                        .flex_1()
+                        .min_w_0()
+                        .h(self.spx(28.))
+                        .px_1p5()
+                        .rounded(px(11.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .text_xs()
+                        .font_weight(if active {
+                            FontWeight::BOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
+                        .bg(if active {
+                            theme::white()
+                        } else {
+                            rgba(0x00000000).into()
+                        })
+                        .text_color(if active {
+                            theme::text_dark()
+                        } else {
+                            theme::text_secondary()
+                        })
+                        .hover(move |s| {
+                            if active {
+                                s.bg(theme::white())
+                            } else {
+                                s.bg(rgba(0xffffff14)).text_color(theme::white())
+                            }
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.switch_right_tab(t, cx);
+                        }))
+                        .child(div().min_w_0().max_w_full().truncate().child(label))
+                };
+                Some(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .px_3()
+                        .pt_3()
+                        .pb_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .p(px(3.))
+                                .rounded(px(14.))
+                                .bg(rgba(0x00000038))
+                                .flex()
+                                .items_center()
+                                .gap_0p5()
+                                .child(glass_tab("rt_np", "Сейчас", RightTab::NowPlaying, cx))
+                                .child(glass_tab("rt_q", "Очередь", RightTab::Queue, cx))
+                                .child(glass_tab("rt_l", "Текст", RightTab::Lyrics, cx))
+                                .child(glass_tab("rt_eq", "EQ", RightTab::Eq, cx)),
+                        )
+                        .child(
+                            div()
+                                .id("rt_close")
+                                .size(self.spx(28.))
+                                .flex_shrink_0()
+                                .rounded_full()
+                                .bg(rgba(0xffffff12))
+                                .hover(|s| s.bg(rgba(0xffffff22)))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.right_open = false;
+                                    cx.notify();
+                                }))
+                                .child(icon(Icon::Close, 13.0, theme::text_secondary())),
+                        ),
+                )
+            }
             noctune_cache::LayoutMode::RightPlayer => Some(
                 div()
                     .flex()
@@ -246,6 +380,19 @@ impl NoctuneApp {
                         ),
                 ),
             },
+        }
+    }
+
+    pub(super) fn render_right_panel_body(
+        &self,
+        effective_tab: RightTab,
+        mode: noctune_cache::LayoutMode,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let muted_ink = if self.is_liquid_glass() {
+            lg_secondary_ink()
+        } else {
+            theme::text_muted()
         };
 
         let content: gpui::Div = match effective_tab {
@@ -309,12 +456,12 @@ impl NoctuneApp {
                                         .text_color(if modified {
                                             theme::accent_gold()
                                         } else {
-                                            theme::text_muted()
+                                            muted_ink
                                         })
                                         .child(summary)
                                         .child(
                                             div()
-                                                .text_color(theme::text_muted())
+                                                .text_color(muted_ink)
                                                 .child(if expanded { "▴" } else { "▾" }),
                                         ),
                                 ),
@@ -537,14 +684,20 @@ impl NoctuneApp {
                     .px_4()
                     .when(mode == noctune_cache::LayoutMode::MobileHub, |d| d.pt_3())
                     .pb_4();
-                if mode != noctune_cache::LayoutMode::Classic {
+                if matches!(
+                    mode,
+                    noctune_cache::LayoutMode::RightPlayer | noctune_cache::LayoutMode::MobileHub
+                ) {
                     col = col.child(self.render_mobile_player_section(
                         mode == noctune_cache::LayoutMode::MobileHub,
                         cx,
                     ));
                 }
                 if let Some(ref cur) = self.ui.current_track {
-                    if mode == noctune_cache::LayoutMode::Classic {
+                    if matches!(
+                        mode,
+                        noctune_cache::LayoutMode::Classic | noctune_cache::LayoutMode::LiquidGlass
+                    ) {
                         let liked = self.ui.liked_ids.contains(&cur.id);
                         let tr_like = cur.clone();
                         let (_, _, eff_rp_w) = self.effective_pane_widths();
@@ -552,6 +705,11 @@ impl NoctuneApp {
                         let np_cover = (inner_w / self.ui_scale)
                             .min(320.0)
                             .max(96.0 / self.ui_scale);
+                        let np_origin_pill = origin_badge_for_track(
+                            cur,
+                            Some(cur.id.as_str()),
+                            self.ui.current_playback_origin,
+                        );
                         let np_album_id = cur
                             .albums
                             .first()
@@ -636,24 +794,40 @@ impl NoctuneApp {
                                             )
                                             .child(
                                                 div()
-                                                    .id("np_track_title")
-                                                    .truncate()
-                                                    .text_lg()
-                                                    .font_weight(FontWeight::BOLD)
-                                                    .text_color(theme::white())
-                                                    .when_some(np_album_id, |d, aid| {
-                                                        d.cursor_pointer()
-                                                            .hover(|s| s.underline())
-                                                            .on_click(cx.listener(
-                                                                move |this, _, _, cx| {
-                                                                    this.navigate(
-                                                                        Page::Album(aid.clone()),
-                                                                        cx,
-                                                                    );
-                                                                },
-                                                            ))
-                                                    })
-                                                    .child(cur.display_title()),
+                                                    .w_full()
+                                                    .min_w_0()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_1p5()
+                                                    .child(
+                                                        div()
+                                                            .id("np_track_title")
+                                                            .min_w_0()
+                                                            .truncate()
+                                                            .text_lg()
+                                                            .font_weight(FontWeight::BOLD)
+                                                            .text_color(theme::white())
+                                                            .when_some(np_album_id, |d, aid| {
+                                                                d.cursor_pointer()
+                                                                    .hover(|s| s.underline())
+                                                                    .on_click(cx.listener(
+                                                                        move |this, _, _, cx| {
+                                                                            this.navigate(
+                                                                                Page::Album(aid.clone()),
+                                                                                cx,
+                                                                            );
+                                                                        },
+                                                                    ))
+                                                            })
+                                                            .child(cur.display_title()),
+                                                    )
+                                                    .when_some(np_origin_pill, |d, (lbl, is_yt)| {
+                                                        d.child(self.render_source_pill(
+                                                            lbl,
+                                                            is_yt,
+                                                            lbl == "FLAC",
+                                                        ))
+                                                    }),
                                             )
                                             .child(np_artists_row),
                                     )
@@ -685,7 +859,11 @@ impl NoctuneApp {
                                                         },
                                                         18.0,
                                                         if liked {
-                                                            theme::heart_red()
+                                                            if self.is_liquid_glass() {
+                                                                theme::lg_heart_ink()
+                                                            } else {
+                                                                theme::heart_red()
+                                                            }
                                                         } else {
                                                             theme::text_secondary()
                                                         },
@@ -748,7 +926,11 @@ impl NoctuneApp {
                         } else {
                             meta_parts.join(" · ")
                         };
-                        let classic_wave_btns = mode == noctune_cache::LayoutMode::Classic;
+                        let classic_wave_btns = matches!(
+                            mode,
+                            noctune_cache::LayoutMode::Classic
+                                | noctune_cache::LayoutMode::LiquidGlass
+                        );
                         col = col.child(
                             div()
                                 .p_3()
@@ -858,7 +1040,11 @@ impl NoctuneApp {
                                 ),
                         );
                     } else if !self.ui.wave_generative_active
-                        && mode == noctune_cache::LayoutMode::Classic
+                        && matches!(
+                            mode,
+                            noctune_cache::LayoutMode::Classic
+                                | noctune_cache::LayoutMode::LiquidGlass
+                        )
                     {
                         col = col.child(
                             div()
@@ -940,7 +1126,7 @@ impl NoctuneApp {
                                             if filled {
                                                 theme::accent_gold()
                                             } else {
-                                                theme::text_muted()
+                                                muted_ink
                                             },
                                         )),
                                 );
@@ -972,7 +1158,7 @@ impl NoctuneApp {
                                                 s.bg(rgba(0xffffff1a)).text_color(theme::white())
                                             })
                                             .cursor_pointer()
-                                            .text_color(theme::text_muted())
+                                            .text_color(muted_ink)
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.core.remove_track_tag(&tid, &t_val);
                                                 if let Some(list) =
@@ -1061,7 +1247,7 @@ impl NoctuneApp {
                                             })
                                             .cursor_pointer()
                                             .text_xs()
-                                            .text_color(theme::text_muted())
+                                            .text_color(muted_ink)
                                             .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                                 cx.stop_propagation();
                                             })
@@ -1113,7 +1299,7 @@ impl NoctuneApp {
                                                             .whitespace_nowrap()
                                                             .text_xs()
                                                             .font_weight(FontWeight::MEDIUM)
-                                                            .text_color(theme::text_muted())
+                                                            .text_color(muted_ink)
                                                             .hover(|s| {
                                                                 s.text_color(theme::accent_gold())
                                                             })
@@ -1160,7 +1346,7 @@ impl NoctuneApp {
                                                                 icon(
                                                                     Icon::Bookmark,
                                                                     self.s(13.5),
-                                                                    theme::text_muted(),
+                                                                    muted_ink,
                                                                 )
                                                                 .group_hover("np_bm", |s| {
                                                                     s.text_color(
@@ -1224,7 +1410,7 @@ impl NoctuneApp {
                                             div()
                                                 .whitespace_nowrap()
                                                 .text_size(px(11.0))
-                                                .text_color(theme::text_muted())
+                                                .text_color(muted_ink)
                                                 .child(txt),
                                         )
                                     }),
@@ -1234,7 +1420,7 @@ impl NoctuneApp {
                             credits_section = credits_section.child(
                                 div()
                                     .text_xs()
-                                    .text_color(theme::text_muted())
+                                    .text_color(muted_ink)
                                     .child("Загружаю сведения…"),
                             );
                         } else if credits_loaded {
@@ -1242,7 +1428,7 @@ impl NoctuneApp {
                                 credits_section = credits_section.child(
                                     div()
                                         .text_xs()
-                                        .text_color(theme::text_muted())
+                                        .text_color(muted_ink)
                                         .child("Сведения об авторах отсутствуют"),
                                 );
                             } else {
@@ -1259,7 +1445,7 @@ impl NoctuneApp {
                                             .child(
                                                 div()
                                                     .text_size(px(10.5))
-                                                    .text_color(theme::text_muted())
+                                                    .text_color(muted_ink)
                                                     .child(item.title.clone()),
                                             )
                                             .child(
@@ -1280,7 +1466,7 @@ impl NoctuneApp {
                                     .cursor_pointer()
                                     .whitespace_nowrap()
                                     .text_xs()
-                                    .text_color(theme::text_muted())
+                                    .text_color(muted_ink)
                                     .hover(|s| s.text_color(theme::white()))
                                     .active(|s| s.opacity(0.75))
                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -1317,6 +1503,11 @@ impl NoctuneApp {
                         };
                     if let Some((next_idx, next_tr, next_heading)) = next_entry {
                         let next_tr_rmb = next_tr.clone();
+                        let next_origin_pill = origin_badge_for_track(
+                            next_tr,
+                            Some(cur.id.as_str()),
+                            self.ui.current_playback_origin,
+                        );
                         col = col.child(
                             div()
                                 .p_3()
@@ -1391,12 +1582,30 @@ impl NoctuneApp {
                                                 .flex_col()
                                                 .child(
                                                     div()
+                                                        .w_full()
                                                         .min_w_0()
-                                                        .truncate()
-                                                        .text_xs()
-                                                        .font_weight(FontWeight::SEMIBOLD)
-                                                        .text_color(theme::white())
-                                                        .child(next_tr.display_title()),
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap_1()
+                                                        .child(
+                                                            div()
+                                                                .min_w_0()
+                                                                .truncate()
+                                                                .text_xs()
+                                                                .font_weight(FontWeight::SEMIBOLD)
+                                                                .text_color(theme::white())
+                                                                .child(next_tr.display_title()),
+                                                        )
+                                                        .when_some(
+                                                            next_origin_pill,
+                                                            |d, (lbl, is_yt)| {
+                                                                d.child(self.render_source_pill(
+                                                                    lbl,
+                                                                    is_yt,
+                                                                    lbl == "FLAC",
+                                                                ))
+                                                            },
+                                                        ),
                                                 )
                                                 .child(
                                                     div()
@@ -1411,7 +1620,10 @@ impl NoctuneApp {
                         );
                     }
                 } else {
-                    if mode == noctune_cache::LayoutMode::Classic {
+                    if matches!(
+                        mode,
+                        noctune_cache::LayoutMode::Classic | noctune_cache::LayoutMode::LiquidGlass
+                    ) {
                         col = col.child(
                             div()
                                 .py_12()
@@ -1694,7 +1906,7 @@ impl NoctuneApp {
                                     .min_w_0()
                                     .truncate()
                                     .text_size(px(10.5))
-                                    .text_color(theme::text_muted())
+                                    .text_color(muted_ink)
                                     .child(dj_cfg_summary),
                             ),
                     );
@@ -1848,7 +2060,7 @@ impl NoctuneApp {
                                 .text_color(if dj_bm {
                                     theme::accent_gold()
                                 } else {
-                                    theme::text_muted()
+                                    muted_ink
                                 })
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     let next_bm = !this.ui.dj_beatmatch;
@@ -1961,7 +2173,7 @@ impl NoctuneApp {
                                 .pb_0p5()
                                 .truncate()
                                 .text_size(px(11.0))
-                                .text_color(theme::text_muted())
+                                .text_color(muted_ink)
                                 .child(format!("Осталось {dur_text} · до {finish_at}")),
                         )
                     })
@@ -2123,6 +2335,11 @@ impl NoctuneApp {
                     let is_blocked_ym = self.is_track_blocked_by_ym(tr);
                     let is_blocked = !cur && noctune_core::PlayerCore::is_track_blocked_in_state(&self.ui, tr);
                     let is_ai = self.ui.ai_injected_ids.contains(&tr.id);
+                    let q_source_pill = origin_badge_for_track(
+                        tr,
+                        self.ui.current_track.as_ref().map(|t| t.id.as_str()),
+                        self.ui.current_playback_origin,
+                    );
                     let row_grp = SharedString::from(format!("qrow_g_{i}"));
                     let dj_cells = self
                         .ui
@@ -2180,7 +2397,7 @@ impl NoctuneApp {
                                             cx.notify();
                                         }
                                     }))
-                                    .child(icon(Icon::Close, self.s(12.0), theme::text_muted())),
+                                    .child(icon(Icon::Close, self.s(12.0), muted_ink)),
                             )
                         });
 
@@ -2281,7 +2498,7 @@ impl NoctuneApp {
                                                     .justify_center()
                                                     .text_xs()
                                                     .font_weight(FontWeight::BOLD)
-                                                    .text_color(theme::text_muted())
+                                                    .text_color(muted_ink)
                                                     .on_mouse_down(
                                                         MouseButton::Left,
                                                         |_, _, cx| cx.stop_propagation(),
@@ -2322,7 +2539,7 @@ impl NoctuneApp {
                                                     .justify_center()
                                                     .text_xs()
                                                     .font_weight(FontWeight::BOLD)
-                                                    .text_color(theme::text_muted())
+                                                    .text_color(muted_ink)
                                                     .on_mouse_down(
                                                         MouseButton::Left,
                                                         |_, _, cx| cx.stop_propagation(),
@@ -2423,13 +2640,16 @@ impl NoctuneApp {
                                                     .gap_1()
                                                     .child(
                                                         div()
-                                                            .flex_1()
                                                             .min_w_0()
                                                             .truncate()
                                                             .text_xs()
                                                             .font_weight(FontWeight::SEMIBOLD)
                                                             .text_color(if is_blocked_ym {
-                                                                theme::danger_red()
+                                                                if self.is_liquid_glass() {
+                                                                    theme::lg_danger_ink()
+                                                                } else {
+                                                                    theme::danger_red()
+                                                                }
                                                             } else if cur {
                                                                 theme::accent_gold()
                                                             } else {
@@ -2437,6 +2657,13 @@ impl NoctuneApp {
                                                             })
                                                             .child(tr.display_title()),
                                                     )
+                                                    .when_some(q_source_pill, |d, (lbl, is_yt)| {
+                                                        d.child(self.render_source_pill(
+                                                            lbl,
+                                                            is_yt,
+                                                            lbl == "FLAC",
+                                                        ))
+                                                    })
                                                     .when(is_blocked_ym, |d| {
                                                         d.child(self.blocked_track_badge())
                                                     })
@@ -2572,7 +2799,7 @@ impl NoctuneApp {
                                     .bg(if eq.enabled {
                                         col
                                     } else {
-                                        theme::text_muted()
+                                        muted_ink
                                     }),
                             ),
                     );
@@ -2624,7 +2851,7 @@ impl NoctuneApp {
                             .text_color(if eq.preamp_db.abs() > 0.1 {
                                 theme::white()
                             } else {
-                                theme::text_muted()
+                                muted_ink
                             })
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.confirm_reset_eq = false;
@@ -2694,7 +2921,7 @@ impl NoctuneApp {
                                     } else if db < -0.1 {
                                         rgb(0x4ea8ff).into()
                                     } else {
-                                        theme::text_muted()
+                                        muted_ink
                                     })
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.confirm_reset_eq = false;
@@ -2809,7 +3036,7 @@ impl NoctuneApp {
                                 div()
                                     .text_size(px(10.5))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme::text_muted())
+                                    .text_color(muted_ink)
                                     .child("Кривая EQ"),
                             )
                             .child(curve_bars),
@@ -2820,14 +3047,11 @@ impl NoctuneApp {
             }
         };
 
-        let slide = theme::smoothstep(self.right_width_anim);
         let tab_fade = 0.45 + 0.55 * theme::smoothstep(self.right_tab_anim);
-        let (_, _, width) = self.effective_pane_widths();
 
-        let body: gpui::AnyElement =
-            if mode == noctune_cache::LayoutMode::MobileHub && effective_tab == RightTab::Library {
-                self.render_library_panel(true, cx).into_any_element()
-            } else if effective_tab == RightTab::Lyrics {
+        if mode == noctune_cache::LayoutMode::MobileHub && effective_tab == RightTab::Library {
+            self.render_library_panel(true, cx).into_any_element()
+        } else if effective_tab == RightTab::Lyrics {
             let show_translate = self.ui.settings.modules.lyrics_plus;
             let show_pip = self.ui.settings.modules.pip_lyrics;
             let translate_active = self.lyrics_translate_enabled || self.lyrics_translating;
@@ -2966,7 +3190,7 @@ impl NoctuneApp {
                                                 .text_color(if translate_active {
                                                     theme::accent_gold()
                                                 } else {
-                                                    theme::text_muted()
+                                                    muted_ink
                                                 })
                                                 .when(translate_active, |d| d.underline())
                                                 .hover(|s| {
@@ -2995,7 +3219,7 @@ impl NoctuneApp {
                                                 .text_color(if pip_active {
                                                     theme::accent_gold()
                                                 } else {
-                                                    theme::text_muted()
+                                                    muted_ink
                                                 })
                                                 .when(pip_active, |d| d.underline())
                                                 .hover(|s| {
@@ -3038,39 +3262,7 @@ impl NoctuneApp {
                         .child(content),
                 )
                 .into_any_element()
-        };
-
-        let show_mini_player = mode != noctune_cache::LayoutMode::Classic
-            && effective_tab != RightTab::NowPlaying;
-        let show_mobile_tabs = mode == noctune_cache::LayoutMode::MobileHub;
-
-        let snow = self.snow_visible;
-        div()
-            .relative()
-            .w(px(width))
-            .flex_shrink_0()
-            .h_full()
-            .opacity(slide)
-            .child(
-                div()
-                    .size_full()
-                    .rounded(px(10.))
-                    .bg(theme::bg_island())
-                    .flex()
-                    .flex_col()
-                    .overflow_hidden()
-                    .when_some(header, |d, h| d.child(h))
-                    .child(body)
-                    .when(show_mini_player, |d| {
-                        d.child(self.render_mobile_mini_player(cx))
-                    })
-                    .when(show_mobile_tabs, |d| {
-                        d.child(self.render_mobile_bottom_tabs(cx))
-                    }),
-            )
-            .when(snow && slide > 0.15, |d| {
-                d.child(crate::snow::render_snow_cap(71, 8.5, 10.0))
-            })
+        }
     }
 
 }

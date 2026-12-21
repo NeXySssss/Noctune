@@ -1,18 +1,23 @@
 use noctune_api::AudioQuality;
-use noctune_cache::{ConnectConfig, ConnectRelayMode, ConnectSecretsBlob, StoredDeviceIdentity};
+use noctune_cache::{
+    CanonicalLinkKind, CanonicalTrackLink, ConnectConfig, ConnectRelayMode, ConnectSecretsBlob,
+    StoredDeviceIdentity,
+};
 use noctune_connect_proto::{
     DeviceIdentity, DeviceKind, RoomIdentity, RoomManifest, TrustedDeviceEntry,
     encode_connect_pairing_uri,
 };
 use noctune_core::{
-    ConnectEngine, ConnectEngineEvent, ConnectEngineOptions, PlayerCore, PlayerCoreConnectOverride,
-    PlayerCoreOptions,
+    ConnectEngine, ConnectEngineEvent, ConnectEngineOptions, PlaybackOrigin, PlayerCore,
+    PlayerCoreConnectOverride, PlayerCoreOptions,
 };
 use noctune_relay::{RelayConfig, RelayHandle, spawn_relay};
 use noctune_speaker::{
-    PairOptions, PairSource, ResolvedRunConfig, SpeakerDaemon, SpeakerDaemonOptions,
-    SpeakerQuality, SpeakerRelayMode, SpeakerUncensorMode, pair_speaker,
+    PairOptions, PairSource, ResolvedRunConfig, RunCliOverrides, SpeakerDaemon,
+    SpeakerDaemonOptions, SpeakerQuality, SpeakerRelayMode, SpeakerTomlConfig,
+    SpeakerUncensorMode, pair_speaker,
 };
+use noctune_ytmusic::{YtTransportStatus, derive_yt_gateway_token};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -1221,5 +1226,418 @@ async fn controller_uncensor_policy_inherited_over_connect_and_respects_force_of
     spk_off_core.shutdown_gracefully().await;
     peer_core.shutdown_gracefully().await;
     http_task.abort();
+    relay.shutdown().await;
+}
+
+fn reserve_ephemeral_port() -> u16 {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+    listener.local_addr().expect("ephemeral local_addr").port()
+}
+
+async fn send_raw_http_get(addr: &str, path_and_query: &str, bearer: Option<&str>) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let mut stream = tokio::net::TcpStream::connect(addr)
+        .await
+        .expect("connect to speaker LAN gateway");
+    let auth_hdr = match bearer {
+        Some(tok) => format!("Authorization: Bearer {tok}\r\n"),
+        None => String::new(),
+    };
+    let req = format!(
+        "GET {path_and_query} HTTP/1.1\r\nHost: {addr}\r\n{auth_hdr}Connection: close\r\n\r\n"
+    );
+    stream
+        .write_all(req.as_bytes())
+        .await
+        .expect("write HTTP request");
+    let mut buf = Vec::new();
+    stream
+        .read_to_end(&mut buf)
+        .await
+        .expect("read HTTP response");
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+#[tokio::test]
+async fn yt_proxy_lan_gateway_advertisement_and_hybrid_queue_playback() {
+    let dir = TempDirGuard::new("noctune-e2e-yt");
+    let wav_path = dir.path().join("hybrid_tone.wav");
+    write_test_wav(&wav_path, 6.0);
+    let wav_bytes = std::fs::read(&wav_path).expect("read test wav");
+
+    let closed_proxy_port = reserve_ephemeral_port();
+    let gw_port = reserve_ephemeral_port();
+    let relay = spawn_test_relay().await;
+    let spk_dir = dir.path().join("speaker");
+    let spk_cfg_dir = spk_dir.join("config");
+    let spk_stream_cache_dir = spk_dir.join("stream_cache");
+    std::fs::create_dir_all(&spk_cfg_dir).expect("spk cfg dir");
+    std::fs::create_dir_all(&spk_stream_cache_dir).expect("spk stream cache dir");
+
+    // 1. Verify TOML + CLI parsing, socks5:// -> socks5h:// upgrade, and LAN gateway options
+    let toml_path = dir.path().join("speaker.toml");
+    std::fs::write(
+        &toml_path,
+        format!(
+            "name = \"YT Kitchen Speaker\"\nyt_proxy = \"socks5://127.0.0.1:{closed_proxy_port}\"\nyt_lan_gateway = true\nyt_lan_gateway_port = {gw_port}\n"
+        ),
+    )
+    .expect("write speaker toml");
+    let toml_cfg = SpeakerTomlConfig::load_from_path(&toml_path).expect("load speaker toml");
+    let resolved = ResolvedRunConfig::resolve(
+        &toml_cfg,
+        &RunCliOverrides {
+            headless_audio: true,
+            cache_dir: Some(spk_stream_cache_dir.clone()),
+            relay_mode: Some(SpeakerRelayMode::Private),
+            relay_url: Some(relay.http_url().to_string()),
+            ..Default::default()
+        },
+    )
+    .expect("resolve yt speaker config");
+    assert_eq!(
+        resolved.yt_proxy.as_deref(),
+        Some(format!("socks5h://127.0.0.1:{closed_proxy_port}").as_str())
+    );
+    assert!(resolved.yt_lan_gateway);
+    assert_eq!(resolved.yt_lan_gateway_port, gw_port);
+
+    // 2. Provision Connect room with Desktop peer + Speaker
+    let room = RoomIdentity::generate().expect("room identity");
+    let peer_id_obj = DeviceIdentity::generate().expect("peer identity");
+    let spk_id_obj = DeviceIdentity::generate().expect("speaker identity");
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let peer_cert = room
+        .sign_device_cert(peer_id_obj.device_pk, now_ms)
+        .expect("peer cert");
+    let spk_cert = room
+        .sign_device_cert(spk_id_obj.device_pk, now_ms)
+        .expect("speaker cert");
+    let gk = room.initial_group_key().expect("group key");
+
+    let manifest = RoomManifest::new_signed(
+        &room,
+        vec![
+            TrustedDeviceEntry {
+                device_pk: peer_id_obj.device_pk,
+                device_name: "Control Desktop".into(),
+                device_kind: DeviceKind::Desktop,
+                cert: peer_cert.clone(),
+                added_at_ms: now_ms,
+            },
+            TrustedDeviceEntry {
+                device_pk: spk_id_obj.device_pk,
+                device_name: "YT Kitchen Speaker".into(),
+                device_kind: DeviceKind::Speaker,
+                cert: spk_cert.clone(),
+                added_at_ms: now_ms,
+            },
+        ],
+        now_ms,
+    )
+    .expect("room manifest");
+
+    let peer_dir = dir.path().join("peer");
+    std::fs::create_dir_all(&peer_dir).expect("peer dir");
+    let mut peer_secrets = ConnectSecretsBlob::default();
+    peer_secrets.device_identity = StoredDeviceIdentity::from_device_identity(&peer_id_obj);
+    peer_secrets.set_room_secret(room.room_secret());
+    peer_secrets.device_cert = Some(peer_cert);
+    peer_secrets.upsert_group_key(gk.key_epoch, &gk.key);
+    peer_secrets.room_manifest = Some(manifest.clone());
+
+    let (peer_core, _peer_rx) = PlayerCore::start_with_options(PlayerCoreOptions {
+        bus_suffix: Some(format!("peer_yt_{}", Uuid::new_v4().simple())),
+        enable_tray: false,
+        device_kind: Some(DeviceKind::Desktop),
+        headless_audio: true,
+        connect_override: Some(PlayerCoreConnectOverride {
+            config: ConnectConfig {
+                enabled: true,
+                relay_mode: ConnectRelayMode::Private,
+                private_relay_url: relay.http_url().to_string(),
+                device_name: "Control Desktop".into(),
+                device_id: peer_id_obj.device_id.clone(),
+                ..Default::default()
+            },
+            secrets: peer_secrets,
+            coordinator_pk_override: Some(relay.relay_pk()),
+            persist_to_disk: false,
+        }),
+        isolated_dir: Some(peer_dir),
+        ..Default::default()
+    })
+    .await
+    .expect("start peer core");
+
+    // Pre-populate YT stream cache files (`yt:<vid>`) so hybrid queue tests YT + Fallback + Manual
+    // cleanly without touching the public internet.
+    for vid in ["ytHybrid1", "fbHybrid1", "manHybrid1"] {
+        std::fs::write(
+            spk_stream_cache_dir.join(format!("yt_{vid}__high.wav")),
+            &wav_bytes,
+        )
+        .expect("write cached yt wav");
+    }
+
+    let mut spk_secrets = ConnectSecretsBlob::default();
+    spk_secrets.device_identity = StoredDeviceIdentity::from_device_identity(&spk_id_obj);
+    spk_secrets.set_room_secret(room.room_secret());
+    spk_secrets.device_cert = Some(spk_cert);
+    spk_secrets.upsert_group_key(gk.key_epoch, &gk.key);
+    spk_secrets.room_manifest = Some(manifest);
+    noctune_cache::save_connect_secrets_to_path(&spk_cfg_dir.join("connect_secrets.json"), &spk_secrets)
+        .expect("save spk secrets");
+    ConnectConfig {
+        enabled: true,
+        relay_mode: ConnectRelayMode::Private,
+        private_relay_url: relay.http_url().to_string(),
+        device_name: "YT Kitchen Speaker".into(),
+        device_id: spk_id_obj.device_id.clone(),
+        ..Default::default()
+    }
+    .save_to_path(&spk_cfg_dir.join("connect_config.json"))
+    .expect("save spk config");
+
+    let spk_daemon = SpeakerDaemon::start(SpeakerDaemonOptions {
+        config: resolved,
+        isolated_dir: Some(spk_dir.clone()),
+        coordinator_pk_override: Some(relay.relay_pk()),
+        allow_unauthenticated: true,
+        bus_suffix: Some(format!("spk_yt_{}", Uuid::new_v4().simple())),
+    })
+    .await
+    .expect("start YT-enabled speaker daemon");
+
+    let spk_core = Arc::clone(spk_daemon.core());
+    let spk_id = spk_core.connect_engine().self_device_id().to_string();
+
+    // Verify in-memory PlayerCoreOptions wiring without persisting settings.json
+    {
+        let st = spk_core.state.read();
+        assert_eq!(
+            st.settings.yt_music.proxy_url,
+            format!("socks5h://127.0.0.1:{closed_proxy_port}")
+        );
+        assert!(st.settings.yt_music.lan_gateway_host_enabled);
+        assert_eq!(st.settings.yt_music.lan_gateway_port, gw_port);
+        assert!(matches!(
+            st.yt_transport_status,
+            YtTransportStatus::Socks5 { .. }
+        ));
+    }
+    assert!(!spk_cfg_dir.join("settings.json").exists());
+
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let daemon_task = tokio::spawn(async move {
+        spk_daemon
+            .run_until_shutdown(async move {
+                let _ = shutdown_rx.await;
+            })
+            .await
+    });
+
+    // 3. Peer discovers Speaker's advertised DevicePresence.yt_gateway with DeviceKind::Speaker
+    wait_for_condition(
+        Duration::from_secs(6),
+        "peer sees speaker DevicePresence.yt_gateway with DeviceKind::Speaker",
+        || {
+            peer_core.connect_snapshot().devices.iter().any(|d| {
+                d.device_id == spk_id
+                    && d.online
+                    && d.device_kind == DeviceKind::Speaker
+                    && d.yt_gateway.as_ref().is_some_and(|gw| {
+                        gw.healthy
+                            && gw.device_kind == DeviceKind::Speaker
+                            && gw.egress == "socks5h"
+                            && (gw.lan_addrs.is_empty()
+                                || gw
+                                    .lan_addrs
+                                    .iter()
+                                    .any(|a| a.ends_with(&format!(":{gw_port}"))))
+                    })
+            })
+        },
+    )
+    .await;
+
+    // 4. Verify live YtLanGatewayServer hosted by Speaker enforces HKDF Bearer auth & YT allowlist
+    let gw_addr = format!("127.0.0.1:{gw_port}");
+    let health_resp = send_raw_http_get(&gw_addr, "/healthz", None).await;
+    assert!(
+        health_resp.starts_with("HTTP/1.1 200 OK"),
+        "expected 200 on /healthz, got: {health_resp}"
+    );
+    let unauth_resp = send_raw_http_get(
+        &gw_addr,
+        "/yt/proxy?url=https%3A%2F%2Fmusic.youtube.com%2F",
+        None,
+    )
+    .await;
+    assert!(
+        unauth_resp.starts_with("HTTP/1.1 401"),
+        "expected 401 without Bearer token, got: {unauth_resp}"
+    );
+    let token = derive_yt_gateway_token(&gk.key).expect("derive HKDF token");
+    let forbidden_resp = send_raw_http_get(
+        &gw_addr,
+        "/yt/proxy?url=https%3A%2F%2Fexample.com%2F",
+        Some(token.as_str()),
+    )
+    .await;
+    assert!(
+        forbidden_resp.starts_with("HTTP/1.1 403"),
+        "expected 403 for non-YouTube host, got: {forbidden_resp}"
+    );
+
+    // 5. Verify hybrid queue playback (YM + YT + YT FALLBACK + pinned YT) on SpeakerDaemon
+    spk_core.set_local_audio_override("ym-hybrid-1".into(), wav_path.display().to_string());
+    spk_core
+        .cache()
+        .upsert_canonical_link(&CanonicalTrackLink {
+            ym_track_id: "ym-fb-hybrid-1".into(),
+            yt_video_id: "fbHybrid1".into(),
+            isrc: None,
+            norm_artist: "artist".into(),
+            norm_title: "blocked song".into(),
+            ym_duration_ms: 6000,
+            yt_duration_ms: 6000,
+            link_kind: CanonicalLinkKind::Fallback,
+            yt_codec: Some("aac".into()),
+            yt_bitrate_kbps: Some(256),
+            updated_at: 1,
+        })
+        .expect("upsert fallback link");
+    spk_core
+        .cache()
+        .upsert_canonical_link(&CanonicalTrackLink {
+            ym_track_id: "ym-man-hybrid-1".into(),
+            yt_video_id: "manHybrid1".into(),
+            isrc: None,
+            norm_artist: "artist".into(),
+            norm_title: "version song".into(),
+            ym_duration_ms: 6000,
+            yt_duration_ms: 6000,
+            link_kind: CanonicalLinkKind::Manual,
+            yt_codec: Some("aac".into()),
+            yt_bitrate_kbps: Some(256),
+            updated_at: 1,
+        })
+        .expect("upsert manual yt link");
+
+    let ym_track = noctune_api::Track {
+        id: "ym-hybrid-1".into(),
+        title: "YM Local Track".into(),
+        duration_ms: 6000,
+        available: true,
+        ..Default::default()
+    };
+    let yt_track = noctune_api::Track::from_youtube(
+        "ytHybrid1",
+        "YT Direct Track".into(),
+        vec![noctune_api::Artist {
+            id: "yt:art1".into(),
+            name: "YT Artist".into(),
+            ..Default::default()
+        }],
+        None,
+        6000,
+        None,
+        false,
+    );
+    let ym_fb_track = noctune_api::Track {
+        id: "ym-fb-hybrid-1".into(),
+        title: "Blocked YM Track".into(),
+        duration_ms: 6000,
+        available: false,
+        artists: vec![noctune_api::Artist {
+            id: "1".into(),
+            name: "Artist".into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let ym_man_track = noctune_api::Track {
+        id: "ym-man-hybrid-1".into(),
+        title: "Pinned Version YM Track".into(),
+        duration_ms: 6000,
+        available: true,
+        ..Default::default()
+    };
+
+    spk_core
+        .play_queue(
+            vec![ym_track, yt_track, ym_fb_track, ym_man_track],
+            0,
+            false,
+        )
+        .await;
+    wait_for_condition(
+        Duration::from_secs(5),
+        "speaker plays YM track in hybrid queue",
+        || {
+            let st = spk_core.state.read();
+            st.is_playing
+                && st.current_track.as_ref().map(|t| t.id.as_str()) == Some("ym-hybrid-1")
+                && st.current_playback_origin == PlaybackOrigin::YmFlac
+        },
+    )
+    .await;
+
+    spk_core.jump_to_queue_index(1).await;
+    wait_for_condition(
+        Duration::from_secs(5),
+        "speaker plays native YT track in hybrid queue",
+        || {
+            let st = spk_core.state.read();
+            st.is_playing
+                && st.current_track.as_ref().map(|t| t.id.as_str()) == Some("yt:ytHybrid1")
+                && st.current_playback_origin == PlaybackOrigin::Yt
+        },
+    )
+    .await;
+
+    spk_core.jump_to_queue_index(2).await;
+    wait_for_condition(
+        Duration::from_secs(5),
+        "speaker plays YT FALLBACK track in hybrid queue",
+        || {
+            let st = spk_core.state.read();
+            st.is_playing
+                && st.current_track.as_ref().map(|t| t.id.as_str()) == Some("ym-fb-hybrid-1")
+                && st.current_playback_origin == PlaybackOrigin::YtFallback
+                && st.current_track_uncensor_badge.as_deref() == Some("YT FALLBACK")
+        },
+    )
+    .await;
+
+    spk_core.jump_to_queue_index(3).await;
+    wait_for_condition(
+        Duration::from_secs(5),
+        "speaker plays pinned YT VERSION track in hybrid queue",
+        || {
+            let st = spk_core.state.read();
+            st.is_playing
+                && st.current_track.as_ref().map(|t| t.id.as_str()) == Some("ym-man-hybrid-1")
+                && st.current_playback_origin == PlaybackOrigin::Yt
+                && st.current_track_uncensor_badge.as_deref() == Some("YT VERSION")
+        },
+    )
+    .await;
+
+    // 6. Graceful shutdown tears down YtLanGatewayServer & Connect cleanly
+    let _ = shutdown_tx.send(());
+    daemon_task
+        .await
+        .expect("daemon task join")
+        .expect("daemon exits cleanly");
+
+    assert!(
+        tokio::net::TcpStream::connect(&gw_addr).await.is_err(),
+        "YT LAN gateway listener must stop on shutdown"
+    );
+
+    peer_core.shutdown_gracefully().await;
     relay.shutdown().await;
 }

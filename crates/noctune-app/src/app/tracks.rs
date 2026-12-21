@@ -1,3 +1,4 @@
+use super::liquid_glass_views::{lg_tabular_nums, LgViewTokens};
 use super::types::*;
 use super::NoctuneApp;
 use crate::icons::{icon, Icon};
@@ -629,12 +630,10 @@ impl NoctuneApp {
         } else {
             self.s(130.0)
         };
-        let is_cur = self
-            .ui
-            .current_track
-            .as_ref()
-            .map(|t| t.id == track.id)
-            .unwrap_or(false);
+        let active_id = self.ui.current_track.as_ref().map(|t| t.id.as_str());
+        let is_cur = active_id == Some(track.id.as_str());
+        let source_pill =
+            origin_badge_for_track(track, active_id, self.ui.current_playback_origin);
         let is_blocked_ym = self.is_track_blocked_by_ym(track);
         let is_hidden_trashbin = self.ui.settings.modules.trashbin
             && noctune_core::PlayerCore::is_track_blocked_in_state(&self.ui, track);
@@ -716,6 +715,8 @@ impl NoctuneApp {
             .text_xs()
             .text_color(if is_blocked_ym {
                 theme::with_alpha(red, 0.78)
+            } else if is_hidden_trashbin {
+                theme::text_muted()
             } else {
                 theme::text_secondary()
             });
@@ -797,6 +798,18 @@ impl NoctuneApp {
             );
         }
 
+        let is_lg = self.is_liquid_glass();
+        let row_r = if is_lg {
+            LgViewTokens::TRACK_ROW_RADIUS
+        } else {
+            6.0
+        };
+        let row_cover_r = if is_lg {
+            LgViewTokens::TRACK_ROW_COVER_RADIUS
+        } else {
+            5.0
+        };
+
         div()
             .id(SharedString::from(format!("tr_{}_{}", track.id, display_idx)))
             .w_full()
@@ -806,8 +819,11 @@ impl NoctuneApp {
             .items_center()
             .gap_3()
             .px_4()
-            .rounded(px(6.))
-            .when(is_hidden_trashbin, |d| d.opacity(0.45))
+            .rounded(px(row_r))
+            .when(
+                is_hidden_trashbin && !is_blocked_ym && !is_cur && !menu_open,
+                |d| d.bg(theme::with_alpha(theme::bg_recessed(), 0.65)),
+            )
             .when(is_blocked_ym, |d| {
                 d.bg(theme::with_alpha(red, 0.11))
                     .border_1()
@@ -866,6 +882,7 @@ impl NoctuneApp {
                         div()
                             .text_sm()
                             .whitespace_nowrap()
+                            .when(is_lg, |d| d.font_features(lg_tabular_nums()))
                             .text_color(if is_cur {
                                 theme::accent_gold()
                             } else {
@@ -878,8 +895,10 @@ impl NoctuneApp {
             .child(
                 div()
                     .flex_shrink_0()
-                    .when(is_blocked_ym, |d| d.opacity(0.65))
-                    .child(self.cover_img(track.cover_url(100), 40.0, 5.0)),
+                    .when(is_blocked_ym || is_hidden_trashbin, |d| {
+                        d.opacity(if is_blocked_ym { 0.65 } else { 0.50 })
+                    })
+                    .child(self.cover_img(track.cover_url(100), 40.0, row_cover_r)),
             )
             .child(
                 div()
@@ -908,6 +927,8 @@ impl NoctuneApp {
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(if is_blocked_ym {
                                         red
+                                    } else if is_hidden_trashbin {
+                                        theme::text_muted()
                                     } else if is_cur {
                                         theme::accent_gold()
                                     } else {
@@ -916,6 +937,9 @@ impl NoctuneApp {
                                     .child(track.display_title()),
                             )
                             .when(is_blocked_ym, |d| d.child(self.blocked_track_badge()))
+                            .when_some(source_pill, |d, (label, is_yt)| {
+                                d.child(self.render_source_pill(label, is_yt, label == "FLAC"))
+                            })
                             .when(is_hidden_trashbin, |d| d.child(self.hidden_trashbin_badge()))
                             .when(is_disliked && !is_hidden_trashbin, |d| {
                                 d.child(icon(Icon::Dislike, self.s(13.0), theme::text_muted()))
@@ -934,7 +958,11 @@ impl NoctuneApp {
                         .flex_shrink_0()
                         .truncate()
                         .text_xs()
-                        .text_color(theme::text_secondary())
+                        .text_color(if is_hidden_trashbin {
+                            theme::text_muted()
+                        } else {
+                            theme::text_secondary()
+                        })
                         .when_some(row_alb_id, |d, aid| {
                             d.cursor_pointer()
                                 .hover(|s| s.text_color(theme::white()).underline())
@@ -965,6 +993,7 @@ impl NoctuneApp {
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme::accent_gold())
                             .whitespace_nowrap()
+                            .when(is_lg, |d| d.font_features(lg_tabular_nums()))
                             .when_some(rating_badge, |d, r_lbl| d.child(r_lbl)),
                     );
                 }
@@ -1010,7 +1039,12 @@ impl NoctuneApp {
                             .justify_end()
                             .text_xs()
                             .whitespace_nowrap()
-                            .text_color(theme::text_secondary())
+                            .when(is_lg, |d| d.font_features(lg_tabular_nums()))
+                            .text_color(if is_hidden_trashbin {
+                                theme::text_muted()
+                            } else {
+                                theme::text_secondary()
+                            })
                             .child(format_mmss(track.duration_secs())),
                     )
                     .child(

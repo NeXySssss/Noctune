@@ -14,6 +14,7 @@ use crate::crypto::{
 use crate::queue::{
     BulkChunk, CompactTrackMeta, PlaybackContext, QueueDelta, QueueWindow, RepeatModeWire,
 };
+use crate::wire::DevicePresence;
 use crate::{PROTO_VERSION, ProtoError, Result, serde_util};
 
 /// Three transport/replay priority lanes on a room WebSocket connection.
@@ -304,6 +305,10 @@ pub enum RemotePlaybackCmd {
     },
     SetUncensor {
         policy: ConnectUncensorPolicy,
+    },
+    UpdateDevicePresence {
+        #[serde(default)]
+        presence: DevicePresence,
     },
 }
 
@@ -660,6 +665,7 @@ mod tests {
                 available: true,
                 r128: None,
                 canonical_track_id: format!("1000{i:04}"),
+                ..Default::default()
             })
             .collect();
         let track_ids: Vec<String> = (0..500).map(|i| format!("1000{i:04}")).collect();

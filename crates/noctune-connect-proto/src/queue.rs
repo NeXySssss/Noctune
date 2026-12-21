@@ -198,6 +198,27 @@ pub struct CompactR128 {
     pub tp: f32,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(tag = "source", rename_all = "snake_case")]
+pub enum TrackSourceWire {
+    #[default]
+    Yandex,
+    YouTube {
+        #[serde(default)]
+        video_id: String,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PlaybackOriginWire {
+    #[default]
+    YmFlac,
+    Yt,
+    YtFallback,
+    YtUncut,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct CompactTrackMeta {
     pub id: String,
@@ -211,6 +232,62 @@ pub struct CompactTrackMeta {
     pub available: bool,
     pub r128: Option<CompactR128>,
     pub canonical_track_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<TrackSourceWire>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub yt_video_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub playback_origin: Option<PlaybackOriginWire>,
+}
+
+impl CompactTrackMeta {
+    /// Resolve the effective track source from explicit `source`, `yt_video_id`,
+    /// or `yt:<video_id>` track ID prefixes while remaining backward-compatible
+    /// with legacy Yandex-only payloads.
+    pub fn effective_source(&self) -> TrackSourceWire {
+        if let Some(source) = &self.source {
+            match source {
+                TrackSourceWire::YouTube { video_id } if video_id.trim().is_empty() => {}
+                TrackSourceWire::YouTube { video_id } => {
+                    return TrackSourceWire::YouTube {
+                        video_id: video_id.trim().to_string(),
+                    };
+                }
+                TrackSourceWire::Yandex => return TrackSourceWire::Yandex,
+            }
+        }
+        if let Some(vid) = self
+            .yt_video_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return TrackSourceWire::YouTube {
+                video_id: vid.to_string(),
+            };
+        }
+        if let Some(vid) = self
+            .id
+            .strip_prefix("yt:")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return TrackSourceWire::YouTube {
+                video_id: vid.to_string(),
+            };
+        }
+        if let Some(vid) = self
+            .canonical_track_id
+            .strip_prefix("yt:")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return TrackSourceWire::YouTube {
+                video_id: vid.to_string(),
+            };
+        }
+        TrackSourceWire::Yandex
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

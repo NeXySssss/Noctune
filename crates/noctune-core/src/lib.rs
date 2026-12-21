@@ -18,6 +18,7 @@ pub mod types;
 pub mod uncensor;
 pub mod updater;
 mod wave;
+pub mod ytmusic;
 
 pub use ai_playlist::{
     AiPlaylistRequest, AiPlaylistTrack, BpmBand, EnergyArc, GeneratedAiPlaylist,
@@ -31,13 +32,24 @@ pub use diagnostics::SavedDebugReport;
 pub use jam::{JamIncomingEvent, JamRole, JamSnapshot, JamTransport, JamWireMessage};
 pub use library::{DeviceLoginPoll, MagicQrLoginPoll};
 pub use noctune_cache::{ConnectConfig, ConnectRelayMode, ConnectSecretsBlob};
-pub use noctune_connect_proto::{ConnectUncensorPolicy, DeviceKind, PubKey32};
+pub use noctune_connect_proto::{ConnectUncensorPolicy, DeviceKind, PubKey32, YtGatewayInfo};
+pub use noctune_ytmusic::{
+    YtAlbum, YtArtistDetail, YtCookieAuth, YtLanPeer, YtPeerKind, YtPlaylist, YtSearchFilter,
+    YtSearchResults, YtTrack, YtTrackCategory, YtTransportStatus,
+    parse_playlist_id as parse_yt_playlist_id,
+};
 pub use stats::{ListeningStatsReport, TopArtistStat, TopTrackStat};
 pub use sync::{generate_nostr_sync_key, CloudSyncStatus, SyncOutcome};
 pub use types::{
-    CombineMode, CoreNotification, HolidayTreeArtist, PlayerUiState, TrackPlaceholderExt,
+    CombineMode, CoreNotification, HolidayTreeArtist, PlaybackOrigin, PlayerUiState,
+    TrackPlaceholderExt, TrackSource, UnifiedSearchResponse, UnifiedTrackGroup,
 };
 pub use wave::{mood_energy_grid_to_seeds, mood_energy_label, mood_energy_to_grid};
+pub use ytmusic::{
+    ResolvedYtPlayback, YtService, deduplicate_unified_tracks, merge_unified_albums,
+    merge_unified_artists, yt_album_to_model, yt_album_with_tracks, yt_artist_to_brief_info,
+    yt_artist_to_model, yt_playlist_to_hybrid_record, yt_playlist_to_model, yt_track_to_model,
+};
 
 use anyhow::Result;
 use parking_lot::RwLock;
@@ -143,6 +155,9 @@ pub struct PlayerCoreOptions {
     pub uncensor_mode: UncensorInheritanceMode,
     pub uncensor_manifest_urls: Vec<String>,
     pub local_audio_dir: Option<PathBuf>,
+    pub yt_proxy_override: Option<String>,
+    pub yt_lan_gateway_enabled: Option<bool>,
+    pub yt_lan_gateway_port: Option<u16>,
 }
 
 pub struct PlayerCore {
@@ -229,6 +244,10 @@ pub struct PlayerCore {
     clock_sync_base_speed: Arc<RwLock<Option<f32>>>,
     clock_sync_slew_active: std::sync::atomic::AtomicBool,
     pending_remote_play_manifest: Arc<RwLock<Option<PendingRemotePlayManifest>>>,
+    pub(crate) yt: Arc<ytmusic::YtService>,
+    pub(crate) yt_proxy_override: Option<String>,
+    pub(crate) yt_lan_gateway_override: Option<bool>,
+    pub(crate) yt_lan_gateway_port_override: Option<u16>,
 }
 
 
@@ -349,6 +368,29 @@ impl PlayerCore {
                 settings.modules.local_audio_dir = dir_str;
             }
         }
+        let yt_proxy_override = opts
+            .yt_proxy_override
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if let Some(ref proxy) = yt_proxy_override {
+            settings.yt_music.proxy_url = proxy.clone();
+        }
+        let yt_lan_gateway_override = opts.yt_lan_gateway_enabled;
+        if let Some(enabled) = yt_lan_gateway_override {
+            settings.yt_music.lan_gateway_host_enabled = enabled;
+        }
+        let yt_lan_gateway_port_override = opts.yt_lan_gateway_port;
+        if let Some(port) = yt_lan_gateway_port_override {
+            settings.yt_music.lan_gateway_port = port;
+        }
+        let yt = Arc::new(ytmusic::YtService::new(
+            &settings.yt_music,
+            yt_proxy_override.as_deref(),
+        ));
+        let init_yt_status = yt.status();
+        let init_yt_status_text = yt.status_text();
         let max_volume = opts
             .max_volume
             .map(|v| {
@@ -610,6 +652,8 @@ impl PlayerCore {
             settings,
             cloud_sync: cloud_sync_status,
             connect: connect.snapshot(),
+            yt_transport_status: init_yt_status,
+            yt_transport_status_text: init_yt_status_text,
             ..Default::default()
         };
         ui_state.ensure_queue_item_ids_sync();
@@ -706,6 +750,10 @@ impl PlayerCore {
             clock_sync_base_speed: Arc::new(RwLock::new(None)),
             clock_sync_slew_active: std::sync::atomic::AtomicBool::new(false),
             pending_remote_play_manifest: Arc::new(RwLock::new(None)),
+            yt,
+            yt_proxy_override,
+            yt_lan_gateway_override,
+            yt_lan_gateway_port_override,
         });
 
         // Background task 0b: Preload configured replacement manifests if uncensor is enabled
@@ -857,6 +905,10 @@ impl PlayerCore {
 
     pub fn cache(&self) -> &Arc<CacheStore> {
         &self.cache
+    }
+
+    pub fn yt_service(&self) -> &Arc<ytmusic::YtService> {
+        &self.yt
     }
 
     /// Current music level for audio-reactive visuals.
@@ -1196,6 +1248,7 @@ impl PlayerCore {
         self.stop_local();
         self.save_session_now();
         let _ = self.release_audio_output();
+        self.yt.stop_lan_gateway().await;
         self.connect.sleep_and_shutdown().await;
     }
 }

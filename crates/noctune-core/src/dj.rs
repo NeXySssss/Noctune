@@ -9,6 +9,20 @@ use noctune_audio::{
 use noctune_cache::RepeatMode;
 use noctune_connect_proto::RemotePlaybackCmd;
 
+pub(crate) fn compute_dj_norm_gain(
+    norm_enabled: bool,
+    r128_lufs: Option<f32>,
+    r128_peak: Option<f32>,
+) -> f32 {
+    if !norm_enabled {
+        return 1.0;
+    }
+    match r128_lufs {
+        Some(i) => r128_gain(i, r128_peak.unwrap_or(f32::NAN)),
+        None => 1.0,
+    }
+}
+
 pub(super) fn insert_dj_analysis_bounded(
     st: &mut crate::PlayerUiState,
     track_id: String,
@@ -140,22 +154,8 @@ impl PlayerCore {
         let norm_enabled = st.settings.normalization;
         let analysis_a = st.dj_analyses.get(&req_a.track_id).cloned();
         let analysis_b = st.dj_analyses.get(&req_b.track_id).cloned();
-        let gain_a = if norm_enabled {
-            match (req_a.r128_lufs, req_a.r128_peak) {
-                (Some(i), Some(tp)) => r128_gain(i, tp),
-                _ => 1.0,
-            }
-        } else {
-            1.0
-        };
-        let gain_b = if norm_enabled {
-            match (req_b.r128_lufs, req_b.r128_peak) {
-                (Some(i), Some(tp)) => r128_gain(i, tp),
-                _ => 1.0,
-            }
-        } else {
-            1.0
-        };
+        let gain_a = compute_dj_norm_gain(norm_enabled, req_a.r128_lufs, req_a.r128_peak);
+        let gain_b = compute_dj_norm_gain(norm_enabled, req_b.r128_lufs, req_b.r128_peak);
 
         let job = NeuralWorkerJob {
             from_track_id: req_a.track_id.clone(),
@@ -525,4 +525,21 @@ impl PlayerCore {
         });
     }
 
+}
+
+#[cfg(test)]
+mod tests {
+    use super::compute_dj_norm_gain;
+
+    #[test]
+    fn dj_norm_gain_normalizes_youtube_tracks_without_true_peak() {
+        assert!((compute_dj_norm_gain(false, Some(-18.0), None) - 1.0).abs() < 1e-6);
+        assert!((compute_dj_norm_gain(true, None, None) - 1.0).abs() < 1e-6);
+        // -20 LUFS with None peak should boost towards -14 LUFS (+6 dB -> ~1.995x)
+        let boost = compute_dj_norm_gain(true, Some(-20.0), None);
+        assert!(boost > 1.9 && boost < 2.1, "expected ~2.0x boost, got {boost}");
+        // -8 LUFS with Some(0.0) peak attenuates towards -14 LUFS (-6 dB -> ~0.501x)
+        let cut = compute_dj_norm_gain(true, Some(-8.0), Some(0.0));
+        assert!(cut > 0.45 && cut < 0.55, "expected ~0.5x cut, got {cut}");
+    }
 }

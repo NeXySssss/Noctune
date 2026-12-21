@@ -150,6 +150,7 @@ pub(crate) fn reset_scroll(ui: &WidgetRef, cx: &mut Cx) {
 pub(crate) fn clear(ui: &WidgetRef, cx: &mut Cx, state: &mut MobileState) {
     state.search_query.clear();
     state.search_resp = None;
+    state.unified_search = None;
     state.search_pages = [0; 4];
     state.search_exhausted = [false; 4];
     state.search_loading_more = false;
@@ -189,7 +190,7 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, _core: Opti
 
     let input_text = ui.text_input(cx, ids!(search_field.input)).text();
     let has_text = !input_text.is_empty();
-    let show_back = has_text || state.search_resp.is_some();
+    let show_back = has_text || state.search_resp.is_some() || state.unified_search.is_some();
     ui.view(cx, ids!(btn_search_clear))
         .set_visible(cx, has_text);
     ui.view(cx, ids!(btn_search_back))
@@ -225,10 +226,18 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, _core: Opti
     status_lbl.set_visible(cx, show_status);
     if show_status {
         let q_up = q_trimmed.to_uppercase();
+        let unified_active = state
+            .unified_search
+            .as_ref()
+            .is_some_and(|u| u.query.trim().eq_ignore_ascii_case(q_trimmed));
         let text = if in_progress {
             format!("ИЩЕМ «{q_up}»…")
         } else if has_entries {
-            format!("НАЙДЕНО ПО ЗАПРОСУ «{q_up}»")
+            if unified_active {
+                format!("YM + YT ПО ЗАПРОСУ «{q_up}»")
+            } else {
+                format!("НАЙДЕНО ПО ЗАПРОСУ «{q_up}»")
+            }
         } else {
             format!("ПО ЗАПРОСУ «{q_up}» НИЧЕГО НЕ НАЙДЕНО")
         };
@@ -298,6 +307,7 @@ pub(crate) fn handle_actions(
         let text = input.text();
         state.search_query = text.clone();
         state.search_resp = None;
+        state.unified_search = None;
         state.search_pages = [0; 4];
         state.search_exhausted = [false; 4];
         state.search_loading_more = false;
@@ -350,8 +360,19 @@ pub(crate) fn handle_actions(
         let Some(entry) = entries.get(item_id) else {
             continue;
         };
+        if let Some(switch_action) = &entry.alt_switch_action {
+            if tapped(item.widget(cx, ids!(btn_row_source_switch)), actions, cx) {
+                out.push(switch_action.clone());
+                return out;
+            }
+        }
         let swipe = contact(item.widget(cx, ids!(row_pad)), actions);
-        let trailing = entry.can_like || matches!(entry.action, EntryAction::FiledPlaylist { .. });
+        let trailing = entry.can_like
+            || entry.yt_versions_track.is_some()
+            || matches!(
+                entry.action,
+                EntryAction::FiledPlaylist { .. } | EntryAction::PlayTrackInList { .. }
+            );
         let more = trailing
             && (matches!(swipe, Contact::Left | Contact::Right | Contact::LongPress)
                 || tapped(item.widget(cx, ids!(more_hit)), actions, cx));
@@ -392,11 +413,12 @@ pub(crate) fn handle_actions(
                 return out;
             }
         }
-        if more || tapped(item.widget(cx, ids!(like_hit)), actions, cx) {
-            let track = match &entry.action {
+        let like_tap = entry.can_like && tapped(item.widget(cx, ids!(like_hit)), actions, cx);
+        if more || like_tap {
+            let track = entry.yt_versions_track.clone().or_else(|| match &entry.action {
                 EntryAction::PlayTrackInList { tracks, index } => tracks.get(*index).cloned(),
                 _ => None,
-            };
+            });
             if let Some(track) = track {
                 if more {
                     out.push(UiAction::OpenTrackActions { track, slot: None });

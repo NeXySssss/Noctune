@@ -414,6 +414,63 @@ pub fn is_explicit_twin(track: &Track, candidate: &Track) -> bool {
     candidate.duration_ms.abs_diff(track.duration_ms) <= MAX_DURATION_DIFF_MS
 }
 
+/// Returns `true` when Yandex Music attached a censorship / clean-edit disclaimer to a track.
+/// Explicitly ignores non-censorship markers such as `"explicit"`, `"age18"`, or `"foreignAgent"`.
+pub fn has_censorship_disclaimer(disclaimers: &[String]) -> bool {
+    disclaimers.iter().any(|d| {
+        let lower = d.trim().to_ascii_lowercase();
+        !lower.is_empty()
+            && (lower.contains("censor")
+                || lower.contains("clean")
+                || lower.contains("edited")
+                || lower.contains("цензур")
+                || lower.contains("вырезан"))
+    })
+}
+
+/// Returns `true` when a YouTube track title explicitly denotes a clean / radio-edited / censored cut.
+pub fn yt_title_looks_clean(title: &str) -> bool {
+    let lower = title.to_lowercase();
+    lower.contains("(clean")
+        || lower.contains("[clean")
+        || lower.contains("clean version")
+        || lower.contains("clean edit")
+        || lower.contains("radio edit")
+        || lower.contains("radio version")
+        || lower.contains("(censored")
+        || lower.contains("[censored")
+        || lower.contains("без мата")
+        || lower.contains("цензур")
+}
+
+/// Pure predicate governing when Auto-Uncensor (`YT UNCUT`) is permitted to replace a YM track
+/// via YouTube Music. Intact YM tracks and tracks with an existing YM twin MUST return `false`.
+pub fn should_trigger_yt_uncensor(
+    uncensor_enabled: bool,
+    yt_enabled: bool,
+    auto_uncensor: bool,
+    track: &Track,
+    resolved_ym_twin_id: Option<&str>,
+) -> bool {
+    if !uncensor_enabled || !yt_enabled || !auto_uncensor || track.is_youtube() {
+        return false;
+    }
+    let has_ym_twin = resolved_ym_twin_id.is_some_and(|id| !id.is_empty() && id != track.id);
+    if has_ym_twin {
+        return false;
+    }
+    track.is_clean_version() || has_censorship_disclaimer(&track.disclaimers)
+}
+
+/// Pure predicate governing when Auto-Fallback (`YT FALLBACK`) should substitute an unavailable YM track.
+pub fn should_trigger_yt_fallback(
+    yt_enabled: bool,
+    auto_fallback: bool,
+    track: &Track,
+) -> bool {
+    yt_enabled && auto_fallback && !track.is_youtube() && track.is_unavailable()
+}
+
 /// Attempt to resolve a clean/substituted track to its official Yandex Music original or
 /// explicit catalog twin.
 ///
@@ -440,7 +497,7 @@ pub async fn resolve_original_track(
         };
     }
 
-    if !track.is_clean_version() {
+    if !track.is_clean_version() && !has_censorship_disclaimer(&track.disclaimers) {
         return (track.clone(), None);
     }
 
@@ -1390,5 +1447,47 @@ mod tests {
             normalize_local_path_input("FILE://LOCALHOST/tmp/a.flac"),
             PathBuf::from("/tmp/a.flac")
         );
+    }
+
+    #[test]
+    fn intact_ym_tracks_never_trigger_yt_uncensor_while_censored_ones_do() {
+        let mut intact_explicit = make_track("10", "Sicko Mode", "a1", "Travis Scott", 312_000, true, Some("explicit"));
+        intact_explicit.disclaimers = vec!["explicit".into(), "age18".into(), "foreignAgent".into()];
+        assert!(!has_censorship_disclaimer(&intact_explicit.disclaimers));
+        assert!(!should_trigger_yt_uncensor(true, true, true, &intact_explicit, None));
+
+        let intact_neutral = make_track("11", "Yesterday", "a2", "The Beatles", 125_000, true, None);
+        assert!(!should_trigger_yt_uncensor(true, true, true, &intact_neutral, None));
+
+        // Clean YM track without YM twin triggers YT Uncut when uncensor + yt + auto_uncensor are on
+        let clean = make_track("12", "Starboy (Clean)", "a3", "The Weeknd", 230_000, true, Some("clean"));
+        assert!(should_trigger_yt_uncensor(true, true, true, &clean, None));
+        assert!(!should_trigger_yt_uncensor(false, true, true, &clean, None));
+        assert!(!should_trigger_yt_uncensor(true, false, true, &clean, None));
+        assert!(!should_trigger_yt_uncensor(true, true, false, &clean, None));
+        // If a YM twin was already resolved, MUST NOT replace with YT Uncut
+        assert!(!should_trigger_yt_uncensor(true, true, true, &clean, Some("999")));
+
+        // Disclaimer-censored track also triggers YT Uncut when no YM twin exists
+        let mut disclaimed = make_track("13", "Track", "a4", "Artist", 200_000, true, None);
+        disclaimed.disclaimers = vec!["censored".into()];
+        assert!(has_censorship_disclaimer(&disclaimed.disclaimers));
+        assert!(should_trigger_yt_uncensor(true, true, true, &disclaimed, None));
+
+        // YT track never triggers YT Uncut or YT Fallback
+        let yt = Track::from_youtube("vid1", "Song".into(), vec![], None, 200_000, None, false);
+        assert!(!should_trigger_yt_uncensor(true, true, true, &yt, None));
+        assert!(!should_trigger_yt_fallback(true, true, &yt));
+
+        // Unavailable YM track triggers YT Fallback only when enabled
+        let blocked = make_track("14", "Blocked", "a5", "Artist", 200_000, false, None);
+        assert!(should_trigger_yt_fallback(true, true, &blocked));
+        assert!(!should_trigger_yt_fallback(true, false, &blocked));
+        assert!(!should_trigger_yt_fallback(false, true, &blocked));
+        assert!(!should_trigger_yt_fallback(true, true, &intact_neutral));
+
+        assert!(yt_title_looks_clean("Track (Clean Version)"));
+        assert!(yt_title_looks_clean("Track [Radio Edit]"));
+        assert!(!yt_title_looks_clean("Track (Explicit)"));
     }
 }

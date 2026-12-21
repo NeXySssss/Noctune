@@ -2,9 +2,10 @@ use anyhow::{Context, Result};
 use clap::{ArgGroup, Args, Parser, Subcommand};
 use noctune_audio::list_output_devices;
 use noctune_speaker::{
-    LoginMethod, PairOptions, PairSource, ResolvedRunConfig, RunCliOverrides, ShutdownListener,
-    SpeakerDaemon, SpeakerDaemonOptions, SpeakerQuality, SpeakerRelayMode, SpeakerTomlConfig,
-    SpeakerUncensorMode, login, pair_speaker, speaker_status, unpair_speaker,
+    DEFAULT_YT_LAN_GATEWAY_PORT, LoginMethod, PairOptions, PairSource, ResolvedRunConfig,
+    RunCliOverrides, ShutdownListener, SpeakerDaemon, SpeakerDaemonOptions, SpeakerQuality,
+    SpeakerRelayMode, SpeakerTomlConfig, SpeakerUncensorMode, login, pair_speaker, speaker_status,
+    unpair_speaker,
 };
 use serde::Serialize;
 use std::path::PathBuf;
@@ -170,6 +171,18 @@ struct RunArgs {
     /// Allow running without saved Yandex Music login (for local overrides or testing)
     #[arg(long)]
     allow_unauthenticated: bool,
+
+    /// YouTube Music proxy URL (socks5h://, socks5:// auto-upgraded to socks5h://, http://, https://; Yandex Music always stays direct)
+    #[arg(long, value_name = "URL")]
+    yt_proxy: Option<String>,
+
+    /// Host an authenticated Connect LAN YouTube Music gateway for mobile/desktop peers
+    #[arg(long)]
+    yt_lan_gateway: bool,
+
+    /// TCP listen port for the Connect LAN YouTube Music gateway
+    #[arg(long, value_name = "PORT", default_value_t = DEFAULT_YT_LAN_GATEWAY_PORT)]
+    yt_lan_gateway_port: u16,
 }
 
 #[derive(Debug, Serialize)]
@@ -330,6 +343,9 @@ async fn main() -> Result<()> {
                     uncensor_manifests: args.uncensor_manifests,
                     local_audio_dir: args.local_audio_dir,
                     headless_audio: args.headless_audio,
+                    yt_proxy: args.yt_proxy,
+                    yt_lan_gateway: args.yt_lan_gateway,
+                    yt_lan_gateway_port: args.yt_lan_gateway_port,
                 },
             )?;
 
@@ -342,6 +358,9 @@ async fn main() -> Result<()> {
                 uncensor = %resolved.uncensor,
                 uncensor_manifests = resolved.uncensor_manifests.len(),
                 headless_audio = resolved.headless_audio,
+                yt_proxy_configured = resolved.yt_proxy.is_some(),
+                yt_lan_gateway = resolved.yt_lan_gateway,
+                yt_lan_gateway_port = resolved.yt_lan_gateway_port,
                 "Starting noctune-speaker daemon"
             );
 
@@ -399,6 +418,11 @@ mod tests {
             "--local-audio-dir",
             "/srv/music/uncensor",
             "--headless-audio",
+            "--yt-proxy",
+            "socks5://127.0.0.1:1080",
+            "--yt-lan-gateway",
+            "--yt-lan-gateway-port",
+            "47489",
         ])
         .unwrap();
         assert_eq!(
@@ -430,6 +454,19 @@ mod tests {
                     Some(PathBuf::from("/srv/music/uncensor"))
                 );
                 assert!(r.headless_audio);
+                assert_eq!(r.yt_proxy.as_deref(), Some("socks5://127.0.0.1:1080"));
+                assert!(r.yt_lan_gateway);
+                assert_eq!(r.yt_lan_gateway_port, 47489);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let def_run = Cli::try_parse_from(["noctune-speaker", "run"]).unwrap();
+        match def_run.command {
+            Command::Run(r) => {
+                assert_eq!(r.yt_proxy, None);
+                assert!(!r.yt_lan_gateway);
+                assert_eq!(r.yt_lan_gateway_port, DEFAULT_YT_LAN_GATEWAY_PORT);
             }
             other => panic!("unexpected command: {other:?}"),
         }

@@ -1140,6 +1140,33 @@ script_mod! {
                         swipe_row: true long_press_menu: true
                     }
                 }
+                btn_row_source_switch := View{
+                    visible: false
+                    width: Fit height: 48
+                    flow: Overlay
+                    align: Center
+                    show_bg: true
+                    cursor: MouseCursor.Hand
+                    draw_bg.color: #x00000000
+                    padding: Inset{left: 4 right: 2}
+                    pill := RoundedView{
+                        width: Fit height: 24
+                        padding: Inset{left: 7 right: 7}
+                        align: Center
+                        draw_bg.color: #x18181c
+                        draw_bg.border_radius: 6.0
+                        draw_bg.border_size: 1.0
+                        draw_bg.border_color: #xff6b2c66
+                        lbl := Label{
+                            padding: 0
+                            max_lines: 1
+                            text: "YM ⇄ YT"
+                            draw_text.color: #xff6b2c
+                            draw_text.text_style: theme.font_code{font_size: 8.25}
+                        }
+                    }
+                    press_pad := mod.widgets.TouchPad{ width: Fill height: Fill radius: 8.0 a11y_name: "Переключить источник трека" }
+                }
                 like_hit := mod.widgets.TrackAction{
                     press_pad.a11y_name: "Отметить трек сердечком"
                     heart_off := View{ visible: true width: Fit height: Fit mod.widgets.IconHeartOutline{} }

@@ -1,4 +1,7 @@
-use crate::{MediaEvent, MediaEventReceiver, MediaEventSender, MediaStateSnapshot, PlaybackStatus};
+use crate::{
+    MediaEvent, MediaEventReceiver, MediaEventSender, MediaPlaybackOrigin, MediaStateSnapshot,
+    PlaybackStatus,
+};
 use anyhow::Result;
 use noctune_cache::RepeatMode;
 use parking_lot::Mutex;
@@ -146,6 +149,7 @@ impl OsMediaController {
                         || prev.snap.repeat != next.repeat
                         || prev.snap.can_go_next != next.can_go_next
                         || prev.snap.can_go_previous != next.can_go_previous
+                        || prev.snap.origin != next.origin
                         || (prev.snap.playback_speed - next.playback_speed).abs() > 0.01;
                     if meta_changed {
                         true
@@ -239,6 +243,7 @@ struct SmtcAppliedState {
     album: String,
     art_url: String,
     duration_us: i64,
+    origin: MediaPlaybackOrigin,
     has_active_track: bool,
 }
 
@@ -461,7 +466,8 @@ fn apply_smtc_snapshot(
         || applied.track_id != snap.track_id
         || applied.title != snap.title
         || applied.artists != snap.artists
-        || applied.album != snap.album;
+        || applied.album != snap.album
+        || applied.origin != snap.origin;
     let art_changed = !applied.has_active_track || applied.art_url != snap.art_url;
 
     if (meta_changed || art_changed)
@@ -470,10 +476,11 @@ fn apply_smtc_snapshot(
         let _ = updater.SetType(MediaPlaybackType::Music);
         if meta_changed && let Ok(music) = updater.MusicProperties() {
             let artist_joined = snap.artists.join(", ");
+            let album_display = format_smtc_album(&snap.album, snap.origin);
             let _ = music.SetTitle(&HSTRING::from(&snap.title));
             let _ = music.SetArtist(&HSTRING::from(&artist_joined));
             let _ = music.SetAlbumArtist(&HSTRING::from(&artist_joined));
-            let _ = music.SetAlbumTitle(&HSTRING::from(&snap.album));
+            let _ = music.SetAlbumTitle(&HSTRING::from(&album_display));
         }
         if art_changed {
             match build_thumbnail(&snap.art_url) {
@@ -502,9 +509,22 @@ fn apply_smtc_snapshot(
     applied.album.clone_from(&snap.album);
     applied.art_url.clone_from(&snap.art_url);
     applied.duration_us = snap.duration_us.max(0);
+    applied.origin = snap.origin;
 
     if snap.duration_us > 0 {
         apply_timeline(smtc, snap.position_us, snap.duration_us);
+    }
+}
+
+fn format_smtc_album(album: &str, origin: MediaPlaybackOrigin) -> String {
+    let trimmed = album.trim();
+    if !origin.is_youtube() {
+        return album.to_string();
+    }
+    if trimmed.is_empty() {
+        origin.badge_str().to_string()
+    } else {
+        format!("{trimmed} · {}", origin.badge_str())
     }
 }
 

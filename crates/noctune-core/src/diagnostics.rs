@@ -186,6 +186,8 @@ fn redact_auth_headers(input: &str) -> String {
                 Some(6)
             } else if eq_ignore_ascii_at(bytes, i, b"bearer ") {
                 Some(7)
+            } else if eq_ignore_ascii_at(bytes, i, b"sapisidhash ") {
+                Some(12)
             } else {
                 None
             }
@@ -274,10 +276,13 @@ fn redact_url_basic_auth(input: &str) -> String {
 }
 
 fn redact_kv_secrets(input: &str) -> String {
-    const KEYS: [&[u8]; 10] = [
+    const KEYS: [&[u8]; 14] = [
         b"access_token",
         b"webdav_password",
         b"private_key",
+        b"cookie_header",
+        b"oauth_token",
+        b"sapisid",
         b"password",
         b"key_hex",
         b"secret",
@@ -285,6 +290,7 @@ fn redact_kv_secrets(input: &str) -> String {
         b"pass",
         b"sign",
         b"auth",
+        b"cookie",
     ];
     let bytes = input.as_bytes();
     let mut out = String::with_capacity(input.len());
@@ -330,10 +336,13 @@ fn redact_kv_secrets(input: &str) -> String {
 }
 
 fn redact_json_secrets(input: &str) -> String {
-    const JSON_KEYS: [&[u8]; 9] = [
+    const JSON_KEYS: [&[u8]; 12] = [
         b"\"access_token\"",
         b"\"webdav_password\"",
         b"\"private_key\"",
+        b"\"cookie_header\"",
+        b"\"oauth_token\"",
+        b"\"sapisid\"",
         b"\"password\"",
         b"\"key_hex\"",
         b"\"secret\"",
@@ -564,6 +573,12 @@ impl PlayerCore {
             let _ = writeln!(out, "quality_badge: {}", st.quality_badge);
             let _ = writeln!(
                 out,
+                "playback_origin: {:?} ({})",
+                st.current_playback_origin,
+                st.current_playback_origin.badge()
+            );
+            let _ = writeln!(
+                out,
                 "uncensor_badge: {}",
                 st.current_track_uncensor_badge.as_deref().unwrap_or("none")
             );
@@ -649,8 +664,11 @@ impl PlayerCore {
                     let marker = if idx == st.queue_index { ">" } else { " " };
                     let _ = writeln!(
                         out,
-                        "  {marker} [{idx}] id={} avail={} dur_ms={}",
-                        tr.id, tr.available, tr.duration_ms
+                        "  {marker} [{idx}] id={} yt={} avail={} dur_ms={}",
+                        tr.id,
+                        tr.is_youtube(),
+                        tr.available,
+                        tr.duration_ms
                     );
                 }
             }
@@ -690,6 +708,34 @@ impl PlayerCore {
                 st.unavailable_track_ids.len()
             );
             let _ = writeln!(out, "ios_live_activity: {}", st.settings.ios_live_activity);
+
+            let yt = &st.settings.yt_music;
+            let yt_proxy_disp = if yt.proxy_url.trim().is_empty() {
+                "none".to_string()
+            } else {
+                noctune_ytmusic::mask_proxy_display(yt.proxy_url.trim())
+            };
+            let _ = writeln!(out, "\n[YouTube Music]");
+            let _ = writeln!(
+                out,
+                "enabled: {} status: {} ({:?})",
+                yt.enabled, st.yt_transport_status_text, st.yt_transport_status
+            );
+            let _ = writeln!(
+                out,
+                "proxy: {yt_proxy_disp} lan_gw_host: {} port: {} use_lan_gw: {}",
+                yt.lan_gateway_host_enabled, yt.lan_gateway_port, yt.use_lan_gateway
+            );
+            let _ = writeln!(
+                out,
+                "auto_fallback: {} auto_uncensor: {} unified_search: {} super_wave_yt_percent: {} yt_dlp: {} stream_cache_entries: {}",
+                yt.auto_fallback,
+                yt.auto_uncensor,
+                yt.unified_search,
+                yt.super_wave_yt_percent,
+                yt.yt_dlp_fallback,
+                self.yt.stream_cache_len()
+            );
         }
 
         let _ = writeln!(out, "\n[Diagnostic Events]");

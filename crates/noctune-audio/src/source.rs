@@ -91,8 +91,133 @@ pub fn reset_network_health_for_tests() {
     LAST_NET_ISSUE_SECS.store(0, Ordering::Release);
 }
 
-/// Shared single-worker HTTP runtime + connection pool for all streaming tracks.
-/// Avoids `reqwest::blocking`'s default 16+ hidden `tokio-rt-worker` threads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("HTTP {status}")]
+pub struct HttpFatalStatusError {
+    pub status: u16,
+}
+
+impl HttpFatalStatusError {
+    #[inline]
+    pub fn is_expired_url(self) -> bool {
+        matches!(self.status, 403 | 410)
+    }
+}
+
+/// Extract an HTTP fatal status code (`401`/`403`/`404`/`410`/`451`) from an `anyhow::Error` chain.
+pub fn extract_http_fatal_status(err: &anyhow::Error) -> Option<u16> {
+    for cause in err.chain() {
+        if let Some(http_err) = cause.downcast_ref::<HttpFatalStatusError>() {
+            return Some(http_err.status);
+        }
+        if let Some(io_err) = cause.downcast_ref::<io::Error>()
+            && let Some(inner) = io_err.get_ref()
+            && let Some(http_err) = inner.downcast_ref::<HttpFatalStatusError>()
+        {
+            return Some(http_err.status);
+        }
+    }
+    let msg = format!("{err:#}");
+    for code in [403u16, 410, 401, 404, 451] {
+        let needle = format!("HTTP {code}");
+        if msg.contains(&needle) {
+            return Some(code);
+        }
+    }
+    None
+}
+
+/// Normalize a YouTube-only proxy URL (`socks5://` is automatically upgraded to `socks5h://`
+/// so DNS resolution stays remote; bare `host:port` / `user:pass@host:port` defaults to `socks5h://`).
+pub fn normalize_yt_proxy_url(raw: &str) -> Result<Option<String>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed
+        .bytes()
+        .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        anyhow::bail!("YouTube proxy URL must not contain whitespace or control characters");
+    }
+
+    let candidate = if let Some(idx) = trimmed.find("://") {
+        let scheme = &trimmed[..idx];
+        let rest = &trimmed[idx + 3..];
+        if scheme.eq_ignore_ascii_case("socks5") || scheme.eq_ignore_ascii_case("socks5h") {
+            format!("socks5h://{rest}")
+        } else if scheme.eq_ignore_ascii_case("http") {
+            format!("http://{rest}")
+        } else if scheme.eq_ignore_ascii_case("https") {
+            format!("https://{rest}")
+        } else {
+            anyhow::bail!("Unsupported YouTube proxy scheme: {scheme}");
+        }
+    } else {
+        format!("socks5h://{trimmed}")
+    };
+
+    let parsed = reqwest::Url::parse(&candidate)
+        .with_context(|| format!("Invalid YouTube proxy URL: {candidate}"))?;
+
+    let Some(host) = parsed.host_str() else {
+        anyhow::bail!("YouTube proxy URL is missing a host");
+    };
+    if host.is_empty() {
+        anyhow::bail!("YouTube proxy URL has empty host");
+    }
+    if parsed.scheme() == "socks5h" && parsed.port().is_none() {
+        anyhow::bail!("SOCKS5 proxy URL must specify a port");
+    }
+    if parsed.port_or_known_default().is_none() {
+        anyhow::bail!("YouTube proxy URL must specify a port");
+    }
+
+    Ok(Some(parsed.to_string().trim_end_matches('/').to_string()))
+}
+
+static YT_STREAM_HTTP_CLIENTS: LazyLock<Mutex<HashMap<Option<String>, Client>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn yt_http_client(proxy_url: Option<&str>) -> Result<Client> {
+    let normalized = match proxy_url {
+        Some(raw) => normalize_yt_proxy_url(raw)?,
+        None => None,
+    };
+    {
+        let guard = YT_STREAM_HTTP_CLIENTS.lock();
+        if let Some(client) = guard.get(&normalized) {
+            return Ok(client.clone());
+        }
+    }
+
+    let mut builder = Client::builder()
+        .connect_timeout(Duration::from_secs(12))
+        .read_timeout(Duration::from_secs(20))
+        .tcp_keepalive(Duration::from_secs(20))
+        .pool_max_idle_per_host(6)
+        .pool_idle_timeout(Duration::from_secs(45));
+    if let Some(ref proxy_str) = normalized {
+        let proxy = reqwest::Proxy::all(proxy_str)
+            .with_context(|| format!("Invalid YouTube proxy URL: {proxy_str}"))?;
+        builder = builder.proxy(proxy);
+    } else {
+        builder = builder.no_proxy();
+    }
+    let client = builder
+        .build()
+        .context("Failed to build YouTube streaming HTTP client")?;
+
+    let mut guard = YT_STREAM_HTTP_CLIENTS.lock();
+    if guard.len() >= 16 && !guard.contains_key(&normalized) {
+        guard.clear();
+    }
+    let entry = guard.entry(normalized).or_insert(client);
+    Ok(entry.clone())
+}
+
+/// Shared single-worker HTTP runtime + connection pool for Yandex Music streaming tracks.
+/// Avoids `reqwest::blocking`'s default 16+ hidden `tokio-rt-worker` threads and stays 100% direct.
 static STREAM_HTTP: LazyLock<(tokio::runtime::Runtime, Client)> = LazyLock::new(|| {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
@@ -134,19 +259,27 @@ fn run_http<T: Send + 'static>(
 }
 
 fn http_get_range_bytes(
+    client: &Client,
     url: &str,
     range: &str,
-) -> std::result::Result<(Vec<u8>, Option<u64>), ChunkFetchError> {
+    headers: &[(String, String)],
+    known_total_len: Option<u64>,
+) -> std::result::Result<(Vec<u8>, Option<u64>, bool), ChunkFetchError> {
+    let client = client.clone();
     let url = url.to_string();
     let range = range.to_string();
+    let headers = headers.to_vec();
     let started = Instant::now();
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     STREAM_HTTP.0.spawn(async move {
         let res = async {
-            let resp = STREAM_HTTP
-                .1
-                .get(&url)
-                .header("Range", range)
+            let mut req = client.get(&url).header("Range", range);
+            for (name, value) in &headers {
+                if !name.eq_ignore_ascii_case("range") && !name.eq_ignore_ascii_case("host") {
+                    req = req.header(name.as_str(), value.as_str());
+                }
+            }
+            let resp = req
                 .send()
                 .await
                 .map_err(|e| ChunkFetchError::Transient(format!("HTTP Range request failed: {e}")))?;
@@ -159,13 +292,20 @@ fn http_get_range_bytes(
                     ChunkFetchError::Transient(format!("HTTP {status}"))
                 });
             }
-            let total = parse_content_range_total(resp.headers()).or_else(|| resp.content_length());
+            let is_partial = code == 206;
+            let total = if is_partial {
+                parse_content_range_total(resp.headers()).or(known_total_len)
+            } else {
+                parse_content_range_total(resp.headers())
+                    .or_else(|| resp.content_length())
+                    .or(known_total_len)
+            };
             let data = resp
                 .bytes()
                 .await
                 .map_err(|e| ChunkFetchError::Transient(format!("HTTP Range body read failed: {e}")))?
                 .to_vec();
-            Ok((data, total))
+            Ok((data, total, is_partial))
         }
         .await;
         let _ = tx.send(res);
@@ -174,7 +314,7 @@ fn http_get_range_bytes(
         .recv()
         .map_err(|_| ChunkFetchError::Transient("noctune-audio HTTP worker channel closed".into()))?;
     match &res {
-        Ok((data, _)) => record_network_sample(data.len(), started.elapsed()),
+        Ok((data, _, _)) => record_network_sample(data.len(), started.elapsed()),
         Err(ChunkFetchError::Transient(_)) => record_network_issue(),
         Err(ChunkFetchError::FatalStatus(_)) => {}
     }
@@ -223,6 +363,41 @@ pub enum TrackMediaInput {
         master_url: String,
         codec_hint: Option<String>,
     },
+    /// YouTube Music stream URL with optional isolated proxy, custom headers, and content length.
+    YtStreamUrl {
+        url: String,
+        codec_hint: Option<String>,
+        proxy_url: Option<String>,
+        headers: Vec<(String, String)>,
+        content_length: Option<u64>,
+    },
+}
+
+fn extension_from_url(url: &str) -> Option<&'static str> {
+    let clean = url.split(['?', '#']).next().unwrap_or(url);
+    if let Some(ext) = clean.rsplit('.').next() {
+        match ext.to_ascii_lowercase().as_str() {
+            "flac" => return Some("flac"),
+            "mp3" => return Some("mp3"),
+            "m4a" | "mp4" => return Some("m4a"),
+            "aac" => return Some("aac"),
+            "webm" | "weba" => return Some("webm"),
+            "mka" => return Some("mka"),
+            "ogg" | "opus" => return Some("ogg"),
+            "wav" => return Some("wav"),
+            _ => {}
+        }
+    }
+    let lower = url.to_ascii_lowercase();
+    if lower.contains("mime=audio%2fwebm") || lower.contains("mime=audio/webm") {
+        Some("webm")
+    } else if lower.contains("mime=audio%2fmp4") || lower.contains("mime=audio/mp4") {
+        Some("m4a")
+    } else if lower.contains("mime=audio%2fogg") || lower.contains("mime=audio/ogg") {
+        Some("ogg")
+    } else {
+        None
+    }
 }
 
 impl TrackMediaInput {
@@ -230,8 +405,13 @@ impl TrackMediaInput {
         match self {
             Self::LocalFile { codec_hint, .. }
             | Self::EncrawUrl { codec_hint, .. }
-            | Self::HlsStream { codec_hint, .. } => codec_hint.as_deref(),
+            | Self::HlsStream { codec_hint, .. }
+            | Self::YtStreamUrl { codec_hint, .. } => codec_hint.as_deref(),
         }
+    }
+
+    pub fn is_network(&self) -> bool {
+        !matches!(self, Self::LocalFile { .. })
     }
 
     pub fn same_source(&self, other: &Self) -> bool {
@@ -252,13 +432,35 @@ impl TrackMediaInput {
             (Self::HlsStream { master_url: a, .. }, Self::HlsStream { master_url: b, .. }) => {
                 a == b
             }
+            (
+                Self::YtStreamUrl {
+                    url: ua,
+                    proxy_url: pa,
+                    headers: ha,
+                    ..
+                },
+                Self::YtStreamUrl {
+                    url: ub,
+                    proxy_url: pb,
+                    headers: hb,
+                    ..
+                },
+            ) => {
+                let norm_a = pa.as_deref().and_then(|s| normalize_yt_proxy_url(s).ok().flatten());
+                let norm_b = pb.as_deref().and_then(|s| normalize_yt_proxy_url(s).ok().flatten());
+                ua == ub && norm_a == norm_b && ha == hb
+            }
             _ => false,
         }
     }
 
     pub fn extension_hint(&self) -> Option<&str> {
         let hint = self.codec_hint().unwrap_or("").to_lowercase();
-        if hint.contains("mp4") || hint.contains("m4a") {
+        if hint.contains("webm") || hint.contains("weba") {
+            Some("webm")
+        } else if hint.contains("mka") {
+            Some("mka")
+        } else if hint.contains("mp4") || hint.contains("m4a") {
             Some("m4a")
         } else if hint.contains("flac") {
             Some("flac")
@@ -268,22 +470,14 @@ impl TrackMediaInput {
             Some("mp3")
         } else if hint.contains("ogg") || hint.contains("opus") {
             Some("ogg")
+        } else if hint.contains("wav") {
+            Some("wav")
         } else if matches!(self, Self::HlsStream { .. }) {
             Some("mp3")
         } else if let Self::LocalFile { path, .. } = self {
             path.extension().and_then(|s| s.to_str())
-        } else if let Self::EncrawUrl { url, .. } = self {
-            let clean = url.split(['?', '#']).next().unwrap_or(url);
-            let ext = clean.rsplit('.').next()?;
-            match ext.to_ascii_lowercase().as_str() {
-                "flac" => Some("flac"),
-                "mp3" => Some("mp3"),
-                "m4a" | "mp4" => Some("m4a"),
-                "aac" => Some("aac"),
-                "ogg" | "opus" => Some("ogg"),
-                "wav" => Some("wav"),
-                _ => None,
-            }
+        } else if let Self::EncrawUrl { url, .. } | Self::YtStreamUrl { url, .. } = self {
+            extension_from_url(url)
         } else {
             None
         }
@@ -338,8 +532,10 @@ impl ChunkCache {
 }
 
 struct SharedStream {
+    client: Client,
     url: String,
     key: Option<[u8; 16]>,
+    headers: Vec<(String, String)>,
     total_len: u64,
     total_chunks: u64,
     cache: Mutex<ChunkCache>,
@@ -403,8 +599,14 @@ impl SharedStream {
                     "Stream closed",
                 ));
             }
-            match http_get_range_bytes(&self.url, &format!("bytes={start}-{end}")) {
-                Ok((mut data, _)) => {
+            match http_get_range_bytes(
+                &self.client,
+                &self.url,
+                &format!("bytes={start}-{end}"),
+                &self.headers,
+                Some(self.total_len),
+            ) {
+                Ok((mut data, _, _)) => {
                     if let Some(ref k) = self.key {
                         decrypt_encraw_in_place(k, start, &mut data);
                     }
@@ -413,7 +615,7 @@ impl SharedStream {
                 Err(ChunkFetchError::FatalStatus(code)) => {
                     return Err(io::Error::new(
                         io::ErrorKind::PermissionDenied,
-                        format!("HTTP {code}"),
+                        HttpFatalStatusError { status: code },
                     ));
                 }
                 Err(ChunkFetchError::Transient(msg)) => {
@@ -541,14 +743,17 @@ fn prefetcher_loop(shared: Arc<SharedStream>) {
     }
 }
 
-/// Seekable streaming HTTP Range + AES-128-CTR (`encraw`) media source with bounded 5 MiB chunk LRU
-/// cache and dedicated background readahead thread so the audio decoder never stalls on network I/O.
-pub struct StreamingEncrawSource {
+/// Seekable streaming HTTP Range media source with optional AES-128-CTR (`encraw`) decryption,
+/// custom headers, isolated YouTube proxy support, bounded chunk LRU cache, and background readahead.
+pub struct StreamingHttpSource {
     shared: Arc<SharedStream>,
     pos: u64,
 }
 
-impl Drop for StreamingEncrawSource {
+/// Backward-compatible alias for `StreamingHttpSource`.
+pub type StreamingEncrawSource = StreamingHttpSource;
+
+impl Drop for StreamingHttpSource {
     fn drop(&mut self) {
         self.shared.closed.store(true, Ordering::Release);
         let _g = self.shared.prefetch_mu.lock();
@@ -556,7 +761,7 @@ impl Drop for StreamingEncrawSource {
     }
 }
 
-impl StreamingEncrawSource {
+impl StreamingHttpSource {
     pub fn open(url: String, key_hex: Option<String>) -> Result<Self> {
         Self::open_with_stall(url, key_hex, None)
     }
@@ -564,6 +769,36 @@ impl StreamingEncrawSource {
     pub fn open_with_stall(
         url: String,
         key_hex: Option<String>,
+        stalled: Option<Arc<AtomicBool>>,
+    ) -> Result<Self> {
+        Self::open_with_client(
+            STREAM_HTTP.1.clone(),
+            url,
+            key_hex,
+            Vec::new(),
+            None,
+            stalled,
+        )
+    }
+
+    pub fn open_http(
+        url: String,
+        key_hex: Option<String>,
+        headers: Vec<(String, String)>,
+        known_total_len: Option<u64>,
+        proxy_url: Option<String>,
+        stalled: Option<Arc<AtomicBool>>,
+    ) -> Result<Self> {
+        let client = yt_http_client(proxy_url.as_deref())?;
+        Self::open_with_client(client, url, key_hex, headers, known_total_len, stalled)
+    }
+
+    fn open_with_client(
+        client: Client,
+        url: String,
+        key_hex: Option<String>,
+        headers: Vec<(String, String)>,
+        known_total_len: Option<u64>,
         stalled: Option<Arc<AtomicBool>>,
     ) -> Result<Self> {
         let key = match key_hex {
@@ -578,13 +813,14 @@ impl StreamingEncrawSource {
         let mut initial = None;
         let mut last_err = None;
         for delay_ms in OPEN_BACKOFF_MS.iter().copied().map(Some).chain([None]) {
-            match http_get_range_bytes(&url, &range) {
-                Ok(pair) => {
-                    initial = Some(pair);
+            match http_get_range_bytes(&client, &url, &range, &headers, known_total_len) {
+                Ok(triple) => {
+                    initial = Some(triple);
                     break;
                 }
                 Err(ChunkFetchError::FatalStatus(code)) => {
-                    anyhow::bail!("HTTP Range initial request failed: HTTP {code}");
+                    return Err(anyhow::Error::new(HttpFatalStatusError { status: code })
+                        .context(format!("HTTP Range initial request failed: HTTP {code}")));
                 }
                 Err(ChunkFetchError::Transient(msg)) => {
                     last_err = Some(msg);
@@ -594,15 +830,15 @@ impl StreamingEncrawSource {
                 }
             }
         }
-        let (mut first_chunk, reported_total) = match initial {
-            Some(pair) => pair,
+        let (mut first_chunk, reported_total, is_partial) = match initial {
+            Some(triple) => triple,
             None => anyhow::bail!(
                 "HTTP Range initial request failed: {}",
                 last_err.unwrap_or_else(|| "unknown error".into())
             ),
         };
-        let full_response_returned = reported_total.is_none()
-            || reported_total == Some(first_chunk.len() as u64);
+        let full_response_returned = !is_partial
+            && (reported_total.is_none() || reported_total == Some(first_chunk.len() as u64));
         let total_len = if let Some(t) = reported_total {
             t.max(first_chunk.len() as u64)
         } else {
@@ -626,8 +862,10 @@ impl StreamingEncrawSource {
         }
 
         let shared = Arc::new(SharedStream {
+            client,
             url,
             key,
+            headers,
             total_len,
             total_chunks,
             cache: Mutex::new(cache),
@@ -654,7 +892,7 @@ fn parse_content_range_total(headers: &reqwest::header::HeaderMap) -> Option<u64
     total_str.trim().parse::<u64>().ok()
 }
 
-impl Read for StreamingEncrawSource {
+impl Read for StreamingHttpSource {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         if self.pos >= self.shared.total_len || buf.is_empty() {
             return Ok(0);
@@ -679,7 +917,7 @@ impl Read for StreamingEncrawSource {
     }
 }
 
-impl Seek for StreamingEncrawSource {
+impl Seek for StreamingHttpSource {
     fn seek(&mut self, style: SeekFrom) -> io::Result<u64> {
         let new_pos: i64 = match style {
             SeekFrom::Start(n) => n as i64,
@@ -698,7 +936,7 @@ impl Seek for StreamingEncrawSource {
     }
 }
 
-impl MediaSource for StreamingEncrawSource {
+impl MediaSource for StreamingHttpSource {
     fn is_seekable(&self) -> bool {
         true
     }
@@ -955,11 +1193,28 @@ pub fn open_media_source_with_stall(
             Ok(Box::new(f))
         }
         TrackMediaInput::EncrawUrl { url, key_hex, .. } => {
-            let src = StreamingEncrawSource::open_with_stall(url.clone(), key_hex.clone(), stalled)?;
+            let src = StreamingHttpSource::open_with_stall(url.clone(), key_hex.clone(), stalled)?;
             Ok(Box::new(src))
         }
         TrackMediaInput::HlsStream { master_url, .. } => {
             let src = HlsAudioSource::open(master_url.clone())?;
+            Ok(Box::new(src))
+        }
+        TrackMediaInput::YtStreamUrl {
+            url,
+            proxy_url,
+            headers,
+            content_length,
+            ..
+        } => {
+            let src = StreamingHttpSource::open_http(
+                url.clone(),
+                None,
+                headers.clone(),
+                *content_length,
+                proxy_url.clone(),
+                stalled,
+            )?;
             Ok(Box::new(src))
         }
     }
@@ -1113,6 +1368,254 @@ mod tests {
         assert!(err.to_string().contains("403"));
         assert_eq!(hits_403.load(Ordering::Acquire), 1);
         assert!(started.elapsed() < Duration::from_secs(2));
+
+        stop.store(true, Ordering::Release);
+        let _ = server.join();
+    }
+
+    #[test]
+    fn extension_hint_handles_youtube_containers_and_urls() {
+        let mk = |url: &str, codec_hint: Option<&str>| TrackMediaInput::YtStreamUrl {
+            url: url.to_string(),
+            codec_hint: codec_hint.map(str::to_string),
+            proxy_url: None,
+            headers: Vec::new(),
+            content_length: None,
+        };
+        assert_eq!(mk("https://x", Some("webm")).extension_hint(), Some("webm"));
+        assert_eq!(mk("https://x", Some("weba")).extension_hint(), Some("webm"));
+        assert_eq!(
+            mk("https://x", Some("audio/webm; codecs=\"opus\"")).extension_hint(),
+            Some("webm")
+        );
+        assert_eq!(mk("https://x", Some("mka")).extension_hint(), Some("mka"));
+        assert_eq!(mk("https://x", Some("m4a")).extension_hint(), Some("m4a"));
+        assert_eq!(mk("https://x", Some("mp4")).extension_hint(), Some("m4a"));
+        assert_eq!(
+            mk("https://x", Some("audio/mp4; codecs=\"mp4a.40.2\"")).extension_hint(),
+            Some("m4a")
+        );
+        assert_eq!(mk("https://x", Some("ogg")).extension_hint(), Some("ogg"));
+        assert_eq!(mk("https://x", Some("opus")).extension_hint(), Some("ogg"));
+        assert_eq!(
+            mk("https://rr1.googlevideo.com/videoplayback?mime=audio%2Fwebm", None)
+                .extension_hint(),
+            Some("webm")
+        );
+        assert_eq!(
+            mk("https://rr1.googlevideo.com/videoplayback?mime=audio%2Fmp4", None)
+                .extension_hint(),
+            Some("m4a")
+        );
+        assert_eq!(
+            mk("https://example.com/audio.mka?token=1", None).extension_hint(),
+            Some("mka")
+        );
+        assert!(mk("https://x", None).is_network());
+    }
+
+    #[test]
+    fn normalize_yt_proxy_url_upgrades_socks5_and_isolates_client_cache() {
+        assert_eq!(normalize_yt_proxy_url("").unwrap(), None);
+        assert_eq!(normalize_yt_proxy_url("   ").unwrap(), None);
+        assert_eq!(
+            normalize_yt_proxy_url("socks5://127.0.0.1:1080").unwrap(),
+            Some("socks5h://127.0.0.1:1080".to_string())
+        );
+        assert_eq!(
+            normalize_yt_proxy_url("SOCKS5://user:pass@127.0.0.1:1080").unwrap(),
+            Some("socks5h://user:pass@127.0.0.1:1080".to_string())
+        );
+        assert_eq!(
+            normalize_yt_proxy_url("127.0.0.1:1080").unwrap(),
+            Some("socks5h://127.0.0.1:1080".to_string())
+        );
+        assert_eq!(
+            normalize_yt_proxy_url("user:pass@proxy.local:1080").unwrap(),
+            Some("socks5h://user:pass@proxy.local:1080".to_string())
+        );
+        assert_eq!(
+            normalize_yt_proxy_url("http://user:pass@127.0.0.1:8080").unwrap(),
+            Some("http://user:pass@127.0.0.1:8080".to_string())
+        );
+        assert_eq!(
+            normalize_yt_proxy_url("https://proxy.example:8443").unwrap(),
+            Some("https://proxy.example:8443".to_string())
+        );
+        assert_eq!(
+            normalize_yt_proxy_url("socks5://[::1]:1080").unwrap(),
+            Some("socks5h://[::1]:1080".to_string())
+        );
+        assert!(normalize_yt_proxy_url("ftp://127.0.0.1:21").is_err());
+        assert!(normalize_yt_proxy_url("socks5://").is_err());
+        assert!(normalize_yt_proxy_url("socks5://bad host:1080").is_err());
+        assert!(normalize_yt_proxy_url("socks5://no-port").is_err());
+        assert!(normalize_yt_proxy_url("no-port").is_err());
+        assert!(normalize_yt_proxy_url("socks5://[::1").is_err());
+
+        // YT client cache accepts normalized proxy and never mutates YM STREAM_HTTP
+        assert!(yt_http_client(None).is_ok());
+        assert!(yt_http_client(Some("socks5://127.0.0.1:1080")).is_ok());
+        assert!(yt_http_client(Some("socks5h://127.0.0.1:1080")).is_ok());
+    }
+
+    #[test]
+    fn streaming_http_source_headers_multichunk_seek_and_410_fail_fast() {
+        use std::io::{Read as _, Seek as _, Write as _};
+        use std::net::TcpListener;
+        use std::sync::atomic::AtomicUsize;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        // 300 KiB deterministic payload (> 2 chunks of 128 KiB)
+        let total_size = 300 * 1024usize;
+        let payload: Vec<u8> = (0..total_size).map(|i| ((i * 31 + 7) & 0xFF) as u8).collect();
+        let payload_srv = payload.clone();
+        let hits_410 = Arc::new(AtomicUsize::new(0));
+        let hits_410_srv = hits_410.clone();
+        let mid_403_served = Arc::new(AtomicBool::new(false));
+        let mid_403_srv = mid_403_served.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = stop.clone();
+        listener.set_nonblocking(true).unwrap();
+
+        let server = std::thread::spawn(move || {
+            while !stop_srv.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut req_buf = [0u8; 4096];
+                        let n = stream.read(&mut req_buf).unwrap_or(0);
+                        let req = String::from_utf8_lossy(&req_buf[..n]);
+                        let req_lower = req.to_ascii_lowercase();
+                        if req.contains("GET /gone") {
+                            hits_410_srv.fetch_add(1, Ordering::AcqRel);
+                            let _ = stream.write_all(
+                                b"HTTP/1.1 410 Gone\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            );
+                        } else if req.contains("GET /mid403") {
+                            if !mid_403_srv.swap(true, Ordering::AcqRel) {
+                                let chunk = &payload_srv[..CHUNK_SIZE as usize];
+                                let hdr = format!(
+                                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                    CHUNK_SIZE - 1,
+                                    payload_srv.len(),
+                                    chunk.len()
+                                );
+                                let _ = stream.write_all(hdr.as_bytes());
+                                let _ = stream.write_all(chunk);
+                            } else {
+                                let _ = stream.write_all(
+                                    b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                );
+                            }
+                        } else if req.contains("GET /ytstream") {
+                            if !req_lower.contains("x-test-auth: bearer-yt")
+                                || !req_lower.contains("user-agent: customyt/1.0")
+                            {
+                                let _ = stream.write_all(
+                                    b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                );
+                                continue;
+                            }
+                            let (start, end) = req
+                                .lines()
+                                .find_map(|line| {
+                                    let l = line.trim();
+                                    if l.to_ascii_lowercase().starts_with("range: bytes=") {
+                                        let spec = l.split('=').nth(1)?;
+                                        let (s, e) = spec.split_once('-')?;
+                                        let s_num = s.trim().parse::<usize>().ok()?;
+                                        let e_num = e
+                                            .trim()
+                                            .parse::<usize>()
+                                            .ok()
+                                            .unwrap_or(payload_srv.len() - 1)
+                                            .min(payload_srv.len() - 1);
+                                        Some((s_num, e_num))
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .unwrap_or((0, payload_srv.len() - 1));
+                            let slice = &payload_srv[start..=end];
+                            // Intentionally return wildcard total `/*` to verify `known_total_len` fallback
+                            let hdr = format!(
+                                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/*\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                slice.len()
+                            );
+                            let _ = stream.write_all(hdr.as_bytes());
+                            let _ = stream.write_all(slice);
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let headers = vec![
+            ("X-Test-Auth".to_string(), "bearer-yt".to_string()),
+            ("User-Agent".to_string(), "CustomYT/1.0".to_string()),
+        ];
+        let input = TrackMediaInput::YtStreamUrl {
+            url: format!("http://{addr}/ytstream"),
+            codec_hint: Some("m4a".into()),
+            proxy_url: None,
+            headers: headers.clone(),
+            content_length: Some(total_size as u64),
+        };
+        let mut src = open_media_source(&input).unwrap();
+        assert_eq!(src.byte_len(), Some(total_size as u64));
+        assert!(src.is_seekable());
+
+        // Instant seek near the end, then seek back to middle, then read to end
+        let tail_pos = total_size as u64 - 512;
+        assert_eq!(src.seek(SeekFrom::Start(tail_pos)).unwrap(), tail_pos);
+        let mut tail = vec![0u8; 512];
+        src.read_exact(&mut tail).unwrap();
+        assert_eq!(tail.as_slice(), &payload[tail_pos as usize..]);
+
+        let mid_pos = CHUNK_SIZE + 777;
+        assert_eq!(src.seek(SeekFrom::Start(mid_pos)).unwrap(), mid_pos);
+        let mut mid = vec![0u8; 4096];
+        src.read_exact(&mut mid).unwrap();
+        assert_eq!(mid.as_slice(), &payload[mid_pos as usize..mid_pos as usize + 4096]);
+        drop(src);
+
+        // 410 Gone fails fast on first attempt and surfaces HTTP 410 status
+        let err = StreamingHttpSource::open_http(
+            format!("http://{addr}/gone"),
+            None,
+            Vec::new(),
+            None,
+            None,
+            None,
+        )
+        .err()
+        .expect("410 must fail");
+        assert_eq!(hits_410.load(Ordering::Acquire), 1);
+        assert_eq!(extract_http_fatal_status(&err), Some(410));
+
+        // Mid-stream 403 on chunk 1 surfaces HttpFatalStatusError in io::Error
+        let mut mid_src = StreamingHttpSource::open_http(
+            format!("http://{addr}/mid403"),
+            None,
+            Vec::new(),
+            Some(total_size as u64),
+            None,
+            None,
+        )
+        .unwrap();
+        mid_src.seek(SeekFrom::Start(CHUNK_SIZE)).unwrap();
+        let mut buf = [0u8; 64];
+        let io_err = mid_src.read(&mut buf).unwrap_err();
+        assert_eq!(io_err.kind(), io::ErrorKind::PermissionDenied);
+        let anyhow_wrapped = anyhow::Error::new(io_err);
+        assert_eq!(extract_http_fatal_status(&anyhow_wrapped), Some(403));
 
         stop.store(true, Ordering::Release);
         let _ = server.join();

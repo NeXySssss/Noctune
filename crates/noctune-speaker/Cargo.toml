@@ -14,6 +14,7 @@ noctune-audio = { path = "../noctune-audio" }
 noctune-cache = { path = "../noctune-cache" }
 noctune-connect-proto = { path = "../noctune-connect-proto" }
 noctune-core = { path = "../noctune-core" }
+noctune-ytmusic = { path = "../noctune-ytmusic" }
 serde.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["signal"] }

@@ -513,6 +513,13 @@ impl PlayerCore {
     }
 
     pub async fn load_track_credits(&self, track_id: String) {
+        if track_id.starts_with(noctune_api::YT_ID_PREFIX) {
+            self.emit(CoreNotification::TrackCreditsLoaded {
+                track_id,
+                credits: Vec::new(),
+            });
+            return;
+        }
         let Some(cli) = self.client() else {
             self.emit(CoreNotification::TrackCreditsLoaded {
                 track_id,
@@ -605,7 +612,8 @@ impl PlayerCore {
             );
             me.emit(CoreNotification::HolidayTreeArtistsLoaded(items.clone()));
 
-            let Some(cli) = me.client() else { return };
+            let cli_opt = me.client();
+            let yt_enabled = me.state.read().settings.yt_music.enabled;
             let mut join_set = tokio::task::JoinSet::new();
             for (idx, item) in items.iter().enumerate() {
                 let need_id = item.artist_id.is_empty();
@@ -613,10 +621,22 @@ impl PlayerCore {
                 if !need_id && !need_face {
                     continue;
                 }
-                let cli = cli.clone();
+                let cli_opt = cli_opt.clone();
+                let yt = me.yt.clone();
                 let id = item.artist_id.clone();
                 let name = item.name.clone();
                 join_set.spawn(async move {
+                    if !need_id && id.starts_with(noctune_api::YT_ID_PREFIX) {
+                        if yt_enabled
+                            && let Ok(detail) = yt.client().get_artist(&id).await
+                        {
+                            return (idx, Some(id), detail.cover_url);
+                        }
+                        return (idx, None, None);
+                    }
+                    let Some(cli) = cli_opt else {
+                        return (idx, None, None);
+                    };
                     if !need_id {
                         if let Ok(info) = cli.get_artist_brief(&id).await {
                             let cov = info.artist.cover_url(200);
@@ -1786,14 +1806,32 @@ impl PlayerCore {
         mode: CombineMode,
         save_title: Option<String>,
     ) {
-        let Some(cli) = self.client() else {
+        let cli_opt = self.client();
+        if (owner_a != 0 || owner_b != 0) && cli_opt.is_none() {
             self.emit(CoreNotification::Toast("Сначала войди в аккаунт".into()));
             return;
+        }
+
+        let load_playlist = |owner: u64, kind: u64| {
+            let cli_c = cli_opt.clone();
+            async move {
+                if owner == 0 {
+                    return self
+                        .cache
+                        .get_hybrid_playlist_by_kind(kind)
+                        .map(|rec| rec.to_playlist())
+                        .ok_or_else(|| anyhow::anyhow!("Гибридный плейлист не найден"));
+                }
+                let Some(cli) = cli_c else {
+                    anyhow::bail!("Сначала войди в аккаунт");
+                };
+                cli.get_playlist(owner, kind).await
+            }
         };
 
         let (res_a, res_b) = tokio::join!(
-            cli.get_playlist(owner_a, kind_a),
-            cli.get_playlist(owner_b, kind_b),
+            load_playlist(owner_a, kind_a),
+            load_playlist(owner_b, kind_b),
         );
         let pl_a = match res_a {
             Ok(p) => p,
@@ -1831,6 +1869,49 @@ impl PlayerCore {
             .filter(|t| !t.is_empty());
 
         if let Some(clean) = save_clean {
+            let needs_hybrid = combined.iter().any(Track::is_youtube)
+                || owner_a == 0
+                || owner_b == 0
+                || cli_opt.is_none();
+            if needs_hybrid {
+                let id = format!("hybrid:{}", Uuid::new_v4().simple());
+                let kind = noctune_cache::fnv1a_64_nonzero(&id);
+                let cover_url = combined.first().and_then(|t| t.cover_url(300));
+                let rec = noctune_cache::HybridPlaylistRecord {
+                    id,
+                    kind,
+                    title: clean.clone(),
+                    description: Some("Объединённый гибридный плейлист".to_string()),
+                    cover_url,
+                    source_yt_playlist_id: None,
+                    tracks: combined,
+                    updated_at: Utc::now().timestamp(),
+                };
+                match self.cache.save_hybrid_playlist(&rec) {
+                    Ok(saved) => {
+                        let pl = saved.to_playlist();
+                        let playlists = self.cache.load_playlists();
+                        self.state.write().playlists = playlists;
+                        self.mark_sync_dirty();
+                        self.emit(CoreNotification::PlaylistLoaded(pl));
+                        self.emit(CoreNotification::LibraryUpdated);
+                        self.emit(CoreNotification::Toast(format!(
+                            "Гибридный плейлист «{clean}» сохранён ({count} треков)"
+                        )));
+                    }
+                    Err(e) => {
+                        self.emit(CoreNotification::Toast(format!(
+                            "Не удалось сохранить гибридный плейлист: {e}"
+                        )));
+                    }
+                }
+                return;
+            }
+
+            let Some(cli) = cli_opt else {
+                self.emit(CoreNotification::Toast("Сначала войди в аккаунт".into()));
+                return;
+            };
             match cli.create_playlist(&clean, "private").await {
                 Ok(mut pl) => {
                     let mut inserted = 0usize;
@@ -2598,5 +2679,50 @@ mod tests {
         assert_eq!(core.cache.load_all_ratings().get("t1"), Some(&5));
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn tagify_and_trashbin_support_youtube_track_ids_cleanly() {
+        let (_guard, root) = crate::test_core_lock().await;
+        let iso = root.join(format!("mod-yt-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&iso).unwrap();
+
+        let (core, _rx) = PlayerCore::start_with_options(crate::PlayerCoreOptions {
+            bus_suffix: Some("noctune_mod_yt_test".into()),
+            enable_tray: false,
+            headless_audio: true,
+            isolated_dir: Some(iso.clone()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        core.mutate_modules(|m| {
+            m.tagify = true;
+            m.trashbin = true;
+        });
+
+        let yt_id = "yt:dQw4w9WgXcQ";
+        core.add_track_tag(yt_id, "retro");
+        core.set_track_rating(yt_id, 5);
+        {
+            let st = core.state.read();
+            assert_eq!(st.track_tags.get(yt_id), Some(&vec!["retro".to_string()]));
+            assert_eq!(st.track_ratings.get(yt_id), Some(&5));
+        }
+
+        let yt_tr = make_track(yt_id, "Rick Astley");
+        assert!(!PlayerCore::is_track_blocked_in_state(&core.state.read(), &yt_tr));
+        core.block_track(yt_id.to_string(), Some("Rick Astley — Never Gonna Give You Up".into()));
+        assert!(PlayerCore::is_track_blocked_in_state(&core.state.read(), &yt_tr));
+
+        let combined = compute_combined_tracks(
+            vec![make_track("101", "YM"), yt_tr.clone()],
+            vec![yt_tr.clone(), make_track("yt:abc", "YT2")],
+            CombineMode::Union,
+        );
+        assert_eq!(combined.len(), 3);
+
+        let _ = std::fs::remove_dir_all(&iso);
     }
 }

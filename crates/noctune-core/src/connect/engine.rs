@@ -16,13 +16,13 @@ use noctune_cache::{
 };
 use noctune_connect_proto::{
     BULK_COMPRESS_THRESHOLD_BYTES, BulkAssembler, ClockState, CompactTrackMeta, DeviceCapabilities,
-    DeviceCert, DeviceIdentity, DeviceKind, E2eEnvelope, E2ePayload, GroupKey, PairingBundle,
-    PlaybackClock, PlaybackContext, PubKey32, QueueDelta, QueueManifest, QueueWindow,
-    RegisterDevice, RemotePlaybackCmd, RepeatModeWire, ReplayGuard, RevokeDevice, RoomDeviceInfo,
-    RoomIdentity, RoomManifest, SessionVersion, Sig64, TransferProof, TrustedDeviceEntry,
-    WireMessage, WrappedGroupKey, decode_manifest_compressed, encode_connect_pairing_uri,
-    encode_manifest_compressed, normalize_relay_ws_url, parse_connect_pairing_uri,
-    split_into_bulk_chunks, unwrap_group_key, verify_sync_wrapped_keys,
+    DeviceCert, DeviceIdentity, DeviceKind, DevicePresence, E2eEnvelope, E2ePayload, GroupKey,
+    PairingBundle, PlaybackClock, PlaybackContext, PubKey32, QueueDelta, QueueManifest,
+    QueueWindow, RegisterDevice, RemotePlaybackCmd, RepeatModeWire, ReplayGuard, RevokeDevice,
+    RoomDeviceInfo, RoomIdentity, RoomManifest, SessionVersion, Sig64, TransferProof,
+    TrustedDeviceEntry, WireMessage, WrappedGroupKey, YtGatewayInfo, decode_manifest_compressed,
+    encode_connect_pairing_uri, encode_manifest_compressed, normalize_relay_ws_url,
+    parse_connect_pairing_uri, split_into_bulk_chunks, unwrap_group_key, verify_sync_wrapped_keys,
     wrap_group_key_for_device,
 };
 use parking_lot::RwLock;
@@ -190,6 +190,14 @@ pub enum ConnectEngineEvent {
         sender_device_id: String,
         command: RemotePlaybackCmd,
     },
+    DevicePresenceUpdated {
+        device_id: String,
+        presence: DevicePresence,
+    },
+    GroupKeyChanged {
+        key_epoch: u32,
+        group_key: [u8; 32],
+    },
     Toast(String),
     Error(String),
 }
@@ -201,6 +209,9 @@ struct EngineShared {
     server_clock_offset_ms: AtomicI64,
     playback_epoch: AtomicU64,
     self_device_id: String,
+    device_kind: DeviceKind,
+    local_yt_gateway: RwLock<Option<YtGatewayInfo>>,
+    latest_group_key: RwLock<Option<(u32, [u8; 32])>>,
     app_backgrounded: AtomicBool,
 }
 
@@ -222,7 +233,7 @@ enum EngineCmd {
     ConfirmTransferReady(u64),
     AbortTransferPrepare { transfer_id: u64, reason: String },
     SendYieldAck { transfer_id: u64, exact_pos_ms: u64 },
-    UpdateLocalState(ConnectLocalState),
+    UpdateLocalState(Box<ConnectLocalState>),
     PublishClockSync(PlaybackClock),
     PublishQueueManifest {
         manifest: QueueManifest,
@@ -232,6 +243,8 @@ enum EngineCmd {
     PublishQueueDelta(QueueDelta),
     RequestQueueManifest(u64),
     SendRemoteCommand(RemotePlaybackCmd),
+    SetLocalYtGateway(Option<YtGatewayInfo>),
+    AnnounceLocalPresence,
     SetBackgrounded {
         backgrounded: bool,
         is_local_playing: bool,
@@ -444,6 +457,7 @@ impl ConnectEngine {
         } else {
             "Выключено"
         };
+        let empty_gateways: HashMap<PubKey32, YtGatewayInfo> = HashMap::new();
         let initial_snapshot = build_snapshot(&SnapshotBuildCtx {
             config: &config,
             self_device_id: &device_identity.device_id,
@@ -453,6 +467,8 @@ impl ConnectEngine {
             status_text: init_status,
             active_device_pk: None,
             online_devices: &[],
+            local_yt_gateway: None,
+            peer_yt_gateways: &empty_gateways,
             pairing_qr_uri: None,
             spake2_code: None,
             spake2_expires_at_ms: None,
@@ -460,6 +476,7 @@ impl ConnectEngine {
             local_state: None,
         });
 
+        let initial_group_key = secrets.latest_group_key().map(|(e, k)| (e, *k));
         let shared = Arc::new(EngineShared {
             snapshot: RwLock::new(initial_snapshot),
             config: RwLock::new(config.clone()),
@@ -467,6 +484,9 @@ impl ConnectEngine {
             server_clock_offset_ms: AtomicI64::new(0),
             playback_epoch: AtomicU64::new(0),
             self_device_id: device_identity.device_id.clone(),
+            device_kind,
+            local_yt_gateway: RwLock::new(None),
+            latest_group_key: RwLock::new(initial_group_key),
             app_backgrounded: AtomicBool::new(false),
         });
 
@@ -505,6 +525,9 @@ impl ConnectEngine {
             server_clock_offset_ms: AtomicI64::new(0),
             playback_epoch: AtomicU64::new(0),
             self_device_id: String::new(),
+            device_kind: current_device_kind(),
+            local_yt_gateway: RwLock::new(None),
+            latest_group_key: RwLock::new(None),
             app_backgrounded: AtomicBool::new(false),
         });
         (Self { cmd_tx, shared }, event_rx)
@@ -639,7 +662,9 @@ impl ConnectEngine {
     }
 
     pub fn update_local_state(&self, state: ConnectLocalState) {
-        let _ = self.cmd_tx.send(EngineCmd::UpdateLocalState(state));
+        let _ = self
+            .cmd_tx
+            .send(EngineCmd::UpdateLocalState(Box::new(state)));
     }
 
     pub fn publish_clock_sync(&self, clock: PlaybackClock) {
@@ -666,6 +691,37 @@ impl ConnectEngine {
 
     pub fn send_remote_command(&self, command: RemotePlaybackCmd) {
         let _ = self.cmd_tx.send(EngineCmd::SendRemoteCommand(command));
+    }
+
+    pub fn device_kind(&self) -> DeviceKind {
+        self.shared.device_kind
+    }
+
+    pub fn local_yt_gateway(&self) -> Option<YtGatewayInfo> {
+        self.shared.local_yt_gateway.read().clone()
+    }
+
+    pub fn current_group_key(&self) -> Option<[u8; 32]> {
+        self.shared.latest_group_key.read().map(|(_, k)| k)
+    }
+
+    pub fn current_group_key_with_epoch(&self) -> Option<(u32, [u8; 32])> {
+        *self.shared.latest_group_key.read()
+    }
+
+    pub fn set_local_yt_gateway(&self, info: Option<YtGatewayInfo>) {
+        {
+            let mut slot = self.shared.local_yt_gateway.write();
+            if *slot == info {
+                return;
+            }
+            *slot = info.clone();
+        }
+        let _ = self.cmd_tx.send(EngineCmd::SetLocalYtGateway(info));
+    }
+
+    pub fn announce_local_presence(&self) {
+        let _ = self.cmd_tx.send(EngineCmd::AnnounceLocalPresence);
     }
 
     pub fn set_backgrounded(&self, backgrounded: bool, is_local_playing: bool) {
@@ -740,6 +796,8 @@ struct ConnectActor {
     next_bulk_transfer_id: u64,
 
     local_state: ConnectLocalState,
+    local_yt_gateway: Option<YtGatewayInfo>,
+    peer_yt_gateways: HashMap<PubKey32, YtGatewayInfo>,
     last_sent_status: Option<(bool, f32, bool, String)>,
     pending_outbound_transfer: Option<PendingOutboundTransfer>,
     queued_transfer_target: Option<String>,
@@ -785,6 +843,8 @@ impl ConnectActor {
             "Подключение...".to_string()
         };
 
+        let local_yt_gateway = init.shared.local_yt_gateway.read().clone();
+
         Self {
             config: init.config,
             secrets: init.secrets,
@@ -811,6 +871,8 @@ impl ConnectActor {
             sends_since_checkpoint: 0,
             next_bulk_transfer_id: 1,
             local_state: ConnectLocalState::default(),
+            local_yt_gateway,
+            peer_yt_gateways: HashMap::new(),
             last_sent_status: None,
             pending_outbound_transfer: None,
             queued_transfer_target: None,
@@ -835,6 +897,13 @@ impl ConnectActor {
     }
 
     async fn run(mut self) {
+        if let Some((key_epoch, group_key)) = self.secrets.latest_group_key().map(|(e, k)| (e, *k)) {
+            *self.shared.latest_group_key.write() = Some((key_epoch, group_key));
+            let _ = self.event_tx.send(ConnectEngineEvent::GroupKeyChanged {
+                key_epoch,
+                group_key,
+            });
+        }
         if self.config.enabled && self.room.is_some() {
             self.start_connect();
         }
@@ -906,6 +975,7 @@ impl ConnectActor {
             self.persist_seq_checkpoint(true);
         }
         self.online_devices.clear();
+        self.peer_yt_gateways.clear();
         self.active_device_pk = None;
         self.status_text = "Отключено".to_string();
         self.publish_snapshot();
@@ -990,6 +1060,9 @@ impl ConnectActor {
                         trimmed.chars().filter(|c| !c.is_control()).take(48).collect();
                     self.sync_config_and_save();
                     self.send_device_status_if_changed();
+                    if self.local_yt_gateway.is_some() {
+                        self.announce_local_presence_if_connected();
+                    }
                     self.publish_snapshot();
                 }
             }
@@ -1094,7 +1167,7 @@ impl ConnectActor {
                 }
             }
             EngineCmd::UpdateLocalState(state) => {
-                self.local_state = state;
+                self.local_state = *state;
                 self.send_device_status_if_changed();
                 if self.session.is_some()
                     && !self.recovery_in_progress
@@ -1154,6 +1227,14 @@ impl ConnectActor {
                     command,
                 };
                 self.send_e2e_critical(&payload);
+            }
+            EngineCmd::SetLocalYtGateway(info) => {
+                self.local_yt_gateway = info;
+                self.announce_local_presence_if_connected();
+                self.publish_snapshot();
+            }
+            EngineCmd::AnnounceLocalPresence => {
+                self.announce_local_presence_if_connected();
             }
             EngineCmd::SetBackgrounded {
                 backgrounded,
@@ -1339,6 +1420,7 @@ impl ConnectActor {
             ) {
                 self.secrets
                     .upsert_group_key(unwrapped.key_epoch, &unwrapped.key);
+                self.sync_shared_group_key(true);
                 self.save_secrets_if_persisted();
             }
         }
@@ -1373,6 +1455,7 @@ impl ConnectActor {
         self.playback_epoch_set(effective_epoch);
         self.active_device_pk = server_active;
         self.online_devices = auth_ok.devices.clone();
+        self.prune_stale_peer_gateways();
         self.session = Some(conn.session);
         self.status_text = format!("Подключено ({})", self.online_devices.len());
 
@@ -1398,6 +1481,7 @@ impl ConnectActor {
         self.last_sent_status = None;
         self.send_device_status_if_changed();
         self.sync_manifest_after_auth(auth_ok.manifest_blob.as_ref());
+        self.announce_local_presence_if_connected();
 
         // 7. Decrypt cached latest_state if playing remotely
         if let Some(ref latest_bytes) = auth_ok.latest_state
@@ -1504,6 +1588,15 @@ impl ConnectActor {
             } => {
                 let my_pk = self.device_identity.device_pk;
                 let prev_active = self.active_device_pk;
+                let prev_online_pks: HashSet<PubKey32> = self
+                    .online_devices
+                    .iter()
+                    .filter(|d| d.device_pk != my_pk && !d.is_sleeping)
+                    .map(|d| d.device_pk)
+                    .collect();
+                let has_new_online_peer = devices
+                    .iter()
+                    .any(|d| d.device_pk != my_pk && !d.is_sleeping && !prev_online_pks.contains(&d.device_pk));
                 self.session_version = session_version;
                 self.playback_epoch_set(session_version.playback_epoch);
                 self.active_device_pk = active_device_pk;
@@ -1511,6 +1604,10 @@ impl ConnectActor {
                     self.recovery_in_progress = false;
                 }
                 self.online_devices = devices;
+                self.prune_stale_peer_gateways();
+                if has_new_online_peer {
+                    self.announce_local_presence_if_connected();
+                }
                 self.status_text = format!("Подключено ({})", self.online_devices.len());
 
                 if prev_active == Some(my_pk)
@@ -1835,8 +1932,15 @@ impl ConnectActor {
             return;
         }
 
+        let is_presence_cmd = matches!(
+            payload,
+            E2ePayload::RemoteCommand {
+                command: RemotePlaybackCmd::UpdateDevicePresence { .. },
+                ..
+            }
+        );
         let current_epoch = self.playback_epoch();
-        if current_epoch > 0 && env.session_epoch < current_epoch {
+        if !is_presence_cmd && current_epoch > 0 && env.session_epoch < current_epoch {
             tracing::debug!(
                 env_epoch = env.session_epoch,
                 current_epoch,
@@ -1954,14 +2058,19 @@ impl ConnectActor {
                     .event_tx
                     .send(ConnectEngineEvent::RemoteQueueDeltaReceived(delta));
             }
-            E2ePayload::RemoteCommand { cmd_id: _, command } => {
-                let _ = self
-                    .event_tx
-                    .send(ConnectEngineEvent::ExecuteRemoteCommand {
-                        sender_device_id: sender_pk.to_hex(),
-                        command,
-                    });
-            }
+            E2ePayload::RemoteCommand { cmd_id: _, command } => match command {
+                RemotePlaybackCmd::UpdateDevicePresence { presence } => {
+                    self.handle_incoming_device_presence(sender_pk, presence);
+                }
+                other => {
+                    let _ = self
+                        .event_tx
+                        .send(ConnectEngineEvent::ExecuteRemoteCommand {
+                            sender_device_id: sender_pk.to_hex(),
+                            command: other,
+                        });
+                }
+            },
             E2ePayload::TransferProofMsg { .. } => {}
         }
     }
@@ -2162,6 +2271,7 @@ impl ConnectActor {
 
         self.secrets
             .upsert_group_key(new_group_key.key_epoch, &new_group_key.key);
+        self.sync_shared_group_key(true);
         self.apply_updated_manifest(manifest);
         self.replay_guard.clear_sender(target_pk);
         self.save_secrets_if_persisted();
@@ -2173,6 +2283,7 @@ impl ConnectActor {
                 manifest_blob: manifest_bytes,
             });
         }
+        self.announce_local_presence_if_connected();
         self.emit_toast("Доступ устройства отозван, ключ комнаты обновлён");
         self.publish_snapshot();
     }
@@ -2225,11 +2336,13 @@ impl ConnectActor {
             )
         {
             self.secrets.upsert_group_key(new_gk.key_epoch, &new_gk.key);
+            self.sync_shared_group_key(true);
         }
 
         self.apply_updated_manifest(manifest);
         self.replay_guard.clear_sender(revoke.target_device_pk);
         self.save_secrets_if_persisted();
+        self.announce_local_presence_if_connected();
         self.publish_snapshot();
     }
 
@@ -2284,7 +2397,9 @@ impl ConnectActor {
                         my_wrapped,
                     ) {
                         self.secrets.upsert_group_key(gk.key_epoch, &gk.key);
+                        self.sync_shared_group_key(true);
                         self.save_secrets_if_persisted();
+                        self.announce_local_presence_if_connected();
                     }
                 }
                 let adopt = manifest.manifest_seq > local_seq
@@ -2352,9 +2467,13 @@ impl ConnectActor {
                     }
                 }
                 if changed || !out_wrapped.is_empty() {
+                    let had_wrapped = !out_wrapped.is_empty();
                     self.apply_updated_manifest(manifest);
                     self.save_secrets_if_persisted();
                     self.broadcast_sync_manifest(None, out_wrapped, out_sig);
+                    if had_wrapped {
+                        self.announce_local_presence_if_connected();
+                    }
                 }
             }
         }
@@ -2696,6 +2815,7 @@ impl ConnectActor {
             sess.close();
         }
         self.online_devices.clear();
+        self.peer_yt_gateways.clear();
         self.active_device_pk = None;
         self.status_text = status.to_string();
     }
@@ -2823,6 +2943,7 @@ impl ConnectActor {
         self.secrets.device_cert = Some(cert);
         self.secrets
             .upsert_group_key(group_key.key_epoch, &group_key.key);
+        self.sync_shared_group_key(true);
         self.apply_updated_manifest(manifest);
         self.room = Some(room);
         self.replay_guard = ReplayGuard::new();
@@ -3077,6 +3198,83 @@ impl ConnectActor {
         let _ = self.event_tx.send(ConnectEngineEvent::Error(s));
     }
 
+    fn sync_shared_group_key(&self, emit_event: bool) {
+        let latest = self
+            .secrets
+            .latest_group_key()
+            .map(|(epoch, key)| (epoch, *key));
+        let changed = {
+            let mut slot = self.shared.latest_group_key.write();
+            if *slot != latest {
+                *slot = latest;
+                true
+            } else {
+                false
+            }
+        };
+        if changed && emit_event && let Some((key_epoch, group_key)) = latest {
+            let _ = self.event_tx.send(ConnectEngineEvent::GroupKeyChanged {
+                key_epoch,
+                group_key,
+            });
+        }
+    }
+
+    fn build_local_device_presence(&self) -> DevicePresence {
+        DevicePresence {
+            device_id: self.device_identity.device_id.clone(),
+            device_name: self.config.device_name.clone(),
+            device_kind: self.shared.device_kind,
+            yt_gateway: self.local_yt_gateway.clone(),
+        }
+    }
+
+    fn announce_local_presence_if_connected(&mut self) {
+        if self.session.is_none() || self.sleeping_disconnected {
+            return;
+        }
+        let presence = self.build_local_device_presence();
+        let payload = E2ePayload::RemoteCommand {
+            cmd_id: *Uuid::new_v4().as_bytes(),
+            command: RemotePlaybackCmd::UpdateDevicePresence { presence },
+        };
+        self.send_e2e_critical(&payload);
+    }
+
+    fn prune_stale_peer_gateways(&mut self) {
+        self.peer_yt_gateways.retain(|pk, _| {
+            self.online_devices
+                .iter()
+                .any(|d| d.device_pk == *pk && !d.is_sleeping)
+        });
+    }
+
+    fn handle_incoming_device_presence(&mut self, sender_pk: PubKey32, presence: DevicePresence) {
+        if sender_pk == self.device_identity.device_pk {
+            return;
+        }
+        let peer_is_online = self.online_devices.is_empty()
+            || self
+                .online_devices
+                .iter()
+                .any(|d| d.device_pk == sender_pk && !d.is_sleeping);
+        if !peer_is_online {
+            return;
+        }
+        if let Some(gw) = presence.yt_gateway.clone() {
+            self.peer_yt_gateways.insert(sender_pk, gw);
+        } else {
+            self.peer_yt_gateways.remove(&sender_pk);
+        }
+        let _ = self
+            .event_tx
+            .send(ConnectEngineEvent::DevicePresenceUpdated {
+                device_id: sender_pk.to_hex(),
+                presence,
+            });
+        self.publish_snapshot();
+    }
+
     fn publish_snapshot(&self) {
         let snap = build_snapshot(&SnapshotBuildCtx {
             config: &self.config,
@@ -3087,6 +3285,8 @@ impl ConnectActor {
             status_text: &self.status_text,
             active_device_pk: self.active_device_pk,
             online_devices: &self.online_devices,
+            local_yt_gateway: self.local_yt_gateway.as_ref(),
+            peer_yt_gateways: &self.peer_yt_gateways,
             pairing_qr_uri: self.pairing_qr_uri.as_deref(),
             spake2_code: self.spake2_code.as_deref(),
             spake2_expires_at_ms: self.spake2_expires_at_ms,
@@ -3109,6 +3309,8 @@ struct SnapshotBuildCtx<'a> {
     status_text: &'a str,
     active_device_pk: Option<PubKey32>,
     online_devices: &'a [RoomDeviceInfo],
+    local_yt_gateway: Option<&'a YtGatewayInfo>,
+    peer_yt_gateways: &'a HashMap<PubKey32, YtGatewayInfo>,
     pairing_qr_uri: Option<&'a str>,
     spake2_code: Option<&'a str>,
     spake2_expires_at_ms: Option<i64>,
@@ -3132,6 +3334,18 @@ fn build_snapshot(ctx: &SnapshotBuildCtx<'_>) -> ConnectUiSnapshot {
         } else {
             (d.volume, d.muted)
         };
+        let yt_gateway = if is_self {
+            ctx.local_yt_gateway
+                .cloned()
+                .or_else(|| d.yt_gateway.clone())
+        } else if d.is_sleeping {
+            None
+        } else {
+            ctx.peer_yt_gateways
+                .get(&d.device_pk)
+                .cloned()
+                .or_else(|| d.yt_gateway.clone())
+        };
         devices.push(ConnectDeviceUi {
             device_id: d.device_id.clone(),
             device_name: if is_self {
@@ -3146,6 +3360,7 @@ fn build_snapshot(ctx: &SnapshotBuildCtx<'_>) -> ConnectUiSnapshot {
             volume: vol,
             muted,
             online: true,
+            yt_gateway,
         });
     }
 
@@ -3184,6 +3399,7 @@ fn build_snapshot(ctx: &SnapshotBuildCtx<'_>) -> ConnectUiSnapshot {
                     volume: 1.0,
                     muted: false,
                     online: false,
+                    yt_gateway: None,
                 });
             }
         }
@@ -4145,6 +4361,7 @@ mod tests {
                 volume: 1.0,
                 muted: false,
                 connected_at_ms: 200,
+                yt_gateway: None,
             },
             RoomDeviceInfo {
                 device_pk: dev_a.device_pk,
@@ -4156,6 +4373,7 @@ mod tests {
                 volume: 1.0,
                 muted: false,
                 connected_at_ms: 100,
+                yt_gateway: None,
             },
         ];
 

@@ -101,6 +101,27 @@ script_mod! {
             }
         }
 
+        lib_playlists_actions := View{
+            visible: false
+            width: Fill height: Fit
+            margin: Inset{left: 16 right: 16 bottom: 8}
+            flow: Right spacing: 8 align: Align{y: 0.5}
+            lib_import_yt_kicker := Label{
+                width: Fill padding: 0
+                max_lines: 1 text_overflow: Ellipsis
+                text: "YouTube · Плейлист по URL"
+                draw_text.color: #x8e8e9a
+                draw_text.text_style: theme.font_bold{font_size: 9.0}
+            }
+            btn_lib_import_yt := ClassicSubtleBtn{
+                width: Fit height: 48
+                content.padding: Inset{left: 14 right: 14}
+                content.label.text: "Импорт YT"
+                content.label.draw_text.color: #xffcc00
+                content.label.draw_text.text_style: theme.font_bold{font_size: 9.75}
+            }
+        }
+
         folder_controls := RoundedView{
             visible: false width: Fill height: Fit
             margin: Inset{left: 16 right: 16 bottom: 10}
@@ -321,6 +342,8 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Optio
     let browsing = active_sub == LibrarySubTab::Playlists && !is_opened_detail;
     let choosing = state.moving_playlist.is_some();
     let in_folder = state.folder.is_some() && !choosing;
+    ui.view(cx, ids!(lib_playlists_actions))
+        .set_visible(cx, browsing && !in_folder && !choosing);
     ui.view(cx, ids!(folder_controls)).set_visible(cx, browsing);
     ui.view(cx, ids!(remove_empty_folder))
         .set_visible(cx, browsing && in_folder && empty_folder);
@@ -334,7 +357,19 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Optio
     );
 
     let count_text = if let Some(col) = opened_pl {
-        plural_ru(col.tracks.len(), "трек", "трека", "треков")
+        let base = plural_ru(col.tracks.len(), "трек", "трека", "треков");
+        let has_yt = col.tracks.iter().any(|t| t.is_youtube());
+        let all_yt = !col.tracks.is_empty() && col.tracks.iter().all(|t| t.is_youtube());
+        let has_ym = col.tracks.iter().any(|t| !t.is_youtube());
+        if all_yt {
+            format!("YT · {base}")
+        } else if has_yt && has_ym {
+            format!("YM + YT · {base}")
+        } else if has_yt {
+            format!("YT · {base}")
+        } else {
+            base
+        }
     } else if let Some(artist) = opened_art {
         let total_rel = artist
             .albums_pager
@@ -342,7 +377,17 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Optio
             .map(|p| p.total as usize)
             .filter(|&t| t > artist.albums.len())
             .unwrap_or(artist.albums.len());
-        plural_ru(total_rel, "релиз", "релиза", "релизов")
+        let rel_txt = plural_ru(total_rel, "релиз", "релиза", "релизов");
+        let has_yt = artist.artist.id.starts_with("yt:")
+            || artist.albums.iter().any(|a| a.id.starts_with("yt:"))
+            || artist.popular_tracks.iter().any(|t| t.is_youtube());
+        if artist.artist.id.starts_with("yt:") {
+            format!("YT · {rel_txt}")
+        } else if has_yt {
+            format!("YM + YT · {rel_txt}")
+        } else {
+            rel_txt
+        }
     } else if entry_count == 0 {
         String::new()
     } else {
@@ -412,6 +457,17 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
             palette.accent_primary,
         );
     }
+
+    ui.label(cx, ids!(lib_import_yt_kicker))
+        .set_text_color(cx, palette.text_secondary);
+    tint_with_border(
+        cx,
+        ui.widget(cx, ids!(btn_lib_import_yt)),
+        palette.bg_card,
+        palette.border_subtle,
+    );
+    ui.label(cx, ids!(btn_lib_import_yt.content.label))
+        .set_text_color(cx, palette.accent_primary);
 
     tint_with_border(
         cx,

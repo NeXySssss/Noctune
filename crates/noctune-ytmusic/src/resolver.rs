@@ -1,0 +1,676 @@
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+use std::path::PathBuf;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+use std::time::Duration;
+
+use bytes::Bytes;
+use chrono::Utc;
+use parking_lot::RwLock;
+use reqwest::Method;
+use serde_json::{Value, json};
+use url::Url;
+
+use crate::error::{Result, YtMusicError};
+use crate::innertube::{YtCookieAuth, YtEndpointConfig};
+use crate::models::{InnerTubeClientKind, YtAudioFormat, YtResolvedStream};
+use crate::transport::{YtGatewayRouter, normalize_yt_proxy_url};
+
+pub type YtResolverFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<YtResolvedStream>> + Send + 'a>>;
+
+pub trait YtStreamResolver: Send + Sync {
+    fn resolve_streams<'a>(&'a self, video_id: &'a str) -> YtResolverFuture<'a>;
+}
+
+pub struct NativeYtStreamResolver {
+    router: Arc<YtGatewayRouter>,
+    endpoints: YtEndpointConfig,
+    auth: RwLock<Option<YtCookieAuth>>,
+    visitor_data: RwLock<Option<String>>,
+    clients: Vec<InnerTubeClientKind>,
+}
+
+impl std::fmt::Debug for NativeYtStreamResolver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NativeYtStreamResolver")
+            .field("clients", &self.clients)
+            .field("youtubei_base_url", &self.endpoints.youtubei_base_url)
+            .finish()
+    }
+}
+
+impl NativeYtStreamResolver {
+    pub fn new(router: Arc<YtGatewayRouter>) -> Self {
+        Self::with_endpoints(router, YtEndpointConfig::default())
+    }
+
+    pub fn with_endpoints(router: Arc<YtGatewayRouter>, endpoints: YtEndpointConfig) -> Self {
+        Self {
+            router,
+            endpoints,
+            auth: RwLock::new(None),
+            visitor_data: RwLock::new(None),
+            clients: vec![
+                InnerTubeClientKind::AndroidVr,
+                InnerTubeClientKind::Ios,
+                InnerTubeClientKind::Tv,
+                InnerTubeClientKind::WebRemix,
+            ],
+        }
+    }
+
+    pub fn with_clients(mut self, clients: Vec<InnerTubeClientKind>) -> Self {
+        if !clients.is_empty() {
+            self.clients = clients;
+        }
+        self
+    }
+
+    pub fn set_auth(&self, auth: Option<YtCookieAuth>) {
+        *self.auth.write() = auth;
+    }
+
+    pub fn set_visitor_data(&self, visitor_data: Option<String>) {
+        *self.visitor_data.write() = visitor_data.filter(|s| !s.trim().is_empty());
+    }
+
+    async fn probe_client(
+        &self,
+        client_kind: InnerTubeClientKind,
+        video_id: &str,
+    ) -> Result<(Vec<YtAudioFormat>, Option<f32>, Option<u64>)> {
+        let vd = self.visitor_data.read().clone();
+        let mut client_obj = serde_json::Map::new();
+        client_obj.insert("clientName".to_string(), json!(client_kind.client_name()));
+        client_obj.insert(
+            "clientVersion".to_string(),
+            json!(match client_kind {
+                InnerTubeClientKind::WebRemix => self.endpoints.client_version.as_str(),
+                _ => client_kind.client_version(),
+            }),
+        );
+        client_obj.insert("hl".to_string(), json!(self.endpoints.hl));
+        client_obj.insert("gl".to_string(), json!(self.endpoints.gl));
+        if let Some(ref v) = vd {
+            client_obj.insert("visitorData".to_string(), json!(v));
+        }
+
+        match client_kind {
+            InnerTubeClientKind::AndroidVr => {
+                client_obj.insert("deviceMake".to_string(), json!("Oculus"));
+                client_obj.insert("deviceModel".to_string(), json!("Quest 3"));
+                client_obj.insert("androidSdkVersion".to_string(), json!(32));
+                client_obj.insert("osName".to_string(), json!("Android"));
+                client_obj.insert("osVersion".to_string(), json!("12L"));
+            }
+            InnerTubeClientKind::Ios => {
+                client_obj.insert("deviceMake".to_string(), json!("Apple"));
+                client_obj.insert("deviceModel".to_string(), json!("iPhone16,2"));
+                client_obj.insert("osName".to_string(), json!("iPhone"));
+                client_obj.insert("osVersion".to_string(), json!("18.1.0.22B83"));
+            }
+            InnerTubeClientKind::Tv | InnerTubeClientKind::WebRemix => {}
+        }
+
+        let payload = json!({
+            "videoId": video_id,
+            "contentCheckOk": true,
+            "racyCheckOk": true,
+            "context": {
+                "client": Value::Object(client_obj),
+                "user": { "lockedSafetyMode": false }
+            }
+        });
+
+        let url = format!(
+            "{}/youtubei/v1/player?prettyPrint=false",
+            self.endpoints.youtubei_base_url.trim_end_matches('/')
+        );
+
+        let origin = self.endpoints.music_base_url.trim_end_matches('/');
+        let mut headers = vec![
+            ("Content-Type".to_string(), "application/json".to_string()),
+            (
+                "User-Agent".to_string(),
+                client_kind.user_agent().to_string(),
+            ),
+            (
+                "X-YouTube-Client-Name".to_string(),
+                client_kind.client_id_header().to_string(),
+            ),
+            (
+                "X-YouTube-Client-Version".to_string(),
+                match client_kind {
+                    InnerTubeClientKind::WebRemix => self.endpoints.client_version.clone(),
+                    _ => client_kind.client_version().to_string(),
+                },
+            ),
+            ("Origin".to_string(), origin.to_string()),
+        ];
+
+        if let Some(ref v) = vd {
+            headers.push(("X-Goog-Visitor-Id".to_string(), v.clone()));
+        }
+        if client_kind == InnerTubeClientKind::WebRemix
+            && let Some(auth) = self.auth.read().clone()
+        {
+            headers.extend(auth.build_auth_headers(origin, Utc::now().timestamp()));
+        }
+
+        let body_bytes = Bytes::from(
+            serde_json::to_vec(&payload)
+                .map_err(|e| YtMusicError::StreamExtractionFailed(e.to_string()))?,
+        );
+        let resp = self
+            .router
+            .send_routed(Method::POST, &url, &headers, Some(body_bytes))
+            .await?;
+
+        let status = resp.status();
+        if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            return Err(YtMusicError::RateLimited("player HTTP 429".to_string()));
+        }
+        if !status.is_success() {
+            return Err(YtMusicError::StreamExtractionFailed(format!(
+                "{} player returned HTTP {}",
+                client_kind.client_name(),
+                status.as_u16()
+            )));
+        }
+
+        let text = resp.text().await?;
+        let val: Value = serde_json::from_str(&text)
+            .map_err(|e| YtMusicError::StreamExtractionFailed(format!("invalid player JSON: {e}")))?;
+
+        if let Some(new_vd) = val
+            .pointer("/responseContext/visitorData")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        {
+            *self.visitor_data.write() = Some(new_vd.to_string());
+        }
+
+        let playability_status = val
+            .pointer("/playabilityStatus/status")
+            .and_then(Value::as_str)
+            .unwrap_or("OK");
+        if !playability_status.eq_ignore_ascii_case("OK") {
+            let reason = val
+                .pointer("/playabilityStatus/reason")
+                .and_then(Value::as_str)
+                .unwrap_or(playability_status);
+            return Err(YtMusicError::StreamExtractionFailed(format!(
+                "{} playability={playability_status}: {reason}",
+                client_kind.client_name()
+            )));
+        }
+
+        Ok(parse_player_formats(&val, client_kind))
+    }
+}
+
+impl YtStreamResolver for NativeYtStreamResolver {
+    fn resolve_streams<'a>(&'a self, video_id: &'a str) -> YtResolverFuture<'a> {
+        Box::pin(async move {
+            validate_video_id(video_id)?;
+
+            let mut all_formats: Vec<YtAudioFormat> = Vec::new();
+            let mut best_loudness: Option<f32> = None;
+            let mut best_duration: Option<u64> = None;
+            let mut last_err: Option<YtMusicError> = None;
+
+            for &client_kind in &self.clients {
+                match self.probe_client(client_kind, video_id).await {
+                    Ok((formats, loudness, duration)) => {
+                        if best_loudness.is_none() {
+                            best_loudness = loudness;
+                        }
+                        if best_duration.is_none() {
+                            best_duration = duration;
+                        }
+                        all_formats.extend(formats);
+
+                        // Continue across clients if `preferred_m4a.is_none()`, keeping any Opus
+                        // formats already discovered so Symphonia-playable M4A/AAC can still be found.
+                        if select_preferred_m4a(&all_formats).is_some() {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        tracing::debug!(
+                            "YT player probe failed on {} for {video_id}: {e}",
+                            client_kind.client_name()
+                        );
+                        last_err = Some(e);
+                    }
+                }
+            }
+
+            if all_formats.is_empty() {
+                return Err(last_err.unwrap_or_else(|| {
+                    YtMusicError::StreamExtractionFailed(format!(
+                        "no playable audio streams found for {video_id}"
+                    ))
+                }));
+            }
+
+            let preferred_opus = select_preferred_opus(&all_formats);
+            let preferred_m4a = select_preferred_m4a(&all_formats);
+
+            Ok(YtResolvedStream {
+                video_id: video_id.to_string(),
+                formats: all_formats,
+                preferred_opus,
+                preferred_m4a,
+                loudness_db: best_loudness,
+                duration_secs: best_duration,
+            })
+        })
+    }
+}
+
+fn validate_video_id(video_id: &str) -> Result<()> {
+    let trimmed = video_id.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 32
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(YtMusicError::NotFound(format!(
+            "invalid YouTube video id: {video_id}"
+        )));
+    }
+    Ok(())
+}
+
+fn json_u64(v: Option<&Value>) -> Option<u64> {
+    let val = v?;
+    val.as_u64()
+        .or_else(|| val.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+}
+
+fn json_u32(v: Option<&Value>) -> Option<u32> {
+    json_u64(v).and_then(|n| u32::try_from(n).ok())
+}
+
+fn parse_expire_unix(stream_url: &str) -> i64 {
+    if let Ok(parsed) = Url::parse(stream_url)
+        && let Some((_, exp)) = parsed.query_pairs().find(|(k, _)| k == "expire")
+        && let Ok(ts) = exp.parse::<i64>()
+    {
+        return ts;
+    }
+    Utc::now().timestamp() + 6 * 3600
+}
+
+fn parse_player_formats(
+    val: &Value,
+    client_kind: InnerTubeClientKind,
+) -> (Vec<YtAudioFormat>, Option<f32>, Option<u64>) {
+    let loudness_db = val
+        .pointer("/playerConfig/audioConfig/loudnessDb")
+        .or_else(|| val.pointer("/audioConfig/loudnessDb"))
+        .and_then(Value::as_f64)
+        .map(|f| f as f32);
+
+    let mut duration_secs = json_u64(val.pointer("/videoDetails/lengthSeconds"));
+
+    let mut formats = Vec::new();
+    let adaptive = val
+        .pointer("/streamingData/adaptiveFormats")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten();
+
+    for entry in adaptive {
+        let Some(url_str) = entry.get("url").and_then(Value::as_str) else {
+            // Skip ciphered entries; fallback clients or yt-dlp will handle them.
+            continue;
+        };
+        if url_str.trim().is_empty() {
+            continue;
+        }
+        let mime_type = entry
+            .get("mimeType")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let mime_lower = mime_type.to_ascii_lowercase();
+        let itag = json_u32(entry.get("itag")).unwrap_or(0);
+
+        let is_audio = mime_lower.starts_with("audio/")
+            || matches!(itag, 774 | 249..=251 | 139..=141);
+        if !is_audio {
+            continue;
+        }
+
+        let (codec, container) = if mime_lower.contains("opus") || matches!(itag, 774 | 249..=251) {
+            ("opus".to_string(), "webm".to_string())
+        } else if mime_lower.contains("mp4a") || mime_lower.contains("aac") || matches!(itag, 139..=141) {
+            ("aac".to_string(), "m4a".to_string())
+        } else {
+            continue;
+        };
+
+        if duration_secs.is_none()
+            && let Some(ms) = json_u64(entry.get("approxDurationMs"))
+        {
+            duration_secs = Some(ms / 1000);
+        }
+
+        formats.push(YtAudioFormat {
+            itag,
+            url: url_str.to_string(),
+            mime_type,
+            codec,
+            container,
+            bitrate_bps: json_u32(entry.get("bitrate"))
+                .or_else(|| json_u32(entry.get("averageBitrate")))
+                .unwrap_or(0),
+            sample_rate_hz: json_u32(entry.get("audioSampleRate")),
+            content_length: json_u64(entry.get("contentLength")),
+            expires_at_unix: parse_expire_unix(url_str),
+            loudness_db,
+            client_used: client_kind,
+            user_agent: client_kind.user_agent().to_string(),
+        });
+    }
+
+    (formats, loudness_db, duration_secs)
+}
+
+pub fn select_preferred_opus(formats: &[YtAudioFormat]) -> Option<YtAudioFormat> {
+    formats
+        .iter()
+        .filter(|f| f.is_opus())
+        .max_by_key(|f| {
+            let itag_rank = match f.itag {
+                774 => 30,
+                251 => 20,
+                250 => 10,
+                _ => 0,
+            };
+            (itag_rank, f.bitrate_bps)
+        })
+        .cloned()
+}
+
+pub fn select_preferred_m4a(formats: &[YtAudioFormat]) -> Option<YtAudioFormat> {
+    formats
+        .iter()
+        .filter(|f| f.is_aac_m4a())
+        .max_by_key(|f| {
+            let itag_rank = match f.itag {
+                141 => 30,
+                140 => 20,
+                139 => 10,
+                _ => 0,
+            };
+            (itag_rank, f.bitrate_bps)
+        })
+        .cloned()
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[derive(Debug, Clone)]
+pub struct YtDlpStreamResolver {
+    pub binary_path: String,
+    pub proxy_url: Option<String>,
+    pub cookies_file: Option<PathBuf>,
+    pub timeout: Duration,
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+impl Default for YtDlpStreamResolver {
+    fn default() -> Self {
+        Self {
+            binary_path: "yt-dlp".to_string(),
+            proxy_url: None,
+            cookies_file: None,
+            timeout: Duration::from_secs(15),
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+impl YtDlpStreamResolver {
+    pub fn new(proxy_url: Option<String>, cookies_file: Option<PathBuf>) -> Result<Self> {
+        let normalized_proxy = match proxy_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => Some(normalize_yt_proxy_url(raw)?),
+            None => None,
+        };
+        Ok(Self {
+            binary_path: "yt-dlp".to_string(),
+            proxy_url: normalized_proxy,
+            cookies_file,
+            timeout: Duration::from_secs(15),
+        })
+    }
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+impl YtStreamResolver for YtDlpStreamResolver {
+    fn resolve_streams<'a>(&'a self, video_id: &'a str) -> YtResolverFuture<'a> {
+        Box::pin(async move {
+            validate_video_id(video_id)?;
+            let watch_url = format!("https://music.youtube.com/watch?v={video_id}");
+
+            let mut cmd = tokio::process::Command::new(&self.binary_path);
+            cmd.args(["-j", "--no-playlist", "--no-warnings"]);
+            if let Some(ref proxy) = self.proxy_url {
+                cmd.args(["--proxy", proxy]);
+            }
+            if let Some(ref cookies) = self.cookies_file {
+                cmd.arg("--cookies").arg(cookies);
+            }
+            cmd.arg(&watch_url);
+            cmd.kill_on_drop(true);
+
+            let output = tokio::time::timeout(self.timeout, cmd.output())
+                .await
+                .map_err(|_| {
+                    YtMusicError::StreamExtractionFailed("yt-dlp timed out".to_string())
+                })?
+                .map_err(|e| {
+                    YtMusicError::StreamExtractionFailed(format!("yt-dlp spawn failed: {e}"))
+                })?;
+
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                let preview: String = stderr.chars().take(240).collect();
+                return Err(YtMusicError::StreamExtractionFailed(format!(
+                    "yt-dlp exited with {}: {preview}",
+                    output.status
+                )));
+            }
+
+            let val: Value = serde_json::from_slice(&output.stdout).map_err(|e| {
+                YtMusicError::StreamExtractionFailed(format!("yt-dlp invalid JSON: {e}"))
+            })?;
+
+            parse_yt_dlp_json(video_id, &val)
+        })
+    }
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn parse_yt_dlp_json(video_id: &str, val: &Value) -> Result<YtResolvedStream> {
+    let duration_secs = val.get("duration").and_then(Value::as_f64).map(|d| d.max(0.0) as u64);
+    let loudness_db = val
+        .get("loudness_db")
+        .and_then(Value::as_f64)
+        .map(|f| f as f32);
+
+    let mut formats = Vec::new();
+    if let Some(arr) = val.get("formats").and_then(Value::as_array) {
+        for entry in arr {
+            let Some(url_str) = entry.get("url").and_then(Value::as_str) else {
+                continue;
+            };
+            if url_str.trim().is_empty() {
+                continue;
+            }
+            let acodec = entry
+                .get("acodec")
+                .and_then(Value::as_str)
+                .unwrap_or("none")
+                .to_ascii_lowercase();
+            let vcodec = entry
+                .get("vcodec")
+                .and_then(Value::as_str)
+                .unwrap_or("none")
+                .to_ascii_lowercase();
+            if acodec == "none" || vcodec != "none" {
+                continue;
+            }
+
+            let ext = entry
+                .get("ext")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let (codec, container) = if acodec.contains("opus") || ext == "webm" {
+                ("opus".to_string(), "webm".to_string())
+            } else if acodec.contains("mp4a") || acodec.contains("aac") || ext == "m4a" {
+                ("aac".to_string(), "m4a".to_string())
+            } else {
+                continue;
+            };
+
+            let itag = entry
+                .get("format_id")
+                .and_then(Value::as_str)
+                .and_then(|s| s.parse::<u32>().ok())
+                .unwrap_or(0);
+            let bitrate_bps = entry
+                .get("abr")
+                .and_then(Value::as_f64)
+                .map(|k| (k * 1000.0).max(0.0) as u32)
+                .unwrap_or(0);
+            let sample_rate_hz = json_u32(entry.get("asr"));
+            let content_length = json_u64(entry.get("filesize"))
+                .or_else(|| json_u64(entry.get("filesize_approx")));
+            let user_agent = entry
+                .pointer("/http_headers/User-Agent")
+                .and_then(Value::as_str)
+                .unwrap_or(InnerTubeClientKind::WebRemix.user_agent())
+                .to_string();
+
+            formats.push(YtAudioFormat {
+                itag,
+                url: url_str.to_string(),
+                mime_type: format!("audio/{container}"),
+                codec,
+                container,
+                bitrate_bps,
+                sample_rate_hz,
+                content_length,
+                expires_at_unix: parse_expire_unix(url_str),
+                loudness_db,
+                client_used: InnerTubeClientKind::WebRemix,
+                user_agent,
+            });
+        }
+    }
+
+    if formats.is_empty() {
+        return Err(YtMusicError::StreamExtractionFailed(format!(
+            "yt-dlp found no playable audio streams for {video_id}"
+        )));
+    }
+
+    let preferred_opus = select_preferred_opus(&formats);
+    let preferred_m4a = select_preferred_m4a(&formats);
+
+    Ok(YtResolvedStream {
+        video_id: video_id.to_string(),
+        formats,
+        preferred_opus,
+        preferred_m4a,
+        loudness_db,
+        duration_secs,
+    })
+}
+
+pub struct ChainedYtStreamResolver {
+    native: NativeYtStreamResolver,
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    yt_dlp: RwLock<Option<YtDlpStreamResolver>>,
+    yt_dlp_enabled: RwLock<bool>,
+}
+
+impl std::fmt::Debug for ChainedYtStreamResolver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ChainedYtStreamResolver")
+            .field("yt_dlp_enabled", &*self.yt_dlp_enabled.read())
+            .finish()
+    }
+}
+
+impl ChainedYtStreamResolver {
+    pub fn new(native: NativeYtStreamResolver, yt_dlp_enabled: bool) -> Self {
+        Self {
+            native,
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            yt_dlp: RwLock::new(Some(YtDlpStreamResolver::default())),
+            yt_dlp_enabled: RwLock::new(yt_dlp_enabled),
+        }
+    }
+
+    pub fn native(&self) -> &NativeYtStreamResolver {
+        &self.native
+    }
+
+    pub fn set_yt_dlp_enabled(&self, enabled: bool) {
+        *self.yt_dlp_enabled.write() = enabled;
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    pub fn set_yt_dlp_resolver(&self, resolver: Option<YtDlpStreamResolver>) {
+        *self.yt_dlp.write() = resolver;
+    }
+}
+
+impl YtStreamResolver for ChainedYtStreamResolver {
+    fn resolve_streams<'a>(&'a self, video_id: &'a str) -> YtResolverFuture<'a> {
+        Box::pin(async move {
+            let native_res = self.native.resolve_streams(video_id).await;
+            let needs_fallback = match &native_res {
+                Ok(stream) => stream.preferred_m4a.is_none(),
+                Err(_) => true,
+            };
+
+            if !needs_fallback {
+                return native_res;
+            }
+
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            {
+                let yt_dlp_opt = if *self.yt_dlp_enabled.read() {
+                    self.yt_dlp.read().clone()
+                } else {
+                    None
+                };
+                if let Some(yt_dlp) = yt_dlp_opt
+                    && let Ok(mut fallback_stream) = yt_dlp.resolve_streams(video_id).await
+                {
+                    if let Ok(ref native_stream) = native_res {
+                        if fallback_stream.preferred_opus.is_none() {
+                            fallback_stream.preferred_opus = native_stream.preferred_opus.clone();
+                        }
+                        if fallback_stream.loudness_db.is_none() {
+                            fallback_stream.loudness_db = native_stream.loudness_db;
+                        }
+                    }
+                    return Ok(fallback_stream);
+                }
+            }
+
+            native_res
+        })
+    }
+}

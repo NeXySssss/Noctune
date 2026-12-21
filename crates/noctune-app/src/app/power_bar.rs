@@ -508,6 +508,12 @@ impl NoctuneApp {
         let query_empty = self.power_bar_query.is_empty();
         let focused = self.active_field == ActiveField::PowerBar;
         let selected_all = focused && self.input_select_all && !query_empty;
+        let is_lg = self.is_liquid_glass();
+        let muted_ink = if is_lg {
+            theme::lg_muted_ink()
+        } else {
+            theme::text_muted()
+        };
         let accent = theme::accent_gold();
         let max_modal_w = (self.viewport_w - 32.0).max(320.0);
         let top_margin = self.top_inset() + 56.0;
@@ -530,7 +536,7 @@ impl NoctuneApp {
                         .when(focused, |d| d.ml(px(4.)))
                         .truncate()
                         .text_base()
-                        .text_color(theme::text_muted())
+                        .text_color(muted_ink)
                         .child("Команды, треки, теги, плейлисты и станции..."),
                 )
         } else if focused {
@@ -603,10 +609,10 @@ impl NoctuneApp {
                             this.input_select_all = false;
                             cx.notify();
                         }))
-                        .child(icon(Icon::Close, 13.0, theme::text_muted())),
+                        .child(icon(Icon::Close, 13.0, muted_ink)),
                 )
             })
-            .child(div().flex_shrink_0().text_xs().font_weight(FontWeight::MEDIUM).text_color(theme::text_muted()).whitespace_nowrap().child("Esc"));
+            .child(div().flex_shrink_0().text_xs().font_weight(FontWeight::MEDIUM).text_color(muted_ink).whitespace_nowrap().child("Esc"));
 
         let mut list = div().id("power_bar_list").track_scroll(&self.power_bar_scroll).w_full().max_h(px(list_max_h)).overflow_y_scroll()
             .p_1p5().flex().flex_col().gap_0p5();
@@ -636,7 +642,7 @@ impl NoctuneApp {
                     )
                     .child(
                         div().flex_shrink_0().text_xs().font_weight(FontWeight::MEDIUM)
-                            .text_color(if is_selected { accent } else { theme::text_muted() })
+                            .text_color(if is_selected { accent } else { muted_ink })
                             .whitespace_nowrap().child(item.badge),
                     ),
             );
@@ -645,18 +651,28 @@ impl NoctuneApp {
         let footer = div().w_full().px_4().py_2().rounded_b(px(13.)).bg(theme::bg_recessed())
             .border_t_1().border_color(theme::hairline())
             .flex().items_center().justify_between().gap_3()
-            .child(div().text_xs().text_color(theme::text_muted()).whitespace_nowrap().child("↑↓ выбор · Enter открыть · Esc закрыть"))
+            .child(div().text_xs().text_color(muted_ink).whitespace_nowrap().child("↑↓ выбор · Enter открыть · Esc закрыть"))
             .child(
                 div()
                     .text_xs()
-                    .text_color(theme::text_muted())
+                    .text_color(muted_ink)
                     .whitespace_nowrap()
                     .child(if cfg!(target_os = "macos") { "⌘K" } else { "Ctrl+K" }),
             );
 
-        let modal_card = div().w(px(580.)).max_w(px(max_modal_w)).mt(px(top_margin))
-            .rounded(px(14.)).bg(theme::bg_popover()).border_1().border_color(theme::hairline())
-            .shadow(soft_card_shadow()).overflow_hidden().flex().flex_col()
+        let modal_card = div()
+            .w_full()
+            .when(is_lg, |d| d.rounded(px(18.0)))
+            .when(!is_lg, |d| {
+                d.rounded(px(14.))
+                    .bg(theme::bg_popover())
+                    .border_1()
+                    .border_color(theme::hairline())
+                    .shadow(soft_card_shadow())
+            })
+            .overflow_hidden()
+            .flex()
+            .flex_col()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
             .child(search_header)
@@ -670,7 +686,13 @@ impl NoctuneApp {
                 .bg(rgba(0x0000008c)).flex().items_start().justify_center()
                 .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| { this.close_power_bar(); cx.notify(); }))
                 .on_mouse_down(MouseButton::Right, cx.listener(|this, _, _, cx| { this.close_power_bar(); cx.notify(); }))
-                .child(modal_card),
+                .child(
+                    div()
+                        .w(px(580.))
+                        .max_w(px(max_modal_w))
+                        .mt(px(top_margin))
+                        .child(self.wrap_glass_overlay("lg_power_bar_glass", 18.0, modal_card)),
+                ),
         )
     }
 }

@@ -402,8 +402,22 @@ fn sync_state_locked(
         } else {
             "НА ПАУЗЕ"
         };
+        let origin_tag = if st.current_playback_origin.is_youtube() {
+            Some(st.current_playback_origin.badge())
+        } else if track.is_youtube() {
+            Some("YT")
+        } else {
+            st.current_track_uncensor_badge
+                .as_deref()
+                .filter(|b| !b.trim().is_empty())
+                .map(crate::uncensor_ui::uncensor_short_badge)
+        };
+        let state_text = match origin_tag {
+            Some(tag) => format!("{playback_label} · {tag}"),
+            None => playback_label.to_owned(),
+        };
         ui.label(cx, ids!(queue_now_state))
-            .set_text(cx, playback_label);
+            .set_text(cx, &state_text);
         ui.label(cx, ids!(queue_now_title))
             .set_text(cx, &track.display_title());
         ui.label(cx, ids!(queue_now_artist))
@@ -845,10 +859,14 @@ pub(crate) fn handle_actions(
             continue;
         };
         let swipe = contact(item.widget(cx, ids!(row_pad)), actions);
-        let more = entry.can_like
+        let trailing = entry.can_like
+            || entry.yt_versions_track.is_some()
+            || matches!(entry.action, EntryAction::JumpQueue { .. });
+        let more = trailing
             && (matches!(swipe, Contact::Left | Contact::Right | Contact::LongPress)
                 || tapped(item.widget(cx, ids!(more_hit)), actions, cx));
-        if more || tapped(item.widget(cx, ids!(like_hit)), actions, cx) {
+        let like_tap = entry.can_like && tapped(item.widget(cx, ids!(like_hit)), actions, cx);
+        if more || like_tap {
             let EntryAction::JumpQueue { index, revision } = entry.action else {
                 continue;
             };

@@ -150,6 +150,7 @@ mod tests {
             accent_hex: 0xFF_FF6B2C,
             secondary_hex: 0x2A140B,
             cover_path: "/tmp/c.jpg".into(),
+            origin: Default::default(),
         };
         let max_thumb = "A".repeat(2600);
         let json = encode_live_activity_json(&snap, None, Some(max_thumb.clone()));

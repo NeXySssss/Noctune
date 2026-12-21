@@ -65,6 +65,30 @@ impl Default for DeviceCapabilities {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct YtGatewayInfo {
+    #[serde(default)]
+    pub lan_addrs: Vec<String>,
+    #[serde(default)]
+    pub healthy: bool,
+    #[serde(default)]
+    pub egress: String,
+    #[serde(default)]
+    pub device_kind: DeviceKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct DevicePresence {
+    #[serde(default)]
+    pub device_id: String,
+    #[serde(default)]
+    pub device_name: String,
+    #[serde(default)]
+    pub device_kind: DeviceKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub yt_gateway: Option<YtGatewayInfo>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RoomDeviceInfo {
     pub device_pk: PubKey32,
@@ -76,6 +100,8 @@ pub struct RoomDeviceInfo {
     pub volume: f32,
     pub muted: bool,
     pub connected_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub yt_gateway: Option<YtGatewayInfo>,
 }
 
 /// Top-level WebSocket wire message bounded by `MAX_FRAME_BYTES` (64 KiB).

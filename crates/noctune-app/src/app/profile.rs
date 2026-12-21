@@ -1,3 +1,4 @@
+use super::liquid_glass_views::lg_tabular_nums;
 use super::types::*;
 use super::NoctuneApp;
 use crate::icons::{icon, Icon};
@@ -172,12 +173,14 @@ impl NoctuneApp {
         let accent_hover = theme::accent_gold_hover();
         let ink = theme::text_on_accent();
         let card_bg = theme::bg_card();
+        let is_lg = self.is_liquid_glass();
         let recessed = theme::bg_recessed();
 
         let Some(ref acc) = self.ui.account else {
             return div()
                 .px_6()
                 .py_8()
+                .when(is_lg, |d| d.pt(px(self.lg_hero_top_clearance())))
                 .flex()
                 .flex_col()
                 .items_start()
@@ -286,9 +289,13 @@ impl NoctuneApp {
             meta_parts.push(format!("UID {}", acc.account.uid));
         }
 
+        let hero_card_r = self.lg_card_radius(14.0);
+        let tile_r = self.lg_card_cover_radius(10.0);
+        let stat_card_r = self.lg_card_radius(12.0);
+
         let hero_card = div()
             .p_6()
-            .rounded(px(14.))
+            .rounded(px(hero_card_r))
             .bg(card_bg)
             .border_1()
             .border_color(theme::hairline())
@@ -606,7 +613,7 @@ impl NoctuneApp {
                 .min_w(self.spx(148.))
                 .overflow_hidden()
                 .p_3p5()
-                .rounded(px(10.))
+                .rounded(px(tile_r))
                 .bg(recessed)
                 .border_1()
                 .border_color(theme::hairline())
@@ -869,7 +876,7 @@ impl NoctuneApp {
 
         let mut plus_card = div()
             .p_5()
-            .rounded(px(14.))
+            .rounded(px(hero_card_r))
             .bg(card_bg)
             .border_1()
             .border_color(if has_plus {
@@ -1000,7 +1007,7 @@ impl NoctuneApp {
                 .flex_1()
                 .min_w(self.spx(136.))
                 .p_4()
-                .rounded(px(12.))
+                .rounded(px(stat_card_r))
                 .bg(card_bg)
                 .border_1()
                 .border_color(theme::hairline())
@@ -1030,6 +1037,7 @@ impl NoctuneApp {
                         .text_2xl()
                         .font_weight(FontWeight::EXTRA_BOLD)
                         .text_color(theme::white())
+                        .when(is_lg, |d| d.font_features(lg_tabular_nums()))
                         .child(count.to_string()),
                 )
                 .child(
@@ -1113,7 +1121,7 @@ impl NoctuneApp {
 
         let session_card = div()
             .p_5()
-            .rounded(px(14.))
+            .rounded(px(hero_card_r))
             .bg(card_bg)
             .border_1()
             .border_color(theme::hairline())
@@ -1135,16 +1143,39 @@ impl NoctuneApp {
                 row
             });
 
-        div()
-            .flex()
-            .flex_col()
-            .gap_5()
-            .px_6()
-            .pb_8()
-            .child(hero_card)
-            .child(plus_card)
-            .child(library_grid)
-            .child(session_card)
+        if is_lg {
+            let hero_band = self.lg_hero_band(
+                self.cur_header_tint,
+                div().px_6().pb_1().child(hero_card),
+            );
+            div()
+                .flex()
+                .flex_col()
+                .gap_5()
+                .pb_8()
+                .child(hero_band)
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_5()
+                        .px_6()
+                        .child(plus_card)
+                        .child(library_grid)
+                        .child(session_card),
+                )
+        } else {
+            div()
+                .flex()
+                .flex_col()
+                .gap_5()
+                .px_6()
+                .pb_8()
+                .child(hero_card)
+                .child(plus_card)
+                .child(library_grid)
+                .child(session_card)
+        }
     }
 }
 

@@ -30,8 +30,8 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tokio_tungstenite::tungstenite::Message;
 use noctune_cache::{
-    AppSettings, CloudSyncBackend, CloudSyncConfig, LibraryFolder, PlayEventRecord, TrackBookmark,
-    WavePreset,
+    AppSettings, CloudSyncBackend, CloudSyncConfig, HybridPlaylistRecord, LibraryFolder,
+    PlayEventRecord, TrackBookmark, WavePreset,
 };
 
 const SYNC_SCHEMA_VERSION: u32 = 1;
@@ -112,6 +112,7 @@ struct SyncedProfile {
     theme_accent: String,
     theme_bg: String,
     layout_mode: noctune_cache::LayoutMode,
+    desktop_glass_material: noctune_cache::GlassMaterialMode,
     quality: noctune_api::AudioQuality,
     normalization: bool,
     crossfade_secs: f32,
@@ -138,6 +139,13 @@ struct SyncedProfile {
     blocked_artists: Vec<String>,
     prefer_original_tracks: bool,
     uncensor_manifest_urls: Vec<String>,
+    yt_enabled: bool,
+    yt_auto_fallback: bool,
+    yt_auto_uncensor: bool,
+    yt_unified_search: bool,
+    yt_super_wave_percent: u8,
+    yt_use_lan_gateway: bool,
+    hybrid_playlists: Vec<HybridPlaylistRecord>,
 }
 
 impl Default for SyncedProfile {
@@ -149,6 +157,7 @@ impl Default for SyncedProfile {
             theme_accent: s.theme_accent,
             theme_bg: s.theme_bg,
             layout_mode: s.layout_mode,
+            desktop_glass_material: s.desktop_glass_material,
             quality: s.quality,
             normalization: s.normalization,
             crossfade_secs: s.crossfade_secs,
@@ -175,6 +184,13 @@ impl Default for SyncedProfile {
             blocked_artists: Vec::new(),
             prefer_original_tracks: false,
             uncensor_manifest_urls: Vec::new(),
+            yt_enabled: s.yt_music.enabled,
+            yt_auto_fallback: s.yt_music.auto_fallback,
+            yt_auto_uncensor: s.yt_music.auto_uncensor,
+            yt_unified_search: s.yt_music.unified_search,
+            yt_super_wave_percent: s.yt_music.super_wave_yt_percent,
+            yt_use_lan_gateway: s.yt_music.use_lan_gateway,
+            hybrid_playlists: Vec::new(),
         }
     }
 }
@@ -184,14 +200,17 @@ impl SyncedProfile {
         s: &AppSettings,
         tags: HashMap<String, Vec<String>>,
         ratings: HashMap<String, u8>,
+        mut hybrid_playlists: Vec<HybridPlaylistRecord>,
         updated_at: i64,
     ) -> Self {
+        hybrid_playlists.sort_by(|a, b| a.id.cmp(&b.id));
         Self {
             version: SYNC_SCHEMA_VERSION,
             updated_at,
             theme_accent: s.theme_accent.clone(),
             theme_bg: s.theme_bg.clone(),
             layout_mode: s.layout_mode,
+            desktop_glass_material: s.desktop_glass_material,
             quality: s.quality,
             normalization: s.normalization,
             crossfade_secs: s.crossfade_secs,
@@ -218,6 +237,13 @@ impl SyncedProfile {
             blocked_artists: s.modules.blocked_artists.clone(),
             prefer_original_tracks: s.modules.prefer_original_tracks,
             uncensor_manifest_urls: s.modules.uncensor_manifest_urls.clone(),
+            yt_enabled: s.yt_music.enabled,
+            yt_auto_fallback: s.yt_music.auto_fallback,
+            yt_auto_uncensor: s.yt_music.auto_uncensor,
+            yt_unified_search: s.yt_music.unified_search,
+            yt_super_wave_percent: s.yt_music.super_wave_yt_percent,
+            yt_use_lan_gateway: s.yt_music.use_lan_gateway,
+            hybrid_playlists,
         }
     }
 
@@ -299,6 +325,9 @@ impl SyncedProfile {
         merged.blocked_artists = merge_string_vec(&effective_local.blocked_artists, &remote.blocked_artists);
         merged.uncensor_manifest_urls =
             merge_string_vec(&effective_local.uncensor_manifest_urls, &remote.uncensor_manifest_urls);
+        // LWW/union merge hybrid playlists by id + updated_at
+        merged.hybrid_playlists =
+            merge_hybrid_playlists(&effective_local.hybrid_playlists, &remote.hybrid_playlists);
 
         let local_changed = !profiles_content_eq(effective_local, &merged);
         let remote_needs_push = !profiles_content_eq(remote, &merged);
@@ -318,7 +347,12 @@ impl SyncedProfile {
     ) {
         s.theme_accent = self.theme_accent.clone();
         s.theme_bg = self.theme_bg.clone();
-        s.layout_mode = self.layout_mode;
+        if !is_mobile {
+            s.layout_mode = self.layout_mode;
+            s.desktop_glass_material = self.desktop_glass_material;
+        } else if self.layout_mode != noctune_cache::LayoutMode::LiquidGlass {
+            s.layout_mode = self.layout_mode;
+        }
         // Audio quality & loudness normalization are device-local on mobile (and quality is
         // device-local when locked via `PlayerCoreOptions::locked_quality`) so desktop's
         // FLAC / -14 LUFS defaults never overwrite local device policy via Cloud Sync.
@@ -350,6 +384,15 @@ impl SyncedProfile {
         s.modules.blocked_artists = self.blocked_artists.clone();
         s.modules.prefer_original_tracks = self.prefer_original_tracks;
         s.modules.uncensor_manifest_urls = self.uncensor_manifest_urls.clone();
+        // Sync non-local YouTube Music preferences; keep `proxy_url`,
+        // `lan_gateway_host_enabled`, `lan_gateway_port`, `yt_dlp_fallback`,
+        // `cookie_header`, and `oauth_token` strictly device-local.
+        s.yt_music.enabled = self.yt_enabled;
+        s.yt_music.auto_fallback = self.yt_auto_fallback;
+        s.yt_music.auto_uncensor = self.yt_auto_uncensor;
+        s.yt_music.unified_search = self.yt_unified_search;
+        s.yt_music.super_wave_yt_percent = self.yt_super_wave_percent.min(100);
+        s.yt_music.use_lan_gateway = self.yt_use_lan_gateway;
     }
 }
 
@@ -357,9 +400,41 @@ fn profiles_content_eq(a: &SyncedProfile, b: &SyncedProfile) -> bool {
     let norm = |p: &SyncedProfile| -> String {
         let mut c = p.clone();
         c.updated_at = 0;
+        c.hybrid_playlists.sort_by(|x, y| x.id.cmp(&y.id));
         serde_json::to_string(&c).unwrap_or_default()
     };
     norm(a) == norm(b)
+}
+
+fn merge_hybrid_playlists(
+    primary: &[HybridPlaylistRecord],
+    secondary: &[HybridPlaylistRecord],
+) -> Vec<HybridPlaylistRecord> {
+    let mut by_id: HashMap<String, HybridPlaylistRecord> = HashMap::new();
+    for rec in primary.iter().chain(secondary.iter()) {
+        if rec.id.trim().is_empty() {
+            continue;
+        }
+        by_id
+            .entry(rec.id.clone())
+            .and_modify(|cur| {
+                if rec.updated_at > cur.updated_at {
+                    *cur = rec.clone();
+                } else if rec.updated_at == cur.updated_at && rec.tracks.len() > cur.tracks.len() {
+                    let mut seen: HashSet<String> =
+                        cur.tracks.iter().map(|t| t.id.clone()).collect();
+                    for t in &rec.tracks {
+                        if seen.insert(t.id.clone()) {
+                            cur.tracks.push(t.clone());
+                        }
+                    }
+                }
+            })
+            .or_insert_with(|| rec.clone());
+    }
+    let mut out: Vec<HybridPlaylistRecord> = by_id.into_values().collect();
+    out.sort_by(|a, b| a.id.cmp(&b.id));
+    out
 }
 
 fn merge_string_vec(primary: &[String], secondary: &[String]) -> Vec<String> {
@@ -1448,6 +1523,7 @@ impl PlayerCore {
     ) -> Result<(SyncedProfile, bool, bool)> {
         let local_tags = self.cache.load_all_tags();
         let local_ratings = self.cache.load_all_ratings();
+        let local_hybrids = self.cache.load_hybrid_playlists();
         let now = Utc::now().timestamp();
         let local_updated = if self.sync_dirty.load(Ordering::Acquire) || local_ts_hint == 0 {
             now
@@ -1456,7 +1532,13 @@ impl PlayerCore {
         };
         let local_profile = {
             let st = self.state.read();
-            SyncedProfile::from_local(&st.settings, local_tags, local_ratings, local_updated)
+            SyncedProfile::from_local(
+                &st.settings,
+                local_tags,
+                local_ratings,
+                local_hybrids,
+                local_updated,
+            )
         };
 
         let Some(remote_profile) = remote else {
@@ -1475,6 +1557,10 @@ impl PlayerCore {
         if changed_local {
             self.cache
                 .merge_tags_and_ratings(&merged.track_tags, &merged.track_ratings)?;
+            for hp in &merged.hybrid_playlists {
+                let _ = self.cache.save_hybrid_playlist(hp);
+            }
+            let refreshed_playlists = self.cache.load_playlists();
             let (eq, norm, crossfade, tagify_enabled, unc_disabled, unc_should_reload) = {
                 let mut st = self.state.write();
                 let before_unc = st.settings.modules.prefer_original_tracks;
@@ -1484,6 +1570,7 @@ impl PlayerCore {
                     is_mobile,
                     preserve_local_quality,
                 );
+                st.playlists = refreshed_playlists;
                 if let Some(locked_q) = self.locked_quality {
                     st.settings.quality = locked_q;
                 }
@@ -1534,6 +1621,7 @@ impl PlayerCore {
             self.audio
                 .send(noctune_audio::AudioCommand::SetCrossfadeSecs(crossfade));
             self.sync_audio_spectrum_needed();
+            self.sync_yt_service_from_settings();
         }
 
         Ok((merged, changed_local, remote_needs_push))
@@ -1925,5 +2013,161 @@ mod tests {
             noctune_api::AudioQuality::Standard
         );
         let _ = std::fs::remove_dir_all(&iso);
+    }
+
+    #[test]
+    fn yt_sync_preserves_device_local_fields_while_syncing_non_local_and_hybrid_playlists() {
+        let mut local_settings = AppSettings::default();
+        local_settings.yt_music.proxy_url = "socks5h://127.0.0.1:1080".into();
+        local_settings.yt_music.lan_gateway_host_enabled = true;
+        local_settings.yt_music.lan_gateway_port = 47481;
+        local_settings.yt_music.yt_dlp_fallback = true;
+        local_settings.yt_music.enabled = false;
+        local_settings.yt_music.super_wave_yt_percent = 10;
+
+        let local_hp = HybridPlaylistRecord {
+            id: "ytpl:PL_LOCAL".into(),
+            kind: 1001,
+            title: "Local Mix".into(),
+            description: None,
+            cover_url: None,
+            source_yt_playlist_id: Some("PL_LOCAL".into()),
+            tracks: vec![noctune_api::Track::from_youtube(
+                "vid1",
+                "Song 1".into(),
+                vec![],
+                None,
+                180_000,
+                None,
+                false,
+            )],
+            updated_at: 100,
+        };
+        let mut local_tags = HashMap::new();
+        local_tags.insert("yt:vid1".into(), vec!["night".into()]);
+        let local_profile = SyncedProfile::from_local(
+            &local_settings,
+            local_tags,
+            HashMap::new(),
+            vec![local_hp],
+            100,
+        );
+
+        let mut remote_profile = SyncedProfile {
+            updated_at: 200,
+            yt_enabled: true,
+            yt_auto_fallback: false,
+            yt_auto_uncensor: true,
+            yt_unified_search: false,
+            yt_super_wave_percent: 60,
+            yt_use_lan_gateway: false,
+            hybrid_playlists: vec![HybridPlaylistRecord {
+                id: "ytpl:PL_REMOTE".into(),
+                kind: 2002,
+                title: "Remote Mix".into(),
+                description: None,
+                cover_url: None,
+                source_yt_playlist_id: Some("PL_REMOTE".into()),
+                tracks: vec![noctune_api::Track::from_youtube(
+                    "vid2",
+                    "Song 2".into(),
+                    vec![],
+                    None,
+                    210_000,
+                    None,
+                    true,
+                )],
+                updated_at: 200,
+            }],
+            ..Default::default()
+        };
+        remote_profile
+            .track_tags
+            .insert("yt:vid2".into(), vec!["drive".into()]);
+        remote_profile.track_ratings.insert("yt:vid2".into(), 5);
+
+        let (merged, changed_local, remote_needs_push) =
+            SyncedProfile::merge_for_policy(&local_profile, &remote_profile, false, false);
+        assert!(changed_local);
+        assert!(remote_needs_push);
+        assert!(merged.yt_enabled);
+        assert!(!merged.yt_auto_fallback);
+        assert!(!merged.yt_unified_search);
+        assert_eq!(merged.yt_super_wave_percent, 60);
+        assert!(!merged.yt_use_lan_gateway);
+        assert_eq!(merged.hybrid_playlists.len(), 2);
+        assert_eq!(merged.track_tags["yt:vid1"], vec!["night"]);
+        assert_eq!(merged.track_tags["yt:vid2"], vec!["drive"]);
+        assert_eq!(merged.track_ratings["yt:vid2"], 5);
+
+        merged.apply_to_settings_with_policy(&mut local_settings, false, false);
+        // Synced fields adopted from remote:
+        assert!(local_settings.yt_music.enabled);
+        assert!(!local_settings.yt_music.auto_fallback);
+        assert!(!local_settings.yt_music.unified_search);
+        assert_eq!(local_settings.yt_music.super_wave_yt_percent, 60);
+        assert!(!local_settings.yt_music.use_lan_gateway);
+        // Strictly device-local fields MUST remain untouched:
+        assert_eq!(local_settings.yt_music.proxy_url, "socks5h://127.0.0.1:1080");
+        assert!(local_settings.yt_music.lan_gateway_host_enabled);
+        assert_eq!(local_settings.yt_music.lan_gateway_port, 47481);
+        assert!(local_settings.yt_music.yt_dlp_fallback);
+
+        // Legacy profile JSON without YT fields still deserializes cleanly via #[serde(default)]
+        let legacy_json = r#"{"version":1,"updated_at":1,"theme_accent":"gold"}"#;
+        let legacy: SyncedProfile = serde_json::from_str(legacy_json).unwrap();
+        assert!(legacy.yt_enabled);
+        assert_eq!(legacy.yt_super_wave_percent, 25);
+        assert!(legacy.hybrid_playlists.is_empty());
+        assert_eq!(legacy.layout_mode, noctune_cache::LayoutMode::Classic);
+        assert_eq!(
+            legacy.desktop_glass_material,
+            noctune_cache::GlassMaterialMode::Regular
+        );
+    }
+
+    #[test]
+    fn liquid_glass_layout_and_material_sync_roundtrip_and_preserve_mobile() {
+        let mut desktop_settings = AppSettings {
+            layout_mode: noctune_cache::LayoutMode::LiquidGlass,
+            desktop_glass_material: noctune_cache::GlassMaterialMode::Solid,
+            ..Default::default()
+        };
+        let local = SyncedProfile::from_local(
+            &desktop_settings,
+            HashMap::new(),
+            HashMap::new(),
+            Vec::new(),
+            100,
+        );
+        let remote_json = serde_json::to_string(&local).unwrap();
+        let parsed: SyncedProfile = serde_json::from_str(&remote_json).unwrap();
+        assert_eq!(parsed.layout_mode, noctune_cache::LayoutMode::LiquidGlass);
+        assert_eq!(
+            parsed.desktop_glass_material,
+            noctune_cache::GlassMaterialMode::Solid
+        );
+
+        let mut second_desktop = AppSettings::default();
+        parsed.apply_to_settings_with_policy(&mut second_desktop, false, false);
+        assert_eq!(
+            second_desktop.layout_mode,
+            noctune_cache::LayoutMode::LiquidGlass
+        );
+        assert_eq!(
+            second_desktop.desktop_glass_material,
+            noctune_cache::GlassMaterialMode::Solid
+        );
+
+        // Mobile retains its own Classic layout when desktop syncs LiquidGlass.
+        let mut mobile_settings = AppSettings::default();
+        parsed.apply_to_settings_with_policy(&mut mobile_settings, true, false);
+        assert_eq!(mobile_settings.layout_mode, noctune_cache::LayoutMode::Classic);
+        assert_eq!(
+            mobile_settings.desktop_glass_material,
+            noctune_cache::GlassMaterialMode::Regular
+        );
+        desktop_settings.layout_mode = noctune_cache::LayoutMode::Classic;
+        assert_eq!(desktop_settings.layout_mode, noctune_cache::LayoutMode::Classic);
     }
 }

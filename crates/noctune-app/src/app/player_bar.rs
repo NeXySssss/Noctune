@@ -4,9 +4,16 @@ use crate::icons::{icon, Icon};
 use crate::theme::{self, format_mmss};
 use crate::widgets::bar_slider;
 use gpui::{
-    div, linear_color_stop, linear_gradient, prelude::*, px, relative, rgb, rgba,
-    Context, FontWeight, Hsla, MouseButton, SharedString,
+    div, linear_color_stop, linear_gradient, prelude::*, px, relative, rgb, rgba, Context,
+    FontFeatures, FontWeight, Hsla, MouseButton, SharedString,
 };
+use std::sync::{Arc, LazyLock};
+
+fn player_tabular_nums() -> FontFeatures {
+    static TNUM: LazyLock<FontFeatures> =
+        LazyLock::new(|| FontFeatures(Arc::new(vec![("tnum".into(), 1)])));
+    TNUM.clone()
+}
 use noctune_cache::RepeatMode;
 
 impl NoctuneApp {
@@ -236,6 +243,16 @@ impl NoctuneApp {
             let art_b = tr_b.artists.first().map(|a| a.id.clone()).filter(|s| !s.is_empty());
             let tr_b_rmb = tr_b.clone();
             let next_q_idx = self.ui.queue_index + 1;
+            let origin_a = origin_badge_for_track(
+                tr_a,
+                Some(tr_a.id.as_str()),
+                self.ui.current_playback_origin,
+            );
+            let origin_b = origin_badge_for_track(
+                tr_b,
+                Some(tr_a.id.as_str()),
+                self.ui.current_playback_origin,
+            );
 
             div()
                 .flex_1()
@@ -294,20 +311,31 @@ impl NoctuneApp {
                                 .flex_col()
                                 .child(
                                     div()
-                                        .id(eid("pb_dj_a_title"))
-                                        .truncate()
-                                        .text_xs()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(theme::white())
-                                        .when_some(alb_a, |d, aid| {
-                                            d.cursor_pointer()
-                                                .hover(|s| s.underline())
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.fullscreen = false;
-                                                    this.navigate(Page::Album(aid.clone()), cx);
-                                                }))
-                                        })
-                                        .child(tr_a.display_title()),
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .min_w_0()
+                                        .child(
+                                            div()
+                                                .id(eid("pb_dj_a_title"))
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme::white())
+                                                .when_some(alb_a, |d, aid| {
+                                                    d.cursor_pointer()
+                                                        .hover(|s| s.underline())
+                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                            this.fullscreen = false;
+                                                            this.navigate(Page::Album(aid.clone()), cx);
+                                                        }))
+                                                })
+                                                .child(tr_a.display_title()),
+                                        )
+                                        .when_some(origin_a, |d, (lbl, is_yt)| {
+                                            d.child(self.render_source_pill(lbl, is_yt, lbl == "FLAC"))
+                                        }),
                                 )
                                 .child(
                                     div()
@@ -411,20 +439,31 @@ impl NoctuneApp {
                                 .flex_col()
                                 .child(
                                     div()
-                                        .id(eid("pb_dj_b_title"))
-                                        .truncate()
-                                        .text_xs()
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(accent)
-                                        .when_some(alb_b, |d, aid| {
-                                            d.cursor_pointer()
-                                                .hover(|s| s.underline())
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.fullscreen = false;
-                                                    this.navigate(Page::Album(aid.clone()), cx);
-                                                }))
-                                        })
-                                        .child(tr_b.display_title()),
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .min_w_0()
+                                        .child(
+                                            div()
+                                                .id(eid("pb_dj_b_title"))
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_xs()
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(accent)
+                                                .when_some(alb_b, |d, aid| {
+                                                    d.cursor_pointer()
+                                                        .hover(|s| s.underline())
+                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                            this.fullscreen = false;
+                                                            this.navigate(Page::Album(aid.clone()), cx);
+                                                        }))
+                                                })
+                                                .child(tr_b.display_title()),
+                                        )
+                                        .when_some(origin_b, |d, (lbl, is_yt)| {
+                                            d.child(self.render_source_pill(lbl, is_yt, lbl == "FLAC"))
+                                        }),
                                 )
                                 .child(
                                     div()
@@ -500,6 +539,19 @@ impl NoctuneApp {
                 }
             }
 
+            let origin_pill = origin_badge_for_track(
+                tr,
+                Some(tr.id.as_str()),
+                self.ui.current_playback_origin,
+            );
+            let extra_uncensor_badge = self
+                .ui
+                .current_track_uncensor_badge
+                .clone()
+                .filter(|b| {
+                    !b.is_empty()
+                        && !matches!(b.as_str(), "YT" | "YT FALLBACK" | "YT UNCUT")
+                });
             div()
                 .flex_1()
                 .h(self.spx(cover_box_h))
@@ -572,33 +624,30 @@ impl NoctuneApp {
                                         })
                                         .child(tr.display_title()),
                                 )
-                                .when_some(
-                                    self.ui
-                                        .current_track_uncensor_badge
-                                        .clone()
-                                        .filter(|b| !b.is_empty()),
-                                    |d, badge| {
-                                        let is_local = badge.eq_ignore_ascii_case("LOCAL");
-                                        let pill_col = if is_local {
-                                            theme::badge_green()
-                                        } else {
-                                            theme::accent_gold()
-                                        };
-                                        d.child(
-                                            div()
-                                                .flex_shrink_0()
-                                                .whitespace_nowrap()
-                                                .px_1p5()
-                                                .py(px(1.))
-                                                .rounded(px(4.))
-                                                .bg(theme::with_alpha(pill_col, 0.14))
-                                                .text_size(px(9.0))
-                                                .font_weight(FontWeight::BOLD)
-                                                .text_color(pill_col)
-                                                .child(badge),
-                                        )
-                                    },
-                                ),
+                                .when_some(origin_pill, |d, (lbl, is_yt)| {
+                                    d.child(self.render_source_pill(lbl, is_yt, lbl == "FLAC"))
+                                })
+                                .when_some(extra_uncensor_badge, |d, badge| {
+                                    let is_local = badge.eq_ignore_ascii_case("LOCAL");
+                                    let pill_col = if is_local {
+                                        theme::badge_green()
+                                    } else {
+                                        theme::accent_gold()
+                                    };
+                                    d.child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .whitespace_nowrap()
+                                            .px_1p5()
+                                            .py(px(1.))
+                                            .rounded(px(4.))
+                                            .bg(theme::with_alpha(pill_col, 0.14))
+                                            .text_size(px(9.0))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(pill_col)
+                                            .child(badge),
+                                    )
+                                }),
                         )
                         .child(artists_row),
                 )
@@ -971,6 +1020,7 @@ impl NoctuneApp {
                             .items_center()
                             .justify_end()
                             .whitespace_nowrap()
+                            .font_features(player_tabular_nums())
                             .text_xs()
                             .text_color(theme::text_muted())
                             .child(format_mmss(self.live_pos_secs)),
@@ -1065,6 +1115,7 @@ impl NoctuneApp {
                             .items_center()
                             .justify_start()
                             .whitespace_nowrap()
+                            .font_features(player_tabular_nums())
                             .text_xs()
                             .text_color(theme::text_muted())
                             .child(format_mmss(self.ui.duration_secs)),
@@ -1182,11 +1233,16 @@ impl NoctuneApp {
         } else {
             false
         };
+        let badge_est_w = if self.ui.quality_badge.chars().count() > 6 {
+            self.s(84.0)
+        } else {
+            self.s(52.0)
+        };
         let show_badge = if !self.ui.quality_badge.is_empty()
             && eff_side >= 310.0
-            && used_w + self.s(52.0) + gap_px <= side_budget
+            && used_w + badge_est_w + gap_px <= side_budget
         {
-            used_w += self.s(52.0) + gap_px;
+            used_w += badge_est_w + gap_px;
             true
         } else {
             false
@@ -1498,6 +1554,16 @@ impl NoctuneApp {
                 )
             })
             .when(show_badge, |d| {
+                let is_yt = self.ui.current_playback_origin.is_youtube()
+                    || self.ui.quality_badge.starts_with("YT");
+                let is_flac = !is_yt && self.ui.quality_badge.contains("FLAC");
+                let badge_col = if is_yt {
+                    theme::danger_red()
+                } else if is_flac {
+                    theme::badge_green()
+                } else {
+                    theme::accent_gold()
+                };
                 d.child(
                     div()
                         .flex_shrink_0()
@@ -1508,10 +1574,12 @@ impl NoctuneApp {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .bg(theme::bg_chip())
+                        .bg(theme::with_alpha(badge_col, 0.16))
+                        .border_1()
+                        .border_color(theme::with_alpha(badge_col, 0.40))
                         .text_xs()
                         .font_weight(FontWeight::BOLD)
-                        .text_color(theme::accent_gold())
+                        .text_color(badge_col)
                         .child(self.ui.quality_badge.clone()),
                 )
             })

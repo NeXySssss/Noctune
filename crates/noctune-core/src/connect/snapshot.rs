@@ -1,5 +1,5 @@
 use noctune_cache::{ConnectRelayMode, DEFAULT_COORDINATOR_URL};
-use noctune_connect_proto::{DeviceKind, PubKey32};
+use noctune_connect_proto::{DeviceKind, PubKey32, YtGatewayInfo};
 use serde::{Deserialize, Serialize};
 
 /// Active playback target for the Unified Playback Facade in `PlayerCore`.
@@ -38,7 +38,7 @@ impl PlaybackTarget {
 }
 
 /// Live room device entry exposed to Desktop & Mobile Connect UIs.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct ConnectDeviceUi {
     pub device_id: String,
     pub device_name: String,
@@ -49,6 +49,8 @@ pub struct ConnectDeviceUi {
     pub volume: f32,
     pub muted: bool,
     pub online: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub yt_gateway: Option<YtGatewayInfo>,
 }
 
 /// Trusted room member entry from the signed `RoomManifest`, exposed in Settings.

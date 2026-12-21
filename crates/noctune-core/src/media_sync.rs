@@ -1,18 +1,18 @@
 use crate::{
     ConnectConfig, ConnectEngine, ConnectEngineEvent, ConnectLocalState, ConnectUiSnapshot,
-    CoreNotification, PlaybackTarget, PlayerCore, PreparedTransfer, RemoteStateView,
-    TrackPlaceholderExt,
+    CoreNotification, PlaybackOrigin, PlaybackTarget, PlayerCore, PreparedTransfer,
+    RemoteStateView, TrackPlaceholderExt, TrackSource,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use noctune_api::{Album, Artist, R128Info, Track};
-use noctune_audio::{AudioCommand, DjSetMode, DjTransitionStyle, TrackMediaInput};
+use noctune_audio::{AudioCommand, DjSetMode, DjTransitionStyle};
 use noctune_cache::{CloudSyncConfig, RepeatMode};
 use noctune_connect_proto::{
     ClockState, ClockSyncAction, CompactAlbumMeta, CompactArtistMeta, CompactR128,
-    CompactTrackMeta, PlaybackClock, PlaybackContext, QueueDelta, QueueDeltaOp, QueueItemRef,
-    QueueManifest, QueueWindow, QueueWindowTrack, RemotePlaybackCmd, RepeatModeWire,
-    WaveFiltersSnapshot,
+    CompactTrackMeta, DeviceKind, PlaybackClock, PlaybackContext, PlaybackOriginWire, QueueDelta,
+    QueueDeltaOp, QueueItemRef, QueueManifest, QueueWindow, QueueWindowTrack, RemotePlaybackCmd,
+    RepeatModeWire, TrackSourceWire, WaveFiltersSnapshot,
 };
 #[cfg(any(target_os = "android", target_os = "ios"))]
 use noctune_os_media::{mobile_bridge, MobileCommand, MobileMediaItem, MobilePlaybackSnapshot};
@@ -135,6 +135,7 @@ pub(crate) fn should_push_live_activity(
         || p.accent_hex != next.accent_hex
         || p.secondary_hex != next.secondary_hex
         || p.cover_path != next.cover_path
+        || p.origin != next.origin
         || (p.duration_secs - next.duration_secs).abs() > 0.5
         || (p.playback_speed - next.playback_speed).abs() > 0.01
     {
@@ -167,6 +168,7 @@ pub(super) struct MprisFingerprint {
     cover_path: Option<std::path::PathBuf>,
     position_bucket: i64,
     discord_flags: u8,
+    origin: PlaybackOrigin,
 }
 
 impl PlayerCore {
@@ -202,6 +204,7 @@ impl PlayerCore {
     }
 
     pub(super) async fn tick(self: &Arc<Self>, sync_mpris: bool) -> bool {
+        self.sync_local_yt_gateway_presence();
         if self.playback_target().is_remote() {
             let remote_clock = self.connect.remote_clock();
             let remote_pos_ms = self.connect.project_remote_pos_ms();
@@ -258,7 +261,7 @@ impl PlayerCore {
         }
 
         let load_busy = self.loading_inflight.load(std::sync::atomic::Ordering::Acquire) > 0;
-        let (needs_write, transition_sync, ab_enabled, ab_a, ab_b, sleep_mod_on, sleep_end, user_vol) = {
+        let (needs_write, transition_sync, err_changed, ab_enabled, ab_a, ab_b, sleep_mod_on, sleep_end, user_vol) = {
             let st = self.state.read();
             let snap_matches_current = snap.track_id.as_deref().is_some_and(|sid| {
                 st.current_track.as_ref().is_some_and(|t| t.id == sid)
@@ -335,6 +338,7 @@ impl PlayerCore {
             (
                 any_write,
                 transition,
+                err_changed,
                 st.settings.modules.ab_loop,
                 st.ab_loop_a,
                 st.ab_loop_b,
@@ -623,18 +627,29 @@ impl PlayerCore {
             self.push_mpris_now().await;
         } else if finished_now && !load_busy {
             // Track finished without gapless preload — recover same track on transient mid-track error
-            // before ever skipping ahead to the next track!
+            // (including YouTube 403/410 stream URL expiry) before ever skipping ahead to the next track!
             if snap.last_finished_was_error {
-                let (cur_id, pos, dur) = {
+                let (cur_id, origin, pos, dur) = {
                     let st = self.state.read();
                     (
                         st.current_track.as_ref().map(|t| t.id.clone()),
+                        st.current_playback_origin,
                         st.position_secs,
                         st.duration_secs,
                     )
                 };
+                let is_yt_http_expired = matches!(snap.last_error_http_status, Some(403 | 410))
+                    && (origin.is_youtube()
+                        || cur_id
+                            .as_deref()
+                            .is_some_and(|id| id.starts_with(noctune_api::YT_ID_PREFIX)));
+                let can_recover_pos = if is_yt_http_expired {
+                    dur <= 0.0 || pos < (dur - 0.5).max(0.5)
+                } else {
+                    dur <= 0.0 || pos < (dur - 4.0).max(1.0)
+                };
                 if let Some(tid) = cur_id
-                    && (dur <= 0.0 || pos < (dur - 4.0).max(1.0))
+                    && can_recover_pos
                 {
                     let attempt_opt = {
                         let mut rec = self.mid_track_recovery.write();
@@ -651,15 +666,28 @@ impl PlayerCore {
                         }
                     };
                     if let Some(attempt) = attempt_opt {
-                        noctune_audio::record_network_issue();
-                        crate::diagnostics::record_diag_event(
-                            "mid_track_recover",
-                            format!("id={tid} pos={pos:.2} attempt={attempt}"),
-                        );
+                        if is_yt_http_expired {
+                            self.invalidate_yt_stream_for_track(Some(&tid), origin);
+                            crate::diagnostics::record_diag_event(
+                                "yt_url_expired_recover",
+                                format!(
+                                    "id={tid} status={:?} pos={pos:.2} attempt={attempt}",
+                                    snap.last_error_http_status
+                                ),
+                            );
+                        } else {
+                            noctune_audio::record_network_issue();
+                            crate::diagnostics::record_diag_event(
+                                "mid_track_recover",
+                                format!("id={tid} pos={pos:.2} attempt={attempt}"),
+                            );
+                        }
                         if attempt == 1 {
-                            self.emit(CoreNotification::Toast(
-                                "Связь прервалась — переподключаю трек…".into(),
-                            ));
+                            self.emit(CoreNotification::Toast(if is_yt_http_expired {
+                                "Ссылка YouTube истекла — обновляю поток…".into()
+                            } else {
+                                "Связь прервалась — переподключаю трек…".into()
+                            }));
                         }
                         self.play_current_index_at(true, pos).await;
                         return true;
@@ -698,6 +726,56 @@ impl PlayerCore {
                 self.next_track().await;
             }
         } else {
+            if !load_busy
+                && !snap.is_buffering
+                && snap.track_id.is_none()
+                && err_changed
+                && matches!(snap.last_error_http_status, Some(403 | 410))
+            {
+                let (cur_id, origin, pos) = {
+                    let st = self.state.read();
+                    (
+                        st.current_track.as_ref().map(|t| t.id.clone()),
+                        st.current_playback_origin,
+                        st.position_secs,
+                    )
+                };
+                if let Some(tid) = cur_id
+                    && (origin.is_youtube() || tid.starts_with(noctune_api::YT_ID_PREFIX))
+                {
+                    let attempt_opt = {
+                        let mut rec = self.mid_track_recovery.write();
+                        if rec.0.as_deref() == Some(tid.as_str()) {
+                            if rec.1 < 2 {
+                                rec.1 += 1;
+                                Some(rec.1)
+                            } else {
+                                None
+                            }
+                        } else {
+                            *rec = (Some(tid.clone()), 1);
+                            Some(1)
+                        }
+                    };
+                    if let Some(attempt) = attempt_opt {
+                        self.invalidate_yt_stream_for_track(Some(&tid), origin);
+                        crate::diagnostics::record_diag_event(
+                            "yt_url_expired_open_recover",
+                            format!(
+                                "id={tid} status={:?} pos={pos:.2} attempt={attempt}",
+                                snap.last_error_http_status
+                            ),
+                        );
+                        if attempt == 1 {
+                            self.emit(CoreNotification::Toast(
+                                "Ссылка YouTube истекла — обновляю поток…".into(),
+                            ));
+                        }
+                        self.play_current_index_at(true, pos).await;
+                        return true;
+                    }
+                }
+            }
             // Safety-net sync: ONLY heal divergence when NO track load is in flight and AudioEngine
             // has settled (prevents rewinding queue_index back to the old track while Next is loading!).
             let cur_matches_active = self
@@ -864,6 +942,7 @@ impl PlayerCore {
             } else {
                 (st.position_secs.max(0.0) * 100.0) as i64
             };
+            let media_origin = st.current_playback_origin.to_media_origin();
             let fp = MprisFingerprint {
                 status_code,
                 track_id: cur_track_id.to_string(),
@@ -880,6 +959,7 @@ impl PlayerCore {
                 cover_path: st.current_cover_path.clone(),
                 position_bucket,
                 discord_flags,
+                origin: st.current_playback_origin,
             };
             {
                 let mut prev = self.last_mpris_fp.lock();
@@ -935,6 +1015,7 @@ impl PlayerCore {
                     duration_secs: st.duration_secs,
                     is_playing: playing,
                     show_time: st.settings.discord_show_time,
+                    origin: media_origin,
                 }
             } else {
                 DiscordPresence::default()
@@ -963,6 +1044,7 @@ impl PlayerCore {
                     can_prev: !st.queue.is_empty(),
                     dj_active: st.dj_enabled,
                     wave_active: st.wave_active,
+                    origin: media_origin,
                 }
             };
             let snap = MediaStateSnapshot {
@@ -982,6 +1064,7 @@ impl PlayerCore {
                 can_go_next: !st.queue.is_empty(),
                 can_go_previous: !st.queue.is_empty(),
                 is_liked,
+                origin: media_origin,
             };
             #[cfg(any(target_os = "android", target_os = "ios"))]
             let result = (snap, dp, mob_snap);
@@ -1018,7 +1101,23 @@ impl PlayerCore {
         if !la_bridge::has_live_activity_hooks() {
             return;
         }
-        let (enabled, track_info, next_track, is_playing, is_liked, elapsed_raw, duration_raw, speed_raw, lyrics_offset_ms, quality_badge, mode_tag, bpm, cover_path) = {
+        let (
+            enabled,
+            track_info,
+            next_track,
+            is_playing,
+            is_liked,
+            elapsed_raw,
+            duration_raw,
+            speed_raw,
+            lyrics_offset_ms,
+            quality_badge,
+            mode_tag,
+            bpm,
+            cover_path,
+            track_duration_ms,
+            playback_origin,
+        ) = {
             let st = self.state.read();
             let enabled = st.settings.ios_live_activity;
             let track_info = st.current_track.as_ref().map(|t| {
@@ -1056,6 +1155,8 @@ impl PlayerCore {
                 .as_ref()
                 .map(|p| p.display().to_string())
                 .unwrap_or_default();
+            let track_duration_ms = st.current_track.as_ref().map(|t| t.duration_ms).unwrap_or(0);
+            let playback_origin = st.current_playback_origin.to_media_origin();
             (
                 enabled,
                 track_info,
@@ -1070,6 +1171,8 @@ impl PlayerCore {
                 mode_tag,
                 bpm,
                 cover_path,
+                track_duration_ms,
+                playback_origin,
             )
         };
 
@@ -1101,11 +1204,57 @@ impl PlayerCore {
                         *req = Some(track_id.clone());
                         drop(req);
                         let tid = track_id.clone();
+                        let meta_title = title.clone();
+                        let meta_artist = artist.clone();
+                        let cache = Arc::clone(&self.cache);
                         let lyrics_slot = Arc::clone(&self.live_lyrics);
                         let state_slot = Arc::clone(&self.state);
                         let wake = Arc::clone(&self.tick_wake);
                         self.rt_handle.spawn(async move {
-                            if let Ok(lyr) = cli.get_lyrics(&tid).await {
+                            let lyr_opt = if let Some(vid) =
+                                tid.strip_prefix(noctune_api::YT_ID_PREFIX)
+                            {
+                                let linked = if let Some(link) = cache.get_canonical_link_for_yt(vid)
+                                {
+                                    cli.get_lyrics(&link.ym_track_id).await.ok()
+                                } else {
+                                    None
+                                };
+                                if linked.is_some() {
+                                    linked
+                                } else if !meta_title.is_empty() {
+                                    let query = if meta_artist.is_empty() {
+                                        meta_title.clone()
+                                    } else {
+                                        format!("{meta_artist} {meta_title}")
+                                    };
+                                    let mut found_lyr = None;
+                                    if let Ok(sr) = cli.search(&query, "track", 0).await
+                                        && let Some(tracks) = sr.tracks
+                                        && let Some(cand) = tracks.results.into_iter().find(|cand| {
+                                            noctune_cache::is_canonical_track_match(
+                                                &cand.artist_names(),
+                                                &cand.display_title(),
+                                                cand.duration_ms,
+                                                None,
+                                                &meta_artist,
+                                                &meta_title,
+                                                track_duration_ms,
+                                                None,
+                                            )
+                                        })
+                                    {
+                                        found_lyr = cli.get_lyrics(&cand.id).await.ok();
+                                    }
+                                    found_lyr
+                                } else {
+                                    None
+                                }
+                            } else {
+                                cli.get_lyrics(&tid).await.ok()
+                            };
+                            if let Some(mut lyr) = lyr_opt {
+                                lyr.track_id = tid.clone();
                                 let still_cur = state_slot
                                     .read()
                                     .current_track
@@ -1180,6 +1329,7 @@ impl PlayerCore {
             accent_hex,
             secondary_hex,
             cover_path,
+            origin: playback_origin,
         };
 
         let now = Instant::now();
@@ -1386,17 +1536,27 @@ impl PlayerCore {
                     let mut parts = rest.split(':');
                     if let (Some(owner_s), Some(kind_s)) = (parts.next(), parts.next())
                         && let (Ok(owner), Ok(kind)) = (owner_s.parse::<u64>(), kind_s.parse::<u64>())
-                            && let Some(client) = self.client()
-                                && let Ok(pl) = client.get_playlist(owner, kind).await {
-                                    let tracks: Vec<Track> = pl
-                                        .tracks
-                                        .into_iter()
-                                        .filter_map(|item| item.track)
-                                        .collect();
-                                    if !tracks.is_empty() {
-                                        self.play_queue(tracks, 0, false).await;
-                                    }
-                                }
+                    {
+                        let pl_opt = if owner == 0 {
+                            self.cache
+                                .get_hybrid_playlist_by_kind(kind)
+                                .map(|rec| rec.to_playlist())
+                        } else if let Some(client) = self.client() {
+                            client.get_playlist(owner, kind).await.ok()
+                        } else {
+                            None
+                        };
+                        if let Some(pl) = pl_opt {
+                            let tracks: Vec<Track> = pl
+                                .tracks
+                                .into_iter()
+                                .filter_map(|item| item.track)
+                                .collect();
+                            if !tracks.is_empty() {
+                                self.play_queue(tracks, 0, false).await;
+                            }
+                        }
+                    }
                 } else if let Some(rest) = id.strip_prefix("play:queue:") {
                     if let Ok(idx) = rest.parse::<usize>() {
                         self.jump_to_queue_index(idx).await;
@@ -1606,7 +1766,12 @@ impl PlayerCore {
         let smart_shuffle = st.smart_shuffle;
         let repeat = repeat_to_wire(st.repeat);
         let queue_rev = st.queue_revision;
-        let current_track = st.current_track.as_ref().map(track_to_compact);
+        let cur_origin = st.current_playback_origin;
+        let current_track = st.current_track.as_ref().map(|t| {
+            let mut compact = track_to_compact(t);
+            compact.playback_origin = Some(cur_origin.to_wire());
+            compact
+        });
         drop(st);
         let uncensor = Some(self.build_connect_uncensor_policy());
         ConnectLocalState {
@@ -1818,11 +1983,10 @@ impl PlayerCore {
         self.connect.publish_queue_delta(delta);
     }
 
-    /// Lazily hydrate out-of-window placeholder tracks in `st.queue[range]` via `NoctuneApiClient::get_tracks`.
+    /// Lazily hydrate out-of-window placeholder tracks in `st.queue[range]`
+    /// via `NoctuneApiClient::get_tracks` (Yandex) and `CacheStore`/`YtMusicClient` (`yt:`).
     pub fn hydrate_queue_range(self: &Arc<Self>, range: std::ops::Range<usize>) {
-        let Some(cli) = self.client() else {
-            return;
-        };
+        let cli_opt = self.client();
         let ids_to_fetch: Vec<String> = {
             let st = self.state.read();
             let len = st.queue.len();
@@ -1837,6 +2001,7 @@ impl PlayerCore {
             for tr in &st.queue[start..end] {
                 if tr.is_placeholder()
                     && !tr.id.is_empty()
+                    && (tr.id.starts_with(noctune_api::YT_ID_PREFIX) || cli_opt.is_some())
                     && !inf.contains(&tr.id)
                     && seen.insert(tr.id.clone())
                 {
@@ -1851,55 +2016,92 @@ impl PlayerCore {
         }
         let me = self.clone();
         self.rt_handle.spawn(async move {
-            for chunk in ids_to_fetch.chunks(100) {
-                let chunk_vec: Vec<String> = chunk.to_vec();
-                let res = cli.get_tracks(&chunk_vec).await;
-                {
-                    let mut inf = me.hydrated_inflight.write();
-                    for id in &chunk_vec {
-                        inf.remove(id);
+            let (yt_ids, ym_ids): (Vec<String>, Vec<String>) = ids_to_fetch
+                .into_iter()
+                .partition(|id| id.starts_with(noctune_api::YT_ID_PREFIX));
+
+            let mut resolved_all: Vec<Track> = Vec::new();
+
+            if !yt_ids.is_empty() {
+                let mut newly_fetched_yt = Vec::new();
+                for yt_id in &yt_ids {
+                    if let Some(cached) = me.cache.get_track(yt_id)
+                        && !cached.is_placeholder()
+                    {
+                        resolved_all.push(cached);
+                        continue;
+                    }
+                    if let Some(vid) = yt_id.strip_prefix(noctune_api::YT_ID_PREFIX)
+                        && let Ok(Some(meta)) = me.yt.client_arc().get_track_meta(vid).await
+                    {
+                        let tr = crate::ytmusic::yt_track_to_model(&meta);
+                        newly_fetched_yt.push(tr.clone());
+                        resolved_all.push(tr);
                     }
                 }
-                if let Ok(resolved) = res
-                    && !resolved.is_empty()
-                {
-                    let by_id: HashMap<String, Track> = resolved
-                        .into_iter()
-                        .map(|t| (t.id.clone(), t))
-                        .collect();
-                    let mut changed = false;
+                if !newly_fetched_yt.is_empty() {
+                    let _ = me.cache.upsert_tracks(&newly_fetched_yt);
+                }
+                let mut inf = me.hydrated_inflight.write();
+                for id in &yt_ids {
+                    inf.remove(id);
+                }
+            }
+
+            if !ym_ids.is_empty() {
+                for chunk in ym_ids.chunks(100) {
+                    let chunk_vec: Vec<String> = chunk.to_vec();
+                    let res = if let Some(ref cli) = cli_opt {
+                        cli.get_tracks(&chunk_vec).await
+                    } else {
+                        Ok(Vec::new())
+                    };
                     {
-                        let mut st = me.state.write();
-                        for qtr in &mut st.queue {
-                            if qtr.is_placeholder()
-                                && let Some(full) = by_id.get(&qtr.id)
-                            {
-                                *qtr = full.clone();
-                                changed = true;
-                            }
+                        let mut inf = me.hydrated_inflight.write();
+                        for id in &chunk_vec {
+                            inf.remove(id);
                         }
-                        if let Some(ref mut cur) = st.current_track
-                            && cur.is_placeholder()
-                            && let Some(full) = by_id.get(&cur.id)
+                    }
+                    if let Ok(resolved) = res {
+                        resolved_all.extend(resolved);
+                    }
+                }
+            }
+
+            if !resolved_all.is_empty() {
+                let by_id: HashMap<String, Track> = resolved_all
+                    .into_iter()
+                    .map(|t| (t.id.clone(), t))
+                    .collect();
+                let mut changed = false;
+                {
+                    let mut st = me.state.write();
+                    for qtr in &mut st.queue {
+                        if qtr.is_placeholder()
+                            && let Some(full) = by_id.get(&qtr.id)
                         {
-                            *cur = full.clone();
-                            st.duration_secs = cur.duration_secs();
+                            *qtr = full.clone();
                             changed = true;
                         }
                     }
-                    if changed {
-                        me.tick_wake.notify_one();
-                        me.emit(CoreNotification::LibraryUpdated);
+                    if let Some(ref mut cur) = st.current_track
+                        && cur.is_placeholder()
+                        && let Some(full) = by_id.get(&cur.id)
+                    {
+                        *cur = full.clone();
+                        st.duration_secs = cur.duration_secs();
+                        changed = true;
                     }
+                }
+                if changed {
+                    me.tick_wake.notify_one();
+                    me.emit(CoreNotification::LibraryUpdated);
                 }
             }
         });
     }
 
     pub(crate) fn spawn_background_offwindow_hydration(self: &Arc<Self>) {
-        if self.client().is_none() {
-            return;
-        }
         let me = self.clone();
         self.rt_handle.spawn(async move {
             tokio::time::sleep(std::time::Duration::from_millis(250)).await;
@@ -1914,22 +2116,138 @@ impl PlayerCore {
         });
     }
 
+    pub(crate) fn invalidate_yt_stream_for_track(&self, track_id: Option<&str>, origin: PlaybackOrigin) {
+        let vid = track_id
+            .and_then(|id| id.strip_prefix(noctune_api::YT_ID_PREFIX))
+            .map(str::to_string)
+            .or_else(|| {
+                track_id
+                    .and_then(|ym_id| self.cache.get_canonical_link_for_ym(ym_id, None))
+                    .map(|link| link.yt_video_id)
+            });
+        if let Some(video_id) = vid {
+            self.yt.invalidate_stream(&video_id);
+        } else if origin.is_youtube() {
+            self.yt.clear_stream_cache();
+        }
+    }
+
+    pub(crate) fn sync_local_yt_gateway_presence(&self) {
+        let desired = self.yt.gateway_info(self.connect.device_kind());
+        self.connect.set_local_yt_gateway(desired);
+    }
+
+    pub(crate) fn build_yt_lan_peers_from_snapshot(
+        snap: &ConnectUiSnapshot,
+    ) -> Vec<noctune_ytmusic::YtLanPeer> {
+        snap.devices
+            .iter()
+            .filter(|d| !d.is_self && d.online && !d.is_sleeping)
+            .filter_map(|d| {
+                let gw = d.yt_gateway.as_ref()?;
+                if !gw.healthy || gw.lan_addrs.is_empty() {
+                    return None;
+                }
+                let effective_kind = match gw.device_kind {
+                    DeviceKind::Unknown => d.device_kind,
+                    other => other,
+                };
+                let peer_kind = match effective_kind {
+                    DeviceKind::Speaker => noctune_ytmusic::YtPeerKind::Speaker,
+                    DeviceKind::Desktop => noctune_ytmusic::YtPeerKind::Desktop,
+                    _ => return None,
+                };
+                Some(noctune_ytmusic::YtLanPeer {
+                    device_id: d.device_id.clone(),
+                    device_name: d.device_name.clone(),
+                    device_kind: peer_kind,
+                    lan_addrs: gw.lan_addrs.clone(),
+                    egress: gw.egress.clone(),
+                    healthy: gw.healthy,
+                })
+            })
+            .collect()
+    }
+
+    pub(crate) fn refresh_yt_lan_peers_from_snapshot(&self, snap: &ConnectUiSnapshot) {
+        let peers = Self::build_yt_lan_peers_from_snapshot(snap);
+        self.yt.update_lan_peers(peers);
+    }
+
     pub(crate) async fn handle_connect_event(self: &Arc<Self>, ev: ConnectEngineEvent) {
         match ev {
             ConnectEngineEvent::SnapshotChanged(snap) => {
-                let prev_active = {
+                let (prev_active, prev_connect_snap) = {
                     let mut st = self.state.write();
-                    let prev = st.connect.active_device_id.clone();
-                    st.connect = snap.clone();
-                    prev
+                    let prev_active = st.connect.active_device_id.clone();
+                    let prev_snap = std::mem::replace(&mut st.connect, snap.clone());
+                    (prev_active, prev_snap)
                 };
                 if prev_active.is_some() && prev_active != snap.active_device_id {
                     *self.remote_manifest.write() = None;
                     *self.remote_manifest_sender.write() = None;
                     self.reset_remote_manifest_sync();
                 }
+                let current_gk = self.connect.current_group_key();
+                if current_gk.is_some() && self.yt.group_key() != current_gk {
+                    self.yt.set_group_key(current_gk);
+                    let me = self.clone();
+                    self.rt_handle.spawn(async move {
+                        me.sync_yt_lan_gateway().await;
+                        me.sync_local_yt_gateway_presence();
+                    });
+                }
+                let prev_peers = Self::build_yt_lan_peers_from_snapshot(&prev_connect_snap);
+                let new_peers = Self::build_yt_lan_peers_from_snapshot(&snap);
+                let peers_changed = prev_peers != new_peers;
+                self.yt.update_lan_peers(new_peers);
+                if peers_changed {
+                    let me = self.clone();
+                    self.rt_handle.spawn(async move {
+                        let status = me.yt.check_connectivity().await;
+                        me.emit(CoreNotification::YtStatusUpdated {
+                            status,
+                            text: me.yt.status_text(),
+                        });
+                    });
+                }
                 self.emit(CoreNotification::ConnectUpdated(snap));
                 self.tick_wake.notify_one();
+            }
+            ConnectEngineEvent::DevicePresenceUpdated {
+                device_id: _,
+                presence: _,
+            } => {
+                let current_gk = self.connect.current_group_key();
+                if current_gk.is_some() && self.yt.group_key() != current_gk {
+                    self.yt.set_group_key(current_gk);
+                }
+                let snap = self.connect.snapshot();
+                self.refresh_yt_lan_peers_from_snapshot(&snap);
+                let me = self.clone();
+                self.rt_handle.spawn(async move {
+                    let status = me.yt.check_connectivity().await;
+                    me.emit(CoreNotification::YtStatusUpdated {
+                        status,
+                        text: me.yt.status_text(),
+                    });
+                });
+            }
+            ConnectEngineEvent::GroupKeyChanged {
+                key_epoch: _,
+                group_key,
+            } => {
+                self.yt.set_group_key(Some(group_key));
+                let me = self.clone();
+                self.rt_handle.spawn(async move {
+                    me.sync_yt_lan_gateway().await;
+                    me.sync_local_yt_gateway_presence();
+                    let status = me.yt.check_connectivity().await;
+                    me.emit(CoreNotification::YtStatusUpdated {
+                        status,
+                        text: me.yt.status_text(),
+                    });
+                });
             }
             ConnectEngineEvent::PrepareTransferPlayback {
                 transfer_id,
@@ -2350,7 +2668,7 @@ impl PlayerCore {
                 self.request_cover(cover_url);
             }
             let req_copy = req.clone();
-            let is_network = matches!(req_copy.media, TrackMediaInput::EncrawUrl { .. });
+            let is_network = req_copy.media.is_network();
             if !self.audio.load_track_for_switch(req, audio_load_gen) {
                 return;
             }
@@ -2525,6 +2843,18 @@ impl PlayerCore {
 
             if !stale_rev {
                 if let Some(tr) = new_track {
+                    let resolved_origin = view
+                        .current_track
+                        .as_ref()
+                        .and_then(|m| m.playback_origin.map(PlaybackOrigin::from_wire))
+                        .unwrap_or_else(|| {
+                            if tr.is_youtube() {
+                                PlaybackOrigin::Yt
+                            } else {
+                                PlaybackOrigin::YmFlac
+                            }
+                        });
+                    st.current_playback_origin = resolved_origin;
                     let dur = tr.duration_secs();
                     st.duration_secs = dur;
                     let pos = projected_pos_ms as f64 / 1000.0;
@@ -2545,6 +2875,7 @@ impl PlayerCore {
                     }
                     st.current_track = Some(tr);
                 } else {
+                    st.current_playback_origin = PlaybackOrigin::default();
                     st.current_track = None;
                     st.duration_secs = 0.0;
                     st.position_secs = 0.0;
@@ -2936,8 +3267,14 @@ impl PlayerCore {
     }
 
     pub(crate) async fn execute_remote_command(self: &Arc<Self>, cmd: RemotePlaybackCmd) {
+        if matches!(cmd, RemotePlaybackCmd::UpdateDevicePresence { .. }) {
+            // Presence announcements are passive room metadata; never record user action
+            // or disturb AP Soft Lease / playback ownership.
+            return;
+        }
         self.record_user_action();
         match cmd {
+            RemotePlaybackCmd::UpdateDevicePresence { .. } => return,
             RemotePlaybackCmd::TogglePause => self.toggle_play_pause_local(),
             RemotePlaybackCmd::Play => self.play_internal(),
             RemotePlaybackCmd::Pause => self.pause_internal(),
@@ -3186,6 +3523,8 @@ impl PlayerCore {
 }
 
 pub(crate) fn track_to_compact(t: &Track) -> CompactTrackMeta {
+    let source = TrackSource::from_track(t);
+    let playback_origin = source.is_youtube().then_some(PlaybackOriginWire::Yt);
     CompactTrackMeta {
         id: t.id.clone(),
         title: t.title.clone(),
@@ -3213,15 +3552,24 @@ pub(crate) fn track_to_compact(t: &Track) -> CompactTrackMeta {
         available: !t.is_unavailable(),
         r128: t.r128.as_ref().map(|r| CompactR128 { i: r.i, tp: r.tp }),
         canonical_track_id: t.id.clone(),
+        source: Some(source.to_wire()),
+        yt_video_id: t.youtube_video_id().map(str::to_string),
+        playback_origin,
     }
 }
 
 pub(crate) fn compact_to_track(m: &CompactTrackMeta) -> Track {
-    let canonical_id = if m.canonical_track_id.trim().is_empty() {
+    let mut canonical_id = if m.canonical_track_id.trim().is_empty() {
         m.id.clone()
     } else {
         m.canonical_track_id.clone()
     };
+    if let TrackSourceWire::YouTube { video_id } = m.effective_source()
+        && !video_id.is_empty()
+        && (canonical_id.trim().is_empty() || canonical_id == video_id)
+    {
+        canonical_id = format!("{}{}", noctune_api::YT_ID_PREFIX, video_id);
+    }
     Track {
         id: canonical_id,
         title: m.title.clone(),
@@ -3496,6 +3844,7 @@ mod tests {
                                 volume: 0.72,
                                 muted: false,
                                 connected_at_ms: 1000,
+                                yt_gateway: None,
                             }],
                             latest_state: None,
                             manifest_blob: None,

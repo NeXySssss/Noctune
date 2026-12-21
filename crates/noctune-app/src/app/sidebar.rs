@@ -1452,7 +1452,11 @@ impl NoctuneApp {
                         )
                     })
                     .when(
-                        self.layout_mode() != noctune_cache::LayoutMode::Classic && !self.right_open,
+                        matches!(
+                            self.layout_mode(),
+                            noctune_cache::LayoutMode::RightPlayer
+                                | noctune_cache::LayoutMode::MobileHub
+                        ) && !self.right_open,
                         |d| {
                             let playing = self.ui.is_playing;
                             let has_tr = self.ui.current_track.is_some();

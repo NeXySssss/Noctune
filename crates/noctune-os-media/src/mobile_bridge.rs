@@ -1,6 +1,7 @@
 //! Lock-free/RwLock bridge between `PlayerCore` and mobile OS media controllers
 //! (Android Auto `MediaBrowserService` + `MediaSession` JNI, iOS `MPNowPlayingInfoCenter` / CarPlay).
 
+use crate::MediaPlaybackOrigin;
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -37,6 +38,8 @@ pub struct MobilePlaybackSnapshot {
     pub can_prev: bool,
     pub dj_active: bool,
     pub wave_active: bool,
+    #[serde(default)]
+    pub origin: MediaPlaybackOrigin,
 }
 
 /// Commands dispatched from Android Auto / lock-screen notification / Bluetooth head-unit / CarPlay.
@@ -85,6 +88,8 @@ pub struct LiveActivitySnapshot {
     pub accent_hex: u32,
     pub secondary_hex: u32,
     pub cover_path: String,
+    #[serde(default)]
+    pub origin: MediaPlaybackOrigin,
 }
 
 static BRIDGE: OnceLock<RwLock<BridgeState>> = OnceLock::new();
@@ -271,9 +276,15 @@ mod tests {
             accent_hex: 0xFF6B2C,
             secondary_hex: 0x2A140B,
             cover_path: "/tmp/c.jpg".into(),
+            origin: super::MediaPlaybackOrigin::YtUncut,
         };
         let json = serde_json::to_string(&snap).expect("serialize");
         let back: LiveActivitySnapshot = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(back, snap);
+
+        // Backward compatibility: legacy JSON without `origin` defaults to `YmFlac`.
+        let legacy_json = r#"{"active":true,"track_id":"1","title":"T","artist":"A","next_track":"","is_playing":true,"is_liked":false,"duration_secs":10.0,"elapsed_secs":1.0,"anchor_epoch_secs":0.0,"playback_speed":1.0,"lyric_current":"","lyric_next":"","quality_badge":"FLAC","mode_tag":"","bpm":0,"accent_hex":0,"secondary_hex":0,"cover_path":""}"#;
+        let legacy: LiveActivitySnapshot = serde_json::from_str(legacy_json).expect("legacy json");
+        assert_eq!(legacy.origin, super::MediaPlaybackOrigin::YmFlac);
     }
 }

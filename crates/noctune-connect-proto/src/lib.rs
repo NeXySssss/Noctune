@@ -93,9 +93,9 @@ pub use pairing::{
 pub use queue::{
     BULK_ASSEMBLER_MAX_INFLIGHT, BULK_ASSEMBLER_TTL_MS, BulkAssembler, BulkChunk,
     CompactAlbumMeta, CompactArtistMeta, CompactR128, CompactTrackMeta, PlaybackContext,
-    QueueDelta, QueueDeltaOp, QueueItemRef, QueueManifest, QueueWindow, QueueWindowTrack,
-    RepeatModeWire, WaveFiltersSnapshot, decode_manifest_compressed, encode_manifest_compressed,
-    split_into_bulk_chunks,
+    PlaybackOriginWire, QueueDelta, QueueDeltaOp, QueueItemRef, QueueManifest, QueueWindow,
+    QueueWindowTrack, RepeatModeWire, TrackSourceWire, WaveFiltersSnapshot,
+    decode_manifest_compressed, encode_manifest_compressed, split_into_bulk_chunks,
 };
 pub use replay::ReplayGuard;
 pub use spake2::{
@@ -107,4 +107,6 @@ pub use spake2::{
 };
 pub use state::{RoomAssignment, SessionVersion};
 pub use url::{normalize_relay_http_url, normalize_relay_ws_url};
-pub use wire::{DeviceCapabilities, DeviceKind, RoomDeviceInfo, WireMessage};
+pub use wire::{
+    DeviceCapabilities, DeviceKind, DevicePresence, RoomDeviceInfo, WireMessage, YtGatewayInfo,
+};

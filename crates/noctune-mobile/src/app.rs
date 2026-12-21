@@ -5,8 +5,8 @@ use crate::screens;
 use crate::state::{
     active_cover_paths, active_cover_urls, eq_preset, render_snapshot, ChoiceEntry, ChoiceValue,
     ConnectSheetMode, EntryAction, LibrarySubTab, MobileState, NavRoute, OpenedCollection,
-    PendingDetailLoad, PlaybackStamp, PlayerRailTarget, StorageReport, UiAction,
-    MAX_IMAGE_CACHE_COVERS,
+    PendingDetailLoad, PlaybackStamp, PlayerRailTarget, StorageReport, UiAction, YtInputModalKind,
+    YtVersionsSheetState, MAX_IMAGE_CACHE_COVERS,
 };
 use crate::widgets::lists::visible_cover;
 use crate::widgets::route_stage::{RouteStageAction, RouteStageWidgetRefExt};
@@ -1556,16 +1556,53 @@ impl App {
         // Explicit submissions (Return / Search button) always re-run so users can refresh or retry.
         if !is_explicit
             && self.state.search_query == q
-            && (self.search_rx.is_some() || self.state.search_resp.is_some())
+            && (self.search_rx.is_some()
+                || self.state.search_resp.is_some()
+                || self.state.unified_search.is_some())
         {
             return;
         }
         self.state.search_query = q.clone();
         self.state.search_resp = None;
+        self.state.unified_search = None;
         self.state.search_pages = [0; 4];
         self.state.search_exhausted = [false; 4];
         self.state.search_loading_more = false;
-        let Some(client) = runtime::get_core().and_then(|core| core.client()) else {
+        let Some(core) = runtime::get_core() else {
+            self.search_rx = None;
+            let mut snap = render_snapshot().write();
+            snap.search_entries = Arc::default();
+            snap.search_in_progress = false;
+            snap.search_failed = true;
+            snap.search_has_response = false;
+            self.ui.redraw(cx);
+            return;
+        };
+        let (yt_enabled, unified_enabled) = {
+            let st = core.state.read();
+            (
+                st.settings.yt_music.enabled,
+                st.settings.yt_music.unified_search,
+            )
+        };
+        let client_opt = core.client();
+        if (yt_enabled && unified_enabled) || (yt_enabled && client_opt.is_none()) {
+            self.search_rx = None;
+            {
+                let mut snap = render_snapshot().write();
+                snap.search_entries = Arc::default();
+                snap.search_in_progress = true;
+                snap.search_failed = false;
+                snap.search_has_response = false;
+            }
+            self.ui.redraw(cx);
+            runtime::spawn(async move {
+                core.search_page(q, "all".into(), 0).await;
+                runtime::notify_ui();
+            });
+            return;
+        }
+        let Some(client) = client_opt else {
             self.search_rx = None;
             let mut snap = render_snapshot().write();
             snap.search_entries = Arc::default();
@@ -1594,6 +1631,7 @@ impl App {
     fn clear_search(&mut self, cx: &mut Cx) {
         cx.stop_timer(self.search_timer);
         self.search_rx = None;
+        self.state.unified_search = None;
         screens::search::clear(&self.ui, cx, &mut self.state);
     }
 
@@ -2179,6 +2217,127 @@ impl App {
             ChoiceValue::ConnectRevokeDevice(device_id) => {
                 runtime::connect_revoke_device(&core, device_id);
                 self.show_toast(cx, "Доступ устройства отозван");
+            }
+            ChoiceValue::YtProxyInput => {
+                let cur = core.state.read().settings.yt_music.proxy_url.clone();
+                screens::overlays::open_yt_input_sheet(
+                    &self.ui,
+                    cx,
+                    &mut self.state,
+                    &mut self.sheet_driver,
+                    YtInputModalKind::Proxy,
+                    &cur,
+                );
+                return;
+            }
+            ChoiceValue::YtProxyClear => {
+                core.set_yt_proxy(String::new());
+                self.show_toast(cx, "Прокси YouTube Music сброшен");
+            }
+            ChoiceValue::YtWaveMix(pct) => {
+                core.set_yt_super_wave_percent(pct);
+                self.show_toast(cx, &format!("Доля YT в Супер-Волне: {pct}%"));
+            }
+            ChoiceValue::YtAuthPaste => {
+                if let Some(clip) = Self::read_platform_clipboard()
+                    && !clip.trim().is_empty()
+                {
+                    core.import_yt_cookies(clip.trim().to_owned(), None);
+                } else {
+                    let cur = core.state.read().settings.yt_music.cookie_header.clone();
+                    screens::overlays::open_yt_input_sheet(
+                        &self.ui,
+                        cx,
+                        &mut self.state,
+                        &mut self.sheet_driver,
+                        YtInputModalKind::Cookie,
+                        &cur,
+                    );
+                    return;
+                }
+            }
+            ChoiceValue::YtAuthClear => {
+                core.clear_yt_cookies();
+            }
+            ChoiceValue::YtVersionSelect(idx) => {
+                if let (Some(base_track), Some(yt)) = (
+                    self.state.yt_versions_sheet.track.clone(),
+                    self.state.yt_versions_sheet.versions.get(idx).cloned(),
+                ) {
+                    let pinned_video = if base_track.is_youtube() {
+                        None
+                    } else {
+                        core.cache()
+                            .get_canonical_link_for_ym(
+                                &base_track.id,
+                                Some(noctune_cache::CanonicalLinkKind::Manual),
+                            )
+                            .map(|link| link.yt_video_id)
+                    };
+                    let (title, hint, options) = screens::overlays::build_yt_version_actions(
+                        &base_track,
+                        pinned_video.as_deref(),
+                        idx,
+                        &yt,
+                    );
+                    screens::overlays::open_choices(
+                        &self.ui,
+                        cx,
+                        &mut self.state,
+                        &mut self.sheet_driver,
+                        &title,
+                        &hint,
+                        options,
+                    );
+                    return;
+                }
+            }
+            ChoiceValue::YtVersionPlay(idx) => {
+                if let Some(yt_track) = self.state.yt_versions_sheet.versions.get(idx).cloned() {
+                    runtime::yt_play_version(&core, yt_track);
+                    self.show_toast(cx, "Включаем версию с YouTube…");
+                }
+            }
+            ChoiceValue::YtVersionQueue(idx) => {
+                if let Some(yt_track) = self.state.yt_versions_sheet.versions.get(idx).cloned() {
+                    runtime::yt_queue_version(&core, yt_track, true);
+                    self.show_toast(cx, "Добавлено следующим в очередь");
+                }
+            }
+            ChoiceValue::YtVersionQueueTail(idx) => {
+                if let Some(yt_track) = self.state.yt_versions_sheet.versions.get(idx).cloned() {
+                    runtime::yt_queue_version(&core, yt_track, false);
+                    self.show_toast(cx, "Добавлено в конец очереди");
+                }
+            }
+            ChoiceValue::YtVersionPin(idx) => {
+                if let (Some(base_track), Some(yt_track)) = (
+                    self.state.yt_versions_sheet.track.clone(),
+                    self.state.yt_versions_sheet.versions.get(idx).cloned(),
+                ) && !base_track.is_youtube()
+                {
+                    runtime::yt_pin_version(&core, base_track.id, yt_track);
+                    self.show_toast(cx, "Версия с YouTube закреплена");
+                }
+            }
+            ChoiceValue::YtVersionUnpin(track_id) => {
+                runtime::yt_unpin_version(&core, track_id);
+                self.show_toast(cx, "Закреплённая версия сброшена");
+            }
+            ChoiceValue::YtImportPlaylistPaste => {
+                let prefill = Self::read_platform_clipboard()
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| s.contains("youtube") || s.contains("list="))
+                    .unwrap_or_default();
+                screens::overlays::open_yt_input_sheet(
+                    &self.ui,
+                    cx,
+                    &mut self.state,
+                    &mut self.sheet_driver,
+                    YtInputModalKind::ImportPlaylist,
+                    &prefill,
+                );
+                return;
             }
         }
         self.sync_ui(cx);
@@ -2983,6 +3142,307 @@ impl App {
                         }
                     }
                 }
+                UiAction::YtCheckConnection => {
+                    if let Some(core) = runtime::get_core() {
+                        runtime::yt_check_connectivity(&core);
+                        self.show_toast(cx, "Проверяем соединение с YouTube Music…");
+                    }
+                }
+                UiAction::YtSetProxy(url) => {
+                    if let Some(core) = runtime::get_core() {
+                        let trimmed = url.trim();
+                        if trimmed.is_empty() {
+                            core.set_yt_proxy(String::new());
+                            self.show_toast(cx, "Прокси YouTube Music сброшен");
+                            self.sync_ui(cx);
+                        } else {
+                            match noctune_ytmusic::normalize_yt_proxy_url(trimmed) {
+                                Ok(normalized) => {
+                                    core.set_yt_proxy(normalized);
+                                    self.show_toast(cx, "Прокси YouTube Music обновлён");
+                                    self.sync_ui(cx);
+                                }
+                                Err(err) => {
+                                    self.show_toast(cx, &format!("Некорректный прокси: {err}"));
+                                }
+                            }
+                        }
+                    }
+                }
+                UiAction::YtSetCookie(cookie) => {
+                    if let Some(core) = runtime::get_core() {
+                        let trimmed = cookie.trim().to_owned();
+                        if trimmed.is_empty() {
+                            self.show_toast(cx, "Вставьте непустой заголовок Cookie");
+                        } else {
+                            core.import_yt_cookies(trimmed, None);
+                            self.sync_ui(cx);
+                        }
+                    }
+                }
+                UiAction::YtClearCookie => {
+                    if let Some(core) = runtime::get_core() {
+                        core.clear_yt_cookies();
+                        self.sync_ui(cx);
+                    }
+                }
+                UiAction::YtSearchSwitchSource { canonical_key } => {
+                    if let Some(core) = runtime::get_core() {
+                        let _ = core.switch_unified_search_source(&canonical_key);
+                    }
+                }
+                UiAction::YtVersionsLoad(track) => {
+                    self.state.yt_versions_sheet = YtVersionsSheetState {
+                        open: true,
+                        loading: true,
+                        track: Some(track.clone()),
+                        versions: Vec::new(),
+                        error: None,
+                    };
+                    if let Some(core) = runtime::get_core() {
+                        runtime::yt_load_versions(&core, track);
+                        self.show_toast(cx, "Ищем версии на YouTube Music…");
+                    }
+                }
+                UiAction::YtVersionPlay { yt_track, .. } => {
+                    if let Some(core) = runtime::get_core() {
+                        runtime::yt_play_version(&core, yt_track);
+                        self.show_toast(cx, "Включаем версию с YouTube…");
+                    }
+                }
+                UiAction::YtVersionQueue { yt_track, next } => {
+                    if let Some(core) = runtime::get_core() {
+                        runtime::yt_queue_version(&core, yt_track, next);
+                        self.show_toast(
+                            cx,
+                            if next {
+                                "Добавлено следующим в очередь"
+                            } else {
+                                "Добавлено в конец очереди"
+                            },
+                        );
+                    }
+                }
+                UiAction::YtVersionPin {
+                    ym_track_id,
+                    yt_track,
+                } => {
+                    if let Some(core) = runtime::get_core() {
+                        runtime::yt_pin_version(&core, ym_track_id, yt_track);
+                        self.show_toast(cx, "Версия с YouTube закреплена");
+                    }
+                }
+                UiAction::YtVersionUnpin(ym_track_id) => {
+                    if let Some(core) = runtime::get_core() {
+                        runtime::yt_unpin_version(&core, ym_track_id);
+                        self.show_toast(cx, "Закреплённая версия сброшена");
+                    }
+                }
+                UiAction::YtImportPlaylist(url_or_id) => {
+                    if let Some(core) = runtime::get_core() {
+                        let trimmed = url_or_id.trim().to_owned();
+                        if trimmed.is_empty() {
+                            self.show_toast(cx, "Укажите ссылку или ID плейлиста YouTube");
+                        } else {
+                            runtime::yt_import_playlist(&core, trimmed);
+                            self.show_toast(cx, "Импортируем плейлист YouTube…");
+                        }
+                    }
+                }
+                UiAction::YtOpenImportSheet => {
+                    let prefill = Self::read_platform_clipboard()
+                        .map(|s| s.trim().to_owned())
+                        .filter(|s| s.contains("youtube") || s.contains("list="))
+                        .unwrap_or_default();
+                    screens::overlays::open_yt_input_sheet(
+                        &self.ui,
+                        cx,
+                        &mut self.state,
+                        &mut self.sheet_driver,
+                        YtInputModalKind::ImportPlaylist,
+                        &prefill,
+                    );
+                }
+                UiAction::YtOpenProxySheet => {
+                    let cur = runtime::get_core()
+                        .map(|core| core.state.read().settings.yt_music.proxy_url.clone())
+                        .unwrap_or_default();
+                    screens::overlays::open_yt_input_sheet(
+                        &self.ui,
+                        cx,
+                        &mut self.state,
+                        &mut self.sheet_driver,
+                        YtInputModalKind::Proxy,
+                        &cur,
+                    );
+                }
+                UiAction::YtOpenAuthSheet => {
+                    let cur = runtime::get_core()
+                        .map(|core| core.state.read().settings.yt_music.cookie_header.clone())
+                        .unwrap_or_default();
+                    screens::overlays::open_yt_input_sheet(
+                        &self.ui,
+                        cx,
+                        &mut self.state,
+                        &mut self.sheet_driver,
+                        YtInputModalKind::Cookie,
+                        &cur,
+                    );
+                }
+                UiAction::YtPasteModalInput => {
+                    if let Some(clip) = Self::read_platform_clipboard() {
+                        screens::overlays::set_yt_input_text(&self.ui, cx, clip.trim());
+                        self.ui.redraw(cx);
+                    } else {
+                        self.show_toast(cx, "Буфер обмена пуст");
+                    }
+                }
+                UiAction::YtClearModalInput => {
+                    let Some(core) = runtime::get_core() else {
+                        continue;
+                    };
+                    match self.state.yt_input_modal {
+                        Some(YtInputModalKind::Proxy) => {
+                            screens::overlays::close_choices(
+                                &self.ui,
+                                cx,
+                                &mut self.state,
+                                &mut self.sheet_driver,
+                            );
+                            core.set_yt_proxy(String::new());
+                            self.show_toast(cx, "Прокси YouTube Music сброшен");
+                            self.sync_ui(cx);
+                        }
+                        Some(YtInputModalKind::Cookie) => {
+                            screens::overlays::close_choices(
+                                &self.ui,
+                                cx,
+                                &mut self.state,
+                                &mut self.sheet_driver,
+                            );
+                            core.clear_yt_cookies();
+                            self.sync_ui(cx);
+                        }
+                        Some(YtInputModalKind::ImportPlaylist) | None => {
+                            screens::overlays::set_yt_input_text(&self.ui, cx, "");
+                            self.ui.redraw(cx);
+                        }
+                    }
+                }
+                UiAction::YtSubmitModalInput(raw) => {
+                    let Some(core) = runtime::get_core() else {
+                        continue;
+                    };
+                    let trimmed = raw.trim().to_owned();
+                    match self.state.yt_input_modal {
+                        Some(YtInputModalKind::Proxy) => {
+                            if trimmed.is_empty() {
+                                screens::overlays::close_choices(
+                                    &self.ui,
+                                    cx,
+                                    &mut self.state,
+                                    &mut self.sheet_driver,
+                                );
+                                core.set_yt_proxy(String::new());
+                                self.show_toast(cx, "Прокси YouTube Music сброшен");
+                                self.sync_ui(cx);
+                            } else {
+                                match noctune_ytmusic::normalize_yt_proxy_url(&trimmed) {
+                                    Ok(normalized) => {
+                                        screens::overlays::close_choices(
+                                            &self.ui,
+                                            cx,
+                                            &mut self.state,
+                                            &mut self.sheet_driver,
+                                        );
+                                        core.set_yt_proxy(normalized);
+                                        self.show_toast(cx, "Прокси YouTube Music обновлён");
+                                        self.sync_ui(cx);
+                                    }
+                                    Err(err) => {
+                                        self.show_toast(cx, &format!("Некорректный прокси: {err}"));
+                                    }
+                                }
+                            }
+                        }
+                        Some(YtInputModalKind::Cookie) => {
+                            if trimmed.is_empty() {
+                                self.show_toast(cx, "Вставьте cookie или нажмите «Выйти»");
+                            } else {
+                                screens::overlays::close_choices(
+                                    &self.ui,
+                                    cx,
+                                    &mut self.state,
+                                    &mut self.sheet_driver,
+                                );
+                                core.import_yt_cookies(trimmed, None);
+                                self.sync_ui(cx);
+                            }
+                        }
+                        Some(YtInputModalKind::ImportPlaylist) => {
+                            if trimmed.is_empty() {
+                                self.show_toast(
+                                    cx,
+                                    "Вставьте ссылку на плейлист music.youtube.com/playlist?list=...",
+                                );
+                            } else {
+                                screens::overlays::close_choices(
+                                    &self.ui,
+                                    cx,
+                                    &mut self.state,
+                                    &mut self.sheet_driver,
+                                );
+                                runtime::yt_import_playlist(&core, trimmed);
+                                self.show_toast(cx, "Импортируем плейлист YouTube…");
+                            }
+                        }
+                        None => {}
+                    }
+                }
+                UiAction::YtToggleEnabled(enabled) => {
+                    if let Some(core) = runtime::get_core() {
+                        core.set_yt_enabled(enabled);
+                        self.show_toast(
+                            cx,
+                            if enabled {
+                                "YouTube Music включён"
+                            } else {
+                                "YouTube Music выключен"
+                            },
+                        );
+                        self.sync_ui(cx);
+                    }
+                }
+                UiAction::YtToggleUseLanGateway(enabled) => {
+                    if let Some(core) = runtime::get_core() {
+                        core.set_yt_use_lan_gateway(enabled);
+                        self.sync_ui(cx);
+                    }
+                }
+                UiAction::YtToggleAutoFallback(enabled) => {
+                    if let Some(core) = runtime::get_core() {
+                        core.set_yt_auto_fallback(enabled);
+                        self.sync_ui(cx);
+                    }
+                }
+                UiAction::YtToggleAutoUncensor(enabled) => {
+                    if let Some(core) = runtime::get_core() {
+                        core.set_yt_auto_uncensor(enabled);
+                        self.sync_ui(cx);
+                    }
+                }
+                UiAction::YtToggleUnifiedSearch(enabled) => {
+                    if let Some(core) = runtime::get_core() {
+                        core.set_yt_unified_search(enabled);
+                        self.sync_ui(cx);
+                    }
+                }
+                UiAction::YtSetWaveMixPercent(pct) => {
+                    if let Some(core) = runtime::get_core() {
+                        core.set_yt_super_wave_percent(pct);
+                        self.sync_ui(cx);
+                    }
+                }
             }
         }
         self.update_tick_timer(cx);
@@ -3506,6 +3966,39 @@ impl App {
                 CoreNotification::ConnectUpdated(connect_snap) => {
                     self.state.connect.apply_core_snapshot(connect_snap);
                 }
+                CoreNotification::YtStatusUpdated { status, text } => {
+                    self.state.yt_transport_status = status;
+                    self.state.yt_status_text = text;
+                }
+                CoreNotification::UnifiedSearchLoaded(unified) => {
+                    self.state.unified_search = Some(unified);
+                }
+                CoreNotification::SearchLoaded(resp) => {
+                    self.state.search_resp = Some(resp);
+                }
+                CoreNotification::YtVersionsLoaded { track_id, versions }
+                    if self
+                        .state
+                        .yt_versions_sheet
+                        .track
+                        .as_ref()
+                        .is_some_and(|t| t.id == track_id) =>
+                {
+                    self.state.yt_versions_sheet.loading = false;
+                    self.state.yt_versions_sheet.error = None;
+                    self.state.yt_versions_sheet.versions = versions;
+                }
+                CoreNotification::YtVersionsFailed { track_id, error }
+                    if self
+                        .state
+                        .yt_versions_sheet
+                        .track
+                        .as_ref()
+                        .is_some_and(|t| t.id == track_id) =>
+                {
+                    self.state.yt_versions_sheet.loading = false;
+                    self.state.yt_versions_sheet.error = Some(error);
+                }
                 _ => {}
             }
         }
@@ -3840,6 +4333,90 @@ impl App {
                 CoreNotification::ConnectUpdated(connect_snap) => {
                     self.state.connect.apply_core_snapshot(connect_snap);
                 }
+                CoreNotification::YtStatusUpdated { status, text } => {
+                    self.state.yt_transport_status = status;
+                    self.state.yt_status_text = text.clone();
+                    render_snapshot().write().yt_status_text = text;
+                }
+                CoreNotification::UnifiedSearchLoaded(unified) => {
+                    if !self.state.search_query.trim().is_empty()
+                        && unified
+                            .query
+                            .eq_ignore_ascii_case(self.state.search_query.trim())
+                    {
+                        self.state.unified_search = Some(unified);
+                        {
+                            let mut snap = render_snapshot().write();
+                            snap.search_in_progress = false;
+                            snap.search_failed = false;
+                            snap.search_has_response = true;
+                        }
+                        need_rebuild = true;
+                    }
+                }
+                CoreNotification::SearchLoaded(resp) => {
+                    if !self.state.search_query.trim().is_empty() {
+                        self.state.search_resp = Some(resp);
+                        {
+                            let mut snap = render_snapshot().write();
+                            snap.search_in_progress = false;
+                            snap.search_failed = false;
+                            snap.search_has_response = true;
+                        }
+                        need_rebuild = true;
+                    }
+                }
+                CoreNotification::SearchFailed(err) => {
+                    if self.state.unified_search.is_none() && self.state.search_resp.is_none() {
+                        let mut snap = render_snapshot().write();
+                        snap.search_in_progress = false;
+                        snap.search_failed = true;
+                    }
+                    self.show_toast(cx, &format!("Ошибка поиска: {err}"));
+                }
+                CoreNotification::YtVersionsLoaded { track_id, versions }
+                    if self
+                        .state
+                        .yt_versions_sheet
+                        .track
+                        .as_ref()
+                        .is_some_and(|t| t.id == track_id) =>
+                {
+                    self.state.yt_versions_sheet.loading = false;
+                    self.state.yt_versions_sheet.error = None;
+                    self.state.yt_versions_sheet.versions = versions.clone();
+                    if versions.is_empty() {
+                        self.show_toast(cx, "На YouTube Music версии не найдены");
+                    } else if let Some(ref tr) = self.state.yt_versions_sheet.track.clone() {
+                        let (title, hint, options) =
+                            screens::overlays::build_yt_versions_choices(tr, &versions);
+                        screens::overlays::open_choices(
+                            &self.ui,
+                            cx,
+                            &mut self.state,
+                            &mut self.sheet_driver,
+                            &title,
+                            &hint,
+                            options,
+                        );
+                    }
+                }
+                CoreNotification::YtVersionsFailed { track_id, error }
+                    if self
+                        .state
+                        .yt_versions_sheet
+                        .track
+                        .as_ref()
+                        .is_some_and(|t| t.id == track_id) =>
+                {
+                    self.state.yt_versions_sheet.loading = false;
+                    self.state.yt_versions_sheet.error = Some(error.clone());
+                    self.show_toast(cx, &format!("Версии YouTube: {error}"));
+                }
+                CoreNotification::HybridPlaylistImported(_pl) => {
+                    need_rebuild = true;
+                }
+                CoreNotification::HybridPlaylistImportFailed(_err) => {}
                 _ => {}
             }
         }
@@ -3852,11 +4429,9 @@ impl App {
                 &mut self.player_driver,
             );
         }
-        if need_rebuild {
-            if let Some(core) = runtime::get_core() {
-                let st = core.state.read();
-                self.state.rebuild_lists(&st);
-            }
+        if need_rebuild && let Some(core) = runtime::get_core() {
+            let st = core.state.read();
+            self.state.rebuild_lists(&st);
         }
         if sync {
             self.sync_ui(cx);
@@ -3917,6 +4492,13 @@ impl App {
                 uncensor_overrides_len: st.settings.modules.manual_uncensor_override_count(),
                 prefer_original_tracks: st.settings.modules.prefer_original_tracks,
                 uncensor_manifest_count: st.uncensor_manifest_count,
+                current_playback_origin: st.current_playback_origin,
+                yt_enabled: st.settings.yt_music.enabled,
+                yt_use_lan_gateway: st.settings.yt_music.use_lan_gateway,
+                yt_auto_fallback: st.settings.yt_music.auto_fallback,
+                yt_auto_uncensor: st.settings.yt_music.auto_uncensor,
+                yt_unified_search: st.settings.yt_music.unified_search,
+                yt_wave_mix_percent: st.settings.yt_music.super_wave_yt_percent,
             }
         };
         if self.state.playback_stamp.as_ref() != Some(&stamp) {
@@ -3930,6 +4512,7 @@ impl App {
                         || old.uncensor_overrides_len != stamp.uncensor_overrides_len
                         || old.prefer_original_tracks != stamp.prefer_original_tracks
                         || old.uncensor_manifest_count != stamp.uncensor_manifest_count
+                        || old.current_playback_origin != stamp.current_playback_origin
                 });
             self.state.playback_stamp = Some(stamp);
             if catalog_changed {
@@ -4001,6 +4584,7 @@ impl App {
         self.state.sheet_motion = None;
         self.state.choice_open = false;
         self.state.choice_height = 0.0;
+        self.state.yt_input_modal = None;
         self.state.connect.sheet_open = false;
         self.state.connect.sheet_motion = None;
         self.state.connect.sheet_height = 0.0;
@@ -4036,6 +4620,16 @@ impl App {
             return;
         }
         runtime::sync_connect_state_from_core(&mut self.state.connect, &core);
+        {
+            let st = core.state.read();
+            self.state.current_playback_origin = st.current_playback_origin;
+            if !st.yt_transport_status_text.is_empty()
+                && self.state.yt_status_text == noctune_core::YtTransportStatus::default().ui_label()
+            {
+                self.state.yt_transport_status = st.yt_transport_status.clone();
+                self.state.yt_status_text = st.yt_transport_status_text.clone();
+            }
+        }
         let live_pos = core.playback_clock_snapshot().position_secs;
         let date = chrono::Local::now().date_naive();
         self.state.local_date = Some(date);
@@ -6960,5 +7554,139 @@ mod tests {
             app.state.now_playing_open = false;
         }
         render_snapshot().write().reduce_motion = false;
+    }
+
+    #[test]
+    fn yt_settings_and_overlays_work_across_monolith_and_classic() {
+        let _guard = crate::state::snapshot_test_guard();
+        render_snapshot().write().reduce_motion = true;
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.init_cx_os();
+        cx.freeze_font_set();
+        let size = dvec2(390.0, 844.0);
+        cx.display_context.screen_size = size;
+        let mut app = cx.with_vm(|vm| {
+            let value = <App as AppMain>::script_mod(vm);
+            App::script_from_value(vm, value)
+        });
+        let pass = DrawPass::new(&mut cx);
+        let mut draw_list = DrawList2d::new(&mut cx);
+        let draw_frame = |cx: &mut Cx, app: &App, pass: &DrawPass, list: &mut DrawList2d| {
+            pass.set_size(cx, size);
+            let event = DrawEvent::default();
+            let mut draw = CxDraw::new(cx, &event);
+            let mut cx2d = Cx2d::new(&mut draw);
+            cx2d.begin_pass(pass, None);
+            list.begin_always(&mut cx2d);
+            cx2d.begin_root_turtle(size, Layout::flow_down());
+            let host = app.ui.widget(&cx2d, ids!(interface_host));
+            let _ = host.draw_walk(&mut cx2d, &mut Scope::empty(), Walk::fixed(size.x, size.y));
+            cx2d.end_pass_sized_turtle();
+            list.end(&mut cx2d);
+            cx2d.end_pass(pass);
+        };
+
+        for iface in [
+            crate::state::MobileInterface::Monolith,
+            crate::state::MobileInterface::Classic,
+        ] {
+            assert!(app.show_interface(&mut cx, iface));
+            app.navigate_with(&mut cx, NavRoute::Settings, NavTransition::Instant);
+            app.state.yt_status_text = "YT: через SOCKS5".into();
+            screens::settings::sync(&app.ui, &mut cx, &app.state, None);
+            draw_frame(&mut cx, &app, &pass, &mut draw_list);
+
+            for id in [
+                ids!(pref_yt_enabled) as &[LiveId],
+                ids!(pref_yt_proxy),
+                ids!(btn_yt_check),
+                ids!(yt_status_note),
+                ids!(pref_yt_lan_client),
+                ids!(pref_yt_fallback),
+                ids!(pref_yt_uncensor),
+                ids!(pref_yt_unified_search),
+                ids!(pref_yt_wave_mix),
+                ids!(pref_yt_auth),
+                ids!(btn_track_yt_versions),
+            ] {
+                assert_ne!(
+                    app.ui.widget(&cx, id).widget_uid(),
+                    WidgetUid(0),
+                    "Missing YT widget {id:?} in {iface:?}"
+                );
+            }
+
+            let yt_check_pad = app.ui.widget(&cx, ids!(btn_yt_check.press_pad)).widget_uid();
+            let check_actions = cx.capture_actions(|cx| {
+                cx.widget_action(yt_check_pad, crate::widgets::touch_pad::TouchAction::Tap);
+            });
+            let dispatched =
+                screens::settings::handle_actions(&app.ui, &mut cx, &check_actions, &mut app.state);
+            assert_eq!(dispatched.len(), 1);
+            assert!(matches!(dispatched[0], UiAction::YtCheckConnection));
+
+            screens::overlays::open_yt_input_sheet(
+                &app.ui,
+                &mut cx,
+                &mut app.state,
+                &mut app.sheet_driver,
+                YtInputModalKind::ImportPlaylist,
+                "https://music.youtube.com/playlist?list=PL123",
+            );
+            draw_frame(&mut cx, &app, &pass, &mut draw_list);
+            assert!(app.ui.view(&cx, ids!(choice_sheet)).visible());
+            assert!(app.ui.view(&cx, ids!(yt_input_box)).visible());
+            assert!(app.ui.widget(&cx, ids!(choice_panel)).area().rect(&cx).size.y >= 200.0);
+            assert_eq!(
+                screens::overlays::yt_input_text(&app.ui, &cx),
+                "https://music.youtube.com/playlist?list=PL123"
+            );
+            screens::overlays::close_choices(
+                &app.ui,
+                &mut cx,
+                &mut app.state,
+                &mut app.sheet_driver,
+            );
+        }
+        render_snapshot().write().reduce_motion = false;
+
+        let base_track = Track {
+            id: "100".into(),
+            title: "Original".into(),
+            ..Default::default()
+        };
+        let versions = vec![noctune_core::YtTrack {
+            video_id: "vid123".into(),
+            title: "Original (Live)".into(),
+            artists: vec![noctune_ytmusic::YtArtistRef {
+                browse_id: None,
+                name: "Artist".into(),
+            }],
+            duration_secs: Some(215),
+            category: noctune_core::YtTrackCategory::Live,
+            ..Default::default()
+        }];
+        let (v_title, _, v_opts) =
+            screens::overlays::build_yt_versions_choices(&base_track, &versions);
+        assert!(v_title.contains("Original"));
+        assert_eq!(v_opts.len(), 1);
+        assert!(v_opts[0].label.contains("[Live]"));
+        assert!(v_opts[0].label.contains("Artist"));
+
+        let (_, _, unpinned_opts) =
+            screens::overlays::build_yt_version_actions(&base_track, None, 0, &versions[0]);
+        assert!(unpinned_opts
+            .iter()
+            .any(|o| matches!(o.value, ChoiceValue::YtVersionPin(0))));
+
+        let (_, _, pinned_opts) = screens::overlays::build_yt_version_actions(
+            &base_track,
+            Some("vid123"),
+            0,
+            &versions[0],
+        );
+        assert!(pinned_opts
+            .iter()
+            .any(|o| matches!(o.value, ChoiceValue::YtVersionUnpin(ref id) if id == "100")));
     }
 }

@@ -660,16 +660,53 @@ script_mod! {
                         draw_text.text_style: theme.font_regular{font_size: 9.25}
                     }
                 }
-                meta := Label{
-                    width: Fit padding: 0 text: ""
-                    draw_text.color: #xbcb8c6
-                    draw_text.text_style: theme.font_regular{font_size: 9.0}
+                meta_col := View{
+                    width: Fit height: Fit flow: Down spacing: 1 align: Align{x: 1.0}
+                    padding: Inset{right: 2}
+                    meta := Label{
+                        width: Fit padding: 0 text: ""
+                        draw_text.color: #xbcb8c6
+                        draw_text.text_style: theme.font_regular{font_size: 9.0}
+                    }
+                    flac_badge := Label{
+                        visible: false
+                        width: Fit padding: 0 text: "FLAC"
+                        draw_text.color: #x38d9a9
+                        draw_text.text_style: theme.font_code{font_size: 8.25}
+                    }
                 }
             }
             row_pad := mod.widgets.TouchPad{
                 width: Fill height: Fill radius: 6.0
                 swipe_row: true long_press_menu: true
             }
+        }
+        btn_row_source_switch := View{
+            visible: false
+            width: Fit height: 48
+            flow: Overlay
+            align: Center
+            show_bg: true
+            cursor: MouseCursor.Hand
+            draw_bg.color: #x00000000
+            padding: Inset{left: 4 right: 2}
+            pill := RoundedView{
+                width: Fit height: 26
+                padding: Inset{left: 8 right: 8}
+                align: Center
+                draw_bg.color: #x2a241c
+                draw_bg.border_radius: 6.0
+                draw_bg.border_size: 1.0
+                draw_bg.border_color: #xffcc0066
+                lbl := Label{
+                    padding: 0
+                    max_lines: 1
+                    text: "YM ⇄ YT"
+                    draw_text.color: #xffcc00
+                    draw_text.text_style: theme.font_code{font_size: 8.25}
+                }
+            }
+            press_pad := mod.widgets.TouchPad{ width: Fill height: Fill radius: 8.0 a11y_name: "Переключить источник трека" }
         }
         like_hit := mod.widgets.ClassicTrackAction{
             press_pad.a11y_name: "Отметить трек сердечком"

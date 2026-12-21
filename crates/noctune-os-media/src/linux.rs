@@ -75,7 +75,14 @@ impl MediaPlayer2Root {
 
     #[zbus(property)]
     async fn supported_mime_types(&self) -> Vec<&'static str> {
-        vec!["audio/flac", "audio/mpeg", "audio/aac", "audio/mp4"]
+        vec![
+            "audio/flac",
+            "audio/mpeg",
+            "audio/aac",
+            "audio/mp4",
+            "audio/webm",
+            "audio/ogg",
+        ]
     }
 }
 
@@ -85,15 +92,19 @@ struct MediaPlayer2Player {
 
 fn build_metadata_map(st: &MediaStateSnapshot) -> HashMap<String, OwnedValue> {
     let mut map: HashMap<String, OwnedValue> = HashMap::new();
-    let tid_clean: String = st
-        .track_id
+    let (obj_prefix, raw_id) = if let Some(yt_id) = st.track_id.strip_prefix("yt:") {
+        ("/com/noctune/youtube/track", yt_id)
+    } else {
+        ("/ru/yandex/music/track", st.track_id.as_str())
+    };
+    let tid_clean: String = raw_id
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
         .collect();
     let obj_path = if tid_clean.is_empty() {
         "/org/mpris/MediaPlayer2/TrackList/NoTrack".to_string()
     } else {
-        format!("/ru/yandex/music/track/{tid_clean}")
+        format!("{obj_prefix}/{tid_clean}")
     };
     if let Ok(p) = ObjectPath::try_from(obj_path) {
         let owned_p: OwnedObjectPath = p.into();
@@ -120,10 +131,23 @@ fn build_metadata_map(st: &MediaStateSnapshot) -> HashMap<String, OwnedValue> {
         && let Ok(v) = OwnedValue::try_from(Value::from(st.album.clone())) {
             map.insert("xesam:album".into(), v);
         }
-    if !st.track_url.is_empty()
-        && let Ok(v) = OwnedValue::try_from(Value::from(st.track_url.clone())) {
-            map.insert("xesam:url".into(), v);
-        }
+    let resolved_url = if !st.track_url.is_empty() {
+        Some(st.track_url.clone())
+    } else {
+        st.track_id
+            .strip_prefix("yt:")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|vid| format!("https://music.youtube.com/watch?v={vid}"))
+    };
+    if let Some(url) = resolved_url
+        && let Ok(v) = OwnedValue::try_from(Value::from(url))
+    {
+        map.insert("xesam:url".into(), v);
+    }
+    if let Ok(v) = OwnedValue::try_from(Value::from(st.origin.badge_str())) {
+        map.insert("noctune:origin".into(), v);
+    }
     map
 }
 
@@ -301,6 +325,13 @@ impl ksni::Tray for NoctuneTray {
         let is_playing = matches!(st.status, crate::PlaybackStatus::Playing);
         let now_label = if st.title.is_empty() {
             "Noctune".to_string()
+        } else if st.origin.is_youtube() {
+            format!(
+                "♪ {} — {} [{}]",
+                st.title,
+                st.artists.join(", "),
+                st.origin.badge_str()
+            )
         } else {
             format!("♪ {} — {}", st.title, st.artists.join(", "))
         };
@@ -509,7 +540,8 @@ impl OsMediaController {
             || prev.album != next.album
             || prev.art_url != next.art_url
             || prev.track_url != next.track_url
-            || prev.duration_us != next.duration_us;
+            || prev.duration_us != next.duration_us
+            || prev.origin != next.origin;
         let status_changed = prev.status != next.status;
         let vol_changed = (prev.volume - next.volume).abs() > 0.0005;
         let shuffle_changed = prev.shuffle != next.shuffle;
@@ -561,5 +593,38 @@ impl OsMediaController {
             {
                 let _ = MediaPlayer2Player::seeked(iface_ref.signal_emitter(), position_us).await;
             }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::MediaPlaybackOrigin;
+
+    #[test]
+    fn mpris_metadata_includes_youtube_url_and_origin() {
+        let snap = MediaStateSnapshot {
+            track_id: "yt:dQw4w9WgXcQ".into(),
+            title: "Never Gonna Give You Up".into(),
+            artists: vec!["Rick Astley".into()],
+            album: "Whenever You Need Somebody".into(),
+            origin: MediaPlaybackOrigin::YtUncut,
+            ..Default::default()
+        };
+        let meta = build_metadata_map(&snap);
+        assert_eq!(
+            meta.get("xesam:url").and_then(|v| String::try_from(v.clone()).ok()),
+            Some("https://music.youtube.com/watch?v=dQw4w9WgXcQ".to_string())
+        );
+        assert_eq!(
+            meta.get("noctune:origin").and_then(|v| String::try_from(v.clone()).ok()),
+            Some("YT UNCUT".to_string())
+        );
+        assert_eq!(
+            meta.get("mpris:trackid")
+                .and_then(|v| OwnedObjectPath::try_from(v.clone()).ok())
+                .map(|p| p.as_str().to_string()),
+            Some("/com/noctune/youtube/track/dQw4w9WgXcQ".to_string())
+        );
     }
 }

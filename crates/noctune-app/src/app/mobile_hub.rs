@@ -5,7 +5,7 @@ use crate::theme::{self, format_mmss};
 use crate::widgets::{bar_slider, cover_glow_shadow, eq_bars};
 use gpui::{
     div, linear_color_stop, linear_gradient, prelude::*, px, relative, rgb, rgba, Context,
-    FontWeight, Hsla, MouseButton, SharedString,
+    FontWeight, Hsla, MouseButton, SharedString, Window, WindowBackgroundAppearance,
 };
 use noctune_cache::{LayoutMode, RepeatMode};
 
@@ -45,20 +45,55 @@ impl NoctuneApp {
         self.ui.settings.layout_mode
     }
 
-    pub(super) fn apply_layout_mode(&mut self, mode: LayoutMode, cx: &mut Context<Self>) {
+    pub(super) fn sync_window_background_appearance(
+        &mut self,
+        mode: LayoutMode,
+        window: &Window,
+    ) {
+        let solid_forced = self.ui.settings.desktop_glass_material
+            == noctune_cache::GlassMaterialMode::Solid
+            || window.increased_contrast()
+            || !window.supports_gpu_liquid_glass();
+        let effective_mat = if solid_forced {
+            noctune_cache::GlassMaterialMode::Solid
+        } else {
+            self.ui.settings.desktop_glass_material
+        };
+        let appearance = match mode {
+            LayoutMode::LiquidGlass if !solid_forced => WindowBackgroundAppearance::Blurred,
+            LayoutMode::LiquidGlass
+            | LayoutMode::Classic
+            | LayoutMode::RightPlayer
+            | LayoutMode::MobileHub => WindowBackgroundAppearance::Opaque,
+        };
+        window.set_background_appearance(appearance);
+        self.last_window_layout_mode = Some(mode);
+        self.last_window_glass_material = Some(effective_mat);
+    }
+
+    pub(super) fn apply_layout_mode(
+        &mut self,
+        mode: LayoutMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.ui.settings.layout_mode == mode {
+            self.sync_window_background_appearance(mode, window);
             return;
         }
         self.ui.settings.layout_mode = mode;
         self.core.mutate_settings(|s| s.layout_mode = mode);
+        self.sync_window_background_appearance(mode, window);
 
-        if mode != LayoutMode::Classic {
+        if matches!(mode, LayoutMode::RightPlayer | LayoutMode::MobileHub) {
             self.right_open = true;
             if self.right_panel_width < 340.0 {
                 self.right_panel_width = 356.0;
                 self.core
                     .set_ui_layout(self.ui_scale, self.sidebar_width, self.right_panel_width);
             }
+        } else if mode == LayoutMode::LiquidGlass {
+            self.sidebar_width = self.sidebar_width.clamp(190.0, 400.0);
         }
         if mode == LayoutMode::MobileHub && self.right_tab == RightTab::NowPlaying {
             self.right_tab = RightTab::Menu;
@@ -72,6 +107,7 @@ impl NoctuneApp {
             LayoutMode::Classic => "Макет: Классика",
             LayoutMode::RightPlayer => "Макет: Правый плеер",
             LayoutMode::MobileHub => "Макет: Мобильный хаб",
+            LayoutMode::LiquidGlass => "Макет: Жидкое стекло",
         };
         self.show_toast(label);
         cx.notify();

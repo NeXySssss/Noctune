@@ -1,0 +1,245 @@
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum InnerTubeClientKind {
+    #[default]
+    WebRemix,
+    AndroidVr,
+    Ios,
+    Tv,
+}
+
+impl InnerTubeClientKind {
+    pub const fn client_name(self) -> &'static str {
+        match self {
+            Self::WebRemix => "WEB_REMIX",
+            Self::AndroidVr => "ANDROID_VR",
+            Self::Ios => "IOS",
+            Self::Tv => "TVHTML5",
+        }
+    }
+
+    pub const fn client_id_header(self) -> &'static str {
+        match self {
+            Self::WebRemix => "67",
+            Self::AndroidVr => "28",
+            Self::Ios => "5",
+            Self::Tv => "7",
+        }
+    }
+
+    pub const fn client_version(self) -> &'static str {
+        match self {
+            Self::WebRemix => "1.20241201.01.00",
+            Self::AndroidVr => "1.60.19",
+            Self::Ios => "19.45.4",
+            Self::Tv => "7.20241201.18.00",
+        }
+    }
+
+    pub const fn user_agent(self) -> &'static str {
+        match self {
+            Self::WebRemix => {
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+            }
+            Self::AndroidVr => {
+                "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"
+            }
+            Self::Ios => {
+                "com.google.ios.youtube/19.45.4 (iPhone16,2; U; CPU iOS 18_1_0 like Mac OS X;)"
+            }
+            Self::Tv => {
+                "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version"
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum YtTrackCategory {
+    #[default]
+    Song,
+    Video,
+    Live,
+    Remix,
+    Slowed,
+    Acoustic,
+    Other,
+}
+
+impl YtTrackCategory {
+    pub fn classify(title: &str, is_video_section: bool) -> Self {
+        let lower = title.to_lowercase();
+        if lower.contains("slowed")
+            || lower.contains("reverb")
+            || lower.contains("nightcore")
+            || lower.contains("sped up")
+        {
+            Self::Slowed
+        } else if lower.contains("remix")
+            || lower.contains("flip")
+            || lower.contains("bootleg")
+            || lower.contains("club mix")
+        {
+            Self::Remix
+        } else if lower.contains("acoustic")
+            || lower.contains("unplugged")
+            || lower.contains("акустик")
+        {
+            Self::Acoustic
+        } else if lower.contains("live")
+            || lower.contains("концерт")
+            || lower.contains("session")
+        {
+            Self::Live
+        } else if is_video_section
+            || lower.contains("official video")
+            || lower.contains("music video")
+            || lower.contains("official mv")
+        {
+            Self::Video
+        } else {
+            Self::Song
+        }
+    }
+
+    pub const fn label_ru(self) -> &'static str {
+        match self {
+            Self::Song => "Трек",
+            Self::Video => "Видео / Клип",
+            Self::Live => "Live",
+            Self::Remix => "Ремикс",
+            Self::Slowed => "Slowed / Sped Up",
+            Self::Acoustic => "Акустика",
+            Self::Other => "Версия",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct YtArtistRef {
+    pub browse_id: Option<String>,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct YtAlbumRef {
+    pub browse_id: Option<String>,
+    pub title: String,
+    pub year: Option<i32>,
+    pub album_type: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct YtTrack {
+    pub video_id: String,
+    pub title: String,
+    pub artists: Vec<YtArtistRef>,
+    pub album: Option<YtAlbumRef>,
+    pub duration_secs: Option<u64>,
+    pub cover_url: Option<String>,
+    pub is_explicit: bool,
+    pub category: YtTrackCategory,
+    pub views_text: Option<String>,
+}
+
+impl YtTrack {
+    pub fn artist_names(&self) -> String {
+        if self.artists.is_empty() {
+            "Неизвестный исполнитель".to_string()
+        } else {
+            self.artists
+                .iter()
+                .map(|a| a.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct YtAlbum {
+    pub browse_id: String,
+    pub title: String,
+    pub artists: Vec<YtArtistRef>,
+    pub year: Option<i32>,
+    pub album_type: Option<String>,
+    pub cover_url: Option<String>,
+    pub tracks: Vec<YtTrack>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct YtArtistDetail {
+    pub browse_id: String,
+    pub name: String,
+    pub cover_url: Option<String>,
+    pub subscribers: Option<String>,
+    pub top_tracks: Vec<YtTrack>,
+    pub albums: Vec<YtAlbum>,
+    pub singles: Vec<YtAlbum>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct YtPlaylist {
+    pub playlist_id: String,
+    pub browse_id: String,
+    pub title: String,
+    pub author: Option<String>,
+    pub cover_url: Option<String>,
+    pub tracks: Vec<YtTrack>,
+    pub continuation: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct YtSearchResults {
+    pub tracks: Vec<YtTrack>,
+    pub videos: Vec<YtTrack>,
+    pub albums: Vec<YtAlbum>,
+    pub artists: Vec<YtArtistDetail>,
+    pub playlists: Vec<YtPlaylist>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct YtAudioFormat {
+    pub itag: u32,
+    pub url: String,
+    pub mime_type: String,
+    pub codec: String,
+    pub container: String,
+    pub bitrate_bps: u32,
+    pub sample_rate_hz: Option<u32>,
+    pub content_length: Option<u64>,
+    pub expires_at_unix: i64,
+    pub loudness_db: Option<f32>,
+    pub client_used: InnerTubeClientKind,
+    pub user_agent: String,
+}
+
+impl YtAudioFormat {
+    /// Convert YouTube's `audioConfig.loudnessDb` (relative to -14 LUFS) to R128 integrated LUFS.
+    pub fn r128_lufs(&self) -> Option<f32> {
+        self.loudness_db.map(|db| (-14.0 + db).clamp(-40.0, 0.0))
+    }
+
+    pub fn is_opus(&self) -> bool {
+        self.codec.eq_ignore_ascii_case("opus")
+    }
+
+    pub fn is_aac_m4a(&self) -> bool {
+        self.codec.eq_ignore_ascii_case("aac")
+            || self.container.eq_ignore_ascii_case("m4a")
+            || self.container.eq_ignore_ascii_case("mp4")
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct YtResolvedStream {
+    pub video_id: String,
+    pub formats: Vec<YtAudioFormat>,
+    pub preferred_opus: Option<YtAudioFormat>,
+    pub preferred_m4a: Option<YtAudioFormat>,
+    pub loudness_db: Option<f32>,
+    pub duration_secs: Option<u64>,
+}

@@ -3081,8 +3081,6 @@ dependencies = [
 [[package]]
 name = "gpui"
 version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "92c8921628e3982138048a3f759d156040a440ca299c99977a8472e4c311035c"
 dependencies = [
  "accesskit",
  "anyhow",
@@ -3204,8 +3202,6 @@ dependencies = [
 [[package]]
 name = "gpui_platform_apple"
 version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "40c66e5c761edd470af0006b280667165bc660767e4baf1f426eed6315ee7c52"
 dependencies = [
  "anyhow",
  "async-task",
@@ -3415,8 +3411,6 @@ dependencies = [
 [[package]]
 name = "gpui_renderer_d3d11"
 version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "45d177a9bb51b2ce8ec40209b89bee463d9571e4cb6844546ee8455512e07447"
 dependencies = [
  "anyhow",
  "etagere",
@@ -3432,8 +3426,6 @@ dependencies = [
 [[package]]
 name = "gpui_renderer_wgpu"
 version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4e18c61ed6fc8c58788a14d847138a601f80e35298c7a51c03e5063624ab1a60"
 dependencies = [
  "anyhow",
  "bytemuck 1.25.2",
@@ -6208,6 +6200,7 @@ dependencies = [
  "noctune-audio",
  "noctune-cache",
  "noctune-core",
+ "noctune-glass",
  "noctune-os-media",
  "open",
  "raw-window-handle",
@@ -6317,6 +6310,7 @@ dependencies = [
  "noctune-connect-proto",
  "noctune-os-media",
  "noctune-relay",
+ "noctune-ytmusic",
  "parking_lot",
  "reqwest 0.12.28",
  "serde",
@@ -6330,6 +6324,15 @@ dependencies = [
  "uuid",
  "zeroize",
  "zip",
+]
+
+[[package]]
+name = "noctune-glass"
+version = "0.8.7"
+dependencies = [
+ "gpui",
+ "noctune-cache",
+ "smallvec 1.16.6",
 ]
 
 [[package]]
@@ -6349,6 +6352,7 @@ dependencies = [
  "noctune-connect-proto",
  "noctune-core",
  "noctune-os-media",
+ "noctune-ytmusic",
  "parking_lot",
  "rqrr",
  "serde",
@@ -6414,6 +6418,7 @@ dependencies = [
  "noctune-connect-proto",
  "noctune-core",
  "noctune-relay",
+ "noctune-ytmusic",
  "serde",
  "serde_json",
  "tokio",
@@ -6421,6 +6426,32 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+]
+
+[[package]]
+name = "noctune-ytmusic"
+version = "0.8.7"
+dependencies = [
+ "bytes",
+ "chrono",
+ "futures-util",
+ "hex",
+ "hmac 0.12.1",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "parking_lot",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "subtle",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "url",
+ "zeroize",
 ]
 
 [[package]]

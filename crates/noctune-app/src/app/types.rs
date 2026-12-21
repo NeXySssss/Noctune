@@ -3,6 +3,7 @@ use crate::theme;
 use crate::widgets::soft_card_shadow;
 use gpui::{div, point, prelude::*, px, Context, FontWeight, ScrollHandle, Window};
 use noctune_api::{Album, Playlist, Track};
+use noctune_core::{PlaybackOrigin, YtTrack};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Page {
@@ -410,6 +411,46 @@ pub(super) enum ActiveField {
     ConnectRelayUrl,
     ConnectSpakeCode,
     ConnectPairUri,
+    YtProxyUrl,
+    YtGatewayPort,
+    YtCookieImport,
+    YtPlaylistImport,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct YtVersionsModalState {
+    pub(crate) track: Track,
+    pub(crate) loading: bool,
+    pub(crate) versions: Vec<YtTrack>,
+    pub(crate) error: Option<String>,
+}
+
+/// Compact source/origin pill for track rows, right-panel queue, and player bar.
+/// Returns `(label, is_youtube)`.
+pub(crate) fn origin_badge_for_track(
+    track: &Track,
+    active_id: Option<&str>,
+    active_origin: PlaybackOrigin,
+) -> Option<(&'static str, bool /* is_yt */)> {
+    if active_id == Some(track.id.as_str()) {
+        return match active_origin {
+            PlaybackOrigin::YmFlac => {
+                if track.is_youtube() {
+                    Some(("YT", true))
+                } else {
+                    Some(("FLAC", false))
+                }
+            }
+            PlaybackOrigin::Yt => Some(("YT", true)),
+            PlaybackOrigin::YtFallback => Some(("YT FALLBACK", true)),
+            PlaybackOrigin::YtUncut => Some(("YT UNCUT", true)),
+        };
+    }
+    if track.is_youtube() {
+        Some(("YT", true))
+    } else {
+        None
+    }
 }
 
 /// Inertial monitor-VSync smooth vertical scroll wrapper around GPUI's `ScrollHandle`.
@@ -1008,5 +1049,53 @@ pub(super) fn truncate(s: &str, max_chars: usize) -> String {
         let mut out: String = s.chars().take(max_chars.saturating_sub(1)).collect();
         out.push('…');
         out
+    }
+}
+
+#[cfg(test)]
+mod yt_badge_tests {
+    use super::*;
+
+    fn mk_track(id: &str) -> Track {
+        Track {
+            id: id.to_string(),
+            title: "Test".to_string(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn origin_badge_prefers_active_origin_over_id() {
+        let ym = mk_track("12345");
+        assert_eq!(
+            origin_badge_for_track(&ym, Some("12345"), PlaybackOrigin::YmFlac),
+            Some(("FLAC", false))
+        );
+        assert_eq!(
+            origin_badge_for_track(&ym, Some("12345"), PlaybackOrigin::YtFallback),
+            Some(("YT FALLBACK", true))
+        );
+        assert_eq!(
+            origin_badge_for_track(&ym, Some("12345"), PlaybackOrigin::YtUncut),
+            Some(("YT UNCUT", true))
+        );
+        assert_eq!(
+            origin_badge_for_track(&ym, Some("12345"), PlaybackOrigin::Yt),
+            Some(("YT", true))
+        );
+    }
+
+    #[test]
+    fn origin_badge_marks_inactive_yt_tracks() {
+        let yt = mk_track("yt:dQw4w9WgXcQ");
+        let ym = mk_track("12345");
+        assert_eq!(
+            origin_badge_for_track(&yt, Some("999"), PlaybackOrigin::YmFlac),
+            Some(("YT", true))
+        );
+        assert_eq!(
+            origin_badge_for_track(&ym, Some("999"), PlaybackOrigin::Yt),
+            None
+        );
     }
 }

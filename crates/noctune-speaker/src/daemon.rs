@@ -1,4 +1,4 @@
-use crate::config::{ResolvedRunConfig, SpeakerPaths};
+use crate::config::{ResolvedRunConfig, SpeakerPaths, normalize_optional_yt_proxy};
 use anyhow::{Context, Result, bail};
 use noctune_cache::{
     ConnectConfig, load_connect_config, load_or_init_connect_secrets,
@@ -166,6 +166,8 @@ impl SpeakerDaemon {
             .clone()
             .unwrap_or(resolved_paths.stream_cache_dir);
 
+        let yt_proxy_override = normalize_optional_yt_proxy(opts.config.yt_proxy.as_deref())?;
+
         let player_opts = PlayerCoreOptions {
             bus_suffix: opts.bus_suffix.clone(),
             enable_tray: false,
@@ -182,6 +184,9 @@ impl SpeakerDaemon {
             uncensor_mode: opts.config.uncensor.to_core_mode(),
             uncensor_manifest_urls: opts.config.uncensor_manifests.clone(),
             local_audio_dir: opts.config.local_audio_dir.clone(),
+            yt_proxy_override,
+            yt_lan_gateway_enabled: Some(opts.config.yt_lan_gateway),
+            yt_lan_gateway_port: Some(opts.config.yt_lan_gateway_port),
         };
 
         let (core, notify_rx) = PlayerCore::start_with_options(player_opts)

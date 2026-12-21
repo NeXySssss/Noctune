@@ -1,7 +1,33 @@
+use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use noctune_cache::RepeatMode;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MediaPlaybackOrigin {
+    #[default]
+    YmFlac,
+    Yt,
+    YtFallback,
+    YtUncut,
+}
+
+impl MediaPlaybackOrigin {
+    pub fn badge_str(self) -> &'static str {
+        match self {
+            Self::YmFlac => "YM FLAC",
+            Self::Yt => "YT",
+            Self::YtFallback => "YT FALLBACK",
+            Self::YtUncut => "YT UNCUT",
+        }
+    }
+
+    pub fn is_youtube(self) -> bool {
+        !matches!(self, Self::YmFlac)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum PlaybackStatus {
     Playing,
     Paused,
@@ -19,14 +45,14 @@ impl PlaybackStatus {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct MediaStateSnapshot {
     pub status: PlaybackStatus,
     pub track_id: String,
     pub title: String,
     pub artists: Vec<String>,
     pub album: String,
-    /// Exact Yandex Music track URL: `https://music.yandex.ru/album/<aid>/track/<tid>`
+    /// Exact track URL (`https://music.yandex.ru/album/<aid>/track/<tid>` or `https://music.youtube.com/watch?v=<vid>`).
     pub track_url: String,
     /// Local `file:///...` URL to cached cover image (or HTTPS fallback).
     pub art_url: String,
@@ -39,6 +65,8 @@ pub struct MediaStateSnapshot {
     pub can_go_next: bool,
     pub can_go_previous: bool,
     pub is_liked: bool,
+    #[serde(default)]
+    pub origin: MediaPlaybackOrigin,
 }
 
 #[derive(Debug, Clone)]

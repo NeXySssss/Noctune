@@ -1162,6 +1162,7 @@ fn t10_device_kind_speaker_and_v087_backward_forward_compatibility() {
         volume: 0.7,
         muted: false,
         connected_at_ms: now_ms,
+        yt_gateway: None,
     };
     let mut room_dev_val = serde_json::to_value(&room_dev).expect("to_value RoomDeviceInfo");
     assert_eq!(room_dev_val["device_kind"], "speaker");
@@ -1450,4 +1451,306 @@ fn t12_connect_uncensor_policy_sanitization_and_backward_compat() {
         legacy_snap,
         E2ePayload::StateSnapshot { uncensor: None, .. }
     ));
+}
+
+#[test]
+fn t13_youtube_music_proto_extensions_and_backward_compat() {
+    // 1. E2eMsgKind discriminants & lanes remain unchanged (relay compatibility)
+    assert_eq!(E2eMsgKind::StateSnapshot.as_u16(), 1);
+    assert_eq!(E2eMsgKind::ClockSync.as_u16(), 2);
+    assert_eq!(E2eMsgKind::QueueManifestCompressed.as_u16(), 3);
+    assert_eq!(E2eMsgKind::BulkChunk.as_u16(), 4);
+    assert_eq!(E2eMsgKind::QueueWindow.as_u16(), 5);
+    assert_eq!(E2eMsgKind::RequestQueueManifest.as_u16(), 6);
+    assert_eq!(E2eMsgKind::QueueDelta.as_u16(), 7);
+    assert_eq!(E2eMsgKind::RemoteCommand.as_u16(), 8);
+    assert_eq!(E2eMsgKind::TransferProof.as_u16(), 9);
+    assert_eq!(E2eMsgKind::RemoteCommand.lane(), Lane::Critical);
+
+    // 2. Round-trip serialization of TrackSourceWire, PlaybackOriginWire, YtGatewayInfo, DevicePresence
+    let src_ym = TrackSourceWire::default();
+    assert_eq!(src_ym, TrackSourceWire::Yandex);
+    let src_yt = TrackSourceWire::YouTube {
+        video_id: "dQw4w9WgXcQ".to_string(),
+    };
+    for src in [&src_ym, &src_yt] {
+        let json = serde_json::to_string(src).expect("serialize TrackSourceWire");
+        let parsed: TrackSourceWire =
+            serde_json::from_str(&json).expect("deserialize TrackSourceWire");
+        assert_eq!(&parsed, src);
+    }
+
+    for origin in [
+        PlaybackOriginWire::YmFlac,
+        PlaybackOriginWire::Yt,
+        PlaybackOriginWire::YtFallback,
+        PlaybackOriginWire::YtUncut,
+    ] {
+        let json = serde_json::to_string(&origin).expect("serialize PlaybackOriginWire");
+        let parsed: PlaybackOriginWire =
+            serde_json::from_str(&json).expect("deserialize PlaybackOriginWire");
+        assert_eq!(parsed, origin);
+    }
+    assert_eq!(PlaybackOriginWire::default(), PlaybackOriginWire::YmFlac);
+
+    let gw_info = YtGatewayInfo {
+        lan_addrs: vec![
+            "192.168.1.50:47480".to_string(),
+            "10.0.0.12:47480".to_string(),
+        ],
+        healthy: true,
+        egress: "socks5h://127.0.0.1:1080".to_string(),
+        device_kind: DeviceKind::Speaker,
+    };
+    let presence = DevicePresence {
+        device_id: "speaker-living-room".to_string(),
+        device_name: "Гостиная".to_string(),
+        device_kind: DeviceKind::Speaker,
+        yt_gateway: Some(gw_info.clone()),
+    };
+    let presence_json = serde_json::to_string(&presence).expect("serialize DevicePresence");
+    let presence_rt: DevicePresence =
+        serde_json::from_str(&presence_json).expect("deserialize DevicePresence");
+    assert_eq!(presence_rt, presence);
+
+    // Empty JSON objects deserialize cleanly via #[serde(default)]
+    let default_gw: YtGatewayInfo = serde_json::from_str("{}").expect("empty YtGatewayInfo");
+    assert_eq!(default_gw, YtGatewayInfo::default());
+    let default_presence: DevicePresence =
+        serde_json::from_str("{}").expect("empty DevicePresence");
+    assert_eq!(default_presence, DevicePresence::default());
+
+    // 3. CompactTrackMeta::effective_source() across explicit fields, yt_video_id, and yt: IDs
+    let explicit_yt = CompactTrackMeta {
+        id: "123456".to_string(),
+        canonical_track_id: "123456".to_string(),
+        source: Some(TrackSourceWire::YouTube {
+            video_id: "abcDEF12345".to_string(),
+        }),
+        yt_video_id: Some("ignored_when_source_set".to_string()),
+        playback_origin: Some(PlaybackOriginWire::YtFallback),
+        ..Default::default()
+    };
+    assert_eq!(
+        explicit_yt.effective_source(),
+        TrackSourceWire::YouTube {
+            video_id: "abcDEF12345".to_string()
+        }
+    );
+
+    let explicit_ym = CompactTrackMeta {
+        id: "987654".to_string(),
+        canonical_track_id: "987654".to_string(),
+        source: Some(TrackSourceWire::Yandex),
+        playback_origin: Some(PlaybackOriginWire::YmFlac),
+        ..Default::default()
+    };
+    assert_eq!(explicit_ym.effective_source(), TrackSourceWire::Yandex);
+
+    let via_yt_video_id = CompactTrackMeta {
+        id: "555666".to_string(),
+        canonical_track_id: "555666".to_string(),
+        source: None,
+        yt_video_id: Some("  vid_from_field  ".to_string()),
+        playback_origin: Some(PlaybackOriginWire::YtUncut),
+        ..Default::default()
+    };
+    assert_eq!(
+        via_yt_video_id.effective_source(),
+        TrackSourceWire::YouTube {
+            video_id: "vid_from_field".to_string()
+        }
+    );
+
+    let via_id_prefix = CompactTrackMeta {
+        id: "yt:dQw4w9WgXcQ".to_string(),
+        canonical_track_id: "yt:dQw4w9WgXcQ".to_string(),
+        ..Default::default()
+    };
+    assert_eq!(
+        via_id_prefix.effective_source(),
+        TrackSourceWire::YouTube {
+            video_id: "dQw4w9WgXcQ".to_string()
+        }
+    );
+
+    let via_canonical_prefix = CompactTrackMeta {
+        id: "tmp_placeholder".to_string(),
+        canonical_track_id: "yt:canonVid99".to_string(),
+        ..Default::default()
+    };
+    assert_eq!(
+        via_canonical_prefix.effective_source(),
+        TrackSourceWire::YouTube {
+            video_id: "canonVid99".to_string()
+        }
+    );
+
+    let empty_yt_prefix = CompactTrackMeta {
+        id: "yt:   ".to_string(),
+        canonical_track_id: "yt:".to_string(),
+        yt_video_id: Some("  ".to_string()),
+        ..Default::default()
+    };
+    assert_eq!(empty_yt_prefix.effective_source(), TrackSourceWire::Yandex);
+
+    // CompactTrackMeta round-trip with YT fields + skip_serializing_if when None
+    let yt_meta_json = serde_json::to_value(&explicit_yt).expect("serialize yt CompactTrackMeta");
+    assert_eq!(yt_meta_json["playback_origin"], "yt_fallback");
+    assert_eq!(yt_meta_json["source"]["source"], "you_tube");
+    assert_eq!(yt_meta_json["source"]["video_id"], "abcDEF12345");
+    let yt_meta_rt: CompactTrackMeta =
+        serde_json::from_value(yt_meta_json).expect("roundtrip yt CompactTrackMeta");
+    assert_eq!(yt_meta_rt, explicit_yt);
+
+    let plain_ym_meta = CompactTrackMeta {
+        id: "112233".to_string(),
+        title: "Legacy YM Track".to_string(),
+        canonical_track_id: "112233".to_string(),
+        available: true,
+        ..Default::default()
+    };
+    let plain_val = serde_json::to_value(&plain_ym_meta).expect("serialize plain CompactTrackMeta");
+    assert!(plain_val.get("source").is_none());
+    assert!(plain_val.get("yt_video_id").is_none());
+    assert!(plain_val.get("playback_origin").is_none());
+
+    // 4. Backward-compatible deserialization of legacy JSON without new fields
+    let legacy_compact_ym_json = r#"{
+        "id": "445566",
+        "title": "Old Track",
+        "version": null,
+        "artists": [{ "id": "1", "name": "Artist" }],
+        "albums": [],
+        "duration_ms": 180000,
+        "cover_uri": null,
+        "explicit": false,
+        "available": true,
+        "r128": null,
+        "canonical_track_id": "445566"
+    }"#;
+    let legacy_compact_ym: CompactTrackMeta =
+        serde_json::from_str(legacy_compact_ym_json).expect("legacy CompactTrackMeta");
+    assert_eq!(legacy_compact_ym.source, None);
+    assert_eq!(legacy_compact_ym.yt_video_id, None);
+    assert_eq!(legacy_compact_ym.playback_origin, None);
+    assert_eq!(legacy_compact_ym.effective_source(), TrackSourceWire::Yandex);
+
+    let legacy_compact_yt_json = r#"{
+        "id": "yt:legacyVid01",
+        "title": "Legacy YT ID Track",
+        "version": null,
+        "artists": [],
+        "albums": [],
+        "duration_ms": 200000,
+        "cover_uri": null,
+        "explicit": false,
+        "available": true,
+        "r128": null,
+        "canonical_track_id": "yt:legacyVid01"
+    }"#;
+    let legacy_compact_yt: CompactTrackMeta =
+        serde_json::from_str(legacy_compact_yt_json).expect("legacy yt: CompactTrackMeta");
+    assert_eq!(
+        legacy_compact_yt.effective_source(),
+        TrackSourceWire::YouTube {
+            video_id: "legacyVid01".to_string()
+        }
+    );
+
+    let (room, dev, _cert) = make_room_and_device("t13-room", 1_700_000_600_000);
+    let legacy_room_dev_json = serde_json::json!({
+        "device_pk": dev.device_pk,
+        "device_id": dev.device_id,
+        "device_name": "Old Desktop",
+        "device_kind": "desktop",
+        "capabilities": DeviceCapabilities::default(),
+        "is_sleeping": false,
+        "volume": 0.8,
+        "muted": false,
+        "connected_at_ms": 1700000600000i64
+    });
+    let legacy_room_dev: RoomDeviceInfo =
+        serde_json::from_value(legacy_room_dev_json).expect("legacy RoomDeviceInfo");
+    assert_eq!(legacy_room_dev.yt_gateway, None);
+
+    let room_dev_with_gw = RoomDeviceInfo {
+        device_pk: dev.device_pk,
+        device_id: dev.device_id.clone(),
+        device_name: "Speaker Host".to_string(),
+        device_kind: DeviceKind::Speaker,
+        capabilities: DeviceCapabilities::default(),
+        is_sleeping: false,
+        volume: 0.9,
+        muted: false,
+        connected_at_ms: 1_700_000_600_000,
+        yt_gateway: Some(gw_info),
+    };
+    let room_dev_json =
+        serde_json::to_value(&room_dev_with_gw).expect("serialize RoomDeviceInfo with yt_gateway");
+    assert_eq!(room_dev_json["yt_gateway"]["healthy"], true);
+    let room_dev_rt: RoomDeviceInfo =
+        serde_json::from_value(room_dev_json).expect("roundtrip RoomDeviceInfo with yt_gateway");
+    assert_eq!(room_dev_rt, room_dev_with_gw);
+
+    // 5. UpdateDevicePresence inside E2ePayload::RemoteCommand + E2eEnvelope + WireMessage::CommandCritical
+    let gk = room.initial_group_key().expect("initial group key");
+    let cmd_id = [0xA7u8; 16];
+    let payload = E2ePayload::RemoteCommand {
+        cmd_id,
+        command: RemotePlaybackCmd::UpdateDevicePresence {
+            presence: presence.clone(),
+        },
+    };
+    assert_eq!(payload.msg_kind(), E2eMsgKind::RemoteCommand);
+    assert_eq!(payload.cmd_id(), cmd_id);
+
+    let env = E2eEnvelope::seal(room.room_id(), &gk, dev.device_pk, 2, 1, &payload)
+        .expect("seal UpdateDevicePresence");
+    let wire_msg = WireMessage::CommandCritical(env);
+    let frame_bytes = wire_msg.to_frame_bytes().expect("to_frame_bytes");
+    assert!(frame_bytes.len() <= MAX_FRAME_BYTES);
+
+    let decoded_wire = WireMessage::from_frame_bytes(&frame_bytes).expect("from_frame_bytes");
+    let decoded_env = match decoded_wire {
+        WireMessage::CommandCritical(e) => e,
+        other => panic!("expected CommandCritical, got {other:?}"),
+    };
+    let opened = decoded_env.open(&gk, 1).expect("open E2eEnvelope");
+    assert_eq!(opened, payload);
+
+    // Legacy/minimal UpdateDevicePresence without explicit presence field defaults cleanly
+    let minimal_presence_cmd: RemotePlaybackCmd =
+        serde_json::from_str(r#"{"cmd":"update_device_presence"}"#)
+            .expect("minimal UpdateDevicePresence");
+    assert_eq!(
+        minimal_presence_cmd,
+        RemotePlaybackCmd::UpdateDevicePresence {
+            presence: DevicePresence::default()
+        }
+    );
+
+    // 6. StateSnapshot with YT CompactTrackMeta round-trips through E2eEnvelope
+    let snap_payload = E2ePayload::StateSnapshot {
+        cmd_id: [0x55u8; 16],
+        clock: PlaybackClock::new(12_345, 1_700_000_600_000, 1.0, ClockState::Playing),
+        queue_rev: 9,
+        active_item_id: Some(77),
+        current_track: Some(via_yt_video_id),
+        context: PlaybackContext::None,
+        shuffle: false,
+        smart_shuffle: false,
+        repeat: RepeatModeWire::None,
+        dj_enabled: false,
+        volume: 0.85,
+        muted: false,
+        speed_pitch: 1.0,
+        uncensor: None,
+    };
+    let snap_env = E2eEnvelope::seal(room.room_id(), &gk, dev.device_pk, 2, 2, &snap_payload)
+        .expect("seal YT StateSnapshot");
+    assert_eq!(
+        snap_env.open(&gk, 1).expect("open YT StateSnapshot"),
+        snap_payload
+    );
 }

@@ -1,3 +1,4 @@
+use super::liquid_glass_views::lg_secondary_ink;
 use super::types::*;
 use super::NoctuneApp;
 use crate::icons::{icon, Icon};
@@ -465,7 +466,85 @@ impl NoctuneApp {
                             cx.notify();
                         }),
                     )),
-            );
+            )
+            .when(self.ui.settings.yt_music.enabled, |bar| {
+                let yt_pct = self.ui.settings.yt_music.super_wave_yt_percent.min(100);
+                let mut mix_row = div()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .px_2p5()
+                    .py_1()
+                    .rounded_full()
+                    .bg(rgba(0xffffff0a))
+                    .border_1()
+                    .border_color(theme::hairline())
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme::text_secondary())
+                            .child("Super-Wave YT:"),
+                    );
+                for pct in [0u8, 25, 50, 100] {
+                    let selected = yt_pct == pct;
+                    mix_row = mix_row.child(
+                        div()
+                            .id(SharedString::from(format!("wave_yt_pct_{pct}")))
+                            .px_2()
+                            .py_0p5()
+                            .rounded_full()
+                            .cursor_pointer()
+                            .text_size(self.spx(11.0))
+                            .font_weight(if selected {
+                                FontWeight::BOLD
+                            } else {
+                                FontWeight::MEDIUM
+                            })
+                            .bg(if selected {
+                                if pct == 0 {
+                                    theme::accent_gold()
+                                } else {
+                                    theme::danger_red()
+                                }
+                            } else {
+                                rgba(0x00000000).into()
+                            })
+                            .text_color(if selected {
+                                if pct == 0 {
+                                    theme::text_on_accent()
+                                } else {
+                                    theme::white()
+                                }
+                            } else {
+                                theme::text_muted()
+                            })
+                            .hover(|s| s.text_color(theme::white()))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.ui.settings.yt_music.super_wave_yt_percent = pct;
+                                this.core.set_yt_super_wave_percent(pct);
+                                cx.notify();
+                            }))
+                            .child(format!("{pct}%")),
+                    );
+                }
+                mix_row = mix_row.child(
+                    div()
+                        .id("wave_yt_settings_link")
+                        .px_2()
+                        .py_0p5()
+                        .rounded_full()
+                        .cursor_pointer()
+                        .text_size(self.spx(11.0))
+                        .text_color(theme::text_secondary())
+                        .hover(|s| s.bg(theme::bg_chip_hover()).text_color(theme::white()))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.navigate(Page::Settings, cx);
+                        }))
+                        .child("Настройки ›"),
+                );
+                bar.child(mix_row)
+            });
 
         if let Some(ref lw) = self.rotor_last_wave {
             let lw_seeds = lw.seeds.clone();
@@ -545,16 +624,18 @@ impl NoctuneApp {
             );
         }
 
-        let hero_zone = div()
+        let is_lg = self.is_liquid_glass();
+        let hero_zone_inner = div()
             .w_full()
             .px_7()
-            .pt_6()
+            .when(!is_lg, |d| {
+                d.pt_6().bg(linear_gradient(
+                    180.0,
+                    linear_color_stop(theme::with_alpha(accent, 0.14), 0.0),
+                    linear_color_stop(rgba(0x00000000), 1.0),
+                ))
+            })
             .pb_5()
-            .bg(linear_gradient(
-                180.0,
-                linear_color_stop(theme::with_alpha(accent, 0.14), 0.0),
-                linear_color_stop(rgba(0x00000000), 1.0),
-            ))
             .flex()
             .flex_col()
             .gap_4()
@@ -582,15 +663,40 @@ impl NoctuneApp {
                                     .gap_1()
                                     .child(
                                         div()
-                                            .text_3xl()
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(theme::white())
-                                            .child("Моя волна"),
+                                            .flex()
+                                            .flex_wrap()
+                                            .items_center()
+                                            .gap_2p5()
+                                            .child(
+                                                div()
+                                                    .text_3xl()
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(theme::white())
+                                                    .child("Моя волна"),
+                                            )
+                                            .when(
+                                                self.ui.settings.yt_music.enabled
+                                                    && self.ui.settings.yt_music.super_wave_yt_percent > 0,
+                                                |d| {
+                                                    d.child(self.render_source_pill(
+                                                        format!(
+                                                            "Super-Wave: {}% YT",
+                                                            self.ui.settings.yt_music.super_wave_yt_percent
+                                                        ),
+                                                        true,
+                                                        false,
+                                                    ))
+                                                },
+                                            ),
                                     )
                                     .child(
                                         div()
                                             .text_sm()
-                                            .text_color(theme::text_secondary())
+                                            .text_color(if is_lg {
+                                                lg_secondary_ink()
+                                            } else {
+                                                theme::text_secondary()
+                                            })
                                             .child(subtitle),
                                     ),
                             ),
@@ -599,6 +705,12 @@ impl NoctuneApp {
             )
             .child(div().w_full().h(px(1.)).bg(rgba(0xffffff0d)))
             .child(controls_bar);
+
+        let hero_zone = if is_lg {
+            self.lg_hero_band(accent, hero_zone_inner)
+        } else {
+            hero_zone_inner
+        };
 
         // ── 02. Studio Bento Grid (Left: Vibe Mixer | Right: Tactile XY Energy Map) ──
         let mixer_card = self.render_wave_mixer_card(cx);
@@ -1120,7 +1232,7 @@ impl NoctuneApp {
         div()
             .h_full()
             .p_5()
-            .rounded(px(12.))
+            .rounded(px(self.lg_card_radius(12.0)))
             .bg(surface)
             .flex()
             .flex_col()
@@ -1363,7 +1475,7 @@ impl NoctuneApp {
         div()
             .h_full()
             .p_5()
-            .rounded(px(12.))
+            .rounded(px(self.lg_card_radius(12.0)))
             .bg(surface)
             .flex()
             .flex_col()
@@ -2596,7 +2708,7 @@ impl NoctuneApp {
 
         div()
             .p_5()
-            .rounded(px(12.))
+            .rounded(px(self.lg_card_radius(12.0)))
             .bg(surface)
             .flex()
             .flex_col()
@@ -3477,7 +3589,7 @@ impl NoctuneApp {
                             .min_w_0()
                             .overflow_hidden()
                             .p_3()
-                            .rounded(px(10.))
+                            .rounded(px(self.lg_card_cover_radius(10.0)))
                             .bg(theme::bg_recessed())
                             .border_1()
                             .border_color(if is_playing_this {
@@ -3544,7 +3656,7 @@ impl NoctuneApp {
             .w_full()
             .overflow_hidden()
             .p_5()
-            .rounded(px(12.))
+            .rounded(px(self.lg_card_radius(12.0)))
             .bg(surface)
             .flex()
             .flex_col()

@@ -19,12 +19,14 @@ pub const STREAM_CACHE_MAX_BYTES: u64 = if cfg!(any(target_os = "android", targe
 const PREFETCH_CHUNK_SIZE: u64 = 128 * 1024;
 const STALE_PART_MAX_AGE: Duration = Duration::from_secs(600);
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct CachedStreamEntry {
     pub path: PathBuf,
     pub tier: AudioQuality,
     pub codec: String,
     pub size_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub r128_lufs: Option<f32>,
 }
 
 pub struct StreamCache {
@@ -109,11 +111,46 @@ fn normalize_ext(codec_hint: &str) -> &'static str {
         "m4a"
     } else if lower.contains("aac") {
         "aac"
+    } else if lower.contains("webm") || lower.contains("weba") {
+        "webm"
+    } else if lower.contains("mka") {
+        "mka"
     } else if lower.contains("ogg") || lower.contains("opus") {
         "ogg"
     } else {
         "mp3"
     }
+}
+
+/// Canonical disk-cache key for YouTube streams (including Fallback / Uncut),
+/// ensuring YT audio is NEVER stored under a Yandex track ID.
+pub fn yt_stream_cache_key(video_id: &str) -> String {
+    let clean = video_id
+        .trim()
+        .strip_prefix(noctune_api::YT_ID_PREFIX)
+        .unwrap_or(video_id.trim())
+        .trim();
+    format!("{}{clean}", noctune_api::YT_ID_PREFIX)
+}
+
+fn build_routed_cache_client(proxy_url: Option<&str>) -> Result<Client> {
+    let mut builder = Client::builder()
+        .connect_timeout(Duration::from_secs(12))
+        .read_timeout(Duration::from_secs(20))
+        .tcp_keepalive(Duration::from_secs(20))
+        .pool_max_idle_per_host(4);
+    if let Some(raw) = proxy_url.map(str::trim).filter(|s| !s.is_empty()) {
+        let normalized = noctune_ytmusic::normalize_yt_proxy_url(raw)
+            .map_err(|e| anyhow::anyhow!("invalid YT cache proxy URL: {e}"))?;
+        let proxy = reqwest::Proxy::all(&normalized)
+            .with_context(|| format!("invalid reqwest proxy URL: {normalized}"))?;
+        builder = builder.proxy(proxy);
+    } else {
+        builder = builder.no_proxy();
+    }
+    builder
+        .build()
+        .context("failed to build routed stream cache HTTP client")
 }
 
 fn parse_content_range_total(headers: &reqwest::header::HeaderMap) -> Option<u64> {
@@ -167,6 +204,29 @@ impl StreamCache {
         }
     }
 
+    fn lufs_sidecar_path(&self, track_id: &str, tier: AudioQuality) -> PathBuf {
+        self.dir
+            .join(format!("{}__{}.lufs", sanitize_id(track_id), tier_tag(tier)))
+    }
+
+    pub fn set_entry_r128_lufs(&self, track_id: &str, tier: AudioQuality, r128_lufs: Option<f32>) {
+        let path = self.lufs_sidecar_path(track_id, tier);
+        match r128_lufs.filter(|v| v.is_finite()) {
+            Some(lufs) => {
+                let _ = std::fs::create_dir_all(&self.dir);
+                let _ = std::fs::write(&path, format!("{lufs:.4}"));
+            }
+            None => {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
+
+    fn read_entry_r128_lufs(&self, track_id: &str, tier: AudioQuality) -> Option<f32> {
+        let raw = std::fs::read_to_string(self.lufs_sidecar_path(track_id, tier)).ok()?;
+        raw.trim().parse::<f32>().ok().filter(|v| v.is_finite())
+    }
+
     fn find_tier_file(&self, track_id: &str, tier: AudioQuality) -> Option<CachedStreamEntry> {
         let prefix = format!("{}__{}.", sanitize_id(track_id), tier_tag(tier));
         let entries = std::fs::read_dir(&self.dir).ok()?;
@@ -175,7 +235,7 @@ impl StreamCache {
             let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
-            if name.ends_with(".part") || !name.starts_with(&prefix) {
+            if name.ends_with(".part") || name.ends_with(".lufs") || !name.starts_with(&prefix) {
                 continue;
             }
             let Ok(meta) = entry.metadata() else {
@@ -195,6 +255,7 @@ impl StreamCache {
                 tier,
                 codec: ext,
                 size_bytes: meta.len(),
+                r128_lufs: self.read_entry_r128_lufs(track_id, tier),
             });
         }
         None
@@ -242,10 +303,52 @@ impl StreamCache {
         cancel: &(dyn Fn() -> bool + Sync),
         protected_track_id: Option<&str>,
     ) -> Result<CachedStreamEntry> {
+        self.download_to_cache_routed(
+            Some(http),
+            None,
+            &[],
+            track_id,
+            tier,
+            url,
+            key_hex,
+            codec_hint,
+            cancel,
+            protected_track_id,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn download_to_cache_routed(
+        &self,
+        http: Option<&Client>,
+        proxy_url: Option<&str>,
+        headers: &[(String, String)],
+        track_id: &str,
+        tier: AudioQuality,
+        url: &str,
+        key_hex: Option<&str>,
+        codec_hint: &str,
+        cancel: &(dyn Fn() -> bool + Sync),
+        protected_track_id: Option<&str>,
+    ) -> Result<CachedStreamEntry> {
         if let Some(existing) = self.get_exact(track_id, tier) {
             return Ok(existing);
         }
         std::fs::create_dir_all(&self.dir).context("failed to create stream_cache dir")?;
+
+        let owned_client;
+        let active_http: &Client = match (proxy_url.map(str::trim).filter(|s| !s.is_empty()), http) {
+            (Some(proxy), _) => {
+                owned_client = build_routed_cache_client(Some(proxy))?;
+                &owned_client
+            }
+            (None, Some(c)) => c,
+            (None, None) => {
+                owned_client = build_routed_cache_client(None)?;
+                &owned_client
+            }
+        };
 
         let key = match key_hex {
             Some(h) if !h.trim().is_empty() => Some(decode_hex_key(h)?),
@@ -290,7 +393,13 @@ impl StreamCache {
                     anyhow::bail!("prefetch cancelled");
                 }
                 let started = std::time::Instant::now();
-                let resp = match http.get(url).header("Range", &range).send().await {
+                let mut req = active_http.get(url).header("Range", &range);
+                for (name, value) in headers {
+                    if !name.eq_ignore_ascii_case("range") && !name.eq_ignore_ascii_case("host") {
+                        req = req.header(name.as_str(), value.as_str());
+                    }
+                }
+                let resp = match req.send().await {
                     Ok(r) => r,
                     Err(e) => {
                         noctune_audio::source::record_network_issue();
@@ -396,6 +505,7 @@ impl StreamCache {
             tier,
             codec: ext,
             size_bytes: offset,
+            r128_lufs: self.read_entry_r128_lufs(track_id, tier),
         })
     }
 
@@ -408,7 +518,10 @@ impl StreamCache {
         let mut total = 0u64;
         for entry in entries.flatten() {
             let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) == Some("part") {
+            if matches!(
+                path.extension().and_then(|e| e.to_str()),
+                Some("part" | "lufs")
+            ) {
                 continue;
             }
             let Ok(meta) = entry.metadata() else {
@@ -439,6 +552,7 @@ impl StreamCache {
                 continue;
             }
             if std::fs::remove_file(&path).is_ok() {
+                let _ = std::fs::remove_file(path.with_extension("lufs"));
                 total = total.saturating_sub(len);
             }
         }
@@ -451,7 +565,10 @@ impl StreamCache {
         let mut sum = 0u64;
         for entry in entries.flatten() {
             let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) == Some("part") {
+            if matches!(
+                path.extension().and_then(|e| e.to_str()),
+                Some("part" | "lufs")
+            ) {
                 continue;
             }
             if let Ok(meta) = entry.metadata()
@@ -635,6 +752,80 @@ mod tests {
         assert_eq!(disk_bytes, plaintext);
         assert_eq!(entry.codec, "flac");
         assert_eq!(entry.size_bytes, plaintext.len() as u64);
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn stream_cache_routed_supports_webm_mka_custom_headers_and_yt_keys() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        assert_eq!(normalize_ext("webm"), "webm");
+        assert_eq!(normalize_ext("weba"), "webm");
+        assert_eq!(normalize_ext("mka"), "mka");
+        assert_eq!(yt_stream_cache_key("abc123"), "yt:abc123");
+        assert_eq!(yt_stream_cache_key("yt:abc123"), "yt:abc123");
+
+        let dir = temp_dir("yt_routed");
+        let cache = StreamCache::new(dir.clone(), 10 * 1024 * 1024);
+        let payload = b"WEBM_OPUS_BYTES_1234567890".to_vec();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_payload = payload.clone();
+        let server = tokio::spawn(async move {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
+            let mut buf = [0u8; 2048];
+            let n = sock.read(&mut buf).await.unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+            assert!(req.contains("authorization: bearer gw_tok"));
+            assert!(req.contains("x-noctune-yt-headers:"));
+            let hdr = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                srv_payload.len()
+            );
+            let _ = sock.write_all(hdr.as_bytes()).await;
+            let _ = sock.write_all(&srv_payload).await;
+        });
+
+        let yt_key = yt_stream_cache_key("dQw4w9WgXcQ");
+        let entry = cache
+            .download_to_cache_routed(
+                None,
+                None,
+                &[
+                    ("Authorization".to_string(), "Bearer gw_tok".to_string()),
+                    (
+                        "X-Noctune-Yt-Headers".to_string(),
+                        r#"[["User-Agent","TestUA"]]"#.to_string(),
+                    ),
+                ],
+                &yt_key,
+                AudioQuality::High,
+                &format!("http://{addr}/yt/proxy?url=test"),
+                None,
+                "webm",
+                &|| false,
+                Some(&yt_key),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(entry.codec, "webm");
+        assert!(entry.path.to_string_lossy().contains("yt_dQw4w9WgXcQ__high.webm"));
+        assert_eq!(std::fs::read(&entry.path).unwrap(), payload);
+        assert_eq!(entry.r128_lufs, None);
+
+        cache.set_entry_r128_lufs(&yt_key, AudioQuality::High, Some(-17.5));
+        let hit = cache.get_exact(&yt_key, AudioQuality::High).unwrap();
+        assert_eq!(hit.r128_lufs, Some(-17.5));
+
+        // Must NOT be stored under any numeric YM track ID
+        assert!(cache.get_any_fallback("123456").is_none());
 
         server.abort();
         let _ = std::fs::remove_dir_all(&dir);

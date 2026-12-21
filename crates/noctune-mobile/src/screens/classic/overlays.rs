@@ -73,6 +73,7 @@ script_mod! {
                     btn_track_like := ClassicSubtleBtn{ visible: false width: Fill height: 50 content.label.text: "В избранное" }
                     btn_save_track := ClassicSubtleBtn{ width: Fill height: 50 content.label.text: "Скачать для офлайна" }
                     btn_track_uncensor := ClassicSubtleBtn{ width: Fill height: 50 content.label.text: "Оригинал / Explicit" }
+                    btn_track_yt_versions := ClassicSubtleBtn{ width: Fill height: 50 content.label.text: "Версии с YouTube" }
                     btn_remove_entry := ClassicDestructiveBtn{ width: Fill height: 50 content.label.text: "Убрать из очереди" }
                 }
             }
@@ -144,6 +145,40 @@ script_mod! {
                     draw_text.text_style: theme.font_bold{font_size: 12.75}
                 }
                 choice_hint := ClassicNote{}
+                yt_input_box := RoundedView{
+                    visible: false
+                    width: Fill height: Fit
+                    padding: Inset{left: 12 right: 12 top: 10 bottom: 10}
+                    flow: Down spacing: 8
+                    draw_bg.color: #x1d1922
+                    draw_bg.border_radius: 8.0
+                    draw_bg.border_size: 1.0
+                    draw_bg.border_color: #x342f3c
+
+                    yt_input_field := ClassicTextField{
+                        height: 52
+                        input.empty_text: "Введите значение…"
+                    }
+                    View{
+                        width: Fill height: Fit
+                        flow: Right spacing: 8
+                        btn_yt_modal_paste := ClassicSubtleBtn{
+                            width: Fill height: 48
+                            content.label.text: "Вставить"
+                            press_pad.a11y_name: "Вставить из буфера обмена"
+                        }
+                        btn_yt_modal_clear := ClassicSubtleBtn{
+                            width: Fill height: 48
+                            content.label.text: "Сбросить"
+                            press_pad.a11y_name: "Очистить и сбросить"
+                        }
+                    }
+                    btn_yt_modal_submit := ClassicAccentBtn{
+                        width: Fill height: 48
+                        content.label.text: "Сохранить"
+                        press_pad.a11y_name: "Сохранить и применить"
+                    }
+                }
                 choice_list := mod.widgets.ClassicChoiceList{}
                 choice_cancel := mod.widgets.ClassicChoiceButton{
                     height: 48
@@ -572,6 +607,7 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
         ids!(btn_track_like),
         ids!(btn_save_track),
         ids!(btn_track_uncensor),
+        ids!(btn_track_yt_versions),
     ] {
         tint_with_border(
             cx,
@@ -685,6 +721,8 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
         ids!(btn_connect_paste),
         ids!(btn_connect_scan_qr),
         ids!(btn_connect_sync_derive),
+        ids!(btn_yt_modal_paste),
+        ids!(btn_yt_modal_clear),
     ] {
         tint_with_border(
             cx,
@@ -695,6 +733,26 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
         ui.label(cx, &[id[0], id!(label)])
             .set_text_color(cx, palette.text_primary);
     }
+    tint_with_border(
+        cx,
+        ui.widget(cx, ids!(yt_input_box)),
+        palette.bg_card,
+        palette.border_subtle,
+    );
+    tint_with_border(
+        cx,
+        ui.widget(cx, ids!(yt_input_field)),
+        palette.bg_input,
+        palette.border_subtle,
+    );
+    tint_with_border(
+        cx,
+        ui.widget(cx, ids!(btn_yt_modal_submit)),
+        palette.accent_primary,
+        palette.accent_hover,
+    );
+    ui.label(cx, ids!(btn_yt_modal_submit.label))
+        .set_text_color(cx, palette.on_accent);
     for id in CONNECT_DEV_IDS {
         let row = ui.widget(cx, id);
         tint_with_border(cx, row.clone(), palette.bg_card, palette.border_subtle);

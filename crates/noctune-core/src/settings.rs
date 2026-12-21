@@ -158,9 +158,10 @@ impl PlayerCore {
         {
             let mut st = self.state.write();
             f(&mut st.settings);
-            let _ = st.settings.save();
+            self.save_settings_if_persistent(&st.settings);
         }
         self.sync_audio_spectrum_needed();
+        self.sync_yt_service_from_settings();
         self.mark_sync_dirty();
         self.sync_mobile_browse_tree();
         self.emit(CoreNotification::LibraryUpdated);
@@ -282,5 +283,258 @@ impl PlayerCore {
                 me.maybe_preload_next().await;
             });
         }
+    }
+
+    // ─────────────────────────── YouTube Music Settings ───────────────────────────
+
+    pub(crate) fn sync_yt_service_from_settings(&self) {
+        let yt_cfg = self.state.read().settings.yt_music.clone();
+        if let Err(err) = self
+            .yt
+            .apply_settings(&yt_cfg, self.yt_proxy_override.as_deref(), None)
+        {
+            tracing::warn!("Failed applying YouTube Music settings: {err:#}");
+        }
+        let status = self.yt.status();
+        let text = status.ui_label();
+        {
+            let mut st = self.state.write();
+            st.yt_transport_status = status.clone();
+            st.yt_transport_status_text = text.clone();
+        }
+        self.emit(CoreNotification::YtStatusUpdated { status, text });
+    }
+
+    pub async fn sync_yt_lan_gateway(&self) {
+        let (enabled, port, egress_proxy) = {
+            let st = self.state.read();
+            let enabled = if cfg!(any(target_os = "android", target_os = "ios")) {
+                false
+            } else {
+                self.yt_lan_gateway_override
+                    .unwrap_or(st.settings.yt_music.lan_gateway_host_enabled)
+            };
+            let port = self
+                .yt_lan_gateway_port_override
+                .unwrap_or(st.settings.yt_music.lan_gateway_port);
+            let proxy = self
+                .yt_proxy_override
+                .clone()
+                .or_else(|| {
+                    let p = st.settings.yt_music.proxy_url.trim();
+                    (!p.is_empty()).then(|| p.to_string())
+                });
+            (enabled, port, proxy)
+        };
+        let group_key = self.yt.group_key();
+        match self
+            .yt
+            .start_or_update_lan_gateway(enabled, port, egress_proxy, group_key)
+            .await
+        {
+            Ok(_) => {
+                self.sync_local_yt_gateway_presence();
+            }
+            Err(err) => {
+                tracing::warn!("Failed starting/updating YT LAN gateway: {err:#}");
+                self.emit(CoreNotification::Toast(format!(
+                    "Не удалось запустить LAN-шлюз YT: {err}"
+                )));
+            }
+        }
+    }
+
+    pub async fn check_yt_connectivity(&self) -> noctune_ytmusic::YtTransportStatus {
+        self.yt.bump_network_generation();
+        let status = self.yt.check_connectivity().await;
+        let text = status.ui_label();
+        {
+            let mut st = self.state.write();
+            st.yt_transport_status = status.clone();
+            st.yt_transport_status_text = text.clone();
+        }
+        self.emit(CoreNotification::YtStatusUpdated {
+            status: status.clone(),
+            text,
+        });
+        status
+    }
+
+    pub fn set_yt_enabled(self: &Arc<Self>, enabled: bool) {
+        {
+            let mut st = self.state.write();
+            st.settings.yt_music.enabled = enabled;
+            self.save_settings_if_persistent(&st.settings);
+        }
+        self.sync_yt_service_from_settings();
+        self.mark_sync_dirty();
+        self.emit(CoreNotification::LibraryUpdated);
+        let me = self.clone();
+        self.rt_handle.spawn(async move {
+            if enabled {
+                me.sync_yt_lan_gateway().await;
+                me.check_yt_connectivity().await;
+            } else {
+                me.yt.stop_lan_gateway().await;
+                me.sync_local_yt_gateway_presence();
+            }
+        });
+    }
+
+    pub fn set_yt_proxy(self: &Arc<Self>, proxy_url: String) {
+        let trimmed = proxy_url.trim();
+        let normalized = if trimmed.is_empty() {
+            String::new()
+        } else {
+            match noctune_ytmusic::normalize_yt_proxy_url(trimmed) {
+                Ok(n) => n,
+                Err(e) => {
+                    self.emit(CoreNotification::Toast(format!(
+                        "Некорректный адрес прокси YT: {e}"
+                    )));
+                    return;
+                }
+            }
+        };
+        {
+            let mut st = self.state.write();
+            st.settings.yt_music.proxy_url = normalized;
+            self.save_settings_if_persistent(&st.settings);
+        }
+        self.sync_yt_service_from_settings();
+        self.yt.bump_network_generation();
+        self.yt.clear_stream_cache();
+        self.emit(CoreNotification::LibraryUpdated);
+        let me = self.clone();
+        self.rt_handle.spawn(async move {
+            me.sync_yt_lan_gateway().await;
+            me.check_yt_connectivity().await;
+        });
+    }
+
+    pub fn set_yt_use_lan_gateway(self: &Arc<Self>, enabled: bool) {
+        {
+            let mut st = self.state.write();
+            st.settings.yt_music.use_lan_gateway = enabled;
+            self.save_settings_if_persistent(&st.settings);
+        }
+        self.sync_yt_service_from_settings();
+        self.mark_sync_dirty();
+        self.emit(CoreNotification::LibraryUpdated);
+        let me = self.clone();
+        self.rt_handle.spawn(async move {
+            me.check_yt_connectivity().await;
+        });
+    }
+
+    pub fn set_yt_lan_gateway_host(self: &Arc<Self>, enabled: bool, port: u16) {
+        let effective_enabled =
+            !cfg!(any(target_os = "android", target_os = "ios")) && enabled;
+        let effective_port = if port == 0 {
+            noctune_ytmusic::YT_GATEWAY_DEFAULT_PORT
+        } else {
+            port
+        };
+        {
+            let mut st = self.state.write();
+            st.settings.yt_music.lan_gateway_host_enabled = effective_enabled;
+            st.settings.yt_music.lan_gateway_port = effective_port;
+            self.save_settings_if_persistent(&st.settings);
+        }
+        self.emit(CoreNotification::LibraryUpdated);
+        let me = self.clone();
+        self.rt_handle.spawn(async move {
+            me.sync_yt_lan_gateway().await;
+        });
+    }
+
+    pub fn set_yt_auto_fallback(&self, enabled: bool) {
+        {
+            let mut st = self.state.write();
+            st.settings.yt_music.auto_fallback = enabled;
+            self.save_settings_if_persistent(&st.settings);
+        }
+        self.clear_preload_sync();
+        self.mark_sync_dirty();
+        self.emit(CoreNotification::LibraryUpdated);
+    }
+
+    pub fn set_yt_auto_uncensor(&self, enabled: bool) {
+        {
+            let mut st = self.state.write();
+            st.settings.yt_music.auto_uncensor = enabled;
+            self.save_settings_if_persistent(&st.settings);
+        }
+        self.clear_preload_sync();
+        self.mark_sync_dirty();
+        self.emit(CoreNotification::LibraryUpdated);
+    }
+
+    pub fn set_yt_unified_search(&self, enabled: bool) {
+        {
+            let mut st = self.state.write();
+            st.settings.yt_music.unified_search = enabled;
+            self.save_settings_if_persistent(&st.settings);
+        }
+        self.mark_sync_dirty();
+        self.emit(CoreNotification::LibraryUpdated);
+    }
+
+    pub fn set_yt_super_wave_percent(&self, percent: u8) {
+        let clamped = percent.min(100);
+        {
+            let mut st = self.state.write();
+            st.settings.yt_music.super_wave_yt_percent = clamped;
+            self.save_settings_if_persistent(&st.settings);
+        }
+        self.mark_sync_dirty();
+        self.emit(CoreNotification::LibraryUpdated);
+    }
+
+    pub fn set_yt_dlp_fallback(&self, enabled: bool) {
+        let effective = !cfg!(any(target_os = "android", target_os = "ios")) && enabled;
+        {
+            let mut st = self.state.write();
+            st.settings.yt_music.yt_dlp_fallback = effective;
+            self.save_settings_if_persistent(&st.settings);
+        }
+        self.sync_yt_service_from_settings();
+        self.emit(CoreNotification::LibraryUpdated);
+    }
+
+    pub fn import_yt_cookies(&self, cookie_header: String, oauth_token: Option<String>) {
+        let clean_cookie = cookie_header.trim().to_string();
+        let clean_oauth = oauth_token
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+        {
+            let mut st = self.state.write();
+            st.settings.yt_music.cookie_header = clean_cookie;
+            st.settings.yt_music.oauth_token = clean_oauth;
+            self.save_settings_if_persistent(&st.settings);
+        }
+        self.sync_yt_service_from_settings();
+        self.yt.bump_network_generation();
+        self.yt.clear_stream_cache();
+        self.emit(CoreNotification::LibraryUpdated);
+        self.emit(CoreNotification::Toast(
+            "Данные аккаунта YouTube Music сохранены".into(),
+        ));
+    }
+
+    pub fn clear_yt_cookies(&self) {
+        {
+            let mut st = self.state.write();
+            st.settings.yt_music.cookie_header.clear();
+            st.settings.yt_music.oauth_token.clear();
+            self.save_settings_if_persistent(&st.settings);
+        }
+        self.sync_yt_service_from_settings();
+        self.yt.bump_network_generation();
+        self.yt.clear_stream_cache();
+        self.emit(CoreNotification::LibraryUpdated);
+        self.emit(CoreNotification::Toast(
+            "Данные аккаунта YouTube Music очищены".into(),
+        ));
     }
 }

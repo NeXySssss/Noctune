@@ -52,3 +52,18 @@ uncensor = "inherit"
 
 # Optional local directory with `<track_id>.{flac,wav,mp3,m4a,ogg,opus}` audio files
 # local_audio_dir = "/var/lib/noctune-speaker/local_audio"
+
+# Optional YouTube Music proxy URL (CLI: `--yt-proxy <URL>`).
+# Strictly isolated to YouTube Music; Yandex Music always connects directly.
+# Supports `socks5h://[user:pass@]host:port`, `http://`, `https://`, or
+# `socks5://` (automatically upgraded to remote-DNS `socks5h://`).
+# yt_proxy = "socks5h://127.0.0.1:1080"
+
+# Host an authenticated Connect LAN YouTube Music gateway so mobile/desktop peers
+# in the same Connect room can route YouTube Music through this speaker's egress
+# (CLI: `--yt-lan-gateway`; default: false).
+yt_lan_gateway = false
+
+# TCP listen port for the Connect LAN YouTube Music gateway
+# (CLI: `--yt-lan-gateway-port <PORT>`; default: 47480).
+yt_lan_gateway_port = 47480

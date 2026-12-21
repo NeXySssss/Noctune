@@ -7,6 +7,7 @@ use noctune_cache::{
 };
 use noctune_connect_proto::is_valid_remote_uncensor_url;
 use noctune_core::UncensorInheritanceMode;
+use noctune_ytmusic::{YT_GATEWAY_DEFAULT_PORT, normalize_yt_proxy_url};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -17,6 +18,24 @@ pub const DEFAULT_VOLUME_PCT: u8 = 70;
 pub const DEFAULT_MAX_VOLUME_PCT: u8 = 100;
 pub const DEFAULT_IDLE_RELEASE_SECS: u64 = 30;
 pub const DEFAULT_CACHE_MB: u64 = 300;
+pub const DEFAULT_YT_LAN_GATEWAY_PORT: u16 = YT_GATEWAY_DEFAULT_PORT;
+
+fn default_yt_lan_gateway_port() -> u16 {
+    DEFAULT_YT_LAN_GATEWAY_PORT
+}
+
+pub fn normalize_optional_yt_proxy(raw: Option<&str>) -> Result<Option<String>> {
+    let Some(raw_str) = raw else {
+        return Ok(None);
+    };
+    let trimmed = raw_str.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let normalized = normalize_yt_proxy_url(trimmed)
+        .with_context(|| format!("invalid yt_proxy '{trimmed}'"))?;
+    Ok(Some(normalized))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -219,7 +238,7 @@ fn validate_uncensor_manifests(urls: &[String]) -> Result<Vec<String>> {
     Ok(out)
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct SpeakerTomlConfig {
     pub name: Option<String>,
@@ -236,6 +255,35 @@ pub struct SpeakerTomlConfig {
     pub uncensor: Option<SpeakerUncensorMode>,
     pub uncensor_manifests: Vec<String>,
     pub local_audio_dir: Option<PathBuf>,
+    pub yt_proxy: Option<String>,
+    #[serde(default)]
+    pub yt_lan_gateway: bool,
+    #[serde(default = "default_yt_lan_gateway_port")]
+    pub yt_lan_gateway_port: u16,
+}
+
+impl Default for SpeakerTomlConfig {
+    fn default() -> Self {
+        Self {
+            name: None,
+            audio_device: None,
+            quality: None,
+            volume: None,
+            max_volume: None,
+            idle_release_secs: None,
+            cache_mb: None,
+            cache_dir: None,
+            data_dir: None,
+            relay_mode: None,
+            relay_url: None,
+            uncensor: None,
+            uncensor_manifests: Vec::new(),
+            local_audio_dir: None,
+            yt_proxy: None,
+            yt_lan_gateway: false,
+            yt_lan_gateway_port: DEFAULT_YT_LAN_GATEWAY_PORT,
+        }
+    }
 }
 
 impl SpeakerTomlConfig {
@@ -278,11 +326,12 @@ impl SpeakerTomlConfig {
             }
         }
         validate_uncensor_manifests(&self.uncensor_manifests)?;
+        normalize_optional_yt_proxy(self.yt_proxy.as_deref())?;
         Ok(())
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct RunCliOverrides {
     pub name: Option<String>,
     pub audio_device: Option<String>,
@@ -299,6 +348,34 @@ pub struct RunCliOverrides {
     pub uncensor_manifests: Vec<String>,
     pub local_audio_dir: Option<PathBuf>,
     pub headless_audio: bool,
+    pub yt_proxy: Option<String>,
+    pub yt_lan_gateway: bool,
+    pub yt_lan_gateway_port: u16,
+}
+
+impl Default for RunCliOverrides {
+    fn default() -> Self {
+        Self {
+            name: None,
+            audio_device: None,
+            quality: None,
+            volume: None,
+            max_volume: None,
+            idle_release_secs: None,
+            cache_mb: None,
+            cache_dir: None,
+            data_dir: None,
+            relay_mode: None,
+            relay_url: None,
+            uncensor: None,
+            uncensor_manifests: Vec::new(),
+            local_audio_dir: None,
+            headless_audio: false,
+            yt_proxy: None,
+            yt_lan_gateway: false,
+            yt_lan_gateway_port: DEFAULT_YT_LAN_GATEWAY_PORT,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -318,6 +395,9 @@ pub struct ResolvedRunConfig {
     pub uncensor_manifests: Vec<String>,
     pub local_audio_dir: Option<PathBuf>,
     pub headless_audio: bool,
+    pub yt_proxy: Option<String>,
+    pub yt_lan_gateway: bool,
+    pub yt_lan_gateway_port: u16,
 }
 
 impl Default for ResolvedRunConfig {
@@ -338,6 +418,9 @@ impl Default for ResolvedRunConfig {
             uncensor_manifests: Vec::new(),
             local_audio_dir: None,
             headless_audio: false,
+            yt_proxy: None,
+            yt_lan_gateway: false,
+            yt_lan_gateway_port: DEFAULT_YT_LAN_GATEWAY_PORT,
         }
     }
 }
@@ -419,6 +502,17 @@ impl ResolvedRunConfig {
             .clone()
             .or_else(|| toml_cfg.local_audio_dir.clone());
 
+        let yt_proxy = match cli.yt_proxy.as_deref() {
+            Some(raw) => normalize_optional_yt_proxy(Some(raw))?,
+            None => normalize_optional_yt_proxy(toml_cfg.yt_proxy.as_deref())?,
+        };
+        let yt_lan_gateway = cli.yt_lan_gateway || toml_cfg.yt_lan_gateway;
+        let yt_lan_gateway_port = if cli.yt_lan_gateway_port != DEFAULT_YT_LAN_GATEWAY_PORT {
+            cli.yt_lan_gateway_port
+        } else {
+            toml_cfg.yt_lan_gateway_port
+        };
+
         Ok(Self {
             name,
             audio_device,
@@ -435,6 +529,9 @@ impl ResolvedRunConfig {
             uncensor_manifests,
             local_audio_dir,
             headless_audio: cli.headless_audio,
+            yt_proxy,
+            yt_lan_gateway,
+            yt_lan_gateway_port,
         })
     }
 
@@ -704,5 +801,98 @@ local_audio_dir = "/srv/music/uncensor"
             cli_override.local_audio_dir,
             Some(PathBuf::from("/tmp/local-audio"))
         );
+    }
+
+    #[test]
+    fn yt_proxy_and_lan_gateway_toml_and_cli_validation_and_upgrade() {
+        let empty = SpeakerTomlConfig::default();
+        assert_eq!(empty.yt_proxy, None);
+        assert!(!empty.yt_lan_gateway);
+        assert_eq!(empty.yt_lan_gateway_port, 47480);
+
+        let def_resolved = ResolvedRunConfig::resolve(&empty, &RunCliOverrides::default()).unwrap();
+        assert_eq!(def_resolved.yt_proxy, None);
+        assert!(!def_resolved.yt_lan_gateway);
+        assert_eq!(def_resolved.yt_lan_gateway_port, 47480);
+
+        // socks5:// auto-upgrades to socks5h:// on resolve(), and TOML LAN gateway fields apply
+        let yt_toml: SpeakerTomlConfig = toml::from_str(
+            r#"
+yt_proxy = "socks5://user:pass@127.0.0.1:1080"
+yt_lan_gateway = true
+yt_lan_gateway_port = 48123
+"#,
+        )
+        .unwrap();
+        yt_toml.validate().unwrap();
+        let resolved_toml =
+            ResolvedRunConfig::resolve(&yt_toml, &RunCliOverrides::default()).unwrap();
+        assert_eq!(
+            resolved_toml.yt_proxy.as_deref(),
+            Some("socks5h://user:pass@127.0.0.1:1080")
+        );
+        assert!(resolved_toml.yt_lan_gateway);
+        assert_eq!(resolved_toml.yt_lan_gateway_port, 48123);
+
+        // CLI overrides TOML proxy and port
+        let resolved_cli = ResolvedRunConfig::resolve(
+            &yt_toml,
+            &RunCliOverrides {
+                yt_proxy: Some("http://10.0.0.2:3128".into()),
+                yt_lan_gateway: false,
+                yt_lan_gateway_port: 49000,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            resolved_cli.yt_proxy.as_deref(),
+            Some("http://10.0.0.2:3128")
+        );
+        assert!(resolved_cli.yt_lan_gateway);
+        assert_eq!(resolved_cli.yt_lan_gateway_port, 49000);
+
+        // CLI --yt-proxy "" clears TOML proxy
+        let cleared = ResolvedRunConfig::resolve(
+            &yt_toml,
+            &RunCliOverrides {
+                yt_proxy: Some("   ".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(cleared.yt_proxy, None);
+
+        // Invalid proxy schemes / whitespace / missing port fail validation & resolution
+        for bad in [
+            "ftp://127.0.0.1:21",
+            "socks5://127.0.0.1: 1080",
+            "socks5://127.0.0.1",
+            "http://bad host:8080",
+        ] {
+            let bad_toml = SpeakerTomlConfig {
+                yt_proxy: Some(bad.into()),
+                ..Default::default()
+            };
+            assert!(
+                bad_toml.validate().is_err(),
+                "validate() must reject '{bad}'"
+            );
+            assert!(
+                ResolvedRunConfig::resolve(&bad_toml, &RunCliOverrides::default()).is_err(),
+                "resolve() must reject TOML '{bad}'"
+            );
+            assert!(
+                ResolvedRunConfig::resolve(
+                    &SpeakerTomlConfig::default(),
+                    &RunCliOverrides {
+                        yt_proxy: Some(bad.into()),
+                        ..Default::default()
+                    },
+                )
+                .is_err(),
+                "resolve() must reject CLI '{bad}'"
+            );
+        }
     }
 }

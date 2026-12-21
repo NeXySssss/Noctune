@@ -11,7 +11,7 @@ use crate::state::{
 };
 use crate::theme::ThemePalette;
 use crate::widgets::lists::visible_cover;
-use crate::widgets::{contact, set_seg_active, tapped, tint};
+use crate::widgets::{contact, set_seg_active, tapped, tint, tint_with_border};
 use makepad_widgets::*;
 use noctune_api::AudioQuality;
 use noctune_core::{JamRole, PlayerCore};
@@ -143,6 +143,33 @@ script_mod! {
                     draw_text.text_style: theme.font_bold{font_size: 9.0}
                 }
                 press_pad := TouchPad{ width: Fill height: Fill a11y_name: "Переключить альбомы и артистов" }
+            }
+        }
+
+        // YT Playlist import header row under Playlists
+        lib_playlists_actions := View{
+            visible: false
+            width: Fill height: Fit
+            margin: Inset{left: 24 right: 24 top: 6 bottom: 2}
+            flow: Right spacing: 10 align: Align{y: 0.5}
+
+            lib_import_yt_kicker := Label{
+                width: Fill padding: 0
+                max_lines: 1 text_overflow: Ellipsis
+                text: "YOUTUBE · ПЛЕЙЛИСТ ПО ССЫЛКЕ"
+                draw_text.color: #x8a8680
+                draw_text.text_style: theme.font_code{font_size: 8.25}
+            }
+            btn_lib_import_yt := MatteBtn{
+                width: Fit height: 48
+                draw_bg.color: #x19181c
+                draw_bg.border_radius: 10.0
+                draw_bg.border_size: 1.0
+                draw_bg.border_color: #x2c2a30
+                content.padding: Inset{left: 14 right: 14}
+                content.label.text: "Импорт YT"
+                content.label.draw_text.color: #xff6b2c
+                content.label.draw_text.text_style: theme.font_bold{font_size: 9.0}
             }
         }
 
@@ -708,6 +735,8 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Optio
     }
 
     let browsing = active_sub == LibrarySubTab::Playlists && !is_opened_detail;
+    ui.view(cx, ids!(lib_playlists_actions))
+        .set_visible(cx, browsing && !in_folder && !choosing);
     ui.view(cx, ids!(folder_controls)).set_visible(cx, browsing);
     ui.view(cx, ids!(remove_empty_folder))
         .set_visible(cx, browsing && in_folder && empty_folder);
@@ -819,17 +848,34 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Optio
 
     if let Some(col) = opened_pl {
         ui.view(cx, ids!(btn_lib_back)).set_visible(cx, true);
-        let kicker = format!(
-            "{} · {}",
-            col.kind_label,
-            plural_ru(col.tracks.len(), "трек", "трека", "треков").to_uppercase()
-        );
+        let has_yt = col.tracks.iter().any(|t| t.is_youtube());
+        let all_yt = !col.tracks.is_empty() && col.tracks.iter().all(|t| t.is_youtube());
+        let has_ym = col.tracks.iter().any(|t| !t.is_youtube());
+        let source_tag = if all_yt {
+            Some("YT")
+        } else if has_yt && has_ym {
+            Some("YM + YT")
+        } else if has_yt {
+            Some("YT")
+        } else {
+            None
+        };
+        let count_up = plural_ru(col.tracks.len(), "трек", "трека", "треков").to_uppercase();
+        let kind_up = col.kind_label.to_ascii_uppercase();
+        let kicker = match source_tag {
+            Some(tag) if !kind_up.contains("YT") && !kind_up.contains("ГИБРИД") => {
+                format!("{} · {} · {}", col.kind_label, tag, count_up)
+            }
+            _ => format!("{} · {}", col.kind_label, count_up),
+        };
         ui.label(cx, ids!(lib_opened_kicker)).set_text(cx, &kicker);
 
         let total_secs: f64 = col.tracks.iter().map(|t| t.duration_secs()).sum();
         let has_offline = col.tracks.iter().any(|t| offline_ids.contains(&t.id));
         let meta = if has_offline {
             format!("{} · ОФЛАЙН", fmt_time(total_secs))
+        } else if let Some(tag) = source_tag {
+            format!("{} · {tag}", fmt_time(total_secs))
         } else if is_lossless {
             format!("{} · FLAC", fmt_time(total_secs))
         } else {
@@ -841,13 +887,20 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Optio
             cx,
             if has_offline {
                 palette.mint
+            } else if source_tag.is_some() {
+                palette.accent_primary
             } else {
                 palette.text_secondary
             },
         );
         ui.label(cx, ids!(lib_pl_title)).set_text(cx, &col.title);
         let sub = col.subtitle.clone().unwrap_or_else(|| {
-            if is_lossless {
+            if let Some(tag) = source_tag {
+                format!(
+                    "Подборка ({tag}) · {}",
+                    plural_ru(col.tracks.len(), "трек", "трека", "треков")
+                )
+            } else if is_lossless {
                 "Подборка · FLAC".to_owned()
             } else {
                 format!(
@@ -859,16 +912,25 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Optio
         ui.label(cx, ids!(lib_pl_sub)).set_text(cx, &sub);
     } else if let Some(artist) = opened_art {
         ui.view(cx, ids!(btn_lib_back)).set_visible(cx, true);
+        let is_yt_artist = artist.artist.id.starts_with("yt:");
+        let has_yt_items = is_yt_artist
+            || artist.albums.iter().any(|a| a.id.starts_with("yt:"))
+            || artist.also_albums.iter().any(|a| a.id.starts_with("yt:"))
+            || artist.popular_tracks.iter().any(|t| t.is_youtube());
         let total_rel = artist
             .albums_pager
             .as_ref()
             .map(|p| p.total as usize)
             .filter(|&t| t > artist.albums.len())
             .unwrap_or(artist.albums.len());
-        let kicker = format!(
-            "АРТИСТ · {}",
-            plural_ru(total_rel, "релиз", "релиза", "релизов").to_uppercase()
-        );
+        let rel_up = plural_ru(total_rel, "релиз", "релиза", "релизов").to_uppercase();
+        let kicker = if is_yt_artist {
+            format!("АРТИСТ YT · {rel_up}")
+        } else if has_yt_items {
+            format!("АРТИСТ · YM + YT · {rel_up}")
+        } else {
+            format!("АРТИСТ · {rel_up}")
+        };
         ui.label(cx, ids!(lib_opened_kicker)).set_text(cx, &kicker);
         let meta_lbl = ui.label(cx, ids!(lib_pl_meta));
         let meta = artist
@@ -876,7 +938,15 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Optio
             .first()
             .and_then(|a| a.release_date_short())
             .map(|d| format!("ПОСЛЕДНИЙ РЕЛИЗ · {}", d.to_uppercase()))
-            .unwrap_or_else(|| "ИСПОЛНИТЕЛЬ".to_owned());
+            .unwrap_or_else(|| {
+                if is_yt_artist {
+                    "YOUTUBE MUSIC".to_owned()
+                } else if has_yt_items {
+                    "YM + YOUTUBE".to_owned()
+                } else {
+                    "ИСПОЛНИТЕЛЬ".to_owned()
+                }
+            });
         meta_lbl.set_text(cx, &meta);
         meta_lbl.set_text_color(cx, palette.accent_primary);
         ui.label(cx, ids!(lib_pl_title))
@@ -1011,6 +1081,17 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
         );
     }
 
+    ui.label(cx, ids!(lib_import_yt_kicker))
+        .set_text_color(cx, palette.text_muted);
+    tint_with_border(
+        cx,
+        ui.widget(cx, ids!(btn_lib_import_yt)),
+        palette.bg_card,
+        palette.hairline_hi,
+    );
+    ui.label(cx, ids!(btn_lib_import_yt.content.label))
+        .set_text_color(cx, palette.accent_primary);
+
     ui.label(cx, ids!(btn_folder_save.lbl))
         .set_text_color(cx, palette.accent_primary);
 
@@ -1064,6 +1145,10 @@ pub(crate) fn handle_actions(
         if tapped(ui.widget(cx, id), actions, cx) {
             return show_library_section(ui, cx, state, section);
         }
+    }
+
+    if tapped(ui.widget(cx, ids!(btn_lib_import_yt)), actions, cx) {
+        return vec![UiAction::YtOpenImportSheet];
     }
 
     if tapped(ui.widget(cx, ids!(btn_lib_albums_mode)), actions, cx) {
@@ -1199,8 +1284,19 @@ pub(crate) fn handle_actions(
         let Some(entry) = entries.get(item_id) else {
             continue;
         };
+        if let Some(switch_action) = &entry.alt_switch_action {
+            if tapped(item.widget(cx, ids!(btn_row_source_switch)), actions, cx) {
+                out.push(switch_action.clone());
+                return out;
+            }
+        }
         let swipe = contact(item.widget(cx, ids!(row_pad)), actions);
-        let trailing = entry.can_like || matches!(entry.action, EntryAction::FiledPlaylist { .. });
+        let trailing = entry.can_like
+            || entry.yt_versions_track.is_some()
+            || matches!(
+                entry.action,
+                EntryAction::FiledPlaylist { .. } | EntryAction::PlayTrackInList { .. }
+            );
         let more = trailing
             && (matches!(swipe, Contact::Left | Contact::Right | Contact::LongPress)
                 || tapped(item.widget(cx, ids!(more_hit)), actions, cx));
@@ -1241,11 +1337,12 @@ pub(crate) fn handle_actions(
                 return out;
             }
         }
-        if more || tapped(item.widget(cx, ids!(like_hit)), actions, cx) {
-            let track = match &entry.action {
+        let like_tap = entry.can_like && tapped(item.widget(cx, ids!(like_hit)), actions, cx);
+        if more || like_tap {
+            let track = entry.yt_versions_track.clone().or_else(|| match &entry.action {
                 EntryAction::PlayTrackInList { tracks, index } => tracks.get(*index).cloned(),
                 _ => None,
-            };
+            });
             if let Some(track) = track {
                 if more {
                     out.push(UiAction::OpenTrackActions { track, slot: None });

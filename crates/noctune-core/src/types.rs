@@ -7,6 +7,7 @@ use crate::jam::JamSnapshot;
 use crate::stats::ListeningStatsReport;
 use crate::sync::CloudSyncStatus;
 use crate::updater;
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use noctune_api::{
@@ -17,6 +18,167 @@ use noctune_api::{
 use noctune_audio::{DjSetMode, DjTransitionStyle, TrackDjAnalysis};
 pub use noctune_cache::{ConnectConfig, ConnectRelayMode};
 use noctune_cache::{AppSettings, RepeatMode};
+use noctune_connect_proto::{PlaybackOriginWire, TrackSourceWire};
+use noctune_os_media::MediaPlaybackOrigin;
+use noctune_ytmusic::{YtTrack, YtTransportStatus};
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(tag = "source", rename_all = "snake_case")]
+pub enum TrackSource {
+    #[default]
+    Yandex,
+    YouTube {
+        video_id: String,
+    },
+}
+
+impl TrackSource {
+    pub fn from_track(track: &Track) -> Self {
+        match track.youtube_video_id() {
+            Some(vid) => Self::YouTube {
+                video_id: vid.to_string(),
+            },
+            None => Self::Yandex,
+        }
+    }
+
+    pub fn is_youtube(&self) -> bool {
+        matches!(self, Self::YouTube { .. })
+    }
+
+    pub fn youtube_video_id(&self) -> Option<&str> {
+        match self {
+            Self::YouTube { video_id } if !video_id.is_empty() => Some(video_id.as_str()),
+            _ => None,
+        }
+    }
+
+    pub fn to_wire(&self) -> TrackSourceWire {
+        match self {
+            Self::Yandex => TrackSourceWire::Yandex,
+            Self::YouTube { video_id } => TrackSourceWire::YouTube {
+                video_id: video_id.clone(),
+            },
+        }
+    }
+
+    pub fn from_wire(wire: TrackSourceWire) -> Self {
+        match wire {
+            TrackSourceWire::Yandex => Self::Yandex,
+            TrackSourceWire::YouTube { video_id } => Self::YouTube { video_id },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PlaybackOrigin {
+    #[default]
+    YmFlac,
+    Yt,
+    YtFallback,
+    YtUncut,
+}
+
+impl PlaybackOrigin {
+    pub const fn badge(self) -> &'static str {
+        match self {
+            Self::YmFlac => "YM FLAC",
+            Self::Yt => "YT",
+            Self::YtFallback => "YT FALLBACK",
+            Self::YtUncut => "YT UNCUT",
+        }
+    }
+
+    pub const fn is_youtube(self) -> bool {
+        !matches!(self, Self::YmFlac)
+    }
+
+    pub const fn to_media_origin(self) -> MediaPlaybackOrigin {
+        match self {
+            Self::YmFlac => MediaPlaybackOrigin::YmFlac,
+            Self::Yt => MediaPlaybackOrigin::Yt,
+            Self::YtFallback => MediaPlaybackOrigin::YtFallback,
+            Self::YtUncut => MediaPlaybackOrigin::YtUncut,
+        }
+    }
+
+    pub const fn from_media_origin(origin: MediaPlaybackOrigin) -> Self {
+        match origin {
+            MediaPlaybackOrigin::YmFlac => Self::YmFlac,
+            MediaPlaybackOrigin::Yt => Self::Yt,
+            MediaPlaybackOrigin::YtFallback => Self::YtFallback,
+            MediaPlaybackOrigin::YtUncut => Self::YtUncut,
+        }
+    }
+
+    pub const fn to_wire(self) -> PlaybackOriginWire {
+        match self {
+            Self::YmFlac => PlaybackOriginWire::YmFlac,
+            Self::Yt => PlaybackOriginWire::Yt,
+            Self::YtFallback => PlaybackOriginWire::YtFallback,
+            Self::YtUncut => PlaybackOriginWire::YtUncut,
+        }
+    }
+
+    pub const fn from_wire(wire: PlaybackOriginWire) -> Self {
+        match wire {
+            PlaybackOriginWire::YmFlac => Self::YmFlac,
+            PlaybackOriginWire::Yt => Self::Yt,
+            PlaybackOriginWire::YtFallback => Self::YtFallback,
+            PlaybackOriginWire::YtUncut => Self::YtUncut,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct UnifiedTrackGroup {
+    pub canonical_key: String,
+    pub ym_track: Option<Track>,
+    pub yt_track: Option<Track>,
+    pub default_source: TrackSource,
+    pub selected_source: TrackSource,
+    pub badge: &'static str,
+}
+
+impl UnifiedTrackGroup {
+    pub fn active_track(&self) -> Option<&Track> {
+        match &self.selected_source {
+            TrackSource::Yandex => self.ym_track.as_ref().or(self.yt_track.as_ref()),
+            TrackSource::YouTube { .. } => self.yt_track.as_ref().or(self.ym_track.as_ref()),
+        }
+    }
+
+    pub fn can_switch_source(&self) -> bool {
+        self.ym_track.is_some() && self.yt_track.is_some()
+    }
+
+    pub fn toggle_source(&mut self) {
+        match &self.selected_source {
+            TrackSource::Yandex => {
+                if let Some(vid) = self.yt_track.as_ref().and_then(Track::youtube_video_id) {
+                    self.selected_source = TrackSource::YouTube {
+                        video_id: vid.to_string(),
+                    };
+                }
+            }
+            TrackSource::YouTube { .. } => {
+                if self.ym_track.is_some() {
+                    self.selected_source = TrackSource::Yandex;
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct UnifiedSearchResponse {
+    pub query: String,
+    pub tracks: Vec<UnifiedTrackGroup>,
+    pub albums: Vec<Album>,
+    pub artists: Vec<Artist>,
+    pub playlists: Vec<Playlist>,
+}
 
 pub const PLACEHOLDER_TITLE_PREFIX: &str = "Загрузка трека ";
 
@@ -152,6 +314,21 @@ pub enum CoreNotification {
     UpdateUpToDate,
     UpdateProgress(f32),
     UpdateFailed(String),
+    YtStatusUpdated {
+        status: YtTransportStatus,
+        text: String,
+    },
+    YtVersionsLoaded {
+        track_id: String,
+        versions: Vec<YtTrack>,
+    },
+    YtVersionsFailed {
+        track_id: String,
+        error: String,
+    },
+    UnifiedSearchLoaded(UnifiedSearchResponse),
+    HybridPlaylistImported(Playlist),
+    HybridPlaylistImportFailed(String),
     Toast(String),
     RaiseWindow,
     ToggleWindow,
@@ -238,6 +415,12 @@ pub struct PlayerUiState {
     pub queue_revision: u64,
     pub cloud_sync: CloudSyncStatus,
     pub connect: ConnectUiSnapshot,
+    pub current_playback_origin: PlaybackOrigin,
+    pub yt_transport_status: YtTransportStatus,
+    pub yt_transport_status_text: String,
+    pub yt_versions_loading: bool,
+    pub yt_versions_for_track: Option<(String, Vec<YtTrack>)>,
+    pub unified_search: Option<UnifiedSearchResponse>,
 }
 
 impl PlayerUiState {

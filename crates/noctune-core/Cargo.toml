@@ -31,6 +31,7 @@ noctune-audio = { path = "../noctune-audio" }
 noctune-cache = { path = "../noctune-cache" }
 noctune-connect-proto = { path = "../noctune-connect-proto" }
 noctune-os-media = { path = "../noctune-os-media" }
+noctune-ytmusic = { path = "../noctune-ytmusic" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 tar = "0.4"

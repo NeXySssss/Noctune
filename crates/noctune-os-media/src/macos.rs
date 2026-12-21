@@ -101,6 +101,7 @@ impl OsMediaController {
                         || prev.snap.can_go_next != next.can_go_next
                         || prev.snap.can_go_previous != next.can_go_previous
                         || prev.snap.is_liked != next.is_liked
+                        || prev.snap.origin != next.origin
                         || (prev.snap.volume - next.volume).abs() > 0.01;
                     if meta_changed {
                         true
@@ -126,7 +127,17 @@ impl OsMediaController {
         };
         let title_c = to_cstring(&next.title);
         let artist_c = to_cstring(&next.artists.join(", "));
-        let album_c = to_cstring(&next.album);
+        let album_display = if next.origin.is_youtube() {
+            let trimmed = next.album.trim();
+            if trimmed.is_empty() {
+                next.origin.badge_str().to_string()
+            } else {
+                format!("{trimmed} · {}", next.origin.badge_str())
+            }
+        } else {
+            next.album.clone()
+        };
+        let album_c = to_cstring(&album_display);
         let art_path = next.art_url.strip_prefix("file://").unwrap_or("");
         let art_c = to_cstring(art_path);
 

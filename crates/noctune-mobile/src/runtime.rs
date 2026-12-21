@@ -451,14 +451,78 @@ pub fn connect_revoke_device(core: &PlayerCore, device_id: String) {
     core.connect_revoke_device(device_id);
 }
 
+pub fn yt_check_connectivity(core: &Arc<PlayerCore>) {
+    let core = Arc::clone(core);
+    tokio_rt().spawn(async move {
+        let _ = core.check_yt_connectivity().await;
+    });
+}
+
+pub fn yt_load_versions(core: &Arc<PlayerCore>, track: noctune_api::Track) {
+    let core = Arc::clone(core);
+    tokio_rt().spawn(async move {
+        core.load_yt_versions(track).await;
+    });
+}
+
+pub fn yt_import_playlist(core: &Arc<PlayerCore>, url_or_id: String) {
+    let core = Arc::clone(core);
+    tokio_rt().spawn(async move {
+        core.import_yt_playlist(url_or_id).await;
+    });
+}
+
+pub fn yt_play_version(core: &Arc<PlayerCore>, yt_track: noctune_core::YtTrack) {
+    let core = Arc::clone(core);
+    tokio_rt().spawn(async move {
+        core.play_yt_version(yt_track).await;
+    });
+}
+
+pub fn yt_queue_version(core: &Arc<PlayerCore>, yt_track: noctune_core::YtTrack, next: bool) {
+    let core = Arc::clone(core);
+    tokio_rt().spawn(async move {
+        core.queue_yt_version(yt_track, next).await;
+    });
+}
+
+pub fn yt_pin_version(
+    core: &Arc<PlayerCore>,
+    ym_track_id: String,
+    yt_track: noctune_core::YtTrack,
+) {
+    let core = Arc::clone(core);
+    tokio_rt().spawn(async move {
+        core.pin_yt_version(ym_track_id, yt_track).await;
+    });
+}
+
+pub fn yt_unpin_version(core: &Arc<PlayerCore>, ym_track_id: String) {
+    let core = Arc::clone(core);
+    tokio_rt().spawn(async move {
+        core.unpin_yt_version(&ym_track_id).await;
+    });
+}
+
+pub fn yt_search_unified(core: &Arc<PlayerCore>, query: String) {
+    let core = Arc::clone(core);
+    tokio_rt().spawn(async move {
+        core.search_unified(&query).await;
+    });
+}
+
 /// Exercise the production core without restoring a user session or using their settings.
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) fn isolated_preview_core() {
-    let dir = std::env::temp_dir().join(format!("noctune-preview-{}-{}", std::process::id(),
-        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
-    std::fs::create_dir(&dir).unwrap();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or_default();
+    let dir = std::env::temp_dir().join(format!("noctune-preview-{}-{nanos}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
     noctune_api::set_auth_root(dir.clone());
     noctune_cache::set_storage_root(dir);
-    let (core, _rx) = tokio_rt().block_on(PlayerCore::start(Some("noctune_preview"), false)).unwrap();
-    *core_slot().write() = Some(core);
+    if let Ok((core, _rx)) = tokio_rt().block_on(PlayerCore::start(Some("noctune_preview"), false)) {
+        *core_slot().write() = Some(core);
+    }
 }

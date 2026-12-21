@@ -29,6 +29,120 @@ pub struct PlayEventRecord {
     pub played_at: i64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CanonicalLinkKind {
+    Fallback,
+    Uncut,
+    Manual,
+    Version,
+}
+
+impl CanonicalLinkKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Fallback => "fallback",
+            Self::Uncut => "uncut",
+            Self::Manual => "manual",
+            Self::Version => "version",
+        }
+    }
+
+    #[allow(clippy::should_implement_trait)]
+    pub fn from_str(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "fallback" => Some(Self::Fallback),
+            "uncut" => Some(Self::Uncut),
+            "manual" => Some(Self::Manual),
+            "version" => Some(Self::Version),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CanonicalTrackLink {
+    pub ym_track_id: String,
+    pub yt_video_id: String,
+    pub isrc: Option<String>,
+    pub norm_artist: String,
+    pub norm_title: String,
+    pub ym_duration_ms: u64,
+    pub yt_duration_ms: u64,
+    pub link_kind: CanonicalLinkKind,
+    pub yt_codec: Option<String>,
+    pub yt_bitrate_kbps: Option<u32>,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HybridPlaylistRecord {
+    pub id: String,
+    #[serde(default)]
+    pub kind: u64,
+    pub title: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub cover_url: Option<String>,
+    #[serde(default)]
+    pub source_yt_playlist_id: Option<String>,
+    #[serde(default)]
+    pub tracks: Vec<Track>,
+    #[serde(default)]
+    pub updated_at: i64,
+}
+
+impl HybridPlaylistRecord {
+    pub fn to_playlist(&self) -> Playlist {
+        let kind = if self.kind > 0 {
+            self.kind
+        } else {
+            fnv1a_64_nonzero(&self.id)
+        };
+        Playlist {
+            uid: 0,
+            kind,
+            title: self.title.clone(),
+            description: self.description.clone(),
+            track_count: self.tracks.len() as u32,
+            revision: self.updated_at,
+            visibility: Some("private".to_string()),
+            cover: self.cover_url.as_ref().map(|u| noctune_api::Cover {
+                uri: Some(u.clone()),
+                items_uri: Vec::new(),
+            }),
+            og_image: self.cover_url.clone(),
+            owner: Some(noctune_api::PlaylistOwner {
+                uid: 0,
+                login: String::new(),
+                name: Some("Гибридный плейлист".to_string()),
+            }),
+            tracks: self
+                .tracks
+                .iter()
+                .map(|t| noctune_api::PlaylistTrackEntry {
+                    id: t.id.clone(),
+                    track: Some(t.clone()),
+                })
+                .collect(),
+        }
+    }
+}
+
+pub fn fnv1a_64_nonzero(id: &str) -> u64 {
+    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0100_0000_01b3;
+    let mut hash = FNV_OFFSET;
+    for &b in id.as_bytes() {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(FNV_PRIME);
+    }
+    // Keep within positive signed 64-bit integer range (1..=i64::MAX) for lossless SQLite INTEGER storage.
+    let masked = hash & 0x7fff_ffff_ffff_ffff;
+    if masked == 0 { 1 } else { masked }
+}
+
 pub struct CacheStore {
     conn: Mutex<Connection>,
     covers_dir: PathBuf,
@@ -100,6 +214,34 @@ impl CacheStore {
              CREATE TABLE IF NOT EXISTS track_ratings (
                  track_id TEXT PRIMARY KEY,
                  rating INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS canonical_track_links (
+                 ym_track_id TEXT NOT NULL,
+                 yt_video_id TEXT NOT NULL,
+                 isrc TEXT,
+                 norm_artist TEXT NOT NULL,
+                 norm_title TEXT NOT NULL,
+                 ym_duration_ms INTEGER NOT NULL DEFAULT 0,
+                 yt_duration_ms INTEGER NOT NULL DEFAULT 0,
+                 link_kind TEXT NOT NULL DEFAULT 'fallback',
+                 yt_codec TEXT,
+                 yt_bitrate_kbps INTEGER,
+                 updated_at INTEGER NOT NULL,
+                 PRIMARY KEY (ym_track_id, link_kind)
+             );
+             CREATE INDEX IF NOT EXISTS idx_canonical_links_yt
+                 ON canonical_track_links (yt_video_id);
+             CREATE INDEX IF NOT EXISTS idx_canonical_links_isrc
+                 ON canonical_track_links (isrc);
+             CREATE TABLE IF NOT EXISTS hybrid_playlists (
+                 id TEXT PRIMARY KEY,
+                 kind INTEGER NOT NULL UNIQUE,
+                 title TEXT NOT NULL,
+                 description TEXT,
+                 cover_url TEXT,
+                 source_yt_playlist_id TEXT,
+                 tracks_json TEXT NOT NULL,
+                 updated_at INTEGER NOT NULL
              );",
         )?;
         Ok(())
@@ -165,6 +307,15 @@ impl CacheStore {
         let conn = self.conn.lock();
         conn.query_row("SELECT value FROM kv_meta WHERE key = ?1", [key], |r| r.get(0))
             .ok()
+    }
+
+    pub fn get_track(&self, id: &str) -> Option<Track> {
+        let conn = self.conn.lock();
+        conn.query_row("SELECT json FROM tracks WHERE id = ?1", [id], |r| {
+            r.get::<_, String>(0)
+        })
+        .ok()
+        .and_then(|json| serde_json::from_str::<Track>(&json).ok())
     }
 
     pub fn upsert_tracks(&self, tracks: &[Track]) -> Result<()> {
@@ -245,17 +396,274 @@ impl CacheStore {
     }
 
     pub fn load_playlists(&self) -> Vec<Playlist> {
-        let conn = self.conn.lock();
         let mut out = Vec::new();
-        if let Ok(mut stmt) = conn.prepare("SELECT json FROM playlists ORDER BY rowid ASC")
-            && let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
+        let mut seen_keys: HashSet<(u64, u64)> = HashSet::new();
+        {
+            let conn = self.conn.lock();
+            if let Ok(mut stmt) = conn.prepare("SELECT json FROM playlists ORDER BY rowid ASC")
+                && let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0))
+            {
                 for json in rows.flatten() {
                     if let Ok(p) = serde_json::from_str::<Playlist>(&json) {
+                        seen_keys.insert((p.owner_uid(), p.kind));
                         out.push(p);
                     }
                 }
             }
+        }
+        for rec in self.load_hybrid_playlists() {
+            let pl = rec.to_playlist();
+            if seen_keys.insert((pl.owner_uid(), pl.kind)) {
+                out.push(pl);
+            }
+        }
         out
+    }
+
+    pub fn save_hybrid_playlist(&self, record: &HybridPlaylistRecord) -> Result<HybridPlaylistRecord> {
+        if record.id.trim().is_empty() {
+            anyhow::bail!("hybrid playlist id cannot be empty");
+        }
+        if !record.tracks.is_empty() {
+            self.upsert_tracks(&record.tracks)?;
+        }
+        let now = if record.updated_at > 0 {
+            record.updated_at
+        } else {
+            Utc::now().timestamp()
+        };
+        let tracks_json = serde_json::to_string(&record.tracks)?;
+        let conn = self.conn.lock();
+
+        // Preserve existing kind for an already-stored hybrid playlist ID unless a non-zero
+        // collision-free kind was explicitly provided.
+        let existing_kind: Option<u64> = conn
+            .query_row(
+                "SELECT kind FROM hybrid_playlists WHERE id = ?1",
+                [&record.id],
+                |r| r.get::<_, i64>(0),
+            )
+            .ok()
+            .and_then(|k| u64::try_from(k).ok())
+            .filter(|&k| k > 0);
+
+        let mut candidate = if record.kind > 0 && record.kind <= i64::MAX as u64 {
+            record.kind
+        } else if let Some(k) = existing_kind {
+            k
+        } else {
+            fnv1a_64_nonzero(&record.id)
+        };
+
+        loop {
+            let collides: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM hybrid_playlists WHERE kind = ?1 AND id != ?2)",
+                    params![candidate as i64, record.id],
+                    |r| r.get::<_, i64>(0),
+                )
+                .map(|v| v != 0)
+                .unwrap_or(false);
+            if !collides {
+                break;
+            }
+            candidate = if candidate >= i64::MAX as u64 {
+                1
+            } else {
+                candidate + 1
+            };
+        }
+
+        conn.execute(
+            "INSERT OR REPLACE INTO hybrid_playlists
+             (id, kind, title, description, cover_url, source_yt_playlist_id, tracks_json, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                record.id,
+                candidate as i64,
+                record.title,
+                record.description,
+                record.cover_url,
+                record.source_yt_playlist_id,
+                tracks_json,
+                now
+            ],
+        )?;
+
+        Ok(HybridPlaylistRecord {
+            id: record.id.clone(),
+            kind: candidate,
+            title: record.title.clone(),
+            description: record.description.clone(),
+            cover_url: record.cover_url.clone(),
+            source_yt_playlist_id: record.source_yt_playlist_id.clone(),
+            tracks: record.tracks.clone(),
+            updated_at: now,
+        })
+    }
+
+    pub fn get_hybrid_playlist(&self, id: &str) -> Option<HybridPlaylistRecord> {
+        let conn = self.conn.lock();
+        conn.query_row(
+            "SELECT id, kind, title, description, cover_url, source_yt_playlist_id, tracks_json, updated_at
+             FROM hybrid_playlists WHERE id = ?1",
+            [id],
+            row_to_hybrid_playlist,
+        )
+        .ok()
+    }
+
+    pub fn get_hybrid_playlist_by_kind(&self, kind: u64) -> Option<HybridPlaylistRecord> {
+        let Ok(kind_i64) = i64::try_from(kind) else {
+            return None;
+        };
+        let conn = self.conn.lock();
+        conn.query_row(
+            "SELECT id, kind, title, description, cover_url, source_yt_playlist_id, tracks_json, updated_at
+             FROM hybrid_playlists WHERE kind = ?1",
+            [kind_i64],
+            row_to_hybrid_playlist,
+        )
+        .ok()
+    }
+
+    pub fn load_hybrid_playlists(&self) -> Vec<HybridPlaylistRecord> {
+        let conn = self.conn.lock();
+        let mut out = Vec::new();
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT id, kind, title, description, cover_url, source_yt_playlist_id, tracks_json, updated_at
+             FROM hybrid_playlists ORDER BY updated_at DESC, rowid DESC",
+        ) && let Ok(rows) = stmt.query_map([], row_to_hybrid_playlist)
+        {
+            for rec in rows.flatten() {
+                out.push(rec);
+            }
+        }
+        out
+    }
+
+    pub fn add_track_to_hybrid_playlist(
+        &self,
+        id: &str,
+        track: Track,
+    ) -> Result<HybridPlaylistRecord> {
+        let Some(mut rec) = self.get_hybrid_playlist(id) else {
+            anyhow::bail!("hybrid playlist not found: {id}");
+        };
+        if !rec.tracks.iter().any(|t| t.id == track.id) {
+            rec.tracks.push(track);
+        }
+        rec.updated_at = Utc::now().timestamp();
+        self.save_hybrid_playlist(&rec)
+    }
+
+    pub fn delete_hybrid_playlist(&self, id: &str) -> Result<bool> {
+        let conn = self.conn.lock();
+        let affected = conn.execute("DELETE FROM hybrid_playlists WHERE id = ?1", [id])?;
+        Ok(affected > 0)
+    }
+
+    pub fn upsert_canonical_link(&self, link: &CanonicalTrackLink) -> Result<()> {
+        let conn = self.conn.lock();
+        let updated_at = if link.updated_at > 0 {
+            link.updated_at
+        } else {
+            Utc::now().timestamp()
+        };
+        conn.execute(
+            "INSERT OR REPLACE INTO canonical_track_links
+             (ym_track_id, yt_video_id, isrc, norm_artist, norm_title, ym_duration_ms, yt_duration_ms, link_kind, yt_codec, yt_bitrate_kbps, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                link.ym_track_id,
+                link.yt_video_id,
+                link.isrc,
+                link.norm_artist,
+                link.norm_title,
+                link.ym_duration_ms as i64,
+                link.yt_duration_ms as i64,
+                link.link_kind.as_str(),
+                link.yt_codec,
+                link.yt_bitrate_kbps.map(i64::from),
+                updated_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_canonical_link_for_ym(
+        &self,
+        ym_track_id: &str,
+        kind: Option<CanonicalLinkKind>,
+    ) -> Option<CanonicalTrackLink> {
+        let conn = self.conn.lock();
+        if let Some(k) = kind {
+            conn.query_row(
+                "SELECT ym_track_id, yt_video_id, isrc, norm_artist, norm_title, ym_duration_ms, yt_duration_ms, link_kind, yt_codec, yt_bitrate_kbps, updated_at
+                 FROM canonical_track_links
+                 WHERE ym_track_id = ?1 AND link_kind = ?2",
+                params![ym_track_id, k.as_str()],
+                row_to_canonical_link,
+            )
+            .ok()
+        } else {
+            conn.query_row(
+                "SELECT ym_track_id, yt_video_id, isrc, norm_artist, norm_title, ym_duration_ms, yt_duration_ms, link_kind, yt_codec, yt_bitrate_kbps, updated_at
+                 FROM canonical_track_links
+                 WHERE ym_track_id = ?1
+                 ORDER BY CASE link_kind
+                     WHEN 'manual' THEN 0
+                     WHEN 'uncut' THEN 1
+                     WHEN 'fallback' THEN 2
+                     WHEN 'version' THEN 3
+                     ELSE 4
+                 END ASC, updated_at DESC
+                 LIMIT 1",
+                [ym_track_id],
+                row_to_canonical_link,
+            )
+            .ok()
+        }
+    }
+
+    pub fn get_canonical_link_for_yt(&self, yt_video_id: &str) -> Option<CanonicalTrackLink> {
+        let conn = self.conn.lock();
+        conn.query_row(
+            "SELECT ym_track_id, yt_video_id, isrc, norm_artist, norm_title, ym_duration_ms, yt_duration_ms, link_kind, yt_codec, yt_bitrate_kbps, updated_at
+             FROM canonical_track_links
+             WHERE yt_video_id = ?1
+             ORDER BY CASE link_kind
+                 WHEN 'manual' THEN 0
+                 WHEN 'uncut' THEN 1
+                 WHEN 'fallback' THEN 2
+                 WHEN 'version' THEN 3
+                 ELSE 4
+             END ASC, updated_at DESC
+             LIMIT 1",
+            [yt_video_id],
+            row_to_canonical_link,
+        )
+        .ok()
+    }
+
+    pub fn delete_canonical_link(
+        &self,
+        ym_track_id: &str,
+        kind: Option<CanonicalLinkKind>,
+    ) -> Result<()> {
+        let conn = self.conn.lock();
+        if let Some(k) = kind {
+            conn.execute(
+                "DELETE FROM canonical_track_links WHERE ym_track_id = ?1 AND link_kind = ?2",
+                params![ym_track_id, k.as_str()],
+            )?;
+        } else {
+            conn.execute(
+                "DELETE FROM canonical_track_links WHERE ym_track_id = ?1",
+                [ym_track_id],
+            )?;
+        }
+        Ok(())
     }
 
     pub fn record_history(&self, track: &Track) -> Result<()> {
@@ -434,6 +842,29 @@ impl CacheStore {
         }
     }
 
+    /// Validate and atomically persist raw cover image bytes into `covers_dir`, updating `cover_index`.
+    pub async fn store_cover_bytes(&self, url: &str, bytes: &[u8]) -> Result<PathBuf> {
+        if self.covers_dir.as_os_str().is_empty() {
+            anyhow::bail!("covers directory is not configured");
+        }
+        if !is_valid_image_bytes(bytes) {
+            anyhow::bail!("cover response is not a valid image ({} bytes)", bytes.len());
+        }
+        tokio::fs::create_dir_all(&self.covers_dir).await?;
+        let stem = Self::cover_cache_stem(url);
+        let path = self.covers_dir.join(format!("{stem}.jpg"));
+        let tmp = self
+            .covers_dir
+            .join(format!("{stem}.{}.tmp", uuid::Uuid::new_v4().simple()));
+        tokio::fs::write(&tmp, bytes).await?;
+        if let Err(err) = tokio::fs::rename(&tmp, &path).await {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            return Err(err.into());
+        }
+        self.cover_index.write().insert(stem);
+        Ok(path)
+    }
+
     /// Download cover image to disk cache if missing and return its local path.
     pub async fn ensure_cover_cached(&self, url: &str) -> Result<PathBuf> {
         let stem = Self::cover_cache_stem(url);
@@ -449,14 +880,7 @@ impl CacheStore {
         }
         let resp = self.http.get(url).send().await?.error_for_status()?;
         let bytes = resp.bytes().await?;
-        if !is_valid_image_bytes(&bytes) {
-            anyhow::bail!("cover response is not a valid image ({} bytes)", bytes.len());
-        }
-        let tmp = path.with_extension("tmp");
-        tokio::fs::write(&tmp, &bytes).await?;
-        tokio::fs::rename(&tmp, &path).await?;
-        self.cover_index.write().insert(stem);
-        Ok(path)
+        self.store_cover_bytes(url, &bytes).await
     }
 
     pub fn cache_usage_bytes(&self) -> (u64, u64) {
@@ -827,6 +1251,264 @@ impl CacheStore {
     }
 }
 
+fn row_to_canonical_link(r: &rusqlite::Row<'_>) -> rusqlite::Result<CanonicalTrackLink> {
+    let kind_str: String = r.get(7)?;
+    let link_kind = CanonicalLinkKind::from_str(&kind_str).unwrap_or(CanonicalLinkKind::Fallback);
+    Ok(CanonicalTrackLink {
+        ym_track_id: r.get(0)?,
+        yt_video_id: r.get(1)?,
+        isrc: r.get(2)?,
+        norm_artist: r.get(3)?,
+        norm_title: r.get(4)?,
+        ym_duration_ms: r.get::<_, i64>(5)?.max(0) as u64,
+        yt_duration_ms: r.get::<_, i64>(6)?.max(0) as u64,
+        link_kind,
+        yt_codec: r.get(8)?,
+        yt_bitrate_kbps: r
+            .get::<_, Option<i64>>(9)?
+            .and_then(|v| u32::try_from(v).ok()),
+        updated_at: r.get(10)?,
+    })
+}
+
+fn row_to_hybrid_playlist(r: &rusqlite::Row<'_>) -> rusqlite::Result<HybridPlaylistRecord> {
+    let kind = r.get::<_, i64>(1)?.max(0) as u64;
+    let tracks_json: String = r.get(6)?;
+    let tracks = serde_json::from_str::<Vec<Track>>(&tracks_json).unwrap_or_default();
+    Ok(HybridPlaylistRecord {
+        id: r.get(0)?,
+        kind,
+        title: r.get(2)?,
+        description: r.get(3)?,
+        cover_url: r.get(4)?,
+        source_yt_playlist_id: r.get(5)?,
+        tracks,
+        updated_at: r.get(7)?,
+    })
+}
+
+fn is_noise_bracket_segment(inner: &str) -> bool {
+    let t = inner.trim();
+    if t.is_empty() {
+        return true;
+    }
+    t == "feat"
+        || t == "ft"
+        || t.starts_with("feat.")
+        || t.starts_with("feat ")
+        || t.starts_with("ft.")
+        || t.starts_with("ft ")
+        || t.starts_with("featuring ")
+        || matches!(
+            t,
+            "explicit"
+                | "clean"
+                | "original"
+                | "original mix"
+                | "original version"
+                | "original edit"
+                | "official audio"
+                | "official video"
+                | "official music video"
+                | "official lyric video"
+                | "lyric video"
+                | "lyrics"
+                | "audio"
+                | "hq"
+                | "hd"
+                | "4k"
+        )
+}
+
+fn strip_noise_brackets(lower: &str) -> String {
+    let chars: Vec<char> = lower.chars().collect();
+    let mut out = String::with_capacity(lower.len());
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch == '(' || ch == '[' {
+            let close = if ch == '(' { ')' } else { ']' };
+            let mut j = i + 1;
+            let mut found = None;
+            while j < chars.len() {
+                if chars[j] == close {
+                    found = Some(j);
+                    break;
+                }
+                if chars[j] == '(' || chars[j] == '[' {
+                    break;
+                }
+                j += 1;
+            }
+            if let Some(end_idx) = found {
+                let inner: String = chars[(i + 1)..end_idx].iter().collect();
+                if is_noise_bracket_segment(&inner) {
+                    out.push(' ');
+                    i = end_idx + 1;
+                    continue;
+                }
+            }
+        }
+        out.push(ch);
+        i += 1;
+    }
+    out
+}
+
+pub fn normalize_match_text(raw: &str) -> String {
+    let lower = raw.to_lowercase().replace('ё', "е");
+    let stripped = strip_noise_brackets(&lower);
+    let mut cleaned = String::with_capacity(stripped.len());
+    for ch in stripped.chars() {
+        if ch.is_alphanumeric() {
+            cleaned.push(ch);
+        } else {
+            cleaned.push(' ');
+        }
+    }
+    cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn is_word_subsequence(haystack: &str, needle: &str) -> bool {
+    let hay_words: Vec<&str> = haystack.split_whitespace().collect();
+    let ndl_words: Vec<&str> = needle.split_whitespace().collect();
+    if ndl_words.is_empty() || ndl_words.len() > hay_words.len() {
+        return false;
+    }
+    if needle.chars().count() < 3 {
+        // Short 1–2 char titles may still match when followed by an inline `feat`/`ft` suffix.
+        if hay_words.starts_with(ndl_words.as_slice())
+            && let Some(&next) = hay_words.get(ndl_words.len())
+        {
+            return matches!(next, "feat" | "ft" | "featuring");
+        }
+        return false;
+    }
+    hay_words
+        .windows(ndl_words.len())
+        .any(|w| w == ndl_words.as_slice())
+}
+
+fn split_artist_segments(raw: &str) -> Vec<String> {
+    let lower = raw.to_lowercase().replace('ё', "е");
+    let mut normalized = lower;
+    for sep in [" feat. ", " feat ", " ft. ", " ft ", " featuring ", " / ", " & ", ";", ","] {
+        normalized = normalized.replace(sep, "\n");
+    }
+    normalized
+        .lines()
+        .map(normalize_match_text)
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+fn significant_artist_tokens(norm_artist: &str) -> Vec<&str> {
+    let filtered: Vec<&str> = norm_artist
+        .split_whitespace()
+        .filter(|&w| {
+            !matches!(
+                w,
+                "the"
+                    | "a"
+                    | "an"
+                    | "and"
+                    | "feat"
+                    | "ft"
+                    | "featuring"
+                    | "with"
+                    | "x"
+                    | "topic"
+                    | "official"
+                    | "vevo"
+                    | "music"
+                    | "records"
+            )
+        })
+        .collect();
+    if filtered.is_empty() {
+        norm_artist.split_whitespace().collect()
+    } else {
+        filtered
+    }
+}
+
+fn artist_segment_matches(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    let ta = significant_artist_tokens(a);
+    let tb = significant_artist_tokens(b);
+    if ta.is_empty() || tb.is_empty() {
+        return false;
+    }
+    let a_in_b = ta.iter().all(|t| tb.contains(t));
+    let b_in_a = tb.iter().all(|t| ta.contains(t));
+    if a_in_b || b_in_a {
+        return true;
+    }
+    // Handle concatenated YouTube channel names like "drakevevo" vs "drake".
+    if ta.len() == 1 && tb.len() == 1 {
+        let (x, y) = (ta[0], tb[0]);
+        for (short, long) in [(x, y), (y, x)] {
+            if short.chars().count() >= 4
+                && let Some(suffix) = long.strip_prefix(short)
+                && matches!(suffix, "vevo" | "official" | "music" | "topic")
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn is_canonical_track_match(
+    ym_artist: &str,
+    ym_title: &str,
+    ym_duration_ms: u64,
+    ym_isrc: Option<&str>,
+    yt_artist: &str,
+    yt_title: &str,
+    yt_duration_ms: u64,
+    yt_isrc: Option<&str>,
+) -> bool {
+    if let (Some(a), Some(b)) = (ym_isrc, yt_isrc) {
+        let a = a.trim();
+        let b = b.trim();
+        if !a.is_empty() && !b.is_empty() && a.eq_ignore_ascii_case(b) {
+            return true;
+        }
+    }
+
+    if ym_duration_ms > 0
+        && yt_duration_ms > 0
+        && ym_duration_ms.abs_diff(yt_duration_ms) > 3_000
+    {
+        return false;
+    }
+
+    let norm_ym_title = normalize_match_text(ym_title);
+    let norm_yt_title = normalize_match_text(yt_title);
+    if norm_ym_title.is_empty() || norm_yt_title.is_empty() {
+        return false;
+    }
+    let title_matches = norm_ym_title == norm_yt_title
+        || is_word_subsequence(&norm_ym_title, &norm_yt_title)
+        || is_word_subsequence(&norm_yt_title, &norm_ym_title);
+    if !title_matches {
+        return false;
+    }
+
+    let segs_ym = split_artist_segments(ym_artist);
+    let segs_yt = split_artist_segments(yt_artist);
+    if segs_ym.is_empty() || segs_yt.is_empty() {
+        return false;
+    }
+    segs_ym
+        .iter()
+        .any(|a| segs_yt.iter().any(|b| artist_segment_matches(a, b)))
+}
+
 fn is_valid_image_bytes(b: &[u8]) -> bool {
     if b.len() < 16 {
         return false;
@@ -1096,6 +1778,289 @@ mod tests {
         assert_eq!(store.existing_cover_path(url), Some(path));
         store.clear_cover_cache().unwrap();
         assert!(store.existing_cover_path(url).is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn canonical_track_links_crud_priority_and_reverse_lookup() {
+        use super::{CanonicalLinkKind, CanonicalTrackLink};
+        let store = CacheStore::open_in_memory().unwrap();
+
+        let fallback = CanonicalTrackLink {
+            ym_track_id: "1001".into(),
+            yt_video_id: "vid_fallback".into(),
+            isrc: Some("USRC12345678".into()),
+            norm_artist: "artist".into(),
+            norm_title: "song".into(),
+            ym_duration_ms: 210_000,
+            yt_duration_ms: 211_000,
+            link_kind: CanonicalLinkKind::Fallback,
+            yt_codec: Some("aac".into()),
+            yt_bitrate_kbps: Some(256),
+            updated_at: 100,
+        };
+        let version = CanonicalTrackLink {
+            yt_video_id: "vid_live".into(),
+            link_kind: CanonicalLinkKind::Version,
+            updated_at: 300,
+            ..fallback.clone()
+        };
+        let uncut = CanonicalTrackLink {
+            yt_video_id: "vid_uncut".into(),
+            link_kind: CanonicalLinkKind::Uncut,
+            updated_at: 200,
+            ..fallback.clone()
+        };
+        let manual = CanonicalTrackLink {
+            yt_video_id: "vid_manual".into(),
+            link_kind: CanonicalLinkKind::Manual,
+            updated_at: 50,
+            ..fallback.clone()
+        };
+
+        store.upsert_canonical_link(&version).unwrap();
+        assert_eq!(
+            store.get_canonical_link_for_ym("1001", None).unwrap().yt_video_id,
+            "vid_live"
+        );
+
+        store.upsert_canonical_link(&fallback).unwrap();
+        // Fallback outranks Version regardless of updated_at
+        assert_eq!(
+            store.get_canonical_link_for_ym("1001", None).unwrap().yt_video_id,
+            "vid_fallback"
+        );
+
+        store.upsert_canonical_link(&uncut).unwrap();
+        // Uncut outranks Fallback
+        assert_eq!(
+            store.get_canonical_link_for_ym("1001", None).unwrap().yt_video_id,
+            "vid_uncut"
+        );
+
+        store.upsert_canonical_link(&manual).unwrap();
+        // Manual outranks Uncut, Fallback, Version
+        assert_eq!(
+            store.get_canonical_link_for_ym("1001", None).unwrap().yt_video_id,
+            "vid_manual"
+        );
+
+        // Specific kind lookup
+        assert_eq!(
+            store
+                .get_canonical_link_for_ym("1001", Some(CanonicalLinkKind::Fallback))
+                .unwrap()
+                .yt_video_id,
+            "vid_fallback"
+        );
+
+        // Reverse YT lookup (for Cross-Karaoke)
+        let rev = store.get_canonical_link_for_yt("vid_uncut").unwrap();
+        assert_eq!(rev.ym_track_id, "1001");
+        assert_eq!(rev.link_kind, CanonicalLinkKind::Uncut);
+
+        // Delete specific kind vs delete all
+        store
+            .delete_canonical_link("1001", Some(CanonicalLinkKind::Manual))
+            .unwrap();
+        assert_eq!(
+            store.get_canonical_link_for_ym("1001", None).unwrap().yt_video_id,
+            "vid_uncut"
+        );
+        store.delete_canonical_link("1001", None).unwrap();
+        assert!(store.get_canonical_link_for_ym("1001", None).is_none());
+        assert!(store.get_canonical_link_for_yt("vid_uncut").is_none());
+    }
+
+    #[test]
+    fn canonical_matching_normalizes_and_checks_bounds() {
+        use super::{is_canonical_track_match, normalize_match_text};
+
+        assert_eq!(
+            normalize_match_text("Ёлка — Прованс (feat. Гость) [Explicit] (Original)"),
+            "елка прованс"
+        );
+        assert_eq!(
+            normalize_match_text("Track Title (Clean) [Official Audio]"),
+            "track title"
+        );
+        // Preserve meaningful version markers like Live/Remix/Slowed
+        assert_eq!(normalize_match_text("Song (Live)"), "song live");
+
+        // Exact ±3000ms boundary
+        assert!(is_canonical_track_match(
+            "Ёлка",
+            "Прованс (Original)",
+            200_000,
+            None,
+            "Елка - Topic",
+            "Прованс [Explicit]",
+            203_000,
+            None,
+        ));
+        assert!(!is_canonical_track_match(
+            "Ёлка",
+            "Прованс",
+            200_000,
+            None,
+            "Елка",
+            "Прованс",
+            203_001,
+            None,
+        ));
+
+        // ISRC overrides differing titles/durations
+        assert!(is_canonical_track_match(
+            "Artist A",
+            "Title One",
+            180_000,
+            Some("USRC19900001"),
+            "Different Name",
+            "Another Title (Video Version)",
+            240_000,
+            Some("usrc19900001"),
+        ));
+
+        // feat. containment and artist split
+        assert!(is_canonical_track_match(
+            "Drake, 21 Savage",
+            "Rich Flex (feat. Someone)",
+            239_000,
+            None,
+            "Drake",
+            "Rich Flex",
+            239_500,
+            None,
+        ));
+
+        // False positive guards: shared stopword "The" or prefix "Lil" must NOT match different artists
+        assert!(!is_canonical_track_match(
+            "The Weeknd",
+            "Starlight",
+            200_000,
+            None,
+            "The Doors",
+            "Starlight",
+            200_000,
+            None,
+        ));
+        assert!(!is_canonical_track_match(
+            "Lil Uzi Vert",
+            "Intro",
+            180_000,
+            None,
+            "Lil Pump",
+            "Intro",
+            180_000,
+            None,
+        ));
+    }
+
+    #[test]
+    fn hybrid_playlists_storage_collision_free_and_load_playlists_integration() {
+        use super::{HybridPlaylistRecord, fnv1a_64_nonzero};
+        use noctune_api::{Playlist, Track};
+
+        let store = CacheStore::open_in_memory().unwrap();
+        let ym_playlist = Playlist {
+            uid: 42,
+            kind: 3,
+            title: "YM Playlist".into(),
+            ..Default::default()
+        };
+        store.save_playlists(std::slice::from_ref(&ym_playlist)).unwrap();
+
+        let ym_track = Track {
+            id: "12345".into(),
+            title: "YM Track".into(),
+            available: true,
+            ..Default::default()
+        };
+        let yt_track = Track {
+            id: "yt:dQw4w9WgXcQ".into(),
+            title: "YT Track".into(),
+            available: true,
+            ..Default::default()
+        };
+
+        let rec1 = store
+            .save_hybrid_playlist(&HybridPlaylistRecord {
+                id: "hyb-1".into(),
+                kind: 0,
+                title: "Mix 1".into(),
+                description: Some("Imported from YT".into()),
+                cover_url: Some("https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg".into()),
+                source_yt_playlist_id: Some("PL123".into()),
+                tracks: vec![ym_track.clone()],
+                updated_at: 1000,
+            })
+            .unwrap();
+        assert_eq!(rec1.kind, fnv1a_64_nonzero("hyb-1"));
+        assert!(rec1.kind >= 1);
+
+        // Force a kind collision on a second playlist with a different ID
+        let rec2 = store
+            .save_hybrid_playlist(&HybridPlaylistRecord {
+                id: "hyb-2".into(),
+                kind: rec1.kind,
+                title: "Mix 2".into(),
+                description: None,
+                cover_url: None,
+                source_yt_playlist_id: None,
+                tracks: vec![],
+                updated_at: 1001,
+            })
+            .unwrap();
+        assert_ne!(rec2.kind, rec1.kind);
+        assert!(rec2.kind >= 1);
+
+        // Add track to hybrid playlist + get_track hydration
+        let updated = store
+            .add_track_to_hybrid_playlist("hyb-1", yt_track.clone())
+            .unwrap();
+        assert_eq!(updated.tracks.len(), 2);
+        assert_eq!(store.get_track("yt:dQw4w9WgXcQ").unwrap().title, "YT Track");
+        assert_eq!(
+            store.get_hybrid_playlist_by_kind(rec1.kind).unwrap().tracks.len(),
+            2
+        );
+
+        // load_playlists includes both YM playlists and hybrid playlists
+        let all = store.load_playlists();
+        assert_eq!(all.len(), 3);
+        assert!(all.iter().any(|p| p.uid == 42 && p.kind == 3));
+        assert!(all.iter().any(|p| p.owner_uid() == 0 && p.kind == rec1.kind && p.tracks.len() == 2));
+
+        // Saving YM playlists again must NOT wipe hybrid playlists
+        store.save_playlists(&[ym_playlist]).unwrap();
+        assert_eq!(store.load_playlists().len(), 3);
+
+        assert!(store.delete_hybrid_playlist("hyb-2").unwrap());
+        assert!(!store.delete_hybrid_playlist("hyb-2").unwrap());
+        assert_eq!(store.load_playlists().len(), 2);
+    }
+
+    #[test]
+    fn store_cover_bytes_validates_writes_and_updates_index() {
+        let dir = std::env::temp_dir().join(format!("noctune-yt-cover-{}", uuid::Uuid::new_v4()));
+        let mut store = CacheStore::open_in_memory().unwrap();
+        store.covers_dir = dir.clone();
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let url = "https://i.ytimg.com/vi/abc123/hqdefault.jpg";
+            assert!(store.store_cover_bytes(url, b"not-an-image").await.is_err());
+            assert!(store.existing_cover_path(url).is_none());
+
+            let valid_jpg = [0xFF, 0xD8, 0xFF, 0xE0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
+            let saved = store.store_cover_bytes(url, &valid_jpg).await.unwrap();
+            assert!(saved.exists());
+            assert_eq!(store.existing_cover_path(url), Some(saved));
+        });
 
         let _ = std::fs::remove_dir_all(&dir);
     }

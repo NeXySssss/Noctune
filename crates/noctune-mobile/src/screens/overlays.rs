@@ -9,8 +9,8 @@ use crate::motion::{
 };
 use crate::runtime;
 use crate::state::{
-    render_snapshot, ChoiceEntry, ChoiceValue, ConnectSheetMode, MobileInterface, MobileState,
-    UiAction,
+    fmt_time, plural_ru, render_snapshot, ChoiceEntry, ChoiceValue, ConnectSheetMode,
+    MobileInterface, MobileState, UiAction, YtInputModalKind,
 };
 use crate::theme::{srgb, srgba, ThemePalette};
 use crate::widgets::lists::visible_cover;
@@ -21,7 +21,7 @@ use crate::widgets::touch_pad::{contact, tapped};
 use makepad_widgets::makepad_platform::event::DigitId;
 use makepad_widgets::*;
 use noctune_api::{AudioQuality, Track};
-use noctune_core::{DeviceKind, JamRole, PlayerCore};
+use noctune_core::{DeviceKind, JamRole, PlayerCore, YtTrack};
 use std::sync::Arc;
 
 #[derive(Default)]
@@ -214,7 +214,7 @@ const SLEEP_STRIP_BTNS: [(&[LiveId], Option<u64>); 5] = [
     (ids!(sleep_60), Some(60)),
 ];
 
-const WELCOME_ACCENTS: [(&[LiveId], &'static str, u32); 6] = [
+const WELCOME_ACCENTS: [(&[LiveId], &str, u32); 6] = [
     (ids!(pick_accent_amber), "amber", 0xff6b2c),
     (ids!(pick_accent_gold), "gold", 0xffcc00),
     (ids!(pick_accent_crimson), "crimson", 0xff375f),
@@ -411,6 +411,11 @@ script_mod! {
                         row_shell.row_body.icon +: { mod.widgets.IconSparkAmber{} }
                         row_shell.row_body.label.text: "Оригинал / Explicit версия"
                         press_pad.a11y_name: "Найти оригинальную или локальную версию трека"
+                    }
+                    btn_track_yt_versions := mod.widgets.SheetActionRow{
+                        row_shell.row_body.icon +: { mod.widgets.IconSparkAmber{} }
+                        row_shell.row_body.label.text: "Версии с YouTube"
+                        press_pad.a11y_name: "Найти живые, ремикс и акустик версии на YouTube Music"
                     }
                     btn_sleep_menu := mod.widgets.SheetActionRow{
                         row_shell.row_body.icon +: { mod.widgets.IconMoon{} }
@@ -965,6 +970,45 @@ script_mod! {
                     draw_text.text_style: theme.font_bold{font_size: 12.75}
                 }
                 choice_hint := Note{}
+                yt_input_box := RoundedView{
+                    visible: false
+                    width: Fill height: Fit
+                    padding: Inset{left: 14 right: 14 top: 10 bottom: 12}
+                    flow: Down spacing: 10
+                    draw_bg.color: #x18181c
+                    draw_bg.border_radius: 8.0
+                    draw_bg.border_size: 0.0
+                    draw_bg.border_color: #x00000000
+
+                    yt_input_field := TextField{
+                        height: 48
+                        input.empty_text: "Введите значение…"
+                    }
+                    View{
+                        width: Fill height: Fit
+                        flow: Right spacing: 8
+                        btn_yt_modal_paste := MatteBtn{
+                            width: Fit height: 48
+                            content.padding: Inset{left: 14 right: 14}
+                            content.label.draw_text.text_style: theme.font_bold{font_size: 9.25}
+                            content.label.text: "Вставить"
+                            press_pad.a11y_name: "Вставить из буфера обмена"
+                        }
+                        btn_yt_modal_clear := MatteBtn{
+                            width: Fit height: 48
+                            content.padding: Inset{left: 14 right: 14}
+                            content.label.draw_text.text_style: theme.font_bold{font_size: 9.25}
+                            content.label.text: "Сбросить"
+                            press_pad.a11y_name: "Очистить и сбросить"
+                        }
+                        btn_yt_modal_submit := IvoryBtn{
+                            width: Fill height: 48
+                            content.label.draw_text.text_style: theme.font_bold{font_size: 9.75}
+                            content.label.text: "Сохранить"
+                            press_pad.a11y_name: "Сохранить и применить"
+                        }
+                    }
+                }
                 choice_list := mod.widgets.ChoiceList{}
                 choice_cancel := mod.widgets.ChoiceButton{
                     height: 48
@@ -1827,17 +1871,17 @@ fn apply_track_actions_geometry(
     let wanted = if is_classic {
         // top(20) + title/artist(~66) + spacing(20) + buttons(50 + 8 each) + back(48) + bottom_pad
         let btn_count = if guest {
-            4usize
+            5usize
         } else {
-            5usize + usize::from(removable)
+            6usize + usize::from(removable)
         };
         20.0 + 68.0 + 20.0 + btn_count as f64 * 58.0 + 48.0 + bottom_pad
     } else {
         // top(8) + handle(12) + header(58) + div(1) + rows(48 each) + sleep_strip(54) + bottom_pad
         let row_count = if guest {
-            5usize
+            6usize
         } else {
-            8usize + usize::from(removable)
+            9usize + usize::from(removable)
         };
         8.0 + 12.0 + 58.0 + 1.0 + row_count as f64 * 48.0 + 54.0 + bottom_pad
     };
@@ -1913,8 +1957,16 @@ fn choice_sheet_height(
     };
     let has_hint = !hint.is_empty();
     let extra_hint = estimate_extra_hint_height(hint, panel_width);
-    let base = sheet_target_height_with_item_height(count, item_height, has_hint, available - inset);
     let cap = (available - inset - 24.0).clamp(190.0, 640.0);
+    if state.yt_input_modal.is_some() {
+        let base = if crate::screens::is_classic(ui, cx) {
+            340.0
+        } else {
+            304.0
+        };
+        return (base + extra_hint).min(cap) + inset;
+    }
+    let base = sheet_target_height_with_item_height(count, item_height, has_hint, available - inset);
     (base + extra_hint).min(cap) + inset
 }
 
@@ -1967,6 +2019,10 @@ pub(crate) fn open_choices(
     cx.set_key_focus(Area::Empty);
     cx.hide_text_ime();
 
+    state.yt_input_modal = None;
+    ui.view(cx, ids!(yt_input_box)).set_visible(cx, false);
+    ui.widget(cx, ids!(choice_list)).set_visible(cx, true);
+
     let height = choice_sheet_height(ui, cx, state, count, hint);
 
     state.choice_open = true;
@@ -1999,6 +2055,165 @@ pub(crate) fn open_choices(
     crate::screens::sync_route_stage_config(ui, cx, state);
 }
 
+pub(crate) fn set_yt_input_text(ui: &WidgetRef, cx: &mut Cx, text: &str) {
+    ui.text_input(cx, ids!(yt_input_field.input))
+        .set_text(cx, text);
+}
+
+pub(crate) fn yt_input_text(ui: &WidgetRef, cx: &Cx) -> String {
+    ui.text_input(cx, ids!(yt_input_field.input))
+        .text()
+        .trim()
+        .to_owned()
+}
+
+pub(crate) fn open_yt_input_sheet(
+    ui: &WidgetRef,
+    cx: &mut Cx,
+    state: &mut MobileState,
+    driver: &mut SheetDriver,
+    kind: YtInputModalKind,
+    initial_text: &str,
+) {
+    let (title, hint, placeholder, submit_txt, clear_txt, show_clear) = match kind {
+        YtInputModalKind::Proxy => (
+            "Прокси для YouTube Music",
+            "Укажите socks5://host:port или http://host:port",
+            "socks5://127.0.0.1:1080",
+            "Сохранить",
+            "Без прокси",
+            true,
+        ),
+        YtInputModalKind::Cookie => (
+            "Аккаунт YouTube (Cookie)",
+            "Вставьте заголовок Cookie с music.youtube.com для персональной ленты и истории",
+            "SAPISID=...; __Secure-3PAPISID=...",
+            "Сохранить",
+            "Выйти",
+            true,
+        ),
+        YtInputModalKind::ImportPlaylist => (
+            "Импорт плейлиста YouTube",
+            "Вставьте ссылку https://music.youtube.com/playlist?list=... или ID плейлиста",
+            "https://music.youtube.com/playlist?list=...",
+            "Импортировать",
+            "Сбросить",
+            false,
+        ),
+    };
+    state.yt_input_modal = Some(kind);
+    state.choice_open = true;
+    render_snapshot().write().choice_entries = Arc::new(Vec::new());
+    ui.label(cx, ids!(choice_title)).set_text(cx, title);
+    ui.label(cx, ids!(choice_hint)).set_text(cx, hint);
+    ui.label(cx, ids!(choice_hint)).set_visible(cx, true);
+    ui.view(cx, ids!(yt_input_box)).set_visible(cx, true);
+    ui.widget(cx, ids!(choice_list)).set_visible(cx, false);
+    ui.view(cx, ids!(btn_yt_modal_clear))
+        .set_visible(cx, show_clear);
+    ui.label(cx, ids!(btn_yt_modal_clear.label))
+        .set_text(cx, clear_txt);
+    ui.label(cx, ids!(btn_yt_modal_submit.label))
+        .set_text(cx, submit_txt);
+    let mut ti_w = ui.widget(cx, ids!(yt_input_field.input));
+    script_apply_eval!(cx, ti_w, {
+        empty_text: #(placeholder)
+    });
+    set_yt_input_text(ui, cx, initial_text);
+
+    let height = choice_sheet_height(ui, cx, state, 0, hint);
+    state.choice_height = height;
+    apply_open_choice_geometry(ui, cx, state, height);
+    ui.view(cx, ids!(choice_sheet)).set_visible(cx, true);
+
+    let reduce_motion = render_snapshot().read().reduce_motion;
+    let motion = SheetMotion::open(height, reduce_motion);
+    place_sheet(ui, cx, motion.offset(), motion.scrim_alpha());
+    if motion.is_finished() {
+        state.sheet_motion = None;
+        driver.frame = None;
+    } else {
+        state.sheet_motion = Some(motion);
+        driver.frame = Some(cx.new_next_frame());
+    }
+    crate::screens::sync_route_stage_config(ui, cx, state);
+}
+
+pub(crate) fn build_yt_versions_choices(
+    track: &Track,
+    versions: &[YtTrack],
+) -> (String, String, Vec<ChoiceEntry>) {
+    let title = format!("Версии с YouTube: {}", track.display_title());
+    let hint = if versions.is_empty() {
+        "Версии не найдены".to_owned()
+    } else {
+        format!(
+            "{} · выберите версию",
+            plural_ru(versions.len(), "вариант", "варианта", "вариантов")
+        )
+    };
+    let options = versions
+        .iter()
+        .enumerate()
+        .map(|(idx, v)| {
+            let cat = v.category.label_ru();
+            let dur = fmt_time(v.duration_secs.unwrap_or(0) as f64);
+            let artists = if v.artists.is_empty() {
+                String::new()
+            } else {
+                format!(" — {}", v.artist_names())
+            };
+            let label = format!("[{cat}] {}{artists} ({dur})", v.title);
+            ChoiceEntry::new(ChoiceValue::YtVersionSelect(idx), label, false)
+        })
+        .collect();
+    (title, hint, options)
+}
+
+pub(crate) fn build_yt_version_actions(
+    base_track: &Track,
+    pinned_video: Option<&str>,
+    idx: usize,
+    yt: &YtTrack,
+) -> (String, String, Vec<ChoiceEntry>) {
+    let title = yt.title.clone();
+    let hint = format!(
+        "{} · {}",
+        yt.category.label_ru(),
+        if yt.artists.is_empty() {
+            "YouTube Music".to_owned()
+        } else {
+            yt.artist_names()
+        }
+    );
+    let is_pinned = pinned_video == Some(yt.video_id.as_str());
+    let mut options = vec![
+        ChoiceEntry::new(ChoiceValue::YtVersionPlay(idx), "Слушать сейчас", false),
+        ChoiceEntry::new(ChoiceValue::YtVersionQueue(idx), "Играть следующим", false),
+        ChoiceEntry::new(
+            ChoiceValue::YtVersionQueueTail(idx),
+            "В конец очереди",
+            false,
+        ),
+    ];
+    if !base_track.is_youtube() {
+        if is_pinned {
+            options.push(ChoiceEntry::new(
+                ChoiceValue::YtVersionUnpin(base_track.id.clone()),
+                "Открепить версию с YouTube",
+                true,
+            ));
+        } else {
+            options.push(ChoiceEntry::new(
+                ChoiceValue::YtVersionPin(idx),
+                "Закрепить как версию трека",
+                false,
+            ));
+        }
+    }
+    (title, hint, options)
+}
+
 pub(crate) fn close_choices(
     ui: &WidgetRef,
     cx: &mut Cx,
@@ -2008,6 +2223,9 @@ pub(crate) fn close_choices(
     state.sheet_motion = None;
     driver.frame = None;
     state.choice_open = false;
+    state.yt_input_modal = None;
+    ui.view(cx, ids!(yt_input_box)).set_visible(cx, false);
+    ui.widget(cx, ids!(choice_list)).set_visible(cx, true);
     place_sheet(ui, cx, 0.0, 0.0);
     ui.view(cx, ids!(choice_sheet)).set_visible(cx, false);
     render_snapshot().write().choice_entries = Arc::new(Vec::new());
@@ -2701,6 +2919,27 @@ pub(crate) fn handle_choice_actions(
         return Vec::new();
     }
 
+    if state.yt_input_modal.is_some() {
+        if tapped(ui.widget(cx, ids!(btn_yt_modal_paste)), actions, cx) {
+            return vec![UiAction::YtPasteModalInput];
+        }
+        if tapped(ui.widget(cx, ids!(btn_yt_modal_clear)), actions, cx) {
+            return vec![UiAction::YtClearModalInput];
+        }
+        let submitted = tapped(ui.widget(cx, ids!(btn_yt_modal_submit)), actions, cx)
+            || ui
+                .text_input(cx, ids!(yt_input_field.input))
+                .returned(actions)
+                .is_some();
+        if submitted {
+            let raw = yt_input_text(ui, cx);
+            cx.set_key_focus(Area::Empty);
+            cx.hide_text_ime();
+            return vec![UiAction::YtSubmitModalInput(raw)];
+        }
+        return Vec::new();
+    }
+
     let list = ui.portal_list(cx, ids!(choice_list.list));
     for (index, item) in list.items_with_actions(actions) {
         if !tapped(item.clone(), actions, cx) && !tapped(item.widget(cx, ids!(select)), actions, cx) {
@@ -2821,6 +3060,7 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
         ids!(btn_track_like),
         ids!(btn_save_track),
         ids!(btn_track_uncensor),
+        ids!(btn_track_yt_versions),
         ids!(btn_sleep_menu),
     ] {
         let row = ui.widget(cx, id);
@@ -2898,6 +3138,7 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
         ids!(connect_qr_box) as &[LiveId],
         ids!(connect_code_box),
         ids!(connect_input_box),
+        ids!(yt_input_box),
     ] {
         tint_with_border(cx, ui.widget(cx, box_id), palette.bg_hover, Vec4f::default());
     }
@@ -2910,7 +3151,16 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
         ui.widget(cx, ids!(connect_input_field.underline)),
         palette.hairline_hi,
     );
-    for cta_id in [ids!(btn_connect_open_pair) as &[LiveId], ids!(btn_connect_submit)] {
+    tint(
+        cx,
+        ui.widget(cx, ids!(yt_input_field.underline)),
+        palette.hairline_hi,
+    );
+    for cta_id in [
+        ids!(btn_connect_open_pair) as &[LiveId],
+        ids!(btn_connect_submit),
+        ids!(btn_yt_modal_submit),
+    ] {
         tint_with_border(cx, ui.widget(cx, cta_id), palette.cta_bg, Vec4f::default());
         ui.label(cx, &[cta_id[0], id!(label)])
             .set_text_color(cx, palette.cta_fg);
@@ -2923,6 +3173,8 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
         ids!(btn_connect_paste),
         ids!(btn_connect_scan_qr),
         ids!(btn_connect_sync_derive),
+        ids!(btn_yt_modal_paste),
+        ids!(btn_yt_modal_clear),
     ] {
         tint_with_border(
             cx,
@@ -3107,6 +3359,7 @@ pub(crate) fn handle_actions(
         let remove = tapped(ui.widget(cx, ids!(btn_remove_entry)), actions, cx);
         let like = tapped(ui.widget(cx, ids!(btn_track_like)), actions, cx);
         let uncensor = tapped(ui.widget(cx, ids!(btn_track_uncensor)), actions, cx);
+        let yt_versions = tapped(ui.widget(cx, ids!(btn_track_yt_versions)), actions, cx);
         let send = tapped(ui.widget(cx, ids!(btn_send_jam)), actions, cx);
         if send
             || next
@@ -3117,6 +3370,7 @@ pub(crate) fn handle_actions(
             || remove
             || like
             || uncensor
+            || yt_versions
             || tapped(ui.widget(cx, ids!(actions_scrim)), actions, cx)
             || tapped(ui.widget(cx, ids!(btn_actions_back)), actions, cx)
         {
@@ -3124,7 +3378,10 @@ pub(crate) fn handle_actions(
             let was_confirming = state.confirm_download_removal;
             close_track_actions(ui, cx, state);
             if let (Some((track, slot)), Some(core)) = (pending, runtime::get_core()) {
-                if uncensor {
+                if yt_versions {
+                    out.push(UiAction::YtVersionsLoad(track));
+                    return out;
+                } else if uncensor {
                     out.push(UiAction::ApplyChoice(ChoiceValue::UncensorSearchTrack(track)));
                     return out;
                 } else if send {

@@ -176,6 +176,8 @@ pub struct FlatRowProjection {
     pub show_meta: bool,
     pub show_like: bool,
     pub show_more: bool,
+    pub show_source_switch: bool,
+    pub source_badge: Option<String>,
     pub motif: usize,
 }
 
@@ -201,7 +203,38 @@ pub fn project_flat_row(entry: &ListEntry, row_width: f64) -> FlatRowProjection 
         && (!entry.can_like || row_width == 0.0 || row_width >= 520.0);
     let subtitle = base_subtitle;
     let show_like = entry.can_like && !matches!(entry.action, EntryAction::JumpQueue { .. });
-    let show_more = entry.can_like || matches!(entry.action, EntryAction::FiledPlaylist { .. });
+    let show_more = entry.can_like
+        || entry.yt_versions_track.is_some()
+        || matches!(
+            entry.action,
+            EntryAction::FiledPlaylist { .. }
+                | EntryAction::PlayTrackInList { .. }
+                | EntryAction::JumpQueue { .. }
+        );
+    let show_source_switch = entry.alt_switch_action.is_some();
+    let source_badge = if show_source_switch {
+        None
+    } else if let Some(ref b) = entry.source_badge {
+        let trimmed = b.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    } else if matches!(
+        entry.action,
+        EntryAction::FiledPlaylist { owner_uid: 0, .. }
+            | EntryAction::OpenPlaylist { owner_uid: 0, .. }
+    ) {
+        Some("ГИБРИД".to_owned())
+    } else if matches!(
+        &entry.action,
+        EntryAction::Album(id) | EntryAction::Artist(id) if id.starts_with("yt:")
+    ) || matches!(
+        &entry.action,
+        EntryAction::PlayTrackInList { tracks, index }
+            if tracks.get(*index).is_some_and(|t| t.is_youtube())
+    ) {
+        Some("YT".to_owned())
+    } else {
+        None
+    };
     let motif = (entry
         .title
         .bytes()
@@ -213,7 +246,40 @@ pub fn project_flat_row(entry: &ListEntry, row_width: f64) -> FlatRowProjection 
         show_meta,
         show_like,
         show_more,
+        show_source_switch,
+        source_badge,
         motif,
+    }
+}
+
+pub(crate) fn resolve_flat_row_badge<'a>(
+    entry: &'a ListEntry,
+    proj: &'a FlatRowProjection,
+    active: bool,
+    current_origin: noctune_core::PlaybackOrigin,
+    lossless_setting: bool,
+    current_badge_flac: bool,
+) -> Option<(&'a str, bool)> {
+    if proj.show_source_switch {
+        None
+    } else if active && current_origin.is_youtube() {
+        Some((current_origin.badge(), false))
+    } else if let Some(ref badge) = proj.source_badge {
+        let up = badge.to_ascii_uppercase();
+        let is_mint = up == "FLAC" || up == "YM FLAC" || up == "LOCAL";
+        Some((badge.as_str(), is_mint))
+    } else if entry.meta.to_ascii_uppercase().contains("FLAC")
+        || (lossless_setting
+            && entry.can_like
+            && matches!(
+                entry.action,
+                EntryAction::PlayTrackInList { .. } | EntryAction::JumpQueue { .. }
+            ))
+        || (active && current_badge_flac)
+    {
+        Some(("FLAC", true))
+    } else {
+        None
     }
 }
 
@@ -374,7 +440,22 @@ fn draw_shelf(
                 };
                 let item = list.item(cx, item_id, id!(Card));
                 item.label(cx, ids!(title)).set_text(cx, &card.title);
-                item.label(cx, ids!(subtitle)).set_text(cx, &card.subtitle);
+                let subtitle = match &card.action {
+                    EntryAction::OpenPlaylist { owner_uid: 0, .. }
+                        if !card.subtitle.contains("YT") && !card.subtitle.contains("Гибрид") =>
+                    {
+                        format!("YT · {}", card.subtitle)
+                    }
+                    EntryAction::Album(id) if id.starts_with("yt:") && !card.subtitle.contains("YT") => {
+                        if card.subtitle.is_empty() {
+                            "YT".to_owned()
+                        } else {
+                            format!("YT · {}", card.subtitle)
+                        }
+                    }
+                    _ => card.subtitle.clone(),
+                };
+                item.label(cx, ids!(subtitle)).set_text(cx, &subtitle);
                 let cover = card.cover_url.as_deref().and_then(visible_cover);
                 item.view(cx, ids!(art_wrap.placeholder))
                     .set_visible(cx, cover.is_none());
@@ -394,19 +475,34 @@ fn draw_shelf(
     DrawStep::done()
 }
 
+struct FlatListParams<'a> {
+    entries: &'a [ListEntry],
+    empty_msg: &'a str,
+    queue_index: usize,
+    current_track_id: Option<&'a str>,
+    numbered: bool,
+    hide_like: bool,
+}
+
 fn draw_flat_list(
     view: &mut View,
     cx: &mut Cx2d,
     scope: &mut Scope,
     walk: Walk,
-    entries: &[ListEntry],
-    empty_msg: &str,
-    queue_index: usize,
-    current_track_id: Option<&str>,
-    numbered: bool,
-    hide_like: bool,
+    params: FlatListParams<'_>,
 ) -> DrawStep {
-    let palette = render_snapshot().read().palette;
+    let FlatListParams {
+        entries,
+        empty_msg,
+        queue_index,
+        current_track_id,
+        numbered,
+        hide_like,
+    } = params;
+    let (palette, current_origin) = {
+        let snap = render_snapshot().read();
+        (snap.palette, snap.current_playback_origin)
+    };
     let (lossless_setting, current_badge_flac) = runtime::get_core()
         .map(|core| {
             let st = core.state.read();
@@ -475,15 +571,61 @@ fn draw_flat_list(
                     meta.set_visible(cx, proj.show_meta);
                     meta.set_text(cx, &proj.meta);
 
-                    let show_flac = proj.show_meta
-                        && (entry.meta.to_ascii_uppercase().contains("FLAC")
-                            || (lossless_setting
-                                && entry.can_like
-                                && matches!(entry.action, EntryAction::PlayTrackInList { .. }))
-                            || (active && current_badge_flac));
+                    let switch_btn = item.view(cx, ids!(btn_row_source_switch));
+                    switch_btn.set_visible(cx, proj.show_source_switch);
+                    if proj.show_source_switch {
+                        let switch_txt = entry.source_badge.as_deref().unwrap_or("YM ⇄ YT");
+                        let is_yt_selected = switch_txt.starts_with("YT");
+                        let pill = switch_btn.widget(cx, ids!(pill));
+                        tint_with_border(
+                            cx,
+                            pill,
+                            if is_yt_selected {
+                                palette.accent_surface
+                            } else {
+                                palette.bg_hover
+                            },
+                            if is_yt_selected {
+                                palette.accent_primary
+                            } else {
+                                palette.mint
+                            },
+                        );
+                        let lbl = switch_btn.label(cx, ids!(pill.lbl));
+                        lbl.set_text(cx, switch_txt);
+                        lbl.set_text_color(
+                            cx,
+                            if is_yt_selected {
+                                palette.accent_primary
+                            } else {
+                                palette.mint
+                            },
+                        );
+                    }
+
+                    let badge_display = resolve_flat_row_badge(
+                        entry,
+                        &proj,
+                        active,
+                        current_origin,
+                        lossless_setting,
+                        current_badge_flac,
+                    );
                     let flac_badge = item.label(cx, ids!(main.row_content.flac_badge));
-                    flac_badge.set_visible(cx, show_flac);
-                    flac_badge.set_text_color(cx, palette.mint);
+                    if let Some((badge_txt, is_mint)) = badge_display {
+                        flac_badge.set_visible(cx, true);
+                        flac_badge.set_text(cx, badge_txt);
+                        flac_badge.set_text_color(
+                            cx,
+                            if is_mint {
+                                palette.mint
+                            } else {
+                                palette.accent_primary
+                            },
+                        );
+                    } else {
+                        flac_badge.set_visible(cx, false);
+                    }
 
                     item.view(cx, ids!(row_divider_wrap))
                         .set_visible(cx, item_id + 1 < entries.len());
@@ -620,12 +762,14 @@ impl Widget for SearchList {
             cx,
             scope,
             walk,
-            &entries,
-            message,
-            queue_index,
-            current_track_id.as_deref(),
-            false,
-            false,
+            FlatListParams {
+                entries: &entries,
+                empty_msg: message,
+                queue_index,
+                current_track_id: current_track_id.as_deref(),
+                numbered: false,
+                hide_like: false,
+            },
         )
     }
 
@@ -658,12 +802,14 @@ impl Widget for LibraryList {
             cx,
             scope,
             walk,
-            &entries,
-            message,
-            queue_index,
-            current_track_id.as_deref(),
-            numbered,
-            hide_like,
+            FlatListParams {
+                entries: &entries,
+                empty_msg: message,
+                queue_index,
+                current_track_id: current_track_id.as_deref(),
+                numbered,
+                hide_like,
+            },
         )
     }
 
@@ -702,12 +848,14 @@ impl Widget for QueueList {
             cx,
             scope,
             walk,
-            &entries[visible],
-            message,
-            queue_index,
-            current_track_id.as_deref(),
-            true,
-            false,
+            FlatListParams {
+                entries: &entries[visible],
+                empty_msg: message,
+                queue_index,
+                current_track_id: current_track_id.as_deref(),
+                numbered: true,
+                hide_like: false,
+            },
         )
     }
 
@@ -1066,6 +1214,9 @@ mod tests {
             cover_url: None,
             is_liked: true,
             can_like: true,
+            source_badge: None,
+            alt_switch_action: None,
+            yt_versions_track: None,
             action: EntryAction::PlayTrackInList {
                 tracks: track,
                 index: 0,
@@ -1092,6 +1243,9 @@ mod tests {
             cover_url: None,
             is_liked: false,
             can_like: false,
+            source_badge: None,
+            alt_switch_action: None,
+            yt_versions_track: None,
             action: EntryAction::Folder("f1".into()),
         };
         let folder_narrow = project_flat_row(&folder, 320.0);
@@ -1115,6 +1269,9 @@ mod tests {
             cover_url: None,
             is_liked: false,
             can_like: true,
+            source_badge: None,
+            alt_switch_action: None,
+            yt_versions_track: None,
             action: EntryAction::PlayTrackInList {
                 tracks,
                 index: 1,
@@ -1131,6 +1288,9 @@ mod tests {
             cover_url: None,
             is_liked: false,
             can_like: true,
+            source_badge: None,
+            alt_switch_action: None,
+            yt_versions_track: None,
             action: EntryAction::JumpQueue {
                 index: 4,
                 revision: 9,
@@ -1199,6 +1359,9 @@ mod tests {
             cover_url: None,
             is_liked: false,
             can_like: true,
+            source_badge: None,
+            alt_switch_action: None,
+            yt_versions_track: None,
             action: EntryAction::PlayTrackInList { tracks, index: 0 },
         };
         for w in [320.0, 384.0, 412.0, 519.9] {
@@ -1213,5 +1376,147 @@ mod tests {
             assert!(p.show_meta, "width {w}");
             assert!(p.show_like && p.show_more);
         }
+    }
+
+    #[test]
+    fn project_flat_row_surfaces_yt_badges_switch_and_hybrid_playlists() {
+        let yt_track = sample_track("yt:vid1", "YT Song", "Artist");
+        let yt_tracks = Arc::new(vec![yt_track.clone()]);
+        let unified_entry = ListEntry {
+            title: "Song".into(),
+            subtitle: "Artist".into(),
+            meta: "3:05".into(),
+            is_ai: false,
+            cover_url: None,
+            is_liked: false,
+            can_like: true,
+            source_badge: Some("YM ⇄ YT".into()),
+            alt_switch_action: Some(crate::state::UiAction::YtSearchSwitchSource {
+                canonical_key: "artist::song".into(),
+            }),
+            yt_versions_track: Some(yt_track),
+            action: EntryAction::PlayTrackInList {
+                tracks: yt_tracks.clone(),
+                index: 0,
+            },
+        };
+        let proj_switch = project_flat_row(&unified_entry, 360.0);
+        assert!(proj_switch.show_source_switch);
+        assert!(proj_switch.source_badge.is_none());
+        assert!(proj_switch.show_more);
+
+        let yt_only = ListEntry {
+            title: "YT Song".into(),
+            subtitle: "Artist".into(),
+            meta: "3:05".into(),
+            is_ai: false,
+            cover_url: None,
+            is_liked: false,
+            can_like: false,
+            source_badge: None,
+            alt_switch_action: None,
+            yt_versions_track: None,
+            action: EntryAction::PlayTrackInList {
+                tracks: yt_tracks,
+                index: 0,
+            },
+        };
+        let proj_yt = project_flat_row(&yt_only, 360.0);
+        assert!(!proj_yt.show_source_switch);
+        assert_eq!(proj_yt.source_badge.as_deref(), Some("YT"));
+        assert!(!proj_yt.show_like);
+        assert!(proj_yt.show_more);
+
+        let hybrid_pl = ListEntry {
+            title: "Mix".into(),
+            subtitle: "5 треков".into(),
+            meta: String::new(),
+            is_ai: false,
+            cover_url: None,
+            is_liked: false,
+            can_like: false,
+            source_badge: None,
+            alt_switch_action: None,
+            yt_versions_track: None,
+            action: EntryAction::FiledPlaylist {
+                owner_uid: 0,
+                kind: 42,
+                title: "Mix".into(),
+            },
+        };
+        let proj_hybrid = project_flat_row(&hybrid_pl, 360.0);
+        assert_eq!(proj_hybrid.source_badge.as_deref(), Some("ГИБРИД"));
+
+        let ym_track = sample_track("12345", "Lossless Song", "Artist");
+        let ym_entry = ListEntry {
+            title: "Lossless Song".into(),
+            subtitle: "Artist".into(),
+            meta: "3:40".into(),
+            is_ai: false,
+            cover_url: None,
+            is_liked: true,
+            can_like: true,
+            source_badge: None,
+            alt_switch_action: None,
+            yt_versions_track: None,
+            action: EntryAction::PlayTrackInList {
+                tracks: Arc::new(vec![ym_track]),
+                index: 0,
+            },
+        };
+        let proj_ym_phone = project_flat_row(&ym_entry, 360.0);
+        assert!(!proj_ym_phone.show_meta);
+        assert_eq!(
+            super::resolve_flat_row_badge(
+                &ym_entry,
+                &proj_ym_phone,
+                false,
+                noctune_core::PlaybackOrigin::YmFlac,
+                true,
+                false,
+            ),
+            Some(("FLAC", true))
+        );
+
+        let queue_ym = ListEntry {
+            title: "Queue Song".into(),
+            subtitle: "Artist".into(),
+            meta: "2:50".into(),
+            is_ai: false,
+            cover_url: None,
+            is_liked: false,
+            can_like: true,
+            source_badge: None,
+            alt_switch_action: None,
+            yt_versions_track: None,
+            action: EntryAction::JumpQueue {
+                index: 0,
+                revision: 1,
+            },
+        };
+        let proj_q_phone = project_flat_row(&queue_ym, 360.0);
+        assert!(!proj_q_phone.show_meta);
+        assert_eq!(
+            super::resolve_flat_row_badge(
+                &queue_ym,
+                &proj_q_phone,
+                false,
+                noctune_core::PlaybackOrigin::YmFlac,
+                true,
+                false,
+            ),
+            Some(("FLAC", true))
+        );
+        assert_eq!(
+            super::resolve_flat_row_badge(
+                &queue_ym,
+                &proj_q_phone,
+                true,
+                noctune_core::PlaybackOrigin::YtUncut,
+                true,
+                false,
+            ),
+            Some(("YT UNCUT", false))
+        );
     }
 }

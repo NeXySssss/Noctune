@@ -40,6 +40,7 @@ noctune-cache = { path = "../noctune-cache" }
 noctune-connect-proto = { path = "../noctune-connect-proto" }
 noctune-core = { path = "../noctune-core" }
 noctune-os-media = { path = "../noctune-os-media" }
+noctune-ytmusic = { path = "../noctune-ytmusic" }
 makepad-widgets = { git = "https://github.com/makepad/makepad", rev = "15cf31c3a0f67f762acf7c382b8322554b6415d3", default-features = false, features = ["vector"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
@@ -48,3 +49,4 @@ ndk-context = "0.1"
 makepad-android-state = { git = "https://github.com/makepad/makepad", rev = "15cf31c3a0f67f762acf7c382b8322554b6415d3" }
 
 [lints]
+workspace = true

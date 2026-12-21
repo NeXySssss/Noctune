@@ -1,3 +1,4 @@
+use super::liquid_glass_views::lg_tabular_nums;
 use super::NoctuneApp;
 use crate::theme::{self};
 use crate::widgets::{
@@ -62,6 +63,9 @@ impl NoctuneApp {
             );
         }
 
+        let is_lg = self.is_liquid_glass();
+        let card_r = self.lg_card_radius(12.0);
+        let rta_r = self.lg_card_cover_radius(8.0);
         let fader_h = self.s(250.0);
         let scale_col = div()
             .h(px(fader_h))
@@ -72,6 +76,7 @@ impl NoctuneApp {
             .items_end()
             .text_xs()
             .text_color(theme::text_muted())
+            .when(is_lg, |d| d.font_features(lg_tabular_nums()))
             .child("+12")
             .child("+6")
             .child("0 dB")
@@ -115,6 +120,7 @@ impl NoctuneApp {
                             .rounded(px(4.))
                             .whitespace_nowrap()
                             .text_size(self.spx(10.0))
+                            .when(is_lg, |d| d.font_features(lg_tabular_nums()))
                             .font_weight(if active_band {
                                 FontWeight::BOLD
                             } else {
@@ -183,6 +189,7 @@ impl NoctuneApp {
                     .child(
                         div()
                             .text_size(self.spx(10.0))
+                            .when(is_lg, |d| d.font_features(lg_tabular_nums()))
                             .text_color(theme::text_secondary())
                             .child(label),
                     ),
@@ -318,7 +325,7 @@ impl NoctuneApp {
             .child(
                 div()
                     .p_4()
-                    .rounded(px(12.))
+                    .rounded(px(card_r))
                     .bg(theme::bg_card())
                     .flex()
                     .flex_col()
@@ -381,6 +388,7 @@ impl NoctuneApp {
                                     .font_weight(FontWeight::BOLD)
                                     .cursor_pointer()
                                     .text_color(theme::white())
+                                    .when(is_lg, |d| d.font_features(lg_tabular_nums()))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.confirm_reset_eq = false;
                                         if this.ui.settings.eq.preamp_db.abs() < 0.05 {
@@ -405,7 +413,7 @@ impl NoctuneApp {
             .child(
                 div()
                     .p_5()
-                    .rounded(px(12.))
+                    .rounded(px(card_r))
                     .bg(theme::bg_card())
                     .flex()
                     .flex_col()
@@ -416,7 +424,7 @@ impl NoctuneApp {
                                 .relative()
                                 .w_full()
                                 .h(px(54.))
-                                .rounded(px(8.))
+                                .rounded(px(rta_r))
                                 .bg(theme::bg_recessed())
                                 .overflow_hidden()
                                 .child(crate::visualizer::render_eq_rta(

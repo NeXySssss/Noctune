@@ -120,24 +120,29 @@ script_mod! {
                 press_pad := mod.widgets.TouchPad{ a11y_name: "Свернуть плеер" }
             }
             View{
-                width: Fill height: 24
+                width: Fill height: 48
                 padding: Inset{left: 4 right: 4}
                 align: Center
-                np_quality_pill := RoundedView{
-                    width: Fit height: 24
-                    padding: Inset{left: 10 right: 10}
-                    align: Center
-                    draw_bg.color: #x1d1d26
-                    draw_bg.border_radius: 6.0
-                    draw_bg.border_size: 1.0
-                    draw_bg.border_color: #x2c2c38
-                    np_quality_label := Label{
-                        width: Fit padding: 0
-                        max_lines: 1 text_overflow: Ellipsis
-                        text: "FLAC"
-                        draw_text.color: #xe4e4ec
-                        draw_text.text_style: theme.font_bold{font_size: 8.25}
+                clip_x: true
+                np_quality_pill := ClassicTabItem{
+                    width: Fit height: 48
+                    pill := RoundedView{
+                        width: Fit height: 24
+                        padding: Inset{left: 10 right: 10}
+                        align: Center
+                        draw_bg.color: #x1d1d26
+                        draw_bg.border_radius: 6.0
+                        draw_bg.border_size: 1.0
+                        draw_bg.border_color: #x2c2c38
+                        np_quality_label := Label{
+                            width: Fit padding: 0
+                            max_lines: 1 text_overflow: Ellipsis
+                            text: "FLAC"
+                            draw_text.color: #xe4e4ec
+                            draw_text.text_style: theme.font_bold{font_size: 8.25}
+                        }
                     }
+                    press_pad := mod.widgets.TouchPad{ width: Fill height: Fill a11y_name: "Источник и версии с YouTube" }
                 }
             }
             np_eq := ClassicGlassPill{
@@ -497,16 +502,23 @@ pub(crate) fn sync(
         };
         ui.label(cx, ids!(mini_current.mini_title))
             .set_text(cx, &mini_title);
-        let mini_artist = if state.connect.is_remote && !state.connect.active_device_name.is_empty() {
-            format!("На {} · {}", state.connect.active_device_name, tr.artist_names())
+        let artist_line = if st.current_playback_origin.is_youtube() {
+            format!("{} · {}", st.current_playback_origin.badge(), tr.artist_names())
+        } else if tr.is_youtube() {
+            format!("YT · {}", tr.artist_names())
         } else {
             tr.artist_names()
+        };
+        let mini_artist = if state.connect.is_remote && !state.connect.active_device_name.is_empty() {
+            format!("На {} · {artist_line}", state.connect.active_device_name)
+        } else {
+            artist_line
         };
         let mini_artist_lbl = ui.label(cx, ids!(mini_current.mini_artist));
         mini_artist_lbl.set_text(cx, &mini_artist);
         mini_artist_lbl.set_text_color(
             cx,
-            if state.connect.is_remote {
+            if state.connect.is_remote || st.current_playback_origin.is_youtube() || tr.is_youtube() {
                 state.palette.accent_primary
             } else {
                 state.palette.text_muted
@@ -545,39 +557,16 @@ pub(crate) fn sync(
         ui.view(cx, ids!(np_rep_off)).set_visible(cx, !rep_on);
         ui.view(cx, ids!(np_rep_on)).set_visible(cx, rep_on);
 
-        let unc_badge = st
-            .current_track_uncensor_badge
-            .as_deref()
-            .filter(|b| !b.trim().is_empty());
-        let is_local_unc = unc_badge.is_some_and(|b| b.eq_ignore_ascii_case("LOCAL"));
-        let base_qual = if st.quality_badge.is_empty() {
-            "Аудио".to_owned()
-        } else {
-            super::format_np_quality(&st.quality_badge)
-        };
-        let qual_display = match unc_badge {
-            Some(b) => {
-                let compact = crate::uncensor_ui::uncensor_compact_pill_tag(b);
-                if base_qual.eq_ignore_ascii_case(compact)
-                    || base_qual.eq_ignore_ascii_case("MANIFEST")
-                    || base_qual.eq_ignore_ascii_case("LOCAL")
-                {
-                    crate::uncensor_ui::uncensor_short_badge(b).to_owned()
-                } else {
-                    format!("{base_qual} · {compact}")
-                }
-            }
-            None => base_qual,
-        };
+        let (qual_display, is_mint, is_accent) = super::format_np_quality_pill(&st);
         ui.label(cx, ids!(np_quality_label))
             .set_text(cx, &qual_display);
         let src_lbl = ui.label(cx, ids!(np_source_label));
         src_lbl.set_text(cx, &super::format_np_source(&st, saved));
         src_lbl.set_text_color(
             cx,
-            if is_local_unc {
+            if is_mint && st.current_track_uncensor_badge.is_some() {
                 state.palette.mint
-            } else if unc_badge.is_some() {
+            } else if is_accent {
                 state.palette.accent_primary
             } else {
                 state.palette.text_muted
@@ -683,7 +672,7 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
 
     tint_with_border(
         cx,
-        ui.widget(cx, ids!(np_quality_pill)),
+        ui.widget(cx, ids!(np_quality_pill.pill)),
         palette.bg_card,
         palette.border_subtle,
     );

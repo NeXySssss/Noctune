@@ -4,10 +4,15 @@ use noctune_cache::{
     ConnectConfig, ConnectRelayMode, ConnectSecretsBlob, RepeatMode,
 };
 use noctune_connect_proto::{
-    ClockState, ClockSyncAction, DeviceIdentity, PlaybackClock, PubKey32, RoomIdentity,
-    WireMessage, parse_connect_pairing_uri, sign_room_assignment_with_key,
+    ClockState, ClockSyncAction, CompactTrackMeta, DeviceIdentity, DeviceKind, PlaybackClock,
+    PlaybackOriginWire, PubKey32, RoomIdentity, TrackSourceWire, WireMessage, YtGatewayInfo,
+    parse_connect_pairing_uri, sign_room_assignment_with_key,
 };
-use noctune_core::{CoreNotification, PlaybackTarget, PlayerCore, TrackPlaceholderExt};
+use noctune_core::{
+    ConnectLocalState, CoreNotification, PlaybackOrigin, PlaybackTarget, PlayerCore,
+    TrackPlaceholderExt,
+};
+use noctune_ytmusic::YtTransportStatus;
 use noctune_relay::{RelayConfig, RelayHandle, spawn_relay};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -1589,6 +1594,374 @@ async fn e2e_clocksync_and_offline_a_mywave_transfer_projects_clock_without_clob
         assert!(sb.wave_incognito);
         assert!(sb.wave_ai_reduced);
     }
+
+    relay.shutdown().await;
+}
+
+#[tokio::test]
+async fn connect_v2_device_presence_gateway_reannounce_prune_and_no_lease_pollution() {
+    let tmp = TempDirGuard::new("noctune-connect-v2-gw");
+    let dir_a = tmp.path.join("a");
+    let dir_b = tmp.path.join("b");
+    let dir_c = tmp.path.join("c");
+    let wav_b = tmp.path.join("b_local.wav");
+    write_test_wav(&wav_b, 15, 293.66);
+
+    let relay = spawn_relay(relay_cfg()).await.unwrap();
+    let room = RoomIdentity::generate().expect("room gen");
+
+    let (core_a, _rx_a) = spawn_isolated_core(
+        "GwHostA",
+        &dir_a,
+        relay.http_url(),
+        Some(relay.relay_pk()),
+        true,
+        Some(*room.room_secret()),
+    )
+    .await;
+    wait_until(Duration::from_secs(5), "GwHostA connected", || {
+        core_a.connect_snapshot().connected
+    })
+    .await;
+
+    let (core_b, mut rx_b) = spawn_isolated_core(
+        "PeerB",
+        &dir_b,
+        relay.http_url(),
+        Some(relay.relay_pk()),
+        false,
+        None,
+    )
+    .await;
+    core_a.connect_create_spake2_code();
+    wait_until(Duration::from_secs(5), "GwHostA spake2 code", || {
+        core_a.connect_snapshot().spake2_code.is_some()
+    })
+    .await;
+    let code_b = core_a
+        .connect_snapshot()
+        .spake2_code
+        .expect("spake2 code for B");
+    core_b.connect_join_spake2_code(code_b);
+
+    wait_until(Duration::from_secs(8), "GwHostA & PeerB connected", || {
+        let sa = core_a.connect_snapshot();
+        let sb = core_b.connect_snapshot();
+        sa.connected
+            && sb.connected
+            && sa.room_id.is_some()
+            && sa.room_id == sb.room_id
+            && sa.devices.iter().filter(|d| d.online).count() == 2
+            && sb.devices.iter().filter(|d| d.online).count() == 2
+    })
+    .await;
+
+    // GroupKey must be synchronized from ConnectEngine to YtService on both peers.
+    wait_until(Duration::from_secs(3), "GroupKey synced to YtService", || {
+        let gk_a = core_a.connect_engine().current_group_key();
+        let gk_b = core_b.connect_engine().current_group_key();
+        gk_a.is_some()
+            && gk_a == gk_b
+            && core_a.yt_service().group_key() == gk_a
+            && core_b.yt_service().group_key() == gk_b
+    })
+    .await;
+
+    // Put PeerB in active local playback BEFORE UpdateDevicePresence arrives so we can
+    // prove UpdateDevicePresence NEVER steals ownership or calls ExecuteRemoteCommand.
+    core_b.state.write().settings.modules.local_audio_overrides.insert(
+        "b_local".to_string(),
+        wav_b.to_string_lossy().to_string(),
+    );
+    core_b
+        .play_queue(vec![make_track("b_local", "PeerB Local Track", 15_000)], 0, true)
+        .await;
+    wait_until(Duration::from_secs(5), "PeerB active local owner", || {
+        core_b.playback_target().is_local() && core_b.state.read().is_playing
+    })
+    .await;
+
+    // Drain prior notifications before UpdateDevicePresence arrives so we can observe
+    // ConnectUpdated + YtStatusUpdated triggered by GwHostA's presence announcement.
+    while rx_b.try_recv().is_ok() {}
+    let id_b = core_b.connect_engine().self_device_id().to_string();
+
+    // Start a REAL YtLanGatewayServer on GwHostA bound under GroupKey.
+    let gk_a = core_a
+        .connect_engine()
+        .current_group_key()
+        .expect("GroupKey present on GwHostA");
+    let addrs = core_a
+        .yt_service()
+        .start_or_update_lan_gateway(true, 0, None, Some(gk_a))
+        .await
+        .expect("start_or_update_lan_gateway")
+        .expect("gateway addrs");
+    assert!(!addrs.is_empty(), "gateway must bind at least one LAN addr");
+
+    let id_a = core_a.connect_engine().self_device_id().to_string();
+    wait_until(Duration::from_secs(5), "PeerB discovered GwHostA yt_gateway", || {
+        core_b
+            .connect_snapshot()
+            .devices
+            .iter()
+            .find(|d| d.device_id == id_a)
+            .and_then(|d| d.yt_gateway.as_ref())
+            .is_some_and(|gw| gw.healthy && !gw.lan_addrs.is_empty())
+    })
+    .await;
+
+    // Verify ConnectEngine updated ConnectUpdated and YtStatusUpdated automatically
+    // without interrupting PeerB's active local playback or AP Soft Lease!
+    let mut saw_connect_updated = false;
+    let mut saw_yt_lan_status = false;
+    let notif_deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < notif_deadline && !(saw_connect_updated && saw_yt_lan_status) {
+        match tokio::time::timeout(Duration::from_millis(250), rx_b.recv()).await {
+            Ok(Some(CoreNotification::ConnectUpdated(snap))) => {
+                if snap
+                    .devices
+                    .iter()
+                    .find(|d| d.device_id == id_a)
+                    .and_then(|d| d.yt_gateway.as_ref())
+                    .is_some_and(|gw| gw.healthy && !gw.lan_addrs.is_empty())
+                {
+                    saw_connect_updated = true;
+                }
+            }
+            Ok(Some(CoreNotification::YtStatusUpdated {
+                status: YtTransportStatus::LanGateway { device_id, .. },
+                ..
+            })) if device_id == id_a => {
+                saw_yt_lan_status = true;
+            }
+            Ok(Some(_)) => {}
+            _ => {}
+        }
+    }
+    assert!(saw_connect_updated, "PeerB must emit ConnectUpdated with GwHostA yt_gateway");
+    assert!(
+        saw_yt_lan_status,
+        "PeerB must automatically emit YtStatusUpdated::LanGateway on DevicePresenceUpdated"
+    );
+    assert_eq!(
+        core_b.connect_snapshot().active_device_id.as_deref(),
+        Some(id_b.as_str()),
+        "UpdateDevicePresence must never disturb PeerB's active device ownership"
+    );
+    assert!(
+        core_b.playback_target().is_local() && core_b.state.read().is_playing,
+        "UpdateDevicePresence must never pollute AP Soft Lease or pause PeerB"
+    );
+
+    // PeerB's YtService must probe GwHostA's real LAN gateway and enter LanGateway status!
+    let yt_status = core_b.yt_service().check_connectivity().await;
+    assert!(
+        matches!(
+            yt_status,
+            YtTransportStatus::LanGateway { ref device_id, .. } if device_id == &id_a
+        ),
+        "expected PeerB YtTransportStatus::LanGateway pointing at GwHostA, got {yt_status:?}"
+    );
+
+    // Now test automatic re-announcement of GwHostA's real Desktop yt_gateway on late peer join (PeerC).
+    let expected_gw = YtGatewayInfo {
+        lan_addrs: addrs.clone(),
+        healthy: true,
+        egress: core_a
+            .yt_service()
+            .gateway_info(DeviceKind::Desktop)
+            .expect("GwHostA gateway_info")
+            .egress,
+        device_kind: DeviceKind::Desktop,
+    };
+
+    let (core_c, _rx_c) = spawn_isolated_core(
+        "LatePeerC",
+        &dir_c,
+        relay.http_url(),
+        Some(relay.relay_pk()),
+        false,
+        None,
+    )
+    .await;
+    core_a.connect_create_spake2_code();
+    wait_until(Duration::from_secs(5), "spake2 code for LatePeerC", || {
+        core_a.connect_snapshot().spake2_code.is_some()
+    })
+    .await;
+    let code_c = core_a
+        .connect_snapshot()
+        .spake2_code
+        .expect("spake2 code for C");
+    core_c.connect_join_spake2_code(code_c);
+
+    wait_until(
+        Duration::from_secs(8),
+        "LatePeerC received re-announced yt_gateway automatically on join",
+        || {
+            let sc = core_c.connect_snapshot();
+            sc.connected
+                && sc.devices.iter().filter(|d| d.online).count() == 3
+                && sc
+                    .devices
+                    .iter()
+                    .find(|d| d.device_id == id_a)
+                    .and_then(|d| d.yt_gateway.as_ref())
+                    == Some(&expected_gw)
+        },
+    )
+    .await;
+
+    // Disconnect GwHostA -> PeerB & LatePeerC must immediately prune GwHostA's yt_gateway!
+    let mut off_cfg = core_a.connect_config();
+    off_cfg.enabled = false;
+    core_a.connect_set_config(off_cfg);
+
+    wait_until(
+        Duration::from_secs(5),
+        "PeerB and LatePeerC pruned disconnected GwHostA yt_gateway",
+        || {
+            let pruned_b = core_b
+                .connect_snapshot()
+                .devices
+                .iter()
+                .find(|d| d.device_id == id_a)
+                .is_some_and(|d| !d.online && d.yt_gateway.is_none());
+            let pruned_c = core_c
+                .connect_snapshot()
+                .devices
+                .iter()
+                .find(|d| d.device_id == id_a)
+                .is_some_and(|d| !d.online && d.yt_gateway.is_none());
+            pruned_b && pruned_c
+        },
+    )
+    .await;
+
+    core_a.yt_service().stop_lan_gateway().await;
+    relay.shutdown().await;
+}
+
+#[tokio::test]
+async fn connect_v2_hybrid_queue_sync_youtube_source_and_origin() {
+    let tmp = TempDirGuard::new("noctune-connect-v2-hybrid");
+    let dir_a = tmp.path.join("a");
+    let dir_b = tmp.path.join("b");
+    let wav_yt = tmp.path.join("yt_uncut.wav");
+    let wav_fb = tmp.path.join("ym_fallback.wav");
+    write_test_wav(&wav_yt, 12, 349.23);
+    write_test_wav(&wav_fb, 12, 440.0);
+
+    let relay = spawn_relay(relay_cfg()).await.unwrap();
+    let room = RoomIdentity::generate().expect("room gen");
+
+    let (core_a, _rx_a) = spawn_isolated_core(
+        "HybridA",
+        &dir_a,
+        relay.http_url(),
+        Some(relay.relay_pk()),
+        true,
+        Some(*room.room_secret()),
+    )
+    .await;
+    wait_until(Duration::from_secs(5), "HybridA connected", || {
+        core_a.connect_snapshot().connected
+    })
+    .await;
+
+    let (core_b, _rx_b) = spawn_isolated_core(
+        "HybridB",
+        &dir_b,
+        relay.http_url(),
+        Some(relay.relay_pk()),
+        false,
+        None,
+    )
+    .await;
+    core_a.connect_create_spake2_code();
+    wait_until(Duration::from_secs(5), "HybridA spake2 code", || {
+        core_a.connect_snapshot().spake2_code.is_some()
+    })
+    .await;
+    let code = core_a
+        .connect_snapshot()
+        .spake2_code
+        .expect("spake2 code present");
+    core_b.connect_join_spake2_code(code);
+
+    wait_until(Duration::from_secs(8), "HybridA & HybridB paired", || {
+        let sa = core_a.connect_snapshot();
+        let sb = core_b.connect_snapshot();
+        sa.connected
+            && sb.connected
+            && sa.room_id == sb.room_id
+            && sa.devices.iter().filter(|d| d.online).count() == 2
+            && sb.devices.iter().filter(|d| d.online).count() == 2
+    })
+    .await;
+
+    {
+        let mut st_a = core_a.state.write();
+        st_a.settings.modules.local_audio_overrides.insert(
+            "yt:dQw4w9WgXcQ".to_string(),
+            wav_yt.to_string_lossy().to_string(),
+        );
+        st_a.settings.modules.local_audio_overrides.insert(
+            "998877".to_string(),
+            wav_fb.to_string_lossy().to_string(),
+        );
+    }
+
+    let yt_track = make_track("yt:dQw4w9WgXcQ", "YT Uncut Song", 180_000);
+    let ym_track = make_track("998877", "YM Fallback Song", 195_000);
+    core_a
+        .play_queue(vec![yt_track, ym_track], 0, true)
+        .await;
+
+    wait_until(Duration::from_secs(5), "HybridB synced hybrid queue", || {
+        let sb = core_b.state.read();
+        core_b.playback_target().is_remote()
+            && sb.queue.len() == 2
+            && sb.queue[0].id == "yt:dQw4w9WgXcQ"
+            && sb.queue[0].is_youtube()
+            && sb.queue[1].id == "998877"
+            && !sb.queue[1].is_youtube()
+            && sb.current_track.as_ref().map(|t| t.id.as_str()) == Some("yt:dQw4w9WgXcQ")
+    })
+    .await;
+
+    // Publish ConnectLocalState with explicit YtFallback PlaybackOriginWire and
+    // TrackSourceWire::YouTube over the real E2E relay channel.
+    let fb_compact = CompactTrackMeta {
+        id: "998877".to_string(),
+        title: "YM Fallback Song".to_string(),
+        duration_ms: 195_000,
+        available: true,
+        canonical_track_id: "998877".to_string(),
+        source: Some(TrackSourceWire::YouTube {
+            video_id: "fbVid123456".to_string(),
+        }),
+        yt_video_id: Some("fbVid123456".to_string()),
+        playback_origin: Some(PlaybackOriginWire::YtFallback),
+        ..Default::default()
+    };
+    let active_item_id = core_a.state.read().queue_item_ids.get(1).copied();
+    core_a.connect_engine().update_local_state(ConnectLocalState {
+        is_playing: true,
+        position_ms: 12_000,
+        queue_rev: core_a.state.read().queue_revision,
+        active_item_id,
+        current_track: Some(fb_compact),
+        ..Default::default()
+    });
+
+    wait_until(Duration::from_secs(4), "HybridB mirrored YtFallback origin", || {
+        let sb = core_b.state.read();
+        sb.current_track.as_ref().map(|t| t.id.as_str()) == Some("998877")
+            && sb.current_playback_origin == PlaybackOrigin::YtFallback
+    })
+    .await;
 
     relay.shutdown().await;
 }
