@@ -4,7 +4,9 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 /// Default official Noctune Connect coordinator / relay endpoint.
-pub const DEFAULT_COORDINATOR_URL: &str = "https://connect.noctune.app";
+pub const DEFAULT_COORDINATOR_URL: &str = "https://noctune.advansednx.ru";
+
+const LEGACY_PLACEHOLDER_COORDINATOR_URL: &str = "https://connect.noctune.app";
 
 /// User-facing fallback status message when the official relay is unreachable or not deployed.
 pub const OFFICIAL_UNAVAILABLE_ERROR_RU: &str = "Официальный relay недоступен — укажите свой сервер";
@@ -149,8 +151,11 @@ impl ConnectConfig {
     }
 
     fn sanitize(&mut self) {
-        self.coordinator_url = normalize_relay_http_base(&self.coordinator_url)
-            .unwrap_or_else(|| DEFAULT_COORDINATOR_URL.to_string());
+        let normalized_coord = normalize_relay_http_base(&self.coordinator_url);
+        self.coordinator_url = match normalized_coord {
+            Some(url) if url != LEGACY_PLACEHOLDER_COORDINATOR_URL => url,
+            _ => DEFAULT_COORDINATOR_URL.to_string(),
+        };
         self.private_relay_url = self.private_relay_url.trim().to_string();
         self.pinned_relay_pk = self
             .pinned_relay_pk
