@@ -985,16 +985,18 @@ mod macos_keychain {
             return false;
         };
 
-        let Some(query) = cf_dict(unsafe {
-            &[
+        let query_pairs = unsafe {
+            [
                 (kSecClass, kSecClassGenericPassword),
                 (kSecAttrService, svc.0),
                 (kSecAttrAccount, acct.0),
             ]
-        }) else {
+        };
+        let Some(query) = cf_dict(&query_pairs) else {
             return false;
         };
-        let Some(update) = cf_dict(unsafe { &[(kSecValueData, data.0)] }) else {
+        let update_pairs = unsafe { [(kSecValueData, data.0)] };
+        let Some(update) = cf_dict(&update_pairs) else {
             return false;
         };
 
@@ -1007,14 +1009,15 @@ mod macos_keychain {
             return false;
         }
 
-        let Some(attrs) = cf_dict(unsafe {
-            &[
+        let attrs_pairs = unsafe {
+            [
                 (kSecClass, kSecClassGenericPassword),
                 (kSecAttrService, svc.0),
                 (kSecAttrAccount, acct.0),
                 (kSecValueData, data.0),
             ]
-        }) else {
+        };
+        let Some(attrs) = cf_dict(&attrs_pairs) else {
             return false;
         };
 
@@ -1033,15 +1036,16 @@ mod macos_keychain {
     pub fn load() -> Option<Zeroizing<Vec<u8>>> {
         let svc = cf_string(KEYCHAIN_SERVICE)?;
         let acct = cf_string(KEYCHAIN_ACCOUNT)?;
-        let query = cf_dict(unsafe {
-            &[
+        let query_pairs = unsafe {
+            [
                 (kSecClass, kSecClassGenericPassword),
                 (kSecAttrService, svc.0),
                 (kSecAttrAccount, acct.0),
                 (kSecReturnData, kCFBooleanTrue),
                 (kSecMatchLimit, kSecMatchLimitOne),
             ]
-        })?;
+        };
+        let query = cf_dict(&query_pairs)?;
 
         let mut result: CFTypeRef = std::ptr::null();
         let status = unsafe { SecItemCopyMatching(query.0, &raw mut result) };
@@ -1078,13 +1082,14 @@ mod macos_keychain {
         let Some(acct) = cf_string(KEYCHAIN_ACCOUNT) else {
             return;
         };
-        let Some(query) = cf_dict(unsafe {
-            &[
+        let query_pairs = unsafe {
+            [
                 (kSecClass, kSecClassGenericPassword),
                 (kSecAttrService, svc.0),
                 (kSecAttrAccount, acct.0),
             ]
-        }) else {
+        };
+        let Some(query) = cf_dict(&query_pairs) else {
             return;
         };
         let _ = unsafe { SecItemDelete(query.0) };
