@@ -7,7 +7,19 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 pub const GITHUB_REPO: &str = "NeXySssss/Noctune";
-pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+const fn resolve_current_version(
+    override_ver: Option<&'static str>,
+    pkg_ver: &'static str,
+) -> &'static str {
+    match override_ver {
+        Some(v) if !v.is_empty() => v,
+        _ => pkg_ver,
+    }
+}
+
+pub const CURRENT_VERSION: &str =
+    resolve_current_version(option_env!("NOCTUNE_RELEASE_VERSION"), env!("CARGO_PKG_VERSION"));
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpdateInfo {
@@ -599,6 +611,13 @@ mod tests {
             browser_download_url: format!("https://example.invalid/{name}"),
             size: 1234,
         }
+    }
+
+    #[test]
+    fn resolve_current_version_prefers_non_empty_release_override() {
+        assert_eq!(resolve_current_version(Some("0.8.5"), "0.8.4"), "0.8.5");
+        assert_eq!(resolve_current_version(Some(""), "0.8.4"), "0.8.4");
+        assert_eq!(resolve_current_version(None, "0.8.4"), "0.8.4");
     }
 
     #[test]
