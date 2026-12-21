@@ -2406,19 +2406,21 @@ impl NoctuneApp {
                 _ => {}
             }
         }
-        // Alt+Left / Alt+Right browser-style history navigation (only outside Auth/modals/inputs)
-        if ks.modifiers.alt
-            && !cmd
-            && !self.auth_required
+        // Alt+Left / Alt+Right and macOS Cmd+[ / Cmd+] browser-style history navigation
+        let can_nav_keys = !self.auth_required
             && self.active_field == ActiveField::None
             && self.input_modal.is_none()
-            && self.playlist_picker_track.is_none()
-        {
-            if key == "left" {
+            && self.playlist_picker_track.is_none();
+        if can_nav_keys {
+            let nav_back = (ks.modifiers.alt && !cmd && key == "left")
+                || (cmd && !ks.modifiers.alt && (key == "[" || key == "х"));
+            let nav_forward = (ks.modifiers.alt && !cmd && key == "right")
+                || (cmd && !ks.modifiers.alt && (key == "]" || key == "ъ"));
+            if nav_back {
                 self.go_back(cx);
                 return;
             }
-            if key == "right" {
+            if nav_forward {
                 self.go_forward(cx);
                 return;
             }

@@ -135,6 +135,7 @@ pub struct NoctuneApp {
     page: Page,
     back_stack: Vec<HistoryEntry>,
     forward_stack: Vec<HistoryEntry>,
+    trackpad_nav: TrackpadNavGesture,
     right_open: bool,
     right_tab: RightTab,
     right_scroll_offsets: HashMap<RightTab, f32>,
@@ -447,6 +448,7 @@ impl NoctuneApp {
             page: Page::Home,
             back_stack: Vec::new(),
             forward_stack: Vec::new(),
+            trackpad_nav: TrackpadNavGesture::new(),
             right_open: true,
             right_tab: RightTab::NowPlaying,
             right_scroll_offsets: HashMap::new(),
@@ -2269,7 +2271,7 @@ impl NoctuneApp {
         for shelf in &mut self.home_shelf_scrolls {
             scrolled |= shelf.tick(dt);
         }
-        if scrolled {
+        if scrolled || self.trackpad_nav.expire_stale(Instant::now()) {
             animating = true;
         }
 
@@ -2552,6 +2554,46 @@ impl Render for NoctuneApp {
                 MouseButton::Navigate(NavigationDirection::Forward),
                 cx.listener(|this, _, _, cx| this.go_forward(cx)),
             )
+            // Two-finger horizontal trackpad swipe Back / Forward (macOS & precision touchpads)
+            .on_scroll(cx.listener(|this, ev: &gpui::ScrollEvent, _, cx| {
+                if this.auth_required
+                    || this.input_modal.is_some()
+                    || this.playlist_picker_track.is_some()
+                    || this.power_bar_open
+                    || this.context_menu.is_some()
+                    || this.lib_context_menu.is_some()
+                    || this.artist_context_menu.is_some()
+                    || this.folder_context_menu.is_some()
+                    || this.folder_popover.is_some()
+                {
+                    this.trackpad_nav.reset();
+                    return;
+                }
+                let can_back = this.fullscreen || !this.back_stack.is_empty();
+                let can_forward = !this.fullscreen && !this.forward_stack.is_empty();
+                let prev_ind = this.trackpad_nav.indicator(can_back, can_forward);
+                match this.trackpad_nav.on_scroll(ev, can_back, can_forward) {
+                    TrackpadNavAction::Back => {
+                        if this.fullscreen {
+                            this.fullscreen = false;
+                            cx.notify();
+                        } else {
+                            this.go_back(cx);
+                        }
+                        cx.stop_propagation();
+                    }
+                    TrackpadNavAction::Forward => {
+                        this.go_forward(cx);
+                        cx.stop_propagation();
+                    }
+                    TrackpadNavAction::None => {
+                        let new_ind = this.trackpad_nav.indicator(can_back, can_forward);
+                        if prev_ind != new_ind {
+                            cx.notify();
+                        }
+                    }
+                }
+            }))
             // Global mouse move & mouse up for smooth panel resizing
             .on_mouse_move(cx.listener(|this, ev: &gpui::MouseMoveEvent, _, cx| {
                 if let Some(drag) = this.dragging_resize {
@@ -3061,6 +3103,57 @@ impl Render for NoctuneApp {
                 d.child(self.render_power_bar(cx))
             })
             .when_some(self.render_update_banner(cx), |d, banner| d.child(banner))
+            .when_some(
+                self.trackpad_nav
+                    .indicator(
+                        self.fullscreen || !self.back_stack.is_empty(),
+                        !self.fullscreen && !self.forward_stack.is_empty(),
+                    ),
+                |d, (is_back, progress)| {
+                    let ready = progress >= 0.85;
+                    let slide_px = -18.0 + 36.0 * progress;
+                    let badge = div()
+                        .w(px(44.0))
+                        .h(px(44.0))
+                        .rounded_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .border_1()
+                        .border_color(if ready {
+                            theme::accent_gold()
+                        } else {
+                            theme::hairline()
+                        })
+                        .bg(if ready {
+                            theme::accent_gold()
+                        } else {
+                            rgba(0x141418e6).into()
+                        })
+                        .text_color(if ready {
+                            theme::text_on_accent()
+                        } else {
+                            theme::white()
+                        })
+                        .text_2xl()
+                        .font_weight(FontWeight::BOLD)
+                        .opacity((0.35 + 0.65 * progress).clamp(0.0, 1.0))
+                        .child(if is_back { "‹" } else { "›" });
+                    let anchor = div()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .flex()
+                        .items_center()
+                        .child(badge);
+                    let positioned = if is_back {
+                        anchor.left(px(slide_px))
+                    } else {
+                        anchor.right(px(slide_px))
+                    };
+                    d.child(positioned)
+                },
+            )
             .when_some(self.toast_text.clone(), |d, msg| {
                 d.child(render_toast_banner(toast_bottom, msg, cx))
             });

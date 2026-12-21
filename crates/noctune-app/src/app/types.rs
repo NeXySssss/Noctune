@@ -421,11 +421,11 @@ impl SmoothScroll {
     }
 
     pub(super) fn on_wheel(&mut self, ev: &gpui::ScrollEvent) -> bool {
-        let dy = match ev.delta {
-            gpui::ScrollDelta::Lines(d) => d.y * 68.0,
-            gpui::ScrollDelta::Pixels(p) => f32::from(p.y),
+        let (dx, dy) = match ev.delta {
+            gpui::ScrollDelta::Lines(d) => (d.x * 68.0, d.y * 68.0),
+            gpui::ScrollDelta::Pixels(p) => (f32::from(p.x), f32::from(p.y)),
         };
-        if dy.abs() < 0.05 {
+        if dy.abs() < 0.05 || (ev.delta.precise() && dx.abs() > dy.abs() * 1.25) {
             return false;
         }
         let max_y = f32::from(self.handle.max_offset().y).max(0.0);
@@ -587,6 +587,238 @@ impl std::ops::Deref for SmoothScrollX {
     }
 }
 
+const TRACKPAD_NAV_COMMIT_PX: f32 = 76.0;
+const TRACKPAD_NAV_FLICK_PX: f32 = 48.0;
+const TRACKPAD_NAV_INDICATOR_START_PX: f32 = 14.0;
+const TRACKPAD_NAV_RATIO: f32 = 1.6;
+const TRACKPAD_NAV_MOMENTUM_MS: u64 = 350;
+const TRACKPAD_NAV_COOLDOWN_MS: u64 = 380;
+const TRACKPAD_NAV_HORIZ_SUPPRESS_MS: u64 = 350;
+const TRACKPAD_NAV_IMPLICIT_GAP_MS: u64 = 180;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TrackpadNavAction {
+    None,
+    Back,
+    Forward,
+}
+
+/// Two-finger horizontal trackpad swipe recognizer for browser-style Back/Forward navigation.
+/// Filters out macOS post-lift momentum coasting, vertical scrolling wobble, and horizontal
+/// carousel / EQ fader scrolls.
+pub(super) struct TrackpadNavGesture {
+    accum_x: f32,
+    accum_y: f32,
+    in_gesture: bool,
+    triggered_in_gesture: bool,
+    last_event_at: Option<std::time::Instant>,
+    momentum_lock_until: Option<std::time::Instant>,
+    cooldown_until: Option<std::time::Instant>,
+    last_horiz_scroll_at: Option<std::time::Instant>,
+}
+
+impl TrackpadNavGesture {
+    pub(super) fn new() -> Self {
+        Self {
+            accum_x: 0.0,
+            accum_y: 0.0,
+            in_gesture: false,
+            triggered_in_gesture: false,
+            last_event_at: None,
+            momentum_lock_until: None,
+            cooldown_until: None,
+            last_horiz_scroll_at: None,
+        }
+    }
+
+    pub(super) fn note_horizontal_scroll(&mut self) {
+        self.last_horiz_scroll_at = Some(std::time::Instant::now());
+        self.reset();
+    }
+
+    pub(super) fn reset(&mut self) {
+        self.accum_x = 0.0;
+        self.accum_y = 0.0;
+        self.in_gesture = false;
+        self.triggered_in_gesture = false;
+    }
+
+    pub(super) fn on_scroll(
+        &mut self,
+        ev: &gpui::ScrollEvent,
+        can_back: bool,
+        can_forward: bool,
+    ) -> TrackpadNavAction {
+        let (dx, dy) = match ev.delta {
+            gpui::ScrollDelta::Pixels(p) => (f32::from(p.x), f32::from(p.y)),
+            gpui::ScrollDelta::Lines(d) => (d.x * 68.0, d.y * 68.0),
+        };
+        self.on_scroll_at(
+            dx,
+            dy,
+            ev.delta.precise(),
+            ev.touch_phase,
+            can_back,
+            can_forward,
+            std::time::Instant::now(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn on_scroll_at(
+        &mut self,
+        dx: f32,
+        dy: f32,
+        precise: bool,
+        phase: gpui::TouchPhase,
+        can_back: bool,
+        can_forward: bool,
+        now: std::time::Instant,
+    ) -> TrackpadNavAction {
+        use std::time::Duration;
+        if !precise {
+            return TrackpadNavAction::None;
+        }
+        if self
+            .last_horiz_scroll_at
+            .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(TRACKPAD_NAV_HORIZ_SUPPRESS_MS))
+        {
+            self.reset();
+            return TrackpadNavAction::None;
+        }
+        match phase {
+            gpui::TouchPhase::Started => {
+                self.momentum_lock_until = None;
+                self.accum_x = 0.0;
+                self.accum_y = 0.0;
+                self.in_gesture = true;
+                self.triggered_in_gesture = false;
+                self.last_event_at = Some(now);
+                TrackpadNavAction::None
+            }
+            gpui::TouchPhase::Cancelled => {
+                self.reset();
+                self.momentum_lock_until = Some(now + Duration::from_millis(TRACKPAD_NAV_MOMENTUM_MS));
+                TrackpadNavAction::None
+            }
+            gpui::TouchPhase::Ended => {
+                let cooldown_ok = self.cooldown_until.is_none_or(|t| now >= t);
+                let action = if !self.triggered_in_gesture
+                    && cooldown_ok
+                    && self.accum_x.abs() >= TRACKPAD_NAV_FLICK_PX
+                    && self.accum_x.abs() >= self.accum_y.abs() * TRACKPAD_NAV_RATIO
+                {
+                    if self.accum_x > 0.0 && can_back {
+                        TrackpadNavAction::Back
+                    } else if self.accum_x < 0.0 && can_forward {
+                        TrackpadNavAction::Forward
+                    } else {
+                        TrackpadNavAction::None
+                    }
+                } else {
+                    TrackpadNavAction::None
+                };
+                if action != TrackpadNavAction::None {
+                    self.cooldown_until = Some(now + Duration::from_millis(TRACKPAD_NAV_COOLDOWN_MS));
+                }
+                self.reset();
+                self.momentum_lock_until = Some(now + Duration::from_millis(TRACKPAD_NAV_MOMENTUM_MS));
+                action
+            }
+            gpui::TouchPhase::Moved => {
+                if self.momentum_lock_until.is_some_and(|t| now < t) {
+                    return TrackpadNavAction::None;
+                }
+                if !self.in_gesture {
+                    if self
+                        .last_event_at
+                        .is_none_or(|t| now.saturating_duration_since(t) > Duration::from_millis(TRACKPAD_NAV_IMPLICIT_GAP_MS))
+                    {
+                        self.accum_x = 0.0;
+                        self.accum_y = 0.0;
+                        self.triggered_in_gesture = false;
+                    }
+                    self.in_gesture = true;
+                }
+                self.last_event_at = Some(now);
+                if self.triggered_in_gesture || self.cooldown_until.is_some_and(|t| now < t) {
+                    return TrackpadNavAction::None;
+                }
+                self.accum_x += dx;
+                self.accum_y += dy;
+                if self.accum_x.abs() >= TRACKPAD_NAV_COMMIT_PX
+                    && self.accum_x.abs() >= self.accum_y.abs() * TRACKPAD_NAV_RATIO
+                {
+                    if self.accum_x > 0.0 && can_back {
+                        self.triggered_in_gesture = true;
+                        self.cooldown_until =
+                            Some(now + Duration::from_millis(TRACKPAD_NAV_COOLDOWN_MS));
+                        self.accum_x = 0.0;
+                        self.accum_y = 0.0;
+                        return TrackpadNavAction::Back;
+                    }
+                    if self.accum_x < 0.0 && can_forward {
+                        self.triggered_in_gesture = true;
+                        self.cooldown_until =
+                            Some(now + Duration::from_millis(TRACKPAD_NAV_COOLDOWN_MS));
+                        self.accum_x = 0.0;
+                        self.accum_y = 0.0;
+                        return TrackpadNavAction::Forward;
+                    }
+                }
+                TrackpadNavAction::None
+            }
+        }
+    }
+
+    pub(super) fn indicator(&self, can_back: bool, can_forward: bool) -> Option<(bool, f32)> {
+        self.indicator_at(can_back, can_forward, std::time::Instant::now())
+    }
+
+    pub(super) fn indicator_at(
+        &self,
+        can_back: bool,
+        can_forward: bool,
+        now: std::time::Instant,
+    ) -> Option<(bool, f32)> {
+        if !self.in_gesture || self.triggered_in_gesture {
+            return None;
+        }
+        if self
+            .last_event_at
+            .is_some_and(|t| now.saturating_duration_since(t) > std::time::Duration::from_millis(220))
+        {
+            return None;
+        }
+        if self.accum_x.abs() < TRACKPAD_NAV_INDICATOR_START_PX
+            || self.accum_x.abs() < self.accum_y.abs() * 1.5
+        {
+            return None;
+        }
+        if self.accum_x > 0.0 && can_back {
+            Some((true, (self.accum_x / TRACKPAD_NAV_COMMIT_PX).clamp(0.0, 1.0)))
+        } else if self.accum_x < 0.0 && can_forward {
+            Some((false, (-self.accum_x / TRACKPAD_NAV_COMMIT_PX).clamp(0.0, 1.0)))
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn expire_stale(&mut self, now: std::time::Instant) -> bool {
+        if self.in_gesture
+            && self
+                .last_event_at
+                .is_some_and(|t| now.saturating_duration_since(t) > std::time::Duration::from_millis(240))
+        {
+            self.accum_x = 0.0;
+            self.accum_y = 0.0;
+            self.in_gesture = false;
+            return true;
+        }
+        false
+    }
+}
+
 #[cfg(test)]
 mod smooth_scroll_x_tests {
     use super::{
@@ -653,6 +885,100 @@ mod smooth_scroll_x_tests {
         assert!(!s.active_x);
         assert_eq!(f32::from(s.handle.offset().x), 0.0);
         assert_eq!(s.visible_limit, DEFAULT_EXPANDED_GRID_LIMIT);
+    }
+
+    #[test]
+    fn trackpad_nav_triggers_back_and_forward_and_ignores_macos_momentum() {
+        use std::time::{Duration, Instant};
+        let mut g = super::TrackpadNavGesture::new();
+        let t0 = Instant::now();
+
+        assert_eq!(
+            g.on_scroll_at(0.0, 0.0, true, gpui::TouchPhase::Started, true, true, t0),
+            super::TrackpadNavAction::None
+        );
+        assert_eq!(
+            g.on_scroll_at(30.0, 2.0, true, gpui::TouchPhase::Moved, true, true, t0 + Duration::from_millis(16)),
+            super::TrackpadNavAction::None
+        );
+        assert!(g.indicator_at(true, true, t0 + Duration::from_millis(20)).is_some_and(|(back, p)| back && p > 0.3));
+        assert_eq!(
+            g.on_scroll_at(50.0, 2.0, true, gpui::TouchPhase::Moved, true, true, t0 + Duration::from_millis(32)),
+            super::TrackpadNavAction::Back
+        );
+        // Further movement in same gesture + lift + post-lift momentum must NOT double-trigger
+        assert_eq!(
+            g.on_scroll_at(90.0, 0.0, true, gpui::TouchPhase::Moved, true, true, t0 + Duration::from_millis(48)),
+            super::TrackpadNavAction::None
+        );
+        assert_eq!(
+            g.on_scroll_at(0.0, 0.0, true, gpui::TouchPhase::Ended, true, true, t0 + Duration::from_millis(60)),
+            super::TrackpadNavAction::None
+        );
+        assert_eq!(
+            g.on_scroll_at(100.0, 0.0, true, gpui::TouchPhase::Moved, true, true, t0 + Duration::from_millis(120)),
+            super::TrackpadNavAction::None
+        );
+
+        // Fresh gesture after cooldown triggers Forward
+        let t1 = t0 + Duration::from_millis(500);
+        assert_eq!(
+            g.on_scroll_at(0.0, 0.0, true, gpui::TouchPhase::Started, true, true, t1),
+            super::TrackpadNavAction::None
+        );
+        assert_eq!(
+            g.on_scroll_at(-82.0, 4.0, true, gpui::TouchPhase::Moved, true, true, t1 + Duration::from_millis(20)),
+            super::TrackpadNavAction::Forward
+        );
+    }
+
+    #[test]
+    fn trackpad_nav_commits_short_flick_on_ended_and_ignores_vertical_wobble() {
+        use std::time::{Duration, Instant};
+        let mut g = super::TrackpadNavGesture::new();
+        let t0 = Instant::now();
+
+        // Non-precise mouse wheel never triggers trackpad navigation
+        assert_eq!(
+            g.on_scroll_at(120.0, 0.0, false, gpui::TouchPhase::Moved, true, true, t0),
+            super::TrackpadNavAction::None
+        );
+
+        // Diagonal / vertical scroll never triggers
+        g.on_scroll_at(0.0, 0.0, true, gpui::TouchPhase::Started, true, true, t0);
+        g.on_scroll_at(55.0, 50.0, true, gpui::TouchPhase::Moved, true, true, t0 + Duration::from_millis(16));
+        assert_eq!(
+            g.on_scroll_at(0.0, 0.0, true, gpui::TouchPhase::Ended, true, true, t0 + Duration::from_millis(32)),
+            super::TrackpadNavAction::None
+        );
+
+        // Short horizontal flick (52px) commits cleanly on Ended
+        let t1 = t0 + Duration::from_millis(450);
+        g.on_scroll_at(0.0, 0.0, true, gpui::TouchPhase::Started, true, true, t1);
+        assert_eq!(
+            g.on_scroll_at(52.0, 3.0, true, gpui::TouchPhase::Moved, true, true, t1 + Duration::from_millis(16)),
+            super::TrackpadNavAction::None
+        );
+        assert_eq!(
+            g.on_scroll_at(0.0, 0.0, true, gpui::TouchPhase::Ended, true, true, t1 + Duration::from_millis(32)),
+            super::TrackpadNavAction::Back
+        );
+    }
+
+    #[test]
+    fn trackpad_nav_suppressed_after_horizontal_shelf_scroll() {
+        use std::time::{Duration, Instant};
+        let mut g = super::TrackpadNavGesture::new();
+        g.note_horizontal_scroll();
+        let now = Instant::now();
+        assert_eq!(
+            g.on_scroll_at(120.0, 0.0, true, gpui::TouchPhase::Moved, true, true, now + Duration::from_millis(100)),
+            super::TrackpadNavAction::None
+        );
+        assert_eq!(
+            g.on_scroll_at(120.0, 0.0, true, gpui::TouchPhase::Moved, true, true, now + Duration::from_millis(500)),
+            super::TrackpadNavAction::Back
+        );
     }
 }
 

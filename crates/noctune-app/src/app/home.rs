@@ -1067,6 +1067,7 @@ impl NoctuneApp {
                             if let Some(s) = this.home_shelf_scrolls.get_mut(bi)
                                 && s.on_wheel(ev)
                             {
+                                this.trackpad_nav.note_horizontal_scroll();
                                 cx.stop_propagation();
                                 cx.notify();
                             }
@@ -1411,6 +1412,7 @@ impl NoctuneApp {
                                 if let Some(sc) = this.home_shelf_scrolls.get_mut(bi)
                                     && sc.on_wheel(ev)
                                 {
+                                    this.trackpad_nav.note_horizontal_scroll();
                                     cx.stop_propagation();
                                     cx.notify();
                                 }

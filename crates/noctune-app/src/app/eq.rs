@@ -87,6 +87,7 @@ impl NoctuneApp {
             .pb_2()
             .on_scroll(cx.listener(|this, ev: &gpui::ScrollEvent, _, cx| {
                 if this.eq_faders_scroll.on_wheel(ev) {
+                    this.trackpad_nav.note_horizontal_scroll();
                     cx.stop_propagation();
                     cx.notify();
                 }

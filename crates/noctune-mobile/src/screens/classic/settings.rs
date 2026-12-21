@@ -282,7 +282,7 @@ script_mod! {
 
                 settings_heading_auto := ClassicSettingsHeading{text: "Android Auto"}
                 auto_note := ClassicNote{text: "Подключите телефон к автомобилю и выберите Noctune в списке медиаприложений."}
-                ClassicNote{text: "Noctune  ·  0.8.4"}
+                ClassicNote{text: "Noctune  ·  0.8.6"}
             }
         }
     }
