@@ -1,9 +1,7 @@
 use crate::dsp::{DspProcessor, EqSettings, OUTPUT_SAMPLE_RATE};
 use anyhow::Result;
 use parking_lot::{Condvar, Mutex};
-use ringbuf::traits::Consumer;
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
-use ringbuf::traits::Split;
+use ringbuf::traits::{Consumer, Split};
 use ringbuf::HeapCons;
 use std::f32::consts::PI;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
