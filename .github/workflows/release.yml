@@ -22,13 +22,20 @@ jobs:
   create-release:
     runs-on: ubuntu-24.04
     steps:
-      - name: Create GitHub Release (not yet marked latest until desktop assets finish)
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ inputs.tag || github.ref_name }}
-          name: Noctune ${{ inputs.tag || github.ref_name }}
-          generate_release_notes: true
-          make_latest: false
+      - name: Ensure GitHub Release exists (preserve existing notes)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            echo "Release $TAG already exists — keeping existing release notes."
+          else
+            gh release create "$TAG" \
+              --repo "${{ github.repository }}" \
+              --title "Noctune $TAG" \
+              --generate-notes \
+              --latest=false
+          fi
 
   linux-x64:
     needs: create-release
