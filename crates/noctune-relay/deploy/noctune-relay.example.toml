@@ -26,13 +26,33 @@ relay_epoch = 1
 # If omitted or commented out, a fresh ephemeral keypair is generated on each boot.
 # relay_signing_key_hex = "0000000000000000000000000000000000000000000000000000000000000000"
 
-# Maximum simultaneous TCP/WebSocket connections accepted from a single source IP.
-# Note: When running behind a local reverse proxy (Caddy/Nginx), ensure your proxy
-# either preserves client behavior or raise this appropriately if all traffic arrives via 127.0.0.1.
+# Reverse-proxy peer IPs permitted to pass real client IPs via `X-Real-IP`.
+# IMPORTANT: Set to ["127.0.0.1", "::1"] when running behind local Caddy/Nginx!
+# Leave empty when exposing noctune-relay directly so clients cannot spoof X-Real-IP.
+trusted_proxies = ["127.0.0.1", "::1"]
+
+# Maximum simultaneous connections accepted from a single client IP.
 max_conns_per_ip = 32
+
+# Hard global ceiling on simultaneous TCP/WebSocket connections across all clients.
+max_total_conns = 4096
 
 # Maximum authenticated devices permitted in a single Connect room.
 max_devices_per_room = 16
+
+# Hard global ceiling on simultaneously active Connect rooms in RAM.
+max_rooms = 2048
+
+# Maximum active SPAKE2 pairing codes held simultaneously by a single client IP.
+max_pairing_slots_per_ip = 8
+
+# Per-IP rate limits for /v1/resolve (Schnorr RoomAssignment signing + 60s cache).
+resolve_burst = 20
+resolve_refill_per_sec = 5.0
+
+# Set to false on public relays to return minimal {"status":"ok"} on /healthz
+# without exposing live room/connection/memory counters to external scanners.
+expose_healthz_metrics = true
 
 # Global RAM semaphore budget for in-flight BulkTransfer payloads (QueueManifest / chunks).
 # Default: 134217728 bytes (128 MiB).

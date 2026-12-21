@@ -269,11 +269,16 @@ fn build_bench_relay_config(listen_addr: &str, connections: usize, rooms: usize)
         relay_epoch: 1,
         relay_signing_key_hex: None,
         max_conns_per_ip: connections.saturating_add(256).max(4096),
+        max_total_conns: connections.saturating_add(512).max(4096),
         max_devices_per_room: devices_per_room,
+        max_rooms: rooms.saturating_add(256).max(2048),
         global_bulk_mem_bytes: 134_217_728,
         room_bulk_mem_bytes: 262_144,
         handshake_burst: u32::try_from(connections.saturating_add(256).max(4096)).unwrap_or(u32::MAX),
         handshake_refill_per_sec: 4096.0,
+        resolve_burst: u32::try_from(connections.saturating_add(256).max(4096)).unwrap_or(u32::MAX),
+        resolve_refill_per_sec: 4096.0,
+        ..RelayConfig::default()
     }
 }
 

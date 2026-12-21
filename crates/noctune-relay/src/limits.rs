@@ -8,6 +8,9 @@ pub const MAX_FRAME_BYTES: usize = 64 * 1024;
 pub const MAX_HTTP_PAIR_BODY_BYTES: usize = 16 * 1024;
 pub const MAX_DEVICES_PER_ROOM: usize = 16;
 pub const MAX_CONNS_PER_IP: usize = 32;
+pub const MAX_TOTAL_CONNS: usize = 4096;
+pub const HTTP_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
+pub const HTTP_BODY_READ_TIMEOUT: Duration = Duration::from_secs(10);
 pub const PRE_AUTH_TIMEOUT: Duration = Duration::from_secs(5);
 pub const WS_PING_INTERVAL: Duration = Duration::from_secs(20);
 pub const WS_IDLE_TIMEOUT: Duration = Duration::from_secs(55);
@@ -117,13 +120,17 @@ struct IpTableInner {
     active_conns: HashMap<IpAddr, usize>,
     total_conns: usize,
     handshake_buckets: HashMap<IpAddr, TokenBucket>,
+    resolve_buckets: HashMap<IpAddr, TokenBucket>,
 }
 
 #[derive(Debug, Clone)]
 pub struct IpLimiterTable {
     max_conns_per_ip: usize,
+    max_total_conns: usize,
     handshake_burst: f64,
     handshake_refill_per_sec: f64,
+    resolve_burst: f64,
+    resolve_refill_per_sec: f64,
     inner: Arc<Mutex<IpTableInner>>,
 }
 
@@ -133,20 +140,46 @@ impl IpLimiterTable {
         handshake_burst: u32,
         handshake_refill_per_sec: f64,
     ) -> Self {
+        Self::with_limits(
+            max_conns_per_ip,
+            MAX_TOTAL_CONNS,
+            handshake_burst,
+            handshake_refill_per_sec,
+            20,
+            5.0,
+        )
+    }
+
+    pub fn with_limits(
+        max_conns_per_ip: usize,
+        max_total_conns: usize,
+        handshake_burst: u32,
+        handshake_refill_per_sec: f64,
+        resolve_burst: u32,
+        resolve_refill_per_sec: f64,
+    ) -> Self {
         Self {
             max_conns_per_ip,
+            max_total_conns,
             handshake_burst: f64::from(handshake_burst),
             handshake_refill_per_sec,
+            resolve_burst: f64::from(resolve_burst),
+            resolve_refill_per_sec,
             inner: Arc::new(Mutex::new(IpTableInner {
                 active_conns: HashMap::new(),
                 total_conns: 0,
                 handshake_buckets: HashMap::new(),
+                resolve_buckets: HashMap::new(),
             })),
         }
     }
 
+    /// Acquire both global connection budget and per-IP connection slot (direct TCP clients).
     pub fn try_acquire_conn(&self, ip: IpAddr) -> Option<IpConnGuard> {
         let mut inner = self.inner.lock();
+        if inner.total_conns >= self.max_total_conns {
+            return None;
+        }
         let current = inner.active_conns.get(&ip).copied().unwrap_or(0);
         if current >= self.max_conns_per_ip {
             return None;
@@ -154,7 +187,39 @@ impl IpLimiterTable {
         inner.active_conns.insert(ip, current + 1);
         inner.total_conns = inner.total_conns.saturating_add(1);
         Some(IpConnGuard {
-            ip,
+            ip: Some(ip),
+            counts_total: true,
+            table: Arc::clone(&self.inner),
+        })
+    }
+
+    /// Acquire only the global connection budget (for trusted reverse-proxy TCP sockets whose
+    /// real client IP is enforced per-request / per-WebSocket via `try_acquire_ip_conn`).
+    pub fn try_acquire_global_conn(&self) -> Option<IpConnGuard> {
+        let mut inner = self.inner.lock();
+        if inner.total_conns >= self.max_total_conns {
+            return None;
+        }
+        inner.total_conns = inner.total_conns.saturating_add(1);
+        Some(IpConnGuard {
+            ip: None,
+            counts_total: true,
+            table: Arc::clone(&self.inner),
+        })
+    }
+
+    /// Acquire only a per-IP connection slot (used for upgraded WebSockets behind a trusted proxy,
+    /// where `total_conns` is already held by the outer TCP guard).
+    pub fn try_acquire_ip_conn(&self, ip: IpAddr) -> Option<IpConnGuard> {
+        let mut inner = self.inner.lock();
+        let current = inner.active_conns.get(&ip).copied().unwrap_or(0);
+        if current >= self.max_conns_per_ip {
+            return None;
+        }
+        inner.active_conns.insert(ip, current + 1);
+        Some(IpConnGuard {
+            ip: Some(ip),
+            counts_total: false,
             table: Arc::clone(&self.inner),
         })
     }
@@ -165,24 +230,51 @@ impl IpLimiterTable {
 
     pub fn allow_handshake_at(&self, ip: IpAddr, now: Instant) -> bool {
         let mut inner = self.inner.lock();
-        if inner.handshake_buckets.len() >= MAX_IP_BUCKETS && !inner.handshake_buckets.contains_key(&ip) {
-            inner
-                .handshake_buckets
-                .retain(|_, bucket| now.saturating_duration_since(bucket.last_seen()) < IP_BUCKET_IDLE_TTL);
-            if inner.handshake_buckets.len() >= MAX_IP_BUCKETS
-                && let Some(oldest_ip) = inner
-                    .handshake_buckets
+        Self::consume_bucket(
+            &mut inner.handshake_buckets,
+            ip,
+            self.handshake_burst,
+            self.handshake_refill_per_sec,
+            now,
+        )
+    }
+
+    pub fn allow_resolve(&self, ip: IpAddr) -> bool {
+        self.allow_resolve_at(ip, Instant::now())
+    }
+
+    pub fn allow_resolve_at(&self, ip: IpAddr, now: Instant) -> bool {
+        let mut inner = self.inner.lock();
+        Self::consume_bucket(
+            &mut inner.resolve_buckets,
+            ip,
+            self.resolve_burst,
+            self.resolve_refill_per_sec,
+            now,
+        )
+    }
+
+    fn consume_bucket(
+        buckets: &mut HashMap<IpAddr, TokenBucket>,
+        ip: IpAddr,
+        burst: f64,
+        refill: f64,
+        now: Instant,
+    ) -> bool {
+        if buckets.len() >= MAX_IP_BUCKETS && !buckets.contains_key(&ip) {
+            buckets.retain(|_, bucket| {
+                now.saturating_duration_since(bucket.last_seen()) < IP_BUCKET_IDLE_TTL
+            });
+            if buckets.len() >= MAX_IP_BUCKETS
+                && let Some(oldest_ip) = buckets
                     .iter()
                     .min_by_key(|(_, b)| b.last_seen())
                     .map(|(k, _)| *k)
             {
-                inner.handshake_buckets.remove(&oldest_ip);
+                buckets.remove(&oldest_ip);
             }
         }
-        let burst = self.handshake_burst;
-        let refill = self.handshake_refill_per_sec;
-        let bucket = inner
-            .handshake_buckets
+        let bucket = buckets
             .entry(ip)
             .or_insert_with(|| TokenBucket::with_now(burst, refill, now));
         bucket.try_consume(1.0, now)
@@ -195,17 +287,22 @@ impl IpLimiterTable {
 
 #[derive(Debug)]
 pub struct IpConnGuard {
-    ip: IpAddr,
+    ip: Option<IpAddr>,
+    counts_total: bool,
     table: Arc<Mutex<IpTableInner>>,
 }
 
 impl Drop for IpConnGuard {
     fn drop(&mut self) {
         let mut inner = self.table.lock();
-        inner.total_conns = inner.total_conns.saturating_sub(1);
-        if let Some(count) = inner.active_conns.get_mut(&self.ip) {
+        if self.counts_total {
+            inner.total_conns = inner.total_conns.saturating_sub(1);
+        }
+        if let Some(ip) = self.ip
+            && let Some(count) = inner.active_conns.get_mut(&ip)
+        {
             if *count <= 1 {
-                inner.active_conns.remove(&self.ip);
+                inner.active_conns.remove(&ip);
             } else {
                 *count -= 1;
             }

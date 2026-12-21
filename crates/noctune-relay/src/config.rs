@@ -1,7 +1,8 @@
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::fmt;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::str::FromStr;
 
@@ -9,11 +10,16 @@ pub const DEFAULT_LISTEN_ADDR: &str = "0.0.0.0:8787";
 pub const DEFAULT_PUBLIC_URL: &str = "ws://127.0.0.1:8787/v1/ws";
 pub const DEFAULT_RELAY_EPOCH: u64 = 1;
 pub const DEFAULT_MAX_CONNS_PER_IP: usize = 32;
+pub const DEFAULT_MAX_TOTAL_CONNS: usize = 4096;
 pub const DEFAULT_MAX_DEVICES_PER_ROOM: usize = 16;
+pub const DEFAULT_MAX_ROOMS: usize = 2048;
+pub const DEFAULT_MAX_PAIRING_SLOTS_PER_IP: usize = 8;
 pub const DEFAULT_GLOBAL_BULK_MEM_BYTES: usize = 134_217_728;
 pub const DEFAULT_ROOM_BULK_MEM_BYTES: usize = 262_144;
 pub const DEFAULT_HANDSHAKE_BURST: u32 = 10;
 pub const DEFAULT_HANDSHAKE_REFILL_PER_SEC: f64 = 2.0;
+pub const DEFAULT_RESOLVE_BURST: u32 = 20;
+pub const DEFAULT_RESOLVE_REFILL_PER_SEC: f64 = 5.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -62,11 +68,21 @@ pub struct RelayConfig {
     pub relay_epoch: u64,
     pub relay_signing_key_hex: Option<String>,
     pub max_conns_per_ip: usize,
+    pub max_total_conns: usize,
     pub max_devices_per_room: usize,
+    pub max_rooms: usize,
+    pub max_pairing_slots_per_ip: usize,
     pub global_bulk_mem_bytes: usize,
     pub room_bulk_mem_bytes: usize,
     pub handshake_burst: u32,
     pub handshake_refill_per_sec: f64,
+    pub resolve_burst: u32,
+    pub resolve_refill_per_sec: f64,
+    /// Reverse-proxy peer IPs allowed to supply `X-Real-IP` (e.g. `["127.0.0.1", "::1"]`).
+    /// Empty by default so direct clients can never spoof `X-Real-IP`.
+    pub trusted_proxies: Vec<String>,
+    /// Whether `GET /healthz` includes live room/connection/memory counters.
+    pub expose_healthz_metrics: bool,
 }
 
 impl Default for RelayConfig {
@@ -78,11 +94,18 @@ impl Default for RelayConfig {
             relay_epoch: DEFAULT_RELAY_EPOCH,
             relay_signing_key_hex: None,
             max_conns_per_ip: DEFAULT_MAX_CONNS_PER_IP,
+            max_total_conns: DEFAULT_MAX_TOTAL_CONNS,
             max_devices_per_room: DEFAULT_MAX_DEVICES_PER_ROOM,
+            max_rooms: DEFAULT_MAX_ROOMS,
+            max_pairing_slots_per_ip: DEFAULT_MAX_PAIRING_SLOTS_PER_IP,
             global_bulk_mem_bytes: DEFAULT_GLOBAL_BULK_MEM_BYTES,
             room_bulk_mem_bytes: DEFAULT_ROOM_BULK_MEM_BYTES,
             handshake_burst: DEFAULT_HANDSHAKE_BURST,
             handshake_refill_per_sec: DEFAULT_HANDSHAKE_REFILL_PER_SEC,
+            resolve_burst: DEFAULT_RESOLVE_BURST,
+            resolve_refill_per_sec: DEFAULT_RESOLVE_REFILL_PER_SEC,
+            trusted_proxies: Vec::new(),
+            expose_healthz_metrics: true,
         }
     }
 }
@@ -133,10 +156,25 @@ impl RelayConfig {
                 .parse()
                 .context("invalid NOCTUNE_RELAY_MAX_CONNS_PER_IP integer")?;
         }
+        if let Some(val) = non_empty_env("NOCTUNE_RELAY_MAX_TOTAL_CONNS") {
+            self.max_total_conns = val
+                .parse()
+                .context("invalid NOCTUNE_RELAY_MAX_TOTAL_CONNS integer")?;
+        }
         if let Some(val) = non_empty_env("NOCTUNE_RELAY_MAX_DEVICES_PER_ROOM") {
             self.max_devices_per_room = val
                 .parse()
                 .context("invalid NOCTUNE_RELAY_MAX_DEVICES_PER_ROOM integer")?;
+        }
+        if let Some(val) = non_empty_env("NOCTUNE_RELAY_MAX_ROOMS") {
+            self.max_rooms = val
+                .parse()
+                .context("invalid NOCTUNE_RELAY_MAX_ROOMS integer")?;
+        }
+        if let Some(val) = non_empty_env("NOCTUNE_RELAY_MAX_PAIRING_SLOTS_PER_IP") {
+            self.max_pairing_slots_per_ip = val
+                .parse()
+                .context("invalid NOCTUNE_RELAY_MAX_PAIRING_SLOTS_PER_IP integer")?;
         }
         if let Some(val) = non_empty_env("NOCTUNE_RELAY_GLOBAL_BULK_MEM_BYTES") {
             self.global_bulk_mem_bytes = val
@@ -158,7 +196,47 @@ impl RelayConfig {
                 .parse()
                 .context("invalid NOCTUNE_RELAY_HANDSHAKE_REFILL_PER_SEC float")?;
         }
+        if let Some(val) = non_empty_env("NOCTUNE_RELAY_RESOLVE_BURST") {
+            self.resolve_burst = val
+                .parse()
+                .context("invalid NOCTUNE_RELAY_RESOLVE_BURST integer")?;
+        }
+        if let Some(val) = non_empty_env("NOCTUNE_RELAY_RESOLVE_REFILL_PER_SEC") {
+            self.resolve_refill_per_sec = val
+                .parse()
+                .context("invalid NOCTUNE_RELAY_RESOLVE_REFILL_PER_SEC float")?;
+        }
+        if let Some(val) = non_empty_env("NOCTUNE_RELAY_TRUSTED_PROXIES") {
+            self.trusted_proxies = val
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .collect();
+        }
+        if let Some(val) = non_empty_env("NOCTUNE_RELAY_EXPOSE_HEALTHZ_METRICS") {
+            self.expose_healthz_metrics = match val.trim().to_ascii_lowercase().as_str() {
+                "1" | "true" | "yes" | "on" => true,
+                "0" | "false" | "no" | "off" => false,
+                other => bail!("invalid NOCTUNE_RELAY_EXPOSE_HEALTHZ_METRICS boolean '{other}'"),
+            };
+        }
         Ok(())
+    }
+
+    pub fn parsed_trusted_proxies(&self) -> Result<HashSet<IpAddr>> {
+        let mut out = HashSet::with_capacity(self.trusted_proxies.len());
+        for raw in &self.trusted_proxies {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let ip: IpAddr = trimmed
+                .parse()
+                .with_context(|| format!("invalid trusted_proxies IP '{trimmed}'"))?;
+            out.insert(ip.to_canonical());
+        }
+        Ok(out)
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -171,8 +249,17 @@ impl RelayConfig {
         if self.max_conns_per_ip == 0 {
             bail!("max_conns_per_ip must be >= 1");
         }
+        if self.max_total_conns == 0 {
+            bail!("max_total_conns must be >= 1");
+        }
         if self.max_devices_per_room == 0 {
             bail!("max_devices_per_room must be >= 1");
+        }
+        if self.max_rooms == 0 {
+            bail!("max_rooms must be >= 1");
+        }
+        if self.max_pairing_slots_per_ip == 0 {
+            bail!("max_pairing_slots_per_ip must be >= 1");
         }
         if self.global_bulk_mem_bytes == 0 || self.room_bulk_mem_bytes == 0 {
             bail!("bulk memory limits must be >= 1 byte");
@@ -180,6 +267,10 @@ impl RelayConfig {
         if self.handshake_burst == 0 || !self.handshake_refill_per_sec.is_finite() || self.handshake_refill_per_sec <= 0.0 {
             bail!("handshake rate limit parameters must be positive and finite");
         }
+        if self.resolve_burst == 0 || !self.resolve_refill_per_sec.is_finite() || self.resolve_refill_per_sec <= 0.0 {
+            bail!("resolve rate limit parameters must be positive and finite");
+        }
+        self.parsed_trusted_proxies()?;
         if let Some(hex_key) = &self.relay_signing_key_hex {
             let trimmed = hex_key.trim();
             if trimmed.len() != 64 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {

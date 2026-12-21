@@ -1,7 +1,7 @@
 use crate::config::RelayConfig;
 use crate::limits::{
-    DeviceRateLimiter, IpConnGuard, IpLimiterTable, MAX_FRAME_BYTES, MAX_HTTP_PAIR_BODY_BYTES,
-    PRE_AUTH_TIMEOUT, WS_IDLE_TIMEOUT,
+    DeviceRateLimiter, HTTP_BODY_READ_TIMEOUT, HTTP_HEADER_READ_TIMEOUT, IpConnGuard,
+    IpLimiterTable, MAX_FRAME_BYTES, MAX_HTTP_PAIR_BODY_BYTES, PRE_AUTH_TIMEOUT, WS_IDLE_TIMEOUT,
 };
 use crate::pair::PairingManager;
 use crate::room::{JoinDeviceParams, RoomEvent, RoomHandle, RoomRegistry, serialize_wire_arc};
@@ -16,18 +16,20 @@ use hyper::header::{CONNECTION, CONTENT_TYPE, SEC_WEBSOCKET_ACCEPT, SEC_WEBSOCKE
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioIo, TokioTimer};
 use noctune_connect_proto::{
     DeviceIdentity, PairRequest, PubKey32, RoomId, WireMessage, sign_room_assignment_with_key,
     verify_auth_challenge,
 };
+use parking_lot::Mutex;
 use rand::RngCore;
 use rand::rngs::OsRng;
+use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{oneshot, watch};
@@ -37,9 +39,13 @@ use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
 use tokio_tungstenite::tungstenite::protocol::{Role, WebSocketConfig};
 use uuid::Uuid;
 
+const RESOLVE_CACHE_TTL: Duration = Duration::from_secs(60);
+const RESOLVE_CACHE_MAX_ENTRIES: usize = 2048;
+
 #[derive(Clone)]
 struct RelayState {
     config: RelayConfig,
+    trusted_proxies: Arc<HashSet<IpAddr>>,
     relay_identity: DeviceIdentity,
     server_generation: Uuid,
     started_at: Instant,
@@ -47,6 +53,7 @@ struct RelayState {
     ip_limits: IpLimiterTable,
     rooms: RoomRegistry,
     pairing: PairingManager,
+    resolve_cache: Arc<Mutex<HashMap<RoomId, (Instant, serde_json::Value)>>>,
     next_conn_id: Arc<AtomicU64>,
     shutdown_rx: watch::Receiver<bool>,
 }
@@ -118,23 +125,30 @@ pub async fn spawn_relay(config: RelayConfig) -> Result<RelayHandle> {
     let server_generation = Uuid::new_v4();
     let relay_pk = relay_identity.device_pk;
 
+    let trusted_proxies = Arc::new(config.parsed_trusted_proxies()?);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let ip_limits = IpLimiterTable::new(
+    let ip_limits = IpLimiterTable::with_limits(
         config.max_conns_per_ip,
+        config.max_total_conns,
         config.handshake_burst,
         config.handshake_refill_per_sec,
+        config.resolve_burst,
+        config.resolve_refill_per_sec,
     );
+    let max_pairing_slots_per_ip = config.max_pairing_slots_per_ip;
     let rooms = RoomRegistry::new(config.clone(), server_generation);
 
     let state = Arc::new(RelayState {
         config,
+        trusted_proxies,
         relay_identity,
         server_generation,
         started_at: Instant::now(),
         ws_url: ws_url.clone(),
         ip_limits,
         rooms,
-        pairing: PairingManager::new(),
+        pairing: PairingManager::with_max_slots_per_ip(max_pairing_slots_per_ip),
+        resolve_cache: Arc::new(Mutex::new(HashMap::new())),
         next_conn_id: Arc::new(AtomicU64::new(1)),
         shutdown_rx: shutdown_rx.clone(),
     });
@@ -178,15 +192,21 @@ async fn run_accept_loop(
                     continue;
                 };
                 let _ = stream.set_nodelay(true);
-                let peer_ip = peer_addr.ip();
-                let Some(conn_guard) = state.ip_limits.try_acquire_conn(peer_ip) else {
+                let peer_ip = peer_addr.ip().to_canonical();
+                let is_trusted_proxy = state.trusted_proxies.contains(&peer_ip);
+                let conn_guard = if is_trusted_proxy {
+                    state.ip_limits.try_acquire_global_conn()
+                } else {
+                    state.ip_limits.try_acquire_conn(peer_ip)
+                };
+                let Some(conn_guard) = conn_guard else {
                     tokio::spawn(reject_too_many_conns(stream));
                     continue;
                 };
                 let conn_guard = Arc::new(conn_guard);
                 let state_cloned = Arc::clone(&state);
                 tokio::spawn(async move {
-                    serve_tcp_connection(stream, peer_ip, conn_guard, state_cloned).await;
+                    serve_tcp_connection(stream, peer_ip, is_trusted_proxy, conn_guard, state_cloned).await;
                 });
             }
         }
@@ -207,6 +227,7 @@ async fn reject_too_many_conns(mut stream: TcpStream) {
 async fn serve_tcp_connection(
     stream: TcpStream,
     peer_ip: IpAddr,
+    is_trusted_proxy: bool,
     conn_guard: Arc<IpConnGuard>,
     state: Arc<RelayState>,
 ) {
@@ -214,29 +235,51 @@ async fn serve_tcp_connection(
     let service = service_fn(move |req: Request<Incoming>| {
         let state_inner = Arc::clone(&state);
         let guard_inner = Arc::clone(&conn_guard);
-        async move { Ok::<_, Infallible>(handle_http_request(req, peer_ip, guard_inner, state_inner).await) }
+        async move {
+            Ok::<_, Infallible>(
+                handle_http_request(req, peer_ip, is_trusted_proxy, guard_inner, state_inner).await,
+            )
+        }
     });
 
     let _ = http1::Builder::new()
+        .timer(TokioTimer::new())
+        .header_read_timeout(HTTP_HEADER_READ_TIMEOUT)
         .serve_connection(io, service)
         .with_upgrades()
         .await;
 }
 
+/// Extract the effective client IP for rate-limiting and per-IP connection accounting.
+/// Only honors `X-Real-IP` when the TCP peer is explicitly listed in `trusted_proxies`.
+fn extract_client_ip(req: &Request<Incoming>, peer_ip: IpAddr, is_trusted_proxy: bool) -> IpAddr {
+    if is_trusted_proxy
+        && let Some(raw) = req.headers().get("x-real-ip").and_then(|v| v.to_str().ok())
+        && let Ok(parsed) = raw.trim().parse::<IpAddr>()
+    {
+        return parsed.to_canonical();
+    }
+    peer_ip
+}
+
 async fn handle_http_request(
     mut req: Request<Incoming>,
     peer_ip: IpAddr,
+    is_trusted_proxy: bool,
     conn_guard: Arc<IpConnGuard>,
     state: Arc<RelayState>,
 ) -> Response<Full<Bytes>> {
     let method = req.method().clone();
     let path = req.uri().path().to_string();
+    let client_ip = extract_client_ip(&req, peer_ip, is_trusted_proxy);
 
     match (method, path.as_str()) {
         (Method::GET, "/healthz") => handle_healthz(&state),
-        (Method::GET, "/v1/resolve") => handle_resolve(&req, &state),
-        (Method::POST, "/v1/pair") => handle_pair(req, peer_ip, &state).await,
-        (Method::GET, "/v1/ws") => handle_ws_upgrade(&mut req, peer_ip, conn_guard, state),
+        (Method::GET, "/v1/resolve") => handle_resolve(&req, client_ip, &state),
+        (Method::POST, "/v1/pair") => handle_pair(req, client_ip, is_trusted_proxy, &state).await,
+        (Method::GET, "/v1/ws") => {
+            handle_ws_upgrade(&mut req, client_ip, is_trusted_proxy, conn_guard, state)
+        }
         _ => json_response(
             StatusCode::NOT_FOUND,
             serde_json::json!({ "error": "not_found" }),
@@ -245,19 +288,37 @@ async fn handle_http_request(
 }
 
 fn handle_healthz(state: &RelayState) -> Response<Full<Bytes>> {
-    let body = serde_json::json!({
-        "status": "ok",
-        "mode": state.config.mode.as_str(),
-        "server_generation": state.server_generation.to_string(),
-        "active_rooms": state.rooms.active_rooms_count(),
-        "active_conns": state.ip_limits.total_active_conns(),
-        "bulk_mem_used_bytes": state.rooms.bulk_mem_used_bytes(),
-        "uptime_secs": state.started_at.elapsed().as_secs(),
-    });
+    let body = if state.config.expose_healthz_metrics {
+        serde_json::json!({
+            "status": "ok",
+            "mode": state.config.mode.as_str(),
+            "server_generation": state.server_generation.to_string(),
+            "active_rooms": state.rooms.active_rooms_count(),
+            "active_conns": state.ip_limits.total_active_conns(),
+            "bulk_mem_used_bytes": state.rooms.bulk_mem_used_bytes(),
+            "uptime_secs": state.started_at.elapsed().as_secs(),
+        })
+    } else {
+        serde_json::json!({
+            "status": "ok",
+            "mode": state.config.mode.as_str(),
+        })
+    };
     json_response(StatusCode::OK, body)
 }
 
-fn handle_resolve(req: &Request<Incoming>, state: &RelayState) -> Response<Full<Bytes>> {
+fn handle_resolve(
+    req: &Request<Incoming>,
+    client_ip: IpAddr,
+    state: &RelayState,
+) -> Response<Full<Bytes>> {
+    if !state.ip_limits.allow_resolve(client_ip) {
+        return json_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            serde_json::json!({ "error": "rate_limited", "message": "resolve rate limit exceeded" }),
+        );
+    }
+
     let query = req.uri().query().unwrap_or("");
     let room_id_str = query.split('&').find_map(|kv| {
         let (k, v) = kv.split_once('=')?;
@@ -276,6 +337,16 @@ fn handle_resolve(req: &Request<Incoming>, state: &RelayState) -> Response<Full<
             serde_json::json!({ "error": "invalid_room_id" }),
         );
     };
+
+    let now = Instant::now();
+    {
+        let cache = state.resolve_cache.lock();
+        if let Some((expires_at, cached)) = cache.get(&room_id)
+            && *expires_at > now
+        {
+            return json_response(StatusCode::OK, cached.clone());
+        }
+    }
 
     let Ok(sk) = state.relay_identity.signing_key() else {
         return json_response(
@@ -299,7 +370,22 @@ fn handle_resolve(req: &Request<Incoming>, state: &RelayState) -> Response<Full<
     };
 
     match serde_json::to_value(assignment) {
-        Ok(v) => json_response(StatusCode::OK, v),
+        Ok(v) => {
+            let mut cache = state.resolve_cache.lock();
+            if cache.len() >= RESOLVE_CACHE_MAX_ENTRIES && !cache.contains_key(&room_id) {
+                cache.retain(|_, (exp, _)| *exp > now);
+                if cache.len() >= RESOLVE_CACHE_MAX_ENTRIES
+                    && let Some(oldest_key) = cache
+                        .iter()
+                        .min_by_key(|(_, (exp, _))| *exp)
+                        .map(|(k, _)| *k)
+                {
+                    cache.remove(&oldest_key);
+                }
+            }
+            cache.insert(room_id, (now + RESOLVE_CACHE_TTL, v.clone()));
+            json_response(StatusCode::OK, v)
+        }
         Err(_) => json_response(
             StatusCode::INTERNAL_SERVER_ERROR,
             serde_json::json!({ "error": "serialize_error" }),
@@ -309,22 +395,46 @@ fn handle_resolve(req: &Request<Incoming>, state: &RelayState) -> Response<Full<
 
 async fn handle_pair(
     req: Request<Incoming>,
-    peer_ip: IpAddr,
+    client_ip: IpAddr,
+    is_trusted_proxy: bool,
     state: &RelayState,
 ) -> Response<Full<Bytes>> {
-    if !state.ip_limits.allow_handshake(peer_ip) {
+    if !state.ip_limits.allow_handshake(client_ip) {
         return json_response(
             StatusCode::TOO_MANY_REQUESTS,
             serde_json::json!({ "error": "rate_limited", "message": "handshake rate limit exceeded" }),
         );
     }
 
+    let _proxied_ip_guard = if is_trusted_proxy {
+        match state.ip_limits.try_acquire_ip_conn(client_ip) {
+            Some(g) => Some(g),
+            None => {
+                return json_response(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    serde_json::json!({ "error": "too_many_connections", "message": "per-IP connection limit reached" }),
+                );
+            }
+        }
+    } else {
+        None
+    };
+
     let limited = Limited::new(req.into_body(), MAX_HTTP_PAIR_BODY_BYTES);
-    let Ok(collected) = limited.collect().await else {
-        return json_response(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            serde_json::json!({ "error": "payload_too_large" }),
-        );
+    let collected = match tokio::time::timeout(HTTP_BODY_READ_TIMEOUT, limited.collect()).await {
+        Ok(Ok(c)) => c,
+        Ok(Err(_)) => {
+            return json_response(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                serde_json::json!({ "error": "payload_too_large" }),
+            );
+        }
+        Err(_) => {
+            return json_response(
+                StatusCode::REQUEST_TIMEOUT,
+                serde_json::json!({ "error": "body_timeout" }),
+            );
+        }
     };
     let body_bytes = collected.to_bytes();
 
@@ -335,23 +445,40 @@ async fn handle_pair(
         );
     };
 
-    let resp = state.pairing.handle(pair_req).await;
+    let resp = state.pairing.handle_for_ip(pair_req, client_ip).await;
     let status = StatusCode::from_u16(resp.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     json_response(status, resp.body)
 }
 
 fn handle_ws_upgrade(
     req: &mut Request<Incoming>,
-    peer_ip: IpAddr,
+    client_ip: IpAddr,
+    is_trusted_proxy: bool,
     conn_guard: Arc<IpConnGuard>,
     state: Arc<RelayState>,
 ) -> Response<Full<Bytes>> {
-    if !state.ip_limits.allow_handshake(peer_ip) {
+    if !state.ip_limits.allow_handshake(client_ip) {
         return json_response(
             StatusCode::TOO_MANY_REQUESTS,
             serde_json::json!({ "error": "rate_limited", "message": "handshake rate limit exceeded" }),
         );
     }
+
+    // When fronted by a trusted reverse proxy, enforce per-real-IP WebSocket concurrency here
+    // (total TCP concurrency is already held by `conn_guard`).
+    let proxied_ip_guard = if is_trusted_proxy {
+        match state.ip_limits.try_acquire_ip_conn(client_ip) {
+            Some(g) => Some(g),
+            None => {
+                return json_response(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    serde_json::json!({ "error": "too_many_connections", "message": "per-IP connection limit reached" }),
+                );
+            }
+        }
+    } else {
+        None
+    };
 
     let is_upgrade = req
         .headers()
@@ -385,6 +512,7 @@ fn handle_ws_upgrade(
 
     tokio::spawn(async move {
         let _guard = conn_guard;
+        let _ip_guard = proxied_ip_guard;
         let Ok(upgraded) = on_upgrade.await else {
             return;
         };
@@ -499,7 +627,15 @@ where
     let mut chosen_room_handle: Option<RoomHandle> = None;
     let mut join_result: Option<std::result::Result<(), crate::room::JoinFailure>> = None;
     for _ in 0..4 {
-        let candidate_handle: RoomHandle = state.rooms.get_or_spawn(room_id);
+        let Some(candidate_handle) = state.rooms.get_or_spawn(room_id) else {
+            let _ = send_auth_error(
+                &mut ws_sink,
+                "relay_at_capacity",
+                "maximum active rooms reached",
+            )
+            .await;
+            return;
+        };
         let (reply_tx, reply_rx) = oneshot::channel();
         if candidate_handle
             .tx
@@ -1725,6 +1861,172 @@ mod tests {
         .await
         .unwrap_or(false);
         assert!(!got_spoof);
+
+        handle.shutdown().await;
+    }
+
+    async fn http_req_with_real_ip(
+        addr: SocketAddr,
+        method: &str,
+        path: &str,
+        body: &str,
+        x_real_ip: Option<&str>,
+    ) -> (u16, String) {
+        let mut sock = TcpStream::connect(addr).await.unwrap();
+        let ip_hdr = x_real_ip
+            .map(|ip| format!("X-Real-IP: {ip}\r\n"))
+            .unwrap_or_default();
+        let raw = format!(
+            "{method} {path} HTTP/1.1\r\nHost: localhost\r\n{ip_hdr}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        sock.write_all(raw.as_bytes()).await.unwrap();
+        let mut resp = Vec::new();
+        sock.read_to_end(&mut resp).await.unwrap();
+        let text = String::from_utf8_lossy(&resp).to_string();
+        let code = text
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(0);
+        let body_out = text
+            .split_once("\r\n\r\n")
+            .map(|(_, b)| b.to_string())
+            .unwrap_or_default();
+        (code, body_out)
+    }
+
+    async fn connect_ws_with_real_ip(
+        ws_url: &str,
+        x_real_ip: &str,
+    ) -> Result<WsClient, String> {
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        let mut req = ws_url.into_client_request().map_err(|e| e.to_string())?;
+        req.headers_mut().insert(
+            "X-Real-IP",
+            x_real_ip.parse().map_err(|e: hyper::header::InvalidHeaderValue| e.to_string())?,
+        );
+        let (ws, _) = connect_async(req).await.map_err(|e| e.to_string())?;
+        Ok(ws)
+    }
+
+    #[tokio::test]
+    async fn trusted_proxy_x_real_ip_isolates_rate_limits_and_prevents_direct_spoofing() {
+        // 1. Direct mode (trusted_proxies empty): spoofing X-Real-IP MUST NOT bypass /v1/resolve limit
+        let mut direct_cfg = test_config();
+        direct_cfg.resolve_burst = 2;
+        direct_cfg.resolve_refill_per_sec = 0.01;
+        let direct_handle = spawn_relay(direct_cfg).await.unwrap();
+        let room_hex = noctune_connect_proto::RoomIdentity::generate()
+            .unwrap()
+            .room_id()
+            .to_hex();
+        let resolve_path = format!("/v1/resolve?room_id={room_hex}");
+
+        let (c1, _) = http_req_with_real_ip(direct_handle.addr(), "GET", &resolve_path, "", Some("198.51.100.1")).await;
+        let (c2, _) = http_req_with_real_ip(direct_handle.addr(), "GET", &resolve_path, "", Some("198.51.100.2")).await;
+        let (c3, _) = http_req_with_real_ip(direct_handle.addr(), "GET", &resolve_path, "", Some("198.51.100.3")).await;
+        assert_eq!(c1, 200);
+        assert_eq!(c2, 200);
+        assert_eq!(c3, 429, "spoofed X-Real-IP must be ignored without trusted_proxies");
+        direct_handle.shutdown().await;
+
+        // 2. Trusted proxy mode (127.0.0.1 trusted): attacker IP gets rate-limited/capped on
+        //    /v1/resolve, /v1/pair, and /v1/ws while an honest client IP stays completely unaffected!
+        let mut proxy_cfg = test_config();
+        proxy_cfg.trusted_proxies = vec!["127.0.0.1".to_string(), "::1".to_string()];
+        proxy_cfg.resolve_burst = 2;
+        proxy_cfg.resolve_refill_per_sec = 0.01;
+        proxy_cfg.max_pairing_slots_per_ip = 2;
+        proxy_cfg.max_conns_per_ip = 2;
+        proxy_cfg.handshake_burst = 10;
+        proxy_cfg.handshake_refill_per_sec = 10.0;
+        let proxy_handle = spawn_relay(proxy_cfg).await.unwrap();
+
+        let attacker = "203.0.113.10";
+        let honest = "198.51.100.7";
+
+        // 2a. /v1/resolve per-real-IP isolation + 60s signature cache hit
+        let (r1, b1) = http_req_with_real_ip(proxy_handle.addr(), "GET", &resolve_path, "", Some(attacker)).await;
+        let (r2, b2) = http_req_with_real_ip(proxy_handle.addr(), "GET", &resolve_path, "", Some(attacker)).await;
+        let (r3, _) = http_req_with_real_ip(proxy_handle.addr(), "GET", &resolve_path, "", Some(attacker)).await;
+        assert_eq!(r1, 200);
+        assert_eq!(r2, 200);
+        assert_eq!(b1, b2, "repeated /v1/resolve for same room_id must serve cached signed assignment");
+        assert_eq!(r3, 429, "attacker IP must be rate-limited on /v1/resolve");
+        let (rh, _) = http_req_with_real_ip(proxy_handle.addr(), "GET", &resolve_path, "", Some(honest)).await;
+        assert_eq!(rh, 200, "honest user IP behind same Caddy proxy must NOT be affected by attacker");
+
+        // 2b. /v1/pair per-real-IP active slot cap
+        let create_body = r#"{"action":"create"}"#;
+        let (p1, _) = http_req_with_real_ip(proxy_handle.addr(), "POST", "/v1/pair", create_body, Some(attacker)).await;
+        let (p2, _) = http_req_with_real_ip(proxy_handle.addr(), "POST", "/v1/pair", create_body, Some(attacker)).await;
+        let (p3, b3) = http_req_with_real_ip(proxy_handle.addr(), "POST", "/v1/pair", create_body, Some(attacker)).await;
+        assert_eq!(p1, 200);
+        assert_eq!(p2, 200);
+        assert_eq!(p3, 429);
+        assert!(b3.contains("too_many_pairing_slots"));
+        let (ph, _) = http_req_with_real_ip(proxy_handle.addr(), "POST", "/v1/pair", create_body, Some(honest)).await;
+        assert_eq!(ph, 200, "honest user IP must still create SPAKE2 pairing slots");
+
+        // 2c. /v1/ws per-real-IP connection cap behind trusted proxy
+        let _ws_att_1 = connect_ws_with_real_ip(proxy_handle.ws_url(), attacker).await.unwrap();
+        let _ws_att_2 = connect_ws_with_real_ip(proxy_handle.ws_url(), attacker).await.unwrap();
+        let ws_att_3 = connect_ws_with_real_ip(proxy_handle.ws_url(), attacker).await;
+        assert!(ws_att_3.is_err(), "3rd WS from attacker IP must fail with 429");
+        let _ws_honest = connect_ws_with_real_ip(proxy_handle.ws_url(), honest)
+            .await
+            .expect("honest user IP must still connect over WS behind same proxy");
+
+        proxy_handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn enforces_max_rooms_and_minimal_healthz_metrics() {
+        let mut cfg = test_config();
+        cfg.max_rooms = 2;
+        cfg.expose_healthz_metrics = false;
+        let handle = spawn_relay(cfg).await.unwrap();
+
+        let (code, body) = http_get(handle.addr(), "/healthz").await;
+        assert_eq!(code, 200);
+        let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(parsed["status"], "ok");
+        assert!(parsed.get("active_conns").is_none());
+        assert!(parsed.get("active_rooms").is_none());
+        assert!(parsed.get("bulk_mem_used_bytes").is_none());
+
+        let r1 = noctune_connect_proto::RoomIdentity::generate().unwrap();
+        let r2 = noctune_connect_proto::RoomIdentity::generate().unwrap();
+        let r3 = noctune_connect_proto::RoomIdentity::generate().unwrap();
+
+        let d1 = DeviceIdentity::generate().unwrap();
+        let d1b = DeviceIdentity::generate().unwrap();
+        let d2 = DeviceIdentity::generate().unwrap();
+        let d3 = DeviceIdentity::generate().unwrap();
+        let c1 = r1.sign_device_cert(d1.device_pk, 100).unwrap();
+        let c1b = r1.sign_device_cert(d1b.device_pk, 100).unwrap();
+        let c2 = r2.sign_device_cert(d2.device_pk, 100).unwrap();
+        let c3 = r3.sign_device_cert(d3.device_pk, 100).unwrap();
+
+        let (_ws1, _, _) = connect_authed(handle.ws_url(), r1.room_id(), &d1, &c1, "R1-A")
+            .await
+            .unwrap();
+        let (_ws2, _, _) = connect_authed(handle.ws_url(), r2.room_id(), &d2, &c2, "R2-A")
+            .await
+            .unwrap();
+
+        // Joining an ALREADY active room still succeeds even when at max_rooms
+        let (_ws1b, _, _) = connect_authed(handle.ws_url(), r1.room_id(), &d1b, &c1b, "R1-B")
+            .await
+            .unwrap();
+
+        // Spawning a 3rd room above max_rooms=2 MUST be rejected cleanly
+        let err = connect_authed(handle.ws_url(), r3.room_id(), &d3, &c3, "R3-A")
+            .await
+            .unwrap_err();
+        assert_eq!(err, "relay_at_capacity");
 
         handle.shutdown().await;
     }

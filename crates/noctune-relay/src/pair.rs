@@ -7,6 +7,7 @@ use parking_lot::Mutex;
 use rand::RngCore;
 use rand::rngs::OsRng;
 use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use subtle::ConstantTimeEq;
@@ -15,6 +16,8 @@ use tokio::sync::Notify;
 pub const PAIRING_TTL: Duration = Duration::from_secs(PAIRING_TTL_SECS);
 pub const PAIRING_POLL_TIMEOUT: Duration = Duration::from_secs(10);
 pub const MAX_PAIRING_SLOTS: usize = 4096;
+pub const DEFAULT_MAX_SLOTS_PER_IP: usize = 8;
+pub const MAX_PAIRING_BUNDLE_CT_BYTES: usize = 8 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct PairHttpResponse {
@@ -42,6 +45,7 @@ impl PairHttpResponse {
 }
 
 struct PairingSlot {
+    creator_ip: IpAddr,
     host_token: [u8; 16],
     join_token: Option<[u8; 16]>,
     p_a: Option<[u8; 33]>,
@@ -59,14 +63,28 @@ struct PairingSlot {
     notify_joiner: Arc<Notify>,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct PairingManager {
     slots: Arc<Mutex<HashMap<String, PairingSlot>>>,
+    max_slots_per_ip: usize,
+}
+
+impl Default for PairingManager {
+    fn default() -> Self {
+        Self::with_max_slots_per_ip(DEFAULT_MAX_SLOTS_PER_IP)
+    }
 }
 
 impl PairingManager {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn with_max_slots_per_ip(max_slots_per_ip: usize) -> Self {
+        Self {
+            slots: Arc::new(Mutex::new(HashMap::new())),
+            max_slots_per_ip: max_slots_per_ip.max(1),
+        }
     }
 
     pub fn active_slots(&self) -> usize {
@@ -87,8 +105,13 @@ impl PairingManager {
     }
 
     pub async fn handle(&self, req: PairRequest) -> PairHttpResponse {
+        self.handle_for_ip(req, IpAddr::V4(Ipv4Addr::UNSPECIFIED))
+            .await
+    }
+
+    pub async fn handle_for_ip(&self, req: PairRequest, client_ip: IpAddr) -> PairHttpResponse {
         match req {
-            PairRequest::Create => self.handle_create(),
+            PairRequest::Create => self.handle_create(client_ip),
             PairRequest::Offer {
                 code,
                 host_token,
@@ -125,7 +148,7 @@ impl PairingManager {
         }
     }
 
-    fn handle_create(&self) -> PairHttpResponse {
+    fn handle_create(&self, creator_ip: IpAddr) -> PairHttpResponse {
         let now = Instant::now();
         let mut slots = self.slots.lock();
         slots.retain(|_, s| s.expires_at > now);
@@ -135,6 +158,17 @@ impl PairingManager {
                 503,
                 "pairing_slots_full",
                 "too many active pairing sessions",
+            );
+        }
+        let ip_active = slots
+            .values()
+            .filter(|s| s.creator_ip == creator_ip)
+            .count();
+        if ip_active >= self.max_slots_per_ip {
+            return PairHttpResponse::err(
+                429,
+                "too_many_pairing_slots",
+                "per-IP active pairing slot limit reached",
             );
         }
 
@@ -163,6 +197,7 @@ impl PairingManager {
         slots.insert(
             normalized.clone(),
             PairingSlot {
+                creator_ip,
                 host_token,
                 join_token: None,
                 p_a: None,
@@ -407,8 +442,12 @@ impl PairingManager {
         let Some(token_bytes) = decode_hex_16(host_token) else {
             return PairHttpResponse::err(401, "invalid_token", "invalid host_token");
         };
-        if bundle_ct.is_empty() {
-            return PairHttpResponse::err(400, "invalid_bundle", "bundle_ct must not be empty");
+        if bundle_ct.is_empty() || bundle_ct.len() > MAX_PAIRING_BUNDLE_CT_BYTES {
+            return PairHttpResponse::err(
+                400,
+                "invalid_bundle",
+                "bundle_ct must be non-empty and within size limit",
+            );
         }
 
         let now = Instant::now();

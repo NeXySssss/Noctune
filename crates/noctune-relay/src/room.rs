@@ -84,12 +84,16 @@ impl RoomRegistry {
         }
     }
 
-    pub fn get_or_spawn(&self, room_id: RoomId) -> RoomHandle {
+    pub fn get_or_spawn(&self, room_id: RoomId) -> Option<RoomHandle> {
         let mut rooms = self.rooms.lock();
         if let Some(existing) = rooms.get(&room_id)
             && !existing.tx.is_closed()
         {
-            return existing.clone();
+            return Some(existing.clone());
+        }
+        rooms.retain(|_, h| !h.tx.is_closed());
+        if rooms.len() >= self.config.max_rooms {
+            return None;
         }
 
         let actor_id = self.next_actor_id.fetch_add(1, Ordering::Relaxed);
@@ -110,7 +114,7 @@ impl RoomRegistry {
             self.clone(),
         );
         tokio::spawn(actor.run(rx));
-        handle
+        Some(handle)
     }
 
     pub fn get_existing(&self, room_id: &RoomId) -> Option<RoomHandle> {
@@ -1299,7 +1303,10 @@ impl RoomActor {
         }
 
         for wk in &wrapped_keys {
-            if !self.revoked_pks.contains(&wk.recipient_device_pk) {
+            if !self.revoked_pks.contains(&wk.recipient_device_pk)
+                && (self.pending_wrapped_keys.contains_key(&wk.recipient_device_pk)
+                    || self.pending_wrapped_keys.len() < 64)
+            {
                 self.pending_wrapped_keys
                     .insert(wk.recipient_device_pk, wk.clone());
             }

@@ -160,8 +160,19 @@ relay_epoch = 1
 # чтобы TOFU-отпечаток relay_pk не менялся после перезапуска сервера.
 # relay_signing_key_hex = ""
 
+# ВАЖНО: укажите адреса локального reverse-proxy (Caddy/Nginx), чтобы релей брал реальный IP из X-Real-IP.
+# Если релей торчит в интернет напрямую без прокси — оставьте пустым [], чтобы исключить спуфинг X-Real-IP.
+trusted_proxies = ["127.0.0.1", "::1"]
+
 max_conns_per_ip = 32
+max_total_conns = 4096
 max_devices_per_room = 16
+max_rooms = 2048
+max_pairing_slots_per_ip = 8
+resolve_burst = 20
+resolve_refill_per_sec = 5.0
+# На публичных релеях поставьте false, чтобы /healthz не светил счётчики комнат и подключений
+expose_healthz_metrics = true
 global_bulk_mem_bytes = 134217728
 room_bulk_mem_bytes = 262144
 ```
