@@ -1,0 +1,84 @@
+#!/bin/sh
+# BusyBox / SysV init script for Noctune Speaker (ARMv7 Lite)
+# Tuned for Yandex Station Lite 1 (YNDX-00025: 238 MB RAM, ~15 MB free in /data, ALSA AML-AUGESOUND)
+#
+# Install:
+#   cp noctune-speaker /data/noctune/noctune-speaker
+#   chmod +x /data/noctune/noctune-speaker
+#   cp S99noctune-speaker /etc/init.d/S99noctune-speaker  # (after: mount -o remount,rw /)
+#   chmod +x /etc/init.d/S99noctune-speaker
+
+BIN="/data/noctune/noctune-speaker"
+DATA_DIR="/data/noctune"
+CACHE_DIR="/tmp/noctune-cache"
+PIDFILE="/var/run/noctune-speaker.pid"
+LOGFILE="/tmp/noctune-speaker.log"
+
+# Keep glibc per-thread malloc arenas bounded (matches Alice launch.json on 238 MB RAM)
+export MALLOC_ARENA_MAX=2
+export RUST_LOG="${RUST_LOG:-noctune_speaker=info,noctune_core=warn}"
+
+# Default flags (override via /data/noctune/noctune-speaker.toml if desired)
+CONFIG_FILE="/data/noctune/noctune-speaker.toml"
+EXTRA_ARGS="--data-dir $DATA_DIR --cache-dir $CACHE_DIR --cache-mb 12 --idle-release-secs 10 --quality high"
+
+start() {
+    if [ -f "$PIDFILE" ] && kill -0 "$(cat "$PIDFILE")" 2>/dev/null; then
+        echo "noctune-speaker is already running (pid $(cat "$PIDFILE"))"
+        return 0
+    fi
+    if [ ! -x "$BIN" ]; then
+        echo "noctune-speaker binary not found or not executable: $BIN" >&2
+        return 1
+    fi
+    mkdir -p "$DATA_DIR" "$CACHE_DIR"
+    CFG_ARG=""
+    if [ -f "$CONFIG_FILE" ]; then
+        CFG_ARG="--config $CONFIG_FILE"
+    fi
+    echo "Starting noctune-speaker..."
+    # shellcheck disable=SC2086
+    "$BIN" $CFG_ARG run $EXTRA_ARGS >"$LOGFILE" 2>&1 &
+    echo $! >"$PIDFILE"
+}
+
+stop() {
+    if [ ! -f "$PIDFILE" ]; then
+        echo "noctune-speaker is not running"
+        return 0
+    fi
+    PID="$(cat "$PIDFILE")"
+    if kill -0 "$PID" 2>/dev/null; then
+        echo "Stopping noctune-speaker (pid $PID)..."
+        kill -TERM "$PID" 2>/dev/null || true
+        i=0
+        while [ "$i" -lt 20 ] && kill -0 "$PID" 2>/dev/null; do
+            sleep 1
+            i=$((i + 1))
+        done
+        if kill -0 "$PID" 2>/dev/null; then
+            kill -KILL "$PID" 2>/dev/null || true
+        fi
+    fi
+    rm -f "$PIDFILE"
+}
+
+status() {
+    if [ -f "$PIDFILE" ] && kill -0 "$(cat "$PIDFILE")" 2>/dev/null; then
+        echo "noctune-speaker running (pid $(cat "$PIDFILE"))"
+        return 0
+    fi
+    echo "noctune-speaker stopped"
+    return 1
+}
+
+case "$1" in
+    start)   start ;;
+    stop)    stop ;;
+    restart) stop; start ;;
+    status)  status ;;
+    *)
+        echo "Usage: $0 {start|stop|restart|status}" >&2
+        exit 1
+        ;;
+esac

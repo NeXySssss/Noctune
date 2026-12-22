@@ -29,7 +29,11 @@ const NOSTR_QUEUE_WINDOW: usize = 36;
 pub enum NostrEnvelope {
     HostOffer {
         sender_id: String,
+        #[cfg(feature = "jam-p2p")]
         iroh_addr: Option<iroh::EndpointAddr>,
+        #[cfg(not(feature = "jam-p2p"))]
+        #[serde(default)]
+        iroh_addr: Option<serde_json::Value>,
         state: Option<JamWireMessage>,
         peer_count: usize,
     },

@@ -200,7 +200,8 @@ fn init_tracing() {
         .try_init();
 }
 
-#[tokio::main]
+#[cfg_attr(feature = "lite", tokio::main(worker_threads = 2))]
+#[cfg_attr(not(feature = "lite"), tokio::main)]
 async fn main() -> Result<()> {
     init_tracing();
     let cli = Cli::parse();

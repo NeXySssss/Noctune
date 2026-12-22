@@ -1,11 +1,13 @@
 pub mod crypto;
 mod lan;
 pub(crate) mod nostr;
+#[cfg(feature = "jam-p2p")]
 mod p2p;
 
 use anyhow::{Result, anyhow};
 use crypto::{RoomCrypto, generate_room_code, looks_like_ws_target, normalize_room_code};
 use nostr::{DEFAULT_NOSTR_RELAYS, NostrEnvelope, NostrMesh, compact_sync_for_nostr};
+#[cfg(feature = "jam-p2p")]
 use p2p::{P2pFrame, bind_guest_endpoint, bind_host_endpoint, dial_host, format_p2p_status, read_frame, write_frame};
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
@@ -19,7 +21,9 @@ use noctune_api::Track;
 pub(crate) const BROADCAST_CAPACITY: usize = 128;
 const NOSTR_SYNC_DEBOUNCE_MS: u64 = 220;
 const NOSTR_PEER_TTL_SECS: u64 = 45;
+#[cfg(feature = "jam-p2p")]
 const P2P_DIAL_TIMEOUT_SECS: u64 = 12;
+#[cfg(feature = "jam-p2p")]
 const P2P_ONLINE_WAIT_SECS: u64 = 6;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -255,29 +259,39 @@ impl JamController {
             NostrMesh::spawn(rt, crypto, host_id.clone(), relays, shut_rx.clone());
         let mesh = Arc::new(mesh);
 
+        #[cfg(feature = "jam-p2p")]
         let iroh_addr: Arc<RwLock<Option<iroh::EndpointAddr>>> = Arc::new(RwLock::new(None));
+        #[cfg(not(feature = "jam-p2p"))]
+        let iroh_addr: Arc<RwLock<Option<serde_json::Value>>> = Arc::new(RwLock::new(None));
+        #[cfg_attr(not(feature = "jam-p2p"), allow(unused_variables))]
         let (iroh_ready_tx, iroh_ready_rx) = watch::channel(false);
         let peers: Arc<Mutex<HashMap<String, HostPeerEntry>>> =
             Arc::new(Mutex::new(HashMap::new()));
+        #[cfg_attr(not(feature = "jam-p2p"), allow(unused_variables))]
         let (peer_event_tx, peer_event_rx) = mpsc::unbounded_channel::<HostPeerEvent>();
 
         // Lazy iroh P2P acceptor task (zero resources until Jam host is started).
-        let p2p_ctx = HybridHostP2pCtx {
-            my_session,
-            use_n0,
-            shut_rx: shut_rx.clone(),
-            bcast_tx: bcast_tx.clone(),
-            latest_host_state: self.latest_host_state.clone(),
-            session_id: self.session_id.clone(),
-            iroh_addr: iroh_addr.clone(),
-            iroh_ready_tx,
-            peer_event_tx: peer_event_tx.clone(),
-            event_tx: event_tx.clone(),
-            rt: rt.clone(),
-        };
-        rt.spawn(async move {
-            run_hybrid_host_p2p(p2p_ctx).await;
-        });
+        #[cfg(feature = "jam-p2p")]
+        {
+            let p2p_ctx = HybridHostP2pCtx {
+                my_session,
+                use_n0,
+                shut_rx: shut_rx.clone(),
+                bcast_tx: bcast_tx.clone(),
+                latest_host_state: self.latest_host_state.clone(),
+                session_id: self.session_id.clone(),
+                iroh_addr: iroh_addr.clone(),
+                iroh_ready_tx,
+                peer_event_tx: peer_event_tx.clone(),
+                event_tx: event_tx.clone(),
+                rt: rt.clone(),
+            };
+            rt.spawn(async move {
+                run_hybrid_host_p2p(p2p_ctx).await;
+            });
+        }
+        #[cfg(not(feature = "jam-p2p"))]
+        let _ = use_n0;
 
         // Hybrid Host coordinator (merges Nostr signaling + P2P peers + debounced Nostr sync).
         let coord_ctx = HybridHostCoordCtx {
@@ -488,11 +502,13 @@ struct HostPeerEntry {
     last_seen: Instant,
 }
 
+#[cfg_attr(not(feature = "jam-p2p"), allow(dead_code))]
 enum HostPeerEvent {
     P2pConnected(String),
     P2pDisconnected(String),
 }
 
+#[cfg(feature = "jam-p2p")]
 struct HybridHostP2pCtx {
     my_session: u64,
     use_n0: bool,
@@ -500,13 +516,17 @@ struct HybridHostP2pCtx {
     bcast_tx: broadcast::Sender<JamWireMessage>,
     latest_host_state: Arc<RwLock<Option<HostStateSnapshot>>>,
     session_id: Arc<AtomicU64>,
+    #[cfg(feature = "jam-p2p")]
     iroh_addr: Arc<RwLock<Option<iroh::EndpointAddr>>>,
+    #[cfg(not(feature = "jam-p2p"))]
+    iroh_addr: Arc<RwLock<Option<serde_json::Value>>>,
     iroh_ready_tx: watch::Sender<bool>,
     peer_event_tx: mpsc::UnboundedSender<HostPeerEvent>,
     event_tx: mpsc::UnboundedSender<JamIncomingEvent>,
     rt: tokio::runtime::Handle,
 }
 
+#[cfg(feature = "jam-p2p")]
 async fn run_hybrid_host_p2p(mut ctx: HybridHostP2pCtx) {
     let ep = match bind_host_endpoint(ctx.use_n0).await {
         Ok(ep) => ep,
@@ -564,6 +584,7 @@ async fn run_hybrid_host_p2p(mut ctx: HybridHostP2pCtx) {
     tracing::info!("Jam iroh P2P host closed cleanly");
 }
 
+#[cfg(feature = "jam-p2p")]
 struct HostP2pConnCtx {
     my_session: u64,
     shut_rx: watch::Receiver<bool>,
@@ -574,6 +595,7 @@ struct HostP2pConnCtx {
     event_tx: mpsc::UnboundedSender<JamIncomingEvent>,
 }
 
+#[cfg(feature = "jam-p2p")]
 async fn handle_host_p2p_connection(inc: iroh::endpoint::Incoming, mut ctx: HostP2pConnCtx) {
     let conn = tokio::select! {
         biased;
@@ -689,7 +711,10 @@ struct HybridHostCoordCtx {
     mesh: Arc<NostrMesh>,
     nostr_rx: mpsc::UnboundedReceiver<NostrEnvelope>,
     relay_count_rx: watch::Receiver<usize>,
+    #[cfg(feature = "jam-p2p")]
     iroh_addr: Arc<RwLock<Option<iroh::EndpointAddr>>>,
+    #[cfg(not(feature = "jam-p2p"))]
+    iroh_addr: Arc<RwLock<Option<serde_json::Value>>>,
     iroh_ready_rx: watch::Receiver<bool>,
     bcast_tx: broadcast::Sender<JamWireMessage>,
     bcast_rx: broadcast::Receiver<JamWireMessage>,
@@ -955,6 +980,7 @@ fn update_host_snapshot(ctx: &HybridHostCoordCtx, relays: usize) {
 
 // ─────────────────────────── Hybrid Guest internals ───────────────────────────
 
+#[cfg_attr(not(feature = "jam-p2p"), allow(dead_code))]
 struct HybridGuestCtx {
     my_session: u64,
     guest_id: String,
@@ -972,6 +998,7 @@ struct HybridGuestCtx {
     rt: tokio::runtime::Handle,
 }
 
+#[cfg_attr(not(feature = "jam-p2p"), allow(dead_code))]
 enum GuestP2pSignal {
     Connected(String),
     PathUpdated(String),
@@ -980,8 +1007,10 @@ enum GuestP2pSignal {
 
 async fn run_hybrid_guest(mut ctx: HybridGuestCtx) {
     let p2p_active = Arc::new(AtomicBool::new(false));
+    #[cfg(feature = "jam-p2p")]
     let mut p2p_attempted_id: Option<iroh::EndpointId> = None;
     let mut host_seen = false;
+    #[cfg_attr(not(feature = "jam-p2p"), allow(unused_variables))]
     let (p2p_sig_tx, mut p2p_sig_rx) = mpsc::unbounded_channel::<GuestP2pSignal>();
 
     let mut hello_tick = tokio::time::interval(Duration::from_secs(3));
@@ -1062,7 +1091,10 @@ async fn run_hybrid_guest(mut ctx: HybridGuestCtx) {
                         }
                     }
                     GuestP2pSignal::Disconnected => {
-                        p2p_attempted_id = None;
+                        #[cfg(feature = "jam-p2p")]
+                        {
+                            p2p_attempted_id = None;
+                        }
                         update_guest_nostr_snapshot(&ctx, ctx.mesh.connected_relays(), host_seen);
                         if ctx.mesh.connected_relays() > 0 {
                             ctx.mesh.publish(&NostrEnvelope::GuestHello {
@@ -1097,6 +1129,7 @@ async fn run_hybrid_guest(mut ctx: HybridGuestCtx) {
                                 emit_wire_to_guest(&ctx.event_tx, st_msg);
                             }
                         }
+                        #[cfg(feature = "jam-p2p")]
                         if let Some(addr) = iroh_addr
                             && !p2p_active.load(Ordering::SeqCst)
                             && p2p_attempted_id != Some(addr.id)
@@ -1119,6 +1152,8 @@ async fn run_hybrid_guest(mut ctx: HybridGuestCtx) {
                                 run_guest_p2p_upgrade(upgrade_ctx).await;
                             });
                         }
+                        #[cfg(not(feature = "jam-p2p"))]
+                        let _ = iroh_addr;
                     }
                     NostrEnvelope::HostState { state, .. } => {
                         host_seen = true;
@@ -1196,6 +1231,7 @@ fn update_guest_nostr_snapshot(ctx: &HybridGuestCtx, relays: usize, host_seen: b
     }
 }
 
+#[cfg(feature = "jam-p2p")]
 struct GuestP2pUpgradeCtx {
     my_session: u64,
     guest_id: String,
@@ -1210,6 +1246,7 @@ struct GuestP2pUpgradeCtx {
     shut_rx: watch::Receiver<bool>,
 }
 
+#[cfg(feature = "jam-p2p")]
 async fn run_guest_p2p_upgrade(mut ctx: GuestP2pUpgradeCtx) {
     let ep = match bind_guest_endpoint(ctx.use_n0).await {
         Ok(ep) => ep,
@@ -1597,6 +1634,7 @@ mod tests {
 
     /// Live end-to-end smoke test through real public Nostr relays + real iroh P2P upgrade!
     /// Run manually with: `cargo test -p noctune-core live_hybrid_nostr_and_iroh_upgrade -- --ignored --nocapture`
+    #[cfg(feature = "jam-p2p")]
     #[tokio::test]
     #[ignore]
     async fn live_hybrid_nostr_and_iroh_upgrade() {

@@ -52,8 +52,8 @@ impl D3D11Renderer {
             return Ok(());
         };
 
-        let render_target_view = slice::from_ref(&resources.render_target_view);
-        let viewport = slice::from_ref(&resources.viewport);
+        let render_target_view = std::array::from_ref(&resources.render_target_view);
+        let viewport = std::array::from_ref(&resources.viewport);
         let depth_view = resources.depth_stencil_view.as_ref();
 
         for batch in glass_d3d11::plan(size, &draws) {

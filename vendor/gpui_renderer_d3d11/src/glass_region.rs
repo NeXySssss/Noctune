@@ -2,6 +2,7 @@
 // Plan in drawable pixels, independent of the device and its texture API.
 #[path = "glass_sampling.rs"]
 mod sampling;
+#[allow(unused_imports)]
 pub use sampling::{Lens, MAX_MIP, general_padding};
 
 const ALIGN: u32 = 1 << sampling::MAX_MIP; // GPUI samples levels 0 through 4.
