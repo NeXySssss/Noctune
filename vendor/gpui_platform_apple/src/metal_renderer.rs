@@ -1487,7 +1487,7 @@ impl MetalRenderer {
         let width = usize::try_from(w.max(1)).context("snapshot width overflow")?;
         let height = usize::try_from(h.max(1)).context("snapshot height overflow")?;
         let levels = if needs_mips {
-            usize::from(w.max(h).max(1).ilog2().min(4)) + 1
+            (w.max(h).max(1).ilog2().min(4) as usize) + 1
         } else {
             1
         };
@@ -1536,8 +1536,8 @@ impl MetalRenderer {
                 0,
                 0,
                 MTLOrigin {
-                    x: usize::from(x),
-                    y: usize::from(y),
+                    x: x as usize,
+                    y: y as usize,
                     z: 0,
                 },
                 MTLSize {
