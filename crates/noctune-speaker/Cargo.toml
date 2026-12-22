@@ -4,16 +4,21 @@ version.workspace = true
 edition.workspace = true
 description = "Headless Noctune Connect v2 speaker daemon and CLI"
 
+[features]
+default = ["full"]
+full = ["noctune-audio/default", "noctune-cache/default", "noctune-core/default"]
+lite = ["noctune-core/lite"]
+
 [dependencies]
 anyhow.workspace = true
 chrono.workspace = true
 clap = { version = "4", features = ["derive"] }
 dirs.workspace = true
 noctune-api = { path = "../noctune-api" }
-noctune-audio = { path = "../noctune-audio" }
-noctune-cache = { path = "../noctune-cache" }
+noctune-audio = { path = "../noctune-audio", default-features = false }
+noctune-cache = { path = "../noctune-cache", default-features = false }
 noctune-connect-proto = { path = "../noctune-connect-proto" }
-noctune-core = { path = "../noctune-core" }
+noctune-core = { path = "../noctune-core", default-features = false }
 noctune-ytmusic = { path = "../noctune-ytmusic" }
 serde.workspace = true
 serde_json.workspace = true

@@ -95,7 +95,7 @@ pub use mobile_bridge::{
     LiveActivitySnapshot, MobileCommand, MobileMediaItem, MobilePlaybackSnapshot,
 };
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "linux-dbus"))]
 mod linux;
 
 #[cfg(target_os = "macos")]
@@ -108,14 +108,14 @@ mod ios;
 mod windows;
 
 #[cfg(not(any(
-    target_os = "linux",
+    all(target_os = "linux", feature = "linux-dbus"),
     target_os = "macos",
     target_os = "ios",
     target_os = "windows"
 )))]
 mod fallback;
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "linux-dbus"))]
 pub use linux::OsMediaController;
 
 #[cfg(target_os = "macos")]
@@ -128,7 +128,7 @@ pub use ios::OsMediaController;
 pub use windows::OsMediaController;
 
 #[cfg(not(any(
-    target_os = "linux",
+    all(target_os = "linux", feature = "linux-dbus"),
     target_os = "macos",
     target_os = "ios",
     target_os = "windows"

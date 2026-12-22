@@ -3,6 +3,10 @@ name = "noctune-os-media"
 version.workspace = true
 edition.workspace = true
 
+[features]
+default = ["linux-dbus"]
+linux-dbus = ["dep:zbus", "dep:ksni"]
+
 [dependencies]
 anyhow.workspace = true
 tokio.workspace = true
@@ -11,11 +15,11 @@ parking_lot.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 uuid.workspace = true
-noctune-cache = { path = "../noctune-cache" }
+noctune-cache = { path = "../noctune-cache", default-features = false }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-zbus = { version = "5", default-features = false, features = ["tokio"] }
-ksni = "0.2"
+zbus = { version = "5", default-features = false, features = ["tokio"], optional = true }
+ksni = { version = "0.2", optional = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows = { version = "0.62", features = [

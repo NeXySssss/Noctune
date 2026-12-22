@@ -1033,7 +1033,7 @@ impl Drop for ConsReturnGuard {
 }
 
 pub enum AudioSinkHandle {
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", feature = "pipewire"))]
     PipeWire {
         stop: Arc<AtomicBool>,
         quit_tx: pipewire::channel::Sender<()>,
@@ -1070,7 +1070,7 @@ pub enum AudioSinkHandle {
 impl AudioSinkHandle {
     fn signal_stop(&self) {
         match self {
-            #[cfg(target_os = "linux")]
+            #[cfg(all(target_os = "linux", feature = "pipewire"))]
             Self::PipeWire { stop, quit_tx, .. } => {
                 stop.store(true, Ordering::Release);
                 let _ = quit_tx.send(());
@@ -1106,7 +1106,7 @@ impl AudioSinkHandle {
     pub fn stop_and_take_consumer(mut self) -> Option<HeapCons<f32>> {
         self.signal_stop();
         match &mut self {
-            #[cfg(target_os = "linux")]
+            #[cfg(all(target_os = "linux", feature = "pipewire"))]
             Self::PipeWire {
                 cons_slot, thread, ..
             } => {
@@ -1179,7 +1179,7 @@ pub(crate) fn try_start_audio_sink_with_options(
             return start_cpal_sink_for_device(cons, shared, output_device);
         }
 
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", feature = "pipewire"))]
         {
             match start_pipewire_sink(cons, shared.clone()) {
                 Ok(handle) => {
@@ -1193,7 +1193,7 @@ pub(crate) fn try_start_audio_sink_with_options(
             }
         }
 
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(all(target_os = "linux", feature = "pipewire")))]
         {
             start_cpal_sink_for_device(cons, shared, None)
         }
@@ -1336,7 +1336,7 @@ fn start_null_sink(
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "pipewire"))]
 fn start_pipewire_sink(
     cons: HeapCons<f32>,
     shared: Arc<OutputShared>,

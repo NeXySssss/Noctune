@@ -3,6 +3,10 @@ name = "noctune-cache"
 version.workspace = true
 edition.workspace = true
 
+[features]
+default = ["full"]
+full = ["noctune-audio/default"]
+
 [dependencies]
 anyhow.workspace = true
 serde.workspace = true
@@ -21,7 +25,7 @@ hex.workspace = true
 base64.workspace = true
 zeroize.workspace = true
 noctune-api = { path = "../noctune-api" }
-noctune-audio = { path = "../noctune-audio" }
+noctune-audio = { path = "../noctune-audio", default-features = false }
 noctune-connect-proto = { path = "../noctune-connect-proto" }
 
 [lints]

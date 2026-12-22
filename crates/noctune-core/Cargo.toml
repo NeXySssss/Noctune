@@ -3,6 +3,11 @@ name = "noctune-core"
 version.workspace = true
 edition.workspace = true
 
+[features]
+default = ["full"]
+full = ["noctune-audio/default", "noctune-cache/default", "noctune-os-media/default"]
+lite = []
+
 [dependencies]
 anyhow.workspace = true
 serde.workspace = true
@@ -27,10 +32,10 @@ k256.workspace = true
 chacha20poly1305.workspace = true
 flate2 = "1"
 noctune-api = { path = "../noctune-api" }
-noctune-audio = { path = "../noctune-audio" }
-noctune-cache = { path = "../noctune-cache" }
+noctune-audio = { path = "../noctune-audio", default-features = false }
+noctune-cache = { path = "../noctune-cache", default-features = false }
 noctune-connect-proto = { path = "../noctune-connect-proto" }
-noctune-os-media = { path = "../noctune-os-media" }
+noctune-os-media = { path = "../noctune-os-media", default-features = false }
 noctune-ytmusic = { path = "../noctune-ytmusic" }
 
 [target.'cfg(target_os = "linux")'.dependencies]

@@ -5,6 +5,7 @@ use crate::source::{open_media_source, TrackMediaInput};
 use anyhow::{bail, Context, Result};
 use parking_lot::Mutex;
 use rubato::{FftFixedInOut, Resampler};
+#[cfg(feature = "stretch")]
 use signalsmith_stretch::Stretch;
 use std::f32::consts::PI;
 use std::sync::Arc;
@@ -19,7 +20,14 @@ use symphonia::core::units::Time;
 
 const DEMUCS_SR: u32 = 44_100;
 const DEMUCS_T: usize = 343_980; // ~7.80s at 44,100 Hz
-#[cfg(not(any(target_os = "android", target_os = "ios", all(target_os = "macos", target_arch = "x86_64"))))]
+#[cfg(all(
+    feature = "stems",
+    not(any(
+        target_os = "android",
+        target_os = "ios",
+        all(target_os = "macos", target_arch = "x86_64")
+    ))
+))]
 const DEMUCS_OVERLAP: usize = 66_150; // 1.50s smooth Hann overlap-add
 
 /// Minimum total physical RAM required to run HTDemucs neural stem separation safely in the
@@ -107,11 +115,14 @@ pub fn system_memory_mib() -> Option<u64> {
 
 #[cfg(any(
     test,
-    not(any(
-        target_os = "android",
-        target_os = "ios",
-        all(target_os = "macos", target_arch = "x86_64")
-    ))
+    all(
+        feature = "stems",
+        not(any(
+            target_os = "android",
+            target_os = "ios",
+            all(target_os = "macos", target_arch = "x86_64")
+        ))
+    )
 ))]
 fn neural_dj_ram_sufficient(mem_mib: Option<u64>, force_override: bool) -> bool {
     if force_override {
@@ -120,11 +131,14 @@ fn neural_dj_ram_sufficient(mem_mib: Option<u64>, force_override: bool) -> bool 
     mem_mib.is_none_or(|mib| mib >= MIN_NEURAL_DJ_RAM_MIB)
 }
 
-#[cfg(not(any(
-    target_os = "android",
-    target_os = "ios",
-    all(target_os = "macos", target_arch = "x86_64")
-)))]
+#[cfg(all(
+    feature = "stems",
+    not(any(
+        target_os = "android",
+        target_os = "ios",
+        all(target_os = "macos", target_arch = "x86_64")
+    ))
+))]
 fn neural_dj_force_override_enabled() -> bool {
     std::env::var("NOCTUNE_FORCE_NEURAL_DJ")
         .ok()
@@ -136,6 +150,7 @@ fn neural_dj_force_override_enabled() -> bool {
 /// in favor of the lightweight real-time DSP Club AI DJ engine).
 pub fn is_neural_dj_allowed_on_host() -> bool {
     #[cfg(any(
+        not(feature = "stems"),
         target_os = "android",
         target_os = "ios",
         all(target_os = "macos", target_arch = "x86_64")
@@ -143,11 +158,14 @@ pub fn is_neural_dj_allowed_on_host() -> bool {
     {
         false
     }
-    #[cfg(not(any(
-        target_os = "android",
-        target_os = "ios",
-        all(target_os = "macos", target_arch = "x86_64")
-    )))]
+    #[cfg(all(
+        feature = "stems",
+        not(any(
+            target_os = "android",
+            target_os = "ios",
+            all(target_os = "macos", target_arch = "x86_64")
+        ))
+    ))]
     {
         neural_dj_ram_sufficient(system_memory_mib(), neural_dj_force_override_enabled())
     }
@@ -169,6 +187,7 @@ pub fn trim_process_heap() {
 /// Check whether the HTDemucs ONNX model is already downloaded on disk (zero RAM cost!).
 pub fn is_neural_model_ready() -> bool {
     #[cfg(any(
+        not(feature = "stems"),
         target_os = "android",
         target_os = "ios",
         all(target_os = "macos", target_arch = "x86_64")
@@ -176,11 +195,14 @@ pub fn is_neural_model_ready() -> bool {
     {
         *MODEL_READY.lock()
     }
-    #[cfg(not(any(
-        target_os = "android",
-        target_os = "ios",
-        all(target_os = "macos", target_arch = "x86_64")
-    )))]
+    #[cfg(all(
+        feature = "stems",
+        not(any(
+            target_os = "android",
+            target_os = "ios",
+            all(target_os = "macos", target_arch = "x86_64")
+        ))
+    ))]
     {
         if *MODEL_READY.lock() {
             return true;
@@ -200,11 +222,14 @@ pub fn is_neural_model_ready() -> bool {
 
 /// Download (once, SHA-256 verified, cached on disk) and preload the HTDemucs v4 ONNX session.
 /// `on_progress` receives human-readable status strings for the UI HUD.
-#[cfg(not(any(
-    target_os = "android",
-    target_os = "ios",
-    all(target_os = "macos", target_arch = "x86_64")
-)))]
+#[cfg(all(
+    feature = "stems",
+    not(any(
+        target_os = "android",
+        target_os = "ios",
+        all(target_os = "macos", target_arch = "x86_64")
+    ))
+))]
 pub fn ensure_neural_model_ready(
     on_progress: Arc<dyn Fn(String) + Send + Sync>,
 ) -> Result<()> {
@@ -279,6 +304,7 @@ pub fn ensure_neural_model_ready(
 }
 
 #[cfg(any(
+    not(feature = "stems"),
     target_os = "android",
     target_os = "ios",
     all(target_os = "macos", target_arch = "x86_64")
@@ -434,11 +460,14 @@ fn decode_stereo_window_44100(
 
 /// Separate a 44,100 Hz interleaved stereo window into 4 stems (`vocals`, `drums`, `bass`, `other`)
 /// using HTDemucs v4 ONNX Runtime with Hann overlap-add across `DEMUCS_T` chunks.
-#[cfg(not(any(
-    target_os = "android",
-    target_os = "ios",
-    all(target_os = "macos", target_arch = "x86_64")
-)))]
+#[cfg(all(
+    feature = "stems",
+    not(any(
+        target_os = "android",
+        target_os = "ios",
+        all(target_os = "macos", target_arch = "x86_64")
+    ))
+))]
 fn separate_four_stems(interleaved_44k: &[f32]) -> Result<FourStems> {
     let total_frames = interleaved_44k.len() / 2;
     if total_frames == 0 {
@@ -545,6 +574,7 @@ fn separate_four_stems(interleaved_44k: &[f32]) -> Result<FourStems> {
 }
 
 #[cfg(any(
+    not(feature = "stems"),
     target_os = "android",
     target_os = "ios",
     all(target_os = "macos", target_arch = "x86_64")
@@ -579,79 +609,91 @@ where
         return (vec![0.0; out_frames * 2], 0);
     }
 
-    // Fast exact passthrough when rate stays ~1.0 everywhere!
-    let r0 = rate_fn(0.0);
-    let r5 = rate_fn(0.5);
-    let r1 = rate_fn(1.0);
-    if (r0 - 1.0).abs() < 0.004 && (r5 - 1.0).abs() < 0.004 && (r1 - 1.0).abs() < 0.004 {
+    // Fast exact passthrough when rate stays ~1.0 everywhere (or when compiled without `stretch`)!
+    #[cfg(not(feature = "stretch"))]
+    {
+        let _ = rate_fn;
         let copy_frames = out_frames.min(in_total_frames);
         let mut out = vec![0.0f32; out_frames * 2];
         out[..copy_frames * 2].copy_from_slice(&input[..copy_frames * 2]);
-        return (out, copy_frames);
+        (out, copy_frames)
     }
 
-    let mut stretch = Stretch::preset_default(2, DEMUCS_SR);
-    let in_lat = stretch.input_latency();
-    let out_lat = stretch.output_latency();
-    let total_lat = in_lat + out_lat;
-
-    // Pre-roll stretcher with leading input frames so frame 0 has full phase continuity
-    let preroll_frames = in_lat.min(in_total_frames);
-    if preroll_frames > 0 {
-        stretch.seek(&input[..preroll_frames * 2], r0);
-    }
-
-    let block_out = 1024usize;
-    let mut raw_out: Vec<f32> = Vec::with_capacity((out_frames + total_lat + block_out) * 2);
-    let mut out_chunk = vec![0.0f32; block_out * 2];
-    let mut in_chunk: Vec<f32> = Vec::with_capacity(block_out * 4);
-
-    let mut in_cursor_f = preroll_frames as f64;
-    let mut produced_frames = 0usize;
-    let target_with_lat = out_frames + out_lat;
-
-    while produced_frames < target_with_lat {
-        let this_out = block_out.min(target_with_lat - produced_frames);
-        let prog = (produced_frames as f64 / out_frames.max(1) as f64).clamp(0.0, 1.0);
-        let rate = rate_fn(prog).clamp(0.5, 2.0);
-        let next_in_cursor_f = in_cursor_f + (this_out as f64) * rate;
-        let start_in = in_cursor_f.floor() as usize;
-        let end_in = next_in_cursor_f.floor() as usize;
-        let this_in = end_in.saturating_sub(start_in).max(1);
-
-        in_chunk.clear();
-        in_chunk.reserve(this_in * 2);
-        for f in 0..this_in {
-            let idx = start_in + f;
-            if idx < in_total_frames {
-                in_chunk.push(input[idx * 2]);
-                in_chunk.push(input[idx * 2 + 1]);
-            } else {
-                in_chunk.push(0.0);
-                in_chunk.push(0.0);
-            }
+    #[cfg(feature = "stretch")]
+    {
+        let r0 = rate_fn(0.0);
+        let r5 = rate_fn(0.5);
+        let r1 = rate_fn(1.0);
+        if (r0 - 1.0).abs() < 0.004 && (r5 - 1.0).abs() < 0.004 && (r1 - 1.0).abs() < 0.004 {
+            let copy_frames = out_frames.min(in_total_frames);
+            let mut out = vec![0.0f32; out_frames * 2];
+            out[..copy_frames * 2].copy_from_slice(&input[..copy_frames * 2]);
+            return (out, copy_frames);
         }
 
-        out_chunk.resize(this_out * 2, 0.0);
-        stretch.process(&in_chunk, &mut out_chunk);
-        raw_out.extend_from_slice(&out_chunk);
+        let mut stretch = Stretch::preset_default(2, DEMUCS_SR);
+        let in_lat = stretch.input_latency();
+        let out_lat = stretch.output_latency();
+        let total_lat = in_lat + out_lat;
 
-        in_cursor_f = next_in_cursor_f;
-        produced_frames += this_out;
+        // Pre-roll stretcher with leading input frames so frame 0 has full phase continuity
+        let preroll_frames = in_lat.min(in_total_frames);
+        if preroll_frames > 0 {
+            stretch.seek(&input[..preroll_frames * 2], r0);
+        }
+
+        let block_out = 1024usize;
+        let mut raw_out: Vec<f32> = Vec::with_capacity((out_frames + total_lat + block_out) * 2);
+        let mut out_chunk = vec![0.0f32; block_out * 2];
+        let mut in_chunk: Vec<f32> = Vec::with_capacity(block_out * 4);
+
+        let mut in_cursor_f = preroll_frames as f64;
+        let mut produced_frames = 0usize;
+        let target_with_lat = out_frames + out_lat;
+
+        while produced_frames < target_with_lat {
+            let this_out = block_out.min(target_with_lat - produced_frames);
+            let prog = (produced_frames as f64 / out_frames.max(1) as f64).clamp(0.0, 1.0);
+            let rate = rate_fn(prog).clamp(0.5, 2.0);
+            let next_in_cursor_f = in_cursor_f + (this_out as f64) * rate;
+            let start_in = in_cursor_f.floor() as usize;
+            let end_in = next_in_cursor_f.floor() as usize;
+            let this_in = end_in.saturating_sub(start_in).max(1);
+
+            in_chunk.clear();
+            in_chunk.reserve(this_in * 2);
+            for f in 0..this_in {
+                let idx = start_in + f;
+                if idx < in_total_frames {
+                    in_chunk.push(input[idx * 2]);
+                    in_chunk.push(input[idx * 2 + 1]);
+                } else {
+                    in_chunk.push(0.0);
+                    in_chunk.push(0.0);
+                }
+            }
+
+            out_chunk.resize(this_out * 2, 0.0);
+            stretch.process(&in_chunk, &mut out_chunk);
+            raw_out.extend_from_slice(&out_chunk);
+
+            in_cursor_f = next_in_cursor_f;
+            produced_frames += this_out;
+        }
+
+        // Discard `out_lat` leading frames so output frame 0 aligns strictly with input frame 0!
+        let start_sample = (out_lat * 2).min(raw_out.len());
+        let mut result = vec![0.0f32; out_frames * 2];
+        let avail = (raw_out.len() - start_sample).min(result.len());
+        result[..avail].copy_from_slice(&raw_out[start_sample..start_sample + avail]);
+
+        // Total input frames corresponding to the `out_frames` output window
+        // (subtract leading `preroll_frames` AND trailing `out_lat` frames so cursor is exact!)
+        let consumed = (in_cursor_f - preroll_frames as f64 - (out_lat as f64) * r1)
+            .round()
+            .clamp(0.0, in_total_frames as f64) as usize;
+        (result, consumed)
     }
-
-    // Discard `out_lat` leading frames so output frame 0 aligns strictly with input frame 0!
-    let start_sample = (out_lat * 2).min(raw_out.len());
-    let mut result = vec![0.0f32; out_frames * 2];
-    let avail = (raw_out.len() - start_sample).min(result.len());
-    result[..avail].copy_from_slice(&raw_out[start_sample..start_sample + avail]);
-
-    // Total input frames corresponding to the `out_frames` output window
-    // (subtract leading `preroll_frames` AND trailing `out_lat` frames so cursor is exact!)
-    let consumed = (in_cursor_f - preroll_frames as f64 - (out_lat as f64) * r1)
-        .round()
-        .clamp(0.0, in_total_frames as f64) as usize;
-    (result, consumed)
 }
 
 /// Match the RMS energy of separated 4 stems (`vocals+drums+bass+other`) to the raw original track
@@ -1618,6 +1660,7 @@ pub fn run_neural_worker_cli(job_path: &str, out_path: &str) -> Result<()> {
 mod tests {
     use super::*;
 
+    #[cfg(feature = "stretch")]
     #[test]
     fn signalsmith_tempo_ramp_exact_length_and_no_nan() {
         // Generate 4 seconds of 440 Hz stereo sine wave at 44.1 kHz

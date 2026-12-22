@@ -17,6 +17,9 @@ pub const DEFAULT_SPEAKER_NAME: &str = "Noctune Speaker";
 pub const DEFAULT_VOLUME_PCT: u8 = 70;
 pub const DEFAULT_MAX_VOLUME_PCT: u8 = 100;
 pub const DEFAULT_IDLE_RELEASE_SECS: u64 = 30;
+#[cfg(feature = "lite")]
+pub const DEFAULT_CACHE_MB: u64 = 32;
+#[cfg(not(feature = "lite"))]
 pub const DEFAULT_CACHE_MB: u64 = 300;
 pub const DEFAULT_YT_LAN_GATEWAY_PORT: u16 = YT_GATEWAY_DEFAULT_PORT;
 
@@ -715,7 +718,7 @@ relay_url = "https://relay.example.com"
         assert_eq!(def_cfg.volume, 70);
         assert_eq!(def_cfg.max_volume, 100);
         assert_eq!(def_cfg.idle_release_secs, 30);
-        assert_eq!(def_cfg.cache_mb, 300);
+        assert_eq!(def_cfg.cache_mb, DEFAULT_CACHE_MB);
         assert_eq!(def_cfg.quality, SpeakerQuality::Lossless);
 
         let low_ceil = ResolvedRunConfig::resolve(

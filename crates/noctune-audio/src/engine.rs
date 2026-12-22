@@ -162,10 +162,14 @@ fn clamp_pitch(pitch_semitones: f32) -> f32 {
 
 /// Real-time stereo 48 kHz speed & pitch processor backed by lazily-initialized
 /// `signalsmith_stretch::Stretch`, with 100% zero-overhead bypass at normal speed/pitch.
+/// When compiled without the `stretch` feature (e.g. `noctune-speaker --features lite`),
+/// operates as a pure-Rust zero-overhead passthrough without linking C++ (`libstdc++`).
 pub struct SpeedPitchProcessor {
     speed: f32,
     pitch_semitones: f32,
+    #[cfg(feature = "stretch")]
     applied_pitch: Option<f32>,
+    #[cfg(feature = "stretch")]
     stretch: Option<signalsmith_stretch::Stretch>,
     out_buf: Vec<f32>,
     out_offset: usize,
@@ -182,7 +186,9 @@ impl SpeedPitchProcessor {
         Self {
             speed: 1.0,
             pitch_semitones: 0.0,
+            #[cfg(feature = "stretch")]
             applied_pitch: None,
+            #[cfg(feature = "stretch")]
             stretch: None,
             out_buf: Vec::new(),
             out_offset: 0,
@@ -194,8 +200,11 @@ impl SpeedPitchProcessor {
         self.speed = clamp_speed(speed);
         self.pitch_semitones = clamp_pitch(pitch_semitones);
         if was_active && self.is_bypass() {
-            self.stretch = None;
-            self.applied_pitch = None;
+            #[cfg(feature = "stretch")]
+            {
+                self.stretch = None;
+                self.applied_pitch = None;
+            }
             self.out_buf = Vec::new();
             self.out_offset = 0;
         }
@@ -213,14 +222,24 @@ impl SpeedPitchProcessor {
 
     #[inline]
     pub fn is_bypass(&self) -> bool {
-        (self.speed - 1.0).abs() < 0.005 && self.pitch_semitones.abs() < 0.02
+        #[cfg(not(feature = "stretch"))]
+        {
+            true
+        }
+        #[cfg(feature = "stretch")]
+        {
+            (self.speed - 1.0).abs() < 0.005 && self.pitch_semitones.abs() < 0.02
+        }
     }
 
     pub fn reset(&mut self) {
-        if let Some(ref mut s) = self.stretch {
-            s.reset();
+        #[cfg(feature = "stretch")]
+        {
+            if let Some(ref mut s) = self.stretch {
+                s.reset();
+            }
+            self.applied_pitch = None;
         }
-        self.applied_pitch = None;
         self.out_buf.clear();
         self.out_offset = 0;
     }
@@ -258,19 +277,26 @@ impl SpeedPitchProcessor {
             return aligned_in;
         }
 
-        let stretch = self.stretch.get_or_insert_with(|| {
-            signalsmith_stretch::Stretch::preset_default(2, OUTPUT_SAMPLE_RATE)
-        });
-        if self.applied_pitch != Some(self.pitch_semitones) {
-            stretch.set_transpose_factor_semitones(self.pitch_semitones, None);
-            self.applied_pitch = Some(self.pitch_semitones);
-        }
+        #[cfg(feature = "stretch")]
+        {
+            let stretch = self.stretch.get_or_insert_with(|| {
+                signalsmith_stretch::Stretch::preset_default(2, OUTPUT_SAMPLE_RATE)
+            });
+            if self.applied_pitch != Some(self.pitch_semitones) {
+                stretch.set_transpose_factor_semitones(self.pitch_semitones, None);
+                self.applied_pitch = Some(self.pitch_semitones);
+            }
 
-        let out_frames = ((in_frames as f32) / self.speed).round().max(1.0) as usize;
-        self.out_buf.resize(out_frames * 2, 0.0);
-        stretch.process(aligned_in, &mut self.out_buf);
-        self.out_offset = 0;
-        &self.out_buf
+            let out_frames = ((in_frames as f32) / self.speed).round().max(1.0) as usize;
+            self.out_buf.resize(out_frames * 2, 0.0);
+            stretch.process(aligned_in, &mut self.out_buf);
+            self.out_offset = 0;
+            &self.out_buf
+        }
+        #[cfg(not(feature = "stretch"))]
+        {
+            aligned_in
+        }
     }
 }
 
@@ -2725,10 +2751,13 @@ fn push_scaled(
 
 #[cfg(test)]
 mod tests {
-    use super::{format_stream_quality, AudioTelemetry, SpeedPitchProcessor};
+    #[cfg(feature = "stretch")]
+    use super::SpeedPitchProcessor;
+    use super::{format_stream_quality, AudioTelemetry};
     use crate::dsp::OUTPUT_SAMPLE_RATE;
     use std::f32::consts::PI;
 
+    #[cfg(feature = "stretch")]
     #[test]
     fn test_speed_pitch_processor_slowed_and_nightcore_no_nan() {
         // Default telemetry exposes speed = 1.0, pitch_semitones = 0.0
