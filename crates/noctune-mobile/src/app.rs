@@ -2291,6 +2291,13 @@ impl App {
             }
             ChoiceValue::YtAuthClear => {
                 core.clear_yt_cookies();
+                let sync_cfg = core.cloud_sync_config();
+                if sync_cfg.is_configured() && sync_cfg.auto_sync && sync_cfg.sync_yt_auth {
+                    let core_bg = core.clone();
+                    runtime::spawn(async move {
+                        core_bg.run_cloud_sync(true).await;
+                    });
+                }
             }
             ChoiceValue::YtVersionSelect(idx) => {
                 if let (Some(base_track), Some(yt)) = (
@@ -2931,6 +2938,32 @@ impl App {
                         self.sync_ui(cx);
                     }
                 }
+                UiAction::ToggleCloudSyncYtAuth => {
+                    if let Some(core) = runtime::get_core() {
+                        let mut cfg = core.cloud_sync_config();
+                        cfg.sync_yt_auth = !cfg.sync_yt_auth;
+                        let enabled = cfg.sync_yt_auth;
+                        if let Err(err) = core.save_cloud_sync_config(cfg) {
+                            self.show_toast(cx, &format!("Ошибка сохранения синка: {err}"));
+                        } else if enabled {
+                            let saved = core.cloud_sync_config();
+                            if saved.is_configured() {
+                                let core_bg = core.clone();
+                                runtime::spawn(async move {
+                                    core_bg.run_cloud_sync(false).await;
+                                });
+                            } else {
+                                self.show_toast(
+                                    cx,
+                                    "Включено — отсканируйте QR синхронизации на ПК",
+                                );
+                            }
+                        } else {
+                            self.show_toast(cx, "Синхронизация входа YouTube Music выключена");
+                        }
+                        self.sync_ui(cx);
+                    }
+                }
                 UiAction::RequestNotificationPermission => {
                     #[cfg(target_os = "android")]
                     {
@@ -3216,6 +3249,13 @@ impl App {
                 UiAction::YtClearCookie => {
                     if let Some(core) = runtime::get_core() {
                         core.clear_yt_cookies();
+                        let sync_cfg = core.cloud_sync_config();
+                        if sync_cfg.is_configured() && sync_cfg.auto_sync && sync_cfg.sync_yt_auth {
+                            let core_bg = core.clone();
+                            runtime::spawn(async move {
+                                core_bg.run_cloud_sync(true).await;
+                            });
+                        }
                         self.sync_ui(cx);
                     }
                 }
@@ -3415,6 +3455,13 @@ impl App {
                                 &mut self.sheet_driver,
                             );
                             core.clear_yt_cookies();
+                            let sync_cfg = core.cloud_sync_config();
+                            if sync_cfg.is_configured() && sync_cfg.auto_sync && sync_cfg.sync_yt_auth {
+                                let core_bg = core.clone();
+                                runtime::spawn(async move {
+                                    core_bg.run_cloud_sync(true).await;
+                                });
+                            }
                             self.sync_ui(cx);
                         }
                         Some(YtInputModalKind::ImportPlaylist) | None => {
@@ -4024,6 +4071,9 @@ impl App {
                     self.clear_loading_toast_state_for(&PendingDetailLoad::Artist(
                         info.artist.id.clone(),
                     ));
+                    if let Some(ref src) = info.source_id {
+                        self.clear_loading_toast_state_for(&PendingDetailLoad::Artist(src.clone()));
+                    }
                     self.apply_artist_loaded(info, true);
                 }
                 CoreNotification::ArtistAlbumsPageLoaded {
@@ -4321,6 +4371,9 @@ impl App {
                         cx,
                         &PendingDetailLoad::Artist(info.artist.id.clone()),
                     );
+                    if let Some(ref src) = info.source_id {
+                        self.clear_loading_toast_for(cx, &PendingDetailLoad::Artist(src.clone()));
+                    }
                     self.apply_artist_loaded(info, false);
                     screens::library::reset_detail_scroll(&self.ui, cx, true);
                     self.navigate(cx, NavRoute::Library);
@@ -7712,6 +7765,7 @@ mod tests {
                 ids!(pref_yt_unified_search),
                 ids!(pref_yt_wave_mix),
                 ids!(pref_yt_auth),
+                ids!(pref_sync_yt_auth),
                 ids!(btn_track_yt_versions),
             ] {
                 assert_ne!(
@@ -7720,6 +7774,19 @@ mod tests {
                     "Missing YT widget {id:?} in {iface:?}"
                 );
             }
+
+            let yt_sync_pad = app.ui.widget(&cx, ids!(pref_sync_yt_auth.press_pad)).widget_uid();
+            let yt_sync_actions = cx.capture_actions(|cx| {
+                cx.widget_action(yt_sync_pad, crate::widgets::touch_pad::TouchAction::Tap);
+            });
+            let dispatched_sync = screens::settings::handle_actions(
+                &app.ui,
+                &mut cx,
+                &yt_sync_actions,
+                &mut app.state,
+            );
+            assert_eq!(dispatched_sync.len(), 1);
+            assert!(matches!(dispatched_sync[0], UiAction::ToggleCloudSyncYtAuth));
 
             let yt_check_pad = app.ui.widget(&cx, ids!(btn_yt_check.press_pad)).widget_uid();
             let check_actions = cx.capture_actions(|cx| {

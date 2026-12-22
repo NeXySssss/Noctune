@@ -1568,6 +1568,9 @@ pub struct ArtistBriefInfo {
     /// Pagination state from `GET /artists/{id}/direct-albums`.
     #[serde(default)]
     pub albums_pager: Option<Pager>,
+    /// Original requested ID when a `yt:` artist was canonically promoted to its YM counterpart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

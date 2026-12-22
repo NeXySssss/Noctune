@@ -1,6 +1,6 @@
 use super::*;
 
-const SWITCH_IDS: [&[LiveId]; 21] = [
+const SWITCH_IDS: [&[LiveId]; 22] = [
     ids!(pref_connect_enabled),
     ids!(pref_adaptive_quality),
     ids!(btn_norm_toggle),
@@ -16,6 +16,7 @@ const SWITCH_IDS: [&[LiveId]; 21] = [
     ids!(pref_follow),
     ids!(pref_sync_auto),
     ids!(pref_sync_profile),
+    ids!(pref_sync_yt_auth),
     ids!(pref_ynison),
     ids!(pref_stats),
     ids!(pref_measure),
@@ -53,10 +54,11 @@ const HEADING_IDS: [&[LiveId]; 12] = [
     ids!(settings_heading_auto),
 ];
 
-const DIVIDER_IDS: [&[LiveId]; 34] = [
+const DIVIDER_IDS: [&[LiveId]; 35] = [
     ids!(settings_div_sync_0),
     ids!(settings_div_sync_1),
     ids!(settings_div_sync_2),
+    ids!(settings_div_sync_3),
     ids!(settings_div_connect_0),
     ids!(settings_div_connect_1),
     ids!(settings_div_connect_2),
@@ -201,6 +203,8 @@ script_mod! {
                     pref_sync_auto := ClassicTogglePreference{ row.name.text: "Автосинхронизация" press_pad.a11y_name: "Автосинхронизация" }
                     settings_div_sync_2 := SolidView{width: Fill height: 1 draw_bg.color: #x342f39}
                     pref_sync_profile := ClassicTogglePreference{ row.name.text: "Настройки, папки и пресеты" press_pad.a11y_name: "Синхронизировать профиль" }
+                    settings_div_sync_3 := SolidView{width: Fill height: 1 draw_bg.color: #x342f39}
+                    pref_sync_yt_auth := ClassicTogglePreference{ row.name.text: "Вход YouTube Music (E2E)" press_pad.a11y_name: "Синхронизировать вход YouTube Music" }
                 }
                 sync_status_note := ClassicNote{
                     max_lines: 3 text_overflow: Ellipsis
@@ -650,6 +654,7 @@ pub(crate) fn sync(
                 .set_text(cx, sync_backend_label(sync_cfg.backend));
             set_switch_visual(ui, cx, ids!(pref_sync_auto), sync_cfg.auto_sync);
             set_switch_visual(ui, cx, ids!(pref_sync_profile), sync_cfg.sync_profile);
+            set_switch_visual(ui, cx, ids!(pref_sync_yt_auth), sync_cfg.sync_yt_auth);
             ui.label(cx, ids!(btn_sync_now.label)).set_text(
                 cx,
                 if sync_st.syncing {

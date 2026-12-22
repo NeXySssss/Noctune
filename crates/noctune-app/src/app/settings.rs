@@ -2926,6 +2926,50 @@ impl NoctuneApp {
                 })
                 .child(
                     div()
+                        .id("set_yt_sync_auth_row")
+                        .mt_1()
+                        .pt_2()
+                        .border_t_1()
+                        .border_color(theme::hairline())
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.toggle_sync_yt_auth(cx);
+                        }))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap_0p5()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme::text_primary())
+                                        .child("Синхронизировать вход YouTube Music (E2E)"),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme::text_muted())
+                                        .child(
+                                            if self.core.cloud_sync_config().is_configured() {
+                                                "Шифруется на устройстве (HKDF-SHA256 + ChaCha20-Poly1305) и синхронизируется асинхронно — серверы Noctune и релеи не имеют ключа"
+                                            } else {
+                                                "По желанию: включи облачную синхронизацию ниже, чтобы Mac и телефон подхватывали вход без QR"
+                                            },
+                                        ),
+                                ),
+                        )
+                        .child(macos_toggle("set_yt_sync_auth_tog", self.sync_yt_auth)),
+                )
+                .child(
+                    div()
                         .text_xs()
                         .text_color(theme::text_muted())
                         .child("Вход подхватывает активную сессию music.youtube.com из твоего браузера (Zen, Firefox, Brave, Chrome и др.) и проверяет профиль напрямую. Нужен для личных плейлистов, лайков и 256 кбит/с Premium; без входа поиск и стриминг работают в гостевом режиме."),
@@ -3171,7 +3215,18 @@ impl NoctuneApp {
                     .gap_2()
                     .child(backend_btn("sync_mode_off", CloudSyncBackend::Disabled, cx))
                     .child(backend_btn("sync_mode_nostr", CloudSyncBackend::Nostr, cx))
-                    .child(backend_btn("sync_mode_dav", CloudSyncBackend::WebDav, cx)),
+                    .child(backend_btn("sync_mode_dav", CloudSyncBackend::WebDav, cx))
+                    .child(self.action_chip(
+                        "sync_paste_uri_btn",
+                        "Вставить код",
+                        cx.listener(|this, _, _, cx| {
+                            let raw = cx
+                                .read_from_clipboard()
+                                .and_then(|c| c.text())
+                                .unwrap_or_default();
+                            this.apply_pasted_sync_pairing(&raw, cx);
+                        }),
+                    )),
             )
             .when(is_webdav, |d| {
                 d.child(
@@ -3464,6 +3519,43 @@ impl NoctuneApp {
                                 .child("Синхронизировать настройки, теги, оценки, папки и пресеты Волны"),
                         )
                         .child(macos_toggle("sync_profile_tog", self.sync_profile)),
+                )
+                .child(
+                    div()
+                        .id("sync_toggle_yt_auth")
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.toggle_sync_yt_auth(cx);
+                        }))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap_0p5()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .text_color(theme::text_secondary())
+                                        .child("Синхронизировать вход YouTube Music (E2E)"),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme::text_muted())
+                                        .child(if self.sync_backend == CloudSyncBackend::WebDav {
+                                            "Отдельный файл yt_auth.enc с локальным ключом NYTK1 (ChaCha20-Poly1305) — владелец WebDAV и Noctune не могут его расшифровать; для других устройств обнови QR / Код переноса"
+                                        } else {
+                                            "Отдельный слот с двойным E2E-шифрованием (HKDF-SHA256 + ChaCha20-Poly1305) — сервер Noctune не участвует, релеи видят только шифротекст"
+                                        }),
+                                ),
+                        )
+                        .child(macos_toggle("sync_yt_auth_tog", self.sync_yt_auth)),
                 )
                 .child(
                     div()

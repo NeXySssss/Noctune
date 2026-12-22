@@ -511,8 +511,10 @@ impl PlayerCore {
             let mut st = self.state.write();
             st.settings.yt_music.cookie_header = clean_cookie;
             st.settings.yt_music.oauth_token = clean_oauth;
+            st.settings.yt_music.auth_updated_at = chrono::Utc::now().timestamp();
             self.save_settings_if_persistent(&st.settings);
         }
+        self.mark_sync_dirty();
         self.sync_yt_service_from_settings();
         self.yt.bump_network_generation();
         self.yt.clear_stream_cache();
@@ -541,8 +543,10 @@ impl PlayerCore {
             st.settings.yt_music.account_handle = info.handle.clone().unwrap_or_default();
             st.settings.yt_music.account_avatar_url = info.avatar_url.clone().unwrap_or_default();
             st.settings.yt_music.account_is_premium = info.is_premium;
+            st.settings.yt_music.auth_updated_at = chrono::Utc::now().timestamp();
             self.save_settings_if_persistent(&st.settings);
         }
+        self.mark_sync_dirty();
         self.sync_yt_service_from_settings();
         self.yt.bump_network_generation();
         self.yt.clear_stream_cache();
@@ -587,6 +591,7 @@ impl PlayerCore {
             match self.yt.client().get_account_info_with_auth(&auth).await {
                 Ok(info) => {
                     self.yt_apply_authenticated_session(cand.cookie_header, None, &info);
+                    self.maybe_spawn_yt_auth_sync();
                     let badge = if info.is_premium { " (Premium)" } else { "" };
                     self.emit(CoreNotification::Toast(format!(
                         "YouTube Music: вход через {} — {}{badge}",
@@ -642,6 +647,7 @@ impl PlayerCore {
                     parsed.oauth_token,
                     &info,
                 );
+                self.maybe_spawn_yt_auth_sync();
                 let badge = if info.is_premium { " (Premium)" } else { "" };
                 self.emit(CoreNotification::Toast(format!(
                     "YouTube Music: вошли как {}{badge}",
@@ -698,6 +704,16 @@ impl PlayerCore {
         noctune_ytmusic::encode_yt_auth_qr_uri(&cookie).map_err(|e| e.to_string())
     }
 
+    fn maybe_spawn_yt_auth_sync(self: &Arc<Self>) {
+        let cfg = self.cloud_sync_config();
+        if cfg.is_configured() && cfg.auto_sync && cfg.sync_yt_auth {
+            let core = Arc::clone(self);
+            tokio::spawn(async move {
+                core.run_cloud_sync(true).await;
+            });
+        }
+    }
+
     pub fn clear_yt_cookies(&self) {
         {
             let mut st = self.state.write();
@@ -707,8 +723,10 @@ impl PlayerCore {
             st.settings.yt_music.account_handle.clear();
             st.settings.yt_music.account_avatar_url.clear();
             st.settings.yt_music.account_is_premium = false;
+            st.settings.yt_music.auth_updated_at = chrono::Utc::now().timestamp();
             self.save_settings_if_persistent(&st.settings);
         }
+        self.mark_sync_dirty();
         self.sync_yt_service_from_settings();
         self.yt.bump_network_generation();
         self.yt.clear_stream_cache();

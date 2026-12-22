@@ -446,11 +446,15 @@ fn redact_emails(input: &str) -> String {
 /// Remove credentials, tokens, private keys, pairing URIs, and emails from diagnostic text.
 pub fn sanitize_debug_text(input: &str) -> String {
     let s = redact_scheme_uri(input, b"noctune-sync://");
+    let s = redact_scheme_uri(&s, b"noctune://sync?");
+    let s = redact_scheme_uri(&s, b"noctune-ytauth://");
     let s = redact_url_basic_auth(&s);
     let s = redact_auth_headers(&s);
     let s = redact_prefix_token(&s, b"y0_", 8, false);
     let s = redact_prefix_token(&s, b"y1_", 8, false);
     let s = redact_prefix_token(&s, b"nsec1", 8, true);
+    let s = redact_prefix_token(&s, b"NSYNC1-", 8, false);
+    let s = redact_prefix_token(&s, b"NYTK1-", 8, false);
     let s = redact_json_secrets(&s);
     let s = redact_kv_secrets(&s);
     redact_emails(&s)
@@ -692,10 +696,11 @@ impl PlayerCore {
             );
             let _ = writeln!(
                 out,
-                "cloud_sync: backend={:?} auto={} profile={} last_error={}",
+                "cloud_sync: backend={:?} auto={} profile={} yt_auth={} last_error={}",
                 sync_cfg.backend,
                 sync_cfg.auto_sync,
                 sync_cfg.sync_profile,
+                sync_cfg.sync_yt_auth,
                 st.cloud_sync.last_error.as_deref().unwrap_or("none")
             );
             let _ = writeln!(
@@ -796,7 +801,11 @@ mod tests {
             "Authorization: OAuth y0_AgAAAAAB1234567890xyz ",
             "Bearer abcDEF1234567890 ",
             "nsec1qqqqqqqqqqqqqqqqqqqq ",
+            "NSYNC1-SuperSecretNostrKey123456 ",
+            "NYTK1-SuperSecretWebDavKey654321 ",
             "noctune-sync://nostr?key=supersecret&relays=wss://r.example ",
+            "noctune://sync?v=1&m=webdav&w=secretpass&yk=NYTK1-LeakInUri999 ",
+            "noctune-ytauth://v1?c=SAPISID_SECRET_PAYLOAD ",
             "https://alice:hunter2@dav.example.com/noctune?token=tok123&code=9999 ",
             "{\"access_token\":\"tok_json\",\"webdav_password\":\"pw_json\",\"track_id\":\"12345678\"} ",
             "user=test.user@yandex.ru id=159185055 err=timeout"
@@ -805,7 +814,12 @@ mod tests {
         assert!(!clean.contains("y0_AgAAAAAB1234567890xyz"));
         assert!(!clean.contains("abcDEF1234567890"));
         assert!(!clean.contains("nsec1qqqqqqqqqqqqqqqqqqqq"));
+        assert!(!clean.contains("SuperSecretNostrKey123456"));
+        assert!(!clean.contains("SuperSecretWebDavKey654321"));
         assert!(!clean.contains("supersecret"));
+        assert!(!clean.contains("secretpass"));
+        assert!(!clean.contains("LeakInUri999"));
+        assert!(!clean.contains("SAPISID_SECRET_PAYLOAD"));
         assert!(!clean.contains("hunter2"));
         assert!(!clean.contains("tok123"));
         assert!(!clean.contains("9999"));

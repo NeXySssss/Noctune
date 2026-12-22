@@ -214,6 +214,9 @@ pub struct YouTubeMusicSettings {
     pub account_handle: String,
     pub account_avatar_url: String,
     pub account_is_premium: bool,
+    /// UTC epoch seconds when local YouTube Music auth was last set or explicitly cleared.
+    /// Used by opt-in E2E cloud sync so an empty/fresh device never overwrites an active session.
+    pub auth_updated_at: i64,
 }
 
 impl std::fmt::Debug for YouTubeMusicSettings {
@@ -278,6 +281,7 @@ impl Default for YouTubeMusicSettings {
             account_handle: String::new(),
             account_avatar_url: String::new(),
             account_is_premium: false,
+            auth_updated_at: 0,
         }
     }
 }
@@ -1089,6 +1093,13 @@ pub struct CloudSyncConfig {
     pub backend: CloudSyncBackend,
     pub auto_sync: bool,
     pub sync_profile: bool,
+    /// Opt-in zero-knowledge E2E synchronization of YouTube Music session cookies across devices.
+    /// Disabled by default; encrypted client-side with a dedicated HKDF-derived ChaCha20-Poly1305 key.
+    pub sync_yt_auth: bool,
+    /// Locally generated 256-bit E2E key (`NYTK1-...`) used to encrypt `yt_auth.enc` on WebDAV
+    /// so even the WebDAV storage provider (Yandex.Disk / Nextcloud) cannot decrypt YouTube cookies.
+    /// Never uploaded to any server; transferred device-to-device via Sync QR.
+    pub yt_auth_e2e_key: String,
     pub webdav_url: String,
     pub webdav_username: String,
     pub webdav_password: String,
@@ -1105,6 +1116,15 @@ impl std::fmt::Debug for CloudSyncConfig {
             .field("backend", &self.backend)
             .field("auto_sync", &self.auto_sync)
             .field("sync_profile", &self.sync_profile)
+            .field("sync_yt_auth", &self.sync_yt_auth)
+            .field(
+                "yt_auth_e2e_key",
+                &if self.yt_auth_e2e_key.is_empty() {
+                    ""
+                } else {
+                    "<redacted>"
+                },
+            )
             .field("webdav_url", &self.webdav_url)
             .field("webdav_username", &self.webdav_username)
             .field(
@@ -1137,6 +1157,8 @@ impl Default for CloudSyncConfig {
             backend: CloudSyncBackend::Disabled,
             auto_sync: true,
             sync_profile: true,
+            sync_yt_auth: false,
+            yt_auth_e2e_key: String::new(),
             webdav_url: "https://app.koofr.net/dav/Koofr".to_string(),
             webdav_username: String::new(),
             webdav_password: String::new(),
@@ -1194,11 +1216,12 @@ impl CloudSyncConfig {
         }
         let a = if self.auto_sync { "1" } else { "0" };
         let p = if self.sync_profile { "1" } else { "0" };
+        let yt_param = if self.sync_yt_auth { "&yt=1" } else { "" };
         match self.backend {
             CloudSyncBackend::Disabled => None,
             CloudSyncBackend::Nostr => {
                 let mut uri = format!(
-                    "noctune://sync?v=1&m=nostr&k={}&a={a}&p={p}",
+                    "noctune://sync?v=1&m=nostr&k={}&a={a}&p={p}{yt_param}",
                     pct_encode(self.nostr_sync_key.trim())
                 );
                 if !self.nostr_relays.is_empty() {
@@ -1216,13 +1239,20 @@ impl CloudSyncConfig {
                 }
                 Some(uri)
             }
-            CloudSyncBackend::WebDav => Some(format!(
-                "noctune://sync?v=1&m=webdav&u={}&d={}&n={}&w={}&a={a}&p={p}",
-                pct_encode(self.webdav_url.trim()),
-                pct_encode(self.webdav_remote_dir.trim()),
-                pct_encode(self.webdav_username.trim()),
-                pct_encode(&self.webdav_password),
-            )),
+            CloudSyncBackend::WebDav => {
+                let mut uri = format!(
+                    "noctune://sync?v=1&m=webdav&u={}&d={}&n={}&w={}&a={a}&p={p}{yt_param}",
+                    pct_encode(self.webdav_url.trim()),
+                    pct_encode(self.webdav_remote_dir.trim()),
+                    pct_encode(self.webdav_username.trim()),
+                    pct_encode(&self.webdav_password),
+                );
+                if self.sync_yt_auth && !self.yt_auth_e2e_key.trim().is_empty() {
+                    uri.push_str("&yk=");
+                    uri.push_str(&pct_encode(self.yt_auth_e2e_key.trim()));
+                }
+                Some(uri)
+            }
         }
     }
 
@@ -1245,6 +1275,8 @@ impl CloudSyncConfig {
             let mut pass = String::new();
             let mut auto_sync = true;
             let mut sync_profile = true;
+            let mut sync_yt_auth = false;
+            let mut yt_auth_e2e_key = String::new();
             for pair in query.split('&') {
                 let Some((k, v)) = pair.split_once('=') else {
                     continue;
@@ -1271,6 +1303,8 @@ impl CloudSyncConfig {
                     "w" => pass = val,
                     "a" => auto_sync = val != "0" && !val.eq_ignore_ascii_case("false"),
                     "p" => sync_profile = val != "0" && !val.eq_ignore_ascii_case("false"),
+                    "yt" => sync_yt_auth = val == "1" || val.eq_ignore_ascii_case("true"),
+                    "yk" => yt_auth_e2e_key = val.trim().to_owned(),
                     _ => {}
                 }
             }
@@ -1279,6 +1313,8 @@ impl CloudSyncConfig {
                     backend: CloudSyncBackend::Nostr,
                     auto_sync,
                     sync_profile,
+                    sync_yt_auth,
+                    yt_auth_e2e_key,
                     nostr_sync_key: key,
                     nostr_relays: relays,
                     ..Default::default()
@@ -1287,6 +1323,8 @@ impl CloudSyncConfig {
                     backend: CloudSyncBackend::WebDav,
                     auto_sync,
                     sync_profile,
+                    sync_yt_auth,
+                    yt_auth_e2e_key,
                     webdav_url: url,
                     webdav_remote_dir: dir,
                     webdav_username: user,
@@ -1851,6 +1889,8 @@ mod tests {
             backend: CloudSyncBackend::WebDav,
             auto_sync: false,
             sync_profile: true,
+            sync_yt_auth: true,
+            yt_auth_e2e_key: "NYTK1-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(),
             webdav_url: "https://app.koofr.net/dav/Koofr".into(),
             webdav_remote_dir: "Noctune Sync/Мои".into(),
             webdav_username: "user+1@example.com".into(),
@@ -1858,6 +1898,8 @@ mod tests {
             ..Default::default()
         };
         let wuri = webdav.to_pairing_uri().expect("webdav uri");
+        assert!(wuri.contains("&yt=1"));
+        assert!(wuri.contains("&yk=NYTK1-"));
         let wparsed = CloudSyncConfig::from_pairing_input(&wuri).expect("parse webdav");
         assert_eq!(wparsed.backend, CloudSyncBackend::WebDav);
         assert_eq!(wparsed.webdav_url, webdav.webdav_url);
@@ -1866,6 +1908,18 @@ mod tests {
         assert_eq!(wparsed.webdav_password, webdav.webdav_password);
         assert!(!wparsed.auto_sync);
         assert!(wparsed.sync_profile);
+        assert!(wparsed.sync_yt_auth);
+        assert_eq!(wparsed.yt_auth_e2e_key, webdav.yt_auth_e2e_key);
+
+        // Opt-out must omit `&yt=1` and `&yk=` from pairing URI
+        let mut webdav_no_yt = webdav;
+        webdav_no_yt.sync_yt_auth = false;
+        let wuri_off = webdav_no_yt.to_pairing_uri().expect("webdav uri off");
+        assert!(!wuri_off.contains("&yt="));
+        assert!(!wuri_off.contains("&yk="));
+        let wparsed_off = CloudSyncConfig::from_pairing_input(&wuri_off).expect("parse webdav off");
+        assert!(!wparsed_off.sync_yt_auth);
+        assert!(wparsed_off.yt_auth_e2e_key.is_empty());
 
         // Legacy raw key fallback
         let legacy = CloudSyncConfig::from_pairing_input("noctune-sync-legacy-key-0001")

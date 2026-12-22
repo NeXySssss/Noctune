@@ -18,6 +18,7 @@ use flate2::Compression;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use futures_util::{SinkExt, StreamExt};
+use hmac::{Hmac, Mac};
 use k256::elliptic_curve::rand_core::RngCore;
 use k256::schnorr::{Signature, SigningKey, VerifyingKey};
 use reqwest::{Client, Method, StatusCode};
@@ -29,10 +30,13 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tokio_tungstenite::tungstenite::Message;
+use zeroize::Zeroizing;
 use noctune_cache::{
     AppSettings, CloudSyncBackend, CloudSyncConfig, HybridPlaylistRecord, LibraryFolder,
     PlayEventRecord, TrackBookmark, WavePreset,
 };
+
+type HmacSha256 = Hmac<Sha256>;
 
 const SYNC_SCHEMA_VERSION: u32 = 1;
 const NOSTR_SYNC_KIND: u16 = 30078;
@@ -47,6 +51,13 @@ const DEFAULT_SYNC_RELAYS: &[&str] = &[
 ];
 const PROFILE_SLOT: &str = "noctune:profile";
 const PROFILE_FILENAME: &str = "profile.json.gz";
+const YT_AUTH_SLOT: &str = "noctune:yt_auth";
+const YT_AUTH_FILENAME: &str = "yt_auth.enc";
+const YT_AUTH_KEY_PREFIX: &str = "NYTK1-";
+const YT_AUTH_ENVELOPE_MAGIC: &[u8; 5] = b"NYTA1";
+const YT_AUTH_HKDF_SALT: &[u8] = b"noctune-zk-yt-auth-salt-v1";
+const YT_AUTH_HKDF_INFO: &[u8] = b"noctune:yt_auth:chacha20poly1305:v1";
+const YT_AUTH_AAD: &[u8] = b"noctune:yt_auth:e2e:v1";
 const STATS_SLOT_PREFIX: &str = "noctune:stats:";
 const STATS_FILE_PREFIX: &str = "stats-";
 const STATS_FILE_SUFFIX: &str = ".json.gz";
@@ -71,6 +82,8 @@ pub struct SyncOutcome {
     pub total_events: usize,
     pub profile_merged: bool,
     pub profile_uploaded: bool,
+    pub yt_auth_merged: bool,
+    pub yt_auth_uploaded: bool,
 }
 
 impl SyncOutcome {
@@ -87,11 +100,283 @@ impl SyncOutcome {
         } else if self.profile_uploaded {
             parts.push("профиль сохранён".to_string());
         }
+        if self.yt_auth_merged {
+            parts.push("вход YT обновлён".to_string());
+        } else if self.yt_auth_uploaded {
+            parts.push("вход YT сохранён (E2E)".to_string());
+        }
         if parts.is_empty() {
             parts.push("всё актуально".to_string());
         }
         format!("{} • всего {} треков", parts.join(", "), self.total_events)
     }
+}
+
+/// Opt-in Zero-Knowledge YouTube Music auth payload stored exclusively in a dedicated
+/// ChaCha20-Poly1305 encrypted slot (`noctune:yt_auth` on Nostr / `yt_auth.enc` on WebDAV),
+/// NEVER inside `profile.json.gz`.
+#[derive(Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+struct SyncedYtAuth {
+    version: u32,
+    updated_at: i64,
+    revoked: bool,
+    cookie_header: String,
+    oauth_token: String,
+    account_name: String,
+    account_handle: String,
+    account_avatar_url: String,
+    account_is_premium: bool,
+}
+
+impl std::fmt::Debug for SyncedYtAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SyncedYtAuth")
+            .field("version", &self.version)
+            .field("updated_at", &self.updated_at)
+            .field("revoked", &self.revoked)
+            .field("has_cookie", &!self.cookie_header.trim().is_empty())
+            .field("has_oauth", &!self.oauth_token.trim().is_empty())
+            .field("account_name", &self.account_name)
+            .field("account_is_premium", &self.account_is_premium)
+            .finish()
+    }
+}
+
+impl SyncedYtAuth {
+    fn has_auth(&self) -> bool {
+        !self.revoked
+            && (!self.cookie_header.trim().is_empty() || !self.oauth_token.trim().is_empty())
+    }
+
+    fn from_local(yt: &noctune_cache::YouTubeMusicSettings) -> Self {
+        let compact_cookie = if yt.cookie_header.trim().is_empty() {
+            String::new()
+        } else {
+            let compacted = noctune_ytmusic::compact_yt_cookie_header(&yt.cookie_header);
+            if compacted.trim().is_empty() {
+                yt.cookie_header.trim().to_string()
+            } else {
+                compacted
+            }
+        };
+        let oauth = yt.oauth_token.trim().to_string();
+        let has_auth = !compact_cookie.is_empty() || !oauth.is_empty();
+        let revoked = !has_auth && yt.auth_updated_at > 0;
+        Self {
+            version: SYNC_SCHEMA_VERSION,
+            updated_at: yt.auth_updated_at,
+            revoked,
+            cookie_header: if has_auth { compact_cookie } else { String::new() },
+            oauth_token: if has_auth { oauth } else { String::new() },
+            account_name: if has_auth {
+                yt.account_name.clone()
+            } else {
+                String::new()
+            },
+            account_handle: if has_auth {
+                yt.account_handle.clone()
+            } else {
+                String::new()
+            },
+            account_avatar_url: if has_auth {
+                yt.account_avatar_url.clone()
+            } else {
+                String::new()
+            },
+            account_is_premium: has_auth && yt.account_is_premium,
+        }
+    }
+
+    fn content_eq(&self, other: &Self) -> bool {
+        self.revoked == other.revoked
+            && self.cookie_header == other.cookie_header
+            && self.oauth_token == other.oauth_token
+            && self.account_name == other.account_name
+            && self.account_handle == other.account_handle
+            && self.account_avatar_url == other.account_avatar_url
+            && self.account_is_premium == other.account_is_premium
+    }
+}
+
+/// Pure reconciliation decision for opt-in E2E YouTube Music auth sync.
+/// Guarantees:
+/// - Fresh/empty device (`!local.has_auth() && local.updated_at == 0`) NEVER wipes an active remote session.
+/// - Explicit logout (`revoked = true, updated_at > 0`) overwrites cloud slot with an empty tombstone and logs out peers.
+/// - Identical content across devices is a strict no-op (no unnecessary uploads).
+fn merge_yt_auth(
+    local: &SyncedYtAuth,
+    remote: Option<&SyncedYtAuth>,
+    now_ts: i64,
+) -> (Option<SyncedYtAuth>, bool, bool) {
+    let mut local_norm = local.clone();
+    local_norm.version = SYNC_SCHEMA_VERSION;
+    let local_has = local_norm.has_auth();
+
+    match remote {
+        None => {
+            if local_has {
+                if local_norm.updated_at <= 0 {
+                    local_norm.updated_at = now_ts.max(1);
+                }
+                (Some(local_norm), false, true)
+            } else {
+                (None, false, false)
+            }
+        }
+        Some(rem) => {
+            let rem_has = rem.has_auth();
+            if !local_has && local_norm.updated_at <= 0 {
+                if rem_has {
+                    let mut adopted = rem.clone();
+                    adopted.version = SYNC_SCHEMA_VERSION;
+                    if adopted.updated_at <= 0 {
+                        adopted.updated_at = now_ts.max(1);
+                    }
+                    return (Some(adopted), true, false);
+                }
+                return (None, false, false);
+            }
+
+            if local_norm.content_eq(rem) {
+                return (None, false, false);
+            }
+
+            if local_has && local_norm.updated_at <= 0 {
+                if rem.updated_at > 0 {
+                    let mut adopted = rem.clone();
+                    adopted.version = SYNC_SCHEMA_VERSION;
+                    return (Some(adopted), true, false);
+                }
+                local_norm.updated_at = now_ts.max(1);
+                return (Some(local_norm), false, true);
+            }
+
+            if rem.updated_at > local_norm.updated_at {
+                let mut adopted = rem.clone();
+                adopted.version = SYNC_SCHEMA_VERSION;
+                (Some(adopted), true, false)
+            } else {
+                if !local_has && !rem_has && rem.revoked {
+                    return (None, false, false);
+                }
+                (Some(local_norm), false, true)
+            }
+        }
+    }
+}
+
+/// Generates a fresh 256-bit local E2E key (`NYTK1-<base64url>`) for WebDAV `yt_auth.enc`.
+/// Stored strictly in `0600` `sync_config.json` and transferred only via Sync QR/pairing URI.
+pub fn generate_yt_auth_e2e_key() -> String {
+    let mut secret = Zeroizing::new([0u8; 32]);
+    OsRng.fill_bytes(&mut *secret);
+    format!("{YT_AUTH_KEY_PREFIX}{}", BASE64_URL.encode(*secret))
+}
+
+/// RFC 5869 HKDF-SHA256 (Extract + single-block Expand = 32 bytes) into a zeroizing buffer.
+fn hkdf_sha256_32(salt: &[u8], ikm: &[u8], info: &[u8]) -> Result<Zeroizing<[u8; 32]>> {
+    let mut extract = <HmacSha256 as Mac>::new_from_slice(salt)
+        .map_err(|_| anyhow!("HKDF extract init failed"))?;
+    extract.update(ikm);
+    let prk = Zeroizing::new(extract.finalize().into_bytes());
+
+    let mut expand = <HmacSha256 as Mac>::new_from_slice(&prk)
+        .map_err(|_| anyhow!("HKDF expand init failed"))?;
+    expand.update(info);
+    expand.update(&[0x01]);
+    let okm = expand.finalize().into_bytes();
+    let mut out = Zeroizing::new([0u8; 32]);
+    out.copy_from_slice(&okm);
+    Ok(out)
+}
+
+fn decode_sync_secret_bytes(raw_key: &str, expected_prefix: &str) -> Result<Zeroizing<Vec<u8>>> {
+    let trimmed = raw_key.trim();
+    if trimmed.is_empty() {
+        bail!("Отсутствует ключ E2E-шифрования для входа YouTube Music");
+    }
+    if let Some(b64) = trimmed.strip_prefix(expected_prefix) {
+        let decoded = BASE64_URL
+            .decode(b64.trim())
+            .context("Неверный формат ключа E2E-шифрования")?;
+        if decoded.len() < 16 {
+            bail!("Ключ E2E-шифрования слишком короткий");
+        }
+        Ok(Zeroizing::new(decoded))
+    } else if expected_prefix == NOSTR_SYNC_KEY_PREFIX && trimmed.len() >= 12 {
+        Ok(Zeroizing::new(trimmed.as_bytes().to_vec()))
+    } else {
+        bail!("Неверный формат локального ключа E2E-шифрования (ожидается {expected_prefix}…)");
+    }
+}
+
+/// Derive a dedicated 256-bit domain-separated AEAD key for `SyncedYtAuth`.
+/// NEVER derives from `webdav_password` — WebDAV requires an explicit local `NYTK1-` key.
+fn derive_yt_auth_key_for_config(cfg: &CloudSyncConfig) -> Result<Zeroizing<[u8; 32]>> {
+    let ikm = match cfg.backend {
+        CloudSyncBackend::Nostr => {
+            decode_sync_secret_bytes(&cfg.nostr_sync_key, NOSTR_SYNC_KEY_PREFIX)?
+        }
+        CloudSyncBackend::WebDav => {
+            if cfg.yt_auth_e2e_key.trim().is_empty() {
+                bail!(
+                    "Нет локального E2E-ключа для YouTube (NYTK1) — отсканируй обновлённый QR синхронизации с основного ПК"
+                );
+            }
+            decode_sync_secret_bytes(&cfg.yt_auth_e2e_key, YT_AUTH_KEY_PREFIX)?
+        }
+        CloudSyncBackend::Disabled => bail!("Синхронизация выключена"),
+    };
+    hkdf_sha256_32(YT_AUTH_HKDF_SALT, &ikm, YT_AUTH_HKDF_INFO)
+}
+
+fn seal_yt_auth_envelope(payload: &SyncedYtAuth, key: &Zeroizing<[u8; 32]>) -> Result<Vec<u8>> {
+    let gz = Zeroizing::new(gzip_encode_json(payload)?);
+    let mut nonce_bytes = [0u8; 12];
+    OsRng.fill_bytes(&mut nonce_bytes);
+    let cipher = ChaCha20Poly1305::new(Key::from_slice(&**key));
+    let ciphertext = cipher
+        .encrypt(
+            Nonce::from_slice(&nonce_bytes),
+            Payload {
+                msg: gz.as_slice(),
+                aad: YT_AUTH_AAD,
+            },
+        )
+        .map_err(|_| anyhow!("Ошибка E2E-шифрования сессии YouTube Music"))?;
+    let mut out = Vec::with_capacity(YT_AUTH_ENVELOPE_MAGIC.len() + 12 + ciphertext.len());
+    out.extend_from_slice(YT_AUTH_ENVELOPE_MAGIC);
+    out.extend_from_slice(&nonce_bytes);
+    out.extend_from_slice(&ciphertext);
+    Ok(out)
+}
+
+fn open_yt_auth_envelope(envelope: &[u8], key: &Zeroizing<[u8; 32]>) -> Result<SyncedYtAuth> {
+    let min_len = YT_AUTH_ENVELOPE_MAGIC.len() + 12 + 16;
+    if envelope.len() < min_len || &envelope[..YT_AUTH_ENVELOPE_MAGIC.len()] != YT_AUTH_ENVELOPE_MAGIC
+    {
+        bail!("Неверный формат зашифрованной сессии YouTube Music");
+    }
+    let rest = &envelope[YT_AUTH_ENVELOPE_MAGIC.len()..];
+    let (nonce_bytes, ciphertext) = rest.split_at(12);
+    let cipher = ChaCha20Poly1305::new(Key::from_slice(&**key));
+    let plaintext = Zeroizing::new(
+        cipher
+            .decrypt(
+                Nonce::from_slice(nonce_bytes),
+                Payload {
+                    msg: ciphertext,
+                    aad: YT_AUTH_AAD,
+                },
+            )
+            .map_err(|_| {
+                anyhow!(
+                    "Не удалось расшифровать вход YouTube (E2E-ключ не совпадает — отсканируй обновлённый QR синхронизации)"
+                )
+            })?,
+    );
+    gzip_decode_json::<SyncedYtAuth>(plaintext.as_slice())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -815,11 +1100,21 @@ impl WebDavClient {
     }
 
     async fn put_bytes(&self, filename: &str, data: Vec<u8>) -> Result<()> {
+        self.put_bytes_with_content_type(filename, data, "application/gzip")
+            .await
+    }
+
+    async fn put_bytes_with_content_type(
+        &self,
+        filename: &str,
+        data: Vec<u8>,
+        content_type: &str,
+    ) -> Result<()> {
         let resp = self
             .http
             .put(self.file_url(filename))
             .basic_auth(&self.username, Some(&self.password))
-            .header("Content-Type", "application/gzip")
+            .header("Content-Type", content_type)
             .body(data)
             .send()
             .await
@@ -1205,7 +1500,15 @@ impl PlayerCore {
         self.sync_dirty.load(Ordering::Acquire)
     }
 
-    pub fn save_cloud_sync_config(&self, cfg: CloudSyncConfig) -> Result<()> {
+    pub fn save_cloud_sync_config(&self, mut cfg: CloudSyncConfig) -> Result<()> {
+        // Automatically generate a local 256-bit E2E key (`NYTK1-...`) for WebDAV YT auth sync
+        // so `yt_auth.enc` is NEVER encrypted with `webdav_password`.
+        if cfg.backend == CloudSyncBackend::WebDav
+            && cfg.sync_yt_auth
+            && cfg.yt_auth_e2e_key.trim().is_empty()
+        {
+            cfg.yt_auth_e2e_key = generate_yt_auth_e2e_key();
+        }
         cfg.save()?;
         let status = CloudSyncStatus {
             backend: cfg.backend,
@@ -1288,6 +1591,8 @@ impl PlayerCore {
                 total_events: 0,
                 profile_merged: false,
                 profile_uploaded: false,
+                yt_auth_merged: false,
+                yt_auth_uploaded: false,
             }),
             CloudSyncBackend::WebDav => self.sync_via_webdav(&cfg).await,
             CloudSyncBackend::Nostr => self.sync_via_nostr(&cfg).await,
@@ -1315,7 +1620,10 @@ impl PlayerCore {
                     st.cloud_sync.clone()
                 };
                 self.emit(CoreNotification::CloudSyncUpdated(snap));
-                if outcome.events_added_local > 0 || outcome.profile_merged {
+                if outcome.events_added_local > 0
+                    || outcome.profile_merged
+                    || outcome.yt_auth_merged
+                {
                     self.emit(CoreNotification::LibraryUpdated);
                 }
                 if !silent {
@@ -1426,12 +1734,43 @@ impl PlayerCore {
             }
         }
 
+        let mut yt_auth_merged = false;
+        let mut yt_auth_uploaded = false;
+        if cfg.sync_yt_auth {
+            let e2e_key = derive_yt_auth_key_for_config(cfg)?;
+            let remote_auth = if remote_files.iter().any(|f| f == YT_AUTH_FILENAME) {
+                match client.get_bytes(YT_AUTH_FILENAME).await? {
+                    Some(bytes) if !bytes.is_empty() => Some(open_yt_auth_envelope(&bytes, &e2e_key)?),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            let (to_push, changed_local, needs_push) = self.reconcile_yt_auth(remote_auth);
+            yt_auth_merged = changed_local;
+            if needs_push
+                && let Some(payload) = to_push
+            {
+                let sealed = seal_yt_auth_envelope(&payload, &e2e_key)?;
+                client
+                    .put_bytes_with_content_type(
+                        YT_AUTH_FILENAME,
+                        sealed,
+                        "application/octet-stream",
+                    )
+                    .await?;
+                yt_auth_uploaded = true;
+            }
+        }
+
         Ok(SyncOutcome {
             events_added_local: total_added_local,
             months_uploaded,
             total_events: total_merged_events,
             profile_merged,
             profile_uploaded,
+            yt_auth_merged,
+            yt_auth_uploaded,
         })
     }
 
@@ -1503,6 +1842,25 @@ impl PlayerCore {
             }
         }
 
+        let mut yt_auth_merged = false;
+        let mut yt_auth_uploaded = false;
+        if cfg.sync_yt_auth {
+            let e2e_key = derive_yt_auth_key_for_config(cfg)?;
+            let remote_auth = match remote_slots.get(YT_AUTH_SLOT) {
+                Some(bytes) if !bytes.is_empty() => Some(open_yt_auth_envelope(bytes, &e2e_key)?),
+                _ => None,
+            };
+            let (to_push, changed_local, needs_push) = self.reconcile_yt_auth(remote_auth);
+            yt_auth_merged = changed_local;
+            if needs_push
+                && let Some(payload) = to_push
+            {
+                let sealed = seal_yt_auth_envelope(&payload, &e2e_key)?;
+                to_publish.push((YT_AUTH_SLOT.to_string(), sealed));
+                yt_auth_uploaded = true;
+            }
+        }
+
         if !to_publish.is_empty() {
             nostr_publish_slots(&relays, &crypto, to_publish).await?;
         }
@@ -1513,6 +1871,8 @@ impl PlayerCore {
             total_events: total_merged_events,
             profile_merged,
             profile_uploaded,
+            yt_auth_merged,
+            yt_auth_uploaded,
         })
     }
 
@@ -1625,6 +1985,56 @@ impl PlayerCore {
         }
 
         Ok((merged, changed_local, remote_needs_push))
+    }
+
+    fn reconcile_yt_auth(
+        &self,
+        remote: Option<SyncedYtAuth>,
+    ) -> (Option<SyncedYtAuth>, bool, bool) {
+        let now = Utc::now().timestamp();
+        let local = {
+            let st = self.state.read();
+            SyncedYtAuth::from_local(&st.settings.yt_music)
+        };
+        let (result, changed_local, needs_push) = merge_yt_auth(&local, remote.as_ref(), now);
+
+        if changed_local
+            && let Some(ref adopted) = result
+        {
+            {
+                let mut st = self.state.write();
+                if adopted.has_auth() {
+                    st.settings.yt_music.cookie_header = adopted.cookie_header.clone();
+                    st.settings.yt_music.oauth_token = adopted.oauth_token.clone();
+                    st.settings.yt_music.account_name = adopted.account_name.clone();
+                    st.settings.yt_music.account_handle = adopted.account_handle.clone();
+                    st.settings.yt_music.account_avatar_url = adopted.account_avatar_url.clone();
+                    st.settings.yt_music.account_is_premium = adopted.account_is_premium;
+                } else {
+                    st.settings.yt_music.cookie_header.clear();
+                    st.settings.yt_music.oauth_token.clear();
+                    st.settings.yt_music.account_name.clear();
+                    st.settings.yt_music.account_handle.clear();
+                    st.settings.yt_music.account_avatar_url.clear();
+                    st.settings.yt_music.account_is_premium = false;
+                }
+                st.settings.yt_music.auth_updated_at = adopted.updated_at;
+                self.save_settings_if_persistent(&st.settings);
+            }
+            self.sync_yt_service_from_settings();
+            self.yt.bump_network_generation();
+            self.yt.clear_stream_cache();
+        } else if needs_push
+            && let Some(ref pushed) = result
+            && local.updated_at <= 0
+            && pushed.updated_at > 0
+        {
+            let mut st = self.state.write();
+            st.settings.yt_music.auth_updated_at = pushed.updated_at;
+            self.save_settings_if_persistent(&st.settings);
+        }
+
+        (result, changed_local, needs_push)
     }
 }
 
@@ -2169,5 +2579,214 @@ mod tests {
         );
         desktop_settings.layout_mode = noctune_cache::LayoutMode::Classic;
         assert_eq!(desktop_settings.layout_mode, noctune_cache::LayoutMode::Classic);
+    }
+
+    #[test]
+    fn yt_auth_zk_envelope_roundtrip_wrong_key_and_tamper_rejected() {
+        let nostr_key = generate_nostr_sync_key();
+        let nostr_cfg = CloudSyncConfig {
+            backend: CloudSyncBackend::Nostr,
+            sync_yt_auth: true,
+            nostr_sync_key: nostr_key.clone(),
+            ..Default::default()
+        };
+        let key_nostr = derive_yt_auth_key_for_config(&nostr_cfg).expect("nostr hkdf key");
+        // Verify strict domain separation: YT auth HKDF key MUST differ from outer Nostr AEAD key.
+        let outer = SyncCrypto::from_sync_key(&nostr_key).expect("outer crypto");
+        assert_ne!(&*key_nostr, &outer.aead_key);
+
+        let payload = SyncedYtAuth {
+            version: SYNC_SCHEMA_VERSION,
+            updated_at: 1_766_123_456,
+            revoked: false,
+            cookie_header: "SAPISID=secret_sapisid_value_999; __Secure-3PAPISID=sec3_val".into(),
+            oauth_token: String::new(),
+            account_name: "Test Listener".into(),
+            account_handle: "@listener".into(),
+            account_avatar_url: "https://lh3.googleusercontent.com/a/example".into(),
+            account_is_premium: true,
+        };
+
+        let sealed = seal_yt_auth_envelope(&payload, &key_nostr).expect("seal envelope");
+        assert!(sealed.starts_with(YT_AUTH_ENVELOPE_MAGIC));
+        // Ciphertext must contain ZERO plaintext secret bytes.
+        let as_lossy = String::from_utf8_lossy(&sealed);
+        assert!(!as_lossy.contains("secret_sapisid_value_999"));
+        assert!(!as_lossy.contains("Test Listener"));
+
+        let opened = open_yt_auth_envelope(&sealed, &key_nostr).expect("open envelope");
+        assert_eq!(opened, payload);
+
+        // Wrong key MUST fail decryption.
+        let other_cfg = CloudSyncConfig {
+            backend: CloudSyncBackend::Nostr,
+            sync_yt_auth: true,
+            nostr_sync_key: generate_nostr_sync_key(),
+            ..Default::default()
+        };
+        let other_key = derive_yt_auth_key_for_config(&other_cfg).expect("other key");
+        assert!(open_yt_auth_envelope(&sealed, &other_key).is_err());
+
+        // Single-bit ciphertext tamper MUST fail Poly1305 tag verification.
+        let mut tampered = sealed.clone();
+        let last_idx = tampered.len() - 1;
+        tampered[last_idx] ^= 0x01;
+        assert!(open_yt_auth_envelope(&tampered, &key_nostr).is_err());
+
+        // WebDAV MUST refuse to derive a key from webdav_password when yt_auth_e2e_key is empty!
+        let webdav_no_key = CloudSyncConfig {
+            backend: CloudSyncBackend::WebDav,
+            sync_yt_auth: true,
+            webdav_url: "https://app.koofr.net/dav/Koofr".into(),
+            webdav_username: "alice".into(),
+            webdav_password: "super-strong-webdav-password".into(),
+            yt_auth_e2e_key: String::new(),
+            ..Default::default()
+        };
+        assert!(derive_yt_auth_key_for_config(&webdav_no_key).is_err());
+
+        // WebDAV with local NYTK1- key seals & opens cleanly and depends ONLY on yt_auth_e2e_key.
+        let local_key = generate_yt_auth_e2e_key();
+        assert!(local_key.starts_with(YT_AUTH_KEY_PREFIX));
+        let mut webdav_ok = webdav_no_key;
+        webdav_ok.yt_auth_e2e_key = local_key;
+        let k1 = derive_yt_auth_key_for_config(&webdav_ok).expect("webdav e2e key");
+        webdav_ok.webdav_password = "completely-different-password".into();
+        let k2 = derive_yt_auth_key_for_config(&webdav_ok).expect("webdav e2e key 2");
+        assert_eq!(*k1, *k2, "WebDAV E2E key must be independent of webdav_password");
+        let w_sealed = seal_yt_auth_envelope(&payload, &k1).expect("seal webdav");
+        assert_eq!(open_yt_auth_envelope(&w_sealed, &k2).expect("open webdav"), payload);
+    }
+
+    #[test]
+    fn yt_auth_reconcile_adopts_on_fresh_device_pushes_new_and_propagates_revocation_tombstone() {
+        let active_pc = SyncedYtAuth {
+            version: SYNC_SCHEMA_VERSION,
+            updated_at: 1000,
+            revoked: false,
+            cookie_header: "SAPISID=pc_token_1; SID=sid1".into(),
+            oauth_token: String::new(),
+            account_name: "Nexy".into(),
+            account_handle: "@nexy".into(),
+            account_avatar_url: String::new(),
+            account_is_premium: true,
+        };
+
+        // 1. Fresh/empty device (updated_at = 0) with empty cloud -> strict no-op.
+        let fresh = SyncedYtAuth::default();
+        let (res0, changed0, push0) = merge_yt_auth(&fresh, None, 2000);
+        assert!(res0.is_none() && !changed0 && !push0);
+
+        // 2. Fresh device sees active remote -> adopts remote, does NOT overwrite cloud.
+        let (res1, changed1, push1) = merge_yt_auth(&fresh, Some(&active_pc), 2000);
+        assert!(changed1 && !push1);
+        assert_eq!(res1.expect("adopted"), active_pc);
+
+        // 3. Same state on both devices -> strict no-op (no unnecessary uploads).
+        let (res2, changed2, push2) = merge_yt_auth(&active_pc, Some(&active_pc), 2000);
+        assert!(res2.is_none() && !changed2 && !push2);
+
+        // 4. Explicit logout on PC produces newer revoked tombstone -> pushes tombstone to wipe cloud.
+        let logout_pc = SyncedYtAuth {
+            version: SYNC_SCHEMA_VERSION,
+            updated_at: 1500,
+            revoked: true,
+            ..Default::default()
+        };
+        let (res3, changed3, push3) = merge_yt_auth(&logout_pc, Some(&active_pc), 2000);
+        assert!(!changed3 && push3);
+        let tombstone = res3.expect("tombstone");
+        assert!(tombstone.revoked && !tombstone.has_auth() && tombstone.cookie_header.is_empty());
+
+        // 5. Mac (still holding old active session ts=1000) syncs against tombstone ts=1500 -> logs out locally!
+        let (res4, changed4, push4) = merge_yt_auth(&active_pc, Some(&tombstone), 2000);
+        assert!(changed4 && !push4);
+        let mac_cleared = res4.expect("mac cleared");
+        assert!(mac_cleared.revoked && !mac_cleared.has_auth());
+
+        // 6. Re-login later on Mac (ts=2500) supersedes old tombstone (ts=1500) and pushes new session!
+        let mut relogin_mac = active_pc.clone();
+        relogin_mac.updated_at = 2500;
+        relogin_mac.cookie_header = "SAPISID=mac_new_token_2".into();
+        let (res5, changed5, push5) = merge_yt_auth(&relogin_mac, Some(&tombstone), 2600);
+        assert!(!changed5 && push5);
+        assert_eq!(res5.expect("relogin").cookie_header, "SAPISID=mac_new_token_2");
+
+        // 7. Compaction strips non-auth tracking cookies before sync.
+        let mut yt_settings = noctune_cache::YouTubeMusicSettings::default();
+        yt_settings.cookie_header = "_ga=GA1.2.junk; NID=511=junk_nid; AEC=junk_aec; SAPISID=real_sap; __Secure-3PAPISID=real_3p; SID=real_sid".into();
+        yt_settings.auth_updated_at = 3000;
+        let compacted = SyncedYtAuth::from_local(&yt_settings);
+        assert!(compacted.cookie_header.contains("SAPISID=real_sap"));
+        assert!(!compacted.cookie_header.contains("_ga="));
+        assert!(!compacted.cookie_header.contains("NID="));
+        assert!(!compacted.cookie_header.contains("AEC="));
+    }
+
+    #[tokio::test]
+    async fn save_cloud_sync_config_auto_generates_webdav_yt_e2e_key() {
+        let (_guard, root) = crate::test_core_lock().await;
+        let iso = root.join(format!("sync-yt-key-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&iso).expect("create iso dir");
+        let (core, _rx) = PlayerCore::start_with_options(crate::PlayerCoreOptions {
+            bus_suffix: Some("noctune_sync_yt_key_test".into()),
+            enable_tray: false,
+            headless_audio: true,
+            isolated_dir: Some(iso.clone()),
+            ..Default::default()
+        })
+        .await
+        .expect("start core");
+
+        let cfg = CloudSyncConfig {
+            backend: CloudSyncBackend::WebDav,
+            sync_yt_auth: true,
+            webdav_url: "https://app.koofr.net/dav/Koofr".into(),
+            webdav_username: "tester".into(),
+            webdav_password: "app-password".into(),
+            yt_auth_e2e_key: String::new(),
+            ..Default::default()
+        };
+        core.save_cloud_sync_config(cfg).expect("save sync cfg");
+        let saved = core.cloud_sync_config();
+        assert!(saved.sync_yt_auth);
+        assert!(saved.yt_auth_e2e_key.starts_with(YT_AUTH_KEY_PREFIX));
+
+        // End-to-end PlayerCore reconcile: fresh core adopts sealed YT auth, then clears on logout tombstone.
+        let key = derive_yt_auth_key_for_config(&saved).expect("derive webdav e2e key");
+        let remote_payload = SyncedYtAuth {
+            version: SYNC_SCHEMA_VERSION,
+            updated_at: Utc::now().timestamp() + 10,
+            revoked: false,
+            cookie_header: "SAPISID=e2e_test_sap; __Secure-3PAPISID=e2e_test_3p".into(),
+            oauth_token: String::new(),
+            account_name: "Sync User".into(),
+            account_handle: "@syncuser".into(),
+            account_avatar_url: String::new(),
+            account_is_premium: true,
+        };
+        let sealed = seal_yt_auth_envelope(&remote_payload, &key).expect("seal");
+        let opened = open_yt_auth_envelope(&sealed, &key).expect("open");
+        let (_, changed_adopt, push_adopt) = core.reconcile_yt_auth(Some(opened));
+        assert!(changed_adopt && !push_adopt);
+        {
+            let st = core.state.read();
+            assert_eq!(st.settings.yt_music.account_name, "Sync User");
+            assert!(st.settings.yt_music.account_is_premium);
+            assert!(st.settings.yt_music.cookie_header.contains("SAPISID=e2e_test_sap"));
+        }
+
+        // Explicit logout creates newer tombstone that overwrites remote active session.
+        core.clear_yt_cookies();
+        {
+            let mut st = core.state.write();
+            st.settings.yt_music.auth_updated_at = remote_payload.updated_at + 10;
+        }
+        let (tomb, changed_out, push_out) = core.reconcile_yt_auth(Some(remote_payload));
+        assert!(!changed_out && push_out);
+        let tomb = tomb.expect("tombstone");
+        assert!(tomb.revoked && !tomb.has_auth());
+
+        let _ = std::fs::remove_dir_all(&iso);
     }
 }

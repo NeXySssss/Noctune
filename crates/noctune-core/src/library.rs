@@ -1006,56 +1006,59 @@ impl PlayerCore {
             }
             let yt_detail = self.yt.client().get_artist(artist_id).await?;
             let mut brief = crate::ytmusic::yt_artist_to_brief_info(&yt_detail);
-            if let Some(cli) = cli_opt
-                && !yt_detail.name.trim().is_empty()
-                && let Ok(Ok(sr)) = tokio::time::timeout(
-                    Duration::from_secs(4),
-                    cli.search(&yt_detail.name, "artist", 0),
-                )
-                .await
-            {
-                let target_norm = normalize_match_text(&yt_detail.name);
-                if let Some(ym_art) = sr.artists.and_then(|b| {
-                    b.results
-                        .into_iter()
-                        .find(|a| normalize_match_text(&a.name) == target_norm)
-                }) {
-                    let (ym_brief_res, ym_direct_res) = tokio::join!(
-                        cli.get_artist_brief(&ym_art.id),
-                        cli.get_artist_direct_albums(
-                            &ym_art.id,
-                            0,
-                            ARTIST_ALBUMS_PAGE_SIZE,
-                            "year",
-                        ),
-                    );
-                    if let Ok(mut ym_brief) = ym_brief_res {
-                        merge_artist_releases(&mut ym_brief, ym_direct_res.ok());
-                        let yt_releases: Vec<_> = yt_detail
-                            .albums
+            if let Some(cli) = cli_opt {
+                let clean_yt_name = crate::playback::clean_yt_artist_for_ym(&yt_detail.name);
+                if !clean_yt_name.trim().is_empty()
+                    && let Ok(Ok(sr)) = tokio::time::timeout(
+                        Duration::from_secs(4),
+                        cli.search(&clean_yt_name, "artist", 0),
+                    )
+                    .await
+                {
+                    let target_norm = normalize_match_text(&clean_yt_name);
+                    if let Some(ym_art) = sr.artists.and_then(|b| {
+                        b.results
                             .into_iter()
-                            .chain(yt_detail.singles)
-                            .collect();
-                        ym_brief.albums =
-                            crate::ytmusic::merge_unified_albums(ym_brief.albums, yt_releases);
-                        for yt_tr in yt_detail.top_tracks {
-                            let model = crate::ytmusic::yt_track_to_model(&yt_tr);
-                            if !ym_brief.popular_tracks.iter().any(|ym| {
-                                is_canonical_track_match(
-                                    &ym.artist_names(),
-                                    &ym.display_title(),
-                                    ym.duration_ms,
-                                    None,
-                                    &model.artist_names(),
-                                    &model.display_title(),
-                                    model.duration_ms,
-                                    None,
-                                )
-                            }) {
-                                ym_brief.popular_tracks.push(model);
+                            .find(|a| normalize_match_text(&a.name) == target_norm)
+                    }) {
+                        let (ym_brief_res, ym_direct_res) = tokio::join!(
+                            cli.get_artist_brief(&ym_art.id),
+                            cli.get_artist_direct_albums(
+                                &ym_art.id,
+                                0,
+                                ARTIST_ALBUMS_PAGE_SIZE,
+                                "year",
+                            ),
+                        );
+                        if let Ok(mut ym_brief) = ym_brief_res {
+                            merge_artist_releases(&mut ym_brief, ym_direct_res.ok());
+                            let yt_releases: Vec<_> = yt_detail
+                                .albums
+                                .into_iter()
+                                .chain(yt_detail.singles)
+                                .collect();
+                            ym_brief.albums =
+                                crate::ytmusic::merge_unified_albums(ym_brief.albums, yt_releases);
+                            for yt_tr in yt_detail.top_tracks {
+                                let model = crate::ytmusic::yt_track_to_model(&yt_tr);
+                                if !ym_brief.popular_tracks.iter().any(|ym| {
+                                    is_canonical_track_match(
+                                        &ym.artist_names(),
+                                        &ym.display_title(),
+                                        ym.duration_ms,
+                                        None,
+                                        &model.artist_names(),
+                                        &model.display_title(),
+                                        model.duration_ms,
+                                        None,
+                                    )
+                                }) {
+                                    ym_brief.popular_tracks.push(model);
+                                }
                             }
+                            ym_brief.source_id = Some(artist_id.to_string());
+                            brief = ym_brief;
                         }
-                        brief = ym_brief;
                     }
                 }
             }

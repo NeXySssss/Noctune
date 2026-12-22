@@ -40,7 +40,9 @@ pub use noctune_ytmusic::{
     encode_yt_auth_qr_uri, parse_flexible_yt_auth, parse_playlist_id as parse_yt_playlist_id,
 };
 pub use stats::{ListeningStatsReport, TopArtistStat, TopTrackStat};
-pub use sync::{generate_nostr_sync_key, CloudSyncStatus, SyncOutcome};
+pub use sync::{
+    generate_nostr_sync_key, generate_yt_auth_e2e_key, CloudSyncStatus, SyncOutcome,
+};
 pub use types::{
     CombineMode, CoreNotification, HolidayTreeArtist, PlaybackOrigin, PlayerUiState,
     TrackPlaceholderExt, TrackSource, UnifiedSearchResponse, UnifiedTrackGroup,

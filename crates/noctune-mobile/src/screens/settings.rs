@@ -33,7 +33,7 @@ pub const QUALITIES: [(AudioQuality, &str); 3] = [
     (AudioQuality::Standard, "192 кбит/с"),
 ];
 
-const SWITCH_IDS: [&[LiveId]; 20] = [
+const SWITCH_IDS: [&[LiveId]; 21] = [
     ids!(pref_connect_enabled),
     ids!(pref_adaptive_quality),
     ids!(btn_norm_toggle),
@@ -48,6 +48,7 @@ const SWITCH_IDS: [&[LiveId]; 20] = [
     ids!(pref_follow),
     ids!(pref_sync_auto),
     ids!(pref_sync_profile),
+    ids!(pref_sync_yt_auth),
     ids!(pref_ynison),
     ids!(pref_stats),
     ids!(pref_measure),
@@ -67,7 +68,7 @@ const HEADING_IDS: [&[LiveId]; 8] = [
     ids!(settings_heading_winter),
 ];
 
-const PREF_IDS: [&[LiveId]; 48] = [
+const PREF_IDS: [&[LiveId]; 49] = [
     ids!(pref_connect_enabled),
     ids!(pref_connect_name),
     ids!(pref_connect_mode),
@@ -77,6 +78,7 @@ const PREF_IDS: [&[LiveId]; 48] = [
     ids!(pref_sync_paste),
     ids!(pref_sync_auto),
     ids!(pref_sync_profile),
+    ids!(pref_sync_yt_auth),
     ids!(pref_interface),
     ids!(pref_quality),
     ids!(pref_adaptive_quality),
@@ -357,8 +359,14 @@ script_mod! {
             }
             pref_sync_profile := TogglePreference{
                 pref_col.row.title_col.name.text: "Настройки, папки и пресеты"
-                pref_col.pref_div.visible: false
                 press_pad.a11y_name: "Синхронизировать настройки и папки"
+            }
+            pref_sync_yt_auth := TogglePreference{
+                pref_col.row.title_col.name.text: "Вход YouTube Music (E2E)"
+                pref_col.row.title_col.sub.visible: true
+                pref_col.row.title_col.sub.text: "Шифруется на устройстве"
+                pref_col.pref_div.visible: false
+                press_pad.a11y_name: "Синхронизировать вход YouTube Music"
             }
             sync_status_note := Note{
                 padding: Inset{top: 2 bottom: 6}
@@ -912,6 +920,7 @@ pub(crate) fn sync(
             );
             set_switch_visual(ui, cx, ids!(pref_sync_auto), sync_cfg.auto_sync);
             set_switch_visual(ui, cx, ids!(pref_sync_profile), sync_cfg.sync_profile);
+            set_switch_visual(ui, cx, ids!(pref_sync_yt_auth), sync_cfg.sync_yt_auth);
             ui.label(cx, ids!(btn_sync_now.label)).set_text(
                 cx,
                 if sync_st.syncing {
@@ -1391,6 +1400,9 @@ pub(crate) fn handle_actions(
     }
     if tap!(pref_yt_auth) {
         return vec![UiAction::YtOpenAuthSheet];
+    }
+    if tap!(pref_sync_yt_auth) {
+        return vec![UiAction::ToggleCloudSyncYtAuth];
     }
 
     let Some(core) = runtime::get_core() else {

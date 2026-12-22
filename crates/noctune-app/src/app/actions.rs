@@ -805,7 +805,15 @@ impl NoctuneApp {
                 self.search_loading_more = false;
             }
             CoreNotification::ArtistLoaded(a) => {
-                if matches!(&self.page, Page::Artist(id) if id == &a.artist.id) {
+                let matches_page = matches!(
+                    &self.page,
+                    Page::Artist(id)
+                        if id == &a.artist.id || a.source_id.as_deref() == Some(id.as_str())
+                );
+                if matches_page {
+                    if matches!(&self.page, Page::Artist(id) if id != &a.artist.id) {
+                        self.page = Page::Artist(a.artist.id.clone());
+                    }
                     self.detail_loading = false;
                     self.artist_refreshing = false;
                     self.artist_albums_loading = false;
@@ -1873,6 +1881,13 @@ impl NoctuneApp {
         self.yt_auth_show_qr = false;
         self.core.clear_yt_cookies();
         self.ui.settings.yt_music = self.core.state.read().settings.yt_music.clone();
+        let sync_cfg = self.core.cloud_sync_config();
+        if sync_cfg.is_configured() && sync_cfg.auto_sync && sync_cfg.sync_yt_auth {
+            let c = self.core.clone();
+            self.rt.spawn(async move {
+                c.run_cloud_sync(true).await;
+            });
+        }
         if self.active_field == ActiveField::YtCookieImport {
             self.active_field = ActiveField::None;
         }
@@ -3460,6 +3475,8 @@ impl NoctuneApp {
             backend: self.sync_backend,
             auto_sync: self.sync_auto,
             sync_profile: self.sync_profile,
+            sync_yt_auth: self.sync_yt_auth,
+            yt_auth_e2e_key: prev.yt_auth_e2e_key,
             webdav_url: self.sync_webdav_url.trim().to_string(),
             webdav_username: self.sync_webdav_user.trim().to_string(),
             webdav_password: self
@@ -3472,6 +3489,67 @@ impl NoctuneApp {
             last_sync_ts: prev.last_sync_ts,
             last_sync_summary: prev.last_sync_summary,
         }
+    }
+
+    pub(super) fn toggle_sync_yt_auth(&mut self, cx: &mut Context<Self>) {
+        self.sync_yt_auth = !self.sync_yt_auth;
+        let cfg = self.build_cloud_sync_config();
+        if let Err(e) = self.core.save_cloud_sync_config(cfg) {
+            self.show_toast(format!("Не удалось сохранить настройку синка: {e}"));
+            cx.notify();
+            return;
+        }
+        let saved = self.core.cloud_sync_config();
+        if self.sync_yt_auth {
+            if saved.is_configured() {
+                if saved.backend == noctune_cache::CloudSyncBackend::WebDav {
+                    self.show_toast(
+                        "E2E-синхронизация входа YT включена — для других WebDAV-устройств обнови QR / Код переноса",
+                    );
+                }
+                let c = self.core.clone();
+                self.rt.spawn(async move {
+                    c.run_cloud_sync(false).await;
+                });
+            } else {
+                self.show_toast(
+                    "Включено — настрой облачную синхронизацию (По ключу или WebDAV) ниже",
+                );
+            }
+        } else {
+            self.show_toast("Синхронизация входа YouTube Music выключена");
+        }
+        cx.notify();
+    }
+
+    pub(super) fn apply_pasted_sync_pairing(&mut self, raw: &str, cx: &mut Context<Self>) {
+        let Some(cfg) = noctune_cache::CloudSyncConfig::from_pairing_input(raw) else {
+            self.show_toast("В буфере нет кода переноса синхронизации (noctune://sync?…)");
+            cx.notify();
+            return;
+        };
+        self.sync_backend = cfg.backend;
+        self.sync_auto = cfg.auto_sync;
+        self.sync_profile = cfg.sync_profile;
+        self.sync_yt_auth = cfg.sync_yt_auth;
+        self.sync_webdav_url = cfg.webdav_url.clone();
+        self.sync_webdav_user = cfg.webdav_username.clone();
+        self.sync_webdav_pass = cfg.webdav_password.clone();
+        self.sync_webdav_dir = cfg.webdav_remote_dir.clone();
+        self.sync_nostr_key = cfg.nostr_sync_key.clone();
+        match self.core.save_cloud_sync_config(cfg) {
+            Ok(()) => {
+                self.show_toast("Синхронизация подключена — обновляю данные…");
+                let c = self.core.clone();
+                self.rt.spawn(async move {
+                    c.run_cloud_sync(false).await;
+                });
+            }
+            Err(e) => {
+                self.show_toast(format!("Не удалось сохранить синк: {e}"));
+            }
+        }
+        cx.notify();
     }
 }
 

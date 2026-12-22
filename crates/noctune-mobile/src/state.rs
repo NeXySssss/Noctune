@@ -758,6 +758,7 @@ pub enum UiAction {
     PasteCloudSyncCode,
     ToggleCloudAutoSync,
     ToggleCloudSyncProfile,
+    ToggleCloudSyncYtAuth,
     RequestNotificationPermission,
     RequestCameraPermission,
     CollectDebugReport,

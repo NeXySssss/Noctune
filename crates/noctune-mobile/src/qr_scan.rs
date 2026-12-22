@@ -125,6 +125,7 @@ mod tests {
             backend: CloudSyncBackend::Nostr,
             auto_sync: true,
             sync_profile: true,
+            sync_yt_auth: true,
             nostr_sync_key: "noctune-sync-live-test-key-987654".into(),
             ..Default::default()
         };
@@ -136,8 +137,34 @@ mod tests {
             Some(QrPayload::Sync(parsed)) => {
                 assert_eq!(parsed.backend, CloudSyncBackend::Nostr);
                 assert_eq!(parsed.nostr_sync_key, sync_cfg.nostr_sync_key);
+                assert!(parsed.sync_yt_auth);
             }
             other => panic!("expected Sync payload, got {other:?}"),
+        }
+
+        let dav_cfg = CloudSyncConfig {
+            backend: CloudSyncBackend::WebDav,
+            auto_sync: true,
+            sync_profile: true,
+            sync_yt_auth: true,
+            yt_auth_e2e_key: "NYTK1-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(),
+            webdav_url: "https://app.koofr.net/dav/Koofr".into(),
+            webdav_username: "user@example.com".into(),
+            webdav_password: "app-password".into(),
+            webdav_remote_dir: "NoctuneSync".into(),
+            ..Default::default()
+        };
+        let dav_uri = dav_cfg.to_pairing_uri().expect("dav sync uri");
+        let (dbuf, dw, dh) = render_qr_to_luma(&dav_uri, 4, 4);
+        let ddecoded = decode_qr_grayscale(&dbuf, dw, dh, dw).expect("decode dav sync QR");
+        assert_eq!(ddecoded, dav_uri);
+        match classify_qr_payload(&ddecoded) {
+            Some(QrPayload::Sync(parsed)) => {
+                assert_eq!(parsed.backend, CloudSyncBackend::WebDav);
+                assert!(parsed.sync_yt_auth);
+                assert_eq!(parsed.yt_auth_e2e_key, dav_cfg.yt_auth_e2e_key);
+            }
+            other => panic!("expected WebDav Sync payload, got {other:?}"),
         }
 
         let jam_uri = noctune_cache::format_jam_pairing_uri("NOCT-77AB-99CD", "").unwrap();
