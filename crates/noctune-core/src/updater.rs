@@ -127,11 +127,19 @@ fn pick_asset_for_platform(assets: &[GhAsset], platform: TargetPlatform) -> Opti
     match platform {
         TargetPlatform::Linux => assets
             .iter()
-            .find(|a| matches(a, "linux", ".tar.gz"))
+            .find(|a| {
+                let lower = a.name.to_ascii_lowercase();
+                matches(a, "linux", ".tar.gz")
+                    && !lower.contains("relay")
+                    && !lower.contains("speaker")
+            })
             .or_else(|| {
-                assets
-                    .iter()
-                    .find(|a| a.name.to_ascii_lowercase().contains("linux"))
+                assets.iter().find(|a| {
+                    let lower = a.name.to_ascii_lowercase();
+                    lower.contains("linux")
+                        && !lower.contains("relay")
+                        && !lower.contains("speaker")
+                })
             }),
         TargetPlatform::Windows => assets
             .iter()

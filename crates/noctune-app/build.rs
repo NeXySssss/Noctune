@@ -29,7 +29,7 @@ fn main() -> io::Result<()> {
     // GPUI loads the application icon from Windows resource ID 1.
     // Embedding VERSIONINFO ensures Windows SMTC / ModernFlyouts / Volume Mixer display "Noctune".
     let path = icon.to_string_lossy().replace('\\', "/");
-    let pkg_ver = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.8.7".to_string());
+    let pkg_ver = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.8.8".to_string());
     let ver_nums: Vec<u16> = pkg_ver
         .split(['.', '-'])
         .take(3)
