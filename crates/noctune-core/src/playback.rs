@@ -1569,13 +1569,30 @@ impl PlayerCore {
         self: &'a Arc<Self>,
         start_playing: bool,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
-        Box::pin(self.play_current_index_at(start_playing, 0.0))
+        Box::pin(self.play_current_index_inner(start_playing, 0.0, false))
+    }
+
+    pub(super) fn play_current_index_auto_skip<'a>(
+        self: &'a Arc<Self>,
+        start_playing: bool,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+        Box::pin(self.play_current_index_inner(start_playing, 0.0, true))
     }
 
     pub(super) async fn play_current_index_at(
         self: &Arc<Self>,
         start_playing: bool,
         start_position_secs: f64,
+    ) {
+        self.play_current_index_inner(start_playing, start_position_secs, false)
+            .await;
+    }
+
+    async fn play_current_index_inner(
+        self: &Arc<Self>,
+        start_playing: bool,
+        start_position_secs: f64,
+        auto_skip_on_wave_err: bool,
     ) {
         self.cancel_clock_sync();
         let my_load_gen = self
@@ -1817,13 +1834,20 @@ impl PlayerCore {
                 let is_no_rights =
                     raw.contains("no-rights") || raw.contains("track-download-info-error");
                 let transient_err = is_transient_load_error(&raw);
-                let has_plus = self
-                    .state
-                    .read()
-                    .account
-                    .as_ref()
-                    .map(|a| a.has_active_plus())
-                    .unwrap_or(true);
+                let (has_plus, yt_logged_in) = {
+                    let st = self.state.read();
+                    (
+                        st.account
+                            .as_ref()
+                            .map(|a| a.has_active_plus())
+                            .unwrap_or(true),
+                        !st.settings.yt_music.cookie_header.trim().is_empty()
+                            || !st.settings.yt_music.oauth_token.trim().is_empty(),
+                    )
+                };
+                let is_yt_login_err = track.is_youtube()
+                    && (raw.contains("LOGIN_REQUIRED")
+                        || (!yt_logged_in && raw.contains("playability=UNPLAYABLE")));
                 let msg = if is_no_rights && !has_plus {
                     "Для прослушивания нужна подписка Яндекс Плюс".to_string()
                 } else if is_no_rights {
@@ -1831,6 +1855,18 @@ impl PlayerCore {
                         "«{}» заблокирован или недоступен в Яндекс Музыке (нет прав)",
                         track.title
                     )
+                } else if is_yt_login_err {
+                    if yt_logged_in {
+                        format!(
+                            "«{}»: YouTube запросил повторный вход в аккаунт (Настройки → YouTube Music)",
+                            track.title
+                        )
+                    } else {
+                        format!(
+                            "«{}»: YouTube требует вход в аккаунт (Настройки → YouTube Music)",
+                            track.title
+                        )
+                    }
                 } else if effective_start_playing && transient_err {
                     "Нет сети — продолжу автоматически при подключении".to_string()
                 } else {
@@ -1848,7 +1884,10 @@ impl PlayerCore {
                 );
                 let is_wave_active = {
                     let mut st = self.state.write();
-                    if (is_no_rights && has_plus) || (!transient_err && st.wave_active) {
+                    // Only mark genuine Yandex Music copyright/no-rights blocks in `unavailable_track_ids`
+                    // (rendered in UI as a red "Заблокирован" badge). Never mark YouTube auth/stream
+                    // failures as "Заблокирован".
+                    if is_no_rights && has_plus && !track.is_youtube() {
                         st.unavailable_track_ids.insert(track.id.clone());
                     }
                     st.is_buffering = false;
@@ -1858,7 +1897,8 @@ impl PlayerCore {
                 };
                 self.tick_wake.notify_one();
                 self.publish_connect_state();
-                if effective_start_playing && !transient_err && is_wave_active {
+                if auto_skip_on_wave_err && effective_start_playing && !transient_err && is_wave_active
+                {
                     let skips = self
                         .wave_consecutive_err_skips
                         .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
@@ -1869,6 +1909,14 @@ impl PlayerCore {
                             skips,
                             "Skipping unplayable Wave track automatically"
                         );
+                        if skips == 1 {
+                            let skip_toast = if is_yt_login_err {
+                                format!("{msg} — пропускаю")
+                            } else {
+                                format!("«{}» недоступен — пропускаю", track.title)
+                            };
+                            self.emit(CoreNotification::Toast(skip_toast));
+                        }
                         let me_skip = self.clone();
                         self.rt_handle.spawn(async move {
                             if me_skip
@@ -2729,7 +2777,7 @@ impl PlayerCore {
         }
         if let Some(idx) = next_idx {
             self.state.write().queue_index = idx;
-            self.play_current_index(start_playing).await;
+            self.play_current_index_auto_skip(start_playing).await;
             self.sync_mobile_browse_tree();
         } else {
             if is_rotor_wave {
@@ -3456,6 +3504,74 @@ mod tests {
             .cache
             .get_canonical_link_for_ym("555005", Some(CanonicalLinkKind::Uncut))
             .is_none());
+
+        let _ = std::fs::remove_dir_all(&iso);
+    }
+
+    #[tokio::test]
+    async fn manual_click_on_failed_yt_wave_track_never_marks_blocked_or_instaskips() {
+        let iso = std::env::temp_dir().join(format!(
+            "noctune-yt-manual-click-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&iso).unwrap();
+        let (core, mut rx) = PlayerCore::start_with_options(crate::PlayerCoreOptions {
+            bus_suffix: Some("noctune_playback_yt_manual_test".into()),
+            headless_audio: true,
+            isolated_dir: Some(iso.clone()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let yt_dead = Track::from_youtube(
+            "BV2ONkNfUP0",
+            "Erase me".into(),
+            vec![noctune_api::Artist {
+                id: "yt_a1".into(),
+                name: "Amira Elfeky".into(),
+                ..Default::default()
+            }],
+            None,
+            226_000,
+            None,
+            false,
+        );
+        let next_track = Track {
+            id: "159123020".into(),
+            title: "Ivory".into(),
+            available: true,
+            ..Default::default()
+        };
+        {
+            let mut st = core.state.write();
+            st.settings.yt_music.enabled = false;
+            st.wave_active = true;
+            st.queue = vec![yt_dead.clone(), next_track];
+            st.queue_index = 0;
+        }
+
+        // Manual click (play_current_index) MUST NOT mark yt track as "Заблокирован" or insta-skip!
+        core.play_current_index(true).await;
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        {
+            let st = core.state.read();
+            assert_eq!(st.queue_index, 0, "manual click must not insta-skip");
+            assert!(
+                !st.unavailable_track_ids.contains(&yt_dead.id),
+                "YT track must never be marked red [Заблокирован] in unavailable_track_ids"
+            );
+            assert!(
+                st.last_error.is_some(),
+                "manual click failure must surface a clear error"
+            );
+        }
+        let mut saw_toast = false;
+        while let Ok(ev) = rx.try_recv() {
+            if matches!(ev, CoreNotification::Toast(_)) {
+                saw_toast = true;
+            }
+        }
+        assert!(saw_toast, "manual click failure must emit a Toast to the user");
 
         let _ = std::fs::remove_dir_all(&iso);
     }

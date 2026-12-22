@@ -1278,3 +1278,47 @@ async fn lan_gateway_http_error_failover_past_five_peers_to_direct_and_check_con
     }
     direct_handle.abort();
 }
+
+#[tokio::test]
+async fn native_stream_resolver_preserves_login_required_over_web_remix_unplayable() {
+    let (addr, handle) = spawn_test_server(|req| async move {
+        let (_method, _uri, _headers, body) = read_req(req).await;
+        let parsed: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+        let client_name = parsed
+            .pointer("/context/client/clientName")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let resp_json = if client_name == "WEB_REMIX" {
+            json!({
+                "playabilityStatus": {
+                    "status": "UNPLAYABLE",
+                    "reason": "The page needs to be reloaded."
+                }
+            })
+        } else {
+            json!({
+                "playabilityStatus": {
+                    "status": "LOGIN_REQUIRED",
+                    "reason": "Sign in to confirm you're not a bot"
+                }
+            })
+        };
+        Response::new(full_body(resp_json.to_string()))
+    })
+    .await;
+
+    let router = Arc::new(YtGatewayRouter::new(YtTransportConfig::default()).unwrap());
+    let endpoints = YtEndpointConfig::with_mock_base(format!("http://{addr}"));
+    let resolver = NativeYtStreamResolver::with_endpoints(router, endpoints);
+
+    let err = resolver
+        .resolve_streams("BV2ONkNfUP0")
+        .await
+        .expect_err("all clients fail");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("LOGIN_REQUIRED"),
+        "expected LOGIN_REQUIRED to be preserved over WEB_REMIX UNPLAYABLE, got: {msg}"
+    );
+    handle.abort();
+}

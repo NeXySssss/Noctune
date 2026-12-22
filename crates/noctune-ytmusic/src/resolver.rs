@@ -232,6 +232,7 @@ impl YtStreamResolver for NativeYtStreamResolver {
             let mut best_loudness: Option<f32> = None;
             let mut best_duration: Option<u64> = None;
             let mut last_err: Option<YtMusicError> = None;
+            let mut login_err: Option<YtMusicError> = None;
 
             for &client_kind in &self.clients {
                 match self.probe_client(client_kind, video_id).await {
@@ -255,13 +256,17 @@ impl YtStreamResolver for NativeYtStreamResolver {
                             "YT player probe failed on {} for {video_id}: {e}",
                             client_kind.client_name()
                         );
-                        last_err = Some(e);
+                        if login_err.is_none() && e.to_string().contains("LOGIN_REQUIRED") {
+                            login_err = Some(e);
+                        } else {
+                            last_err = Some(e);
+                        }
                     }
                 }
             }
 
             if all_formats.is_empty() {
-                return Err(last_err.unwrap_or_else(|| {
+                return Err(login_err.or(last_err).unwrap_or_else(|| {
                     YtMusicError::StreamExtractionFailed(format!(
                         "no playable audio streams found for {video_id}"
                     ))
