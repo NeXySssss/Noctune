@@ -43,14 +43,24 @@ pub fn normalize_optional_yt_proxy(raw: Option<&str>) -> Result<Option<String>> 
     Ok(Some(normalized))
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum, Serialize)]
+#[cfg(feature = "lite")]
+pub const DEFAULT_SPEAKER_QUALITY: SpeakerQuality = SpeakerQuality::High;
+#[cfg(not(feature = "lite"))]
+pub const DEFAULT_SPEAKER_QUALITY: SpeakerQuality = SpeakerQuality::Lossless;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SpeakerQuality {
-    #[default]
     Lossless,
     High,
     Standard,
     Low,
+}
+
+impl Default for SpeakerQuality {
+    fn default() -> Self {
+        DEFAULT_SPEAKER_QUALITY
+    }
 }
 
 impl SpeakerQuality {
@@ -411,7 +421,7 @@ impl Default for ResolvedRunConfig {
         Self {
             name: None,
             audio_device: None,
-            quality: SpeakerQuality::Lossless,
+            quality: DEFAULT_SPEAKER_QUALITY,
             volume: DEFAULT_VOLUME_PCT,
             max_volume: DEFAULT_MAX_VOLUME_PCT,
             idle_release_secs: DEFAULT_IDLE_RELEASE_SECS,
@@ -722,7 +732,7 @@ relay_url = "https://relay.example.com"
         assert_eq!(def_cfg.max_volume, 100);
         assert_eq!(def_cfg.idle_release_secs, DEFAULT_IDLE_RELEASE_SECS);
         assert_eq!(def_cfg.cache_mb, DEFAULT_CACHE_MB);
-        assert_eq!(def_cfg.quality, SpeakerQuality::Lossless);
+        assert_eq!(def_cfg.quality, DEFAULT_SPEAKER_QUALITY);
 
         let low_ceil = ResolvedRunConfig::resolve(
             &empty,

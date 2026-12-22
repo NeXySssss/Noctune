@@ -218,6 +218,31 @@ impl PlayerCore {
         if let Some((manifest, window)) = bulk_opt {
             self.connect.publish_queue_manifest(manifest, Some(window));
         }
+        if !shuffle
+            && !smart_shuffle
+            && let Some(target) = tracks.get(start_index.min(tracks.len().saturating_sub(1)))
+        {
+            {
+                let mut st = self.state.write();
+                st.current_track = Some(target.clone());
+                st.duration_secs = target.duration_secs();
+                st.position_secs = 0.0;
+                st.is_playing = true;
+                st.is_buffering = true;
+                st.current_cover_path = target
+                    .cover_url(300)
+                    .and_then(|u| self.cover_map.read().get(&u).cloned());
+            }
+            self.connect.optimistically_update_remote_clock(|_, now| {
+                noctune_connect_proto::PlaybackClock::new(
+                    0,
+                    now,
+                    0.0,
+                    noctune_connect_proto::ClockState::Buffering,
+                )
+            });
+            self.tick_wake.notify_one();
+        }
     }
 
     /// Play a list of tracks starting at `start_index`.

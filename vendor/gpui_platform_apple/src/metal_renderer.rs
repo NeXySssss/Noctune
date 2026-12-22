@@ -142,7 +142,6 @@ pub struct MetalRenderer {
     surfaces_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     native_views_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     glass_pipeline_state: Option<Retained<ProtocolObject<dyn MTLRenderPipelineState>>>,
-    glass_depth_state: Retained<ProtocolObject<dyn MTLDepthStencilState>>,
     glass_backdrops: Vec<Retained<ProtocolObject<dyn MTLTexture>>>,
     glass_init_logged: bool,
     depth_write_state: Retained<ProtocolObject<dyn MTLDepthStencilState>>,
@@ -374,8 +373,6 @@ impl MetalRenderer {
                     log::warn!("Metal Liquid Glass pipeline unavailable: {err:#}");
                 })
                 .ok();
-        let glass_depth_state =
-            build_depth_stencil_state_with_compare(&device, MTLCompareFunction::Always, false)?;
 
         let depth_write_state = build_depth_stencil_state(&device, true)?;
         let depth_test_state = build_depth_stencil_state(&device, false)?;
@@ -419,7 +416,6 @@ impl MetalRenderer {
             surfaces_pipeline_state,
             native_views_pipeline_state,
             glass_pipeline_state,
-            glass_depth_state,
             glass_backdrops: Vec::new(),
             glass_init_logged: false,
             depth_write_state,
@@ -737,128 +733,155 @@ impl MetalRenderer {
         let depth_texture = self.depth_texture_matching(texture)?;
 
         let has_backdrops = !scene.backdrops.is_empty();
-        let mut command_encoder = new_command_encoder_for_texture(
-            &command_buffer,
-            texture,
-            &depth_texture,
-            viewport_size,
-            MTLClearColor {
-                red: 0.,
-                green: 0.,
-                blue: 0.,
-                alpha,
-            },
-            has_backdrops,
-        )?;
         let depth_scale = quad_depth_scale(scene.quads.len());
-        // SAFETY: Metal copies both values, which match every vertex shader's
-        // `GlobalInputIndex_ViewportSize` and `GlobalInputIndex_DepthScale` arguments.
-        unsafe {
-            command_encoder.setVertexBytes_length_atIndex(
-                ptr::NonNull::from(&viewport_size).cast(),
-                mem::size_of_val(&viewport_size),
-                GlobalInputIndex::ViewportSize as usize,
-            );
-            command_encoder.setVertexBytes_length_atIndex(
-                ptr::NonNull::from(&depth_scale).cast(),
-                mem::size_of_val(&depth_scale),
-                GlobalInputIndex::DepthScale as usize,
-            );
-        }
-
-        self.draw_opaque_quads(scene.quads.len(), instance_bindings, &command_encoder);
-        command_encoder.setDepthStencilState(Some(&self.depth_test_state));
-
+        let clear_color = MTLClearColor {
+            red: 0.,
+            green: 0.,
+            blue: 0.,
+            alpha,
+        };
+        let mut batches = scene.batches();
+        let mut scan = scene.batches();
         let mut quad_cursor: u32 = 0;
         let mut path_tile_cursor = 0;
-        for batch in scene.batches() {
-            // Quad shaders assign each quad its own depth.
-            // In every other batch type, the depth is fixed to the position of the quad cursor.
-            let (znear, zfar) = if matches!(&batch, PrimitiveBatch::Quads(_)) {
-                (0.0, 1.0)
-            } else {
-                let depth = quad_depth(quad_cursor, depth_scale) as f64;
-                (depth, depth)
-            };
-            command_encoder.setViewport(MTLViewport {
-                originX: 0.0,
-                originY: 0.0,
-                width: i32::from(viewport_size.width) as f64,
-                height: i32::from(viewport_size.height) as f64,
-                znear,
-                zfar,
-            });
+        let mut first = true;
 
-            match batch {
-                PrimitiveBatch::Shadows(range) => {
-                    self.draw_shadows(range, instance_bindings, &command_encoder)
-                }
-                PrimitiveBatch::Quads(range) => {
-                    quad_cursor += range.len() as u32;
-                    self.draw_quads(range, instance_bindings, &command_encoder)
-                }
-                PrimitiveBatch::Paths(range) => {
-                    let tiles_start = path_tile_cursor;
-                    path_tile_cursor += scene.paths[range]
-                        .iter()
-                        .map(PaintedPath::tile_count)
-                        .sum::<usize>();
-                    self.draw_path_tiles(
-                        tiles_start..path_tile_cursor,
-                        instance_bindings,
-                        &command_encoder,
-                    )
-                }
-                PrimitiveBatch::Underlines(range) => {
-                    self.draw_underlines(range, instance_bindings, &command_encoder)
-                }
-                PrimitiveBatch::MonochromeSprites { texture_id, range } => self
-                    .draw_monochrome_sprites(
-                        texture_id,
-                        range,
-                        instance_bindings,
-                        &command_encoder,
-                    ),
-                PrimitiveBatch::PolychromeSprites { texture_id, range } => self
-                    .draw_polychrome_sprites(
-                        texture_id,
-                        range,
-                        instance_bindings,
-                        &command_encoder,
-                    ),
-                PrimitiveBatch::Surfaces(range) => {
-                    if let Err(error) = self.draw_surfaces(
-                        &scene.surfaces[range.clone()],
-                        range.start,
-                        instance_bindings,
-                        &command_encoder,
-                        surface_textures,
-                    ) {
-                        command_encoder.endEncoding();
-                        return Err(error);
+        loop {
+            let mut quad_end = scene.quads.len();
+            if has_backdrops {
+                quad_end = quad_cursor as usize;
+                for batch in scan.by_ref() {
+                    match batch {
+                        PrimitiveBatch::Quads(range) => quad_end = range.end,
+                        PrimitiveBatch::Backdrops(_) => break,
+                        _ => {}
                     }
                 }
-                PrimitiveBatch::Backdrops(range) => {
-                    if let Err(error) = self.draw_backdrops(
-                        &scene.backdrops[range],
-                        &command_buffer,
-                        &mut command_encoder,
-                        texture,
-                        &depth_texture,
-                        viewport_size,
-                        depth_scale,
-                    ) {
-                        return Err(error);
-                    }
-                }
-                PrimitiveBatch::NativeViews(range) => {
-                    self.draw_native_views(range, instance_bindings, &command_encoder)
-                }
-                PrimitiveBatch::SubpixelSprites { .. } => unreachable!(),
             }
-        }
 
-        command_encoder.endEncoding();
+            let command_encoder = new_command_encoder_for_texture(
+                &command_buffer,
+                texture,
+                &depth_texture,
+                viewport_size,
+                first.then_some(clear_color),
+            )?;
+            // SAFETY: Metal copies both values, which match every vertex shader's
+            // `GlobalInputIndex_ViewportSize` and `GlobalInputIndex_DepthScale` arguments.
+            unsafe {
+                command_encoder.setVertexBytes_length_atIndex(
+                    ptr::NonNull::from(&viewport_size).cast(),
+                    mem::size_of_val(&viewport_size),
+                    GlobalInputIndex::ViewportSize as usize,
+                );
+                command_encoder.setVertexBytes_length_atIndex(
+                    ptr::NonNull::from(&depth_scale).cast(),
+                    mem::size_of_val(&depth_scale),
+                    GlobalInputIndex::DepthScale as usize,
+                );
+            }
+
+            self.draw_opaque_quads_range(
+                quad_cursor as usize..quad_end,
+                instance_bindings,
+                &command_encoder,
+            );
+            command_encoder.setDepthStencilState(Some(&self.depth_test_state));
+
+            let mut boundary = None;
+            for batch in batches.by_ref() {
+                if let PrimitiveBatch::Backdrops(range) = batch {
+                    boundary = Some(range);
+                    break;
+                }
+                // Quad shaders assign each quad its own depth.
+                // In every other batch type, the depth is fixed to the position of the quad cursor.
+                let (znear, zfar) = if matches!(&batch, PrimitiveBatch::Quads(_)) {
+                    (0.0, 1.0)
+                } else {
+                    let depth = quad_depth(quad_cursor, depth_scale) as f64;
+                    (depth, depth)
+                };
+                command_encoder.setViewport(MTLViewport {
+                    originX: 0.0,
+                    originY: 0.0,
+                    width: i32::from(viewport_size.width) as f64,
+                    height: i32::from(viewport_size.height) as f64,
+                    znear,
+                    zfar,
+                });
+
+                match batch {
+                    PrimitiveBatch::Shadows(range) => {
+                        self.draw_shadows(range, instance_bindings, &command_encoder)
+                    }
+                    PrimitiveBatch::Quads(range) => {
+                        quad_cursor += range.len() as u32;
+                        self.draw_quads(range, instance_bindings, &command_encoder)
+                    }
+                    PrimitiveBatch::Paths(range) => {
+                        let tiles_start = path_tile_cursor;
+                        path_tile_cursor += scene.paths[range]
+                            .iter()
+                            .map(PaintedPath::tile_count)
+                            .sum::<usize>();
+                        self.draw_path_tiles(
+                            tiles_start..path_tile_cursor,
+                            instance_bindings,
+                            &command_encoder,
+                        )
+                    }
+                    PrimitiveBatch::Underlines(range) => {
+                        self.draw_underlines(range, instance_bindings, &command_encoder)
+                    }
+                    PrimitiveBatch::MonochromeSprites { texture_id, range } => self
+                        .draw_monochrome_sprites(
+                            texture_id,
+                            range,
+                            instance_bindings,
+                            &command_encoder,
+                        ),
+                    PrimitiveBatch::PolychromeSprites { texture_id, range } => self
+                        .draw_polychrome_sprites(
+                            texture_id,
+                            range,
+                            instance_bindings,
+                            &command_encoder,
+                        ),
+                    PrimitiveBatch::Surfaces(range) => {
+                        if let Err(error) = self.draw_surfaces(
+                            &scene.surfaces[range.clone()],
+                            range.start,
+                            instance_bindings,
+                            &command_encoder,
+                            surface_textures,
+                        ) {
+                            command_encoder.endEncoding();
+                            return Err(error);
+                        }
+                    }
+                    PrimitiveBatch::NativeViews(range) => {
+                        self.draw_native_views(range, instance_bindings, &command_encoder)
+                    }
+                    PrimitiveBatch::Backdrops(_) | PrimitiveBatch::SubpixelSprites { .. } => {
+                        unreachable!()
+                    }
+                }
+            }
+
+            command_encoder.endEncoding();
+
+            let Some(range) = boundary else {
+                break;
+            };
+            self.draw_backdrops(
+                &scene.backdrops[range],
+                &command_buffer,
+                texture,
+                viewport_size,
+            )?;
+            first = false;
+        }
 
         Ok(command_buffer)
     }
@@ -896,16 +919,20 @@ impl MetalRenderer {
         Ok(depth_texture)
     }
 
-    fn draw_opaque_quads(
+    fn draw_opaque_quads_range(
         &self,
-        quad_count: usize,
+        quads: Range<usize>,
         instance_bindings: &InstanceBindings,
         command_encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
     ) {
-        if quad_count == 0 {
+        if quads.is_empty() {
             return;
         }
-        let quad_count_value = quad_count as u32;
+        // `opaque_quad_vertex` indexes `quad_id = *quad_count - 1u - instance_id`,
+        // so setting `quad_count = quads.end` with `instance_count = quads.len()`
+        // draws strictly `quads.start..quads.end` in reverse order for early-Z.
+        let quad_count_value = quads.end as u32;
+        let instance_count = quads.len();
 
         command_encoder.setRenderPipelineState(&self.opaque_quads_pipeline_state);
         command_encoder.setDepthStencilState(Some(&self.depth_write_state));
@@ -926,7 +953,7 @@ impl MetalRenderer {
                 MTLPrimitiveType::TriangleStrip,
                 0,
                 4,
-                quad_count,
+                instance_count,
                 0,
             );
         }
@@ -1317,16 +1344,12 @@ impl MetalRenderer {
         Ok(())
     }
 
-    #[expect(clippy::too_many_arguments)]
     fn draw_backdrops(
         &mut self,
         backdrops: &[gpui::GlassBackdrop],
         command_buffer: &ProtocolObject<dyn MTLCommandBuffer>,
-        command_encoder: &mut Retained<ProtocolObject<dyn MTLRenderCommandEncoder>>,
         texture: &ProtocolObject<dyn MTLTexture>,
-        depth_texture: &ProtocolObject<dyn MTLTexture>,
         viewport_size: Size<DevicePixels>,
-        depth_scale: f32,
     ) -> Result<()> {
         if backdrops.is_empty() {
             return Ok(());
@@ -1360,7 +1383,6 @@ impl MetalRenderer {
                 .collect();
 
             for pass in glass_region::plan(viewport, lenses.iter().copied()) {
-                command_encoder.endEncoding();
                 let snapshot = match self.snapshot_backdrop(
                     texture,
                     command_buffer,
@@ -1373,38 +1395,17 @@ impl MetalRenderer {
                             self.glass_init_logged = true;
                             log::warn!("Metal glass snapshot unavailable, skipping pass: {err:#}");
                         }
-                        *command_encoder = resume_command_encoder_for_texture(
-                            command_buffer,
-                            texture,
-                            depth_texture,
-                            viewport_size,
-                        )?;
-                        unsafe {
-                            command_encoder.setVertexBytes_length_atIndex(
-                                ptr::NonNull::from(&viewport_size).cast(),
-                                mem::size_of_val(&viewport_size),
-                                GlobalInputIndex::ViewportSize as usize,
-                            );
-                            command_encoder.setVertexBytes_length_atIndex(
-                                ptr::NonNull::from(&depth_scale).cast(),
-                                mem::size_of_val(&depth_scale),
-                                GlobalInputIndex::DepthScale as usize,
-                            );
-                        }
-                        command_encoder.setDepthStencilState(Some(&self.depth_test_state));
                         return Ok(());
                     }
                 };
-                *command_encoder = resume_command_encoder_for_texture(
+                let glass_encoder = new_glass_command_encoder_for_texture(
                     command_buffer,
                     texture,
-                    depth_texture,
                     viewport_size,
                 )?;
-                command_encoder.setRenderPipelineState(&glass_pipeline);
-                command_encoder.setDepthStencilState(Some(&self.glass_depth_state));
+                glass_encoder.setRenderPipelineState(&glass_pipeline);
                 unsafe {
-                    command_encoder.setFragmentTexture_atIndex(Some(&snapshot), 0);
+                    glass_encoder.setFragmentTexture_atIndex(Some(&snapshot), 0);
                 }
 
                 let origin = [pass.copy[0] as f32, pass.copy[1] as f32];
@@ -1439,39 +1440,26 @@ impl MetalRenderer {
                         viewport_size: [viewport[0] as f32, viewport[1] as f32],
                         _pad1: [0.0; 2],
                     };
+                    glass_encoder.setBlendColorRed_green_blue_alpha(0.0, 0.0, 0.0, opacity);
                     unsafe {
-                        command_encoder.setVertexBytes_length_atIndex(
+                        glass_encoder.setVertexBytes_length_atIndex(
                             ptr::NonNull::from(&uniforms).cast(),
                             mem::size_of_val(&uniforms),
                             0,
                         );
-                        command_encoder.setFragmentBytes_length_atIndex(
+                        glass_encoder.setFragmentBytes_length_atIndex(
                             ptr::NonNull::from(&uniforms).cast(),
                             mem::size_of_val(&uniforms),
                             0,
                         );
-                        command_encoder.drawPrimitives_vertexStart_vertexCount(
+                        glass_encoder.drawPrimitives_vertexStart_vertexCount(
                             MTLPrimitiveType::TriangleStrip,
                             0,
                             4,
                         );
                     }
                 }
-
-                // Restore shared global encoder bindings for subsequent primitive batches.
-                unsafe {
-                    command_encoder.setVertexBytes_length_atIndex(
-                        ptr::NonNull::from(&viewport_size).cast(),
-                        mem::size_of_val(&viewport_size),
-                        GlobalInputIndex::ViewportSize as usize,
-                    );
-                    command_encoder.setVertexBytes_length_atIndex(
-                        ptr::NonNull::from(&depth_scale).cast(),
-                        mem::size_of_val(&depth_scale),
-                        GlobalInputIndex::DepthScale as usize,
-                    );
-                }
-                command_encoder.setDepthStencilState(Some(&self.depth_test_state));
+                glass_encoder.endEncoding();
             }
         }
         Ok(())
@@ -1516,12 +1504,13 @@ impl MetalRenderer {
                 .context("allocating Metal glass backdrop texture")?
         };
         let source_pixels = source.width().saturating_mul(source.height());
+        let pixel_budget = source_pixels.saturating_mul(4);
         let mut pixels = width.saturating_mul(height)
             + pool
                 .iter()
                 .map(|t| t.width().saturating_mul(t.height()))
                 .sum::<usize>();
-        while !pool.is_empty() && (pool.len() >= 4 || pixels > source_pixels) {
+        while !pool.is_empty() && (pool.len() >= 16 || pixels > pixel_budget) {
             let old = pool.remove(0);
             pixels = pixels.saturating_sub(old.width().saturating_mul(old.height()));
         }
@@ -1600,8 +1589,7 @@ fn new_command_encoder_for_texture(
     texture: &ProtocolObject<dyn MTLTexture>,
     depth_texture: &ProtocolObject<dyn MTLTexture>,
     viewport_size: Size<DevicePixels>,
-    clear_color: MTLClearColor,
-    store_depth: bool,
+    clear_color: Option<MTLClearColor>,
 ) -> Result<Retained<ProtocolObject<dyn MTLRenderCommandEncoder>>> {
     let render_pass_descriptor = MTLRenderPassDescriptor::new();
     // SAFETY: Index zero is within the render pass's color attachment array.
@@ -1612,18 +1600,20 @@ fn new_command_encoder_for_texture(
     };
     color_attachment.setTexture(Some(texture));
     color_attachment.setStoreAction(MTLStoreAction::Store);
-    color_attachment.setLoadAction(MTLLoadAction::Clear);
-    color_attachment.setClearColor(clear_color);
+    if let Some(clear_color) = clear_color {
+        color_attachment.setLoadAction(MTLLoadAction::Clear);
+        color_attachment.setClearColor(clear_color);
+    } else {
+        color_attachment.setLoadAction(MTLLoadAction::Load);
+    }
 
     let depth_attachment = render_pass_descriptor.depthAttachment();
     depth_attachment.setTexture(Some(depth_texture));
     depth_attachment.setLoadAction(MTLLoadAction::Clear);
     depth_attachment.setClearDepth(0.0);
-    depth_attachment.setStoreAction(if store_depth {
-        MTLStoreAction::Store
-    } else {
-        MTLStoreAction::DontCare
-    });
+    // Every segment owns its own depth range, so depth never leaves tile memory
+    // (required for `MTLStorageMode::Memoryless` on Apple Silicon).
+    depth_attachment.setStoreAction(MTLStoreAction::DontCare);
 
     let command_encoder = command_buffer
         .renderCommandEncoderWithDescriptor(&render_pass_descriptor)
@@ -1639,13 +1629,13 @@ fn new_command_encoder_for_texture(
     Ok(command_encoder)
 }
 
-fn resume_command_encoder_for_texture(
+fn new_glass_command_encoder_for_texture(
     command_buffer: &ProtocolObject<dyn MTLCommandBuffer>,
     texture: &ProtocolObject<dyn MTLTexture>,
-    depth_texture: &ProtocolObject<dyn MTLTexture>,
     viewport_size: Size<DevicePixels>,
 ) -> Result<Retained<ProtocolObject<dyn MTLRenderCommandEncoder>>> {
     let render_pass_descriptor = MTLRenderPassDescriptor::new();
+    // SAFETY: Index zero is within the render pass's color attachment array.
     let color_attachment = unsafe {
         render_pass_descriptor
             .colorAttachments()
@@ -1655,14 +1645,9 @@ fn resume_command_encoder_for_texture(
     color_attachment.setStoreAction(MTLStoreAction::Store);
     color_attachment.setLoadAction(MTLLoadAction::Load);
 
-    let depth_attachment = render_pass_descriptor.depthAttachment();
-    depth_attachment.setTexture(Some(depth_texture));
-    depth_attachment.setLoadAction(MTLLoadAction::Load);
-    depth_attachment.setStoreAction(MTLStoreAction::Store);
-
     let command_encoder = command_buffer
         .renderCommandEncoderWithDescriptor(&render_pass_descriptor)
-        .context("resuming render command encoder")?;
+        .context("creating glass render command encoder")?;
     command_encoder.setViewport(MTLViewport {
         originX: 0.0,
         originY: 0.0,
@@ -1764,11 +1749,12 @@ fn build_glass_pipeline_state(
     color_attachment.setBlendingEnabled(true);
     color_attachment.setRgbBlendOperation(MTLBlendOperation::Add);
     color_attachment.setAlphaBlendOperation(MTLBlendOperation::Add);
-    color_attachment.setSourceRGBBlendFactor(MTLBlendFactor::One);
-    color_attachment.setSourceAlphaBlendFactor(MTLBlendFactor::One);
-    color_attachment.setDestinationRGBBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
-    color_attachment.setDestinationAlphaBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
-    descriptor.setDepthAttachmentPixelFormat(MTLPixelFormat::Depth32Float);
+    // Match wgpu's BlendFactor::Constant / OneMinusConstant driven by lens opacity
+    // so semi-transparent window backdrops never double-blend alpha outside glass edges.
+    color_attachment.setSourceRGBBlendFactor(MTLBlendFactor::BlendAlpha);
+    color_attachment.setSourceAlphaBlendFactor(MTLBlendFactor::BlendAlpha);
+    color_attachment.setDestinationRGBBlendFactor(MTLBlendFactor::OneMinusBlendAlpha);
+    color_attachment.setDestinationAlphaBlendFactor(MTLBlendFactor::OneMinusBlendAlpha);
 
     device
         .newRenderPipelineStateWithDescriptor_error(&descriptor)
@@ -2282,5 +2268,143 @@ mod tests {
         command_buffer.waitUntilCompleted();
         assert_eq!(command_buffer.status(), MTLCommandBufferStatus::Completed);
         assert_eq!(read_texture_to_image(&target_texture).unwrap(), image);
+    }
+
+    #[test]
+    fn liquid_glass_preserves_opaque_pill_above_backdrop() -> Result<()> {
+        use gpui::PlatformHeadlessRenderer as _;
+
+        let vp = size(DevicePixels(160), DevicePixels(120));
+        let full = Bounds {
+            origin: Point::default(),
+            size: size(ScaledPixels(160.0), ScaledPixels(120.0)),
+        };
+        let glass_bounds = Bounds {
+            origin: Point::new(ScaledPixels(10.0), ScaledPixels(10.0)),
+            size: size(ScaledPixels(140.0), ScaledPixels(100.0)),
+        };
+        let pill_inner = Bounds {
+            origin: Point::new(ScaledPixels(40.0), ScaledPixels(40.0)),
+            size: size(ScaledPixels(80.0), ScaledPixels(40.0)),
+        };
+
+        let mut scene = Scene::default();
+        // 1. Background quad before glass backdrop.
+        scene.insert_primitive(gpui::Quad {
+            bounds: full,
+            content_mask: ContentMask { bounds: full },
+            background: gpui::hsla(0.75, 0.4, 0.12, 1.0).into(),
+            ..Default::default()
+        });
+        // 2. Rounded Liquid Glass backdrop.
+        scene.insert_primitive(gpui::GlassBackdrop {
+            order: 0,
+            bounds: glass_bounds,
+            content_mask: ContentMask { bounds: full },
+            viewport: full,
+            radius: 22.0,
+            scale: 2.0,
+            bend: 10.0,
+            frost: 12.0,
+            strength: 0.5,
+            opacity: 1.0,
+            dark: true,
+            inactive: false,
+            increased_contrast: 0,
+            brightness: 0.0,
+            center_offset: 0.0,
+            spacing: -1.0,
+            members: 1,
+            diameters: [0.0; 3],
+            vertical: false,
+            button: false,
+            group_edge: gpui::GlassGroupEdge::default(),
+            finish: gpui::GlassFinish::default(),
+        });
+        // 3. Opaque inner rectangle of a white pill painted AFTER the glass backdrop
+        // (same primitive `Window::insert_quad` emits for rounded solid buttons).
+        scene.insert_primitive(gpui::Quad {
+            bounds: pill_inner,
+            content_mask: ContentMask { bounds: full },
+            background: gpui::white().into(),
+            ..Default::default()
+        });
+        scene.finish();
+
+        let mut renderer = MetalHeadlessRenderer::new()?;
+        let image = renderer.render_scene_to_image(&scene, vp)?;
+        let center = image.get_pixel(80, 60);
+        assert_eq!(
+            *center,
+            image::Rgba([255, 255, 255, 255]),
+            "opaque pill inner rectangle painted after GlassBackdrop must not be erased by glass"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn liquid_glass_preserves_transparent_corners_outside_backdrop() -> Result<()> {
+        let vp = size(DevicePixels(160), DevicePixels(120));
+        let full = Bounds {
+            origin: Point::default(),
+            size: size(ScaledPixels(160.0), ScaledPixels(120.0)),
+        };
+        let glass_bounds = Bounds {
+            origin: Point::new(ScaledPixels(20.0), ScaledPixels(20.0)),
+            size: size(ScaledPixels(120.0), ScaledPixels(80.0)),
+        };
+
+        let mut scene = Scene::default();
+        // Semi-transparent canvas (alpha = 0.90, matching macOS Blurred Liquid Glass).
+        scene.insert_primitive(gpui::Quad {
+            bounds: full,
+            content_mask: ContentMask { bounds: full },
+            background: gpui::hsla(0.68, 0.25, 0.14, 0.90).into(),
+            ..Default::default()
+        });
+        scene.insert_primitive(gpui::GlassBackdrop {
+            order: 0,
+            bounds: glass_bounds,
+            content_mask: ContentMask { bounds: full },
+            viewport: full,
+            radius: 36.0,
+            scale: 2.0,
+            bend: 10.0,
+            frost: 12.0,
+            strength: 0.5,
+            opacity: 1.0,
+            dark: true,
+            inactive: false,
+            increased_contrast: 0,
+            brightness: 0.0,
+            center_offset: 0.0,
+            spacing: -1.0,
+            members: 1,
+            diameters: [0.0; 3],
+            vertical: false,
+            button: true,
+            group_edge: gpui::GlassGroupEdge::default(),
+            finish: gpui::GlassFinish::default(),
+        });
+        scene.finish();
+
+        // Non-opaque offscreen renderer matching transparent macOS Blurred window.
+        let device = MetalRenderer::create_device()?;
+        let mut renderer = MetalRenderer::new_internal(
+            device,
+            None,
+            false,
+            Arc::new(Mutex::new(InstanceBufferPool::default())),
+        )?;
+        let image = renderer.render_scene_to_image(&scene, vp)?;
+
+        // Pixel far outside `paint_rect` vs pixel inside `paint_rect` but outside rounded corner.
+        let outside = *image.get_pixel(4, 4);
+        let corner = *image.get_pixel(21, 21);
+        assert_eq!(
+            corner, outside,
+            "corner outside rounded GlassBackdrop must keep identical RGB and alpha (no dark rectangular box)"
+        );
+        Ok(())
     }
 }

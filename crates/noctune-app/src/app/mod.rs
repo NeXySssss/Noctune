@@ -73,14 +73,13 @@ impl PlayerWindow {
 
 impl Render for PlayerWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (top, snow_visible, rage, scares, is_liquid_glass) = {
+        let (top, snow_visible, rage, scares) = {
             let player = self.player.read(cx);
             (
                 player.top_inset(),
                 player.snow_visible,
                 player.garland.cat_rage(),
                 player.garland.cat_scare_count(),
-                player.is_liquid_glass(),
             )
         };
         let enraged = !matches!(rage, crate::garland::CatRage::Calm);
@@ -91,8 +90,9 @@ impl Render for PlayerWindow {
         #[cfg(windows)]
         let root = root.child(crate::desktop::drag_area(top));
         let root = if snow_visible {
-            let root = if enraged || is_liquid_glass {
-                // Skip view caching during cat rage or Liquid Glass so backdrop barriers & live animations stay crisp.
+            let root = if enraged {
+                // Skip view caching only during cat rage shatter animation; GPUI's Scene::replay
+                // replays GlassBackdrop primitives identically when cached.
                 root.child(self.player.clone())
             } else {
                 root.child(
@@ -262,6 +262,7 @@ pub struct NoctuneApp {
     last_frame_at: Instant,
     anim_clock: f32,
     frame_pending: bool,
+    ambient_frame_task: Option<gpui::Task<()>>,
     cache_usage: Option<(u64, u64)>,
     cache_scan: Option<gpui::Task<()>>,
     garland: crate::garland::Garland,
@@ -608,6 +609,7 @@ impl NoctuneApp {
             last_frame_at: Instant::now(),
             anim_clock: 0.0,
             frame_pending: false,
+            ambient_frame_task: None,
             cache_usage: None,
             cache_scan: None,
             garland: Default::default(),
@@ -2424,7 +2426,7 @@ impl NoctuneApp {
     }
     /// Advance all smooth scrolls & UI animations locked 1:1 to the monitor's native VSync refresh rate
     /// (60 / 120 / 144 / 165 / 240 / 360 Hz — zero artificial FPS cap, 0% CPU when idle!).
-    fn step_vsync_frame(&mut self, window: &mut Window) {
+    fn step_vsync_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let now = Instant::now();
         // Advance on native VSync frames and passive playback ticks.
         let dt = if self.frame_pending
@@ -2600,6 +2602,7 @@ impl NoctuneApp {
             animating = true;
         }
 
+        let mut ambient_animating = false;
         if self.lights_visible {
             let playing_lights = window.is_visible()
                 && self.ui.current_track.is_some()
@@ -2651,9 +2654,14 @@ impl NoctuneApp {
                     self.show_toast("Кот не выдержал и расцарапал приложение!");
                 }
             }
-            // Drive live spectral shockwaves, sparkles & wire bounce at native monitor VSync while
-            // playing, and settle cleanly back to 0% CPU when playback pauses.
-            animating |= playing_lights || self.garland.has_interactive_motion();
+            // Interactive bulb hover/pop/cat repair runs at full native monitor VSync;
+            // passive beat-glow alone is paced so Liquid Glass on 120Hz ProMotion doesn't
+            // rebuild the entire Settings/Library layout 120 times per second while idle.
+            if self.garland.has_interactive_motion() {
+                animating = true;
+            } else if playing_lights {
+                ambient_animating = true;
+            }
         }
 
         // 9. Toast fade-in / fade-out
@@ -2729,10 +2737,29 @@ impl NoctuneApp {
                     noctune_cache::LayoutMode::RightPlayer | noctune_cache::LayoutMode::MobileHub
                 ) && self.right_open
                     && self.right_tab == RightTab::NowPlaying));
-        animating |= cat_jam_visible;
-        self.frame_pending = animating && window.is_visible();
+        ambient_animating |= cat_jam_visible;
+        let visible = window.is_visible();
+        self.frame_pending = animating && visible;
         if self.frame_pending {
+            self.ambient_frame_task = None;
             window.request_animation_frame();
+        } else if ambient_animating && visible {
+            if self.ambient_frame_task.is_none() {
+                let interval = if self.is_liquid_glass() {
+                    Duration::from_millis(33)
+                } else {
+                    Duration::from_millis(16)
+                };
+                self.ambient_frame_task = Some(cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(interval).await;
+                    let _ = this.update(cx, |this, cx| {
+                        this.ambient_frame_task = None;
+                        cx.notify();
+                    });
+                }));
+            }
+        } else {
+            self.ambient_frame_task = None;
         }
     }
 }
@@ -2744,7 +2771,7 @@ impl Render for NoctuneApp {
         let vp = window.viewport_size();
         self.viewport_w = f32::from(vp.width).max(320.0);
         self.viewport_h = f32::from(vp.height).max(320.0);
-        self.step_vsync_frame(window);
+        self.step_vsync_frame(window, cx);
         if (self.ui_scale - self.applied_rem_scale).abs() > 0.001 {
             window.set_rem_size(px(16.0 * self.ui_scale));
             self.applied_rem_scale = self.ui_scale;

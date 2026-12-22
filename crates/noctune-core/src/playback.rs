@@ -1265,6 +1265,11 @@ impl PlayerCore {
                 .and_then(|u| self.cover_map.read().get(&u).cloned());
         }
 
+        // Notify connected controllers IMMEDIATELY that track switching/buffering started
+        // instead of waiting for network URL resolution to finish.
+        self.tick_wake.notify_one();
+        self.publish_connect_state();
+
         // Cache cover in background (for GUI + local file:// MPRIS artUrl)
         if let Some(cover_url) = track.cover_url(300) {
             self.request_cover(cover_url);
@@ -1354,9 +1359,15 @@ impl PlayerCore {
                 self.publish_connect_state();
                 self.publish_connect_queue_window();
                 self.send_rotor_feedback("trackStarted", &track.id, None);
-                self.push_mpris_now().await;
                 self.maybe_refill_rotor_bg();
-                self.maybe_preload_next().await;
+                let me_bg = self.clone();
+                self.rt_handle.spawn(async move {
+                    me_bg.push_mpris_now().await;
+                    if me_bg.load_generation.load(std::sync::atomic::Ordering::Acquire) == my_load_gen
+                    {
+                        me_bg.maybe_preload_next().await;
+                    }
+                });
                 self.spawn_lookahead_prefetch(is_network_media);
             }
             Err(e) => {
@@ -1409,6 +1420,7 @@ impl PlayerCore {
                     st.last_error = Some(msg.clone());
                 }
                 self.tick_wake.notify_one();
+                self.publish_connect_state();
                 self.emit(CoreNotification::Toast(msg));
                 if effective_start_playing && transient_err {
                     noctune_audio::record_network_issue();
@@ -1838,7 +1850,25 @@ impl PlayerCore {
         }
         self.record_user_action();
         if self.playback_target().is_remote() {
+            let (pos_ms, speed) = {
+                let mut st = self.state.write();
+                st.is_playing = true;
+                (
+                    (st.position_secs.max(0.0) * 1000.0).round() as u64,
+                    st.playback_speed,
+                )
+            };
+            self.connect.optimistically_update_remote_clock(|prev, now| {
+                let anchor_ms = prev.map_or(pos_ms, |c| c.project_pos_ms(now));
+                noctune_connect_proto::PlaybackClock::new(
+                    anchor_ms,
+                    now,
+                    speed,
+                    noctune_connect_proto::ClockState::Playing,
+                )
+            });
             self.send_remote_cmd(RemotePlaybackCmd::Play);
+            self.tick_wake.notify_one();
             return;
         }
         self.play_internal();
@@ -1921,7 +1951,22 @@ impl PlayerCore {
         }
         self.record_user_action();
         if self.playback_target().is_remote() {
+            let pos_ms = {
+                let mut st = self.state.write();
+                st.is_playing = false;
+                (st.position_secs.max(0.0) * 1000.0).round() as u64
+            };
+            self.connect.optimistically_update_remote_clock(|prev, now| {
+                let anchor_ms = prev.map_or(pos_ms, |c| c.project_pos_ms(now));
+                noctune_connect_proto::PlaybackClock::new(
+                    anchor_ms,
+                    now,
+                    0.0,
+                    noctune_connect_proto::ClockState::Paused,
+                )
+            });
             self.send_remote_cmd(RemotePlaybackCmd::Pause);
+            self.tick_wake.notify_one();
             return;
         }
         self.pause_internal();
@@ -1947,9 +1992,28 @@ impl PlayerCore {
         }
         self.record_user_action();
         if self.playback_target().is_remote() {
-            let mut st = self.state.write();
-            st.is_playing = !st.is_playing;
-            drop(st);
+            let (next_playing, pos_ms, speed) = {
+                let mut st = self.state.write();
+                st.is_playing = !st.is_playing;
+                (
+                    st.is_playing,
+                    (st.position_secs.max(0.0) * 1000.0).round() as u64,
+                    st.playback_speed,
+                )
+            };
+            self.connect.optimistically_update_remote_clock(|prev, now| {
+                let anchor_ms = prev.map_or(pos_ms, |c| c.project_pos_ms(now));
+                noctune_connect_proto::PlaybackClock::new(
+                    anchor_ms,
+                    now,
+                    if next_playing { speed } else { 0.0 },
+                    if next_playing {
+                        noctune_connect_proto::ClockState::Playing
+                    } else {
+                        noctune_connect_proto::ClockState::Paused
+                    },
+                )
+            });
             self.send_remote_cmd(RemotePlaybackCmd::TogglePause);
             self.tick_wake.notify_one();
             return;
@@ -2002,15 +2066,31 @@ impl PlayerCore {
         }
         self.record_user_action();
         if self.playback_target().is_remote() {
-            let dur = self.state.read().duration_secs;
-            let clamped = if dur > 0.0 {
-                secs.clamp(0.0, dur)
-            } else {
-                secs.max(0.0)
+            let (clamped, playing, speed) = {
+                let mut st = self.state.write();
+                let dur = st.duration_secs;
+                let clamped = if dur > 0.0 {
+                    secs.clamp(0.0, dur)
+                } else {
+                    secs.max(0.0)
+                };
+                st.position_secs = clamped;
+                (clamped, st.is_playing, st.playback_speed)
             };
-            self.state.write().position_secs = clamped;
+            let pos_ms = (clamped * 1000.0).round() as u64;
+            self.connect.optimistically_update_remote_clock(|prev, now| {
+                let state = prev.map(|c| c.state.clone()).unwrap_or(if playing {
+                    noctune_connect_proto::ClockState::Playing
+                } else {
+                    noctune_connect_proto::ClockState::Paused
+                });
+                let rate = prev
+                    .map(|c| c.rate)
+                    .unwrap_or(if playing { speed } else { 0.0 });
+                noctune_connect_proto::PlaybackClock::new(pos_ms, now, rate, state)
+            });
             self.send_remote_cmd(RemotePlaybackCmd::Seek {
-                position_ms: (clamped * 1000.0).round() as u64,
+                position_ms: pos_ms,
             });
             self.tick_wake.notify_one();
             return;
@@ -2063,7 +2143,22 @@ impl PlayerCore {
     pub async fn next_track(self: &Arc<Self>) {
         self.record_user_action();
         if self.playback_target().is_remote() {
+            {
+                let mut st = self.state.write();
+                st.is_playing = true;
+                st.is_buffering = true;
+                st.position_secs = 0.0;
+            }
+            self.connect.optimistically_update_remote_clock(|_, now| {
+                noctune_connect_proto::PlaybackClock::new(
+                    0,
+                    now,
+                    0.0,
+                    noctune_connect_proto::ClockState::Buffering,
+                )
+            });
             self.send_remote_cmd(RemotePlaybackCmd::NextTrack);
+            self.tick_wake.notify_one();
             return;
         }
         self.advance_track_local(true).await;
@@ -2152,7 +2247,30 @@ impl PlayerCore {
     pub async fn prev_track(self: &Arc<Self>) {
         self.record_user_action();
         if self.playback_target().is_remote() {
+            let restart_only = self.live_position_secs() > 4.0;
+            let speed = {
+                let mut st = self.state.write();
+                st.is_playing = true;
+                st.position_secs = 0.0;
+                if !restart_only {
+                    st.is_buffering = true;
+                }
+                st.playback_speed
+            };
+            self.connect.optimistically_update_remote_clock(|_, now| {
+                noctune_connect_proto::PlaybackClock::new(
+                    0,
+                    now,
+                    if restart_only { speed } else { 0.0 },
+                    if restart_only {
+                        noctune_connect_proto::ClockState::Playing
+                    } else {
+                        noctune_connect_proto::ClockState::Buffering
+                    },
+                )
+            });
             self.send_remote_cmd(RemotePlaybackCmd::PrevTrack);
+            self.tick_wake.notify_one();
             return;
         }
         self.previous_track_local(true, true).await;

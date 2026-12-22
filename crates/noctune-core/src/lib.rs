@@ -886,7 +886,7 @@ impl PlayerCore {
         let core_remote_cmd = core.clone();
         tokio::spawn(async move {
             while let Some(cmd) = connect_remote_cmd_rx.recv().await {
-                core_remote_cmd.execute_remote_command(cmd).await;
+                core_remote_cmd.dispatch_remote_command(cmd);
             }
         });
 

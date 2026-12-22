@@ -3266,6 +3266,149 @@ impl PlayerCore {
         self.tick_wake.notify_one();
     }
 
+    /// Non-blocking dispatcher for incoming Connect remote commands.
+    ///
+    /// Latency-critical synchronous commands (`Play`, `Pause`, `TogglePause`, `Stop`, `Seek`,
+    /// `SetVolume`, `SetMuted`, `SetShuffle`, `SetRepeat`, `SetSpeedPitch`, queue edits) execute
+    /// immediately on arrival so an in-flight network track load (`resolve_track_request`,
+    /// `StartWave`, `SetUncensor`) can never head-of-line block transport buttons on slow devices.
+    /// Async track-loading commands spawn onto the runtime and supersede older loads via
+    /// `load_generation` / `play_generation`.
+    pub(crate) fn dispatch_remote_command(self: &Arc<Self>, cmd: RemotePlaybackCmd) {
+        if matches!(cmd, RemotePlaybackCmd::UpdateDevicePresence { .. }) {
+            return;
+        }
+        match cmd {
+            RemotePlaybackCmd::TogglePause
+            | RemotePlaybackCmd::Play
+            | RemotePlaybackCmd::Pause
+            | RemotePlaybackCmd::Stop
+            | RemotePlaybackCmd::SetVolume { .. }
+            | RemotePlaybackCmd::SetMuted { .. }
+            | RemotePlaybackCmd::SetShuffle { .. }
+            | RemotePlaybackCmd::SetRepeat { .. }
+            | RemotePlaybackCmd::SetSpeedPitch { .. }
+            | RemotePlaybackCmd::RemoveFromQueue { .. }
+            | RemotePlaybackCmd::ClearUpcoming
+            | RemotePlaybackCmd::RestoreUpcoming
+            | RemotePlaybackCmd::MoveQueueItem { .. }
+            | RemotePlaybackCmd::AddToQueue { next: false, .. } => {
+                self.execute_instant_remote_command(cmd);
+            }
+            RemotePlaybackCmd::Seek { position_ms } => {
+                self.record_user_action();
+                let dur = self.state.read().duration_secs;
+                let secs = position_ms as f64 / 1000.0;
+                let clamped = if dur > 0.0 {
+                    secs.clamp(0.0, dur)
+                } else {
+                    secs.max(0.0)
+                };
+                self.cancel_clock_sync();
+                self.audio.send(AudioCommand::SeekSecs(clamped));
+                self.state.write().position_secs = clamped;
+                self.tick_wake.notify_one();
+                noctune_os_media::mobile_bridge::notify_playback_service_if_alive();
+                self.broadcast_jam_state_if_host();
+                self.publish_connect_state();
+                let me = self.clone();
+                self.rt_handle.spawn(async move {
+                    me.save_session_at(Some(clamped));
+                    me.os_media
+                        .emit_seeked((clamped * 1_000_000.0) as i64)
+                        .await;
+                    me.push_mpris_now().await;
+                });
+            }
+            async_cmd => {
+                let me = self.clone();
+                self.rt_handle.spawn(async move {
+                    me.execute_remote_command(async_cmd).await;
+                });
+            }
+        }
+    }
+
+    fn execute_instant_remote_command(self: &Arc<Self>, cmd: RemotePlaybackCmd) {
+        self.record_user_action();
+        match cmd {
+            RemotePlaybackCmd::TogglePause => self.toggle_play_pause_local(),
+            RemotePlaybackCmd::Play => self.play_internal(),
+            RemotePlaybackCmd::Pause => self.pause_internal(),
+            RemotePlaybackCmd::Stop => self.stop_local(),
+            RemotePlaybackCmd::SetVolume { volume } => self.set_volume_local(volume),
+            RemotePlaybackCmd::SetMuted { muted } => self.set_muted_local(muted),
+            RemotePlaybackCmd::SetShuffle { shuffle } => self.set_shuffle_local(shuffle),
+            RemotePlaybackCmd::SetRepeat { repeat } => {
+                self.set_repeat_local(wire_to_repeat(repeat));
+            }
+            RemotePlaybackCmd::SetSpeedPitch { speed_pitch } => {
+                let pitch = self.state.read().pitch_semitones;
+                self.set_speed_pitch_local(speed_pitch, pitch);
+            }
+            RemotePlaybackCmd::AddToQueue { track, next: false } => {
+                self.enqueue_tail_local(compact_to_track(&track));
+            }
+            RemotePlaybackCmd::RemoveFromQueue { queue_item_id } => {
+                let idx_opt = {
+                    let mut st = self.state.write();
+                    st.ensure_queue_item_ids_sync();
+                    st.queue_item_ids
+                        .iter()
+                        .position(|&id| id == queue_item_id)
+                };
+                if let Some(idx) = idx_opt {
+                    let _ = self.remove_queue_item_local(idx, None);
+                }
+            }
+            RemotePlaybackCmd::ClearUpcoming => {
+                let _ = self.clear_upcoming_queue_impl_local(None);
+            }
+            RemotePlaybackCmd::RestoreUpcoming => {
+                if let Some(upcoming) = self.last_cleared_upcoming.write().take() {
+                    self.restore_upcoming_queue_local(upcoming);
+                }
+            }
+            RemotePlaybackCmd::MoveQueueItem {
+                item_id,
+                after_item_id,
+            } => {
+                let indices = {
+                    let mut st = self.state.write();
+                    st.ensure_queue_item_ids_sync();
+                    let min_idx = st.queue_index + 1;
+                    let from_opt = st.queue_item_ids.iter().position(|&id| id == item_id);
+                    let to_opt = match after_item_id {
+                        None => Some(min_idx),
+                        Some(aid) => st
+                            .queue_item_ids
+                            .iter()
+                            .position(|&id| id == aid)
+                            .map(|after_idx| {
+                                if let Some(from) = from_opt
+                                    && from < after_idx
+                                {
+                                    after_idx
+                                } else {
+                                    after_idx + 1
+                                }
+                            }),
+                    };
+                    from_opt.zip(to_opt)
+                };
+                if let Some((from, to)) = indices {
+                    let _ = self.move_queue_item_local(from, to);
+                }
+            }
+            _ => return,
+        }
+        self.tick_wake.notify_one();
+        let me = self.clone();
+        self.rt_handle.spawn(async move {
+            me.push_mpris_now().await;
+        });
+    }
+
     pub(crate) async fn execute_remote_command(self: &Arc<Self>, cmd: RemotePlaybackCmd) {
         if matches!(cmd, RemotePlaybackCmd::UpdateDevicePresence { .. }) {
             // Presence announcements are passive room metadata; never record user action
@@ -4251,5 +4394,56 @@ mod tests {
         assert_eq!(st.settings.wave_energy_level, 1);
         assert!(!st.settings.wave_allow_explicit);
         assert!(st.settings.wave_child_safe);
+    }
+
+    #[tokio::test]
+    async fn remote_optimistic_transport_and_instant_dispatch_never_snap_back() {
+        use crate::connect::PlaybackTarget;
+        use noctune_connect_proto::{ClockState, PlaybackClock, RemotePlaybackCmd};
+
+        let (_guard, _root) = crate::test_core_lock().await;
+        let (core, _rx) = crate::PlayerCore::start(Some("noctune_remote_opt_test"), false)
+            .await
+            .unwrap();
+        let remote_target = PlaybackTarget::Remote {
+            device_id: "speaker-1".into(),
+            device_name: "Alisa Lite".into(),
+        };
+        core.connect.set_test_playback_target(remote_target.clone());
+        {
+            let mut st = core.state.write();
+            st.duration_secs = 200.0;
+            st.position_secs = 10.0;
+            st.is_playing = false;
+            st.connect.target = remote_target;
+        }
+        // Seed stale remote clock saying Paused at 10s
+        core.connect.optimistically_update_remote_clock(|_, now| {
+            PlaybackClock::new(10_000, now, 0.0, ClockState::Paused)
+        });
+
+        // Optimistic TogglePause & Seek must NOT be reverted by `tick()`!
+        core.toggle_play_pause();
+        assert!(core.state.read().is_playing);
+        let clock = core.connect.remote_clock().unwrap();
+        assert_eq!(clock.state, ClockState::Playing);
+
+        core.seek_secs(75.0).await;
+        let _ = core.tick(false).await;
+        assert!(
+            core.state.read().is_playing,
+            "tick() must preserve optimistic remote Playing state"
+        );
+        assert!(
+            (core.state.read().position_secs - 75.0).abs() < 1.5,
+            "tick() must preserve optimistic remote seek position, got {}",
+            core.state.read().position_secs
+        );
+
+        // Instant dispatch mutates local speaker state synchronously without awaiting network
+        core.dispatch_remote_command(RemotePlaybackCmd::SetVolume { volume: 0.42 });
+        assert!((core.state.read().volume - 0.42).abs() < 0.01);
+        core.dispatch_remote_command(RemotePlaybackCmd::Pause);
+        assert!(!core.state.read().is_playing);
     }
 }

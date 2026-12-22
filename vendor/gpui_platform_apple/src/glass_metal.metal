@@ -162,8 +162,7 @@ static float3 glass_lifted_edge(float3 lit, float facing, GlassRim rim,
 static float4 glass_active_finish(float4 under, float3 lit, float distance,
                                   float facing, float regular_mix,
                                   float frosted_mix, float mask,
-                                  constant GlassMaterial &material,
-                                  float opacity) {
+                                  constant GlassMaterial &material) {
   float coverage = mask;
   float3 color = lit;
   if (material.increased_contrast > 0.5) {
@@ -189,13 +188,12 @@ static float4 glass_active_finish(float4 under, float3 lit, float distance,
                     exp(min(distance, 0.0) / (material.scale * edge.y)));
     coverage = saturate(0.5 - distance - edge.z * material.scale);
   }
-  float4 res = mix(
+  return mix(
       under,
       float4(saturate(glass_apply_saturation(color, material) +
                       material.brightness),
              1.0),
       coverage);
-  return float4(res.rgb * opacity, res.a * opacity);
 }
 
 fragment float4 glass_fragment(GlassVertexOut input [[stage_in]],
@@ -272,6 +270,7 @@ fragment float4 glass_fragment(GlassVertexOut input [[stage_in]],
   }
   float coverage = saturate(0.5 - distance);
   float4 under = original;
+  float shadow = 0.0;
   if (rim_weight > 0.0 && distance > -0.5) {
     float edge = mix(0.49, material.dark > 0.5 ? 0.015 : 0.14, abs(normal.y));
     if (button && material.dark < 0.5) {
@@ -281,7 +280,7 @@ fragment float4 glass_fragment(GlassVertexOut input [[stage_in]],
                              dot(original.rgb, float3(0.2126, 0.7152, 0.0722))) *
                   (1.0 - abs(normal.y));
     }
-    float shadow =
+    shadow =
         rim_weight * edge * saturate(0.5 + 0.55 * material.scale - distance);
     if (button && abs(normal.y) < 0.75) {
       float3 filtered =
@@ -318,7 +317,10 @@ fragment float4 glass_fragment(GlassVertexOut input [[stage_in]],
     under = mix(original, float4(0.0, 0.0, 0.0, 1.0), shadow);
   }
   if (distance > 0.5) {
-    return float4(under.rgb * u.opacity, under.a * u.opacity);
+    if (shadow <= 0.0) {
+      discard_fragment();
+    }
+    return under;
   }
   if (material.members == 0.0) {
     float2 uv = pixel / uv_scale;
@@ -333,8 +335,7 @@ fragment float4 glass_fragment(GlassVertexOut input [[stage_in]],
     float3 blurred = (outer + 3.0 * inner) * 0.125;
     float3 face = mix(glass_apply_saturation(blurred, material),
                       float3(material.brightness), material.strength);
-    float4 res = mix(original, float4(saturate(face), 1.0), coverage);
-    return float4(res.rgb * u.opacity, res.a * u.opacity);
+    return mix(original, float4(saturate(face), 1.0), coverage);
   }
   float depth = saturate(-distance / max(0.55 * radius, material.scale));
   float reach = 1.0 - sqrt(depth * (2.0 - depth));
@@ -451,13 +452,12 @@ fragment float4 glass_fragment(GlassVertexOut input [[stage_in]],
                        frosted_fit, saturate(2.0 * material.strength - 1.0));
       color = saturate(color * fit.x + fit.y);
     }
-    float4 res = mix(
+    return mix(
         original,
         float4(saturate(glass_apply_saturation(color, material) +
                         material.brightness),
                1.0),
         saturate(0.5 - distance));
-    return float4(res.rgb * u.opacity, res.a * u.opacity);
   }
 
   GlassRim rim = compute_glass_rim(distance, material);
@@ -890,5 +890,5 @@ fragment float4 glass_fragment(GlassVertexOut input [[stage_in]],
     lit = glass_lifted_edge(lit, facing, rim, material);
   }
   return glass_active_finish(under, lit, distance, facing, regular_mix,
-                             frosted_mix, coverage, material, u.opacity);
+                             frosted_mix, coverage, material);
 }

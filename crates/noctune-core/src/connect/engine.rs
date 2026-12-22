@@ -545,6 +545,11 @@ impl ConnectEngine {
         self.shared.snapshot.read().target.clone()
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_test_playback_target(&self, target: PlaybackTarget) {
+        self.shared.snapshot.write().target = target;
+    }
+
     pub fn is_connected(&self) -> bool {
         self.shared.snapshot.read().connected
     }
@@ -573,6 +578,19 @@ impl ConnectEngine {
 
     pub fn remote_clock(&self) -> Option<PlaybackClock> {
         self.shared.remote_clock.read().clone()
+    }
+
+    /// Optimistically update the cached remote playback clock immediately after dispatching a
+    /// remote transport command so `PlayerCore::tick()` doesn't snap the controller UI back to
+    /// the stale pre-command clock while the speaker's authoritative `StateSnapshot` is in flight.
+    pub fn optimistically_update_remote_clock(
+        &self,
+        f: impl FnOnce(Option<&PlaybackClock>, i64) -> PlaybackClock,
+    ) {
+        let now_ms = self.now_server_ms();
+        let mut slot = self.shared.remote_clock.write();
+        let next = f(slot.as_ref(), now_ms);
+        *slot = Some(next);
     }
 
     pub fn project_remote_pos_ms(&self) -> Option<u64> {
