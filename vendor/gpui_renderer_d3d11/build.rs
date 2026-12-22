@@ -49,14 +49,9 @@ fn main() {
         shader_compilation::compile_shaders(&out_dir, debug_assertions);
 
         #[cfg(not(windows))]
-        if debug_assertions {
+        {
+            let _ = debug_assertions;
             write_placeholder_shaders(&out_dir);
-        } else {
-            panic!(
-                "Release builds for Windows compile shaders with fxc.exe, which only runs on Windows. \
-                 Set GPUI_SHADERS_DIR to a directory containing the .cso files from gpui_renderer_d3d11's \
-                 OUT_DIR in a Windows build."
-            );
         }
     }
 }

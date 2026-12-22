@@ -1818,7 +1818,16 @@ fn report_live_objects(device: &ID3D11Device) -> Result<()> {
 const BUFFER_COUNT: usize = 3;
 
 pub(crate) mod shader_resources {
-    use anyhow::Result;
+    use anyhow::{Context, Result};
+    use std::ffi::CStr;
+    use std::sync::OnceLock;
+    use windows::{
+        Win32::Graphics::Direct3D::{
+            Fxc::{D3DCOMPILE_OPTIMIZATION_LEVEL3, D3DCompile},
+            ID3DBlob,
+        },
+        core::PCSTR,
+    };
 
     #[derive(Copy, Clone, Debug, Eq, PartialEq)]
     pub(crate) enum ShaderModule {
@@ -1842,6 +1851,87 @@ pub(crate) mod shader_resources {
         ($name:literal) => {
             include_bytes!(concat!(env!("OUT_DIR"), "/", $name, ".cso"))
         };
+    }
+
+    fn compile_runtime_hlsl(entry: &CStr, profile: &CStr) -> Result<Vec<u8>> {
+        let source = include_bytes!("shaders.hlsl");
+        let mut blob = None;
+        let mut errors = None;
+        unsafe {
+            let result = D3DCompile(
+                source.as_ptr().cast(),
+                source.len(),
+                PCSTR::null(),
+                None,
+                None,
+                PCSTR(entry.as_ptr().cast()),
+                PCSTR(profile.as_ptr().cast()),
+                D3DCOMPILE_OPTIMIZATION_LEVEL3,
+                0,
+                &mut blob,
+                Some(&mut errors),
+            );
+            let read_blob = |b: &ID3DBlob| {
+                std::slice::from_raw_parts(b.GetBufferPointer().cast::<u8>(), b.GetBufferSize())
+                    .to_vec()
+            };
+            result.with_context(|| {
+                errors
+                    .as_ref()
+                    .map(|b| String::from_utf8_lossy(&read_blob(b)).into_owned())
+                    .unwrap_or_else(|| format!("D3DCompile failed for {entry:?}"))
+            })?;
+            Ok(read_blob(&blob.context("D3DCompile returned no shader")?))
+        }
+    }
+
+    fn runtime_shader_bytes(module: ShaderModule, stage: ShaderStage) -> Result<&'static [u8]> {
+        static CACHE: [OnceLock<std::result::Result<Vec<u8>, String>>; 16] =
+            [const { OnceLock::new() }; 16];
+        let (idx, entry, profile): (usize, &CStr, &CStr) = match (module, stage) {
+            (ShaderModule::Quad, ShaderStage::Vertex) => (0, c"quad_vertex", c"vs_4_1"),
+            (ShaderModule::Quad, ShaderStage::Fragment) => (1, c"quad_fragment", c"ps_4_1"),
+            (ShaderModule::OpaqueQuad, ShaderStage::Vertex) => {
+                (2, c"opaque_quad_vertex", c"vs_4_1")
+            }
+            (ShaderModule::OpaqueQuad, ShaderStage::Fragment) => {
+                (3, c"opaque_quad_fragment", c"ps_4_1")
+            }
+            (ShaderModule::Shadow, ShaderStage::Vertex) => (4, c"shadow_vertex", c"vs_4_1"),
+            (ShaderModule::Shadow, ShaderStage::Fragment) => (5, c"shadow_fragment", c"ps_4_1"),
+            (ShaderModule::Underline, ShaderStage::Vertex) => (6, c"underline_vertex", c"vs_4_1"),
+            (ShaderModule::Underline, ShaderStage::Fragment) => {
+                (7, c"underline_fragment", c"ps_4_1")
+            }
+            (ShaderModule::PathTile, ShaderStage::Vertex) => (8, c"path_tile_vertex", c"vs_4_1"),
+            (ShaderModule::PathTile, ShaderStage::Fragment) => {
+                (9, c"path_tile_fragment", c"ps_4_1")
+            }
+            (ShaderModule::MonochromeSprite, ShaderStage::Vertex) => {
+                (10, c"monochrome_sprite_vertex", c"vs_4_1")
+            }
+            (ShaderModule::MonochromeSprite, ShaderStage::Fragment) => {
+                (11, c"monochrome_sprite_fragment", c"ps_4_1")
+            }
+            (ShaderModule::SubpixelSprite, ShaderStage::Vertex) => {
+                (12, c"subpixel_sprite_vertex", c"vs_4_1")
+            }
+            (ShaderModule::SubpixelSprite, ShaderStage::Fragment) => {
+                (13, c"subpixel_sprite_fragment", c"ps_4_1")
+            }
+            (ShaderModule::PolychromeSprite, ShaderStage::Vertex) => {
+                (14, c"polychrome_sprite_vertex", c"vs_4_1")
+            }
+            (ShaderModule::PolychromeSprite, ShaderStage::Fragment) => {
+                (15, c"polychrome_sprite_fragment", c"ps_4_1")
+            }
+        };
+        match CACHE[idx].get_or_init(|| {
+            compile_runtime_hlsl(entry, profile).map_err(|err| format!("{err:#}"))
+        }) {
+            Ok(bytes) => Ok(bytes.as_slice()),
+            Err(err) => anyhow::bail!("{err}"),
+        }
     }
 
     pub(crate) fn shader_bytes(module: ShaderModule, stage: ShaderStage) -> Result<&'static [u8]> {
@@ -1875,11 +1965,11 @@ pub(crate) mod shader_resources {
                 compiled_shader!("polychrome_sprite_ps")
             }
         };
-        // The build script emits empty placeholders when it cannot run fxc.exe.
-        anyhow::ensure!(
-            !bytes.is_empty(),
-            "gpui_renderer_d3d11 was built without compiled shaders; see build.rs"
-        );
-        Ok(bytes)
+        if !bytes.is_empty() {
+            return Ok(bytes);
+        }
+        // Cross-compiled builds from Linux/macOS lack fxc.exe; compile shaders.hlsl at runtime
+        // via Windows' built-in d3dcompiler_47.dll (same path used by glass_shader.rs).
+        runtime_shader_bytes(module, stage)
     }
 }
